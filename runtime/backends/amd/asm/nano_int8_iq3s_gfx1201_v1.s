@@ -1874,6 +1874,18 @@
         global_load_dwordx4 v[172:175], v4, s[34:35] offset:0
         global_load_dwordx4 v[176:179], v4, s[34:35] offset:16
         global_load_dwordx4 v[180:183], v3, s[34:35] offset:64
+        global_load_dwordx4 v[184:187], v4, s[32:33] offset:576
+        global_load_dwordx4 v[188:191], v4, s[32:33] offset:592
+        global_load_dwordx4 v[192:195], v3, s[32:33] offset:640
+        global_load_dwordx4 v[196:199], v4, s[34:35] offset:576
+        global_load_dwordx4 v[200:203], v4, s[34:35] offset:592
+        global_load_dwordx4 v[204:207], v3, s[34:35] offset:640
+        global_load_dwordx4 v[208:211], v4, s[32:33] offset:1152
+        global_load_dwordx4 v[212:215], v4, s[32:33] offset:1168
+        global_load_dwordx4 v[216:219], v3, s[32:33] offset:1216
+        global_load_dwordx4 v[220:223], v4, s[34:35] offset:1152
+        global_load_dwordx4 v[224:227], v4, s[34:35] offset:1168
+        global_load_dwordx4 v[228:231], v3, s[34:35] offset:1216
         global_load_dwordx4 v[124:127], v1, s[4:5] offset:34
         global_load_dwordx4 v[128:131], v1, s[4:5] offset:50
         global_load_dwordx4 v[132:135], v6, s[4:5] offset:90
@@ -1894,14 +1906,14 @@
         v_add_nc_u32 v2, s42, v2
         v_add_nc_u32 v6, s42, v6
 .Lturn2:
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:576
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:592
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:640
-        global_load_dwordx4 v[220:223], v4, s[34:35] offset:576
-        global_load_dwordx4 v[224:227], v4, s[34:35] offset:592
-        global_load_dwordx4 v[228:231], v3, s[34:35] offset:640
-        s_wait_loadcnt 0x16
-        s_wait_loadcnt 0x10
+        global_load_dwordx4 v[232:235], v4, s[32:33] offset:1728
+        global_load_dwordx4 v[236:239], v4, s[32:33] offset:1744
+        global_load_dwordx4 v[240:243], v3, s[32:33] offset:1792
+        global_load_dwordx4 v[244:247], v4, s[34:35] offset:1728
+        global_load_dwordx4 v[248:251], v4, s[34:35] offset:1744
+        global_load_dwordx4 v[252:255], v3, s[34:35] offset:1792
+        s_wait_loadcnt 0x22
+        s_wait_loadcnt 0x1c
         v_cvt_f32_f16 v0, v109.h
         v_sub_nc_u32 v80, v1, v2
         v_lshrrev_b32 v108, v80, v108
@@ -2041,13 +2053,13 @@
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:1152
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:1168
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:1216
-        global_load_dwordx4 v[172:175], v4, s[34:35] offset:1152
-        global_load_dwordx4 v[176:179], v4, s[34:35] offset:1168
-        global_load_dwordx4 v[180:183], v3, s[34:35] offset:1216
-        s_wait_loadcnt 0x6
+        global_load_dwordx4 v[160:163], v4, s[32:33] offset:2304
+        global_load_dwordx4 v[164:167], v4, s[32:33] offset:2320
+        global_load_dwordx4 v[168:171], v3, s[32:33] offset:2368
+        global_load_dwordx4 v[172:175], v4, s[34:35] offset:2304
+        global_load_dwordx4 v[176:179], v4, s[34:35] offset:2320
+        global_load_dwordx4 v[180:183], v3, s[34:35] offset:2368
+        s_wait_loadcnt 0x1c
         v_lshlrev_b32 v80, 2, v98
         v_and_b32 v80, s61, v80
         v_lshlrev_b32 v92, 2, v108
@@ -2121,30 +2133,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
         v_dual_fmac_f32 v22, v86, v5 :: v_dual_fmac_f32 v23, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[154:155], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[204:205], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[206:207], v[154:155], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v196, v88 :: v_dual_mul_f32 v89, v197, v89
+        v_dual_mul_f32 v90, v198, v90 :: v_dual_mul_f32 v91, v199, v91
+        v_dual_mul_f32 v92, v200, v92 :: v_dual_mul_f32 v93, v201, v93
+        v_dual_mul_f32 v94, v202, v94 :: v_dual_mul_f32 v95, v203, v95
         v_dual_fmac_f32 v24, v88, v5 :: v_dual_fmac_f32 v25, v89, v5
         v_dual_fmac_f32 v26, v90, v5 :: v_dual_fmac_f32 v27, v91, v5
         v_dual_fmac_f32 v28, v92, v5 :: v_dual_fmac_f32 v29, v93, v5
@@ -2153,41 +2165,41 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[158:159], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[204:205], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[206:207], v[158:159], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v196, v88 :: v_dual_mul_f32 v89, v197, v89
+        v_dual_mul_f32 v90, v198, v90 :: v_dual_mul_f32 v91, v199, v91
+        v_dual_mul_f32 v92, v200, v92 :: v_dual_mul_f32 v93, v201, v93
+        v_dual_mul_f32 v94, v202, v94 :: v_dual_mul_f32 v95, v203, v95
         v_dual_fmac_f32 v56, v88, v5 :: v_dual_fmac_f32 v57, v89, v5
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:1728
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:1744
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:1792
-        global_load_dwordx4 v[220:223], v4, s[34:35] offset:1728
-        global_load_dwordx4 v[224:227], v4, s[34:35] offset:1744
-        global_load_dwordx4 v[228:231], v3, s[34:35] offset:1792
-        s_wait_loadcnt 0x6
+        global_load_dwordx4 v[184:187], v4, s[32:33] offset:2880
+        global_load_dwordx4 v[188:191], v4, s[32:33] offset:2896
+        global_load_dwordx4 v[192:195], v3, s[32:33] offset:2944
+        global_load_dwordx4 v[196:199], v4, s[34:35] offset:2880
+        global_load_dwordx4 v[200:203], v4, s[34:35] offset:2896
+        global_load_dwordx4 v[204:207], v3, s[34:35] offset:2944
+        s_wait_loadcnt 0x1c
         v_lshlrev_b32 v80, 2, v100
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 6, v108
@@ -2261,30 +2273,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
+        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
+        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
+        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
         v_dual_fmac_f32 v22, v86, v5 :: v_dual_fmac_f32 v23, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[180:181], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[182:183], v[154:155], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[154:155], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v172, v88 :: v_dual_mul_f32 v89, v173, v89
-        v_dual_mul_f32 v90, v174, v90 :: v_dual_mul_f32 v91, v175, v91
-        v_dual_mul_f32 v92, v176, v92 :: v_dual_mul_f32 v93, v177, v93
-        v_dual_mul_f32 v94, v178, v94 :: v_dual_mul_f32 v95, v179, v95
+        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
+        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
+        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
+        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
         v_dual_fmac_f32 v24, v88, v5 :: v_dual_fmac_f32 v25, v89, v5
         v_dual_fmac_f32 v26, v90, v5 :: v_dual_fmac_f32 v27, v91, v5
         v_dual_fmac_f32 v28, v92, v5 :: v_dual_fmac_f32 v29, v93, v5
@@ -2293,41 +2305,41 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
+        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
+        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
+        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[180:181], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[182:183], v[158:159], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[158:159], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v172, v88 :: v_dual_mul_f32 v89, v173, v89
-        v_dual_mul_f32 v90, v174, v90 :: v_dual_mul_f32 v91, v175, v91
-        v_dual_mul_f32 v92, v176, v92 :: v_dual_mul_f32 v93, v177, v93
-        v_dual_mul_f32 v94, v178, v94 :: v_dual_mul_f32 v95, v179, v95
+        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
+        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
+        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
+        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
         v_dual_fmac_f32 v56, v88, v5 :: v_dual_fmac_f32 v57, v89, v5
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:2304
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:2320
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:2368
-        global_load_dwordx4 v[172:175], v4, s[34:35] offset:2304
-        global_load_dwordx4 v[176:179], v4, s[34:35] offset:2320
-        global_load_dwordx4 v[180:183], v3, s[34:35] offset:2368
-        s_wait_loadcnt 0x6
+        global_load_dwordx4 v[208:211], v4, s[32:33] offset:3456
+        global_load_dwordx4 v[212:215], v4, s[32:33] offset:3472
+        global_load_dwordx4 v[216:219], v3, s[32:33] offset:3520
+        global_load_dwordx4 v[220:223], v4, s[34:35] offset:3456
+        global_load_dwordx4 v[224:227], v4, s[34:35] offset:3472
+        global_load_dwordx4 v[228:231], v3, s[34:35] offset:3520
+        s_wait_loadcnt 0x12
         v_lshlrev_b32 v80, 2, v102
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 14, v108
@@ -2401,30 +2413,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[240:241], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[242:243], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v232, v80 :: v_dual_mul_f32 v81, v233, v81
+        v_dual_mul_f32 v82, v234, v82 :: v_dual_mul_f32 v83, v235, v83
+        v_dual_mul_f32 v84, v236, v84 :: v_dual_mul_f32 v85, v237, v85
+        v_dual_mul_f32 v86, v238, v86 :: v_dual_mul_f32 v87, v239, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
         v_dual_fmac_f32 v22, v86, v5 :: v_dual_fmac_f32 v23, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[154:155], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[252:253], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[254:255], v[154:155], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v244, v88 :: v_dual_mul_f32 v89, v245, v89
+        v_dual_mul_f32 v90, v246, v90 :: v_dual_mul_f32 v91, v247, v91
+        v_dual_mul_f32 v92, v248, v92 :: v_dual_mul_f32 v93, v249, v93
+        v_dual_mul_f32 v94, v250, v94 :: v_dual_mul_f32 v95, v251, v95
         v_dual_fmac_f32 v24, v88, v5 :: v_dual_fmac_f32 v25, v89, v5
         v_dual_fmac_f32 v26, v90, v5 :: v_dual_fmac_f32 v27, v91, v5
         v_dual_fmac_f32 v28, v92, v5 :: v_dual_fmac_f32 v29, v93, v5
@@ -2433,30 +2445,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[240:241], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[242:243], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v232, v80 :: v_dual_mul_f32 v81, v233, v81
+        v_dual_mul_f32 v82, v234, v82 :: v_dual_mul_f32 v83, v235, v83
+        v_dual_mul_f32 v84, v236, v84 :: v_dual_mul_f32 v85, v237, v85
+        v_dual_mul_f32 v86, v238, v86 :: v_dual_mul_f32 v87, v239, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[158:159], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[252:253], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[254:255], v[158:159], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v244, v88 :: v_dual_mul_f32 v89, v245, v89
+        v_dual_mul_f32 v90, v246, v90 :: v_dual_mul_f32 v91, v247, v91
+        v_dual_mul_f32 v92, v248, v92 :: v_dual_mul_f32 v93, v249, v93
+        v_dual_mul_f32 v94, v250, v94 :: v_dual_mul_f32 v95, v251, v95
         v_dual_fmac_f32 v56, v88, v5 :: v_dual_fmac_f32 v57, v89, v5
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
@@ -2473,13 +2485,13 @@
         global_load_dword v122, v2, s[28:29] offset:66
         global_load_d16_b16 v123, v2, s[28:29] offset:106
         global_load_d16_hi_b16 v123, v2, s[28:29] offset:0
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:2880
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:2896
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:2944
-        global_load_dwordx4 v[220:223], v4, s[34:35] offset:2880
-        global_load_dwordx4 v[224:227], v4, s[34:35] offset:2896
-        global_load_dwordx4 v[228:231], v3, s[34:35] offset:2944
-        s_wait_loadcnt 0x12
+        global_load_dwordx4 v[232:235], v4, s[32:33] offset:4032
+        global_load_dwordx4 v[236:239], v4, s[32:33] offset:4048
+        global_load_dwordx4 v[240:243], v3, s[32:33] offset:4096
+        global_load_dwordx4 v[244:247], v4, s[34:35] offset:4032
+        global_load_dwordx4 v[248:251], v4, s[34:35] offset:4048
+        global_load_dwordx4 v[252:255], v3, s[34:35] offset:4096
+        s_wait_loadcnt 0x1e
         v_sub_nc_u32 v80, v1, v2
         v_lshrrev_b32 v136, v80, v136
         v_sub_nc_u32 v80, v1, v2
@@ -2617,13 +2629,18 @@
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:3456
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:3472
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:3520
-        global_load_dwordx4 v[172:175], v4, s[34:35] offset:3456
-        global_load_dwordx4 v[176:179], v4, s[34:35] offset:3472
-        global_load_dwordx4 v[180:183], v3, s[34:35] offset:3520
-        s_wait_loadcnt 0x6
+        s_sub_u32 s42, 4608, s43
+        s_cmp_eq_u32 s40, 1
+        s_cselect_b32 s42, s42, 4608
+        v_add_nc_u32 v3, s42, v3
+        v_add_nc_u32 v4, s42, v4
+        global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
+        global_load_dwordx4 v[164:167], v4, s[32:33] offset:16
+        global_load_dwordx4 v[168:171], v3, s[32:33] offset:64
+        global_load_dwordx4 v[172:175], v4, s[34:35] offset:0
+        global_load_dwordx4 v[176:179], v4, s[34:35] offset:16
+        global_load_dwordx4 v[180:183], v3, s[34:35] offset:64
+        s_wait_loadcnt 0x1e
         v_lshlrev_b32 v80, 2, v126
         v_and_b32 v80, s61, v80
         v_lshlrev_b32 v92, 2, v136
@@ -2697,30 +2714,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
         v_dual_fmac_f32 v22, v86, v5 :: v_dual_fmac_f32 v23, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[154:155], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[204:205], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[206:207], v[154:155], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v196, v88 :: v_dual_mul_f32 v89, v197, v89
+        v_dual_mul_f32 v90, v198, v90 :: v_dual_mul_f32 v91, v199, v91
+        v_dual_mul_f32 v92, v200, v92 :: v_dual_mul_f32 v93, v201, v93
+        v_dual_mul_f32 v94, v202, v94 :: v_dual_mul_f32 v95, v203, v95
         v_dual_fmac_f32 v24, v88, v5 :: v_dual_fmac_f32 v25, v89, v5
         v_dual_fmac_f32 v26, v90, v5 :: v_dual_fmac_f32 v27, v91, v5
         v_dual_fmac_f32 v28, v92, v5 :: v_dual_fmac_f32 v29, v93, v5
@@ -2729,41 +2746,41 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[158:159], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[204:205], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[206:207], v[158:159], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v196, v88 :: v_dual_mul_f32 v89, v197, v89
+        v_dual_mul_f32 v90, v198, v90 :: v_dual_mul_f32 v91, v199, v91
+        v_dual_mul_f32 v92, v200, v92 :: v_dual_mul_f32 v93, v201, v93
+        v_dual_mul_f32 v94, v202, v94 :: v_dual_mul_f32 v95, v203, v95
         v_dual_fmac_f32 v56, v88, v5 :: v_dual_fmac_f32 v57, v89, v5
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:4032
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:4048
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:4096
-        global_load_dwordx4 v[220:223], v4, s[34:35] offset:4032
-        global_load_dwordx4 v[224:227], v4, s[34:35] offset:4048
-        global_load_dwordx4 v[228:231], v3, s[34:35] offset:4096
-        s_wait_loadcnt 0x6
+        global_load_dwordx4 v[184:187], v4, s[32:33] offset:576
+        global_load_dwordx4 v[188:191], v4, s[32:33] offset:592
+        global_load_dwordx4 v[192:195], v3, s[32:33] offset:640
+        global_load_dwordx4 v[196:199], v4, s[34:35] offset:576
+        global_load_dwordx4 v[200:203], v4, s[34:35] offset:592
+        global_load_dwordx4 v[204:207], v3, s[34:35] offset:640
+        s_wait_loadcnt 0x1e
         v_lshlrev_b32 v80, 2, v128
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 6, v136
@@ -2837,30 +2854,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
+        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
+        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
+        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
         v_dual_fmac_f32 v22, v86, v5 :: v_dual_fmac_f32 v23, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[180:181], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[182:183], v[154:155], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[154:155], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v172, v88 :: v_dual_mul_f32 v89, v173, v89
-        v_dual_mul_f32 v90, v174, v90 :: v_dual_mul_f32 v91, v175, v91
-        v_dual_mul_f32 v92, v176, v92 :: v_dual_mul_f32 v93, v177, v93
-        v_dual_mul_f32 v94, v178, v94 :: v_dual_mul_f32 v95, v179, v95
+        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
+        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
+        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
+        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
         v_dual_fmac_f32 v24, v88, v5 :: v_dual_fmac_f32 v25, v89, v5
         v_dual_fmac_f32 v26, v90, v5 :: v_dual_fmac_f32 v27, v91, v5
         v_dual_fmac_f32 v28, v92, v5 :: v_dual_fmac_f32 v29, v93, v5
@@ -2869,46 +2886,41 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
+        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
+        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
+        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[180:181], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[182:183], v[158:159], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[158:159], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v172, v88 :: v_dual_mul_f32 v89, v173, v89
-        v_dual_mul_f32 v90, v174, v90 :: v_dual_mul_f32 v91, v175, v91
-        v_dual_mul_f32 v92, v176, v92 :: v_dual_mul_f32 v93, v177, v93
-        v_dual_mul_f32 v94, v178, v94 :: v_dual_mul_f32 v95, v179, v95
+        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
+        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
+        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
+        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
         v_dual_fmac_f32 v56, v88, v5 :: v_dual_fmac_f32 v57, v89, v5
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
-        s_sub_u32 s42, 4608, s43
-        s_cmp_eq_u32 s40, 1
-        s_cselect_b32 s42, s42, 4608
-        v_add_nc_u32 v3, s42, v3
-        v_add_nc_u32 v4, s42, v4
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:16
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:64
-        global_load_dwordx4 v[172:175], v4, s[34:35] offset:0
-        global_load_dwordx4 v[176:179], v4, s[34:35] offset:16
-        global_load_dwordx4 v[180:183], v3, s[34:35] offset:64
-        s_wait_loadcnt 0x6
+        global_load_dwordx4 v[208:211], v4, s[32:33] offset:1152
+        global_load_dwordx4 v[212:215], v4, s[32:33] offset:1168
+        global_load_dwordx4 v[216:219], v3, s[32:33] offset:1216
+        global_load_dwordx4 v[220:223], v4, s[34:35] offset:1152
+        global_load_dwordx4 v[224:227], v4, s[34:35] offset:1168
+        global_load_dwordx4 v[228:231], v3, s[34:35] offset:1216
+        s_wait_loadcnt 0x12
         v_lshlrev_b32 v80, 2, v130
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 14, v136
@@ -2982,30 +2994,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[240:241], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[242:243], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v232, v80 :: v_dual_mul_f32 v81, v233, v81
+        v_dual_mul_f32 v82, v234, v82 :: v_dual_mul_f32 v83, v235, v83
+        v_dual_mul_f32 v84, v236, v84 :: v_dual_mul_f32 v85, v237, v85
+        v_dual_mul_f32 v86, v238, v86 :: v_dual_mul_f32 v87, v239, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
         v_dual_fmac_f32 v22, v86, v5 :: v_dual_fmac_f32 v23, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[154:155], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[252:253], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[254:255], v[154:155], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v244, v88 :: v_dual_mul_f32 v89, v245, v89
+        v_dual_mul_f32 v90, v246, v90 :: v_dual_mul_f32 v91, v247, v91
+        v_dual_mul_f32 v92, v248, v92 :: v_dual_mul_f32 v93, v249, v93
+        v_dual_mul_f32 v94, v250, v94 :: v_dual_mul_f32 v95, v251, v95
         v_dual_fmac_f32 v24, v88, v5 :: v_dual_fmac_f32 v25, v89, v5
         v_dual_fmac_f32 v26, v90, v5 :: v_dual_fmac_f32 v27, v91, v5
         v_dual_fmac_f32 v28, v92, v5 :: v_dual_fmac_f32 v29, v93, v5
@@ -3014,30 +3026,30 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[240:241], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[242:243], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v232, v80 :: v_dual_mul_f32 v81, v233, v81
+        v_dual_mul_f32 v82, v234, v82 :: v_dual_mul_f32 v83, v235, v83
+        v_dual_mul_f32 v84, v236, v84 :: v_dual_mul_f32 v85, v237, v85
+        v_dual_mul_f32 v86, v238, v86 :: v_dual_mul_f32 v87, v239, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[228:229], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[88:95], v[230:231], v[158:159], v[88:95] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[252:253], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[88:95], v[254:255], v[158:159], v[88:95] neg_lo:[1,1,0]
         v_dual_subrev_f32 v88, s60, v88 :: v_dual_subrev_f32 v89, s60, v89
         v_dual_subrev_f32 v90, s60, v90 :: v_dual_subrev_f32 v91, s60, v91
         v_dual_subrev_f32 v92, s60, v92 :: v_dual_subrev_f32 v93, s60, v93
         v_dual_subrev_f32 v94, s60, v94 :: v_dual_subrev_f32 v95, s60, v95
-        v_dual_mul_f32 v88, v220, v88 :: v_dual_mul_f32 v89, v221, v89
-        v_dual_mul_f32 v90, v222, v90 :: v_dual_mul_f32 v91, v223, v91
-        v_dual_mul_f32 v92, v224, v92 :: v_dual_mul_f32 v93, v225, v93
-        v_dual_mul_f32 v94, v226, v94 :: v_dual_mul_f32 v95, v227, v95
+        v_dual_mul_f32 v88, v244, v88 :: v_dual_mul_f32 v89, v245, v89
+        v_dual_mul_f32 v90, v246, v90 :: v_dual_mul_f32 v91, v247, v91
+        v_dual_mul_f32 v92, v248, v92 :: v_dual_mul_f32 v93, v249, v93
+        v_dual_mul_f32 v94, v250, v94 :: v_dual_mul_f32 v95, v251, v95
         v_dual_fmac_f32 v56, v88, v5 :: v_dual_fmac_f32 v57, v89, v5
         v_dual_fmac_f32 v58, v90, v5 :: v_dual_fmac_f32 v59, v91, v5
         v_dual_fmac_f32 v60, v92, v5 :: v_dual_fmac_f32 v61, v93, v5
@@ -3086,6 +3098,12 @@
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
         global_load_dwordx4 v[164:167], v4, s[32:33] offset:16
         global_load_dwordx4 v[168:171], v3, s[32:33] offset:64
+        global_load_dwordx4 v[172:175], v4, s[32:33] offset:576
+        global_load_dwordx4 v[176:179], v4, s[32:33] offset:592
+        global_load_dwordx4 v[180:183], v3, s[32:33] offset:640
+        global_load_dwordx4 v[184:187], v4, s[32:33] offset:1152
+        global_load_dwordx4 v[188:191], v4, s[32:33] offset:1168
+        global_load_dwordx4 v[192:195], v3, s[32:33] offset:1216
         global_load_dwordx4 v[124:127], v1, s[4:5] offset:34
         global_load_dwordx4 v[128:131], v1, s[4:5] offset:50
         global_load_dwordx4 v[132:135], v6, s[4:5] offset:90
@@ -3106,11 +3124,11 @@
         v_add_nc_u32 v2, s42, v2
         v_add_nc_u32 v6, s42, v6
 .Lturn1:
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:576
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:592
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:640
-        s_wait_loadcnt 0x10
-        s_wait_loadcnt 0xd
+        global_load_dwordx4 v[196:199], v4, s[32:33] offset:1728
+        global_load_dwordx4 v[200:203], v4, s[32:33] offset:1744
+        global_load_dwordx4 v[204:207], v3, s[32:33] offset:1792
+        s_wait_loadcnt 0x16
+        s_wait_loadcnt 0x13
         v_cvt_f32_f16 v0, v109.h
         v_sub_nc_u32 v80, v1, v2
         v_lshrrev_b32 v108, v80, v108
@@ -3222,10 +3240,10 @@
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:1152
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:1168
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:1216
-        s_wait_loadcnt 0x3
+        global_load_dwordx4 v[160:163], v4, s[32:33] offset:2304
+        global_load_dwordx4 v[164:167], v4, s[32:33] offset:2320
+        global_load_dwordx4 v[168:171], v3, s[32:33] offset:2368
+        s_wait_loadcnt 0x13
         v_lshlrev_b32 v80, 2, v98
         v_and_b32 v80, s61, v80
         v_lshlrev_b32 v92, 2, v108
@@ -3299,16 +3317,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[180:181], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[182:183], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v172, v80 :: v_dual_mul_f32 v81, v173, v81
+        v_dual_mul_f32 v82, v174, v82 :: v_dual_mul_f32 v83, v175, v83
+        v_dual_mul_f32 v84, v176, v84 :: v_dual_mul_f32 v85, v177, v85
+        v_dual_mul_f32 v86, v178, v86 :: v_dual_mul_f32 v87, v179, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
@@ -3317,24 +3335,24 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[180:181], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[182:183], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v172, v80 :: v_dual_mul_f32 v81, v173, v81
+        v_dual_mul_f32 v82, v174, v82 :: v_dual_mul_f32 v83, v175, v83
+        v_dual_mul_f32 v84, v176, v84 :: v_dual_mul_f32 v85, v177, v85
+        v_dual_mul_f32 v86, v178, v86 :: v_dual_mul_f32 v87, v179, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:1728
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:1744
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:1792
-        s_wait_loadcnt 0x3
+        global_load_dwordx4 v[172:175], v4, s[32:33] offset:2880
+        global_load_dwordx4 v[176:179], v4, s[32:33] offset:2896
+        global_load_dwordx4 v[180:183], v3, s[32:33] offset:2944
+        s_wait_loadcnt 0x13
         v_lshlrev_b32 v80, 2, v100
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 6, v108
@@ -3408,16 +3426,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
@@ -3426,24 +3444,24 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:2304
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:2320
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:2368
-        s_wait_loadcnt 0x3
+        global_load_dwordx4 v[184:187], v4, s[32:33] offset:3456
+        global_load_dwordx4 v[188:191], v4, s[32:33] offset:3472
+        global_load_dwordx4 v[192:195], v3, s[32:33] offset:3520
+        s_wait_loadcnt 0x9
         v_lshlrev_b32 v80, 2, v102
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 14, v108
@@ -3517,16 +3535,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[204:205], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[206:207], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v196, v80 :: v_dual_mul_f32 v81, v197, v81
+        v_dual_mul_f32 v82, v198, v82 :: v_dual_mul_f32 v83, v199, v83
+        v_dual_mul_f32 v84, v200, v84 :: v_dual_mul_f32 v85, v201, v85
+        v_dual_mul_f32 v86, v202, v86 :: v_dual_mul_f32 v87, v203, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
@@ -3535,16 +3553,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[204:205], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[206:207], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v196, v80 :: v_dual_mul_f32 v81, v197, v81
+        v_dual_mul_f32 v82, v198, v82 :: v_dual_mul_f32 v83, v199, v83
+        v_dual_mul_f32 v84, v200, v84 :: v_dual_mul_f32 v85, v201, v85
+        v_dual_mul_f32 v86, v202, v86 :: v_dual_mul_f32 v87, v203, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
@@ -3561,10 +3579,10 @@
         global_load_dword v122, v2, s[28:29] offset:66
         global_load_d16_b16 v123, v2, s[28:29] offset:106
         global_load_d16_hi_b16 v123, v2, s[28:29] offset:0
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:2880
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:2896
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:2944
-        s_wait_loadcnt 0xf
+        global_load_dwordx4 v[196:199], v4, s[32:33] offset:4032
+        global_load_dwordx4 v[200:203], v4, s[32:33] offset:4048
+        global_load_dwordx4 v[204:207], v3, s[32:33] offset:4096
+        s_wait_loadcnt 0x15
         v_sub_nc_u32 v80, v1, v2
         v_lshrrev_b32 v136, v80, v136
         v_sub_nc_u32 v80, v1, v2
@@ -3674,10 +3692,15 @@
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:3456
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:3472
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:3520
-        s_wait_loadcnt 0x3
+        s_sub_u32 s42, 4608, s43
+        s_cmp_eq_u32 s40, 1
+        s_cselect_b32 s42, s42, 4608
+        v_add_nc_u32 v3, s42, v3
+        v_add_nc_u32 v4, s42, v4
+        global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
+        global_load_dwordx4 v[164:167], v4, s[32:33] offset:16
+        global_load_dwordx4 v[168:171], v3, s[32:33] offset:64
+        s_wait_loadcnt 0x15
         v_lshlrev_b32 v80, 2, v126
         v_and_b32 v80, s61, v80
         v_lshlrev_b32 v92, 2, v136
@@ -3751,16 +3774,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[180:181], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[182:183], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v172, v80 :: v_dual_mul_f32 v81, v173, v81
+        v_dual_mul_f32 v82, v174, v82 :: v_dual_mul_f32 v83, v175, v83
+        v_dual_mul_f32 v84, v176, v84 :: v_dual_mul_f32 v85, v177, v85
+        v_dual_mul_f32 v86, v178, v86 :: v_dual_mul_f32 v87, v179, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
@@ -3769,24 +3792,24 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[180:181], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[182:183], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v172, v80 :: v_dual_mul_f32 v81, v173, v81
+        v_dual_mul_f32 v82, v174, v82 :: v_dual_mul_f32 v83, v175, v83
+        v_dual_mul_f32 v84, v176, v84 :: v_dual_mul_f32 v85, v177, v85
+        v_dual_mul_f32 v86, v178, v86 :: v_dual_mul_f32 v87, v179, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        global_load_dwordx4 v[208:211], v4, s[32:33] offset:4032
-        global_load_dwordx4 v[212:215], v4, s[32:33] offset:4048
-        global_load_dwordx4 v[216:219], v3, s[32:33] offset:4096
-        s_wait_loadcnt 0x3
+        global_load_dwordx4 v[172:175], v4, s[32:33] offset:576
+        global_load_dwordx4 v[176:179], v4, s[32:33] offset:592
+        global_load_dwordx4 v[180:183], v3, s[32:33] offset:640
+        s_wait_loadcnt 0x15
         v_lshlrev_b32 v80, 2, v128
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 6, v136
@@ -3860,16 +3883,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
@@ -3878,29 +3901,24 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[168:169], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[170:171], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[192:193], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[194:195], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v160, v80 :: v_dual_mul_f32 v81, v161, v81
-        v_dual_mul_f32 v82, v162, v82 :: v_dual_mul_f32 v83, v163, v83
-        v_dual_mul_f32 v84, v164, v84 :: v_dual_mul_f32 v85, v165, v85
-        v_dual_mul_f32 v86, v166, v86 :: v_dual_mul_f32 v87, v167, v87
+        v_dual_mul_f32 v80, v184, v80 :: v_dual_mul_f32 v81, v185, v81
+        v_dual_mul_f32 v82, v186, v82 :: v_dual_mul_f32 v83, v187, v83
+        v_dual_mul_f32 v84, v188, v84 :: v_dual_mul_f32 v85, v189, v85
+        v_dual_mul_f32 v86, v190, v86 :: v_dual_mul_f32 v87, v191, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
-        s_sub_u32 s42, 4608, s43
-        s_cmp_eq_u32 s40, 1
-        s_cselect_b32 s42, s42, 4608
-        v_add_nc_u32 v3, s42, v3
-        v_add_nc_u32 v4, s42, v4
-        global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
-        global_load_dwordx4 v[164:167], v4, s[32:33] offset:16
-        global_load_dwordx4 v[168:171], v3, s[32:33] offset:64
-        s_wait_loadcnt 0x3
+        global_load_dwordx4 v[184:187], v4, s[32:33] offset:1152
+        global_load_dwordx4 v[188:191], v4, s[32:33] offset:1168
+        global_load_dwordx4 v[192:195], v3, s[32:33] offset:1216
+        s_wait_loadcnt 0x9
         v_lshlrev_b32 v80, 2, v130
         v_and_b32 v80, s61, v80
         v_lshrrev_b32 v92, 14, v136
@@ -3974,16 +3992,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v0
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[152:153], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[154:155], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[204:205], v[152:153], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[206:207], v[154:155], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v196, v80 :: v_dual_mul_f32 v81, v197, v81
+        v_dual_mul_f32 v82, v198, v82 :: v_dual_mul_f32 v83, v199, v83
+        v_dual_mul_f32 v84, v200, v84 :: v_dual_mul_f32 v85, v201, v85
+        v_dual_mul_f32 v86, v202, v86 :: v_dual_mul_f32 v87, v203, v87
         v_dual_fmac_f32 v16, v80, v5 :: v_dual_fmac_f32 v17, v81, v5
         v_dual_fmac_f32 v18, v82, v5 :: v_dual_fmac_f32 v19, v83, v5
         v_dual_fmac_f32 v20, v84, v5 :: v_dual_fmac_f32 v21, v85, v5
@@ -3992,16 +4010,16 @@
         v_cvt_f32_u32 v5, v5
         v_fma_f32 v5, v5, 2.0, 1.0
         v_mul_f32 v5, v5, v7
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[216:217], v[156:157], v[8:15] neg_lo:[1,1,0]
-        v_wmma_i32_16x16x16_iu8 v[80:87], v[218:219], v[158:159], v[80:87] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[204:205], v[156:157], v[8:15] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[80:87], v[206:207], v[158:159], v[80:87] neg_lo:[1,1,0]
         v_dual_subrev_f32 v80, s60, v80 :: v_dual_subrev_f32 v81, s60, v81
         v_dual_subrev_f32 v82, s60, v82 :: v_dual_subrev_f32 v83, s60, v83
         v_dual_subrev_f32 v84, s60, v84 :: v_dual_subrev_f32 v85, s60, v85
         v_dual_subrev_f32 v86, s60, v86 :: v_dual_subrev_f32 v87, s60, v87
-        v_dual_mul_f32 v80, v208, v80 :: v_dual_mul_f32 v81, v209, v81
-        v_dual_mul_f32 v82, v210, v82 :: v_dual_mul_f32 v83, v211, v83
-        v_dual_mul_f32 v84, v212, v84 :: v_dual_mul_f32 v85, v213, v85
-        v_dual_mul_f32 v86, v214, v86 :: v_dual_mul_f32 v87, v215, v87
+        v_dual_mul_f32 v80, v196, v80 :: v_dual_mul_f32 v81, v197, v81
+        v_dual_mul_f32 v82, v198, v82 :: v_dual_mul_f32 v83, v199, v83
+        v_dual_mul_f32 v84, v200, v84 :: v_dual_mul_f32 v85, v201, v85
+        v_dual_mul_f32 v86, v202, v86 :: v_dual_mul_f32 v87, v203, v87
         v_dual_fmac_f32 v48, v80, v5 :: v_dual_fmac_f32 v49, v81, v5
         v_dual_fmac_f32 v50, v82, v5 :: v_dual_fmac_f32 v51, v83, v5
         v_dual_fmac_f32 v52, v84, v5 :: v_dual_fmac_f32 v53, v85, v5

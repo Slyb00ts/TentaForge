@@ -320,6 +320,11 @@ impl LoadQueue {
         self.loads.iter().map(|(_, count)| count).sum()
     }
 
+    /// Whether these are the last of the loads of `found`: the others were waited for.
+    pub fn ends(&self, found: &Self) -> bool {
+        found.loads.ends_with(&self.loads)
+    }
+
     /// The wait for the loads named `tag`, if they may still be in flight.
     pub fn wait(&mut self, out: &mut Source, tag: &str) {
         if let Some(at) = self.loads.iter().position(|(name, _)| name == tag) {

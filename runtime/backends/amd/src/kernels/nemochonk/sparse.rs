@@ -11,13 +11,15 @@
 //!
 //! The index keys of all positions lie on the second card, which chooses for both. The keys and values lie on the card
 //! that owns the position, so each card walks its own list and leaves its heads' sums, peaks and masses, which
-//! [`super::rows::folded`] joins.
-//! A lone row's sums are made in runs beside one another, which the card joins in their order before the host reads them.
+//! [`super::rows::folded`] joins. A list names positions by their *slots* in the pool ([`super::seats::CacheBlock::slot`]),
+//! so every address here is the one a layer's codes would have in the pool's first block.
+//! The sums of a few rows are made in runs beside one another, which the card joins in their order.
 
 use super::matrix::low_high;
 use super::plan::{BlockBuffers, HIDDEN_WORDS, RESULT_WORDS, SparseHome, Stages, past, tile_magic};
 use super::rows::ExpertSums;
-use super::{BLOCK_ROWS, QUERY_WORDS, STREAM_WORDS, WINDOW, refused};
+use super::seats::{CacheBlock, ENTRY_BYTES};
+use super::{BLOCK_ROWS, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, WINDOW, refused};
 use crate::kernels::program::{Dispatch, Program};
 use std::io;
 use std::ops::Range;
@@ -113,11 +115,23 @@ impl Listed {
     }
 }
 
+/// Whose positions the rows of a choice see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SeatsSeen {
+    /// All rows those of one seat, which the first entry is.
+    OneSeat,
+    /// Each row those of a seat of its own, an entry a row.
+    SeatEach,
+}
+
 /// The choice of positions for `rows` rows.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Choice {
-    /// The layer's index codes, 128 a position, all positions in order.
+    /// The layer's index codes in the first block of the pool, 128 a position.
     pub(super) index: u64,
+    /// The entries of the seats on this card.
+    pub(super) entries: u64,
+    pub(super) seen: SeatsSeen,
     /// Turned queries of the index, and the four weights of each row.
     pub(super) queries: u64,
     pub(super) weights: u64,
@@ -128,14 +142,45 @@ pub(super) struct Choice {
     pub(super) visible: u64,
     /// Where each card finds its lists, [`LIST_BYTES`] a row.
     pub(super) lists: [Listed; 2],
+    /// A word a row.
     pub(super) fault: u64,
     pub(super) rows: usize,
 }
 
+/// The parts of a block on the two cards of a pair, the only place where positions are chosen.
+const PARTS: [CacheBlock; PAIR_CARDS] =
+    [CacheBlock::of(0, PAIR_CARDS), CacheBlock::of(1, PAIR_CARDS)];
+
 impl Choice {
-    /// The packets of `positions` stored positions: the scores, then the choice. Only the first one's workgroups follow
-    /// the positions, [`Self::groups`].
-    pub(super) fn packets(&self, positions: usize) -> io::Result<[Dispatch; 2]> {
+    /// The scores of the choice's rows. Those of one seat are one packet, of whose workgroups [`Self::groups`] tells.
+    /// Rows of several seats have a packet each.
+    fn scored(&self, positions: usize) -> io::Result<Vec<Dispatch>> {
+        let (packets, rows) = match self.seen {
+            SeatsSeen::OneSeat => (1, self.rows),
+            SeatsSeen::SeatEach => (self.rows, 1),
+        };
+        let pairs = rows.div_ceil(2);
+        let of = |first: usize| {
+            packet(
+                Program::NanoSparseScores,
+                Self::groups(rows, positions),
+                vec![
+                    (0x00, self.index),
+                    (0x08, past(self.queries, first * INDEX_WORDS)),
+                    (0x10, past(self.weights, first * NANO_INDEX_HEADS)),
+                    (0x18, past(self.scores, first * self.stride)),
+                    (0x20, low_high(rows, self.stride)?),
+                    (0x28, pairs as u64 | (tile_magic(pairs) << 32)),
+                    (0x30, self.entries + (first * ENTRY_BYTES) as u64),
+                    (0x38, PARTS[1].bytes() as u64),
+                ],
+            )
+        };
+        (0..packets).map(of).collect()
+    }
+    /// The packets of `positions` stored positions: the scores, which may run beside each other, then the choice. Only the
+    /// workgroups of the scores follow the positions, [`Self::groups`].
+    pub(super) fn packets(&self, positions: usize) -> io::Result<(Vec<Dispatch>, Dispatch)> {
         if self.rows == 0 {
             return Err(refused("a choice for no rows"));
         }
@@ -150,34 +195,28 @@ impl Choice {
             return Err(refused("a choice among too many positions"));
         }
         let [near, far] = self.lists;
-        Ok([
-            packet(
-                Program::NanoSparseScores,
-                groups,
-                vec![
-                    (0x00, self.index),
-                    (0x08, self.queries),
-                    (0x10, self.weights),
-                    (0x18, self.scores),
-                    (0x20, low_high(self.rows, self.stride)?),
-                    (0x28, pairs as u64 | (tile_magic(pairs) << 32)),
-                ],
-            )?,
-            packet(
-                Program::NanoSparseSelect,
-                self.rows,
-                vec![
-                    (0x00, self.scores),
-                    (0x08, self.visible),
-                    (0x10, near.lists),
-                    (0x18, far.lists),
-                    (0x20, near.counts),
-                    (0x28, far.counts),
-                    (0x30, self.fault),
-                    (0x38, self.stride as u64),
-                ],
-            )?,
-        ])
+        let units = PARTS.map(CacheBlock::units);
+        let entry = match self.seen {
+            SeatsSeen::OneSeat => 0,
+            SeatsSeen::SeatEach => ENTRY_BYTES,
+        };
+        let choice = packet(
+            Program::NanoSparseSelect,
+            self.rows,
+            vec![
+                (0x00, self.scores),
+                (0x08, self.visible),
+                (0x10, near.lists),
+                (0x18, far.lists),
+                (0x20, near.counts),
+                (0x28, far.counts),
+                (0x30, self.fault),
+                (0x38, low_high(self.stride, units[0] | (units[1] << 16))?),
+                (0x40, self.entries),
+                (0x48, entry as u64),
+            ],
+        )?;
+        Ok((self.scored(positions)?, choice))
     }
     /// The workgroups that score `positions` for `rows`.
     pub(super) const fn groups(rows: usize, positions: usize) -> usize {
@@ -190,7 +229,7 @@ impl Choice {
 pub(super) struct ListedAttention {
     /// Turned queries.
     pub(super) queries: u64,
-    /// The layer's keys and values on the card, 256 codes a position.
+    /// The layer's keys and values on the card in the first block of the pool, 256 codes a position.
     pub(super) home: (u64, u64),
     pub(super) listed: Listed,
     /// [`DOT_BYTES`] a row, which nothing reads behind the packets.
@@ -199,26 +238,26 @@ pub(super) struct ListedAttention {
     pub(super) rows: usize,
     /// The longest a list can be.
     pub(super) longest: usize,
-    /// Whether the runs of [`NANO_SUM_RUN`] positions are summed beside one another ([`Self::parts`]), each to a row of its
-    /// own in `to`, and joined in the first one behind that. Only a lone row can be, and it is done sooner so.
-    pub(super) apart: bool,
+    /// Where the runs of [`NANO_SUM_RUN`] positions are summed beside one another, [`Self::parts`] rows of sums a row, before
+    /// they are joined in `to`. A few rows are done sooner so. None where a wave walks all runs of its row.
+    pub(super) runs: Option<u64>,
 }
 
 impl ListedAttention {
-    /// The runs a lone row's sums take rows for.
+    /// The runs a row's sums take rows for.
     pub(super) const fn parts(longest: usize) -> usize {
         longest.div_ceil(NANO_SUM_RUN).next_power_of_two()
     }
     /// [`Self::packets`], each a stage, and the join of the runs where they lie apart.
-    pub(super) fn stages(&self) -> io::Result<Stages> {
-        let mut stages = Stages::from(self.packets()?.map(|packet| vec![packet]));
-        let parts = Self::parts(self.longest);
-        if self.apart && parts > 1 {
-            stages.push(vec![packet(
+    pub(super) fn stages(&self) -> io::Result<Vec<Dispatch>> {
+        let mut stages = Vec::from(self.packets()?);
+        if let Some(runs) = self.runs {
+            let parts = Self::parts(self.longest) as u64;
+            stages.push(packet(
                 Program::NanoSparseJoin,
-                HEADS,
-                vec![(0x00, self.to.values), (0x08, parts as u64)],
-            )?]);
+                self.rows * HEADS,
+                vec![(0x00, runs), (0x08, parts), (0x10, self.to.values)],
+            )?);
         }
         Ok(stages)
     }
@@ -230,13 +269,9 @@ impl ListedAttention {
         if !(1..=NANO_CHOSEN_POSITIONS).contains(&self.longest) {
             return Err(refused("a list of no or too many positions"));
         }
-        if self.apart && rows != 1 {
-            return Err(refused("the runs of several rows apart"));
-        }
-        let parts = if self.apart {
-            Self::parts(self.longest)
-        } else {
-            1
+        let (parts, sums) = match self.runs {
+            Some(runs) => (Self::parts(self.longest), runs),
+            None => (1, self.to.values),
         };
         let waves = self.longest.div_ceil(DOT_POSITIONS).next_power_of_two();
         Ok([
@@ -268,7 +303,7 @@ impl ListedAttention {
                     (0x08, listed.lists),
                     (0x10, listed.counts),
                     (0x18, dots),
-                    (0x20, self.to.values),
+                    (0x20, sums),
                     (
                         0x28,
                         low_high(listed.stride, parts.trailing_zeros() as usize)?,
@@ -359,6 +394,8 @@ impl LedPlanes {
         };
         let choice = Choice {
             index,
+            entries: self.0.entry(),
+            seen: SeatsSeen::OneSeat,
             queries,
             weights,
             scores: self.word(SCORES),
@@ -368,14 +405,15 @@ impl LedPlanes {
             fault,
             rows: count,
         };
-        let stages = choice.packets(positions)?.map(|packet| vec![packet]);
+        let (scores, choice) = choice.packets(positions)?;
         Ok((
-            stages.into(),
+            vec![scores, vec![choice]],
             listed_at(count) + count * NANO_CHOSEN_POSITIONS,
         ))
     }
     /// The attention of the first `rows` rows over one card's positions, and the words it leaves. No row has more than
-    /// `longest` of them. Without a choice a row sees the card's positions in order.
+    /// `longest` of them. Without a choice a row sees the card's positions of the seat in order, which the launch's input
+    /// starts with.
     pub(super) fn attention(
         &self,
         home: SparseHome,
@@ -401,9 +439,14 @@ impl LedPlanes {
             },
             rows,
             longest,
-            // The bits of a sum are the same either way.
-            apart: rows == 1,
+            // The bits of a sum are the same either way. The runs of a lone row lie behind one another in the results, and
+            // a wave of their join reads its columns of all of them before it writes those of the first.
+            runs: (rows == 1).then_some(past(self.0.results, 2 * HEADS)),
         };
-        Ok((attention.stages()?, attended_words(rows)))
+        let stages = attention.stages()?.into_iter();
+        Ok((
+            stages.map(|packet| vec![packet]).collect(),
+            attended_words(rows),
+        ))
     }
 }

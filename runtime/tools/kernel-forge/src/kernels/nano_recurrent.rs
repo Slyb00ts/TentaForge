@@ -5,13 +5,14 @@
 // =============================================================================
 
 //! Both programs keep their loads ahead of their arithmetic, which otherwise waits for memory on every row. The order
-//! of the arithmetic is the one of a row alone.
+//! of the arithmetic is the one of a row alone. What a seat keeps lies in its record, whose address the first word of the
+//! seat's entry has ([`super::nano_step`]).
 
 use super::nano_product::ops;
 use crate::asm::Source;
 
 /// `x / sqrt(energy + eps)` needs the sum of 128 squares, four of them a lane: the balanced tree over the 32 lanes.
-fn over_lanes(out: &mut Source, sum: u32, scratch: u32) {
+pub(super) fn over_lanes(out: &mut Source, sum: u32, scratch: u32) {
     for mask in [1, 2, 4, 8] {
         out.line(&format!(
             "v_add_f32_dpp v{sum}, v{sum}, v{sum} row_xmask:{mask} row_mask:0xf bank_mask:0xf"
@@ -30,13 +31,18 @@ pub fn mix() -> String {
         "nano_rows_mix_gfx1201_v1.s",
         "Nano's causal convolution of four taps with its SiLU over 128 channels of up to 32 rows a wave, and the unit norm of a query or a key.",
     );
-    out.comment("mixed, projected, history, taps");
-    out.comment("channels, rows, vectors with a norm, log2 of the slices of a vector");
+    out.comment("mixed, projected, the seat's entry, taps");
+    out.comment("channels, rows, vectors with a norm, log2 of the slices of a vector, where the history begins in the record");
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
 s_load_dwordx4 s[12:15], s[0:1], 0x20
+s_load_dword s42, s[0:1], 0x30
 s_waitcnt lgkmcnt(0)
+s_load_dwordx2 s[44:45], s[8:9], 0x0
+s_waitcnt lgkmcnt(0)
+s_add_u32 s8, s44, s42
+s_addc_u32 s9, s45, 0
 s_lshr_b32 s16, ttmp9, s15
 s_bfm_b32 s17, s15, 0
 s_and_b32 s17, ttmp9, s17
@@ -231,18 +237,23 @@ pub fn delta() -> String {
         "nano_delta_gfx1201_v1.s",
         "Nano GDP. One wave per local head and value, eight neighbours a group. The state row stays in registers across the entire pass, and the rows ahead load while one is stepped.",
     );
-    out.comment("mixed, rates, state, output, local heads, tokens");
+    out.comment("mixed, rates, the seat's entry, output, local heads, tokens, where the state begins in the record");
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
-s_load_dwordx2 s[12:13], s[0:1], 0x20
+s_load_dwordx4 s[12:15], s[0:1], 0x20
 v_lshrrev_b32 v1, 5, v0
 v_and_b32 v0, 31, v0
+s_waitcnt lgkmcnt(0)
+s_load_dwordx2 s[30:31], s[8:9], 0x0
+s_mov_b32 s32, s14
 v_readfirstlane_b32 s15, v1
 s_lshl_b32 s14, ttmp9, 3
 s_add_u32 s14, s14, s15
 s_lshr_b32 s15, s14, 6
 s_waitcnt lgkmcnt(0)
+s_add_u32 s8, s30, s32
+s_addc_u32 s9, s31, 0
 s_cmp_eq_u32 s13, 0
 s_cbranch_scc1 .Ldone
 s_cmp_ge_u32 s15, s12

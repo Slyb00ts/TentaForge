@@ -23,7 +23,7 @@
         v_add_nc_u32 v1, v1, v3
         v_mul_u32_u24 v2, 12288, v5
         v_add_nc_u32 v2, v2, v3
-        v_mov_b32 v4, 0
+        v_lshlrev_b32 v4, 2, v5
         v_mov_b32 v14, 0
         v_mov_b32 v15, 0
         s_mov_b64 s[48:49], s[10:11]

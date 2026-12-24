@@ -5,7 +5,7 @@
 // =============================================================================
 
 use super::*;
-use crate::kernels::nemochonk::host_tests::{made_quote, made_quote_without_units};
+use crate::kernels::nemochonk::host_tests::{made_exact_quote, made_quote};
 use tenta_core_types::encoding_code::PLAN_MXFP4;
 
 const R9700: u32 = crate::discovery::R9700_GFX_TARGET_VERSION;
@@ -41,13 +41,13 @@ pub(in crate::plugin) fn plan_with(more: &[Role]) -> Vec<Role> {
     [&pair, more].concat()
 }
 
-/// One seat of the model's window at most on the cards, and nothing else.
+/// Any seats of at most the model's window on the cards, and nothing else.
 #[test]
 fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
     type Change = fn(&mut Policy);
     let served: [Change; 5] = [
         |_| {},
-        |policy| policy.seats = 0,
+        |policy| policy.seats = 128,
         |policy| policy.selected_context = 1,
         |policy| policy.pool_kind = Policy::POOL_WHOLE,
         |policy| policy.weights_on_card_kind = Policy::WEIGHTS_AT_MOST,
@@ -58,7 +58,7 @@ fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
         admit_policy(&policy).unwrap();
     }
     let refused: [(Change, &str); 6] = [
-        (|policy| policy.seats = 2, "2 seats"),
+        (|policy| policy.seats = 0, "no seat"),
         (|policy| policy.selected_context = 0, "0 positions"),
         (
             |policy| policy.selected_context = WINDOW as u64 + 1,
@@ -171,21 +171,41 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     assert!(answers.iter().all(|it| it.reason == Role::REASON_HONOURED));
 }
 
-/// INT8 prompt activations are the plan's to ask. A load that has no products for them refuses the plan that requires
-/// them, and answers the one that prefers them with its own arithmetic.
+/// INT8 activations of a prompt and INT16 ones of a step are the plan's to ask. A load that has no products for them refuses
+/// the plan that requires them, and answers the one that prefers them with its own arithmetic.
 #[test]
-fn a_prompts_codes_are_taken_where_the_load_has_their_products() {
-    let codes = |ask: fn(u32, u32, [u64; 4]) -> Role, parameters| {
-        plan_with(&[ask(role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS, parameters)])
-    };
-    for ask in [required, preferred] {
-        let (_, answers) = resolve_plan(&codes(ask, [0; 4])).unwrap();
-        assert!(codes_a_prompt(&answers[2]));
+fn codes_are_taken_where_the_load_has_their_products() {
+    type Coded = fn(&Role) -> bool;
+    let (coded, exact) = (made_quote(4096), made_exact_quote(4096));
+    let kinds: [(u32, u32, Coded, &str); 2] = [
+        (
+            role::PROMPT_ACTIVATION,
+            PLAN_Q8_BLOCKS,
+            codes_a_prompt,
+            "INT8 prompt",
+        ),
+        (
+            role::DECODE_ACTIVATION,
+            PLAN_INT16,
+            codes_a_step,
+            "INT16 decode",
+        ),
+    ];
+    for ((id, encoding, taken, named), ask) in kinds
+        .into_iter()
+        .flat_map(|kind| [required, preferred].map(|ask| (kind, ask)))
+    {
+        let codes = |parameters| resolve_plan(&plan_with(&[ask(id, encoding, parameters)]));
+        let (_, answers) = codes([0; 4]).unwrap();
+        assert!(taken(&answers[2]));
         assert_eq!(answers[2].reason, Role::REASON_HONOURED);
-        assert_eq!(settled(answers.clone(), true).unwrap(), answers);
-        let other = settled(answers.clone(), false);
+        assert_eq!(settled(answers.clone(), &coded).unwrap(), answers);
+        let other = settled(answers.clone(), &exact);
         if answers[2].requirement == Role::REQUIRED {
-            assert!(other.unwrap_err().contains("requires INT8"));
+            let why = other.unwrap_err();
+            assert!(why.contains(&format!("requires {named}")), "{why}");
+            // a parameter the encoding does not have
+            assert!(codes([1, 0, 0, 0]).is_err());
             continue;
         }
         let other = other.unwrap();
@@ -194,11 +214,38 @@ fn a_prompts_codes_are_taken_where_the_load_has_their_products() {
             (other[2].encoding, other[2].parameters, other[2].reason),
             (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
         );
+        let (_, answers) = codes([1, 0, 0, 0]).unwrap();
+        assert!(!taken(&answers[2]));
     }
-    // a parameter the encoding does not have
-    assert!(resolve_plan(&codes(required, [1, 0, 0, 0])).is_err());
-    let (_, answers) = resolve_plan(&codes(preferred, [1, 0, 0, 0])).unwrap();
-    assert!(!codes_a_prompt(&answers[2]));
+}
+
+/// Under one byte budget the cards have to hold one whole window, and cut whole that of every seat.
+#[test]
+fn the_seats_of_a_budget_share_it() {
+    assert_eq!(
+        [true, false].map(|budget| counted(32, budget)),
+        [[32, 1], [32, 32]]
+    );
+}
+
+/// A seat whose values are no numbers answers with none, whatever it was asked, and never with a token.
+#[test]
+fn a_row_with_no_number_answers_no_token() {
+    let mut row = [0.; 4];
+    put(&mut RowAnswer::Row(&mut row), StepAnswer::NoNumber).unwrap();
+    assert!(row.iter().all(|word| word.is_nan()));
+    put_prompt(&mut RowAnswer::Row(&mut row), Some(&[1., 2., 3., 4.])).unwrap();
+    assert_eq!(row, [1., 2., 3., 4.]);
+    put_prompt(&mut RowAnswer::Row(&mut row), None).unwrap();
+    assert!(row.iter().all(|word| word.is_nan()));
+    assert!(put(&mut RowAnswer::Row(&mut row), StepAnswer::Row(vec![0.; 3])).is_err());
+    let mut pick = GreedyPickRepr::of_row(&[0., 1.]);
+    put(&mut RowAnswer::Pick(&mut pick), StepAnswer::NoNumber).unwrap();
+    assert_eq!(pick.token, GreedyPickRepr::NONE_TOKEN);
+    put_prompt(&mut RowAnswer::Pick(&mut pick), Some(&[0., 2., 1.])).unwrap();
+    assert_eq!(pick.token, 1);
+    put_prompt(&mut RowAnswer::Pick(&mut pick), None).unwrap();
+    assert_eq!(pick.token, GreedyPickRepr::NONE_TOKEN);
 }
 
 /// The capability names the types the engine has a program or a decoder for, and the profile's other types stay out.
@@ -239,7 +286,7 @@ fn a_seat_and_a_cards_room_are_counted_in_full() {
     let granule = DEVICE_ALLOCATION_GRANULE_BYTES;
     let held = NemochonkHolding {
         weights: 5,
-        seat: [granule, 1, granule + 1, 0, 0],
+        seats: [granule, 1, granule + 1],
         working: 7,
         tables: 9,
     };
@@ -295,7 +342,7 @@ fn a_longer_window_changes_nothing_but_the_seat() {
         Err(unanswered("no room"))
     });
     assert!(refusal.unwrap_err().to_string().contains("no room"));
-    let exact = made_quote_without_units(4096);
+    let exact = made_exact_quote(4096);
     assert!(
         !exact.arranged_as(&made_quote(4096)) && made_quote(256).arranged_as(&made_quote(4096))
     );

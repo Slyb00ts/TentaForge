@@ -11,7 +11,7 @@ use crate::kernels::nemochonk::device_tests::{ANSWERS, SEAT, digest, story};
 use std::time::Instant;
 use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
-    ArtifactRepr, ContentHashRepr, KvBlockBytesRepr, ModelShapeRepr, MutSliceRepr,
+    ArtifactRepr, BatchedStepRepr, ContentHashRepr, KvBlockBytesRepr, ModelShapeRepr, MutSliceRepr,
     PrecisionRoleRepr as Role, SliceRepr, StreamingWindowRepr, TensorCompositionRepr,
     TensorPlacementQueryRepr, TensorPlacementRepr, WorkingSetRepr, WorkspacePolicyRepr,
     admit_tensor_placement, precision_role,
@@ -24,8 +24,10 @@ use tenta_serving::{ManifestProducer, ServingRefusal};
 const FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
 /// The host's prompt word, which is no multiple of the engine's own block.
 const WORD: usize = 192;
-/// The byte budget each card is given for the seat.
+/// The byte budget each card is given for the seats.
 const BUDGET: u64 = 1 << 30;
+/// The seats of the workspace.
+const SEATS: usize = 3;
 
 type SealRefused = super::async_card_tests::SealRefused;
 
@@ -45,7 +47,7 @@ fn load(
         &snapshot,
         SEAT as u64,
         snapshot.shape.vocabulary * 4,
-        1,
+        SEATS as u32,
         WORD as u64,
         pair,
         |write| {
@@ -105,7 +107,7 @@ fn placements(
             &shape,
             &manifest,
             &metadata,
-            1,
+            SEATS as u64,
             window,
             plan,
             &mut answer,
@@ -120,7 +122,7 @@ fn placements(
     });
     block.admit(fp8, fp8, shape.layers).expect("a block");
     let ask = |ranks_asked: u32| {
-        let query = TensorPlacementQueryRepr::new(ranks_asked, (fp8, fp8), 1, window, 0);
+        let query = TensorPlacementQueryRepr::new(ranks_asked, (fp8, fp8), SEATS as u64, window, 0);
         let mut answer = vec![TensorPlacementRepr::UNWRITTEN; ranks_asked as usize];
         let mut written = 0;
         let out = MutSliceRepr {
@@ -146,8 +148,49 @@ fn placements(
     (block, cards, answer)
 }
 
-/// The bytes of both cards that KFD counts as free. Its count falls with each release, and the card's own counter up to
-/// two seconds later.
+/// One step of several seats, as `(slot, token, position)`.
+fn round(
+    host: &mut Host,
+    pair: &Resident,
+    rows: &[(u32, u32, u64)],
+    vocabulary: usize,
+) -> Result<Vec<Vec<f32>>, Status> {
+    let seat = host.seat(pair, 0);
+    let steps = rows.iter().map(|&(slot, token, position)| BatchedStepRepr {
+        struct_size: size_of::<BatchedStepRepr>(),
+        slot,
+        token,
+        position,
+    });
+    let steps = steps.collect::<Vec<_>>();
+    let mut answers = vec![vec![0.0_f32; vocabulary]; rows.len()];
+    let mut into = answers
+        .iter_mut()
+        .map(Vec::as_mut_slice)
+        .collect::<Vec<_>>();
+    let mut presence = vec![0_u8; rows.len()];
+    host.adapter
+        .step_rows(pair.executable, &seat, &steps, &mut into, &mut presence)
+        .map_err(|refusal| refusal.status())?;
+    Ok(answers)
+}
+
+/// Waits until KFD counts as many free bytes on both cards as `before`, five seconds at most, and answers its last count.
+/// The kernel takes a released buffer off the count at once and its pin, where the other card reached it, only when the
+/// buffer is gone.
+fn free_again(before: &[u64]) -> Vec<u64> {
+    let clock = Instant::now();
+    loop {
+        let now = free();
+        if now == before || clock.elapsed().as_secs() >= 5 {
+            eprintln!("diagnostic: free again after {:?}", clock.elapsed());
+            return now;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The bytes of both cards that KFD counts as free.
 fn free() -> Vec<u64> {
     crate::discovery::Device::present()
         .into_iter()
@@ -206,7 +249,11 @@ fn the_pair_answers_through_the_plugins_words() {
             panic!("a start that has to be refused: {named}");
         };
         assert!(detail.contains(named), "{named}: {detail}");
-        assert_eq!(free(), before, "{named}: a refused start holds memory");
+        assert_eq!(
+            free_again(&before),
+            before,
+            "{named}: a refused start holds memory"
+        );
     };
     refused(load(&mut host, &original, false, true), "one card");
     host.plan = None;
@@ -238,7 +285,8 @@ fn the_pair_answers_through_the_plugins_words() {
     assert_eq!(ledger.weights_on_card, ledger.weights);
     assert_eq!((ledger.weights_in_host, ledger.cache_in_host), (0, 0));
     assert!(ledger.cache > 0 && ledger.cache_on_card == ledger.cache);
-    // The sealed pair holds what it was priced at. The second card has a little less than the busier one's working set.
+    // The sealed pair holds what it was priced at. The host is told the busier card's working set for both. That is the
+    // first one, which has the streams of a block.
     let weights = ranks.iter().map(|rank| rank.weight_bytes).sum::<u64>();
     assert_eq!(ledger.weights, weights);
     for (stage, rank) in ranks.iter().enumerate() {
@@ -248,20 +296,18 @@ fn the_pair_answers_through_the_plugins_words() {
             .expect("a rank ledger");
         assert_eq!(local.weights, rank.weight_bytes);
         assert_eq!(local.weights_on_card, local.weights);
+        let (priced, slack) = (cards[stage].bytes, [16 << 20, 32 << 20][stage]);
+        eprintln!("diagnostic: card {stage}: {} of {priced}", local.working);
+        assert!(
+            (local.working..local.working + slack).contains(&priced),
+            "{priced} for {} on card {stage}",
+            local.working
+        );
     }
     assert!(host.adapter.get_stage_ledger(&seat, 2).is_err());
-    let working = cards.iter().map(|card| card.bytes).sum::<u64>();
-    assert!(
-        (ledger.working..ledger.working + (16 << 20)).contains(&working),
-        "{working} for {}",
-        ledger.working
-    );
-    let blocks = SEAT as u64 / block.block_positions * block.cache_layers;
-    let cache = ranks.iter().map(|rank| rank.cache_bytes_per_block * blocks);
-    let state = tenta_tensor_parallel::nemochonk::NanoGdpLayout::for_ranks(2).expect("two shares");
-    let state = state.iter().flat_map(|share| share.lengths());
-    let state = state.map(|bytes| (bytes as u64).next_multiple_of(4096));
-    assert_eq!(ledger.cache, cache.chain(state).sum::<u64>());
+    // What stands with no promise is the copies' records and the one of zeros. A promise adds a seat's own, and blocks.
+    let standing = ledger.cache;
+    assert!(standing <= 2 * BUDGET, "{standing} over the budget");
     // The adapter admitted the composition, and a host holds its grid to the one the placement answered.
     let composition = host.adapter.get_tensor_composition(&seat);
     let composition = composition.expect("a composition");
@@ -282,6 +328,15 @@ fn the_pair_answers_through_the_plugins_words() {
     // A host promises the window and a prompt's padding beside it when it warms the pool.
     let promise = host.adapter.reserve_seat(&seat, window + 256);
     assert_eq!(promise.expect("the window is promised").granted, 1);
+    let ledger = host.adapter.get_placement_ledger(&seat).expect("a ledger");
+    let blocks = SEAT as u64 / block.block_positions * block.cache_layers;
+    let cache = ranks.iter().map(|rank| rank.cache_bytes_per_block * blocks);
+    let least = cache.sum::<u64>();
+    assert!(
+        (standing + least..=2 * BUDGET).contains(&ledger.cache),
+        "{} behind a promise, {standing} before it",
+        ledger.cache
+    );
     for (length, known) in ANSWERS {
         let ids = story(length);
         for word in [WORD, SEAT] {
@@ -324,6 +379,43 @@ fn the_pair_answers_through_the_plugins_words() {
     host.step(&pair, 0, ids[0], next, vocabulary)
         .expect("the seat goes on");
 
+    // A round of the first and the last seat gives each the bits it gets alone. A round with one row that no seat can take
+    // is refused with no seat moved.
+    let last = SEATS as u32 - 1;
+    let lengths = [250, 131];
+    let write = |host: &mut Host| {
+        for (slot, length) in [0, last].into_iter().zip(lengths) {
+            host.fresh_seat(&pair, slot, window);
+            host.prompt(&pair, slot, &ids[..length], WORD, vocabulary)
+                .expect("a prompt");
+        }
+    };
+    let rows = |at: usize| {
+        let row = |slot: u32, length: usize| (slot, ids[length + at], (length + at) as u64);
+        [row(last, lengths[1]), row(0, lengths[0])]
+    };
+    write(&mut host);
+    let alone = (0..4)
+        .map(|at| {
+            rows(at).map(|(slot, token, position)| {
+                let row = host.step(&pair, slot, token, position, vocabulary);
+                digest(&row.expect("a step alone"))
+            })
+        })
+        .collect::<Vec<_>>();
+    write(&mut host);
+    for (at, alone) in alone.iter().enumerate() {
+        let [one, mut other] = rows(at);
+        other.2 += 1;
+        let refused = round(&mut host, &pair, &[one, other], vocabulary);
+        assert_eq!(refused.unwrap_err(), Status::INVALID);
+        let answer = round(&mut host, &pair, &rows(at), vocabulary).expect("a round");
+        assert_eq!(
+            answer.iter().map(|row| digest(row)).collect::<Vec<_>>(),
+            alone
+        );
+    }
+
     host.adapter
         .unload_region(pair.executable)
         .expect("the executable goes");
@@ -332,7 +424,7 @@ fn the_pair_answers_through_the_plugins_words() {
         .release_workspace(pair.workspace, &context)
         .and_then(|()| host.adapter.release_model(pair.model, &context))
         .expect("the workspace and the model go");
-    for (now, before) in free().into_iter().zip(before) {
+    for (now, before) in free_again(&before).into_iter().zip(before) {
         assert!(
             now + (64 << 20) >= before,
             "{now} of {before} bytes are back"

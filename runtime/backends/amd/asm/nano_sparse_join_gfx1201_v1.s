@@ -1,15 +1,25 @@
 // =============================================================================
 // File: nano_sparse_join_gfx1201_v1.s
-// Description: The runs of a lone Nano row's attention, added up in their order.
+// Description: The runs of each Nano row's attention, added up in their order.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj nano_sparse_join_gfx1201_v1.s
 // =============================================================================
 
         .text
         s_load_dwordx4 s[4:7], s[0:1], 0x0
+        s_load_dwordx2 s[8:9], s[0:1], 0x10
         v_and_b32 v0, 31, v0
-        s_mul_i32 s8, ttmp9, 1024
+        s_and_b32 s10, ttmp9, 15
+        s_lshr_b32 s11, ttmp9, 4
+        s_mul_i32 s10, s10, 1024
         v_lshlrev_b32 v1, 5, v0
-        v_add_nc_u32 v1, s8, v1
+        v_add_nc_u32 v1, s10, v1
+        s_mul_i32 s11, s11, 16384
+        s_wait_kmcnt 0x0
+        s_add_u32 s8, s8, s11
+        s_addc_u32 s9, s9, 0
+        s_mul_i32 s11, s11, s6
+        s_add_u32 s4, s4, s11
+        s_addc_u32 s5, s5, 0
         v_mov_b32 v4, 0
         v_mov_b32 v5, 0
         v_mov_b32 v6, 0
@@ -199,6 +209,6 @@
         v_add_f32 v10, v10, v142
         v_add_f32 v11, v11, v143
 .Ladded:
-        global_store_dwordx4 v1, v[4:7], s[4:5] offset:0
-        global_store_dwordx4 v1, v[8:11], s[4:5] offset:16
+        global_store_dwordx4 v1, v[4:7], s[8:9] offset:0
+        global_store_dwordx4 v1, v[8:11], s[8:9] offset:16
         s_endpgm

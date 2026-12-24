@@ -1444,6 +1444,7 @@ fn complete_chained_on(
                 (picks, elapsed)
             })
         }
+        ResidentEngine::Nano(pair) => pair.complete_chained(),
         _ => Err(io::Error::other(
             "a chained round on an engine that chains none",
         )),
@@ -1522,8 +1523,15 @@ impl LoadedModel {
         (self.defers_steps()
             || self.chains_on_the_group()
             || self.chains_gemma4()
-            || self.chains_dense_llama())
+            || self.chains_dense_llama()
+            || self.chains_nano())
             && self.images.is_none()
+    }
+
+    /// Whether this model is NemoChonk Nano's pair, whose one engine queues a step over both cards behind the ones under
+    /// way and picks its rows on the first card.
+    fn chains_nano(&self) -> bool {
+        matches!(&self.engine, ResidentEngine::Nano(pair) if pair.chains())
     }
 
     /// **Whether this model is the dense engine's Llama-family program whole on one card** (ABI 44 group 41): its
@@ -1534,12 +1542,12 @@ impl LoadedModel {
             && matches!(&self.engine, ResidentEngine::Dense(engine) if !engine.runs_gemma4())
     }
 
-    /// **Whether this model's chained steps may answer sampled picks** (ABI 70): Gemma 4's program, whose wave draws a
-    /// row on the card where the vocabulary is within the sampled pick program's reach (as its unchained step does,
-    /// `gemma4_answers`). The mixed engine and a tensor group chain greedy picks only.
+    /// **Whether this model's chained steps may answer sampled picks** (ABI 70): Gemma 4's program and NemoChonk Nano's
+    /// pair, whose wave draws a row on the card where the vocabulary is within the sampled pick program's reach (as its
+    /// unchained step does, `gemma4_answers`). The mixed engine and a tensor group chain greedy picks only.
     pub(crate) fn chains_sampled(&self) -> bool {
         self.chains_steps()
-            && self.chains_gemma4()
+            && (self.chains_gemma4() || self.chains_nano())
             && self.vocabulary <= crate::kernels::schedule::SAMPLED_PICK_MOST_ELEMENTS
     }
 
@@ -1715,6 +1723,7 @@ impl LoadedModel {
                     .collect();
                 engine.gemma4_chained_submit(&tokens, &streams, &sources, &draws)
             }
+            ResidentEngine::Nano(pair) => pair.chain(&tokens, &streams, &sources, draws),
             _ => {
                 return Err(AmdPluginRefusal::StepInFlight(
                     "this model's engine chains no greedy step",
@@ -1781,6 +1790,11 @@ impl LoadedModel {
                         let _ = card.bielik_complete_chained();
                     }
                 }
+                ResidentEngine::Nano(pair) => {
+                    while pair.chained_in_flight() > 0 {
+                        let _ = pair.complete_chained();
+                    }
+                }
                 _ => {}
             }
         }
@@ -1803,6 +1817,7 @@ impl LoadedModel {
                             done &=
                                 card.gemma4_chained_done(at)? && card.bielik_chained_done(at)?;
                         }
+                        ResidentEngine::Nano(pair) => done &= pair.chained_done(at)?,
                         _ => {}
                     }
                 }
@@ -1958,10 +1973,10 @@ impl LoadedModel {
                 }),
             _ => crate::kernels::precision::TokenInt8::NONE,
         };
-        report.coded_prompt = match &self.engine {
-            ResidentEngine::Nano(pair) => Some(pair.codes_prompt()),
-            _ => None,
-        };
+        if let ResidentEngine::Nano(pair) = &self.engine {
+            report.coded_prompt = Some(pair.codes_prompt());
+            report.coded_decode = Some(pair.codes_steps());
+        }
         report.drafter_split = matches!(
             self.stages.last(),
             Some(ResidentEngine::Mixed(engine)) if engine.drafts_split_only()
@@ -2190,7 +2205,7 @@ impl LoadedModel {
             ResidentEngine::Nano(pair) => {
                 let lone = request.decode_token().is_some();
                 let ran = pair.run(
-                    request.first_position,
+                    (index, request.first_position),
                     &request.tokens,
                     into.as_deref_mut(),
                     lone,
@@ -2320,10 +2335,19 @@ impl LoadedModel {
                 )?;
                 began.elapsed()
             }
+            ResidentEngine::Nano(pair) => {
+                let step = super::nano::NanoStep {
+                    seat,
+                    position,
+                    token,
+                };
+                let ran = pair.step(&[step], std::slice::from_mut(pick));
+                super::nano::fencing(&mut self.fenced, ran).map_err(io::Error::other)?
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "only the mixed engine and Gemma 4's program answer a pick on the card",
+                    "only the mixed engine, Gemma 4's program and NemoChonk Nano's answer a pick on the card",
                 ));
             }
         };
@@ -2347,7 +2371,7 @@ impl LoadedModel {
     /// (ADR-0063): the models of [`Self::picks_on_card`] and the in-process tensor group of a mixed
     /// engine, whose first card scans each picked row on the card ([`Self::tensor_step_pick`],
     /// `tensor_batch_answers` and `tensor_verify`: the split head's whole row, the one the row road
-    /// copies out). Prompt passes of a group still answer rows only.
+    /// copies out), and NemoChonk Nano's pair. Prompt passes of a group and of that pair still answer rows only.
     #[must_use]
     pub fn decode_picks_on_card(&self, streams: usize) -> bool {
         let whole = if self.spanned() {
@@ -2361,6 +2385,7 @@ impl LoadedModel {
         let gemma4 =
             whole && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
         gemma4
+            || matches!(self.engine, ResidentEngine::Nano(_))
             || whole
                 && matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.answers_picks_in(streams))
     }
@@ -2831,10 +2856,10 @@ impl LoadedModel {
                 }
                 Ok(None)
             }
-            // the one seat was cut at the load, so all it reports is always promised. A host asks for the padding of a
-            // prompt beside it, which this engine never writes, and a run past the seat is refused at its own word
-            // (`NanoResidentPair::admit`)
-            ResidentEngine::Nano(_) => Ok(None),
+            ResidentEngine::Nano(pair) => {
+                let promised = pair.reserve(seat.index(), positions);
+                return super::nano::fencing(&mut self.fenced, promised);
+            }
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),
             ResidentEngine::Mixed(engine) => engine.reserve_sequence(seat, positions),
         }
@@ -2999,10 +3024,10 @@ impl LoadedModel {
             let trimmed = match engine {
                 ResidentEngine::Mixed(engine) => engine.trim_shared_tail(land),
                 ResidentEngine::Dense(engine) => engine.trim_shared_tail(land),
+                ResidentEngine::Nano(pair) => pair.trim().map(|()| 0).map_err(io::Error::other),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => Ok(0),
+                | ResidentEngine::PostNorm(_) => Ok(0),
             };
             if let Err(error) = trimmed {
                 let queue_lost = engine
@@ -3058,9 +3083,8 @@ impl LoadedModel {
             match &mut self.engine {
                 // (cut to nothing, or left where it stands: `admit_truncation` refused the rest)
                 ResidentEngine::Nano(pair) if kept == 0 => {
-                    let held = pair.held_blocks();
-                    let emptied = super::nano::fencing(&mut self.fenced, pair.empty());
-                    emptied.map(|()| held).map_err(io::Error::other)
+                    let emptied = pair.empty(seat.index());
+                    super::nano::fencing(&mut self.fenced, emptied).map_err(io::Error::other)
                 }
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
@@ -3136,6 +3160,14 @@ impl LoadedModel {
     /// back) with the cards that did give put back.
     fn take_state_pages(&mut self, slot: u32) -> AmdPluginResult<StatePageTake> {
         let seat = self.seat_of(slot)?;
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            let short = super::nano::fencing(&mut self.fenced, pair.acquire(seat.index()))?;
+            return Ok(
+                short.map_or(StatePageTake::Taken, |bytes| StatePageTake::RecordDry {
+                    bytes,
+                }),
+            );
+        }
         let mut taken: Vec<usize> = Vec::new();
         let mut short = None;
         for (card, engine) in self.mixed_cards_mut().enumerate() {
@@ -3282,7 +3314,7 @@ impl LoadedModel {
         }
         self.admit_not_pending(slot)?;
         let blocks = match &self.engine {
-            ResidentEngine::Nano(pair) => pair.held_blocks(),
+            ResidentEngine::Nano(pair) => pair.held_blocks(seat.index()),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -3293,6 +3325,9 @@ impl LoadedModel {
             return Err(AmdPluginRefusal::SeatInUse(format!(
                 "slot {slot} still holds {blocks} blocks or folded positions; the host ends them first"
             )));
+        }
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            super::nano::fencing(&mut self.fenced, pair.retire(seat.index()))?;
         }
         for engine in self.mixed_cards_mut() {
             engine.release_state_page(seat);
@@ -3608,6 +3643,10 @@ impl LoadedModel {
                 parts.push(engine.seat_record_charges());
             }
         }
+        if let ResidentEngine::Nano(pair) = &self.engine {
+            let (spare, bytes) = pair.record_supply();
+            (free, cost) = (free.min(spare), bytes);
+        }
         if self.seat_cost_named.as_ref() != Some(&parts) {
             let named = parts
                 .iter()
@@ -3859,7 +3898,7 @@ impl LoadedModel {
     /// truncations are exact whatever this answers, because its shape rewinds.
     fn folded_positions(&self, seat: crate::kernels::chunk::Seat) -> u64 {
         match &self.engine {
-            ResidentEngine::Nano(pair) => pair.position(),
+            ResidentEngine::Nano(pair) => pair.position(seat.index()),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -3882,7 +3921,7 @@ impl LoadedModel {
         let seat = self.seat_of(slot)?;
         let pool = self.pool();
         let (held, per_block, parked_used, parked_limit, widest) = match &self.engine {
-            ResidentEngine::Nano(pair) => (pair.held_blocks() as u64, 0, 0, 0, 0),
+            ResidentEngine::Nano(pair) => (pair.held_blocks(seat.index()) as u64, 0, 0, 0, 0),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => (0, 0, 0, 0, 0),
@@ -4682,7 +4721,7 @@ impl LoadedModel {
         }
         // An engine that shares nothing: a seat is the last holder of every block it holds.
         let held = match &self.engine {
-            ResidentEngine::Nano(pair) => pair.held_blocks(),
+            ResidentEngine::Nano(pair) => pair.held_blocks(seat.index()),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -6311,7 +6350,11 @@ impl LoadedModel {
             match &mut self.engine {
                 ResidentEngine::Vision(_) => return Err(vision_refused("step word")),
                 ResidentEngine::PostNorm(_) => return Err(post_norm_refused("step word")),
-                ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("step word")),
+                ResidentEngine::Nano(pair) => {
+                    let steps = super::nano::NanoStep::of(steps, seats);
+                    let ran = super::nano::fencing(&mut self.fenced, pair.step(&steps, answers));
+                    (steps.len(), ran?)
+                }
                 ResidentEngine::Whisper(engine) => {
                     let elapsed = whisper_batch(engine, &self.written, steps, seats)?;
                     for (index, row) in rows_only(answers)?.iter_mut().enumerate() {
@@ -8042,7 +8085,7 @@ impl LoadedModel {
                     return Err(post_norm_refused("prompt words"));
                 }
                 ResidentEngine::Nano(pair) => {
-                    pair.admit(chunk.first, &chunk.tokens)?;
+                    pair.admit(seat.index(), chunk.first, &chunk.tokens)?;
                     Ok(())
                 }
                 ResidentEngine::Mixed(engine) => {
@@ -8113,6 +8156,7 @@ impl LoadedModel {
             match card {
                 ResidentEngine::Dense(engine) => engine.gemma4_drop_cut_of(seat),
                 ResidentEngine::Mixed(engine) => engine.drop_cut_of(seat),
+                ResidentEngine::Nano(pair) => pair.drop_stopped(seat),
                 _ => {}
             }
         }
@@ -8148,6 +8192,48 @@ impl LoadedModel {
         }
     }
 
+    /// The admitted chunks of NemoChonk Nano's seats as one call, which its engine packs into blocks and stops behind a
+    /// layer once the chunks' cut budget is over (ABI 80 and 82): the call then answers the ordinary `BUSY` of a cut pass,
+    /// no seat has moved, and the same chunks go on from there. A refusal before the first block moves nobody either, and
+    /// any later one ends the engine.
+    fn prefill_nano(
+        &mut self,
+        chunks: &[SeatPrefillChunk],
+        seats: &[usize],
+        rows: &mut [RowAnswer<'_>],
+    ) -> AmdPluginResult<usize> {
+        let ResidentEngine::Nano(pair) = &mut self.engine else {
+            return Err(super::nano::nano_refused("prompt pass"));
+        };
+        let runs = chunks.iter().zip(seats);
+        let runs = runs.map(|(chunk, &seat)| super::nano::NanoChunk {
+            seat,
+            first: chunk.first,
+            tokens: &chunk.tokens,
+            last: chunk.decides,
+        });
+        let runs = runs.collect::<Vec<_>>();
+        let budget = chunks.first().map_or(0, |chunk| chunk.cut_ms);
+        let cuts = budget > 0 && chunks.iter().all(|chunk| chunk.cut_ms == budget);
+        let left = cuts.then(|| std::time::Duration::from_millis(u64::from(budget)));
+        let ran = super::nano::fencing(&mut self.fenced, pair.prompt(&runs, left))?;
+        let (answered, elapsed) = ran.ok_or(AmdPluginRefusal::StepInFlight(
+            crate::kernels::gemma4::PROMPT_PASS_CUT,
+        ))?;
+        let asked = answered
+            .iter()
+            .zip(chunks)
+            .filter(|(_, chunk)| chunk.decides);
+        for (into, (row, _)) in rows.iter_mut().zip(asked) {
+            super::nano::put_prompt(into, row.as_deref())?;
+        }
+        for (chunk, seat) in chunks.iter().zip(seats) {
+            self.mark_written(*seat, Some(chunk.first + chunk.tokens.len() as u64));
+        }
+        apply_occupancy(&mut self.occupancy, seats, Some(elapsed));
+        Ok(rows.len())
+    }
+
     /// [`Self::prefill_answers`] past its admission: every chunk admitted by its engine, run.
     fn prefill_admitted(
         &mut self,
@@ -8155,6 +8241,9 @@ impl LoadedModel {
         seats: &[usize],
         rows: &mut [RowAnswer<'_>],
     ) -> AmdPluginResult<usize> {
+        if matches!(self.engine, ResidentEngine::Nano(_)) {
+            return self.prefill_nano(chunks, seats, rows);
+        }
         let deciding = chunks.iter().filter(|chunk| chunk.decides).count();
         // **A refusal before any group or chunk ran is the call's refusal; after one, `PARTIAL`**
         // (the ordinary `BUSY` contract, `plugin::error`): an ordinary `BUSY` of the first group or
@@ -8866,7 +8955,13 @@ impl LoadedModel {
             match &mut self.engine {
                 ResidentEngine::Vision(_) => return Err(vision_refused("step word")),
                 ResidentEngine::PostNorm(_) => return Err(post_norm_refused("step word")),
-                ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("step word")),
+                ResidentEngine::Nano(pair) => {
+                    let steps = super::nano::NanoStep::of(steps, seats);
+                    let rows = into.chunks_exact_mut(self.vocabulary);
+                    let mut rows = rows.map(RowAnswer::Row).collect::<Vec<_>>();
+                    let ran = super::nano::fencing(&mut self.fenced, pair.step(&steps, &mut rows));
+                    (steps.len(), ran?)
+                }
                 ResidentEngine::Whisper(engine) => {
                     let elapsed = whisper_batch(engine, &self.written, steps, seats)?;
                     for (index, row) in into.chunks_exact_mut(self.vocabulary).enumerate() {
@@ -16175,7 +16270,7 @@ mod tests {
 
     /// **A workspace NemoChonk Nano does not serve is refused as the load begins**, before its card is asked.
     #[test]
-    fn a_nano_load_begins_with_one_seat_of_its_window() {
+    fn a_nano_load_begins_with_the_seats_of_its_window() {
         let load = a_nano_load();
         let hash = |hash: &ContentHash| ContentHashRepr::of(hash).expect("a wire hash");
         let profile = &load.manifest.profile;
@@ -16204,8 +16299,14 @@ mod tests {
             )
             .map(drop)
         };
-        begin(&load.policy).expect("one seat of 64 positions");
-        for (seats, positions) in [(2, 64), (1, 1_048_577)] {
+        for seats in [1, 32] {
+            let policy = WorkspacePolicyRepr {
+                seats,
+                ..load.policy
+            };
+            begin(&policy).expect("seats of 64 positions");
+        }
+        for (seats, positions) in [(0, 64), (1, 1_048_577)] {
             let refusal = begin(&WorkspacePolicyRepr {
                 seats,
                 selected_context: positions,

@@ -1,49 +1,52 @@
 // =============================================================================
 // File: target.rs
-// Description: A loaded NemoChonk target with one seat: its upload, its bound matrices, its prompt blocks and its steps.
-// Example: let mut target = upload.finish()?; let logits = target.prompt_block(&tokens, true)?;
+// Description: A loaded NemoChonk target with its seats: its upload, its bound matrices, its prompt blocks and its steps.
+// Example: let mut target = upload.finish()?; let logits = target.prompt_block(seat, &tokens, true)?;
 // =============================================================================
 
-use super::block::{ExpertBank, UNIT_ROWS, UnitLayer};
-use super::decode::{LoneSteps, StepRoom};
+use super::block::{ExpertBank, UNIT_ROWS};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
-use super::matrix::lane_table;
+use super::matrix::{CodeWidth, lane_table};
 use super::plan::{
-    self, BlockBuffers, DECAYS, FAULT, HEAD_BANDS, HEAD_WORDS, HeadPlanes, ProductMatrix,
+    self, BlockBuffers, DECAYS, ENTRY_AT, FAULT, HEAD_BANDS, HEAD_WORDS, HeadPlanes, ProductMatrix,
     ProductPair, RECURRENT_MATRICES, RecurrentHome, Sheet, SparseHome, Stages, TILE_TOKENS,
 };
 use super::price::{
     CardPrice, DENSE_PAIR, Directory, EXPERT_BANKS, GAIN, MatrixShape, NemochonkQuote,
     PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, copy_end,
-    index_room, mapped_bytes, named, residual_vectors,
+    mapped_bytes, named, residual_vectors,
 };
+use super::prompt::{PromptCall, VocabularyRows};
+use super::round::{NextToken, Rounds, StepAnswer, StepAsk, StepRoom, StepSources, StepToken};
+use super::script::{Joint, LedPlaces};
+use super::seats::{CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
 use super::sparse::{
-    HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS,
-    listed_at,
+    HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
 };
+use super::step::embeds;
 use super::tables::CardTables;
 use super::{
     BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, malformed, other,
     refused,
 };
-use crate::kernels::program::Dispatch;
+use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, SubmittedPlan};
-use crate::memory::{ChargedAs, MemoryBuffer};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::memory::{ChargedAs, F32Part, MemoryBuffer, PoolLedger};
+use crate::submit::NativeContext;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
     COMPONENT_METADATA, MAX_CHUNK_BYTES, NEMOCHONK_EXPERTS, ResidentMetadataContext, chunk_hash,
     nemochonk_branches,
 };
-use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out, prompt_cuts};
-use tenta_tensor_parallel::nemochonk::{
-    NanoGdpLayout, NanoRankLayout, NanoUpload, target_sparse_row,
-};
-use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, slice_positions};
+use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out};
+use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, NanoUpload};
+use tenta_tensor_parallel::partition::slice_positions;
 
 /// Words of a block's rows one host thread sends to a card at a time.
 const SENT_WORDS: usize = TILE_TOKENS * STREAM_WORDS;
@@ -58,17 +61,15 @@ pub(super) struct PairCard {
     copies: Option<MemoryBuffer>,
     maps: BTreeMap<u32, MemoryBuffer>,
     input: MemoryBuffer,
-    hidden: MemoryBuffer,
     staged: MemoryBuffer,
     table: MemoryBuffer,
     /// The staged results after their copy, in host memory.
     pub(super) results: MemoryBuffer,
-    /// Keys and values, where the card owns positions of the seat.
-    sparse: Option<[MemoryBuffer; 2]>,
-    /// The index rows of all positions, on the last card.
-    index: Option<MemoryBuffer>,
-    /// The recurrent planes, state matrices and past rows of the card's heads, where it has any.
-    recurrence: Option<[MemoryBuffer; 3]>,
+    /// What holds nothing between two layers of a block or two steps, for all of them: see [`Room`]. The other card writes
+    /// there too.
+    scratch: Joint,
+    /// The planes of the blocks the host leads in it.
+    led: LedPlaces,
     pub(super) runner: DispatchRunner,
 }
 
@@ -85,6 +86,7 @@ fn priced(
 }
 
 impl PairCard {
+    /// Waits for a plan, on the lane it was submitted to if it has one.
     /// The prompt and decode paths share a queue. Poll both so a prompt
     /// does not immediately sleep on an event left by a previous step.
     /// The normal wait still checks retirement, handles faults and drains
@@ -93,10 +95,11 @@ impl PairCard {
         &mut self,
         ticket: &SubmittedPlan,
         plan: &[Dispatch],
+        lane: Option<usize>,
     ) -> io::Result<()> {
         let start = std::time::Instant::now();
         let observed = loop {
-            match self.runner.deferred_done(ticket) {
+            match self.plan_done(ticket, lane) {
                 Ok(true) => break Ok(()),
                 Err(error) => break Err(error),
                 Ok(false) if start.elapsed() >= std::time::Duration::from_millis(50) => {
@@ -105,20 +108,35 @@ impl PairCard {
                 Ok(false) => std::hint::spin_loop(),
             }
         };
-        let waited = self.runner.wait_deferred(ticket, plan);
+        let waited = match lane {
+            Some(lane) => self.runner.wait_chained(ticket, plan, lane).map(|_| ()),
+            None => self.runner.wait_deferred(ticket, plan).map(|_| ()),
+        };
         waited.and(observed)
     }
 
-    /// The seat's buffers are charged as `seat` says, which is the pool's word where the caller has their grant.
+    /// Whether a plan has run, without waiting for it.
+    pub(super) fn plan_done(
+        &self,
+        ticket: &SubmittedPlan,
+        lane: Option<usize>,
+    ) -> io::Result<bool> {
+        match lane {
+            Some(lane) => self.runner.chained_done(ticket, lane),
+            None => self.runner.deferred_done(ticket),
+        }
+    }
+
     fn open(
-        runner: DispatchRunner,
+        mut runner: DispatchRunner,
+        peer: Option<&NativeContext>,
         price: &CardPrice,
         results: u64,
-        seat: ChargedAs,
     ) -> io::Result<Self> {
+        // A step may start behind the one that runs.
+        runner.open_chain_lane()?;
         let device = |bytes: u64| priced(bytes, |n| runner.allocate_device(n));
         let weights = |bytes: u64| Ok::<_, io::Error>(device(bytes)?.held_as(ChargedAs::Weights));
-        let held = |bytes: u64, held| Ok::<_, io::Error>(device(bytes)?.held_as(held));
         let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(other)?;
         let mut maps = BTreeMap::new();
         for (&code, &bytes) in &price.maps {
@@ -130,28 +148,12 @@ impl PairCard {
             map.write(0, &lanes)?;
             maps.insert(code, map);
         }
-        let mut input = device(price.input)?;
-        // A row that sees no more than it attends to reads the card's positions in order.
-        let positions = (0..NANO_CHOSEN_POSITIONS as u32).flat_map(u32::to_le_bytes);
-        input.write(0, &positions.collect::<Vec<_>>())?;
         let mut results = priced(results, |n| runner.allocate(n))?;
         results.write_u32_volatile(FAULT * 4, 0)?;
-        let [keys, values, index] = price.sparse;
-        let sparse = match [keys, values] {
-            [0, 0] => None,
-            [keys, values] => Some([held(keys, seat)?, held(values, seat)?]),
-        };
-        let mut recurrence = match price.recurrence {
-            [0, 0, 0] => None,
-            [planes, states, history] => Some([
-                held(planes, ChargedAs::Fixed)?,
-                held(states, seat)?,
-                held(history, seat)?,
-            ]),
-        };
-        if let Some([planes, ..]) = &mut recurrence {
-            planes.write_f32(HeadPlanes::of(&price.heads).ones * 4, &[1.; 256])?;
-        }
+        let mut scratch = Joint::of(device(price.scratch)?, peer)?;
+        let led = LedPlaces::over(scratch.buffer.va(), &price.heads);
+        // Every user of the scratch has its heads' planes in front, and the ones there are nobody's to write.
+        scratch.buffer.write_f32(0, &[1.; plan::ONES])?;
         Ok(Self {
             heads: price.heads.clone(),
             readout: price.readout.clone(),
@@ -160,23 +162,40 @@ impl PairCard {
                 .then(|| weights(price.copies))
                 .transpose()?,
             maps,
-            input,
-            hidden: device(price.hidden)?,
+            input: device(price.input)?,
             staged: device(price.staged)?,
             table: device(price.table)?,
             results,
-            sparse,
-            index: (index > 0).then(|| held(index, seat)).transpose()?,
-            recurrence,
+            scratch,
+            led,
             runner,
         })
     }
     fn buffers(&self) -> BlockBuffers {
         BlockBuffers {
             input: self.input.va(),
-            hidden: self.hidden.va(),
+            hidden: self.led.hidden,
             results: self.staged.va(),
         }
+    }
+    /// Where the scratch starts.
+    pub(super) fn scratch(&self) -> u64 {
+        self.scratch.buffer.va()
+    }
+    /// Writes words at an address of the scratch, which no packet in flight reads.
+    pub(super) fn write_scratch(&mut self, address: u64, words: &[f32]) -> io::Result<()> {
+        let offset = self.scratch.offset(address)?;
+        self.scratch.buffer.write_f32(offset, words)
+    }
+    /// The next `words` from such an address on in parts, for several threads to write.
+    pub(super) fn scratch_parts(
+        &mut self,
+        address: u64,
+        words: usize,
+        part: usize,
+    ) -> io::Result<Vec<F32Part<'_>>> {
+        let offset = self.scratch.offset(address)?;
+        self.scratch.buffer.f32_parts_mut(offset, words, part)
     }
     fn sheet(&self) -> Sheet {
         Sheet::at(self.table.va())
@@ -192,7 +211,8 @@ impl PairCard {
     /// Writes words of the activations, `word` words behind their start. The card is idle.
     fn note(&mut self, word: usize, words: impl Iterator<Item = u32>) -> io::Result<()> {
         let bytes = words.flat_map(u32::to_le_bytes).collect::<Vec<_>>();
-        self.hidden.write(word * 4, &bytes)
+        let offset = self.scratch.offset(plan::past(self.led.hidden, word))?;
+        self.scratch.buffer.write(offset, &bytes)
     }
     /// Puts the tile records of the next launches in place. The card is idle.
     fn record(&mut self, sheet: &Sheet) -> io::Result<()> {
@@ -214,38 +234,34 @@ impl PairCard {
         }
         plan::landed(stages, self.results.va(), self.staged.va(), words)
     }
-    /// Stores the keys and the values of consecutive rows from `local`. No packet in flight reads them.
-    pub(super) fn store_run(&mut self, local: usize, codes: &[[u8; 640]]) -> io::Result<()> {
-        let Some([keys, values]) = &mut self.sparse else {
-            return Err(refused("a position on no card"));
+    /// Names the seat of the next launches: its entry, and the card's own positions of it in their order. The card is idle.
+    fn seated(&mut self, entry: [u64; 2], ordered: &[u32]) -> io::Result<()> {
+        let bytes = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>()
         };
-        keys.write(local * 256, &part_of(codes, 0..256))?;
-        values.write(local * 256, &part_of(codes, 256..512))
-    }
-    /// Stores the index codes of consecutive positions from the index row `row`. No packet in flight reads them.
-    pub(super) fn index_run(&mut self, row: usize, codes: &[[u8; 640]]) -> io::Result<()> {
-        let index = self.index.as_mut();
-        index
-            .ok_or_else(|| refused("index codes for a card without the index"))?
-            .write(row * NANO_INDEX_COLUMNS, &part_of(codes, 512..640))
+        let entry = entry.into_iter().flat_map(u64::to_le_bytes);
+        self.input.write(ENTRY_AT, &entry.collect::<Vec<_>>())?;
+        // A row that sees no more than it attends to reads them in this order.
+        let first = ordered.first().copied().unwrap_or(0);
+        let mut list = ordered[..ordered.len().min(NANO_CHOSEN_POSITIONS)].to_vec();
+        list.resize(NANO_CHOSEN_POSITIONS, first);
+        self.input.write(0, &bytes(&list))
     }
     /// Writes each row's exponents of the card's heads. A launch that reads no rate may run.
     fn write_exponents(&mut self, exponents: &[[f32; DECAYS]]) -> io::Result<()> {
         let rates = HeadPlanes::of(&self.heads).rates;
-        let Some([planes, ..]) = &mut self.recurrence else {
+        if self.heads.is_empty() {
             return Err(refused("exponents for a card without heads"));
-        };
+        }
         for (row, exponents) in exponents.iter().enumerate() {
-            planes.write_f32(rates.row(row) * 4, &exponents[self.heads.clone()])?;
+            let to = plan::past(self.led.heads, rates.row(row));
+            self.write_scratch(to, &exponents[self.heads.clone()])?;
         }
         Ok(())
     }
-}
-
-/// The same codes of every row, one row behind the other.
-fn part_of(codes: &[[u8; 640]], run: Range<usize>) -> Vec<u8> {
-    let rows = codes.iter().flat_map(|row| &row[run.clone()]);
-    rows.copied().collect()
 }
 
 /// A copied range of the first card's arena, and where a card keeps it.
@@ -323,6 +339,7 @@ struct Arenas {
     /// The planes of the blocks on the matrix units, where they are priced.
     room: Option<UnitRoom>,
     steps: StepRoom,
+    seats: SeatRoom,
     fault: Fault,
 }
 
@@ -366,12 +383,11 @@ pub(crate) struct NemochonkUpload {
     receiver: NanoUpload<'static, Arenas, Writer>,
     fault: Fault,
     directory: Directory,
-    positions: usize,
 }
 
 impl NemochonkUpload {
     /// Allocates what `quote` names over `cards`, a runner for each card it was asked for, and takes the metadata.
-    /// Each card's seat buffers are charged as `seats` says of it.
+    /// What the seats take later is drawn from each card's account in `budgets`, where it has one.
     ///
     /// # Errors
     ///
@@ -382,7 +398,7 @@ impl NemochonkUpload {
         address: &ContentHash,
         metadata: &[u8],
         quote: NemochonkQuote,
-        seats: &[ChargedAs],
+        budgets: &[Option<PoolLedger>],
     ) -> io::Result<Self> {
         let ids = cards.iter().map(|card| card.context().gpu_id());
         if cards.is_empty() || ids.collect::<BTreeSet<_>>().len() != cards.len() {
@@ -392,9 +408,10 @@ impl NemochonkUpload {
             directory,
             arena,
             price,
-            positions,
+            room: shape,
         } = quote;
-        if [cards.len(), seats.len()] != [price.cards.len(); 2] {
+        let positions = shape.window;
+        if [cards.len(), budgets.len()] != [price.cards.len(); 2] {
             return Err(refused("one card a rank of the price"));
         }
         let fault = Fault::default();
@@ -426,28 +443,36 @@ impl NemochonkUpload {
                     ),
                 )
             })?;
-            let cards = cards
-                .into_iter()
-                .zip(price.cards.iter().zip(seats))
-                .map(|(runner, (card, &seat))| PairCard::open(runner, card, price.results, seat))
-                .collect::<io::Result<Vec<_>>>()?;
+            let contexts = cards
+                .iter()
+                .map(|card| card.context().clone())
+                .collect::<Vec<_>>();
+            let cards = cards.into_iter().zip(&price.cards).enumerate();
+            let cards = cards.map(|(rank, (runner, card))| {
+                let peer = (contexts.len() == PAIR_CARDS).then(|| &contexts[1 - rank]);
+                PairCard::open(runner, peer, card, price.results)
+            });
+            let cards = cards.collect::<io::Result<Vec<_>>>()?;
             let room = match cards.as_slice() {
                 [first, second] if price.units() => Some(UnitRoom::open(
-                    [&first.runner, &second.runner],
+                    [first, second],
                     [first.heads.clone(), second.heads.clone()],
                     positions,
                 )?),
                 _ => None,
             };
             let runners = cards.iter().map(|card| &card.runner).collect::<Vec<_>>();
-            let host = cards.iter().map(|card| card.results.va()).collect();
             let heads = cards.iter().map(|card| card.heads.clone()).collect();
-            let steps = StepRoom::open(&runners, host, heads, positions)?;
+            let steps = StepRoom::open(&cards, heads, positions, price.coded())?;
+            let stepping = cards.iter().filter(|card| !card.heads.is_empty()).count();
+            let records = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
+            let seats = SeatRoom::open(&runners, shape, &records, budgets)?;
             Ok(Arenas {
                 cards,
                 twins,
                 room,
                 steps,
+                seats,
                 fault: Arc::clone(&fault),
             })
         };
@@ -470,7 +495,6 @@ impl NemochonkUpload {
             receiver: receiver.into_payload().map_err(malformed)?,
             fault,
             directory,
-            positions,
         })
     }
 
@@ -503,9 +527,10 @@ impl NemochonkUpload {
             twins,
             room,
             mut steps,
+            seats,
             ..
         } = arenas;
-        let mut grid = Grid { cards };
+        let mut grid = PairCards { cards };
         let vectors = grid.vectors(&layout, &self.directory)?;
         let decays = grid.decays(&layout, &self.directory, &vectors)?;
         let binder = Binder {
@@ -514,7 +539,7 @@ impl NemochonkUpload {
             directory: &self.directory,
             twins: &twins,
             vectors: &vectors,
-            positions: self.positions,
+            seats: &seats,
         };
         let layers = binder.layers(decays)?;
         let heads = grid.cards.iter().map(|card| card.heads.clone());
@@ -528,21 +553,32 @@ impl NemochonkUpload {
         let output = binder.matrix(name, rows, columns)?;
         let readout = binder.readout()?;
         let embedding = binder.embedding()?;
-        let steps = LoneSteps::of(steps, &layers, &tables, &readout)?;
+        let bound = StepSources {
+            layers: &layers,
+            tables: &tables,
+            embedding: &embedding,
+            readout: &readout,
+        };
+        let steps = Rounds::of(steps, &bound)?;
         Ok(NemochonkTarget {
             grid,
             units,
+            width: CodeWidth::Int8,
             tiled: self.directory.tiled()?,
             layers,
             tables,
+            coded: steps.most(true) > 1,
             steps,
+            under: VecDeque::new(),
             vectors,
             embedding,
             output,
+            readout,
             space: RowSpace::default(),
             retained: Retained::default(),
-            positions: self.positions,
-            position: 0,
+            held: vec![Held::default(); seats.shape().seats],
+            seats,
+            stopped: None,
             failed: false,
         })
     }
@@ -580,32 +616,27 @@ pub(super) fn vector<'a>(
 /// A recurrent layer: the part of each card that steps some of its heads, the first card's output and its decays.
 pub(super) struct RecurrentLayer {
     pub(super) homes: Vec<RecurrentHome>,
+    /// The strengths' projections of each card's heads, all on the first card.
+    pub(super) betas: Vec<Vec<ProductMatrix>>,
     pub(super) output: ProductMatrix,
     pub(super) decays: Decays,
 }
 
 pub(super) struct SparseLayer {
-    pub(super) id: usize,
+    /// Its number among the sparse layers.
+    pub(super) ordinal: usize,
     /// Query, key, value and index over the residual row.
     pub(super) inputs: [ProductMatrix; 4],
     pub(super) output: ProductMatrix,
     pub(super) norm: IndexNorm,
-    /// The layer's keys and values on each card.
-    pub(super) homes: Vec<Option<SparseHome>>,
+    /// The layer's keys and values on each card, in the first block of the pool.
+    pub(super) homes: Vec<SparseHome>,
     /// The index's query over the row this norm leaves, and the weights of its heads over the residual row.
     pub(super) asking: QueryNorm,
     pub(super) asked: ProductMatrix,
     pub(super) weights: ProductMatrix,
-    /// The layer's codes in the index on the last card, and their first row among those of all layers.
+    /// The layer's codes of the index in that block, on the last card.
     pub(super) index: u64,
-    pub(super) index_row: usize,
-}
-
-impl SparseLayer {
-    /// The card that keeps the key and the value of a position in a seat of `window`, and their row there.
-    pub(super) fn place(&self, position: usize, window: usize) -> io::Result<(usize, usize)> {
-        target_sparse_row(self.id, position, window, self.homes.len()).map_err(other)
-    }
 }
 
 pub(super) struct ExpertLayer {
@@ -617,6 +648,8 @@ pub(super) struct ExpertLayer {
     /// Each card's own matrices of the shared pair.
     pub(super) shared: Vec<ProductPair>,
     pub(super) experts: Vec<ProductPair>,
+    /// The experts of each card of a pair.
+    pub(super) banks: Vec<ExpertBank>,
 }
 
 pub(super) enum TokenMixer {
@@ -640,6 +673,8 @@ pub(super) struct EmbeddingRows {
     pub(super) address: u64,
     pub(super) stride: usize,
     pub(super) decoder: StoredRowDecoder,
+    /// The program that computes them on the card, for a type that has one.
+    pub(super) program: Option<Program>,
 }
 
 /// What the layers are bound from, once the weights lie on their cards.
@@ -649,7 +684,7 @@ struct Binder<'a> {
     directory: &'a Directory,
     twins: &'a [Vec<Twin>],
     vectors: &'a [Vectors],
-    positions: usize,
+    seats: &'a SeatRoom,
 }
 
 impl Binder<'_> {
@@ -842,14 +877,10 @@ impl Binder<'_> {
     /// The part of a recurrent layer that belongs to one card's heads.
     fn home(&self, id: usize, rank: usize, gdp: &NanoGdpLayout) -> io::Result<RecurrentHome> {
         let card = self.card(rank)?;
-        let [planes, states, history] = card
-            .recurrence
-            .as_ref()
-            .ok_or_else(|| refused("no recurrent state on a card with heads"))?;
-        let [state, past] = gdp.ranges(id).map_err(other)?;
-        if state.end > states.size() || past.end > history.size() {
-            return Err(refused("a recurrent layer past its state"));
+        if card.heads.is_empty() {
+            return Err(refused("a recurrent layer on a card without heads"));
         }
+        let [state, past] = RecordShape::of(gdp).layer(gdp, id)?;
         let heads = card.heads.clone();
         let mut inputs: [Vec<ProductMatrix>; 5] = Default::default();
         let shapes = RECURRENT_MATRICES.into_iter().zip(HEAD_BANDS);
@@ -863,9 +894,9 @@ impl Binder<'_> {
         let gain = self.single(rank, id, GAIN, std::iter::once(0..GAIN.1).collect())?;
         Ok(RecurrentHome {
             inputs,
-            planes: planes.va(),
-            history: history.va() + past.start as u64,
-            state: states.va() + state.start as u64,
+            planes: card.led.heads,
+            history: past.start,
+            state: state.start,
             conv: self.single(rank, id, TAPS, plan::channel_runs(&heads))?,
             gain: plan::past(gain, heads.start * HEAD_WORDS),
             heads,
@@ -879,9 +910,20 @@ impl Binder<'_> {
     ) -> io::Result<RecurrentLayer> {
         let homes = gdp.iter().enumerate();
         let homes = homes.map(|(rank, gdp)| self.home(id, rank, gdp));
+        let homes = homes.collect::<io::Result<Vec<_>>>()?;
+        let (key, rows, columns) = RECURRENT_MATRICES[3];
+        let name = named(id, &format!("{key}.weight"));
+        let (bands, width) = HEAD_BANDS[3];
+        let betas = homes.iter().map(|home| {
+            let runs = plan::head_runs(bands, width, &home.heads).into_iter();
+            let runs = runs.map(|run| self.matrix_on(0, &name, (rows, columns), run));
+            runs.collect::<io::Result<Vec<_>>>()
+        });
+        let betas = betas.collect::<io::Result<_>>()?;
         let [.., (key, rows, columns)] = RECURRENT_MATRICES;
         Ok(RecurrentLayer {
-            homes: homes.collect::<io::Result<_>>()?,
+            homes,
+            betas,
             output: self.matrix(&named(id, &format!("{key}.weight")), rows, columns)?,
             decays,
         })
@@ -902,20 +944,16 @@ impl Binder<'_> {
             .ok_or_else(|| refused("a target without its schedule"))?
             .attention_layers(id);
         let ranks = self.cards.len();
-        let whole = self.positions.next_multiple_of(GRID_BLOCK_POSITIONS);
-        let homes = self.cards.iter().enumerate().map(|(rank, card)| {
-            // The planes pack a card's rows of all sparse layers, as `target_sparse_row` counts them.
-            let room = slice_positions(whole, rank, ranks);
-            card.sparse.as_ref().map(|[keys, values]| SparseHome {
-                keys: keys.va() + (ordinal * room * 256) as u64,
-                values: values.va() + (ordinal * room * 256) as u64,
-            })
+        let homes = (0..ranks).map(|rank| {
+            let (shape, blocks) = (CacheBlock::of(rank, ranks), self.seats.blocks(rank));
+            SparseHome {
+                keys: blocks + shape.keys(ordinal) as u64,
+                values: blocks + shape.values(ordinal) as u64,
+            }
         });
-        let index_row = ordinal * index_room(self.positions);
-        let codes = self.cards.last().and_then(|card| card.index.as_ref());
-        let codes = codes.ok_or_else(|| refused("a target without its index"))?;
+        let last = CacheBlock::of(ranks - 1, ranks).index(ordinal) as u64;
         Ok(SparseLayer {
-            id,
+            ordinal,
             inputs: [query, key, value, index],
             output,
             norm,
@@ -923,19 +961,22 @@ impl Binder<'_> {
             asking,
             asked,
             weights,
-            index: codes.va() + (index_row * NANO_INDEX_COLUMNS) as u64,
-            index_row,
+            index: self.seats.blocks(ranks - 1) + last,
         })
     }
     fn routed(&self, id: usize) -> io::Result<ExpertLayer> {
         let [router, narrow, widen] = self.of_layer(id, &ROUTED_MATRICES)?;
+        let experts = self.experts(id)?;
+        let pair = (0..self.cards.len()).filter(|_| self.cards.len() == PAIR_CARDS);
+        let banks = pair.map(|rank| ExpertBank::of(rank, &experts));
         Ok(ExpertLayer {
+            banks: banks.collect::<io::Result<_>>()?,
             inputs: [router, narrow],
             widen,
             bias: vector(self.vectors, id, "exp_probs_b.bias", NEMOCHONK_EXPERTS)?.to_vec(),
             gain: vector(self.vectors, id, "ffn_routed_norm.weight", LATENT_WORDS)?.to_vec(),
             shared: self.shared(id)?,
-            experts: self.experts(id)?,
+            experts,
         })
     }
     /// Every layer. `decays` holds those of the recurrent layers in order.
@@ -997,35 +1038,17 @@ impl Binder<'_> {
         layers: &[TargetLayer],
         tables: &CardTables,
     ) -> io::Result<Units> {
-        let mut units = Vec::with_capacity(layers.len());
-        for (id, layer) in layers.iter().enumerate() {
-            let (mut betas, mut decays) = (Vec::new(), None);
-            if let TokenMixer::Recurrent(_) = &layer.attention {
+        let decays = layers.iter().enumerate().map(|(id, layer)| {
+            let decays = || {
                 let name = named(id, "ssm_alpha.weight");
-                let shape = (DECAYS, STREAM_WORDS);
-                decays = Some(self.matrix_on(0, &name, shape, 0..DECAYS)?);
-                let (key, rows, columns) = RECURRENT_MATRICES[3];
-                let name = named(id, &format!("{key}.weight"));
-                let (bands, width) = HEAD_BANDS[3];
-                for card in self.cards {
-                    let runs = plan::head_runs(bands, width, &card.heads).into_iter();
-                    let runs = runs.map(|run| self.matrix_on(0, &name, (rows, columns), run));
-                    betas.push(runs.collect::<io::Result<Vec<_>>>()?);
-                }
-            }
-            let mut banks = Vec::new();
-            if let Forward::Routed(layer) = &layer.forward {
-                for rank in 0..PAIR_CARDS {
-                    banks.push(ExpertBank::of(rank, &layer.experts)?);
-                }
-            }
-            units.push(UnitLayer {
-                betas,
-                decays,
-                banks,
-            });
-        }
-        Units::of(room, units, (layers, tables))
+                self.matrix_on(0, &name, (DECAYS, STREAM_WORDS), 0..DECAYS)
+            };
+            matches!(layer.attention, TokenMixer::Recurrent(_))
+                .then(decays)
+                .transpose()
+        });
+        let decays = decays.collect::<io::Result<Vec<_>>>()?;
+        Units::of(room, decays, (layers, tables))
     }
     fn embedding(&self) -> io::Result<EmbeddingRows> {
         let name = "token_embd.weight";
@@ -1038,6 +1061,7 @@ impl Binder<'_> {
             address: self.card(0)?.arena.va() + local,
             stride: usize::try_from(stored.geometry.stride).map_err(other)?,
             decoder: decoder(name, stored)?,
+            program: embeds(stored.geometry.ggml_type),
         })
     }
 }
@@ -1109,11 +1133,11 @@ fn retained_rows_stay_inside_the_plan_after_a_short_cut() {
 }
 
 /// The cards, in rank order. No launch is in flight between two calls.
-struct Grid {
+pub(super) struct PairCards {
     cards: Vec<PairCard>,
 }
 
-impl Grid {
+impl PairCards {
     fn first(&mut self) -> io::Result<&mut PairCard> {
         self.cards
             .first_mut()
@@ -1122,7 +1146,7 @@ impl Grid {
 
     /// One submission a card, all in flight together, then one wait for all of them. Every submission is waited
     /// for, also behind an error, so the cards are idle when this returns.
-    fn launch(&mut self, plans: &[(usize, Vec<Dispatch>)]) -> io::Result<()> {
+    pub(super) fn launch(&mut self, plans: &[(usize, Vec<Dispatch>)]) -> io::Result<()> {
         self.launch_beside(plans, |_| Ok(()))
     }
 
@@ -1151,7 +1175,7 @@ impl Grid {
             outcome = work(&mut self.cards);
         }
         for (rank, ticket, plan) in pending {
-            let waited = self.cards[rank].finish_plan(&ticket, plan);
+            let waited = self.cards[rank].finish_plan(&ticket, plan, None);
             outcome = outcome.and(waited);
         }
         outcome
@@ -1202,6 +1226,14 @@ impl Grid {
         self.numbers(team, words)
     }
 
+    pub(super) fn cards(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub(super) fn cards_mut(&mut self) -> &mut [PairCard] {
+        &mut self.cards
+    }
+
     /// The words the first card's last launch left in host memory, all of them numbers.
     fn numbers(&mut self, team: &Team, words: usize) -> io::Result<&[f32]> {
         let rows: &[f32] = self.first()?.results.f32_window_mut(0, words)?;
@@ -1230,16 +1262,47 @@ impl Grid {
             return Err(refused("a product over rows of another width"));
         }
         let rows = x.len() / columns;
-        let card = self.first()?;
-        card.write_rows(0, x)?;
-        let mut sheet = card.sheet();
-        let (stage, used) = plan::product_stage(rows, card.buffers(), matrices, &mut sheet)?;
-        let mut rest = self.alone(team, &sheet, vec![stage], used)?;
+        let used = self.multiply(matrices, rows, x)?;
+        let mut rest = self.numbers(team, used)?;
         Ok(matrices.map(|matrix| {
             let (own, tail) = rest.split_at(rows * matrix.rows);
             rest = tail;
             own
         }))
+    }
+
+    /// Leaves the products of `rows` rows in the first card's host memory, and answers their words.
+    fn multiply(
+        &mut self,
+        matrices: &[ProductMatrix],
+        rows: usize,
+        x: &[f32],
+    ) -> io::Result<usize> {
+        let card = self.first()?;
+        card.write_rows(0, x)?;
+        let mut sheet = card.sheet();
+        let (stage, used) = plan::product_stage(rows, card.buffers(), matrices, &mut sheet)?;
+        let plan = card.landed(Some(&sheet), vec![stage], used)?;
+        self.launch(&[(0, plan)])?;
+        Ok(used)
+    }
+
+    /// The vocabulary rows of hidden rows, none for one that holds a value that is no number.
+    pub(super) fn read_out(
+        &mut self,
+        output: ProductMatrix,
+        hidden: &[f32],
+    ) -> io::Result<VocabularyRows> {
+        if hidden.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.multiply(&[output], hidden.len() / STREAM_WORDS, hidden)?;
+        let words = hidden.len() / STREAM_WORDS * NANO.vocabulary;
+        let rows: &[f32] = self.first()?.results.f32_window_mut(0, words)?;
+        let rows = rows.as_chunks::<{ NANO.vocabulary }>().0.iter();
+        Ok(rows
+            .map(|row| host::finite(row).then(|| row.to_vec()))
+            .collect())
     }
 
     /// Writes the same rows to the start of the rows of the first `count` cards, which are idle. The threads of the
@@ -1276,10 +1339,8 @@ impl Grid {
             left.push((home.heads.start * HEAD_WORDS, width, words));
         }
         let normed = HeadPlanes::of(&first.heads).normed;
-        let Some([planes, ..]) = &mut first.recurrence else {
-            return Err(refused("no recurrent state on the first card"));
-        };
-        let parts = planes.f32_parts_mut(normed.first * 4, rows * normed.stride, normed.stride)?;
+        let to = plan::past(first.led.heads, normed.first);
+        let parts = first.scratch_parts(to, rows * normed.stride, normed.stride)?;
         hand_out(team, parts.into_iter(), |row, mut part| {
             left.iter().try_for_each(|&(place, width, words)| {
                 part.write(place, words.get(row * width..(row + 1) * width)?)
@@ -1345,16 +1406,6 @@ impl Grid {
         self.numbers(team, words)
     }
 
-    /// Stores the coded positions of a block from position `first` of a seat of `window`.
-    fn keep(
-        &mut self,
-        layer: &SparseLayer,
-        (first, window): (usize, usize),
-        codes: &[[u8; 640]],
-    ) -> io::Result<()> {
-        store(&mut self.cards, layer, (first, window), codes)
-    }
-
     /// The positions each row of a block from position `first` attends to, on the last card, which has the index. Its own
     /// lists stay among its activations. The first card's go there from the host.
     fn choose(
@@ -1387,8 +1438,8 @@ impl Grid {
         };
         let [seen, shares, sought] = LedPlanes::asked(0);
         far.note(seen, (0..rows).map(|row| (first + row + 1) as u32))?;
-        far.hidden.write_f32(shares * 4, &weights)?;
-        far.hidden.write_f32(sought * 4, &queries)?;
+        far.write_scratch(plan::past(far.led.hidden, shares), &weights)?;
+        far.write_scratch(plan::past(far.led.hidden, sought), &queries)?;
         let at_once = LedPlanes::chosen_at_once(first + rows);
         for start in (0..rows).step_by(at_once) {
             let run = start..(start + at_once).min(rows);
@@ -1401,27 +1452,27 @@ impl Grid {
             )?;
             let plan = far.landed(None, stages, words)?;
             let ticket = far.runner.submit_deferred(&plan)?;
-            far.finish_plan(&ticket, &plan)?;
+            far.finish_plan(&ticket, &plan, None)?;
             if far.results.read_u32_volatile(FAULT * 4)? != 0 {
                 return Err(refused("the index scores a position with no number"));
             }
             let [lists, counts] = LedPlanes::lists(run.start);
             let words: &[f32] = far.results.f32_window_mut(0, words)?;
-            near.hidden.write_f32(counts * 4, &words[..run.len()])?;
-            near.hidden
-                .write_f32(lists * 4, &words[listed_at(run.len())..])?;
+            let to = [counts, lists].map(|word| plan::past(near.led.hidden, word));
+            near.write_scratch(to[0], &words[..run.len()])?;
+            near.write_scratch(to[1], &words[listed_at(run.len())..])?;
         }
         Ok(())
     }
 
-    /// The sparse attention of one layer over a block that starts at position `first` of a seat of `positions`. All
+    /// The sparse attention of one layer over a block that starts at position `first` of the seat `own`. All
     /// its positions are stored before the first row reads, and each row's own count keeps the later ones out of its
     /// sight.
     fn sparse(
         &mut self,
         team: &Team,
         layer: &SparseLayer,
-        (first, positions): (usize, usize),
+        (seats, (own, first)): (&mut SeatRoom, (usize, usize)),
         retained: &mut Retained,
         x: &[f32],
     ) -> io::Result<&[f32]> {
@@ -1443,7 +1494,7 @@ impl Grid {
         })
         .and_then(|rows| rows.into_iter().collect::<Option<Vec<_>>>())
         .ok_or_else(|| refused("a cache row is no number"))?;
-        self.keep(layer, (first, positions), &stored)?;
+        seats.store(layer.ordinal, (own, first), &stored)?;
         let chosen = first + rows > NANO_CHOSEN_POSITIONS;
         if chosen {
             self.choose(team, layer, first, x)?;
@@ -1452,9 +1503,9 @@ impl Grid {
         let mut plans = Vec::with_capacity(ranks);
         for (rank, card) in self.cards.iter_mut().enumerate() {
             let longest = slice_positions(first + rows, rank, ranks).min(NANO_CHOSEN_POSITIONS);
-            let Some(home) = layer.homes[rank].filter(|_| longest > 0) else {
+            if longest == 0 {
                 continue;
-            };
+            }
             card.write_rows(0, queries)?;
             if !chosen {
                 let [_, counts] = LedPlanes::lists(0);
@@ -1462,7 +1513,7 @@ impl Grid {
                 card.note(counts, (0..rows).map(own))?;
             }
             let (stages, words) =
-                LedPlanes(card.buffers()).attention(home, rows, longest, chosen)?;
+                LedPlanes(card.buffers()).attention(layer.homes[rank], rows, longest, chosen)?;
             plans.push((rank, card.landed(None, stages, words)?));
             used[rank] = words;
         }
@@ -1618,34 +1669,6 @@ impl Grid {
     }
 }
 
-/// Stores the coded rows of a block from position `first` of a seat of `window` on their cards, runs of them at a time. No
-/// packet in flight reads them.
-pub(super) fn store(
-    cards: &mut [PairCard],
-    layer: &SparseLayer,
-    (first, window): (usize, usize),
-    codes: &[[u8; 640]],
-) -> io::Result<()> {
-    let astray = || refused("a position on no card");
-    let mut row = 0;
-    while row < codes.len() {
-        let (rank, local) = layer.place(first + row, window)?;
-        let mut end = row + 1;
-        while end < codes.len() && layer.place(first + end, window)? == (rank, local + end - row) {
-            end += 1;
-        }
-        cards
-            .get_mut(rank)
-            .ok_or_else(astray)?
-            .store_run(local, &codes[row..end])?;
-        row = end;
-    }
-    cards
-        .last_mut()
-        .ok_or_else(astray)?
-        .index_run(layer.index_row + first, codes)
-}
-
 /// The address and the bytes of a whole tensor of the first card.
 fn first_range(
     layout: &NanoRankLayout,
@@ -1662,7 +1685,12 @@ fn first_range(
 
 impl EmbeddingRows {
     /// The embeddings of a block's tokens, `[rows, 3072]`.
-    fn rows(&self, team: &Team, grid: &mut Grid, tokens: &[u32]) -> io::Result<Vec<f32>> {
+    pub(super) fn rows(
+        &self,
+        team: &Team,
+        grid: &mut PairCards,
+        tokens: &[u32],
+    ) -> io::Result<Vec<f32>> {
         let ranges = tokens
             .iter()
             .map(|&token| {
@@ -1684,11 +1712,12 @@ impl EmbeddingRows {
 
 /// The operators of one block, over the cards and the host rows its layers keep.
 struct Hands<'a> {
-    grid: &'a mut Grid,
+    grid: &'a mut PairCards,
     retained: &'a mut Retained,
     team: &'a Team,
     layers: &'a [TargetLayer],
-    /// The block's first position, and the seat's window.
+    seats: &'a mut SeatRoom,
+    /// The seat, and the block's first position.
     seat: (usize, usize),
 }
 
@@ -1697,8 +1726,8 @@ impl RowOperators<io::Error> for Hands<'_> {
         match self.layers.get(layer).map(|layer| &layer.attention) {
             Some(TokenMixer::Recurrent(layer)) => self.grid.recurrent(self.team, layer, x),
             Some(TokenMixer::Sparse(layer)) => {
-                self.grid
-                    .sparse(self.team, layer, self.seat, self.retained, x)
+                let seat = (&mut *self.seats, self.seat);
+                self.grid.sparse(self.team, layer, seat, self.retained, x)
             }
             None => Err(refused("an attention of no layer")),
         }
@@ -1720,54 +1749,72 @@ impl RowOperators<io::Error> for Hands<'_> {
     }
 }
 
-/// A loaded target with one seat.
+/// The next token of a seat, and what is asked of its row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepAsked {
+    pub(crate) seat: usize,
+    pub(crate) token: StepToken,
+    pub(crate) ask: StepAsk,
+}
+
+/// A step whose answers nobody has taken yet: the seat of each row, and its place in the round where one runs for it.
+#[derive(Debug)]
+struct Under {
+    rows: Vec<(usize, Option<usize>)>,
+}
+
+/// What a seat holds.
+#[derive(Clone, Copy, Debug, Default)]
+struct Held {
+    /// Its tokens.
+    position: usize,
+    /// Whether one of them left a value that is no number. Then nothing more is run for it.
+    ended: bool,
+}
+
+/// A loaded target with its seats.
 pub(crate) struct NemochonkTarget {
-    grid: Grid,
+    pub(super) grid: PairCards,
     /// The prompt blocks on the integer matrix unit, where the plan asked for them. Without them a prompt runs the exact
     /// products in the blocks the host leads.
-    units: Option<Units>,
+    pub(super) units: Option<Units>,
+    /// The codes the blocks on them read.
+    pub(super) width: CodeWidth,
     /// Whether every type has a tile program. Without them an exact prompt goes token by token.
-    tiled: bool,
-    layers: Vec<TargetLayer>,
+    pub(super) tiled: bool,
+    pub(super) layers: Vec<TargetLayer>,
     /// What the cards read of the layers beside their matrices.
-    tables: CardTables,
-    /// The one-token steps over those layers.
-    steps: LoneSteps,
+    pub(super) tables: CardTables,
+    /// The steps over those layers, and whether they read codes.
+    steps: Rounds,
+    coded: bool,
+    /// The steps under way, the oldest first.
+    under: VecDeque<Under>,
     vectors: Vec<Vectors>,
-    embedding: EmbeddingRows,
-    output: ProductMatrix,
+    pub(super) embedding: EmbeddingRows,
+    pub(super) output: ProductMatrix,
+    /// Each card's rows of the output matrix in a step.
+    readout: Vec<ProductMatrix>,
     /// The host rows of a block, kept for their pages.
     space: RowSpace,
     retained: Retained,
-    /// The seat's window, and the tokens it holds.
-    positions: usize,
-    position: usize,
-    failed: bool,
+    held: Vec<Held>,
+    pub(super) seats: SeatRoom,
+    /// The prompt call that stopped behind a layer.
+    pub(super) stopped: Option<PromptCall>,
+    pub(super) failed: bool,
 }
 
 impl NemochonkTarget {
-    /// The tokens the seat holds.
-    pub(crate) fn position(&self) -> usize {
-        self.position
+    /// The tokens a seat holds.
+    pub(crate) fn position(&self, seat: usize) -> usize {
+        self.held.get(seat).map_or(0, |held| held.position)
     }
 
-    /// The most tokens it may hold.
-    pub(crate) fn window(&self) -> usize {
-        self.positions
-    }
-
-    /// What each card holds of the seat: its keys and values, its index rows, then its state matrices and past rows.
-    pub(crate) fn seats(&self) -> impl Iterator<Item = [&[MemoryBuffer]; 3]> {
-        self.grid.cards.iter().map(|card| {
-            [
-                card.sparse.as_ref().map_or(&[][..], |rows| rows),
-                card.index.as_slice(),
-                // The first of the three is written over by every block.
-                card.recurrence
-                    .as_ref()
-                    .map_or(&[][..], |[_, kept @ ..]| kept),
-            ]
-        })
+    /// How many seats there are, and the most tokens one may hold.
+    pub(crate) fn shape(&self) -> (usize, usize) {
+        let SeatRoomShape { seats, window, .. } = self.seats.shape();
+        (seats, window)
     }
 
     /// Whether an earlier pass broke off. Its layers stand at different positions, so nothing here answers any more.
@@ -1775,26 +1822,19 @@ impl NemochonkTarget {
         self.failed
     }
 
-    /// Consumes consecutive prompt tokens in blocks of up to 256 rows that end at multiples of 256, or of 1,024 on the
-    /// matrix units. The answer is the last token's vocabulary row where `last` asks for it. The seat's bits do not depend on how a prompt is
-    /// cut between calls.
-    ///
-    /// # Errors
-    ///
-    /// No tokens, more than the seat has room for, or a token outside the vocabulary: refused before anything is
-    /// submitted, and the seat goes on. Any later error leaves the layers at different positions, so the target
-    /// answers nothing afterwards and has to be loaded again.
-    pub(crate) fn prompt_block(
-        &mut self,
-        tokens: &[u32],
-        last: bool,
-    ) -> io::Result<Option<Vec<f32>>> {
-        self.prompt_blocks_of(tokens, last, self.most_rows())
-    }
-
     /// Whether a prompt runs on the integer matrix unit.
     pub(crate) fn codes_prompt(&self) -> bool {
         self.units.is_some()
+    }
+
+    /// Whether steps run on INT16 activations.
+    pub(crate) fn codes_steps(&self) -> bool {
+        self.coded
+    }
+
+    /// Whether a step may go behind one that is under way: its embeddings are read on the card, by the pick before it.
+    pub(crate) fn chains(&self) -> bool {
+        self.embedding.program.is_some()
     }
 
     /// The most rows of one block.
@@ -1802,72 +1842,208 @@ impl NemochonkTarget {
         self.units.as_ref().map_or(BLOCK_ROWS, |_| UNIT_ROWS)
     }
 
-    /// [`Self::prompt_block`] in blocks of at most `most` rows, which a test cuts smaller.
-    pub(super) fn prompt_blocks_of(
-        &mut self,
-        tokens: &[u32],
-        last: bool,
-        most: usize,
-    ) -> io::Result<Option<Vec<f32>>> {
-        self.admit(tokens)?;
-        let start = self.position;
-        let end = start + tokens.len();
-        let cuts = Some(most)
-            .filter(|&most| most <= self.most_rows())
-            .and_then(|most| prompt_cuts(start..end, most))
-            .ok_or_else(|| refused("a block of no or too many rows"))?;
-        if self.units.is_none() && !self.tiled {
-            let mut logits = None;
-            for &token in tokens {
-                logits = Some(self.decode(token)?);
-            }
-            return Ok(logits.filter(|_| last));
-        }
-        if self.units.is_none() {
-            self.retained.reserve(tokens.len().min(most))?;
-        }
-        // A worker can unwind after a state write. Only a completed pass may reopen the seat.
-        self.failed = true;
-        let team = Team::lease();
-        let mut logits = None;
-        for cut in cuts {
-            let wanted = last && cut.end == end;
-            logits = self.block(&team, &tokens[cut.start - start..cut.end - start], wanted)?;
-            self.position = cut.end;
-        }
-        drop(team);
-        self.failed = false;
-        Ok(logits)
+    /// The most seats one step takes. More of them go one step after another.
+    pub(crate) fn most_seats(&self) -> usize {
+        self.steps.most(self.coded)
     }
 
-    /// Consumes one token, usually the one picked from the last row, and answers its vocabulary row. The row and the seat
-    /// have the bits a [`Self::prompt_block`] of that token gives them, so prompts and steps may follow each other in any
-    /// order.
+    /// Consumes the next token of each of several different seats, usually the one picked from its last row, and answers what
+    /// is asked of their rows. A row and its seat have the bits they get alone. A row that met a value that is no number has
+    /// no answer, and neither has any later one of its seat ([`Self::ended`]). The other seats go on.
     ///
     /// # Errors
     ///
-    /// As [`Self::prompt_block`]: a full seat or a token outside the vocabulary is refused before anything is submitted,
-    /// and any later error ends the target.
-    pub(crate) fn decode(&mut self, token: u32) -> io::Result<Vec<f32>> {
-        self.admit(&[token])?;
-        // As for a block: only a completed step may reopen the seat.
-        self.failed = true;
-        let seat = (self.position, self.positions);
-        let cards = &mut self.grid.cards;
-        let logits = self
-            .steps
-            .run(cards, &self.layers, &self.embedding, token, seat)?;
-        self.position += 1;
-        self.failed = false;
-        Ok(logits)
+    /// As [`Self::prompt`]: no rows, a seat named twice, a full seat, a pool without a block for one, a token outside the
+    /// vocabulary or a step that is under way is refused before anything is submitted and moves no seat. Any later error
+    /// ends the target.
+    pub(crate) fn step(&mut self, rows: &[StepAsked]) -> io::Result<Vec<StepAnswer>> {
+        if !self.under.is_empty() {
+            return Err(refused("a step beside one that is under way"));
+        }
+        self.admit_step(rows)?;
+        if rows.len() <= self.most_seats() {
+            self.launch(rows)?;
+            return self.finish().map(|(answers, _)| answers);
+        }
+        // Admitted as one step, so only a lost target ends it between two rounds.
+        let mut answers = Vec::with_capacity(rows.len());
+        for rows in rows.chunks(self.most_seats()) {
+            self.launch(rows)?;
+            answers.extend(self.finish()?.0);
+        }
+        Ok(answers)
     }
 
-    /// Refuses what the seat cannot take, before anything is submitted.
-    fn admit(&self, tokens: &[u32]) -> io::Result<()> {
-        self.admit_at(self.position, tokens)
+    /// Starts a step behind the ones under way, for [`Self::finish`] to answer. A row may go on from the pick of a row of the
+    /// step before it. The seats have moved when this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`]. More rows than one round takes and a step too many are refused too.
+    pub(crate) fn start(&mut self, rows: &[StepAsked]) -> io::Result<()> {
+        self.admit_step(rows)?;
+        self.launch(rows)
     }
 
-    /// Refuses tokens the seat could not take if it held `position` of them. It changes nothing.
+    /// Whether a step may start behind those under way.
+    pub(crate) fn takes_another(&self) -> bool {
+        self.steps.takes_another() && self.chains()
+    }
+
+    /// The steps under way.
+    pub(crate) fn under_way(&self) -> usize {
+        self.under.len()
+    }
+
+    /// Whether the cards have run the `count` oldest steps under way.
+    pub(crate) fn done(&self, count: usize) -> io::Result<bool> {
+        self.steps.done(&self.grid.cards, count)
+    }
+
+    /// Waits until no step is on the cards. The answers stay for [`Self::finish`].
+    pub(super) fn settle(&mut self) {
+        self.steps.settle(&mut self.grid.cards);
+    }
+
+    /// Waits for the oldest step under way, and answers what it was asked and how long the cards had it.
+    ///
+    /// # Errors
+    ///
+    /// No step, or a card's failure, which ends the target.
+    pub(crate) fn finish(&mut self) -> io::Result<(Vec<StepAnswer>, Duration)> {
+        let under = self.under.pop_front();
+        let under = under.ok_or_else(|| refused("no step is under way"))?;
+        // As for a prompt: only a completed step may reopen its seats.
+        let lost = std::mem::replace(&mut self.failed, true);
+        let runs = under.rows.iter().any(|(_, row)| row.is_some());
+        let (mut landed, took) = if runs {
+            self.steps.finish(&mut self.grid.cards)?
+        } else {
+            Default::default()
+        };
+        self.failed = lost;
+        let answers = under.rows.into_iter().map(|(seat, row)| {
+            let held = &mut self.held[seat];
+            let answer = row.and_then(|row| landed.get_mut(row));
+            let answer = answer.filter(|_| !held.ended);
+            let answer = answer.map_or(StepAnswer::NoNumber, |answer| {
+                std::mem::replace(answer, StepAnswer::NoNumber)
+            });
+            held.ended |= matches!(answer, StepAnswer::NoNumber);
+            answer
+        });
+        Ok((answers.collect(), took))
+    }
+
+    /// Refuses a step that one of its seats cannot take, and gives each the record and the block it needs.
+    fn admit_step(&mut self, rows: &[StepAsked]) -> io::Result<()> {
+        if rows.is_empty() {
+            return Err(refused("a step for no seat"));
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let token = match row.token {
+                StepToken::Given(token) => token,
+                StepToken::Picked(_) => 0,
+            };
+            self.admit(row.seat, &[token])?;
+            if rows[..i].iter().any(|before| before.seat == row.seat) {
+                return Err(refused("a step names one seat twice"));
+            }
+        }
+        for row in rows {
+            self.hold(row.seat, self.held[row.seat].position + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Puts an admitted step on the cards.
+    fn launch(&mut self, rows: &[StepAsked]) -> io::Result<()> {
+        // A pick is named by its row in the step before, and taken from its place in the round.
+        let before = self.under.back().map(|under| under.rows.as_slice());
+        let mut steps = Vec::with_capacity(rows.len());
+        let mut under = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Held { position, ended } = self.held[row.seat];
+            // A seat that ended has nothing to run, nor has one whose pick was none.
+            let token = match row.token {
+                StepToken::Given(_) => Some(row.token),
+                StepToken::Picked(source) => {
+                    let source = before.and_then(|rows| rows.get(source));
+                    let source = source.ok_or_else(|| refused("a pick of no step under way"))?;
+                    source.1.map(StepToken::Picked)
+                }
+            };
+            let token = token.filter(|_| !ended);
+            under.push((row.seat, token.map(|_| steps.len())));
+            steps.extend(token.map(|token| NextToken {
+                seat: row.seat,
+                position,
+                token,
+                ask: row.ask,
+            }));
+        }
+        if steps.len() > self.most_seats() || !(self.under.is_empty() || self.takes_another()) {
+            return Err(refused("a step of too many rows, or one too many"));
+        }
+        rows.iter().for_each(|row| self.lapse(row.seat));
+        let lost = std::mem::replace(&mut self.failed, true);
+        let empty = steps.iter().filter(|row| row.position == 0);
+        let copies = empty.map(|row| self.seats.started(row.seat));
+        let copies = copies.collect::<io::Result<Vec<_>>>()?;
+        self.grid.copy(&copies)?;
+        if !steps.is_empty() {
+            self.started(&steps, self.coded)?;
+        }
+        rows.iter()
+            .for_each(|row| self.held[row.seat].position += 1);
+        self.under.push_back(Under { rows: under });
+        self.failed = lost;
+        Ok(())
+    }
+
+    /// Starts one round of rows whose seats have the record and the block for them, and moves no seat.
+    fn started(&mut self, rows: &[NextToken], coded: bool) -> io::Result<()> {
+        if self.embedding.program.is_none() {
+            let given = rows.iter().map(|row| match row.token {
+                StepToken::Given(token) => Ok(token),
+                StepToken::Picked(_) => Err(refused("a pick for embeddings the host makes")),
+            });
+            let tokens = given.collect::<io::Result<Vec<_>>>()?;
+            let embeddings = self
+                .embedding
+                .rows(&Team::lease(), &mut self.grid, &tokens)?;
+            self.steps.embed(self.grid.first()?, &embeddings)?;
+        }
+        let bound = StepSources {
+            layers: &self.layers,
+            tables: &self.tables,
+            embedding: &self.embedding,
+            readout: &self.readout,
+        };
+        self.steps
+            .start(&mut self.grid.cards, &bound, &self.seats, rows, coded)
+    }
+
+    /// Runs one round as [`Self::started`] and answers it.
+    pub(super) fn stepped(
+        &mut self,
+        rows: &[NextToken],
+        coded: bool,
+    ) -> io::Result<Vec<StepAnswer>> {
+        self.started(rows, coded)?;
+        self.steps
+            .finish(&mut self.grid.cards)
+            .map(|(answers, _)| answers)
+    }
+
+    /// Refuses what a seat cannot take, before anything is submitted.
+    pub(super) fn admit(&self, seat: usize, tokens: &[u32]) -> io::Result<()> {
+        let held = self.held.get(seat);
+        let held = held.ok_or_else(|| refused("a seat the target does not have"))?;
+        self.admit_at(held.position, tokens)
+    }
+
+    /// Refuses tokens a seat could not take if it held `position` of them. It changes nothing.
     ///
     /// # Errors
     ///
@@ -1876,11 +2052,11 @@ impl NemochonkTarget {
         if self.failed {
             return Err(refused("the target failed and has to be loaded again"));
         }
-        if tokens.is_empty() || tokens.len() > self.positions.saturating_sub(position) {
+        let (_, window) = self.shape();
+        if tokens.is_empty() || tokens.len() > window.saturating_sub(position) {
             return Err(refused(&format!(
-                "{} tokens behind {position} of a seat of {}",
+                "{} tokens behind {position} of a seat of {window}",
                 tokens.len(),
-                self.positions
             )));
         }
         if tokens
@@ -1892,28 +2068,30 @@ impl NemochonkTarget {
         Ok(())
     }
 
-    /// One block at the seat's position.
-    fn block(&mut self, team: &Team, tokens: &[u32], last: bool) -> io::Result<Option<Vec<f32>>> {
+    /// One block of the exact products, which the host leads, at a position of a seat.
+    pub(super) fn block(
+        &mut self,
+        team: &Team,
+        seat: (usize, usize),
+        tokens: &[u32],
+        last: bool,
+    ) -> io::Result<Option<Vec<f32>>> {
         let embeddings = self.embedding.rows(team, &mut self.grid, tokens)?;
-        if let Some(units) = &mut self.units {
-            let seat = (self.position, self.positions);
-            let cards = &mut self.grid.cards;
-            let layers = (self.layers.as_slice(), &self.tables);
-            let hidden = units.run(cards, team, layers, seat, &embeddings)?;
-            if !last {
-                return Ok(None);
-            }
-            let [logits] = self.grid.project(team, &[self.output], &hidden)?;
-            return Ok(Some(logits.to_vec()));
-        }
         let rows = tokens.len();
+        self.retained.reserve(rows)?;
+        for (rank, card) in self.grid.cards.iter_mut().enumerate() {
+            let own = slice_positions(seat.1 + rows, rank, self.seats.cards());
+            let list = { &self.seats }.ordered(rank, seat.0, own.min(NANO_CHOSEN_POSITIONS))?;
+            card.seated(self.seats.entry(rank, seat.0), &list)?;
+        }
         let vectors = &self.vectors;
         let mut hands = Hands {
             grid: &mut self.grid,
             retained: &mut self.retained,
             team,
             layers: &self.layers,
-            seat: (self.position, self.positions),
+            seats: &mut self.seats,
+            seat,
         };
         let hidden = advance_rows(
             team,
@@ -1930,37 +2108,155 @@ impl NemochonkTarget {
             &mut hands,
             || refused("a residual row is no number"),
         )?;
-        if !last {
-            return Ok(None);
-        }
-        let [logits] = self.grid.project(team, &[self.output], &hidden)?;
-        Ok(Some(logits.to_vec()))
+        Ok(last.then_some(hidden))
     }
 
-    /// Empties the seat for another prompt.
+    // ---- the seats -------------------------------------------------------------------------------
+
+    /// Gives a seat its record. The answer is false, with nothing taken, where the cards have no memory for one.
     ///
     /// # Errors
     ///
-    /// A target that failed, or a card's refusal.
-    pub(crate) fn reset(&mut self) -> io::Result<()> {
+    /// A seat the target does not have, or a card's refusal. So for the words below.
+    pub(crate) fn acquire(&mut self, seat: usize) -> io::Result<bool> {
+        self.known(seat)?;
+        self.settle();
+        self.seats.acquire(seat)
+    }
+
+    /// Promises a seat the blocks of its first `positions` positions, or answers what is missing with nothing taken. The seat
+    /// has its record.
+    pub(crate) fn promise(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> io::Result<Option<Shortage>> {
+        self.known(seat)?;
+        // A step under way reads no word of a list behind the blocks its seat had, so only what moves memory waits for it.
+        if !self.seats.grows_in_place(seat, positions) {
+            self.settle();
+        }
+        let ends = self.stopped.as_ref().and_then(|pass| pass.end_of(seat));
+        if ends.is_some_and(|end| positions < end) {
+            self.lapse(seat);
+        }
+        let held = self.held[seat].position;
+        self.seats.promise(seat, positions, held)
+    }
+
+    /// Gives idle memory back where another workspace shares a card.
+    ///
+    /// # Errors
+    ///
+    /// A card's refusal.
+    pub(crate) fn trim(&mut self) -> io::Result<()> {
+        self.settle();
+        self.seats.trim()
+    }
+
+    /// The blocks a lone seat could have when the target was loaded, and those a seat could take now.
+    pub(crate) fn blocks(&self) -> [usize; 2] {
+        [self.seats.most(), self.seats.free()]
+    }
+
+    /// The blocks a seat has.
+    pub(crate) fn held_blocks(&self, seat: usize) -> usize {
+        self.seats.held(seat)
+    }
+
+    /// The seats that could be given a record now, and the bytes of one over all cards.
+    pub(crate) fn record_supply(&self) -> (usize, u64) {
+        self.seats.record_supply()
+    }
+
+    /// Empties a seat for another prompt, and answers how many blocks went. It keeps those it is promised.
+    pub(crate) fn reset(&mut self, seat: usize) -> io::Result<usize> {
+        self.known(seat)?;
         if self.failed {
             return Err(refused("the target failed and has to be loaded again"));
         }
-        let kept = self.grid.cards.iter_mut();
-        let cleared = kept
-            .filter_map(|card| card.recurrence.as_mut())
-            .try_for_each(|[_, states, history]| states.zero().and_then(|()| history.zero()));
-        // Stored keys and values past the position are never read, so they stay.
+        self.settle();
+        self.lapse(seat);
+        let cleared = self.seats.clear(seat);
         match cleared {
-            Ok(()) => self.position = 0,
+            Ok(_) => self.held[seat] = Held::default(),
             Err(_) => self.failed = true,
         }
         cleared
+    }
+
+    /// Takes back all a seat has, and answers how many blocks went.
+    pub(crate) fn retire(&mut self, seat: usize) -> io::Result<usize> {
+        self.known(seat)?;
+        self.settle();
+        self.lapse(seat);
+        self.held[seat] = Held::default();
+        let held = self.seats.held(seat);
+        self.seats.promise(seat, 0, 0)?;
+        self.seats.retire(seat);
+        Ok(held)
+    }
+
+    fn known(&self, seat: usize) -> io::Result<()> {
+        if seat >= self.held.len() {
+            return Err(refused("a seat the target does not have"));
+        }
+        Ok(())
+    }
+
+    /// Gives a seat its record and the blocks of its first `positions` positions, for a caller that did not promise them.
+    pub(super) fn hold(&mut self, seat: usize, positions: usize) -> io::Result<()> {
+        let short = |what: String| {
+            let text = format!("NemoChonk: no room for {what}");
+            io::Error::new(io::ErrorKind::OutOfMemory, text)
+        };
+        if !self.seats.acquire(seat)? {
+            return Err(short("a seat's record".to_owned()));
+        }
+        match self.seats.reserve(seat, positions)? {
+            None => Ok(()),
+            Some(Shortage { wanted, free }) => {
+                Err(short(format!("{wanted} blocks of a seat, {free} are free")))
+            }
+        }
+    }
+
+    /// Notes what a seat holds behind a prompt call.
+    pub(super) fn moved(&mut self, seat: usize, position: usize, ended: bool) {
+        self.held[seat] = Held { position, ended };
+    }
+
+    /// Whether a seat met a value that is no number. Its rows are none until it is emptied.
+    pub(crate) fn ended(&self, seat: usize) -> bool {
+        self.held.get(seat).is_some_and(|held| held.ended)
     }
 }
 
 #[cfg(test)]
 impl NemochonkTarget {
+    /// [`Self::step`] for the vocabulary rows, none for one that met a value that is no number.
+    pub(super) fn decode(&mut self, rows: &[(usize, u32)]) -> io::Result<VocabularyRows> {
+        let rows = rows.iter().map(|&(seat, token)| StepAsked {
+            seat,
+            token: StepToken::Given(token),
+            ask: StepAsk::Row,
+        });
+        let answers = self.step(&rows.collect::<Vec<_>>())?;
+        Ok(answers.into_iter().map(StepAnswer::row).collect())
+    }
+
+    /// The codes the next blocks on the matrix units read.
+    pub(super) fn coded_by(&mut self, width: CodeWidth) {
+        self.width = width;
+    }
+
+    /// Whether the blocks on the matrix units take a recurrent layer's exponents from the same dots as a step.
+    pub(super) fn wide_dots(&mut self, wide: bool) {
+        if let Some(units) = &mut self.units {
+            units.wide_dots = wide;
+        }
+    }
+
     /// Takes the blocks on the matrix units out, so prompts run the exact products, or puts them back.
     pub(super) fn with_units(&mut self, units: Option<Units>) -> Option<Units> {
         std::mem::replace(&mut self.units, units)
@@ -1972,45 +2268,41 @@ impl NemochonkTarget {
         cards.filter(|card| !card.heads.is_empty()).count()
     }
 
-    /// Hash the state matrices, the past rows of the convolutions, every card's keys and values, and the index, each on
-    /// its own. Heads are hashed in their own order, so the first two digests do not depend on the cards the heads lie on.
-    /// This diagnostic deliberately excludes the transient recurrent product workspace.
-    pub(super) fn state_digests(&self) -> io::Result<Vec<[u8; 32]>> {
+    /// Hash what a seat keeps: the state matrices, the past rows of the convolutions, and every card's keys, values and
+    /// index rows of its positions, each on its own. Heads are hashed in their own order, so the first two digests do not
+    /// depend on the cards the heads lie on, and no digest does on the blocks the seat has.
+    pub(super) fn state_digests(&self, seat: usize) -> io::Result<Vec<[u8; 32]>> {
         use sha2::{Digest, Sha256};
-        let mut bytes = vec![0u8; 1024 * 1024];
-        let mut take = |hash: &mut Sha256, buffer: &MemoryBuffer, range: Range<usize>| {
-            for offset in range.clone().step_by(bytes.len()) {
-                let count = bytes.len().min(range.end - offset);
-                buffer.read(offset, &mut bytes[..count])?;
-                hash.update(&bytes[..count]);
-            }
+        let take = |hash: &mut Sha256, rank: usize, range: Range<usize>| {
+            let mut bytes = vec![0; range.len()];
+            self.seats
+                .read_record(rank, seat, range.start, &mut bytes)?;
+            hash.update(&bytes);
             Ok::<_, io::Error>(())
         };
-        let cards = self.grid.cards.iter();
-        let homes = cards
-            .filter_map(|card| Some((card.heads.len(), card.recurrence.as_ref()?)))
-            .zip(NanoGdpLayout::for_ranks(self.stepping()).map_err(other)?)
-            .collect::<Vec<_>>();
+        let layouts = NanoGdpLayout::for_ranks(self.stepping()).map_err(other)?;
+        let cards = self.grid.cards.iter().map(|card| card.heads.len());
+        let homes = cards.zip(&layouts).enumerate().collect::<Vec<_>>();
         let (mut matrices, mut lags) = (Sha256::new(), Sha256::new());
         for (id, layer) in self.layers.iter().enumerate() {
             if !matches!(layer.attention, TokenMixer::Recurrent(_)) {
                 continue;
             }
             let mut pasts = Vec::with_capacity(homes.len());
-            for ((heads, [_, states, history]), gdp) in &homes {
-                let [state, past] = gdp.ranges(id).map_err(other)?;
-                take(&mut matrices, states, state)?;
-                pasts.push((*heads, history, past));
+            for &(rank, (heads, layout)) in &homes {
+                let [state, past] = self.seats.record(rank).layer(layout, id)?;
+                take(&mut matrices, rank, state)?;
+                pasts.push((rank, heads, past));
             }
             for lag in 0..plan::NANO_TAPS - 1 {
                 // A band of all heads lies in runs of `width` words a head, `before` words a head into a card's row.
                 let mut before = 0;
                 for (bands, width) in HEAD_BANDS.into_iter().take(3) {
                     for _ in 0..bands {
-                        for (heads, history, past) in &pasts {
+                        for (rank, heads, past) in &pasts {
                             let row = past.len() / (plan::NANO_TAPS - 1);
                             let start = past.start + lag * row + heads * before * 4;
-                            take(&mut lags, history, start..start + heads * width * 4)?;
+                            take(&mut lags, *rank, start..start + heads * width * 4)?;
                         }
                         before += width;
                     }
@@ -2018,13 +2310,33 @@ impl NemochonkTarget {
             }
         }
         let mut digests = vec![matrices.finalize().into(), lags.finalize().into()];
-        for card in &self.grid.cards {
-            for buffer in card.sparse.iter().flatten().chain(&card.index) {
-                let mut hash = Sha256::new();
-                take(&mut hash, buffer, 0..buffer.size())?;
-                digests.push(hash.finalize().into());
+        for rank in 0..self.grid.cards.len() {
+            let mut hashes = [const { None }; 3];
+            let layers = self.layers.iter();
+            for ordinal in 0..layers
+                .filter(|l| matches!(l.attention, TokenMixer::Sparse(_)))
+                .count()
+            {
+                let codes = { &self.seats }.read_codes(rank, seat, ordinal, self.position(seat))?;
+                for (hash, codes) in hashes.iter_mut().zip(codes) {
+                    if !codes.is_empty() {
+                        hash.get_or_insert_with(Sha256::new).update(&codes);
+                    }
+                }
             }
+            let hashes = hashes.into_iter().flatten();
+            digests.extend(hashes.map(|hash| <[u8; 32]>::from(hash.finalize())));
         }
         Ok(digests)
+    }
+
+    /// Writes a value that is no number into a card's part of a seat's record.
+    pub(super) fn spoil(&mut self, rank: usize, seat: usize) -> io::Result<()> {
+        self.seats.spoil(rank, seat)
+    }
+
+    /// Whether the next steps read codes, which takes a load that has the planes for them.
+    pub(super) fn coded_steps(&mut self, coded: bool) {
+        self.coded = coded && self.steps.most(true) > 1;
     }
 }

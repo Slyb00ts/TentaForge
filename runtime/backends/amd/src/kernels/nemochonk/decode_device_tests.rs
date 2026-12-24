@@ -5,7 +5,10 @@
 // =============================================================================
 
 use super::NANO;
+use super::block_device_tests::{SMALL_FILE, UNIT_FILE, apart};
 use super::device_tests::{ANSWERS, SEAT, digest, loaded, loaded_over, story};
+use super::matrix::CodeWidth;
+use super::step::MOST_STEP_ROWS;
 use super::target::NemochonkTarget;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -47,12 +50,22 @@ fn hashed(bytes: impl Iterator<Item = u8>) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The row of the next token of the first seat.
+fn step(target: &mut NemochonkTarget, token: u32) -> Vec<f32> {
+    let mut rows = target.decode(&[(0, token)]).unwrap();
+    assert_eq!(rows.len(), 1);
+    rows.remove(0).expect("a row of numbers")
+}
+
 /// The retained texts, each from an empty seat. The rates are diagnostic, not a benchmark.
 fn texts(target: &mut NemochonkTarget) {
     let (mut given, mut known) = (Vec::new(), Vec::new());
     for (length, tokens, scores) in TEXTS {
-        target.reset().unwrap();
-        let row = target.prompt_block(&story(length), true).unwrap().unwrap();
+        target.reset(0).unwrap();
+        let row = target
+            .prompt_block(0, &story(length), true)
+            .unwrap()
+            .unwrap();
         let (_, answer) = ANSWERS.iter().find(|(of, _)| *of == length).unwrap();
         known.push([*answer, tokens, scores].map(String::from));
         let answer = digest(&row);
@@ -60,12 +73,12 @@ fn texts(target: &mut NemochonkTarget) {
         let mut last = Vec::new();
         let clock = Instant::now();
         while text.len() < TEXT {
-            last = target.decode(text[text.len() - 1]).unwrap();
+            last = step(target, text[text.len() - 1]);
             text.push(greedy(&last));
         }
         let ms = clock.elapsed().as_secs_f64() * 1e3 / (TEXT - 1) as f64;
         eprintln!("diagnostic: {length} tokens, then {ms:.3} ms a step");
-        assert_eq!(target.position(), length + TEXT - 1);
+        assert_eq!(target.position(0), length + TEXT - 1);
         let text = text.iter().flat_map(|token| token.to_le_bytes());
         let last = last.iter().flat_map(|&v| f64::from(v).to_le_bytes());
         given.push([answer, hashed(text), hashed(last)]);
@@ -75,8 +88,8 @@ fn texts(target: &mut NemochonkTarget) {
         "the prompts' scores, the texts and their last scores"
     );
     // A prompt behind the steps starts from an empty seat and finds the cards at rest.
-    target.reset().unwrap();
-    let row = target.prompt_block(&story(39), true).unwrap().unwrap();
+    target.reset(0).unwrap();
+    let row = target.prompt_block(0, &story(39), true).unwrap().unwrap();
     assert_eq!(digest(&row), ANSWERS[0].1);
 }
 
@@ -91,7 +104,7 @@ fn greedy_steps_give_the_retained_texts() {
 #[test]
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn steps_with_the_heads_on_one_card_give_the_retained_texts() {
-    let (mut target, _) = loaded_over(FILE, 1, false, SEAT);
+    let (mut target, _) = loaded_over(FILE, 1, false, (1, SEAT));
     assert_eq!(target.stepping(), 1);
     texts(&mut target);
 }
@@ -103,22 +116,22 @@ fn steps_with_the_heads_on_one_card_give_the_retained_texts() {
 fn steps_and_prompt_blocks_share_one_seat() {
     let mut target = loaded(FILE);
     let prompt = |target: &mut NemochonkTarget, ids: &[u32]| {
-        target.prompt_block(ids, true).unwrap().unwrap()
+        target.prompt_block(0, ids, true).unwrap().unwrap()
     };
     // Every token by a step, from an empty seat.
     let ids = story(39);
-    target.reset().unwrap();
+    target.reset(0).unwrap();
     let mut row = Vec::new();
     for &id in &ids {
-        row = target.decode(id).unwrap();
+        row = step(&mut target, id);
     }
-    assert_eq!((target.position(), row.len()), (39, NANO.vocabulary));
+    assert_eq!((target.position(0), row.len()), (39, NANO.vocabulary));
     assert_eq!(digest(&row), ANSWERS[0].1);
     // Prompt, steps, prompt.
-    target.reset().unwrap();
+    target.reset(0).unwrap();
     prompt(&mut target, &ids[..20]);
     for &id in &ids[20..25] {
-        target.decode(id).unwrap();
+        step(&mut target, id);
     }
     let row = prompt(&mut target, &ids[25..]);
     assert_eq!(digest(&row), ANSWERS[0].1);
@@ -127,34 +140,34 @@ fn steps_and_prompt_blocks_share_one_seat() {
     let full = story(SEAT);
     for (start, count) in [(14, 4), (30, 4), (255, 3), (SEAT - 9, 9)] {
         let steps = &full[start..start + count];
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         prompt(&mut target, &full[..start]);
         let blocks = steps
             .iter()
             .map(|&id| digest(&prompt(&mut target, &[id])))
             .collect::<Vec<_>>();
-        let state = target.state_digests().unwrap();
-        target.reset().unwrap();
+        let state = target.state_digests(0).unwrap();
+        target.reset(0).unwrap();
         prompt(&mut target, &full[..start]);
         for (i, (&id, scores)) in steps.iter().zip(&blocks).enumerate() {
-            let row = target.decode(id).unwrap();
-            assert_eq!(target.position(), start + i + 1);
+            let row = step(&mut target, id);
+            assert_eq!(target.position(0), start + i + 1);
             assert_eq!(digest(&row), *scores, "position {}", start + i);
         }
-        assert_eq!(target.state_digests().unwrap(), state, "behind {start}");
+        assert_eq!(target.state_digests(0).unwrap(), state, "behind {start}");
     }
     // A full seat refuses the next step and keeps what it holds.
-    let state = target.state_digests().unwrap();
-    assert_eq!(target.position(), SEAT);
-    assert!(target.decode(1).is_err());
-    assert_eq!(target.position(), SEAT);
-    assert_eq!(target.state_digests().unwrap(), state);
+    let state = target.state_digests(0).unwrap();
+    assert_eq!(target.position(0), SEAT);
+    assert!(target.decode(&[(0, 1)]).is_err());
+    assert_eq!(target.position(0), SEAT);
+    assert_eq!(target.state_digests(0).unwrap(), state);
     // So does a token outside the vocabulary, and the seat goes on.
-    target.reset().unwrap();
+    target.reset(0).unwrap();
     prompt(&mut target, &ids[..38]);
-    assert!(target.decode(NANO.vocabulary as u32).is_err());
-    assert_eq!(target.position(), 38);
-    let row = target.decode(ids[38]).unwrap();
+    assert!(target.decode(&[(0, NANO.vocabulary as u32)]).is_err());
+    assert_eq!(target.position(0), 38);
+    let row = step(&mut target, ids[38]);
     assert_eq!(digest(&row), ANSWERS[0].1);
 }
 
@@ -162,77 +175,311 @@ fn steps_and_prompt_blocks_share_one_seat() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn steps_and_prompt_blocks_choose_the_same_positions() {
-    let (mut target, _) = loaded_over(FILE, usize::MAX, false, 5000);
+    let (mut target, _) = loaded_over(FILE, usize::MAX, false, (1, 5000));
     let full = story(5000);
     let prompt = |target: &mut NemochonkTarget, ids: &[u32]| {
-        target.prompt_block(ids, true).unwrap().unwrap()
+        target.prompt_block(0, ids, true).unwrap().unwrap()
     };
     for (start, count) in [(2046, 4), (4093, 5)] {
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         prompt(&mut target, &full[..start]);
         let steps = full[start..start + count].iter();
-        let steps = steps.map(|&id| digest(&target.decode(id).unwrap()));
+        let steps = steps.map(|&id| digest(&step(&mut target, id)));
         let steps = steps.collect::<Vec<_>>();
-        let state = target.state_digests().unwrap();
+        let state = target.state_digests(0).unwrap();
         // blocks of one row, then one block of all of them
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         prompt(&mut target, &full[..start]);
         for (i, scores) in steps.iter().enumerate() {
             let row = prompt(&mut target, &full[start + i..][..1]);
             assert_eq!(digest(&row), *scores, "position {}", start + i);
         }
-        assert_eq!(target.state_digests().unwrap(), state, "behind {start}");
+        assert_eq!(target.state_digests(0).unwrap(), state, "behind {start}");
         for (cut, most) in [(start - 100, 256), (1000, 77)] {
-            target.reset().unwrap();
+            target.reset(0).unwrap();
             prompt(&mut target, &full[..cut]);
-            let row = target.prompt_blocks_of(&full[cut..start + count], true, most);
+            let row = target.prompt_blocks_of(0, &full[cut..start + count], true, most);
             let row = digest(&row.unwrap().unwrap());
             assert_eq!(
                 Some(&row),
                 steps.last(),
                 "{cut} positions, then {most} rows a block"
             );
-            assert_eq!(target.state_digests().unwrap(), state, "behind {cut}");
+            assert_eq!(target.state_digests(0).unwrap(), state, "behind {cut}");
+        }
+    }
+}
+
+/// Steps that read codes over a pair of cards, for `seats` seats.
+pub(super) fn coded(file: &str, seats: usize, positions: usize) -> NemochonkTarget {
+    let (target, _) = loaded_over(file, usize::MAX, true, (seats, positions));
+    assert_eq!(
+        target.most_seats(),
+        MOST_STEP_ROWS,
+        "the cards have no room for coded steps"
+    );
+    target
+}
+
+/// A step that reads codes leaves its seat as a prompt block of one row over the same codes and the same dots of the decays
+/// does, on both sides of the choice. The block's answer comes from the exact output matrix, so the step's lies near it.
+fn steps_are_wide_blocks(file: &str) {
+    let mut target = coded(file, 2, 2600);
+    target.wide_dots(true);
+    let full = story(2600);
+    for (start, count) in [(0, 3), (14, 4), (255, 3), (2046, 4), (2590, 2)] {
+        target.coded_by(CodeWidth::Int8);
+        for seat in 0..2 {
+            target.reset(seat).unwrap();
+            if start > 0 {
+                target.prompt_block(seat, &full[..start], false).unwrap();
+            }
+        }
+        target.coded_by(CodeWidth::Int16);
+        for (i, &id) in full[start..start + count].iter().enumerate() {
+            let block = target.prompt_block(0, &[id], true).unwrap().unwrap();
+            let row = target.decode(&[(1, id)]).unwrap().remove(0).unwrap();
+            let distance = apart(&block, &row);
+            eprintln!("coded steps: position {}: {distance:.2e} nats", start + i);
+            assert!(distance.abs() < 1e-3, "position {}: {distance}", start + i);
+        }
+        let seats = [0, 1].map(|seat| target.state_digests(seat).unwrap());
+        assert_eq!(seats[0], seats[1], "behind {start}");
+    }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_coded_step_is_a_wide_block_of_one_row() {
+    steps_are_wide_blocks(UNIT_FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
+fn a_coded_step_of_mixed_types_is_a_wide_block_of_one_row() {
+    steps_are_wide_blocks(FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"]
+fn a_coded_step_of_two_bit_types_is_a_wide_block_of_one_row() {
+    steps_are_wide_blocks(SMALL_FILE);
+}
+
+/// How many tokens each of the seats holds before its steps: around the ends of the cards' runs and of a block, and on
+/// both sides of the choice.
+fn lengths() -> [usize; MOST_STEP_ROWS] {
+    std::array::from_fn(|seat| match seat {
+        0..8 => [1, 15, 16, 17, 31, 32, 33, 64][seat],
+        8..16 => [2045, 2046, 2047, 2048, 2049, 2050, 2400, 3001][seat - 8],
+        _ => 40 + 37 * (seat - 16),
+    })
+}
+
+/// What a seat answers over its steps, and what it holds behind them.
+type Told = (Vec<String>, Vec<[u8; 32]>);
+
+/// Fills every seat with its own tokens.
+fn seated(target: &mut NemochonkTarget) {
+    for (seat, length) in lengths().into_iter().enumerate() {
+        target.reset(seat).unwrap();
+        target
+            .prompt_block(seat, &own(seat, length), false)
+            .unwrap();
+    }
+}
+
+/// The first tokens of a seat, which are no other's.
+pub(super) fn own(seat: usize, length: usize) -> Vec<u32> {
+    let mut ids = story(length.max(39));
+    ids.truncate(length);
+    ids.rotate_left(seat % length);
+    ids
+}
+
+/// Three steps of every seat, those of the `n`th step in rounds of `groups[n % groups.len()]` seats. A round takes every
+/// `apart`th seat, so it has gaps, is out of order and has other seats than the round before.
+fn told(target: &mut NemochonkTarget, groups: &[&[usize]], apart: usize) -> Vec<Told> {
+    let mut all = vec![(Vec::new(), Vec::new()); MOST_STEP_ROWS];
+    seated(target);
+    for step in 0..3 {
+        let mut rest = (0..MOST_STEP_ROWS).map(|i| (i * apart + step) % MOST_STEP_ROWS);
+        for &count in groups[step % groups.len()].iter().cycle() {
+            let seats = rest.by_ref().take(count).collect::<Vec<_>>();
+            if seats.is_empty() {
+                break;
+            }
+            let rows = seats
+                .iter()
+                .map(|&seat| (seat, (1000 + 77 * seat + step) as u32));
+            let rows = target.decode(&rows.collect::<Vec<_>>()).unwrap();
+            for (&seat, row) in seats.iter().zip(rows) {
+                all[seat].0.push(digest(&row.expect("a row of numbers")));
+            }
+        }
+    }
+    for (seat, told) in all.iter_mut().enumerate() {
+        told.1 = target.state_digests(seat).unwrap();
+    }
+    all
+}
+
+/// Seats at different positions have the logits, the state and the cache they get alone, in groups of every size.
+fn seats_do_not_see_each_other(file: &str) {
+    let mut target = coded(file, MOST_STEP_ROWS, 3072);
+    let alone = told(&mut target, &[&[1]], 1);
+    let ways: [(&[&[usize]], usize); 4] = [
+        (&[&[MOST_STEP_ROWS]], 1),
+        (
+            &[&[MOST_STEP_ROWS - 1, 1], &[16, 8, 5, 3], &[MOST_STEP_ROWS]],
+            7,
+        ),
+        (&[&[3], &[2]], 11),
+        (&[&[5, 3, 8, 2, 1], &[17, 9, 4, 2]], 5),
+    ];
+    for (groups, apart) in ways {
+        let beside = told(&mut target, groups, apart);
+        for (seat, (alone, beside)) in alone.iter().zip(&beside).enumerate() {
+            assert_eq!(
+                alone, beside,
+                "seat {seat} in rounds of {groups:?}, {apart} apart"
+            );
         }
     }
 }
 
 #[test]
-#[ignore = "opens the two R9700s for a retained Nano Q3 prompt and decode diagnostic"]
-fn alternating_prompt_decode() {
-    let mut target = loaded(FILE);
-    for turn in 0..11 {
-        let mut cases = TEXTS;
-        if turn % 2 == 0 {
-            cases.reverse();
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_seat_has_the_bits_it_gets_alone() {
+    seats_do_not_see_each_other(UNIT_FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"]
+fn a_seat_over_two_bit_types_has_the_bits_it_gets_alone() {
+    seats_do_not_see_each_other(SMALL_FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
+fn a_seat_over_mixed_types_has_the_bits_it_gets_alone() {
+    seats_do_not_see_each_other(FILE);
+}
+
+/// A seat whose state holds a value that is no number ends alone, on either card. A step that is refused moves no seat.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_seat_with_no_number_ends_alone() {
+    const SEATS: usize = 5;
+    let mut target = coded(UNIT_FILE, SEATS, 128);
+    let fill = |target: &mut NemochonkTarget| {
+        for seat in 0..SEATS {
+            target.reset(seat).unwrap();
+            target
+                .prompt_block(seat, &own(seat, 20 + 9 * seat), false)
+                .unwrap();
         }
-
-        for (length, tokens, scores) in cases {
-            target.reset().unwrap();
-            let ids = story(length);
-            let begin = Instant::now();
-            let row = target.prompt_block(&ids, true).unwrap().unwrap();
-            let prefill = begin.elapsed().as_nanos();
-            let known = ANSWERS.iter().find(|(of, _)| *of == length).unwrap();
-            assert_eq!(digest(&row), known.1, "{length} tokens");
-            let mut text = vec![greedy(&row)];
-            let mut last = Vec::new();
-            let clock = Instant::now();
-            while text.len() < TEXT {
-                last = target.decode(text[text.len() - 1]).unwrap();
-                text.push(greedy(&last));
+    };
+    let rows = std::array::from_fn::<_, SEATS, _>(|seat| (seat, 500 + seat as u32));
+    fill(&mut target);
+    let known = target.decode(&rows).unwrap();
+    let known = known
+        .iter()
+        .map(|row| digest(row.as_ref().unwrap()))
+        .collect::<Vec<_>>();
+    let state = (0..SEATS)
+        .map(|seat| target.state_digests(seat).unwrap())
+        .collect::<Vec<_>>();
+    for (rank, ill) in [(0, 0), (0, 2), (0, 4), (1, 0), (1, 2), (1, 4)] {
+        fill(&mut target);
+        target.spoil(rank, ill).unwrap();
+        // Refused whole: a full seat, a token of no vocabulary, a seat twice, a seat that is none.
+        for (seat, token) in [(4, NANO.vocabulary as u32), (0, 1), (SEATS, 1)] {
+            let mut rows = rows.to_vec();
+            rows.push((seat, token));
+            rows.swap_remove(if seat == 4 { 4 } else { 3 });
+            assert!(target.decode(&rows).is_err(), "seat {seat}, token {token}");
+        }
+        for (seat, _) in rows {
+            assert_eq!(target.position(seat), 20 + 9 * seat);
+        }
+        let answers = target.decode(&rows).unwrap();
+        for (seat, answer) in answers.iter().enumerate() {
+            if seat == ill {
+                assert!(answer.is_none(), "card {rank}");
+                continue;
             }
-            let decode = clock.elapsed().as_nanos();
+            assert_eq!(digest(answer.as_ref().unwrap()), known[seat], "seat {seat}");
+            assert_eq!(
+                target.state_digests(seat).unwrap(),
+                state[seat],
+                "seat {seat}"
+            );
+        }
+        assert!(target.ended(ill));
+        assert!(
+            target.decode(&[(ill, 1)]).unwrap()[0].is_none(),
+            "an ended seat steps on"
+        );
+        assert!(target.decode(&[(1, 1)]).unwrap()[0].is_some());
+    }
+    fill(&mut target);
+    let again = target.decode(&rows).unwrap();
+    let again = again
+        .iter()
+        .map(|row| digest(row.as_ref().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(again, known, "behind the ended seats");
+}
 
-            assert_eq!(target.position(), length + TEXT - 1);
-            let text = text.iter().flat_map(|token| token.to_le_bytes());
-            assert_eq!(hashed(text), tokens, "the text behind {length} tokens");
-            let last = last.iter().flat_map(|&v| f64::from(v).to_le_bytes());
-            assert_eq!(hashed(last), scores, "the scores behind {length} tokens");
-
+/// The time of a step by its rows, which starts when the last one's answer is there. A diagnostic, not a benchmark: no
+/// server is involved.
+fn paces(file: &str) {
+    let mut target = coded(file, MOST_STEP_ROWS, 4096);
+    for seat in 0..MOST_STEP_ROWS {
+        target
+            .prompt_block(seat, &own(seat, 1000 + seat), false)
+            .unwrap();
+    }
+    for coded in [false, true] {
+        target.coded_steps(coded);
+        for count in [1, 2, 4, 8, 16, 32] {
+            if count > target.most_seats() {
+                continue;
+            }
+            let mut picks = (0..count)
+                .map(|seat| (seat, 1000 + 77 * seat as u32))
+                .collect::<Vec<_>>();
+            let mut taken = Vec::new();
+            for round in 0..72 {
+                let clock = Instant::now();
+                let rows = target.decode(&picks).unwrap();
+                if round >= 8 {
+                    taken.push(clock.elapsed().as_secs_f64() * 1e3);
+                }
+                for (pick, row) in picks.iter_mut().zip(rows) {
+                    pick.1 = greedy(&row.unwrap());
+                }
+            }
+            taken.sort_by(f64::total_cmp);
+            let median = taken[taken.len() / 2];
+            let rate = count as f64 / median * 1e3;
             eprintln!(
-                "trial={turn} prompt={length} prefill={prefill} decode={decode} tokens={tokens} scores={scores}"
+                "diagnostic pace: coded={coded} rows={count} median_ms={median:.3} tokens_a_second={rate:.0}"
             );
         }
     }
+}
+
+#[test]
+#[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_pace_of_steps() {
+    paces(UNIT_FILE);
+}
+
+#[test]
+#[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs the UD-Q3_K_XL and the UD-IQ2_XXS file"]
+fn the_pace_of_steps_over_other_types() {
+    paces(FILE);
+    paces(SMALL_FILE);
 }

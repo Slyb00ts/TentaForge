@@ -12,9 +12,10 @@ use super::matrix::lane_table;
 use super::plan::{DECAYS, Picks, STORAGES, TILE_TOKENS, TileStorage};
 use super::plan_tests::{Noise, same};
 use super::price::{
-    Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeat, Piece, PlacedTensor, Price,
-    SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
+    Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeats, Piece, PlacedTensor,
+    Price, SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
 };
+use super::seats::{BLOCK_POSITIONS, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::target::{Twin, layer_key, twin_parts};
 use super::{GATES, LATENT_WORDS, NANO, STREAM_WORDS, WINDOW};
@@ -538,21 +539,24 @@ fn cache_plan() -> [PrecisionRoleRepr; 2] {
 }
 
 /// The quote of one seat over two cards that have room for everything, for a file of the MXFP4 release's types, whose
-/// prompt runs on the matrix units.
+/// prompt and steps run on the matrix units.
 pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
     quote_of(positions, true)
 }
 
-/// [`made_quote`] with the exact prompt.
-pub(crate) fn made_quote_without_units(positions: usize) -> NemochonkQuote {
+/// [`made_quote`] with the exact products.
+pub(crate) fn made_exact_quote(positions: usize) -> NemochonkQuote {
     quote_of(positions, false)
 }
 
 fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
     let (directory, plan) = (directory_of(mxfp4_release), cache_plan());
     let arena = vec![1 << 30, 3 << 28];
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
         units,
+        coded: units,
+        count: 1,
+        whole: 1,
         positions,
         requested: &plan,
         effective: &plan,
@@ -567,7 +571,7 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
         directory,
         arena,
         price,
-        positions,
+        room: SeatRoomShape::whole(1, positions),
     }
 }
 
@@ -575,8 +579,11 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
 #[test]
 fn a_start_is_admitted_at_its_price_and_not_below_it() {
     let (directory, plan) = (made_directory(), cache_plan());
-    let seat = |positions: usize| NemochonkSeat {
+    let seat = |positions: usize| NemochonkSeats {
         units: false,
+        coded: false,
+        count: 1,
+        whole: 1,
         positions,
         requested: &plan,
         effective: &plan,
@@ -596,12 +603,19 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
         .map(|stored| (stored.geometry.rows * stored.geometry.stride).next_multiple_of(256))
         .sum::<u64>();
     assert!(first.copies == 0 && (copies - 255..=copies).contains(&second.copies));
-    assert!(first.recurrence.iter().all(|&bytes| bytes > 0) && second.recurrence == [0; 3]);
+    // A seat's record is all heads' and so the first card's, beside those that stand whoever has a seat.
+    let record = 32 * 24 * (64 * 128 + 3 * 704) * 4;
+    let standing = 1 + STANDING_RECORDS as u64;
+    assert_eq!(first.seats.records, [standing, record]);
+    assert_eq!(second.seats.records, [standing, 0]);
     // Eight sparse layers: half of the keys and the values on each card, and the whole index on the last one.
     let positions = SEAT_POSITIONS as u64;
-    let halves = 8 * positions / 2 * 256;
-    assert_eq!(first.sparse, [halves, halves, 0]);
-    assert_eq!(second.sparse, [halves, halves, 8 * positions * 128]);
+    let halves = 8 * positions * 256;
+    let bytes = |[count, bytes]: [u64; 2]| count * bytes;
+    assert_eq!(bytes(first.seats.extents), halves);
+    assert_eq!(bytes(second.seats.extents), halves + 8 * positions * 128);
+    let lists = positions / BLOCK_POSITIONS as u64 * 4;
+    assert_eq!([first.seats.lists, second.seats.lists], [lists; 2]);
     let cards = [first.total().unwrap(), second.total().unwrap()];
     let admits = |cards: &[u64], host: u64| {
         let cards = cards.to_vec();
@@ -620,8 +634,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     // The parts a card is accounted by add up to its price, and a bound on its weights is one more limit.
     let held = second.holding().unwrap();
     assert_eq!(held.total().unwrap(), cards[1]);
-    assert_eq!(held.seat[..3], second.sparse);
-    assert_eq!(held.seat[3..], [0; 2]);
+    assert_eq!(held.seats, [0, bytes(second.seats.extents), lists]);
     assert!(held.weights >= second.arena + second.copies && held.working > 0 && held.tables > 0);
     let heaviest = first.holding().unwrap().weights.max(held.weights);
     let bounded = |most: u64| {
@@ -636,7 +649,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     assert_eq!(short.kind(), std::io::ErrorKind::OutOfMemory);
     // A shorter seat holds fewer keys and values and the same buffers.
     let short = Price::of(&directory, &[1 << 30, 3 << 28], &seat(17), 1).unwrap();
-    assert!(short.cards[0].sparse[0] < first.sparse[0] && short.host == price.host);
+    assert!(short.cards[0].seats.extents[0] == 1 && short.host == price.host);
     for positions in [0, WINDOW + 1] {
         assert!(Price::of(&directory, &[1 << 30, 3 << 28], &seat(positions), 1).is_err());
     }
@@ -651,8 +664,11 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     let half = [KV_CACHE_KEY].map(|role| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
         units: false,
+        coded: false,
+        count: 1,
+        whole: 1,
         positions: 64,
         requested: &half,
         effective: &half,
@@ -665,8 +681,11 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
 #[test]
 fn the_recurrent_heads_go_where_there_is_room() {
     let (directory, plan) = (made_directory(), cache_plan());
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
         units: false,
+        coded: false,
+        count: 1,
+        whole: 1,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,
@@ -687,11 +706,9 @@ fn the_recurrent_heads_go_where_there_is_room() {
         (vec![0..24, 0..0], vec![0..12, 12..24])
     );
     // State and past rows are divided, not copied.
-    for part in 1..3 {
-        let whole = one.cards[0].recurrence[part];
-        assert_eq!(two.cards[0].recurrence[part], whole / 2);
-        assert_eq!(two.cards[1].recurrence[part], whole / 2);
-    }
+    let record = |price: &Price, rank: usize| price.cards[rank].seats.records[1];
+    let whole = record(&one, 0);
+    assert_eq!([0, 1].map(|rank| record(&two, rank)), [whole / 2; 2]);
     // The first card packs the taps of its 12 heads in 32 layers: 704 channels a head, four words each.
     assert_eq!(two.cards[0].copies, 32 * 12 * 704 * 16);
     assert!(two.cards[1].copies > one.cards[1].copies + two.cards[0].copies);
@@ -739,8 +756,11 @@ fn the_recurrent_heads_go_where_there_is_room() {
 #[test]
 fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     let (release, plan) = (directory_of(mxfp4_release), cache_plan());
-    let seat = |units: bool| NemochonkSeat {
+    let seat = |units: bool| NemochonkSeats {
         units,
+        coded: false,
+        count: 1,
+        whole: 1,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,
@@ -762,6 +782,13 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     );
     assert!(!exact.units() && coded.units() && coded.host > exact.host);
     assert!(coded.cards.iter().all(|card| card.units > 0));
+    // Several seats at once take steps that read codes, and room for the rows of all in the scratch and beside it.
+    let crowd = Price::of(&release, &arena, &seat(true), 2).unwrap();
+    let crowd = crowd.with_codes().unwrap();
+    assert!(crowd.coded() && !crowd.units() && !coded.coded());
+    for (crowd, exact) in crowd.cards.iter().zip(&exact.cards) {
+        assert!(crowd.step > exact.step && crowd.scratch > exact.scratch);
+    }
     // They start at their price, and a byte below it on either card the exact products do.
     let least = Price::of(&release, &arena, &seat(true), 2).unwrap();
     let least = least.with_units().unwrap();
@@ -882,8 +909,11 @@ fn the_tables_hold_every_literal() {
 #[test]
 fn a_shared_readout_moves_no_other_copy() {
     let (directory, plan) = (made_directory(), cache_plan());
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
         units: false,
+        coded: false,
+        count: 1,
+        whole: 1,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,
@@ -906,7 +936,7 @@ fn a_shared_readout_moves_no_other_copy() {
     };
     assert_eq!(names(&after)[..before.len()], names(&before));
     assert_eq!(names(&after)[before.len()..], ["output.weight"]);
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
         positions: NANO_CHOSEN_POSITIONS,
         ..seat
     };
@@ -998,8 +1028,11 @@ fn buffers_and_copies_are_sized_as_they_are_mapped() {
 fn cold_host_refusal_does_not_start_workers() {
     use tenta_cpu_simd::WorkerPool;
     let (directory, plan) = (made_directory(), cache_plan());
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
         units: false,
+        coded: false,
+        count: 1,
+        whole: 1,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,

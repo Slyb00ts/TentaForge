@@ -8,15 +8,16 @@
 //! same field, and refuses a buffer that is larger than its price. What a card's runner holds since it was opened
 //! (its queue, its code and its argument blocks) belongs to the caller, and so do the file and the upload's chunks.
 
-use super::decode::{PLAN_BYTES, step_bytes};
 use super::lead::unit_bytes;
-use super::matrix::{lane_table, unit_programs};
+use super::matrix::{CodeWidth, lane_table};
 use super::plan::{
-    DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS,
-    LANDED_WORDS, MIXED_WORDS, NANO_TAPS, ProductPair, QUAD_BYTES, RECURRENT_MATRICES,
-    RESULT_WORDS, TILE_LIMIT, TILE_RECORD, TileStorage, channel_runs, head_runs,
+    DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, INPUT_BYTES, LANDED_WORDS, MIXED_WORDS, NANO_TAPS,
+    ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
+    TileStorage, channel_runs, head_runs,
 };
-use super::rows::READ_BEHIND;
+use super::round::{PLAN_BYTES, round_bytes};
+use super::script::LedPlaces;
+use super::seats::{CacheBlock, RecordShape, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::{
     INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS,
 };
@@ -126,7 +127,8 @@ impl Directory {
                 let kept =
                     name.ends_with(".indexer.attn_k.weight") && matches!(storage.code, 0 | 30);
                 // an up projection leaves the activations of its sums
-                kept || unit_programs(storage.code)
+                kept || CodeWidth::Int8
+                    .programs(storage.code)
                     .is_some_and(|(_, up)| up.is_some() || !name.contains(".ffn_up"))
             };
         }
@@ -289,11 +291,17 @@ pub(super) fn pieces(rank: usize, heads: &Range<usize>) -> io::Result<Vec<Piece>
     Ok(all)
 }
 
-/// The one seat of a target, and the precision its cache was asked for and answered with.
-pub(crate) struct NemochonkSeat<'a> {
+/// The seats of a target, and the precision their cache was asked for and answered with.
+pub(crate) struct NemochonkSeats<'a> {
+    pub(crate) count: usize,
+    /// How many of them have to find room for their whole window. The others take what the cards have left.
+    pub(crate) whole: usize,
+    /// The window of each.
     pub(crate) positions: usize,
     /// Whether the prompt is asked for `Q8B32` activations on the integer matrix unit.
     pub(crate) units: bool,
+    /// Whether the steps are to read codes there too.
+    pub(crate) coded: bool,
     pub(crate) requested: &'a [PrecisionRoleRepr],
     pub(crate) effective: &'a [PrecisionRoleRepr],
 }
@@ -311,8 +319,9 @@ pub(crate) struct NemochonkAllowance {
 pub(crate) struct NemochonkHolding {
     /// The rank's weights, its copies of the first card's, and the lane tables they are read through.
     pub(crate) weights: u64,
-    /// The seat's keys, values, index rows, state matrices and past rows, a buffer each. A part of zero has none.
-    pub(crate) seat: [u64; 5],
+    /// What the seats take that are priced whole: the records, with those that stand beside them, the blocks, and the lists
+    /// of all seats.
+    pub(crate) seats: [u64; 3],
     /// What every block and every step writes over again.
     pub(crate) working: u64,
     /// A bound on the page tables of all three.
@@ -327,9 +336,9 @@ pub(crate) struct NemochonkWorking {
     pub(crate) exchange: [u64; 2],
     /// The records that name a launch's tiles.
     pub(crate) table: u64,
-    /// The rows between two products, the planes of a recurrent block, those of a block on the matrix units, and those of
-    /// a one-token step, among which lie the tables of both.
-    pub(crate) scratch: [u64; 4],
+    /// What blocks and steps share, each over what the other left there, and then what a block on the matrix units and what a
+    /// step have for themselves. Among the last lie the tables of both.
+    pub(crate) scratch: [u64; 3],
 }
 
 impl NemochonkHolding {
@@ -337,7 +346,7 @@ impl NemochonkHolding {
     pub(crate) fn total(&self) -> io::Result<u64> {
         [self.weights, self.working, self.tables]
             .into_iter()
-            .chain(self.seat)
+            .chain(self.seats)
             .try_fold(0u64, u64::checked_add)
             .ok_or_else(|| refused("a card's bytes overflow"))
     }
@@ -358,17 +367,27 @@ pub(super) struct CardPrice {
     /// The tables of each indexed type.
     pub(super) maps: BTreeMap<u32, u64>,
     pub(super) input: u64,
-    pub(super) hidden: u64,
     pub(super) staged: u64,
     pub(super) table: u64,
-    /// The card's keys and values of the seat, and on the last card the index rows of all positions.
-    pub(super) sparse: [u64; 3],
-    /// The planes of a recurrent block, the state matrices and the convolution's past rows.
-    pub(super) recurrence: [u64; 3],
-    /// The planes of a prompt block on the matrix units, or zero.
+    /// What holds nothing between two layers of a block or between two steps, in one buffer: the most any of them takes.
+    pub(super) scratch: u64,
+    /// What the seats keep on the card.
+    pub(super) seats: SeatPrice,
+    /// What a prompt block on the matrix units keeps beside that until its end, or zero.
     pub(super) units: u64,
-    /// The planes of a one-token step.
+    /// What the steps keep.
     pub(super) step: u64,
+}
+
+/// The bytes of a card's part of what the seats keep: how many pieces of so many bytes those take that are priced whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SeatPrice {
+    /// The record of the recurrent layers.
+    pub(super) records: [u64; 2],
+    /// The blocks of the sparse layers' cache, in extents.
+    pub(super) extents: [u64; 2],
+    /// The lists of the blocks of all seats, in one buffer.
+    pub(super) lists: u64,
 }
 
 /// What the allocator maps for a buffer of `bytes`.
@@ -404,8 +423,7 @@ impl CardPrice {
             exchange: [mapped_bytes(self.input)?, mapped_bytes(self.staged)?],
             table: mapped_bytes(self.table)?,
             scratch: [
-                mapped_bytes(self.hidden)?,
-                mapped_bytes(self.recurrence[0])?,
+                mapped_bytes(self.scratch)?,
                 mapped_bytes(self.units)?,
                 mapped_bytes(self.step)?,
             ],
@@ -413,8 +431,10 @@ impl CardPrice {
     }
     /// The card's bytes by what they are for, as the allocator maps them.
     pub(super) fn holding(&self) -> io::Result<NemochonkHolding> {
-        let [_, states, history] = self.recurrence;
-        let [keys, values, index] = self.sparse;
+        let pieces = |[count, bytes]: [u64; 2]| {
+            let whole = mapped_bytes(bytes)?.checked_mul(count);
+            whole.ok_or_else(|| refused("a card's bytes overflow"))
+        };
         let mapped = |parts: &[u64]| {
             parts.iter().try_fold(0u64, |sum, &bytes| {
                 sum.checked_add(mapped_bytes(bytes)?)
@@ -425,20 +445,18 @@ impl CardPrice {
         let NemochonkWorking {
             exchange: [input, staged],
             table,
-            scratch: [hidden, planes, units, step],
+            scratch: [scratch, units, step],
         } = self.working()?;
         let held = NemochonkHolding {
             weights: mapped(&[self.arena, self.copies])?
                 .checked_add(mapped(&maps)?)
                 .ok_or_else(|| refused("a card's bytes overflow"))?,
-            seat: [
-                mapped_bytes(keys)?,
-                mapped_bytes(values)?,
-                mapped_bytes(index)?,
-                mapped_bytes(states)?,
-                mapped_bytes(history)?,
+            seats: [
+                pieces(self.seats.records)?,
+                pieces(self.seats.extents)?,
+                mapped_bytes(self.seats.lists)?,
             ],
-            working: mapped(&[input, hidden, staged, table, planes, units, step])?,
+            working: mapped(&[input, staged, table, scratch, units, step])?,
             tables: 0,
         };
         Ok(NemochonkHolding {
@@ -462,16 +480,18 @@ const HOST_ROW_WORDS: usize = 8 * STREAM_WORDS + 20_000;
 /// A bound on the host memory of the scripts of a block on the matrix units.
 const UNIT_SCRIPT_BYTES: u64 = 4 << 20;
 
-/// The bytes one seat of a target holds.
+/// The bytes of a target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Price {
-    /// The seat's window.
+    /// The window of a seat.
     positions: usize,
     pub(super) cards: Vec<CardPrice>,
+    /// Whether the steps read codes.
+    coded: bool,
     /// The results of each card in host memory.
     pub(super) results: u64,
     /// The results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows, one on the
-    /// packets of a one-token step, and its signals.
+    /// packets of the steps, their signals and the rows they answer.
     pub(super) host: u64,
     pub(super) workers: u64,
 }
@@ -482,26 +502,52 @@ impl Price {
         self.cards.iter().any(|card| card.units > 0)
     }
 
-    /// The price with the planes of the blocks on the matrix units, which take a pair of cards that both step heads.
+    /// Whether the steps read codes, for several seats at once.
+    pub(super) fn coded(&self) -> bool {
+        self.coded
+    }
+
+    /// The heads of both cards of a pair whose blocks and steps run on the matrix units.
+    fn paired(&self) -> io::Result<[Range<usize>; PAIR_CARDS]> {
+        let heads = self.cards.iter().map(|card| card.heads.clone());
+        let heads = <[_; PAIR_CARDS]>::try_from(heads.collect::<Vec<_>>());
+        let both = heads
+            .ok()
+            .filter(|heads| heads.iter().all(|heads| !heads.is_empty()));
+        both.ok_or_else(|| refused("the matrix units off a pair of cards that both step heads"))
+    }
+
+    /// The price with the planes of the blocks on the matrix units.
     pub(super) fn with_units(mut self) -> io::Result<Self> {
-        let [first, second] = self.cards.as_mut_slice() else {
-            return Err(refused("blocks on the matrix units off a pair of cards"));
-        };
-        if first.heads.is_empty() || second.heads.is_empty() {
-            return Err(refused(
-                "blocks on the matrix units with all heads on one card",
-            ));
+        let heads = self.paired()?;
+        let (cards, host) = unit_bytes(heads.each_ref(), self.positions);
+        for (card, units) in self.cards.iter_mut().zip(cards) {
+            card.units = units.kept;
+            card.scratch = card.scratch.max(units.scratch);
         }
-        let (cards, host) = unit_bytes([&first.heads, &second.heads], self.positions);
-        [first.units, second.units] = cards;
         self.host += host + UNIT_SCRIPT_BYTES;
+        Ok(self)
+    }
+
+    /// The price with steps that read codes, for several seats at once.
+    pub(super) fn with_codes(mut self) -> io::Result<Self> {
+        let heads = self.paired()?;
+        let (_, exact) = round_bytes(&heads, self.positions, false)?;
+        let (steps, host) = round_bytes(&heads, self.positions, true)?;
+        for (card, step) in self.cards.iter_mut().zip(steps) {
+            card.step = step.kept;
+            card.scratch = card.scratch.max(step.scratch);
+        }
+        self.host += host - exact;
+        self.coded = true;
         Ok(self)
     }
 
     /// The price with the recurrent heads on as many cards as have room for their part, `most` at the most. A start
     /// that fits with all heads on the first card is never refused for the others. The second card then also takes its
     /// part of the readout, if that still fits: the heads are placed first, and no start is refused for the readout.
-    /// Blocks on the matrix units are priced where the seat asks for them, the file has the types and they fit.
+    /// Blocks on the matrix units and steps that read codes are priced where the seats ask for them, the file has the types
+    /// and they fit.
     ///
     /// # Errors
     ///
@@ -509,16 +555,22 @@ impl Price {
     pub(super) fn admitted(
         directory: &Directory,
         arena: &[u64],
-        seat: &NemochonkSeat<'_>,
+        seat: &NemochonkSeats<'_>,
         allowance: &NemochonkAllowance,
         most: usize,
     ) -> io::Result<Self> {
         let most = most.min(arena.len()).min(DECAYS / HEAD_UNIT);
-        if seat.units
+        if (seat.units || seat.coded)
             && (most, arena.len()) == (PAIR_CARDS, PAIR_CARDS)
             && directory.takes_units()?
         {
-            let price = Self::of(directory, arena, seat, PAIR_CARDS)?.with_units()?;
+            let mut price = Self::of(directory, arena, seat, PAIR_CARDS)?;
+            if seat.units {
+                price = price.with_units()?;
+            }
+            if seat.coded {
+                price = price.with_codes()?;
+            }
             if price.admit(allowance).is_ok() {
                 return price.widened(directory, allowance);
             }
@@ -566,7 +618,7 @@ impl Price {
     pub(super) fn of(
         directory: &Directory,
         arena: &[u64],
-        seat: &NemochonkSeat<'_>,
+        seat: &NemochonkSeats<'_>,
         stepping: usize,
     ) -> io::Result<Self> {
         if arena.len() > PAIR_CARDS {
@@ -597,30 +649,27 @@ impl Price {
             }
         }
         let single = |words: usize| (words * 4) as u64;
-        let planes = sparse_backing(
-            seat.positions,
-            0,
-            &vec![PAGE_BYTES; arena.len()],
-            (seat.requested, seat.effective),
-            None,
-        )
-        .map_err(other)?;
+        // The shared crate says whether the plan's cache is the one this target has.
+        let pages = vec![PAGE_BYTES; arena.len()];
+        let plan = (seat.requested, seat.effective);
+        sparse_backing(seat.positions, 0, &pages, plan, None).map_err(other)?;
+        if !(1..=seat.count).contains(&seat.whole) {
+            return Err(refused("no seats, or no room for one"));
+        }
+        let room = SeatRoomShape::whole(seat.count, seat.positions);
+        let whole = SeatRoomShape::whole(seat.whole, seat.positions);
         let shares = seat_state(1, stepping).map_err(other)?;
         let recurrent = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
-        let attending = NANO
-            .recurrence
-            .map_or(0, |schedule| schedule.attention_layers(NANO.layers));
-        let index = (attending * index_room(seat.positions) * NANO_INDEX_COLUMNS) as u64;
         let own = |rank: usize| shares.get(rank).map_or(0..0, |share| share.heads.clone());
         let heads = (0..arena.len()).map(own).collect::<Vec<_>>();
-        let (steps, signals) = step_bytes(&heads, seat.positions);
+        let (steps, stepping) = round_bytes(&heads, seat.positions, false)?;
         let mut cards = Vec::with_capacity(arena.len());
-        for (rank, (&weights, (sparse, _))) in arena.iter().zip(planes).enumerate() {
+        for (rank, &weights) in arena.iter().enumerate() {
             let heads = own(rank);
-            let recurrence = recurrent.get(rank).map_or([0; 3], |layout| {
-                let [states, history] = layout.lengths().map(|bytes| bytes as u64);
-                [single(HeadPlanes::of(&heads).words()), states, history]
-            });
+            let record = recurrent
+                .get(rank)
+                .map_or(0, |layout| RecordShape::of(layout).bytes as u64);
+            let extent = SeatRoomShape::extent_bytes(CacheBlock::of(rank, arena.len()));
             let mut copies = 0;
             for piece in pieces(rank, &heads)? {
                 let (rows, columns) = piece.shape;
@@ -628,24 +677,22 @@ impl Price {
                 copies = copy_end(copies, stored, piece.rows.len())?;
             }
             cards.push(CardPrice {
+                scratch: steps[rank].scratch.max(LedPlaces::over(0, &heads).bytes),
                 heads,
                 readout: 0..0,
                 arena: weights + QUAD_BYTES as u64,
                 copies,
                 maps: maps.clone(),
-                // The dots fetch a row's next columns ahead, also behind the last row.
-                input: single(INPUT_WORDS) + READ_BEHIND as u64,
-                hidden: single(HIDDEN_WORDS),
+                input: INPUT_BYTES as u64,
                 staged: single(RESULT_WORDS),
                 table: single(TILE_LIMIT * TILE_RECORD),
-                sparse: [
-                    sparse.keys,
-                    sparse.values,
-                    if rank + 1 == arena.len() { index } else { 0 },
-                ],
-                recurrence,
+                seats: SeatPrice {
+                    records: [(seat.whole + STANDING_RECORDS) as u64, record],
+                    extents: [whole.extents() as u64, extent],
+                    lists: room.list_bytes(),
+                },
                 units: 0,
-                step: steps[rank],
+                step: steps[rank].kept,
             });
         }
         let results = single(LANDED_WORDS);
@@ -663,13 +710,14 @@ impl Price {
             + (routed * NEMOCHONK_EXPERTS * size_of::<ProductPair>()) as u64
             + single(BLOCK_ROWS * HOST_ROW_WORDS)
             + PLAN_BYTES * cards.len() as u64
-            + signals
+            + stepping
             + workers
             // Bound both the fetched bytes and their contiguous copy while binding decay matrices.
             + 2 * single(DECAYS * STREAM_WORDS);
         Ok(Self {
             positions: seat.positions,
             cards,
+            coded: false,
             results,
             host,
             workers,
@@ -720,11 +768,11 @@ pub(crate) struct NemochonkQuote {
     /// The weights the rank layout gives each card.
     pub(super) arena: Vec<u64>,
     pub(super) price: Price,
-    pub(super) positions: usize,
+    pub(super) room: SeatRoomShape,
 }
 
 impl NemochonkQuote {
-    /// Prices one seat of the manifest's target over `allowance.cards.len()` cards.
+    /// Prices the seats of the manifest's target over `allowance.cards.len()` cards.
     ///
     /// # Errors
     ///
@@ -733,7 +781,7 @@ impl NemochonkQuote {
     pub(crate) fn of(
         manifest: &ExecutionManifest,
         allowance: &NemochonkAllowance,
-        seat: &NemochonkSeat<'_>,
+        seat: &NemochonkSeats<'_>,
     ) -> io::Result<Self> {
         Self::over(manifest, allowance, seat, allowance.cards.len())
     }
@@ -742,7 +790,7 @@ impl NemochonkQuote {
     pub(super) fn over(
         manifest: &ExecutionManifest,
         allowance: &NemochonkAllowance,
-        seat: &NemochonkSeat<'_>,
+        seat: &NemochonkSeats<'_>,
         most: usize,
     ) -> io::Result<Self> {
         // The price names the short card, so the layout is asked without a limit.
@@ -756,7 +804,7 @@ impl NemochonkQuote {
             directory,
             arena,
             price,
-            positions: seat.positions,
+            room: SeatRoomShape::whole(seat.count, seat.positions),
         })
     }
 
@@ -766,9 +814,14 @@ impl NemochonkQuote {
         self.price.units()
     }
 
-    /// The positions of the seat.
+    /// Whether its steps read codes, for several seats at once.
+    pub(crate) fn coded(&self) -> bool {
+        self.price.coded()
+    }
+
+    /// The positions of a seat.
     pub(crate) fn window(&self) -> u64 {
-        self.positions as u64
+        self.room.window as u64
     }
 
     /// Whether both prices share the target out over the cards in the same way, whatever their windows.

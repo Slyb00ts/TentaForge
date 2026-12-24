@@ -85,7 +85,11 @@ impl NanoStored {
     }
     /// The counts of token tiles that have a loop of their own, the largest first. A record of another count takes the
     /// next larger one, which reads its last tile again: the longer decoders have no room for four loops in a module.
-    pub(super) const fn loops(self) -> &'static [u32] {
+    pub(super) const fn loops(self, wide: bool, activated: bool) -> &'static [u32] {
+        if wide {
+            let long = activated && matches!(self, Self::Iq2Xs);
+            return if long { &[2] } else { &[2, 1] };
+        }
         match self {
             Self::Q8 | Self::Mxfp4 => &[4, 3, 2, 1],
             // their matrices are whole ones over all rows of a block

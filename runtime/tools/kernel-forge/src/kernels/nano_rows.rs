@@ -8,8 +8,9 @@
 //! rows walk it, with the same rounded steps: a row's energy is one sum in column order, and an attended row folds its cards in ascending order, each weighed by the
 //! C library's `exp2f`. No program reads another row, so a row's bits do not depend on its block.
 //!
-//! A row that is no number leaves a one in the fault word, which the host reads before it answers anything.
+//! A row that is no number leaves a one in its own fault word, which the host reads before it answers anything of its seat.
 
+use super::nano_int8::{CodedColumns, WIDE_STEP_BYTES};
 use super::nano_product::ops;
 use super::sampling::divide_f32;
 use crate::asm::Source;
@@ -154,7 +155,7 @@ s_waitcnt vmcnt(0)",
     );
 }
 
-/// A one in the fault word where an energy is no number.
+/// A one in the row's fault word, whose offset `v4` holds, where an energy is no number.
 fn fault(out: &mut Source, energy: u32, word: u32) {
     ops(
         out,
@@ -178,7 +179,7 @@ const SET_WORDS: u32 = 80;
 /// **The visit of the residual streams.** Arguments: `0x00` the streams, `0x08` the update, `0x10` a second addend of the
 /// update or zero, `0x18` the read row, `0x20` a second read row or zero, `0x28` eighteen FP32 words (the nine
 /// coefficients of the mix, three gains, three coefficients of each read), `0x30` and `0x38` the gains of the reads'
-/// norms, `0x40` the fault word, `0x48` the rows, `0x4c` one where all three streams start as the update. A wave takes
+/// norms, `0x40` a fault word a row, `0x48` the rows, `0x4c` one where all three streams start as the update. A wave takes
 /// eight rows, four lanes a row. Sixteen columns of the three streams of a row lie behind each other. What is ahead of a
 /// row's last turn is read and not used, so every plane has a page behind it.
 pub fn visit() -> String {
@@ -206,7 +207,7 @@ v_mul_u32_u24 v1, 36864, v5
 v_add_nc_u32 v1, v1, v3
 v_mul_u32_u24 v2, 12288, v5
 v_add_nc_u32 v2, v2, v3
-v_mov_b32 v4, 0
+v_lshlrev_b32 v4, 2, v5
 v_mov_b32 v14, 0
 v_mov_b32 v15, 0",
     );
@@ -395,7 +396,7 @@ s_cbranch_scc1 .Lwalk_{name}"
 }
 
 /// **The weighted sum of a row's experts.** Arguments: `0x00` expert rows of 768, `0x08` ten places a row, `0x10` ten
-/// weights a row, `0x18` the sums, `0x20` the gains of their norm, `0x28` the fault word, `0x30` the rows. The sum takes
+/// weights a row, `0x18` the sums, `0x20` the gains of their norm, `0x28` a fault word a row, `0x30` the rows. The sum takes
 /// the ten in the order they are listed, and is normalized once. A wave takes eight rows, four lanes a row.
 pub fn combine() -> String {
     let mut out = Source::new(
@@ -418,7 +419,7 @@ v_lshlrev_b32 v3, 4, v3
 v_mul_u32_u24 v1, 40, v5
 v_mul_u32_u24 v2, 3072, v5
 v_add_nc_u32 v2, v2, v3
-v_mov_b32 v4, 0
+v_lshlrev_b32 v4, 2, v5
 v_mov_b32 v14, 0
 global_load_dwordx4 v[16:19], v1, s[6:7]
 global_load_dwordx4 v[20:23], v1, s[6:7] offset:16
@@ -594,7 +595,8 @@ v_cvt_f32_f64 v{result}, {sum}",
 }
 
 /// **The fold of a row over the cards.** Arguments: `0x00` and `0x08` the first card's sums and marks, `0x10` and `0x18`
-/// the second card's or zeros, `0x20` the heads, `0x28` the table of [`exp2`]. A wave is one head of a row.
+/// the second card's or zeros, `0x20` the heads, `0x28` the table of [`exp2`], `0x30` the token tiles of the heads or zero. A
+/// wave is one head of a row.
 pub fn fold() -> String {
     let mut out = Source::new(
         "nano_rows_fold_gfx1201_v1.s",
@@ -604,6 +606,7 @@ pub fn fold() -> String {
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
 s_load_dwordx4 s[12:15], s[0:1], 0x20
+s_load_dwordx2 s[72:73], s[0:1], 0x30
 v_and_b32 v0, 31, v0
 s_lshl_b32 s18, ttmp9, 10
 s_lshl_b32 s17, ttmp9, 3
@@ -654,9 +657,34 @@ global_load_dwordx2 v[14:15], v2, s[10:11]",
     }
     ops(
         &mut out,
-        "global_store_dwordx4 v1, v[40:43], s[12:13]
+        &format!(
+            "global_store_dwordx4 v1, v[40:43], s[12:13]
 global_store_dwordx4 v1, v[44:47], s[12:13] offset:16
-s_endpgm",
+s_cmp_eq_u64 s[72:73], 0
+s_cbranch_scc1 .Ldone
+s_lshr_b32 s19, ttmp9, 4
+v_lshlrev_b32 v3, 3, v0
+s_lshr_b32 s20, ttmp9, 8
+s_mul_i32 s20, s20, {}
+s_and_b32 s21, ttmp9, 15
+s_mul_i32 s21, s21, {}
+s_add_u32 s20, s20, s21
+s_add_u32 s72, s72, s20
+s_addc_u32 s73, s73, 0",
+            128 * WIDE_STEP_BYTES,
+            8 * WIDE_STEP_BYTES
+        ),
     );
+    let coded = CodedColumns {
+        values: 40,
+        count: 8,
+        scratch: 48,
+        scalars: [20, 21],
+    };
+    coded.placed(&mut out, 3, "s19");
+    coded.code(&mut out);
+    coded.stored(&mut out, 72);
+    out.label(".Ldone");
+    out.line("s_endpgm");
     out.finish()
 }

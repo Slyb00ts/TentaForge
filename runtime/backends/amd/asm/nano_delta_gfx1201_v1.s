@@ -5,16 +5,21 @@
 // =============================================================================
 
         .text
-        // mixed, rates, state, output, local heads, tokens
+        // mixed, rates, the seat's entry, output, local heads, tokens, where the state begins in the record
         s_load_dwordx8 s[4:11], s[0:1], 0x0
-        s_load_dwordx2 s[12:13], s[0:1], 0x20
+        s_load_dwordx4 s[12:15], s[0:1], 0x20
         v_lshrrev_b32 v1, 5, v0
         v_and_b32 v0, 31, v0
+        s_wait_kmcnt 0x0
+        s_load_dwordx2 s[30:31], s[8:9], 0x0
+        s_mov_b32 s32, s14
         v_readfirstlane_b32 s15, v1
         s_lshl_b32 s14, ttmp9, 3
         s_add_u32 s14, s14, s15
         s_lshr_b32 s15, s14, 6
         s_wait_kmcnt 0x0
+        s_add_u32 s8, s30, s32
+        s_addc_u32 s9, s31, 0
         s_cmp_eq_u32 s13, 0
         s_cbranch_scc1 .Ldone
         s_cmp_ge_u32 s15, s12

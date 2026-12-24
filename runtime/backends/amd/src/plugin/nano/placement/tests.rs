@@ -40,7 +40,7 @@ fn a_block_costs_what_the_seats_planes_hold() {
     let ranks = ranks(&quote, &answer, parts).unwrap();
     for (rank, held) in ranks.iter().zip(quote.cards().unwrap()) {
         let pool = answer.cache_layers * blocks * rank.cache_bytes_per_block;
-        assert_eq!(pool, held.seat[..3].iter().sum::<u64>());
+        assert_eq!(pool, held.seats[1]);
     }
     for (key, value) in [(1, 1), (2, FP8), (FP8, 1), (1, FP8)] {
         let refusal = crate::plugin::placement::kv_block_bytes(&shape, key, value).unwrap_err();
@@ -48,7 +48,7 @@ fn a_block_costs_what_the_seats_planes_hold() {
     }
 }
 
-/// Every byte the busier card opens is in one named part, but for the recurrent state of a pool cut whole.
+/// Every byte the busier card opens is in one named part, but for the records and the lists of a pool cut whole.
 #[test]
 fn a_working_set_names_every_part() {
     let quote = made_quote(SEAT_POSITIONS);
@@ -65,7 +65,7 @@ fn a_working_set_names_every_part() {
     let runner = RUNNER.map(|bytes| bytes.next_multiple_of(4096));
     let busier = cards.iter().map(|held| held.working).max().unwrap();
     assert_eq!(budget.bytes, busier + runner.iter().sum::<u64>());
-    let state = |held: &super::super::NemochonkHolding| held.seat[3] + held.seat[4];
+    let state = |held: &super::super::NemochonkHolding| held.seats[0] + held.seats[2];
     assert_eq!(
         whole.bytes - budget.bytes,
         cards.iter().map(state).max().unwrap()
@@ -117,7 +117,7 @@ fn a_question_the_engine_does_not_serve_is_refused_by_name() {
     let plan = plan_with(&[]);
     let longest = SEAT_POSITIONS as u64;
     for (window, named) in [
-        ((2, longest), "2 seats"),
+        ((0, longest), "no seat"),
         ((1, 0), "0 positions"),
         ((1, WINDOW as u64 + 1), "1048577 positions"),
     ] {

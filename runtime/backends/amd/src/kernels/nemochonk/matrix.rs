@@ -13,24 +13,24 @@
 //! `acc = fma(fma(f32(sum of the token's codes), -m, f32(I) · w), d, acc)`. So a result's bits depend on its matrix row
 //! and its token row alone, not on the tile, the block or the prompt cut they were computed in.
 //!
+//! [`CodeWidth::Int16`] is `Q16B32`: the scale `d = m / 32639` and the codes `rne(x · (32639 / m))`. A code is
+//! `256 · upper + lower` of two signed bytes, and the matrix unit takes each half as it takes a `Q8B32` row. The two dots,
+//! joined the same way, are the one integer `I`, rounded once to FP32. The rest of the definition is the same.
+//!
 //! **A token tile** is sixteen rows. For every block of 32 columns it holds sixteen FP32 scales and then 32 lanes of
 //! sixteen codes: lane `16 h + t` has token `t`, and the columns [`column`] gives half `h`. Matrices of every type read
-//! the same tiles.
+//! the same tiles. Codes of two bytes have a second run of 32 lanes for their lower halves behind the first one.
 
-use super::plan::{ProductMatrix, past, tile_magic};
+use super::plan::{Lines, ProductMatrix, past, tile_magic};
 use super::refused;
 use crate::kernels::program::{Dispatch, NANO_INT8_TABLE_BYTES, Program};
 use std::io;
 
-/// Columns of one block, and bytes of one block of a token tile.
+/// Columns of one block.
 const BLOCK_COLUMNS: usize = 32;
-pub(super) const STEP_BYTES: usize = 64 + 512;
-/// Token rows of a token tile, and the token tiles and matrix rows of one wave.
+/// Token rows of a token tile, and the matrix rows of one wave.
 pub(super) const TILE_ROWS: usize = 16;
-const WAVE_TILES: usize = 4;
 const WAVE_ROWS: usize = 32;
-/// The most token rows of one record.
-pub(super) const RECORD_ROWS: usize = WAVE_TILES * TILE_ROWS;
 /// Blocks of one wave of the quantizer, and of one turn of a product.
 const QUANTIZED_BLOCKS: usize = 8;
 const TURN_BLOCKS: usize = 4;
@@ -40,6 +40,51 @@ pub(super) const PART_WORDS: usize = 8;
 pub(super) const NO_ROW: u32 = u32::MAX;
 pub(super) const NO_TILE: u32 = u32::MAX - 1;
 
+/// How many bytes a code of an activation has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CodeWidth {
+    Int8,
+    Int16,
+}
+
+impl CodeWidth {
+    /// Bytes of one block of a token tile.
+    pub(super) const fn step_bytes(self) -> usize {
+        match self {
+            Self::Int8 => 64 + 512,
+            Self::Int16 => 64 + 2 * 512,
+        }
+    }
+    /// Bytes of one token tile of rows of `columns`.
+    pub(super) const fn tile_bytes(self, columns: usize) -> usize {
+        columns / BLOCK_COLUMNS * self.step_bytes()
+    }
+    /// Token tiles of one wave.
+    const fn wave_tiles(self) -> usize {
+        match self {
+            Self::Int8 => 4,
+            Self::Int16 => 2,
+        }
+    }
+    /// The most token rows of one record.
+    pub(super) const fn record_rows(self) -> usize {
+        self.wave_tiles() * TILE_ROWS
+    }
+    const fn quantizer(self) -> Program {
+        match self {
+            Self::Int8 => Program::NanoInt8Quantize,
+            Self::Int16 => Program::NanoInt16Quantize,
+        }
+    }
+    /// The program of a stored type that leaves FP32 rows, and the one that leaves the activations of its sums.
+    pub(super) const fn programs(self, code: u32) -> Option<(Program, Option<Program>)> {
+        match self {
+            Self::Int8 => unit_programs(code),
+            Self::Int16 => wide_programs(code),
+        }
+    }
+}
+
 /// The column of a block at byte `at` of the sixteen codes of half `half`: the first eight bytes enter the first matrix
 /// step, which takes the block's first sixteen columns.
 #[cfg(test)]
@@ -47,8 +92,7 @@ pub(super) const fn column(half: usize, at: usize) -> usize {
     16 * (at / 8) + 8 * half + at % 8
 }
 
-/// The program of a stored type that leaves FP32 rows, and the one that leaves the activations of its sums.
-pub(super) const fn unit_programs(code: u32) -> Option<(Program, Option<Program>)> {
+const fn unit_programs(code: u32) -> Option<(Program, Option<Program>)> {
     match code {
         8 => Some((Program::NanoInt8Q8, Some(Program::NanoInt8Q8Up))),
         39 => Some((Program::NanoInt8Mxfp4, Some(Program::NanoInt8Mxfp4Up))),
@@ -62,6 +106,24 @@ pub(super) const fn unit_programs(code: u32) -> Option<(Program, Option<Program>
         17 => Some((Program::NanoInt8Iq2xs, Some(Program::NanoInt8Iq2xsUp))),
         16 => Some((Program::NanoInt8Iq2xxs, Some(Program::NanoInt8Iq2xxsUp))),
         19 => Some((Program::NanoInt8Iq1s, None)),
+        _ => None,
+    }
+}
+
+const fn wide_programs(code: u32) -> Option<(Program, Option<Program>)> {
+    match code {
+        8 => Some((Program::NanoInt16Q8, Some(Program::NanoInt16Q8Up))),
+        39 => Some((Program::NanoInt16Mxfp4, Some(Program::NanoInt16Mxfp4Up))),
+        14 => Some((Program::NanoInt16Q6k, Some(Program::NanoInt16Q6kUp))),
+        21 => Some((Program::NanoInt16Iq3s, None)),
+        18 => Some((Program::NanoInt16Iq3xxs, None)),
+        13 => Some((Program::NanoInt16Q5k, Some(Program::NanoInt16Q5kUp))),
+        12 => Some((Program::NanoInt16Q4k, Some(Program::NanoInt16Q4kUp))),
+        23 => Some((Program::NanoInt16Iq4xs, Some(Program::NanoInt16Iq4xsUp))),
+        22 => Some((Program::NanoInt16Iq2s, None)),
+        17 => Some((Program::NanoInt16Iq2xs, Some(Program::NanoInt16Iq2xsUp))),
+        16 => Some((Program::NanoInt16Iq2xxs, Some(Program::NanoInt16Iq2xxsUp))),
+        19 => Some((Program::NanoInt16Iq1s, None)),
         _ => None,
     }
 }
@@ -147,16 +209,12 @@ pub(super) fn lane_table(
 /// The magnitudes of `IQ2_S`, `IQ2_XS` and `IQ2_XXS`.
 const MAGNITUDES: [u8; 3] = [8, 25, 43];
 
-/// Bytes of one token tile of rows of `columns`.
-pub(super) const fn tile_bytes(columns: usize) -> usize {
-    columns / BLOCK_COLUMNS * STEP_BYTES
-}
-
 /// Token tiles on a card, and the rows they were made from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TokenTiles {
     pub(super) address: u64,
     pub(super) columns: usize,
+    pub(super) width: CodeWidth,
 }
 
 /// FP32 rows for the quantizer. `list` names the row of each slot (or none, [`NO_ROW`]); without it slot `i` is row `i`.
@@ -187,7 +245,7 @@ pub(super) fn quantized(rows: &SourceRows, to: TokenTiles) -> io::Result<Dispatc
     let groups = blocks / QUANTIZED_BLOCKS;
     let workgroups = rows.slots.div_ceil(TILE_ROWS) * groups;
     Ok(Dispatch {
-        program: Program::NanoInt8Quantize,
+        program: to.width.quantizer(),
         barrier: true,
         workgroups: u32::try_from(workgroups).map_err(super::other)?,
         arguments: vec![
@@ -221,21 +279,78 @@ pub(super) enum Leaves {
     Activated,
 }
 
-/// The records of the products of a launch.
+impl ProductMatrix {
+    /// The token tiles at `address` as the matrix reads them.
+    pub(super) const fn tiles(&self, address: u64, width: CodeWidth) -> TokenTiles {
+        TokenTiles {
+            address,
+            columns: self.columns,
+            width,
+        }
+    }
+}
+
+/// The records of the products of a launch, which reads codes of one width.
 pub(super) struct ProductParts {
     address: u64,
     words: Vec<u32>,
     limit: usize,
+    width: CodeWidth,
 }
 
 impl ProductParts {
     /// Records for a table at `address` with room for `limit` of them.
-    pub(super) fn at(address: u64, limit: usize) -> Self {
+    pub(super) fn at(address: u64, limit: usize, width: CodeWidth) -> Self {
         Self {
             address,
             words: Vec::new(),
             limit,
+            width,
         }
+    }
+    /// Runs of one matrix over the token tiles of `rows` rows. Their answers lie side by side in the rows of `to`.
+    pub(super) fn over(
+        &mut self,
+        runs: &[ProductMatrix],
+        tiles: u64,
+        rows: usize,
+        to: Lines,
+    ) -> io::Result<Option<Dispatch>> {
+        let Some(first) = runs.first() else {
+            return Err(refused("a product of no matrix"));
+        };
+        let mut column = 0;
+        let parts = runs.iter().map(|&matrix| {
+            let output = past(to.first, column);
+            column += matrix.rows;
+            ProductPart {
+                matrix,
+                tile: 0,
+                rows,
+                output,
+            }
+        });
+        let parts = parts.collect::<Vec<_>>();
+        let tiles = first.tiles(tiles, self.width);
+        let leaves = Leaves::Rows { stride: to.stride };
+        matrix_products(self, &parts, tiles, leaves)
+    }
+    /// The activations of a whole matrix over the token tiles of `rows` rows.
+    pub(super) fn activated(
+        &mut self,
+        matrix: ProductMatrix,
+        tiles: u64,
+        rows: usize,
+        output: u64,
+    ) -> io::Result<Option<Dispatch>> {
+        let part = ProductPart {
+            matrix,
+            tile: 0,
+            rows,
+            output,
+        };
+        let tiles = matrix.tiles(tiles, self.width);
+        matrix_products(self, &[part], tiles, Leaves::Activated)
     }
     pub(super) fn bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -245,10 +360,13 @@ impl ProductParts {
 impl Leaves {
     /// Bytes from one token row's results to the next one's, or from one token tile's to the next one's, and from one
     /// record's to the next one's.
-    fn pitches(self, rows: usize) -> (usize, usize) {
+    fn pitches(self, rows: usize, width: CodeWidth) -> (usize, usize) {
         match self {
-            Self::Rows { stride } => (stride * 4, RECORD_ROWS * stride * 4),
-            Self::Activated => (tile_bytes(rows), WAVE_TILES * tile_bytes(rows)),
+            Self::Rows { stride } => (stride * 4, width.record_rows() * stride * 4),
+            Self::Activated => {
+                let tile = width.tile_bytes(rows);
+                (tile, width.wave_tiles() * tile)
+            }
         }
     }
 }
@@ -258,19 +376,20 @@ pub(super) fn part_records(
     words: &mut Vec<u32>,
     (far, to): (u64, u64),
     (tile, rows): (usize, usize),
-    leaves: Leaves,
+    (leaves, width): (Leaves, CodeWidth),
     matrix_rows: usize,
 ) -> io::Result<()> {
-    let (_, step) = leaves.pitches(matrix_rows);
-    for record in 0..rows.div_ceil(RECORD_ROWS) {
+    let (_, step) = leaves.pitches(matrix_rows, width);
+    let most = width.record_rows();
+    for record in 0..rows.div_ceil(most) {
         let to = to + (record * step) as u64;
         words.extend([
             far as u32,
             (far >> 32) as u32,
             to as u32,
             (to >> 32) as u32,
-            u32::try_from(tile + record * WAVE_TILES).map_err(super::other)?,
-            (rows - record * RECORD_ROWS).min(RECORD_ROWS) as u32,
+            u32::try_from(tile + record * width.wave_tiles()).map_err(super::other)?,
+            (rows - record * most).min(most) as u32,
             0,
             0,
         ]);
@@ -299,7 +418,9 @@ pub(super) fn recorded_products(
     let blocks = matrix.columns / BLOCK_COLUMNS;
     // a type of 256 columns takes them all in one turn
     let turn = TURN_BLOCKS.max(matrix.storage.elements / BLOCK_COLUMNS);
-    let program = unit_programs(matrix.storage.code)
+    let program = tiles
+        .width
+        .programs(matrix.storage.code)
         .filter(|_| {
             tiles.columns == matrix.columns
                 && blocks.is_multiple_of(turn)
@@ -320,7 +441,7 @@ pub(super) fn recorded_products(
     if workgroups == 0 || workgroups as u64 * inner as u64 > u64::from(u32::MAX) {
         return Err(refused("a launch of no or too many products"));
     }
-    let (pitch, _) = leaves.pitches(matrix.rows);
+    let (pitch, _) = leaves.pitches(matrix.rows, tiles.width);
     Ok(Dispatch {
         program,
         barrier: true,
@@ -373,7 +494,7 @@ pub(super) fn matrix_products(
             &mut parts.words,
             (part.matrix.weights - shape.weights, part.output - output),
             (part.tile, part.rows),
-            leaves,
+            (leaves, tiles.width),
             shape.rows,
         )?;
     }

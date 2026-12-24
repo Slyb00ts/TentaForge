@@ -9,13 +9,13 @@
 //! card, so a host that goes by these figures can refuse a start the load would still take.
 //!
 //! Two things a load needs are in no figure of the tensor placement, because the record has no field for them: the
-//! bound on a card's page tables, and under one byte budget the recurrent state, which the budget has to hold beside
-//! the cache. Under a pool cut whole that state is in the working set.
+//! bound on a card's page tables, and under one byte budget the recurrent states and the lists of the seats' blocks, which
+//! the budget has to hold beside the cache. Under a pool cut whole both are in the working set.
 
 use super::{
     AmdPluginRefusal, AmdPluginResult, DEVICE_ALLOCATION_GRANULE_BYTES, NemochonkAllowance,
-    NemochonkQuote, PAIR_CARDS, Role, admit_ranks, admit_target, admit_window, load_refusal,
-    priced, resolve_plan, role, runner_allocations, settled, unanswered,
+    NemochonkQuote, PAIR_CARDS, Role, admit_ranks, admit_target, admit_window, counted,
+    load_refusal, priced, resolve_plan, role, runner_allocations, settled, unanswered,
 };
 use crate::kernels::nemochonk::INDEX_BYTES;
 use crate::plugin::placement::amd_charge;
@@ -33,7 +33,7 @@ use tenta_pool_runtime::WorkingParts;
 use tenta_tensor_parallel::nemochonk::sparse_backing;
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, grid_shares};
 
-/// What one block of the seat's cache costs in one sparse layer over both cards. The index row counts with the keys.
+/// What one block of a seat's cache costs in one sparse layer over both cards. The index row counts with the keys.
 ///
 /// # Errors
 ///
@@ -63,7 +63,7 @@ pub(crate) fn block(key: u32, value: u32) -> AmdPluginResult<Block> {
         value_bytes_per_block: planes.values / layers,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
-        // A budget cut to the cache's reach would leave the recurrent state no room.
+        // A budget cut to the cache's reach would leave the recurrent states no room.
         most_pool_bytes: 0,
     })
 }
@@ -73,7 +73,7 @@ pub(crate) fn block(key: u32, value: u32) -> AmdPluginResult<Block> {
 ///
 /// # Errors
 ///
-/// A card of another target, a question without its manifest, or a seat or a file the engine does not serve.
+/// A card of another target, a question without its manifest, or a window or a file the engine does not serve.
 pub(crate) fn working_set(
     card: &NativeContext,
     manifest: Option<(&[u8], ContentHashRepr)>,
@@ -97,7 +97,7 @@ pub(crate) fn working_set(
 ///
 /// # Errors
 ///
-/// Another group than two cards, a card of another target, another cache than FP8 E4M3, or a seat or a file the engine
+/// Another group than two cards, a card of another target, another cache than FP8 E4M3, or a window or a file the engine
 /// does not serve.
 pub(crate) fn tensor_placement(
     card: &NativeContext,
@@ -133,8 +133,9 @@ fn quoted(
         weights: None,
         host: u64::MAX,
     };
-    let quote = priced(&manifest, &room, positions, (plan, &answers))?;
-    Ok(settled(answers, quote.units()).map(|_| quote))
+    let seats = counted(seats, pool_mode_of(plan) == PoolMode::OneBudget);
+    let quote = priced(&manifest, &room, (seats, positions), (plan, &answers))?;
+    Ok(settled(answers, &quote).map(|_| quote))
 }
 
 /// The allocations of the busier card beside its weights and its cache. A host reads one working set for the whole
@@ -148,7 +149,7 @@ fn card_parts(
     let working = quote.working().map_err(|error| load_refusal(&error))?;
     let states = cards.iter().map(|held| match mode {
         PoolMode::OneBudget => [0; 2],
-        PoolMode::Seats => [held.seat[3], held.seat[4]],
+        PoolMode::Seats => [held.seats[0], held.seats[2]],
     });
     let (working, state) = working
         .iter()

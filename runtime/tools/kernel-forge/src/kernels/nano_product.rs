@@ -16,7 +16,7 @@
 //! **Four matrix rows share a register.** The four lanes of a quad each load four bytes of one matrix row and exchange
 //! them, so a lane then holds the bytes of its own column in all four rows. The same decode serves four weights.
 
-use super::nano_lone::NANO_LISTED_MATRIX;
+use super::nano_step::NANO_LISTED_MATRIX;
 use crate::asm::{LoadQueue, Source};
 
 /// Matrix rows of one wave, and columns of one step.

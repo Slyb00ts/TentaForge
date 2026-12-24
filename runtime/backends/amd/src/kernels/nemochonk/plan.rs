@@ -7,6 +7,8 @@
 //! A stage is a list of packets that may run beside each other. The first packet of a stage waits for every
 //! packet before it. No function here reads or writes a card.
 
+use super::rows::READ_BEHIND;
+use super::seats::ENTRY_BYTES;
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
@@ -41,13 +43,16 @@ const ACTIVATED: u64 = 1 << 63;
 
 /// FP32 words of a card's results. Every pick of a routed block may lie on one card, the shared rows beside them.
 pub(super) const RESULT_WORDS: usize = BLOCK_ROWS * (STREAM_WORDS + GATES * LATENT_WORDS);
-/// The word of a card's results in host memory that a choice of positions sets once a score is no number. It lies behind
-/// all results and stays zero as long as the target answers.
+/// The word of a card's results in host memory that a choice of positions sets once a score of its first row is no number,
+/// and behind it those of the others. They lie behind all results and stay zero as long as the target answers.
 pub(super) const FAULT: usize = RESULT_WORDS;
 /// The words of a card's results in host memory.
-pub(super) const LANDED_WORDS: usize = RESULT_WORDS + 16;
+pub(super) const LANDED_WORDS: usize = RESULT_WORDS + BLOCK_ROWS;
 /// The first positions in order come first, the list of a row that sees no others. Then up to 4,096 words a row.
 pub(super) const INPUT_WORDS: usize = NANO_CHOSEN_POSITIONS + BLOCK_ROWS * 4096;
+/// Where the entry of the launch's seat lies, behind what a program may read past the last row, and the bytes of it all.
+pub(super) const ENTRY_AT: usize = INPUT_WORDS * 4 + READ_BEHIND;
+pub(super) const INPUT_BYTES: usize = ENTRY_AT + ENTRY_BYTES;
 const _: () = assert!(BLOCK_ROWS * (LATENT_WORDS + STREAM_WORDS) <= BLOCK_ROWS * 4096);
 /// Activations of one launch: every pick of a row may lie on one card, its shared pair beside them.
 pub(super) const HIDDEN_WORDS: usize = BLOCK_ROWS * (GATES + 1) * PAIR_WORDS;
@@ -58,7 +63,7 @@ pub(super) const DECAYS: usize = 24;
 /// gate, and a tile of four matrix rows holds one strength of each.
 pub(super) const HEAD_UNIT: usize = 4;
 /// Words of a query or a key of one head, and of a value, which is also the head's part of a delta row.
-const KEY_WORDS: usize = 128;
+pub(super) const KEY_WORDS: usize = 128;
 pub(super) const HEAD_WORDS: usize = 64;
 /// Rows of one wave of the convolution (`SLICE_ROWS` of its generator), and value words of one group of the delta rule.
 const MIX_ROWS: usize = 32;
@@ -72,7 +77,7 @@ pub(super) const HEAD_BANDS: [(usize, usize); 5] = [
     (1, HEAD_WORDS),
 ];
 /// Words of one head in a mixed row: a query, three keys and three values.
-const HEAD_LANES: usize = 4 * KEY_WORDS + 3 * HEAD_WORDS;
+pub(super) const HEAD_LANES: usize = 4 * KEY_WORDS + 3 * HEAD_WORDS;
 /// Rates of one head: its decay, and the strengths of its three writes.
 const HEAD_RATES: usize = 4;
 /// One recurrent row of all heads: 24 queries and 72 keys of 128, then 72 values of 64.
@@ -135,7 +140,25 @@ impl RowPlane {
     pub(super) const fn row(self, row: usize) -> usize {
         self.first + row * self.stride
     }
+    /// The rows from `row` on.
+    const fn from(self, row: usize) -> Self {
+        Self {
+            first: self.row(row),
+            stride: self.stride,
+            rows: self.rows - row,
+        }
+    }
 }
+
+/// Rows behind each other that belong to one seat, and the address of the seat's entry.
+#[derive(Clone, Debug)]
+pub(super) struct SeatRows {
+    pub(super) rows: Range<usize>,
+    pub(super) entry: u64,
+}
+
+/// The ones of [`HeadPlanes`].
+pub(super) const ONES: usize = 256;
 
 /// The planes of a card that steps some of the heads, one behind the other.
 #[derive(Clone, Copy, Debug)]
@@ -150,7 +173,8 @@ pub(super) struct HeadPlanes {
     pub(super) gated: RowPlane,
     /// The normed rows of all heads. Only the first card has them: the output product runs there.
     pub(super) normed: RowPlane,
-    /// The first of 256 ones the sigmoid gate multiplies, written once at the load.
+    /// The first of [`ONES`] ones the sigmoid gate multiplies, written once at the load. They lie in front, so that planes of
+    /// any rows over one buffer find the same ones.
     pub(super) ones: usize,
 }
 
@@ -163,7 +187,7 @@ impl HeadPlanes {
     pub(super) const fn over(heads: &Range<usize>, rows: usize) -> Self {
         let own = heads.end - heads.start;
         let projected = RowPlane {
-            first: 0,
+            first: ONES,
             stride: own * HEAD_LANES,
             rows,
         };
@@ -183,11 +207,24 @@ impl HeadPlanes {
             delta,
             gated,
             normed,
-            ones: normed.end(),
+            ones: 0,
         }
     }
     pub(super) const fn words(&self) -> usize {
-        self.ones + 256
+        self.normed.end()
+    }
+}
+
+impl HeadPlanes {
+    /// The planes of the rows from `row` on, as the programs that walk a seat's rows read them.
+    const fn from(&self, row: usize) -> Self {
+        Self {
+            projected: self.projected.from(row),
+            convolved: self.convolved.from(row),
+            rates: self.rates.from(row),
+            delta: self.delta.from(row),
+            ..*self
+        }
     }
 }
 
@@ -560,6 +597,10 @@ impl BlockBuffers {
     pub(super) const fn rows(self) -> u64 {
         past(self.input, NANO_CHOSEN_POSITIONS)
     }
+    /// The entry of the launch's seat.
+    pub(super) const fn entry(self) -> u64 {
+        self.input + ENTRY_AT as u64
+    }
 }
 
 /// Every matrix over the same rows, one packet a matrix, and the words of all results. The rows of one matrix
@@ -574,16 +615,17 @@ pub(super) fn product_stage(
     let mut used = 0;
     for &matrix in matrices {
         if !matrix.storage.tiled() {
-            if rows != 1 || matrices.len() != 1 {
-                return Err(refused("several rows of a type without a tile program"));
+            // Nothing takes several rows of the type at once, so each has a packet of its own.
+            for row in 0..rows {
+                let product = Product {
+                    matrix,
+                    input: past(buffers.rows(), row * matrix.columns),
+                    output: past(buffers.results, used + row * matrix.rows),
+                };
+                stage.push(lone_product(product, false)?);
             }
-            let product = Product {
-                matrix,
-                input: buffers.rows(),
-                output: buffers.results,
-            };
-            stage.push(lone_product(product, false)?);
-            return Ok((stage, matrix.rows));
+            used += rows * matrix.rows;
+            continue;
         }
         let from = Lines {
             first: buffers.rows(),
@@ -645,8 +687,9 @@ pub(super) struct RecurrentHome {
     pub(super) inputs: [Vec<ProductMatrix>; 5],
     /// The block's own [`HeadPlanes`].
     pub(super) planes: u64,
-    pub(super) history: u64,
-    pub(super) state: u64,
+    /// Where the layer's past rows and its matrices begin in the card's part of a seat's record.
+    pub(super) history: usize,
+    pub(super) state: usize,
     /// The taps of the card's channels, packed.
     pub(super) conv: u64,
     /// The gain of the card's first head.
@@ -675,7 +718,7 @@ fn packet(
 }
 
 /// One card's heads of a recurrent layer over `rows` consecutive rows. The convolution and the delta rule walk the
-/// rows in order inside their programs, from the state the last block left. No head reads another one, so the heads
+/// rows in order inside their programs, from the state the last block left in the seat's record. No head reads another one, so the heads
 /// may lie on any cards. The first card's normed rows go to their place in its plane, those of another card to its
 /// results, packed.
 pub(super) fn recurrent_stages(
@@ -733,10 +776,13 @@ impl RecurrentHome {
                 stride: planes.gated.stride,
             }
         };
-        let stepped = self.stepping(rows, &planes, to)?;
+        let seat = [SeatRows {
+            rows: 0..rows,
+            entry: buffers.entry(),
+        }];
         Ok(RecurrentStages {
-            mixed: vec![vec![self.mixing(rows, &planes)?]],
-            stepped: stepped.map(|packet| vec![packet]).into(),
+            mixed: vec![self.mixing(&seat, &planes)?],
+            stepped: self.stepping(&seat, &planes, to)?.into(),
         })
     }
     /// Where the rows of q, k, v, beta and gate go in the card's planes.
@@ -755,8 +801,20 @@ impl RecurrentHome {
         ]
     }
 
-    /// The convolution of the projected rows, with the unit norm of their queries and keys. It reads no rate.
-    pub(super) fn mixing(&self, rows: usize, planes: &HeadPlanes) -> io::Result<Dispatch> {
+    /// The convolution of the projected rows of each seat, with the unit norm of their queries and keys: a packet a seat. It
+    /// reads no rate.
+    pub(super) fn mixing(
+        &self,
+        seats: &[SeatRows],
+        planes: &HeadPlanes,
+    ) -> io::Result<Vec<Dispatch>> {
+        let mixed = |seat: &SeatRows| {
+            self.mixed(seat.rows.len(), &planes.from(seat.rows.start), seat.entry)
+        };
+        seats.iter().map(mixed).collect()
+    }
+
+    fn mixed(&self, rows: usize, planes: &HeadPlanes, entry: u64) -> io::Result<Dispatch> {
         let at = |plane: RowPlane| past(self.planes, plane.first);
         let channels = planes.projected.stride;
         let word = |low: usize, high: usize| low as u64 | ((high as u64) << 32);
@@ -767,52 +825,88 @@ impl RecurrentHome {
             vec![
                 (0x00, at(planes.convolved)),
                 (0x08, at(planes.projected)),
-                (0x10, self.history),
+                (0x10, entry),
                 (0x18, self.conv),
                 (0x20, word(channels, rows)),
                 (0x28, word(4 * self.heads.len(), slices.ilog2() as usize)),
+                (0x30, self.history as u64),
             ],
         )
     }
 
-    /// The strengths, the delta rule, its gate, and the norm, whose rows go to `to`. Each reads what the one before it
-    /// wrote, and the first two the row's exponents.
+    /// The strengths, the delta rule with a packet a seat, its gate, and the norm, whose rows go to `to`. Each stage reads
+    /// what the one before it wrote, and the first two the rows' exponents. `seats` name all rows.
     pub(super) fn stepping(
         &self,
-        rows: usize,
+        seats: &[SeatRows],
         planes: &HeadPlanes,
         to: Lines,
-    ) -> io::Result<[Dispatch; 4]> {
+    ) -> io::Result<[Vec<Dispatch>; 4]> {
+        let rows = seats.last().map_or(0, |seat| seat.rows.end);
+        let beta = Lines {
+            first: past(self.planes, planes.beta.first),
+            stride: planes.beta.stride,
+        };
+        let ones = past(self.planes, planes.ones);
+        let delta = |seat: &SeatRows| {
+            self.delta(seat.rows.len(), &planes.from(seat.rows.start), seat.entry)
+        };
+        Ok([
+            vec![self.strengths(rows, planes, beta, ones)?],
+            seats.iter().map(delta).collect::<io::Result<_>>()?,
+            vec![self.gated(rows, planes)?],
+            vec![self.normed(rows, planes, to)?],
+        ])
+    }
+
+    fn delta(&self, rows: usize, planes: &HeadPlanes, entry: u64) -> io::Result<Dispatch> {
         let heads = self.heads.len();
         let at = |plane: RowPlane| past(self.planes, plane.first);
-        // One group a row: three strengths a head behind the row's exponents.
-        let strengths = packet(
-            Program::Elementwise,
-            rows,
-            elementwise_arguments(
-                past(at(planes.rates), heads),
-                past(self.planes, planes.ones),
-                at(planes.beta),
-                0,
-                rows * 3 * heads,
-                ElementwiseOp::SigmoidGate,
-                3 * heads,
-                [planes.rates.stride, 0, planes.beta.stride, 0],
-            ),
-        )?;
-        let delta = packet(
+        packet(
             Program::NanoDelta,
             planes.delta.stride / DELTA_VALUES,
             vec![
                 (0, at(planes.convolved)),
                 (8, at(planes.rates)),
-                (16, self.state),
+                (16, entry),
                 (24, at(planes.delta)),
                 (32, heads as u64 | ((rows as u64) << 32)),
+                (40, self.state as u64),
             ],
-        )?;
+        )
+    }
+
+    /// Three strengths a head behind each row's exponents, from the projections `beta`. It is one group a row. `ones` are
+    /// 256 of them.
+    pub(super) fn strengths(
+        &self,
+        rows: usize,
+        planes: &HeadPlanes,
+        beta: Lines,
+        ones: u64,
+    ) -> io::Result<Dispatch> {
+        let heads = self.heads.len();
+        packet(
+            Program::Elementwise,
+            rows,
+            elementwise_arguments(
+                past(self.planes, planes.rates.first + heads),
+                ones,
+                beta.first,
+                0,
+                rows * 3 * heads,
+                ElementwiseOp::SigmoidGate,
+                3 * heads,
+                [planes.rates.stride, 0, beta.stride, 0],
+            ),
+        )
+    }
+
+    /// The gate of what the delta rule answered.
+    pub(super) fn gated(&self, rows: usize, planes: &HeadPlanes) -> io::Result<Dispatch> {
+        let at = |plane: RowPlane| past(self.planes, plane.first);
         let count = rows * planes.delta.stride;
-        let gated = packet(
+        packet(
             Program::Elementwise,
             count / 256,
             elementwise_flat(
@@ -823,15 +917,24 @@ impl RecurrentHome {
                 count,
                 ElementwiseOp::SiluGate,
             ),
-        )?;
-        // Heads of 64, each with its own part of the gain.
+        )
+    }
+
+    /// The norm of the gated heads of 64, each with its own part of the gain.
+    pub(super) fn normed(
+        &self,
+        rows: usize,
+        planes: &HeadPlanes,
+        to: Lines,
+    ) -> io::Result<Dispatch> {
+        let heads = self.heads.len();
         let strides = |row: usize| NormStrides {
             row,
             group: HEAD_WORDS,
         };
         let norm = stream::norm(
             to.first,
-            at(planes.gated),
+            past(self.planes, planes.gated.first),
             self.gain,
             HEAD_WORDS,
             heads,
@@ -842,12 +945,11 @@ impl RecurrentHome {
             1e-5,
             None,
         )?;
-        let norm = packet(
+        packet(
             Program::StreamNorm,
             norm.workgroups as usize,
             norm.arguments,
-        )?;
-        Ok([strengths, delta, gated, norm])
+        )
     }
 }
 
@@ -878,7 +980,7 @@ pub(super) fn recurrent_output(
 /// Taps of the causal convolution, the row's own among them.
 pub(super) const NANO_TAPS: usize = 4;
 
-/// Card addresses of one sparse layer's stored rows on one card.
+/// Card addresses of one sparse layer's stored rows on one card, in the first block of the pool.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SparseHome {
     pub(super) keys: u64,

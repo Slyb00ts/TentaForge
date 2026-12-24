@@ -94,6 +94,14 @@ pub(super) struct Read {
     pub(super) gain: u64,
 }
 
+/// Where a visit also leaves its reads as token tiles of 16-bit codes, by address, and zero for a place it does not write.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ReadTiles {
+    /// The first read's, on two cards.
+    pub(super) read: [u64; 2],
+    pub(super) shortcut: u64,
+}
+
 /// One visit of the residual streams of a block: rows of 3,072 words by address.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Visit {
@@ -104,6 +112,7 @@ pub(super) struct Visit {
     pub(super) shortcut: Option<Read>,
     /// [`VISIT_WORDS`] words.
     pub(super) constants: u64,
+    /// A word a row, which one that is no number sets.
     pub(super) fault: u64,
     pub(super) rows: usize,
 }
@@ -114,12 +123,15 @@ impl Visit {
         packet(Program::NanoRowsVisit, groups, self.arguments()?)
     }
 
-    /// The visit of one row by many waves, with the bits of [`Self::packet`].
-    pub(super) fn lone(&self) -> io::Result<Dispatch> {
-        if self.rows != 1 {
-            return Err(refused("a lone visit of more rows"));
-        }
-        packet(Program::NanoLoneVisit, 1, self.arguments()?)
+    /// The visit with many waves a row. It has the bits of [`Self::packet`].
+    pub(super) fn stepped(&self, tiles: ReadTiles) -> io::Result<Dispatch> {
+        let mut arguments = self.arguments()?;
+        arguments.extend([
+            (0x50, tiles.read[0]),
+            (0x58, tiles.read[1]),
+            (0x60, tiles.shortcut),
+        ]);
+        packet(Program::NanoStepVisit, self.rows, arguments)
     }
 
     fn arguments(&self) -> io::Result<Vec<(usize, u64)>> {
@@ -153,6 +165,7 @@ pub(super) struct ExpertReduction {
     pub(super) weights: u64,
     pub(super) output: u64,
     pub(super) gain: u64,
+    /// A word a row, which one that is no number sets.
     pub(super) fault: u64,
     pub(super) rows: usize,
 }
@@ -163,12 +176,11 @@ impl ExpertReduction {
         packet(Program::NanoRowsCombine, groups, self.arguments())
     }
 
-    /// The reduction of one row by many waves, with the bits of [`Self::packet`].
-    pub(super) fn lone(&self) -> io::Result<Dispatch> {
-        if self.rows != 1 {
-            return Err(refused("a lone reduction of more rows"));
-        }
-        packet(Program::NanoLoneCombine, 1, self.arguments())
+    /// The reduction with many waves a row. It has the bits of [`Self::packet`]. It also leaves the rows as token tiles of 16-bit codes, where their address is not zero.
+    pub(super) fn stepped(&self, tiles: u64) -> io::Result<Dispatch> {
+        let mut arguments = self.arguments();
+        arguments.push((0x38, tiles));
+        packet(Program::NanoStepCombine, self.rows, arguments)
     }
 
     fn arguments(&self) -> Vec<(usize, u64)> {
@@ -196,11 +208,12 @@ impl ExpertSums {
     pub(super) const MARK_BYTES: usize = HEADS * 8;
 }
 
-/// The heads of `count` rows from what one or two cards left.
+/// The heads of `count` rows from what one or two cards left, and their token tiles of 16-bit codes where `tiles` is not
+/// zero.
 pub(super) fn folded(
     first: ExpertSums,
     second: Option<ExpertSums>,
-    heads: u64,
+    (heads, tiles): (u64, u64),
     powers: u64,
     count: usize,
 ) -> io::Result<Dispatch> {
@@ -218,6 +231,7 @@ pub(super) fn folded(
             (0x18, second.marks),
             (0x20, heads),
             (0x28, powers),
+            (0x30, tiles),
         ],
     )
 }

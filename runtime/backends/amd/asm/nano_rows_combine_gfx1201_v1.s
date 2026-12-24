@@ -19,7 +19,7 @@
         v_mul_u32_u24 v1, 40, v5
         v_mul_u32_u24 v2, 3072, v5
         v_add_nc_u32 v2, v2, v3
-        v_mov_b32 v4, 0
+        v_lshlrev_b32 v4, 2, v5
         v_mov_b32 v14, 0
         global_load_dwordx4 v[16:19], v1, s[6:7]
         global_load_dwordx4 v[20:23], v1, s[6:7] offset:16

@@ -11,6 +11,11 @@
 //! The index takes four heads of 128 and the attention sixteen heads of 256, both against E4M3 codes. A query is read
 //! *turned*: the heads of a column lie together, so one scalar load brings a column of all of them, and the vector
 //! registers hold nothing but the stored side and the sums.
+//!
+//! **The cache of a seat lies in blocks** of [`NANO_BLOCK_POSITIONS`] positions of the pool, on every card at the same
+//! number, and the seat's list names them in order. Runs of sixteen positions lie on the cards in turn. A list of
+//! positions holds *slots*: the number of a card's block times its distance in units of 256 bytes, and the position's
+//! place on the card in it. So a slot leads to the keys and to the values of every layer without the seat's list.
 
 use super::nano_product::ops;
 use super::nano_rows::{LOG2_E, sqrt_f32};
@@ -23,6 +28,8 @@ pub const NANO_INDEX_COLUMNS: usize = 128;
 const ATTENDED_COLUMNS: usize = 256;
 /// The most positions a row attends to.
 pub const NANO_CHOSEN_POSITIONS: usize = 2048;
+/// Positions of a block of the cache, over both cards.
+pub const NANO_BLOCK_POSITIONS: usize = 32;
 
 /// `v` of every lane, and of the lane 16, 8, 4, 2 and 1 away, added up. All lanes end with the sum.
 fn tree_f64(out: &mut Source, v: u32, t: u32) {
@@ -47,7 +54,7 @@ fn tree_f64(out: &mut Source, v: u32, t: u32) {
 }
 
 /// The same over FP32, or over unsigned words.
-fn tree(out: &mut Source, v: u32, t: u32, kind: &str) {
+pub(super) fn tree(out: &mut Source, v: u32, t: u32, kind: &str) {
     out.line(&format!("v_permlanex16_b32 v{t}, v{v}, s24, s25"));
     out.line(&format!("v_add_{kind} v{v}, v{t}, v{v}"));
     for step in [8, 4, 2, 1] {
@@ -57,8 +64,10 @@ fn tree(out: &mut Source, v: u32, t: u32, kind: &str) {
     }
 }
 
-fn lanes(out: &mut Source) {
-    ops(out, "s_mov_b32 s24, 0x76543210\ns_mov_b32 s25, 0xfedcba98");
+/// The lanes of `v_permlanex16_b32` in their order, in the scalar pair `first`.
+pub(super) fn lanes(out: &mut Source, first: u32) {
+    out.line(&format!("s_mov_b32 s{first}, 0x76543210"));
+    out.line(&format!("s_mov_b32 s{}, 0xfedcba98", first + 1));
 }
 
 /// **The norm of the index's query rows.** Arguments: `0x00` rows of 3,072, `0x08` the gain, `0x10` the bias, `0x18` the
@@ -97,7 +106,7 @@ s_waitcnt lgkmcnt(0)",
             floor >> 32
         ),
     );
-    lanes(&mut out);
+    lanes(&mut out, 24);
     let load = |out: &mut Source, to: u32, lane: u32, base: u32, steps: std::ops::Range<u32>| {
         for i in steps {
             out.line(&format!(
@@ -232,10 +241,11 @@ const SCORED_ROWS: usize = 2;
 const SETS: usize = 4;
 const STAGE: usize = 4;
 
-/// **The index scores of every position for every row.** Arguments: `0x00` the index codes, 128 a position, `0x08` turned
-/// queries, `[rows][128][4]`, `0x10` four head weights a row, `0x18` the scores as sorted words, `[rows][stride]`, `0x20`
-/// the rows and the stride, `0x28` the pairs of rows and `2^32 / pairs` rounded up. Workgroup `block * pairs + pair` is
-/// 128 positions of two rows, a lane a position in each of four sets.
+/// **The index scores of every position of a seat for its rows.** Arguments: `0x00` the layer's index codes in the first
+/// block, 128 a position, `0x08` turned queries, `[rows][128][4]`, `0x10` four head weights a row, `0x18` the scores as
+/// sorted words, `[rows][stride]`, `0x20` the rows and the stride, `0x28` the pairs of rows and `2^32 / pairs` rounded up,
+/// `0x30` the seat's entry, `0x38` the bytes from one block to the next. Workgroup `part * pairs + pair` is 128 positions of
+/// two rows, a block a set and a lane a position of each.
 ///
 /// A head's dot is one fused chain in column order. The score adds each dot that is not negative by its weight over the
 /// root of 512. The word of a score orders as the score does, and is all ones for a score that is no number.
@@ -250,9 +260,11 @@ pub fn scores() -> String {
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
-s_load_dwordx4 s[12:15], s[0:1], 0x20
+s_load_dwordx8 s[12:19], s[0:1], 0x20
 v_and_b32 v0, 31, v0
 s_waitcnt lgkmcnt(0)
+s_load_dwordx2 s[24:25], s[16:17], 0x8
+s_mov_b32 s26, s18
 s_mul_hi_u32 s16, ttmp9, s15
 s_cmp_eq_u32 s14, 1
 s_cselect_b32 s16, ttmp9, s16
@@ -261,7 +273,10 @@ s_sub_u32 s17, ttmp9, s17
 s_lshl_b32 s17, s17, 1
 s_lshl_b32 s18, s16, 7
 v_or_b32 v1, s18, v0
-v_lshlrev_b32 v2, 7, v1
+v_lshlrev_b32 v2, 7, v0
+s_lshl_b32 s19, s16, 4
+s_waitcnt lgkmcnt(0)
+s_load_dwordx4 s[28:31], s[24:25], s19
 s_lshl_b32 s19, s17, 4
 s_add_u32 s20, s8, s19
 s_addc_u32 s21, s9, 0
@@ -270,15 +285,29 @@ s_lshl_b32 s19, s17, 11
 s_add_u32 s20, s6, s19
 s_addc_u32 s21, s7, 0
 s_add_u32 s22, s20, 2048
-s_addc_u32 s23, s21, 0",
+s_addc_u32 s23, s21, 0
+s_waitcnt lgkmcnt(0)",
     );
     for set in 0..SETS {
+        let base = 96 + 2 * set;
+        ops(
+            &mut out,
+            &format!(
+                "s_mul_i32 s{base}, s{block}, s26
+s_mul_hi_u32 s{high}, s{block}, s26
+s_add_u32 s{base}, s{base}, s4
+s_addc_u32 s{high}, s{high}, s5",
+                block = 28 + set,
+                high = base + 1
+            ),
+        );
         for quad in 0..8 {
             let v = CODES + 32 * set + 4 * quad;
             out.line(&format!(
-                "global_load_dwordx4 v[{v}:{}], v2, s[4:5] offset:{}",
+                "global_load_dwordx4 v[{v}:{}], v2, s[{base}:{}] offset:{}",
                 v + 3,
-                4096 * set + 16 * quad
+                base + 1,
+                16 * quad
             ));
         }
     }
@@ -558,9 +587,10 @@ s_or_b32 s46, s47, vcc_lo"
 
 /// **The positions a row attends to.** Arguments: `0x00` the words of [`scores`], `0x08` the visible positions of each
 /// row, `0x10` and `0x18` the lists of the two cards, 2,048 words a row, `0x20` and `0x28` their lengths, `0x30` the fault
-/// word, `0x38` the words' stride. A workgroup is a row. Of more than 2,048 visible positions it keeps the 2,048 with the
-/// largest words, of equal ones the earlier. Runs of sixteen positions lie on the cards in turn, and a list names a
-/// position by its place on its card, in ascending order.
+/// words, one a row, `0x38` the words' stride and the distance of two blocks on each card in positions, 16 bits each,
+/// `0x40` the entries and `0x48` the bytes from one row's entry to the next. A workgroup is a row. Of more than 2,048
+/// visible positions it keeps the 2,048 with the largest words, of equal ones the earlier, and of no more all, without a
+/// look at the words. A list names slots, in the order of their positions.
 pub fn select() -> String {
     let mut out = Source::new(
         "nano_sparse_select_gfx1201_v1.s",
@@ -570,6 +600,7 @@ pub fn select() -> String {
         &mut out,
         &format!(
             "s_load_dwordx16 s[4:19], s[0:1], 0x0
+s_load_dwordx4 s[48:51], s[0:1], 0x40
 v_and_b32 v0, 0x3ff, v0
 v_lshrrev_b32 v1, 5, v0
 v_readfirstlane_b32 s29, v1
@@ -586,6 +617,12 @@ v_lshlrev_b32 v7, 2, v7
 s_lshl_b32 s30, ttmp9, 2
 s_waitcnt lgkmcnt(0)
 s_load_dword s{VISIBLE}, s[6:7], s30
+s_mul_i32 s31, ttmp9, s50
+s_add_u32 s48, s48, s31
+s_addc_u32 s49, s49, 0
+s_load_dwordx2 s[52:53], s[48:49], 0x8
+s_and_b32 s54, s19, 0xffff
+s_lshr_b32 s55, s19, 16
 s_mul_i32 s31, ttmp9, s18
 s_lshl_b32 s31, s31, 2
 s_add_u32 s4, s4, s31
@@ -605,7 +642,7 @@ s_min_u32 s{END}, s{END}, s32",
             SELECT_WAVES.trailing_zeros()
         ),
     );
-    lanes(&mut out);
+    lanes(&mut out, 24);
     barrier(&mut out);
     out.line(&format!("s_cmp_le_u32 s{VISIBLE}, {NANO_CHOSEN_POSITIONS}"));
     out.line("s_cbranch_scc1 .Lchosen");
@@ -648,12 +685,16 @@ s_add_u32 s35, s35, s47"
     });
     ops(
         &mut out,
-        "s_cmp_eq_u32 s36, 0
+        &format!(
+            "s_cmp_eq_u32 s36, 0
+s_cbranch_scc1 .Lsound
+s_cmp_le_u32 s{VISIBLE}, {NANO_CHOSEN_POSITIONS}
 s_cbranch_scc1 .Lsound
 s_mov_b32 exec_lo, 1
-v_mov_b32 v4, 0
+v_mov_b32 v4, s30
 global_store_dword v4, v6, s[16:17]
-s_mov_b32 exec_lo, -1",
+s_mov_b32 exec_lo, -1"
+        ),
     );
     out.label(".Lsound");
     ops(
@@ -714,27 +755,43 @@ s_addc_u32 s11, s11, 0",
         ),
     );
     over_positions(&mut out, "list", |out, word| {
+        let set = word - 8;
+        if set == 0 {
+            // the four blocks of the unit's positions
+            ops(
+                out,
+                &format!(
+                    "s_lshl_b32 s47, s{UNIT}, 4
+s_load_dwordx4 s[56:59], s[52:53], s47
+s_waitcnt lgkmcnt(0)"
+                ),
+            );
+        }
         kept(out, word);
-        // a position's place on its card: its run of 32 is sixteen places
-        ops(
-            out,
-            "v_lshrrev_b32 v4, 5, v2
-v_lshlrev_b32 v4, 4, v4
-v_and_b32 v5, 15, v2
-v_or_b32 v4, v4, v5",
-        );
+        out.line("v_and_b32 v7, 15, v2");
+        for card in 0..2 {
+            // a run of sixteen is one card's part of a block
+            out.line(&format!(
+                "s_mul_i32 s{}, s{}, s{}",
+                60 + card,
+                56 + set,
+                54 + card
+            ));
+        }
         for card in 0..2 {
             let (total, list) = (34 + card, 8 + 2 * card);
             ops(
                 out,
                 &format!(
                     "s_and_b32 exec_lo, s46, {}
+v_add_nc_u32 v4, s{}, v7
 v_mbcnt_lo_u32_b32 v5, exec_lo, s{total}
 v_lshlrev_b32 v5, 2, v5
 global_store_dword v5, v4, s[{list}:{}]
 s_bcnt1_i32_b32 s47, exec_lo
 s_add_u32 s{total}, s{total}, s47",
-                    ["0xffff", "0xffff0000"][card],
+                    ["0xffff", "0xffff0000"][card as usize],
+                    60 + card,
                     list + 1
                 ),
             );
@@ -750,9 +807,10 @@ pub const NANO_SUM_RUN: usize = 128;
 /// Sets of 32 positions of a wave of [`dots`].
 const DOT_SETS: usize = 2;
 
-/// The listed positions of a wave's lanes in `v[to..]`, each times 256, with zero for a lane past the row's count. `s18`
-/// is the count, `v1` the lane's place in the list, `s[pair:pair + 1]` the list.
-fn listed(out: &mut Source, to: u32, pair: u32, sets: usize) {
+/// The addresses of the codes of a wave's lanes in the pairs from `v[at]` on, those of the first slot for a lane past the
+/// row's count. `s18` is the count, `v1` the lane's place in the list, `s[pair:pair + 1]` the list and `s[base:base + 1]`
+/// the layer's codes in the first block. The slots go through `v[to..]`.
+fn listed(out: &mut Source, (at, to): (u32, u32), (pair, base): (u32, u32), sets: usize) {
     for set in 0..sets as u32 {
         out.line(&format!("v_add_nc_u32 v{}, {}, v1", to + set, 32 * set));
         out.line(&format!("v_cmp_gt_u32 s{}, s18, v{}", 20 + set, to + set));
@@ -770,12 +828,18 @@ fn listed(out: &mut Source, to: u32, pair: u32, sets: usize) {
     }
     out.line("s_waitcnt vmcnt(0)");
     for set in 0..sets as u32 {
-        out.line(&format!("v_lshlrev_b32 v{0}, 8, v{0}", to + set));
+        let at = at + 2 * set;
+        out.line(&format!(
+            "v_mad_co_u64_u32 v[{at}:{}], null, v{}, 0x100, s[{base}:{}]",
+            at + 1,
+            to + set,
+            base + 1
+        ));
     }
 }
 
 /// **The dots of a row's sixteen heads with its listed positions.** Arguments: `0x00` turned queries, `[rows][256][16]`,
-/// `0x08` the keys, 256 codes a position, `0x10` the lists and `0x18` their lengths, `0x20` the dots,
+/// `0x08` the layer's keys in the first block, 256 codes a position, `0x10` the lists and `0x18` their lengths, `0x20` the dots,
 /// `[rows][2048][16]`, `0x28` the bytes from one row's list to the next and the binary logarithm of the waves of a row.
 /// Workgroup `row * waves + wave` takes 64 positions of the list, a lane a position in each of two sets. A dot is one
 /// fused chain in column order over 16.
@@ -813,17 +877,19 @@ s_add_u32 s12, s12, s19
 s_addc_u32 s13, s13, 0
 v_or_b32 v1, s17, v0",
     );
-    listed(&mut out, 2, 8, DOT_SETS);
+    const PLACES: u32 = 44;
+    listed(&mut out, (PLACES, 2), (8, 6), DOT_SETS);
     // a turn is 32 columns, and two of them are under way in the codes, two columns in the queries
     let codes = |set: usize, turn: usize| CODES + 16 * (turn % 2) + 8 * set;
     let issue_codes = |out: &mut Source, turn: usize| {
         for set in 0..DOT_SETS {
+            let at = PLACES as usize + 2 * set;
             for quad in 0..2 {
                 let v = codes(set, turn) + 4 * quad;
                 out.line(&format!(
-                    "global_load_dwordx4 v[{v}:{}], v{}, s[6:7] offset:{}",
+                    "global_load_dwordx4 v[{v}:{}], v[{at}:{}], off offset:{}",
                     v + 3,
-                    2 + set,
+                    at + 1,
                     32 * turn + 16 * quad
                 ));
             }
@@ -891,8 +957,10 @@ v_or_b32 v1, s17, v0",
         &mut out,
         "s_add_u32 s4, s4, 4096
 s_addc_u32 s5, s5, 0
-s_add_u32 s6, s6, 64
-s_addc_u32 s7, s7, 0
+v_add_co_u32 v44, vcc_lo, 64, v44
+v_add_co_ci_u32 v45, vcc_lo, 0, v45, vcc_lo
+v_add_co_u32 v46, vcc_lo, 64, v46
+v_add_co_ci_u32 v47, vcc_lo, 0, v47, vcc_lo
 s_sub_u32 s22, s22, 1
 s_cmp_lg_u32 s22, 0
 s_cbranch_scc1 .Lcolumns
@@ -965,7 +1033,7 @@ v_mov_b32 v6, 0
 v_mov_b32 v7, 0
 s_mov_b32 s26, 0xc3480000",
     );
-    lanes(&mut out);
+    lanes(&mut out, 24);
     for (i, word) in EXP2.iter().enumerate() {
         out.line(&format!("s_mov_b32 s{}, {word:#x}", 30 + i));
     }
@@ -1084,7 +1152,7 @@ s_endpgm",
     out.finish()
 }
 
-/// **The weighted sums of a row's listed values.** Arguments: `0x00` the values, 256 codes a position, `0x08` the lists
+/// **The weighted sums of a row's listed values.** Arguments: `0x00` the layer's values in the first block, 256 codes a position, `0x08` the lists
 /// and `0x10` their lengths, `0x18` the weights, `[rows][2048][16]`, `0x20` the sums, `[rows][16][256]`, `0x28` the bytes
 /// from one row's list to the next, `0x2c` the binary logarithm of the parts a row is cut into. A wave is 128 columns of
 /// a row's sixteen heads, a lane four of them. A run of 128 listed positions is one fused chain, and a sum adds the runs
@@ -1129,7 +1197,9 @@ s_addc_u32 s11, s11, 0
 s_mov_b32 s22, 0
 s_lshl_b32 s19, s17, 7
 v_lshlrev_b32 v1, 2, v0
-v_add_nc_u32 v1, s19, v1",
+v_add_nc_u32 v1, s19, v1
+v_add_co_u32 v8, vcc_lo, s4, v1
+v_add_co_ci_u32_e64 v9, vcc_lo, s5, 0, vcc_lo",
     );
     for i in 0..128 {
         out.line(&format!("v_mov_b32 v{}, 0", SUM + i));
@@ -1157,9 +1227,12 @@ v_add_nc_u32 v1, s19, v1",
                 out.line(&format!("s_cmp_le_u32 s18, {}", entry + behind));
                 out.line(&format!("s_cbranch_scc1 .L{name}"));
             }
-            out.line(&format!("v_lshl_add_u32 v2, s{}, 8, v1", 88 + entry));
             out.line(&format!(
-                "global_load_dword v{}, v2, s[4:5]",
+                "v_mad_co_u64_u32 v[2:3], null, s{}, 0x100, v[8:9]",
+                88 + entry
+            ));
+            out.line(&format!(
+                "global_load_dword v{}, v[2:3], off",
                 CODES + TURN * set + entry
             ));
         }
@@ -1279,13 +1352,13 @@ v_add_nc_u32 v1, s19, v1",
 /// The most runs a list falls into.
 const RUNS: usize = NANO_CHOSEN_POSITIONS / NANO_SUM_RUN;
 
-/// **A lone row's runs, added up.** Arguments: `0x00` the sums `[runs][4096]` the program before leaves, `0x08` how many
-/// runs there are, a power of two of at most 16. A wave is a head, a lane eight neighbouring columns of it. The runs are
-/// added in their order from zero, and the first one takes the sum.
+/// **The runs of each row, added up.** Arguments: `0x00` the sums `[rows][runs][4096]` the program before leaves, `0x08` how
+/// many runs a row has, a power of two of at most 16, `0x10` the rows of 4,096 they add up to. Workgroup `row * 16 + head` is
+/// one wave, a lane eight neighbouring columns of it. The runs are added in their order from zero.
 pub fn join() -> String {
     let mut out = Source::new(
         "nano_sparse_join_gfx1201_v1.s",
-        "The runs of a lone Nano row's attention, added up in their order.",
+        "The runs of each Nano row's attention, added up in their order.",
     );
     const RUN: usize = 16;
     const TOTAL: usize = 4;
@@ -1294,10 +1367,20 @@ pub fn join() -> String {
         &mut out,
         &format!(
             "s_load_dwordx4 s[4:7], s[0:1], 0x0
+s_load_dwordx2 s[8:9], s[0:1], 0x10
 v_and_b32 v0, 31, v0
-s_mul_i32 s8, ttmp9, {}
+s_and_b32 s10, ttmp9, 15
+s_lshr_b32 s11, ttmp9, 4
+s_mul_i32 s10, s10, {}
 v_lshlrev_b32 v1, 5, v0
-v_add_nc_u32 v1, s8, v1",
+v_add_nc_u32 v1, s10, v1
+s_mul_i32 s11, s11, {row}
+s_waitcnt lgkmcnt(0)
+s_add_u32 s8, s8, s11
+s_addc_u32 s9, s9, 0
+s_mul_i32 s11, s11, s6
+s_add_u32 s4, s4, s11
+s_addc_u32 s5, s5, 0",
             ATTENDED_COLUMNS * 4
         ),
     );
@@ -1338,7 +1421,7 @@ v_add_nc_u32 v1, s8, v1",
     for half in 0..2 {
         let from = TOTAL + 4 * half;
         out.line(&format!(
-            "global_store_dwordx4 v1, v[{from}:{}], s[4:5] offset:{}",
+            "global_store_dwordx4 v1, v[{from}:{}], s[8:9] offset:{}",
             from + 3,
             16 * half
         ));

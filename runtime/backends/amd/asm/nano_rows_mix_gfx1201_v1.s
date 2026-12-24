@@ -5,11 +5,16 @@
 // =============================================================================
 
         .text
-        // mixed, projected, history, taps
-        // channels, rows, vectors with a norm, log2 of the slices of a vector
+        // mixed, projected, the seat's entry, taps
+        // channels, rows, vectors with a norm, log2 of the slices of a vector, where the history begins in the record
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[12:15], s[0:1], 0x20
+        s_load_dword s42, s[0:1], 0x30
         s_wait_kmcnt 0x0
+        s_load_dwordx2 s[44:45], s[8:9], 0x0
+        s_wait_kmcnt 0x0
+        s_add_u32 s8, s44, s42
+        s_addc_u32 s9, s45, 0
         s_lshr_b32 s16, ttmp9, s15
         s_bfm_b32 s17, s15, 0
         s_and_b32 s17, ttmp9, s17

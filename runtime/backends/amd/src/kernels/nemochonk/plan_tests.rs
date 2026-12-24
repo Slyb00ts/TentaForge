@@ -7,6 +7,7 @@
 use super::host::{Decays, IndexNorm, Landed};
 use super::plan::*;
 use super::rows::{POWERS, VISIT_WORDS};
+use super::seats::{BLOCK_POSITIONS, CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS,
     NANO_SUM_RUN, SCORED_POSITIONS, listed_at,
@@ -14,6 +15,7 @@ use super::sparse::{
 use super::sparse_tests::{self, COLUMNS};
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS};
 use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::schedule::CHAIN_SOURCE_NONE;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS};
 use tenta_schedule::nemochonk::{
@@ -21,6 +23,9 @@ use tenta_schedule::nemochonk::{
 };
 use tenta_schedule::routed::{RoutedOrder, routed_order};
 use tenta_tensor_parallel::nemochonk::seat_state;
+use tenta_tensor_parallel::partition::{
+    GRID_BLOCK_POSITIONS, block_slice, slice_compact_row, slice_positions,
+};
 
 /// A repeatable source of made-up values.
 pub(super) struct Noise(pub(super) u64);
@@ -202,6 +207,15 @@ impl Memory {
             .flat_map(|&word| [word as u32, (word >> 32) as u32]);
         (0..2 * POWERS.len()).all(|i| Some(self.bits(past(address, i))) == words.next())
     }
+    fn long(&mut self, address: u64) -> u64 {
+        let [low, high] = [0, 1].map(|i| u64::from(self.bits(past(address, i))));
+        low | (high << 32)
+    }
+    /// Where a list of cache blocks names the first of a card's positions from `row` on, `places` of them a block.
+    fn slot(&mut self, list: u64, row: usize, (places, units): (usize, usize)) -> u32 {
+        let block = self.bits(past(list, row / places)) as usize;
+        (block * units + row % places) as u32
+    }
     /// Stored codes, four a word.
     fn codes(&mut self, address: u64, count: usize) -> Vec<u8> {
         (0..count / 4)
@@ -264,10 +278,6 @@ impl Memory {
         let words = codes.as_chunks::<4>().0.iter();
         self.host_bits(address, words.map(|&word| u32::from_le_bytes(word)));
     }
-    pub(super) fn load_codes(&mut self, address: u64, count: usize) -> Vec<u8> {
-        self.alone();
-        self.codes(address, count)
-    }
     pub(super) fn load(&mut self, address: u64, words: usize) -> Vec<f32> {
         self.alone();
         self.row(address, words)
@@ -300,6 +310,47 @@ impl Memory {
             }
             self.step(packet);
         }
+    }
+    /// The convolution of `rows` behind the past rows at `history`, and the unit norm of their first vectors.
+    fn mix(
+        &mut self,
+        [out, input, history, taps]: [u64; 4],
+        (channels, rows): (usize, usize),
+        normed: usize,
+    ) {
+        assert!(channels.is_multiple_of(128) && normed <= channels / 128);
+        for c in 0..channels {
+            let taps = self.row(past(taps, 4 * c), 4);
+            let mut lags: [f32; 3] =
+                std::array::from_fn(|i| self.get(past(history, i * channels + c)));
+            for row in 0..rows {
+                let now = self.get(past(input, row * channels + c));
+                self.put(past(out, row * channels + c), convolved(lags, now, &taps));
+                lags = [lags[1], lags[2], now];
+            }
+            for (i, lag) in lags.into_iter().enumerate() {
+                self.put(past(history, i * channels + c), lag);
+            }
+        }
+        for at in (0..rows).flat_map(|row| (0..normed).map(move |v| row * channels + v * 128)) {
+            let row = self.row(past(out, at), 128);
+            for (i, v) in normalized(&row, 1., 1e-6).into_iter().enumerate() {
+                self.put(past(out, at + i), v);
+            }
+        }
+    }
+    /// The delta rule of `rows` over the matrices at `state`. A row holds the card's own heads alone, in every plane.
+    fn delta(&mut self, [mixed, rates, state, out]: [u64; 4], heads: usize, rows: usize) {
+        assert!((1..=DECAYS).contains(&heads));
+        let lanes = heads * HEAD_LANES;
+        let mut held = self.row(state, heads * HEAD_STATE);
+        for row in 0..rows {
+            let mixed = self.row(past(mixed, row * lanes), lanes);
+            let rates = self.row(past(rates, row * 4 * heads), 4 * heads);
+            let answer = stepped(&mut held, &mixed, &rates);
+            self.put_row(past(out, row * heads * HEAD_WORDS), &answer);
+        }
+        self.put_row(state, &held);
     }
     fn step(&mut self, packet: &Dispatch) {
         let mut block = [0u8; 256];
@@ -391,32 +442,24 @@ impl Memory {
                 }
             }
             Program::NanoRowsMix => {
-                let (out, input, history, taps) = (long(0), long(8), long(16), long(24));
-                let (channels, rows, normed, slices) = (word(32), word(36), word(40), word(44));
-                let vectors = channels / 128;
-                assert!(channels.is_multiple_of(128) && normed <= vectors);
-                assert!(groups == vectors << slices && rows <= 32 << slices);
-                for c in 0..channels {
-                    let taps = self.row(past(taps, 4 * c), 4);
-                    let mut lags: [f32; 3] =
-                        std::array::from_fn(|i| self.get(past(history, i * channels + c)));
-                    for row in 0..rows {
-                        let now = self.get(past(input, row * channels + c));
-                        self.put(past(out, row * channels + c), convolved(lags, now, &taps));
-                        lags = [lags[1], lags[2], now];
-                    }
-                    for (i, lag) in lags.into_iter().enumerate() {
-                        self.put(past(history, i * channels + c), lag);
-                    }
-                }
-                for at in
-                    (0..rows).flat_map(|row| (0..normed).map(move |v| row * channels + v * 128))
-                {
-                    let row = self.row(past(out, at), 128);
-                    for (i, v) in normalized(&row, 1., 1e-6).into_iter().enumerate() {
-                        self.put(past(out, at + i), v);
-                    }
-                }
+                let (channels, rows, slices) = (word(32), word(36), word(44));
+                assert!(groups == (channels / 128) << slices && rows <= 32 << slices);
+                let history = self.long(long(16)) + long(0x30);
+                self.mix(
+                    [long(0), long(8), history, long(24)],
+                    (channels, rows),
+                    word(40),
+                );
+            }
+            Program::NanoStepMix => {
+                let vectors = word(0x20);
+                assert!(groups == vectors);
+                let history = self.long(long(16)) + word(0x2c) as u64;
+                self.mix(
+                    [long(0), long(8), history, long(24)],
+                    (vectors * 128, 1),
+                    word(0x28),
+                );
             }
             Program::Elementwise => {
                 let (out, a, b) = (long(0), long(8), long(16));
@@ -436,22 +479,29 @@ impl Memory {
                 }
             }
             Program::NanoDelta => {
-                let (mixed, rates, state, out) = (long(0), long(8), long(16), long(24));
-                let (heads, rows) = (word(32), word(36));
-                // A row of the program holds its own heads alone, in every plane.
-                assert!((1..=DECAYS).contains(&heads) && groups == heads * HEAD_WORDS / 8);
-                let lanes = heads * (4 * 128 + 3 * HEAD_WORDS);
-                let mut held = self.row(state, heads * HEAD_STATE);
-                for row in 0..rows {
-                    let mixed = self.row(past(mixed, row * lanes), lanes);
-                    let rates = self.row(past(rates, row * 4 * heads), 4 * heads);
-                    let answer = stepped(&mut held, &mixed, &rates);
-                    for (i, v) in answer.into_iter().enumerate() {
-                        self.put(past(out, row * heads * HEAD_WORDS + i), v);
-                    }
-                }
-                for (i, v) in held.into_iter().enumerate() {
-                    self.put(past(state, i), v);
+                let heads = word(32);
+                assert!(groups == heads * HEAD_WORDS / 8);
+                let state = self.long(long(16)) + long(40);
+                self.delta([long(0), long(8), state, long(24)], heads, word(36));
+            }
+            Program::NanoStepDelta => {
+                let (heads, waves) = (word(0x20), word(0x24));
+                assert!(waves == 16 * heads && groups == waves);
+                let state = self.long(long(16)) + word(0x2c) as u64;
+                self.delta([long(0), long(8), state, long(24)], heads, 1);
+            }
+            Program::NanoStepNorm => {
+                let [answers, gates, gains, to] = [0, 8, 16, 24].map(long);
+                let heads = word(0x24);
+                assert!(groups == heads && long(0x30) == 0);
+                for head in 0..heads {
+                    let [answer, gate, gain] = [answers, gates, gains]
+                        .map(|plane| self.row(past(plane, head * HEAD_WORDS), HEAD_WORDS));
+                    let gated = answer.iter().zip(gate);
+                    let gated = gated.map(|(v, gate)| v * (gate * logistic(gate)));
+                    let row = normalized(&gated.collect::<Vec<_>>(), 1. / 64., 1e-5);
+                    let row = row.iter().zip(gain).map(|(v, gain)| v * gain);
+                    self.put_row(past(to, head * HEAD_WORDS), &row.collect::<Vec<_>>());
                 }
             }
             Program::StreamNorm => {
@@ -477,14 +527,17 @@ impl Memory {
                 assert!((0..groups).all(|g| divided(g, pairs, word(44)) == g / pairs));
                 let positions = groups / pairs * SCORED_POSITIONS;
                 assert!(positions <= stride);
+                let list = self.long(long(0x30) + 8);
                 for row in 0..rows {
                     let query = self.row(past(queries, row * INDEX_WORDS), INDEX_WORDS);
                     // turned back
                     let query = sparse_tests::turned(&query, NANO_INDEX_COLUMNS);
                     let weights = self.row(past(weights, row * NANO_INDEX_HEADS), NANO_INDEX_HEADS);
                     for at in 0..positions {
-                        let key = self
-                            .codes(index + (at * NANO_INDEX_COLUMNS) as u64, NANO_INDEX_COLUMNS);
+                        let block = u64::from(self.bits(past(list, at / BLOCK_POSITIONS)));
+                        let within = at % BLOCK_POSITIONS * NANO_INDEX_COLUMNS;
+                        let key = index + block * long(0x38) + within as u64;
+                        let key = self.codes(key, NANO_INDEX_COLUMNS);
                         let score = sparse_tests::score(&query, &weights, &key);
                         self.put_bits(past(scores, row * stride + at), score);
                     }
@@ -493,22 +546,34 @@ impl Memory {
             Program::NanoSparseSelect => {
                 let [scores, visible, near, far, less, more, fault] =
                     [0, 8, 16, 24, 32, 40, 48].map(long);
-                let stride = word(56);
+                let (stride, units) = (word(56), [word(60) & 0xffff, word(60) >> 16]);
                 for row in 0..groups {
+                    let blocks = self.long(long(0x40) + row as u64 * long(0x48) + 8);
                     let seen = self.bits(past(visible, row)) as usize;
                     assert!(seen <= stride);
                     let words = (0..seen).map(|at| self.bits(past(scores, row * stride + at)));
                     let words = words.collect::<Vec<_>>();
                     if words.contains(&u32::MAX) {
-                        self.put_bits(fault, 1);
+                        self.put_bits(past(fault, row), 1);
                     }
-                    let cards = [(near, less), (far, more)].into_iter();
-                    for ((lists, counts), list) in cards.zip(sparse_tests::choice(&words)) {
+                    let cards = [(near, less), (far, more)].into_iter().zip(units);
+                    for (((lists, counts), units), list) in cards.zip(sparse_tests::choice(&words))
+                    {
                         self.put_bits(past(counts, row), list.len() as u32);
                         for (i, at) in list.into_iter().enumerate() {
-                            self.put_bits(past(lists, row * NANO_CHOSEN_POSITIONS + i), at);
+                            let slot =
+                                self.slot(blocks, at as usize, (GRID_BLOCK_POSITIONS, units));
+                            self.put_bits(past(lists, row * NANO_CHOSEN_POSITIONS + i), slot);
                         }
                     }
+                }
+            }
+            Program::NanoStepOrder => {
+                assert!(groups == 1);
+                let blocks = self.long(long(0) + 8);
+                for at in 0..NANO_CHOSEN_POSITIONS {
+                    let slot = self.slot(blocks, at, (1 << word(16), word(20)));
+                    self.put_bits(past(long(8), at), slot);
                 }
             }
             Program::NanoSparseDots => {
@@ -587,15 +652,15 @@ impl Memory {
                 }
             }
             Program::NanoSparseJoin => {
-                let (sums, parts) = (long(0), word(8));
-                assert!(groups == HEADS && parts.is_power_of_two() && parts <= 16);
-                let mut whole = vec![0f32; QUERY_WORDS];
-                for part in 0..parts {
-                    let run = self.row(past(sums, part * QUERY_WORDS), QUERY_WORDS);
-                    whole.iter_mut().zip(run).for_each(|(sum, run)| *sum += run);
-                }
-                for (i, sum) in whole.into_iter().enumerate() {
-                    self.put(past(sums, i), sum);
+                let (sums, parts, to) = (long(0), word(8), long(16));
+                assert!(groups.is_multiple_of(HEADS) && parts.is_power_of_two() && parts <= 16);
+                for row in 0..groups / HEADS {
+                    let mut whole = vec![0f32; QUERY_WORDS];
+                    for part in row * parts..(row + 1) * parts {
+                        let run = self.row(past(sums, part * QUERY_WORDS), QUERY_WORDS);
+                        whole.iter_mut().zip(run).for_each(|(sum, run)| *sum += run);
+                    }
+                    self.put_row(past(to, row * QUERY_WORDS), &whole);
                 }
             }
             Program::NanoSparseNorm => {
@@ -610,10 +675,11 @@ impl Memory {
                 let row = self.row(long(0), heads * columns);
                 self.put_row(long(8), &sparse_tests::turned(&row, heads));
             }
-            Program::NanoLoneVisit => {
+            Program::NanoStepVisit => {
                 let [streams, update, second, read, shortcut, constants] =
                     [0, 8, 16, 24, 32, 40].map(long);
                 assert!(groups == 1 && word(72) == 1);
+                assert!([0x50, 0x58, 0x60].iter().all(|&tiles| long(tiles) == 0));
                 let place = |stream: usize, column: usize| {
                     past(streams, (column / 16 * 3 + stream) * 16 + column % 16)
                 };
@@ -652,9 +718,9 @@ impl Memory {
                     }
                 }
             }
-            Program::NanoLoneCombine => {
+            Program::NanoStepCombine => {
                 let [picks, places, weights, output, gain] = [0, 8, 16, 24, 32].map(long);
-                assert!(groups == 1 && word(48) == 1);
+                assert!(groups == 1 && word(48) == 1 && long(0x38) == 0);
                 let rows: [Vec<f32>; GATES] = std::array::from_fn(|gate| {
                     let place = self.bits(past(places, gate)) as usize;
                     self.row(past(picks, place * LATENT_WORDS), LATENT_WORDS)
@@ -667,7 +733,7 @@ impl Memory {
             Program::NanoRowsFold => {
                 let [first, marks, second, others, heads, powers] =
                     [0, 8, 16, 24, 32, 40].map(long);
-                assert!(groups == HEADS && self.table(powers));
+                assert!(groups == HEADS && long(0x30) == 0 && self.table(powers));
                 let mut parts = vec![(first, marks)];
                 parts.extend((second != 0).then_some((second, others)));
                 let parts = parts.into_iter().map(|(values, marks)| {
@@ -676,13 +742,16 @@ impl Memory {
                 let parts = parts.collect::<Vec<_>>();
                 self.put_row(heads, &sparse_tests::folded(&parts));
             }
-            Program::NanoLoneRoute => {
+            Program::NanoStepRoute => {
                 let [scores, bias, places, near, far, weights, _, powers] =
                     [0, 8, 16, 24, 32, 40, 48, 56].map(long);
                 assert!(groups == 1 && self.table(powers) && single(64) == NEMOCHONK_EXPERT_SCALE);
                 let [scores, bias] = [scores, bias].map(|at| self.row(at, NEMOCHONK_EXPERTS));
                 let (experts, shares) = expert_route(&scores, &bias).unwrap();
                 self.put_row(weights, &shares);
+                for (gate, &expert) in experts.iter().enumerate() {
+                    self.put_bits(past(long(0x48), gate), expert as u32);
+                }
                 for (gate, expert) in experts.into_iter().enumerate() {
                     for (rank, list) in [near, far].into_iter().enumerate() {
                         for (half, first) in [0, GATES].into_iter().enumerate() {
@@ -696,8 +765,9 @@ impl Memory {
                     }
                 }
             }
-            Program::NanoLoneRates => {
+            Program::NanoStepRates => {
                 let [x, weights, bias, decay, to] = [0, 8, 16, 24, 32].map(long);
+                assert!(groups == word(0x28));
                 let heads = groups * HEAD_UNIT;
                 let x = self.row(x, STREAM_WORDS);
                 let mut own = |at: u64, words: usize| {
@@ -709,7 +779,7 @@ impl Memory {
                     Decays::checked(own(weights, STREAM_WORDS), own(bias, 1), own(decay, 1));
                 self.put_row(to, &decays.unwrap().exponents(&x)[..heads]);
             }
-            Program::NanoLoneStore => {
+            Program::NanoStepStore => {
                 assert!(groups == 1);
                 let [key, value, index] = [0, 8, 16].map(long);
                 let rows = [
@@ -723,11 +793,24 @@ impl Memory {
                 let codes = norm.stored_row(&rows[0], &rows[1], &rows[2]).unwrap();
                 let (cache, index) = codes.split_at(2 * COLUMNS);
                 let (keys, values) = cache.split_at(COLUMNS);
-                for (at, codes) in [(40, keys), (48, values), (56, index)] {
+                let [own, sought] = [0x10, 0x18].map(|at| self.long(long(0x28) + at));
+                let places = [
+                    (own + word(0x30) as u64, keys),
+                    (own + word(0x34) as u64, values),
+                    (sought + long(0x38), index),
+                ];
+                for (to, codes) in places {
                     for (i, &word) in codes.as_chunks::<4>().0.iter().enumerate() {
-                        self.put_bits(past(long(at), i), u32::from_le_bytes(word));
+                        self.put_bits(past(to, i), u32::from_le_bytes(word));
                     }
                 }
+            }
+            Program::ChainIds => {
+                let (ids, sources, rows) = (long(0), long(8), word(0x20));
+                assert!(groups == 1 && rows == 1 && word(0x28) == rows);
+                assert!(self.bits(sources) == CHAIN_SOURCE_NONE);
+                self.bits(ids);
+                self.put_bits(long(24), u32::MAX);
             }
             Program::CopyFlat => {
                 let quads = long(16) as usize;
@@ -748,6 +831,103 @@ fn wide_inputs(record: &[u64; TILE_RECORD]) -> Vec<u64> {
         .iter()
         .flat_map(|two| [two & 0xffff, two >> 16]);
     halves.map(|units| units * 1024).collect()
+}
+
+/// What a card keeps of a made-up seat, as the pool of the seats lays it out.
+#[derive(Clone, Debug)]
+pub(super) struct Kept {
+    pub(super) shape: CacheBlock,
+    pub(super) record: u64,
+    /// The first block of the pool. The seat's own ones lie behind it, the last one first.
+    pub(super) pool: u64,
+    list: u64,
+    blocks: Vec<u32>,
+    card: (usize, usize),
+}
+
+impl Kept {
+    /// A seat of `positions` stored ones on the card `rank` of `cards`, whose codes are `codes`, over a record of so many
+    /// words. The block that is another one's holds codes too: a card scores whole waves of positions.
+    pub(super) fn of(
+        m: &mut Memory,
+        card: (usize, usize),
+        (positions, record): (usize, usize),
+        mut codes: impl FnMut(usize) -> Vec<u8>,
+    ) -> Self {
+        let shape = CacheBlock::of(card.0, card.1);
+        let own = positions.div_ceil(BLOCK_POSITIONS);
+        let blocks = (1..=own as u32).rev().collect::<Vec<_>>();
+        let bytes = (own + 1) * shape.bytes();
+        let pool = m.space("pool", bytes / 4);
+        m.host_codes(pool, &codes(bytes));
+        // A program reads the words of a whole short list, and of a whole wave of scores.
+        let words = own.max(NANO_CHOSEN_POSITIONS / GRID_BLOCK_POSITIONS);
+        let words = words.next_multiple_of(SCORED_POSITIONS / BLOCK_POSITIONS);
+        let list = m.space("list", words);
+        let named = blocks.iter().copied().chain(std::iter::repeat(0));
+        m.host_bits(list, named.take(words));
+        Self {
+            shape,
+            record: m.space("record", record),
+            pool,
+            list,
+            blocks,
+            card,
+        }
+    }
+    /// The entry of a row at `position`, whose places are `scrap` where the card does not keep them.
+    pub(super) fn entry(&self, position: usize, scrap: u64) -> Vec<u32> {
+        let (rank, cards) = self.card;
+        let own = block_slice(position / GRID_BLOCK_POSITIONS, cards) == rank;
+        let row = slice_compact_row(position % BLOCK_POSITIONS, cards);
+        let block = u64::from(self.blocks[position / BLOCK_POSITIONS]);
+        let first = self.pool + block * self.shape.bytes() as u64;
+        let within = position % BLOCK_POSITIONS * NANO_INDEX_COLUMNS;
+        let codes = if own {
+            first + (row * COLUMNS) as u64
+        } else {
+            scrap
+        };
+        let sought = if rank + 1 == cards {
+            first + within as u64
+        } else {
+            scrap
+        };
+        let entry = [self.record, self.list, codes, sought];
+        assert_eq!(size_of_val(&entry), ENTRY_BYTES);
+        let halves = entry.into_iter().flat_map(|word| [word, word >> 32]);
+        halves.map(|half| half as u32).collect()
+    }
+    /// The numbers by which a list names the card's own positions `rows`.
+    pub(super) fn slots(&self, rows: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let slot = |row| self.shape.slot(&self.blocks, row as usize).unwrap();
+        rows.into_iter().map(slot).collect()
+    }
+    /// Where the keys and the values of the sparse layer `ordinal` begin.
+    pub(super) fn home(&self, ordinal: usize) -> SparseHome {
+        let [keys, values] = [self.shape.keys(ordinal), self.shape.values(ordinal)]
+            .map(|first| self.pool + first as u64);
+        SparseHome { keys, values }
+    }
+    /// Its keys and its values, the card's own positions in their order.
+    pub(super) fn codes(&self, m: &mut Memory, ordinal: usize) -> [Vec<u8>; 2] {
+        let (rank, cards) = self.card;
+        let rows = slice_positions(self.blocks.len() * BLOCK_POSITIONS, rank, cards);
+        let slots = self.slots(0..rows as u32);
+        let SparseHome { keys, values } = self.home(ordinal);
+        m.alone();
+        [keys, values].map(|plane| m.stored(plane, &slots))
+    }
+    /// Its index rows, on the last card.
+    pub(super) fn sought(&self, m: &mut Memory, ordinal: usize) -> Vec<u8> {
+        let first = self.pool + self.shape.index(ordinal) as u64;
+        m.alone();
+        let rows = self.blocks.iter().map(|&block| {
+            let row = first + u64::from(block) * self.shape.bytes() as u64;
+            m.codes(row, BLOCK_POSITIONS * NANO_INDEX_COLUMNS)
+        });
+        rows.collect::<Vec<_>>().concat()
+    }
 }
 
 /// The tile program's division of a workgroup by the tiles of its packet.
@@ -790,7 +970,7 @@ struct Side {
 fn side(m: &mut Memory) -> Side {
     Side {
         buffers: BlockBuffers {
-            input: m.space("input", INPUT_WORDS),
+            input: m.space("input", INPUT_BYTES / 4),
             hidden: m.space("hidden", HIDDEN_WORDS),
             results: m.space("staged", RESULT_WORDS),
         },
@@ -837,7 +1017,7 @@ impl Recurrence {
         }
     }
     /// Whether a card holds its part of the past rows and of the state.
-    pub(super) fn lies_in(&self, m: &mut Memory, home: &RecurrentHome) -> bool {
+    pub(super) fn lies_in(&self, m: &mut Memory, record: u64, home: &RecurrentHome) -> bool {
         let held = &self.held[home.heads.start * HEAD_STATE..home.heads.end * HEAD_STATE];
         let runs = channel_runs(&home.heads);
         let lags = self.history.iter().flat_map(|row| {
@@ -845,8 +1025,8 @@ impl Recurrence {
             runs.flat_map(move |run| row[run].iter().copied())
         });
         let lags = lags.collect::<Vec<_>>();
-        same(&m.load(home.state, held.len()), held)
-            && same(&m.load(home.history, lags.len()), &lags)
+        let [state, history] = [home.state, home.history].map(|at| record + at as u64);
+        same(&m.load(state, held.len()), held) && same(&m.load(history, lags.len()), &lags)
     }
     pub(super) fn step(
         &mut self,
@@ -905,45 +1085,53 @@ pub(super) fn run_of(whole: &ProductMatrix, rank: usize, run: Range<usize>) -> P
     }
 }
 
-/// The parts of a made-up recurrent layer on `cards` cards, with an empty seat. Their planes have no address yet.
+/// Words a recurrent layer takes of a card's part of a record.
+pub(super) const fn recurrent_words(heads: usize) -> usize {
+    heads * (HEAD_STATE + 3 * HEAD_LANES)
+}
+
+/// The parts of a made-up recurrent layer on the cards that hold `records`, in which it is empty and lies behind `before`
+/// others. Their planes have no address yet.
 pub(super) fn homes(
     m: &mut Memory,
     matrices: &[ProductMatrix; 6],
     (taps, gain): (&[f32], &[f32]),
-    cards: usize,
+    records: &[u64],
+    before: usize,
 ) -> Vec<RecurrentHome> {
-    let shares = seat_state(1, cards).unwrap().into_iter().enumerate();
-    let homes = shares.map(|(rank, share)| {
-        let heads = share.heads;
-        let own = share.channels.iter().flat_map(|run| {
-            taps[run.start * NANO_TAPS..run.end * NANO_TAPS]
-                .iter()
-                .copied()
+    let shares = seat_state(1, records.len()).unwrap().into_iter();
+    let homes = shares
+        .zip(records)
+        .enumerate()
+        .map(|(rank, (share, &record))| {
+            let heads = share.heads;
+            let own = share.channels.iter().flat_map(|run| {
+                taps[run.start * NANO_TAPS..run.end * NANO_TAPS]
+                    .iter()
+                    .copied()
+            });
+            let own = own.collect::<Vec<_>>();
+            let words = recurrent_words(heads.len());
+            let state = before * words * 4;
+            m.host(record + state as u64, &vec![0.; words]);
+            let (conv, scale) = (m.space("taps", own.len()), m.space("gain", gain.len()));
+            m.host(conv, &own);
+            m.host(scale, gain);
+            let mut inputs: [Vec<ProductMatrix>; 5] = Default::default();
+            for ((runs, whole), (bands, width)) in inputs.iter_mut().zip(matrices).zip(HEAD_BANDS) {
+                let own = head_runs(bands, width, &heads).into_iter();
+                runs.extend(own.map(|run| run_of(whole, rank, run)));
+            }
+            RecurrentHome {
+                inputs,
+                planes: 0,
+                history: state + heads.len() * HEAD_STATE * 4,
+                state,
+                conv,
+                gain: past(scale, heads.start * HEAD_WORDS),
+                heads,
+            }
         });
-        let own = own.collect::<Vec<_>>();
-        let lags = 3 * own.len() / NANO_TAPS;
-        let history = m.space("history", lags);
-        let state = m.space("state", heads.len() * HEAD_STATE);
-        let (conv, scale) = (m.space("taps", own.len()), m.space("gain", gain.len()));
-        m.host(history, &vec![0.; lags]);
-        m.host(state, &vec![0.; heads.len() * HEAD_STATE]);
-        m.host(conv, &own);
-        m.host(scale, gain);
-        let mut inputs: [Vec<ProductMatrix>; 5] = Default::default();
-        for ((runs, whole), (bands, width)) in inputs.iter_mut().zip(matrices).zip(HEAD_BANDS) {
-            let own = head_runs(bands, width, &heads).into_iter();
-            runs.extend(own.map(|run| run_of(whole, rank, run)));
-        }
-        RecurrentHome {
-            inputs,
-            planes: 0,
-            history,
-            state,
-            conv,
-            gain: past(scale, heads.start * HEAD_WORDS),
-            heads,
-        }
-    });
     homes.collect()
 }
 
@@ -972,11 +1160,20 @@ fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
     for cuts in cuts {
         assert_eq!(cuts.iter().sum::<usize>(), total);
         let mut m = Memory::default();
-        let homes = homes(&mut m, &matrices, (&taps, &gain), cards);
+        let shares = seat_state(1, cards).unwrap().into_iter();
+        let records = shares.map(|share| m.space("record", recurrent_words(share.heads.len())));
+        let records = records.collect::<Vec<_>>();
+        let homes = homes(&mut m, &matrices, (&taps, &gain), &records, 0);
         let mut parts = homes
             .into_iter()
             .map(|home| (side(&mut m), home))
             .collect::<Vec<_>>();
+        for ((side, _), record) in parts.iter().zip(&records) {
+            m.host_bits(
+                side.buffers.entry(),
+                [*record as u32, (record >> 32) as u32],
+            );
+        }
         let mut first = 0;
         for &rows in *cuts {
             let used = rows * STREAM_WORDS;
@@ -1046,8 +1243,8 @@ fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
             }
             first += rows;
         }
-        for (_, home) in &parts {
-            assert!(known.lies_in(&mut m, home));
+        for ((_, home), record) in parts.iter().zip(records) {
+            assert!(known.lies_in(&mut m, record, home));
         }
     }
 }
@@ -1286,20 +1483,17 @@ fn a_led_attention_follows_the_definition() {
         let mut m = Memory::default();
         let sides = [(); 2].map(|()| side(&mut m));
         let seen = first + rows;
-        let room = seen.next_multiple_of(SCORED_POSITIONS);
-        let codes = [(); 4].map(|()| sparse_tests::codes(&mut noise, room / 2 * COLUMNS + 4096));
-        let homes = [0, 1].map(|card| {
-            let [keys, values] = [0, 1].map(|plane| {
-                let own = &codes[2 * card + plane];
-                let space = m.space("home", own.len() / 4);
-                m.host_codes(space, own);
-                space
-            });
-            SparseHome { keys, values }
+        // the sixth sparse layer of a seat with another one's block in front
+        let seat = [0, 1].map(|rank| {
+            let codes = |bytes| sparse_tests::codes(&mut noise, bytes);
+            Kept::of(&mut m, (rank, 2), (seen, 1), codes)
         });
-        let own = sparse_tests::codes(&mut noise, room * NANO_INDEX_COLUMNS);
-        let index = m.space("index", own.len() / 4);
-        m.host_codes(index, &own);
+        for (side, seat) in sides.iter().zip(&seat) {
+            m.host_bits(side.buffers.entry(), seat.entry(0, 0));
+        }
+        let codes = seat.each_ref().map(|seat| seat.codes(&mut m, 5));
+        let own = seat[1].sought(&mut m, 5);
+        let index = seat[1].pool + seat[1].shape.index(5) as u64;
         let queries = noise.row(rows * QUERY_WORDS, 1.);
         // without the index a row sees the positions up to its own
         let mut lists = (0..rows)
@@ -1339,21 +1533,19 @@ fn a_led_attention_follows_the_definition() {
                 *lists = sparse_tests::choice(&words.collect::<Vec<_>>());
                 let near = &left[listed_at(rows) + row * NANO_CHOSEN_POSITIONS..][..lists[0].len()];
                 assert_eq!(left[row].to_bits() as usize, near.len());
-                assert!(
-                    near.iter()
-                        .map(|at| at.to_bits())
-                        .eq(lists[0].iter().copied())
-                );
+                let named = seat[0].slots(lists[0].iter().copied());
+                assert!(near.iter().map(|at| at.to_bits()).eq(named.iter().copied()));
                 let [list, count] =
                     LedPlanes::lists(row).map(|word| past(sides[0].buffers.hidden, word));
-                m.host_bits(list, lists[0].iter().copied());
+                m.host_bits(list, named);
                 m.host_bits(count, [lists[0].len() as u32]);
             }
         }
         for (card, side) in sides.iter().enumerate() {
             let led = LedPlanes(side.buffers);
             if !chosen {
-                m.host_bits(led.0.input, 0..NANO_CHOSEN_POSITIONS as u32);
+                let count = slice_positions(seen, card, 2) as u32;
+                m.host_bits(led.0.input, seat[card].slots(0..count));
                 let [_, counts] = LedPlanes::lists(0);
                 let own = lists.iter().map(|lists| lists[card].len() as u32);
                 m.host_bits(past(led.0.hidden, counts), own);
@@ -1370,13 +1562,15 @@ fn a_led_attention_follows_the_definition() {
                 .max()
                 .unwrap()
                 .max(1);
-            let (stages, used) = led.attention(homes[card], rows, longest, chosen).unwrap();
+            let (stages, used) = led
+                .attention(seat[card].home(5), rows, longest, chosen)
+                .unwrap();
             let left = side.launch(&mut m, None, stages, used);
             let (marks, sums) = left.split_at(rows * 2 * HEADS);
             for (row, query) in queries.chunks(QUERY_WORDS).enumerate() {
                 let list = &lists[row][card];
-                let own = [0, 1].map(|plane| codes[2 * card + plane].as_slice());
-                let want = sparse_tests::attended(query, own[0], own[1], list);
+                let [keys, values] = &codes[card];
+                let want = sparse_tests::attended(query, keys, values, list);
                 let sum = &sums[row * QUERY_WORDS..][..QUERY_WORDS];
                 let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
                 assert!(
@@ -1920,19 +2114,20 @@ fn the_planes_of_a_block_do_not_touch() {
             all.gated,
             all.normed,
         ];
+        assert_eq!((all.ones, all.projected.first), (0, 256));
         assert!(planes.windows(2).all(|two| two[0].end() == two[1].first));
         assert!(
             planes
                 .iter()
                 .all(|p| p.first % 16 == 0 && p.stride % 16 == 0)
         );
-        assert_eq!((all.normed.end(), all.words()), (all.ones, all.ones + 256));
+        assert_eq!(all.normed.end(), all.words());
         assert!(all.beta.stride >= 3 * heads.len());
         assert_eq!(all.normed.stride > 0, heads.start == 0);
     }
     // All heads on one card: two mixed rows, the strengths' 128 words, 96 rates and four rows of 1,536.
     let row = 2 * MIXED_WORDS + 128 + 96 + 4 * DELTA_WORDS;
-    assert_eq!(HeadPlanes::of(&(0..DECAYS)).ones, BLOCK_ROWS * row);
+    assert_eq!(HeadPlanes::of(&(0..DECAYS)).words(), 256 + BLOCK_ROWS * row);
 }
 
 #[test]
@@ -1957,6 +2152,8 @@ fn a_readout_without_a_tile_program_reads_only_the_final_hidden_row() {
     assert_eq!(stage.len(), 1);
     assert!(sheet.bytes().is_empty());
     assert_eq!(stage[0].arguments[3], (24, (13u64 << 32) | 12));
-    assert!(product_stage(2, buffers, &[head], &mut sheet).is_err());
-    assert!(product_stage(1, buffers, &[head, head], &mut sheet).is_err());
+    // Several rows have a packet each.
+    let (stage, used) = product_stage(2, buffers, &[head], &mut sheet).unwrap();
+    assert_eq!((stage.len(), used), (2, 2 * head.rows));
+    assert!(sheet.bytes().is_empty());
 }

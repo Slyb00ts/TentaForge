@@ -33,6 +33,8 @@
         s_lshl_b32 s19, s17, 7
         v_lshlrev_b32 v1, 2, v0
         v_add_nc_u32 v1, s19, v1
+        v_add_co_u32 v8, vcc_lo, s4, v1
+        v_add_co_ci_u32_e64 v9, vcc_lo, s5, 0, vcc_lo
         v_mov_b32 v64, 0
         v_mov_b32 v65, 0
         v_mov_b32 v66, 0
@@ -170,68 +172,68 @@
         s_cselect_b32 s18, s18, s19
         s_load_dwordx16 s[88:103], s[6:7], 0x0
         s_wait_kmcnt 0x0
-        v_lshl_add_u32 v2, s88, 8, v1
-        global_load_dword v16, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s88, 0x100, v[8:9]
+        global_load_dword v16, v[2:3], off
         s_cmp_le_u32 s18, 1
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s89, 8, v1
-        global_load_dword v17, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s89, 0x100, v[8:9]
+        global_load_dword v17, v[2:3], off
         s_cmp_le_u32 s18, 2
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s90, 8, v1
-        global_load_dword v18, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s90, 0x100, v[8:9]
+        global_load_dword v18, v[2:3], off
         s_cmp_le_u32 s18, 3
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s91, 8, v1
-        global_load_dword v19, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s91, 0x100, v[8:9]
+        global_load_dword v19, v[2:3], off
         s_cmp_le_u32 s18, 4
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s92, 8, v1
-        global_load_dword v20, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s92, 0x100, v[8:9]
+        global_load_dword v20, v[2:3], off
         s_cmp_le_u32 s18, 5
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s93, 8, v1
-        global_load_dword v21, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s93, 0x100, v[8:9]
+        global_load_dword v21, v[2:3], off
         s_cmp_le_u32 s18, 6
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s94, 8, v1
-        global_load_dword v22, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s94, 0x100, v[8:9]
+        global_load_dword v22, v[2:3], off
         s_cmp_le_u32 s18, 7
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s95, 8, v1
-        global_load_dword v23, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s95, 0x100, v[8:9]
+        global_load_dword v23, v[2:3], off
         s_cmp_le_u32 s18, 8
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s96, 8, v1
-        global_load_dword v24, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s96, 0x100, v[8:9]
+        global_load_dword v24, v[2:3], off
         s_cmp_le_u32 s18, 9
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s97, 8, v1
-        global_load_dword v25, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s97, 0x100, v[8:9]
+        global_load_dword v25, v[2:3], off
         s_cmp_le_u32 s18, 10
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s98, 8, v1
-        global_load_dword v26, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s98, 0x100, v[8:9]
+        global_load_dword v26, v[2:3], off
         s_cmp_le_u32 s18, 11
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s99, 8, v1
-        global_load_dword v27, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s99, 0x100, v[8:9]
+        global_load_dword v27, v[2:3], off
         s_cmp_le_u32 s18, 12
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s100, 8, v1
-        global_load_dword v28, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s100, 0x100, v[8:9]
+        global_load_dword v28, v[2:3], off
         s_cmp_le_u32 s18, 13
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s101, 8, v1
-        global_load_dword v29, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s101, 0x100, v[8:9]
+        global_load_dword v29, v[2:3], off
         s_cmp_le_u32 s18, 14
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s102, 8, v1
-        global_load_dword v30, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s102, 0x100, v[8:9]
+        global_load_dword v30, v[2:3], off
         s_cmp_le_u32 s18, 15
         s_cbranch_scc1 .Lfirst
-        v_lshl_add_u32 v2, s103, 8, v1
-        global_load_dword v31, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s103, 0x100, v[8:9]
+        global_load_dword v31, v[2:3], off
 .Lfirst:
         s_load_dwordx16 s[24:39], s[10:11], 0x0
         s_load_dwordx16 s[40:55], s[10:11], 0x40
@@ -243,68 +245,68 @@
         s_wait_kmcnt 0x0
         s_cmp_le_u32 s18, 16
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s88, 8, v1
-        global_load_dword v32, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s88, 0x100, v[8:9]
+        global_load_dword v32, v[2:3], off
         s_cmp_le_u32 s18, 17
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s89, 8, v1
-        global_load_dword v33, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s89, 0x100, v[8:9]
+        global_load_dword v33, v[2:3], off
         s_cmp_le_u32 s18, 18
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s90, 8, v1
-        global_load_dword v34, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s90, 0x100, v[8:9]
+        global_load_dword v34, v[2:3], off
         s_cmp_le_u32 s18, 19
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s91, 8, v1
-        global_load_dword v35, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s91, 0x100, v[8:9]
+        global_load_dword v35, v[2:3], off
         s_cmp_le_u32 s18, 20
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s92, 8, v1
-        global_load_dword v36, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s92, 0x100, v[8:9]
+        global_load_dword v36, v[2:3], off
         s_cmp_le_u32 s18, 21
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s93, 8, v1
-        global_load_dword v37, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s93, 0x100, v[8:9]
+        global_load_dword v37, v[2:3], off
         s_cmp_le_u32 s18, 22
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s94, 8, v1
-        global_load_dword v38, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s94, 0x100, v[8:9]
+        global_load_dword v38, v[2:3], off
         s_cmp_le_u32 s18, 23
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s95, 8, v1
-        global_load_dword v39, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s95, 0x100, v[8:9]
+        global_load_dword v39, v[2:3], off
         s_cmp_le_u32 s18, 24
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s96, 8, v1
-        global_load_dword v40, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s96, 0x100, v[8:9]
+        global_load_dword v40, v[2:3], off
         s_cmp_le_u32 s18, 25
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s97, 8, v1
-        global_load_dword v41, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s97, 0x100, v[8:9]
+        global_load_dword v41, v[2:3], off
         s_cmp_le_u32 s18, 26
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s98, 8, v1
-        global_load_dword v42, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s98, 0x100, v[8:9]
+        global_load_dword v42, v[2:3], off
         s_cmp_le_u32 s18, 27
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s99, 8, v1
-        global_load_dword v43, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s99, 0x100, v[8:9]
+        global_load_dword v43, v[2:3], off
         s_cmp_le_u32 s18, 28
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s100, 8, v1
-        global_load_dword v44, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s100, 0x100, v[8:9]
+        global_load_dword v44, v[2:3], off
         s_cmp_le_u32 s18, 29
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s101, 8, v1
-        global_load_dword v45, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s101, 0x100, v[8:9]
+        global_load_dword v45, v[2:3], off
         s_cmp_le_u32 s18, 30
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s102, 8, v1
-        global_load_dword v46, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s102, 0x100, v[8:9]
+        global_load_dword v46, v[2:3], off
         s_cmp_le_u32 s18, 31
         s_cbranch_scc1 .Lnext0
-        v_lshl_add_u32 v2, s103, 8, v1
-        global_load_dword v47, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s103, 0x100, v[8:9]
+        global_load_dword v47, v[2:3], off
 .Lnext0:
         s_load_dwordx16 s[56:71], s[10:11], 0x80
         s_load_dwordx16 s[72:87], s[10:11], 0xc0
@@ -917,68 +919,68 @@
         s_wait_kmcnt 0x0
         s_cmp_le_u32 s18, 16
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s88, 8, v1
-        global_load_dword v16, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s88, 0x100, v[8:9]
+        global_load_dword v16, v[2:3], off
         s_cmp_le_u32 s18, 17
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s89, 8, v1
-        global_load_dword v17, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s89, 0x100, v[8:9]
+        global_load_dword v17, v[2:3], off
         s_cmp_le_u32 s18, 18
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s90, 8, v1
-        global_load_dword v18, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s90, 0x100, v[8:9]
+        global_load_dword v18, v[2:3], off
         s_cmp_le_u32 s18, 19
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s91, 8, v1
-        global_load_dword v19, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s91, 0x100, v[8:9]
+        global_load_dword v19, v[2:3], off
         s_cmp_le_u32 s18, 20
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s92, 8, v1
-        global_load_dword v20, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s92, 0x100, v[8:9]
+        global_load_dword v20, v[2:3], off
         s_cmp_le_u32 s18, 21
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s93, 8, v1
-        global_load_dword v21, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s93, 0x100, v[8:9]
+        global_load_dword v21, v[2:3], off
         s_cmp_le_u32 s18, 22
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s94, 8, v1
-        global_load_dword v22, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s94, 0x100, v[8:9]
+        global_load_dword v22, v[2:3], off
         s_cmp_le_u32 s18, 23
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s95, 8, v1
-        global_load_dword v23, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s95, 0x100, v[8:9]
+        global_load_dword v23, v[2:3], off
         s_cmp_le_u32 s18, 24
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s96, 8, v1
-        global_load_dword v24, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s96, 0x100, v[8:9]
+        global_load_dword v24, v[2:3], off
         s_cmp_le_u32 s18, 25
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s97, 8, v1
-        global_load_dword v25, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s97, 0x100, v[8:9]
+        global_load_dword v25, v[2:3], off
         s_cmp_le_u32 s18, 26
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s98, 8, v1
-        global_load_dword v26, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s98, 0x100, v[8:9]
+        global_load_dword v26, v[2:3], off
         s_cmp_le_u32 s18, 27
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s99, 8, v1
-        global_load_dword v27, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s99, 0x100, v[8:9]
+        global_load_dword v27, v[2:3], off
         s_cmp_le_u32 s18, 28
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s100, 8, v1
-        global_load_dword v28, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s100, 0x100, v[8:9]
+        global_load_dword v28, v[2:3], off
         s_cmp_le_u32 s18, 29
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s101, 8, v1
-        global_load_dword v29, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s101, 0x100, v[8:9]
+        global_load_dword v29, v[2:3], off
         s_cmp_le_u32 s18, 30
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s102, 8, v1
-        global_load_dword v30, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s102, 0x100, v[8:9]
+        global_load_dword v30, v[2:3], off
         s_cmp_le_u32 s18, 31
         s_cbranch_scc1 .Lnext1
-        v_lshl_add_u32 v2, s103, 8, v1
-        global_load_dword v31, v2, s[4:5]
+        v_mad_co_u64_u32 v[2:3], null, s103, 0x100, v[8:9]
+        global_load_dword v31, v[2:3], off
 .Lnext1:
         s_load_dwordx16 s[56:71], s[10:11], 0x80
         s_load_dwordx16 s[72:87], s[10:11], 0xc0

@@ -6755,15 +6755,45 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoInt8Iq2xxs
         | Program::NanoInt8Iq2xxsUp
         | Program::NanoInt8Iq1s
+        | Program::NanoInt16Quantize
+        | Program::NanoInt16Q8
+        | Program::NanoInt16Q8Up
+        | Program::NanoInt16Mxfp4
+        | Program::NanoInt16Mxfp4Up
+        | Program::NanoInt16Q6k
+        | Program::NanoInt16Q6kUp
+        | Program::NanoInt16Iq3s
+        | Program::NanoInt16Iq3xxs
+        | Program::NanoInt16Q5k
+        | Program::NanoInt16Q5kUp
+        | Program::NanoInt16Q4k
+        | Program::NanoInt16Q4kUp
+        | Program::NanoInt16Iq4xs
+        | Program::NanoInt16Iq4xsUp
+        | Program::NanoInt16Iq2s
+        | Program::NanoInt16Iq2xs
+        | Program::NanoInt16Iq2xsUp
+        | Program::NanoInt16Iq2xxs
+        | Program::NanoInt16Iq2xxsUp
+        | Program::NanoInt16Iq1s
         | Program::NanoRowsVisit
         | Program::NanoRowsCombine
         | Program::NanoRowsMix
         | Program::NanoRowsFold
-        | Program::NanoLoneRoute
-        | Program::NanoLoneRates
-        | Program::NanoLoneStore
-        | Program::NanoLoneVisit
-        | Program::NanoLoneCombine
+        | Program::NanoStepRoute
+        | Program::NanoStepRates
+        | Program::NanoStepStore
+        | Program::NanoStepVisit
+        | Program::NanoStepCombine
+        | Program::NanoStepMix
+        | Program::NanoStepDelta
+        | Program::NanoStepNorm
+        | Program::NanoStepOrder
+        | Program::NanoStepGather
+        | Program::NanoStepEmbedQ8
+        | Program::NanoStepEmbedQ4k
+        | Program::NanoStepEmbedQ5k
+        | Program::NanoStepEmbedQ6k
         | Program::NanoSparseNorm
         | Program::NanoSparseTurn
         | Program::NanoSparseScores

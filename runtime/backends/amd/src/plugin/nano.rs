@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nano.rs
-// Description: The owner of a NemoChonk Nano target on a pair of R9700s: what a load of it may ask for, the memory it is admitted under, and the seat it steps.
+// Description: The owner of a NemoChonk Nano target on a pair of R9700s: what a load of it may ask for, the memory it is admitted under, and the seats it steps.
 // Example: let mut load = NanoLoad::open(cards, &context, &address, &metadata, &policy, &plan)?; load.put(COMPONENT_WEIGHTS, offset, bytes, &hash)?;
 // =============================================================================
 
@@ -9,46 +9,64 @@
 //! stages and every word that asks a card of a span or of a group for its part finds none here.
 //!
 //! What is served: profile `nemochonk-nano` under schedule class 7, two different R9700s in the order of group 25's
-//! `span_tensor`, one seat of up to the model's window, an FP8 E4M3 key/value cache that the plan requires, prompts and
-//! one-token steps. Everything else is refused by name: another count or kind of cards, a span by layers, a member of
-//! a group across processes, emulated ranks, weights or cache outside the cards, and a plan that requires arithmetic
-//! this engine does not have. A seat is not rewound, copied, parked, verified or given images.
+//! `span_tensor`, as many seats of up to the model's window as the cards have memory for, an FP8 E4M3 key/value cache that
+//! the plan requires, prompts of several seats in one call that may stop behind a layer, steps of several seats, and one
+//! step queued behind another with the picks made on the card. Everything else is refused by name: another count or kind
+//! of cards, a span by layers, a member of a group across processes, emulated ranks, weights or cache outside the cards,
+//! and a plan that requires arithmetic this engine does not have. A seat is not rewound, copied, parked, verified or given
+//! images.
 //!
-//! A load is priced from its manifest before a queue is opened or a byte of a card is taken. The seat is a record of
-//! the card's byte budget where the workspace runs under one, granted before its buffers exist. It is then as long as
-//! the budgets of both cards hold, at most the workspace's window, and the host serves what the pool reports.
-//! What a host asks before a load is answered by [`placement`], from the same price.
+//! **A row that met a value that is no number** ends its seat and no other one: its vocabulary row is answered as `NaN`, its
+//! pick as the record of no token, and so is every later one until the host empties the seat.
+//!
+//! A load is priced from its manifest before a queue is opened or a byte of a card is taken. Where the workspace runs under
+//! one byte budget a card, all that the seats keep is drawn from it as they ask. The window is then as long as the budgets
+//! of both cards hold for a lone seat, at most the workspace's, and the host serves what the pool reports. What a host asks
+//! before a load is answered by [`placement`], from the same price.
 
 use crate::kernels::chunk::{
-    DEVICE_ALLOCATION_GRANULE_BYTES, DRIVER_HEADROOM_BYTES, KV_BLOCK_POSITIONS, KvPool, KvPoolSize,
-    Placement, settle_card,
+    BatchStream, DEVICE_ALLOCATION_GRANULE_BYTES, DRIVER_HEADROOM_BYTES, KV_BLOCK_POSITIONS,
+    KvPool, KvPoolSize, Placement, settle_card,
 };
 use crate::kernels::nemochonk::{
-    NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeat, NemochonkTarget,
-    NemochonkUpload, PAIR_CARDS, WINDOW,
+    BLOCK_POSITIONS, NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats,
+    NemochonkTarget, NemochonkUpload, PAIR_CARDS, SeatPrompt, Shortage, StepAnswer, StepAsk,
+    StepAsked, StepToken, VocabularyRows, WINDOW,
 };
 use crate::kernels::precision::{GroupExchange, ModelPrecision};
 use crate::kernels::qwen::DispatchRunner;
-use crate::kernels::schedule::{LedgerShare, pool_account};
+use crate::kernels::schedule::{
+    CHAIN_SOURCE_NONE, ChainRefused, LedgerShare, RowAnswer, pool_account,
+};
 use crate::kernels::working::CHUNK_TOKENS;
-use crate::memory::{ChargedAs, PoolLedger, RetentionReport};
+use crate::memory::{MappedPool, PoolLedger, RetentionReport};
 use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, load_refusal};
 use crate::submit::{DeviceMemory, NativeContext};
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 use tenta_core_types::ContentHash;
-use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_Q8_BLOCKS};
+use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
-    PrecisionRoleRepr as Role, WorkspacePolicyRepr as Policy, precision_role as role,
+    GreedyPickRepr, PrecisionRoleRepr as Role, SampledPickRepr, SamplingParamsRepr,
+    WorkspacePolicyRepr as Policy, precision_role as role,
 };
 use tenta_execution_artifact::{
     ExecutionManifest, NEMOCHONK_PROFILE_NAME, ResidentMetadataContext,
 };
+use tenta_pool_runtime::ChainedPick;
+
+/// The most rows of one prompt block, of any seats.
+pub const NANO_BLOCK_ROWS: usize = crate::kernels::nemochonk::UNIT_ROWS;
+/// The seats of a prompt call that may stop at a layer's end, each on a copy of its record.
+pub const NANO_CUT_RUNS: usize = crate::kernels::nemochonk::CUT_RUNS;
 
 /// The schedule class of the target, which only its own profile carries.
 pub(crate) const PAIR_SCHEDULE_CLASS: u32 = 7;
 /// Host memory a load leaves to the rest of the machine.
 const HOST_RESERVE_BYTES: u64 = 2 << 30;
+/// The host's blocks in one of the engine's.
+const HOST_BLOCKS: usize = BLOCK_POSITIONS / KV_BLOCK_POSITIONS;
 
 /// The encodings of the profile that this backend reads: FP32, BF16, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`,
 /// `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ4_XS` and MXFP4 as their files store them. A file with another one is refused
@@ -104,12 +122,10 @@ fn unanswered(why: &str) -> AmdPluginRefusal {
     AmdPluginRefusal::PlacementUnanswered(format!("NemoChonk Nano: {why}"))
 }
 
-/// Refuses more seats, or a longer or an empty window, than the engine serves.
+/// Refuses a workspace of no seat, and a longer or an empty window than the model has.
 fn admit_window(seats: u64, positions: u64) -> AmdPluginResult<()> {
-    if seats > 1 {
-        return Err(unanswered(&format!(
-            "a workspace of {seats} seats, and this engine has one"
-        )));
+    if seats == 0 {
+        return Err(unanswered("a workspace of no seat"));
     }
     if !(1..=WINDOW as u64).contains(&positions) {
         return Err(unanswered(&format!(
@@ -131,7 +147,7 @@ pub(crate) fn admit_policy(policy: &Policy) -> AmdPluginResult<()> {
         Policy::POOL_WHOLE | Policy::POOL_ONE_BUDGET
     ) {
         return refuse(format!(
-            "a pool of kind {}, and the seat is cut whole or under the one byte budget",
+            "a pool of kind {}, and the seats are cut whole or under the one byte budget",
             policy.pool_kind
         ));
     }
@@ -142,9 +158,9 @@ pub(crate) fn admit_policy(policy: &Policy) -> AmdPluginResult<()> {
 ///
 /// The cache pair has to be asked for and required, since no other precision of it exists here and a reader of FP8
 /// keys and values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a block of 32,
-/// where the plan asks for it and the file allows it, which [`settled`] says once the file is priced (ADR-0050 amendment
-/// of 2026-12-23 on Nano's prompt units). The rest of the arithmetic is the model's own. A preferred entry for anything
-/// else falls back to it and says so.
+/// and a step's read INT16 ones of the same blocks, each where the plan asks for it and the file allows it, which
+/// [`settled`] says once the file is priced (ADR-0050 amendments of 2026-12-23 on Nano's prompt units and on its 16-bit
+/// decode). The rest of the arithmetic is the model's own. A preferred entry for anything else falls back to it and says so.
 ///
 /// # Errors
 ///
@@ -180,6 +196,7 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
         let answer = match entry.role {
             role::KV_CACHE_KEY | role::KV_CACHE_VALUE => Some(same),
             role::PROMPT_ACTIVATION if codes_a_prompt(entry) => Some(same),
+            role::DECODE_ACTIVATION if codes_a_step(entry) => Some(same),
             role::POOL_ACCOUNTING => super::precision::names_one_budget(entry).then_some(same),
             role::PROMPT_PASS => {
                 let asked = usize::try_from(entry.parameters[0]).unwrap_or(usize::MAX);
@@ -233,23 +250,31 @@ fn codes_a_prompt(entry: &Role) -> bool {
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
 }
 
-/// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations where `coded` says so. A file with
-/// a matrix of another type than `Q8_0` or MXFP4 has no such product, and neither has a pair without room for its planes.
+/// Whether an entry is a step's INT16 activations, a scale a block of 32.
+fn codes_a_step(entry: &Role) -> bool {
+    entry.role == role::DECODE_ACTIVATION
+        && (entry.encoding, entry.parameters) == (PLAN_INT16, [0; 4])
+}
+
+/// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations and its steps on INT16 ones where
+/// `quote` says so. A file with a matrix of a type that has no such product, and a pair without room for the planes of
+/// one, keep the exact products.
 ///
 /// # Errors
 ///
-/// Such a load under a plan that requires them.
-fn settled(answers: Vec<Role>, coded: bool) -> Result<Vec<Role>, String> {
+/// Such a load under a plan that requires the codes.
+fn settled(answers: Vec<Role>, quote: &NemochonkQuote) -> Result<Vec<Role>, String> {
     let answers = answers.into_iter().map(|answer| {
-        if coded || !codes_a_prompt(&answer) {
-            return Ok(answer);
-        }
+        let what = match () {
+            () if codes_a_prompt(&answer) && !quote.units() => "INT8 prompt activations",
+            () if codes_a_step(&answer) && !quote.coded() => "INT16 decode activations",
+            () => return Ok(answer),
+        };
         if answer.requirement == Role::REQUIRED {
-            return Err(
-                "the plan requires INT8 prompt activations, which NemoChonk Nano computes for a file of Q8_0 and MXFP4 \
-                 matrices on a pair with room for a block of them"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "the plan requires {what}, which NemoChonk Nano computes for a file whose matrices all have a product on \
+                 the matrix units, on a pair with room for the planes"
+            ));
         }
         let reason = Role::REASON_NOT_COMPUTED;
         Ok(Role::answer(&answer, Role::NATIVE, [0; 4], reason))
@@ -257,9 +282,9 @@ fn settled(answers: Vec<Role>, coded: bool) -> Result<Vec<Role>, String> {
     answers.collect()
 }
 
-/// The bytes a card's byte budget grants for the seat: each buffer in whole granules, as the driver charges it.
+/// The bytes a card's byte budget grants for the seats that are priced whole, in whole granules as the driver charges them.
 fn seat_charge(held: &NemochonkHolding) -> u64 {
-    held.seat
+    held.seats
         .iter()
         .map(|bytes| bytes.next_multiple_of(DEVICE_ALLOCATION_GRANULE_BYTES))
         .sum()
@@ -268,7 +293,9 @@ fn seat_charge(held: &NemochonkHolding) -> u64 {
 /// The queue, the programs and the argument blocks a card's runner allocates, one by one.
 fn runner_allocations(card: &NativeContext) -> Vec<u64> {
     let kind = DispatchRunner::kernarg_kind();
-    DispatchRunner::device_allocations(card.profile().cwsr_size, kind)
+    let mut held = DispatchRunner::device_allocations(card.profile().cwsr_size, kind);
+    held.extend(DispatchRunner::chain_lane_allocations(kind));
+    held
 }
 
 /// [`runner_allocations`] in whole granules.
@@ -333,7 +360,14 @@ fn admit_target(card: u32, target: u32) -> AmdPluginResult<()> {
     )))
 }
 
-/// Prices one seat of the manifest's target in `room`, under a plan and its answers by [`resolve_plan`].
+/// The seats of a workspace, and how many of them the cards have to hold at their whole window: one under a byte budget,
+/// from which the others take what is left.
+fn counted(seats: u64, one_budget: bool) -> [usize; 2] {
+    let count = usize::try_from(seats).unwrap_or(usize::MAX);
+    [count, if one_budget { 1 } else { count }]
+}
+
+/// Prices the seats of the manifest's target ([`counted`]) in `room`, under a plan and its answers by [`resolve_plan`].
 ///
 /// # Errors
 ///
@@ -342,7 +376,7 @@ fn admit_target(card: u32, target: u32) -> AmdPluginResult<()> {
 fn priced(
     manifest: &ExecutionManifest,
     room: &NemochonkAllowance,
-    positions: u64,
+    ([count, whole], positions): ([usize; 2], u64),
     (plan, answers): (&[Role], &[Role]),
 ) -> AmdPluginResult<NemochonkQuote> {
     if manifest.schedule_class != PAIR_SCHEDULE_CLASS {
@@ -355,21 +389,24 @@ fn priced(
         let pair = |entry: &&Role| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE);
         entries.iter().filter(pair).copied().collect::<Vec<_>>()
     };
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
+        count,
+        whole,
         positions: usize::try_from(positions).unwrap_or(usize::MAX),
         units: answers.iter().any(codes_a_prompt),
+        coded: answers.iter().any(codes_a_step),
         requested: &cache(plan),
         effective: &cache(answers),
     };
     NemochonkQuote::of(manifest, room, &seat).map_err(|error| load_refusal(&error))
 }
 
-/// The price of the longest seat of at most `asked` positions whose planes fit in `left`, what each card's byte budget has
-/// free. A longer window never changes how the target is shared out over the cards: that is what the shortest seat gets.
+/// The price of the seats with the longest window of at most `asked` positions of which one whole seat fits in `left`, what
+/// each card's byte budget has free. A longer window never changes how the target is shared out over the cards: that is what the shortest seat gets.
 ///
 /// # Errors
 ///
-/// The refusal of the shortest seat.
+/// The refusal of the shortest window.
 fn longest_seat(
     asked: u64,
     left: &[u64],
@@ -409,11 +446,11 @@ fn longest_seat(
 
 /// What the pair holds beside the engine. It goes after the engine, whose queues use it.
 struct Held {
-    /// The seat's account of each card's byte budget. None for a workspace that runs under no budget.
+    /// The seats' account of each card's byte budget. None for a workspace that runs under no budget.
     budgets: Vec<Option<PoolLedger>>,
     cards: Vec<NativeContext>,
     bytes: Vec<NemochonkHolding>,
-    /// The first card's memory and the least budget a seat shorter than the workspace's window was cut to.
+    /// The first card's memory and the least budget, where the window was cut to it.
     fitted: Option<(DeviceMemory, u64)>,
 }
 
@@ -450,7 +487,11 @@ impl NanoLoad {
             AmdPluginRefusal::ModelManifest("a NemoChonk load without its manifest".to_owned())
         })?;
         let room = allowance(&cards, policy)?;
-        let price = |positions| priced(manifest, &room, positions, (plan, &answers));
+        let seats = counted(
+            u64::from(policy.seats),
+            policy.pool_kind == Policy::POOL_ONE_BUDGET,
+        );
+        let price = |positions| priced(manifest, &room, (seats, positions), (plan, &answers));
         let asked = policy.selected_context;
         let budgets = cards
             .iter()
@@ -469,43 +510,25 @@ impl NanoLoad {
             }
             None => (price(asked)?, None),
         };
-        settled(answers, quote.units()).map_err(AmdPluginRefusal::PrecisionRefused)?;
+        settled(answers, &quote).map_err(AmdPluginRefusal::PrecisionRefused)?;
         let bytes = quote.cards().map_err(|error| load_refusal(&error))?;
-        let mut grants = Vec::with_capacity(cards.len());
         for ((card, budget), held) in cards.iter().zip(&budgets).zip(&bytes) {
-            // A grant that is never mapped goes back with its account.
-            grants.push(match budget {
-                Some(budget) => Some(budget.request(seat_charge(held)).map_err(|short| {
-                    AmdPluginRefusal::LoadDoesNotFit(format!(
-                        "NemoChonk Nano: the seat takes {} bytes of card {}'s byte budget, which has {} left",
-                        short.asked,
-                        card.gpu_id(),
-                        short.free
-                    ))
-                })?),
-                None => None,
-            });
+            let left = budget.as_ref().map_or(u64::MAX, PoolLedger::available);
+            if seat_charge(held) > left {
+                return Err(AmdPluginRefusal::LoadDoesNotFit(format!(
+                    "NemoChonk Nano: a seat takes {} bytes of card {}'s byte budget, which has {left} left",
+                    seat_charge(held),
+                    card.gpu_id(),
+                )));
+            }
         }
-        let seats = budgets
-            .iter()
-            .map(|budget| {
-                budget
-                    .as_ref()
-                    .map_or(ChargedAs::Fixed, PoolLedger::holding)
-            })
-            .collect::<Vec<_>>();
         let runners = cards
             .iter()
             .map(|card| DispatchRunner::open_unprobed_on(card.clone()))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| load_refusal(&error))?;
-        let upload = NemochonkUpload::open(runners, context, address, metadata, quote, &seats)
+        let upload = NemochonkUpload::open(runners, context, address, metadata, quote, &budgets)
             .map_err(|error| load_refusal(&error))?;
-        for (budget, grant) in budgets.iter().zip(grants) {
-            if let (Some(budget), Some(grant)) = (budget, grant) {
-                budget.mapped(grant);
-            }
-        }
         Ok(Self {
             upload,
             held: Held {
@@ -548,6 +571,7 @@ impl NanoLoad {
         let Self { upload, held } = self;
         Ok(NanoResidentPair {
             target: upload.finish().map_err(|error| load_refusal(&error))?,
+            chained: VecDeque::new(),
             held,
         })
     }
@@ -580,17 +604,60 @@ fn budget_of(
     .map_err(|error| load_refusal(&error))
 }
 
-/// A resident target with its one seat, and everything both cards hold for it. The engine waits for its last launch
-/// when it is dropped, before the accounts and the cards go.
+/// A resident target with its seats, and everything both cards hold for it. The engine waits for its last launch when it is
+/// dropped, before the accounts and the cards go.
 pub struct NanoResidentPair {
     target: NemochonkTarget,
+    /// Which rows of each step under way ask for a sampled pick.
+    chained: VecDeque<Vec<bool>>,
     held: Held,
+}
+
+/// The next tokens of a seat's prompt.
+#[derive(Clone, Copy)]
+pub(crate) struct NanoChunk<'a> {
+    pub(crate) seat: usize,
+    pub(crate) first: u64,
+    pub(crate) tokens: &'a [u32],
+    /// Whether the last token's vocabulary row is asked for.
+    pub(crate) last: bool,
+}
+
+/// The next token of a seat and its position.
+#[derive(Clone, Copy)]
+pub(crate) struct NanoStep {
+    pub(crate) seat: usize,
+    pub(crate) position: u64,
+    pub(crate) token: u32,
+}
+
+impl NanoStep {
+    /// The steps of a word, `(slot, token, position)` each, on their seats.
+    pub(crate) fn of(steps: &[(u32, u32, u64)], seats: &[usize]) -> Vec<Self> {
+        let steps = steps.iter().zip(seats);
+        let step = |(&(_, token, position), &seat): (&(u32, u32, u64), &usize)| Self {
+            seat,
+            position,
+            token,
+        };
+        steps.map(step).collect()
+    }
 }
 
 impl NanoResidentPair {
     /// Whether prompts run on INT8 activations.
     pub(crate) fn codes_prompt(&self) -> bool {
         self.target.codes_prompt()
+    }
+
+    /// Whether steps run on INT16 activations, several seats in one round. The exact products take one seat a round.
+    pub(crate) fn codes_steps(&self) -> bool {
+        self.target.codes_steps()
+    }
+
+    /// Whether a step may go behind one that is under way.
+    pub(crate) fn chains(&self) -> bool {
+        self.target.chains()
     }
 
     /// The words of a lone prompt that run as one block, and the most rows of one: a block on the matrix units reads each
@@ -600,88 +667,312 @@ impl NanoResidentPair {
         (most > word).then_some((word, most))
     }
 
-    /// The positions the seat holds.
-    pub(crate) fn position(&self) -> u64 {
-        self.target.position() as u64
+    /// The positions a seat holds.
+    pub(crate) fn position(&self, seat: usize) -> u64 {
+        self.target.position(seat) as u64
     }
 
-    /// Refuses a run of tokens the seat cannot take from `first`, with no effect. A run goes on where the seat stands,
-    /// or starts at zero over whatever the seat holds.
+    /// Refuses a run of tokens a seat cannot take from `first`, with no effect. A run goes on where the seat stands, or
+    /// starts at zero over whatever the seat holds.
     ///
     /// # Errors
     ///
     /// Another first position, no tokens, more than the window has room for, or a token outside the vocabulary. An
     /// engine that broke off answers that it is lost.
-    pub(crate) fn admit(&self, first: u64, tokens: &[u32]) -> AmdPluginResult<()> {
+    pub(crate) fn admit(&self, seat: usize, first: u64, tokens: &[u32]) -> AmdPluginResult<()> {
         if self.target.failed() {
             return Err(AmdPluginRefusal::SpannedModelFenced(
                 "NemoChonk Nano broke off inside a pass and has to be loaded again".to_owned(),
             ));
         }
-        admit_first(first, self.position())?;
+        admit_first(first, self.position(seat))?;
         self.target
             .admit_at(usize::try_from(first).unwrap_or(usize::MAX), tokens)
             .map_err(|error| AmdPluginRefusal::StepRefused(error.to_string()))
     }
 
-    /// Runs the tokens from `first` and writes the last one's vocabulary row where `row` asks for it. `lone` runs one
-    /// token as a step, which gives the bits a prompt of it would.
+    /// Runs the tokens of one seat from `first` and writes the last one's vocabulary row where `row` asks for it. `lone`
+    /// runs one token as a step.
     ///
     /// # Errors
     ///
-    /// As [`Self::admit`], with no effect. Any later error ends the engine: its layers may stand at different
-    /// positions.
+    /// As [`Self::step`].
     pub(crate) fn run(
         &mut self,
-        first: u64,
+        (seat, first): (usize, u64),
         tokens: &[u32],
         row: Option<&mut [f32]>,
         lone: bool,
     ) -> AmdPluginResult<Duration> {
-        self.admit(first, tokens)?;
-        let began = Instant::now();
-        if first != self.position() {
-            self.empty()?;
+        if let [token] = *tokens
+            && lone
+            && let Some(row) = row
+        {
+            let step = NanoStep {
+                seat,
+                position: first,
+                token,
+            };
+            return self.step(&[step], &mut [RowAnswer::Row(row)]);
         }
-        let answered = match tokens {
-            [token] if lone => self.target.decode(*token).map(Some),
-            _ => self.target.prompt_block(tokens, row.is_some()),
-        }
-        .map_err(|error| lost(&error))?;
+        let last = row.is_some();
+        let chunk = NanoChunk {
+            seat,
+            first,
+            tokens,
+            last,
+        };
+        let ran = self.prompt(&[chunk], None)?;
+        let (rows, took) = ran.ok_or_else(|| nano_refused("stop in a prompt nobody waits for"))?;
         if let Some(row) = row {
-            let answered = answered.filter(|answered| answered.len() == row.len());
-            let answered = answered.ok_or(AmdPluginRefusal::MalformedStepPayload(
-                "a row that is not the vocabulary's width",
-            ))?;
-            row.copy_from_slice(&answered);
+            put_row(row, rows.first().and_then(Option::as_deref))?;
+        }
+        Ok(took)
+    }
+
+    /// Consumes the next tokens of several different seats' prompts in one call and answers each one's last vocabulary row,
+    /// where it is asked for and the seat met no value that is no number. Where the call may take `left` and that is over
+    /// behind a layer, the answer is none and no seat has moved: the same call goes on from there. Another word for one of its
+    /// seats drops it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`].
+    pub(crate) fn prompt(
+        &mut self,
+        chunks: &[NanoChunk<'_>],
+        left: Option<Duration>,
+    ) -> AmdPluginResult<Option<(VocabularyRows, Duration)>> {
+        for chunk in chunks {
+            self.admit(chunk.seat, chunk.first, chunk.tokens)?;
+        }
+        let began = Instant::now();
+        for chunk in chunks {
+            self.start_at(chunk.seat, chunk.first)?;
+        }
+        let runs = chunks.iter().map(|chunk| SeatPrompt {
+            seat: chunk.seat,
+            tokens: chunk.tokens,
+            last: chunk.last,
+        });
+        let runs = runs.collect::<Vec<_>>();
+        let rows = self.target.prompt(&runs, left);
+        let rows = rows.map_err(|error| self.refusal(&error))?;
+        Ok(rows.map(|rows| (rows, began.elapsed())))
+    }
+
+    /// Consumes the next token of each of several different seats and answers their rows as asked. All seats move or none.
+    ///
+    /// # Errors
+    ///
+    /// A seat that stands elsewhere, a token or a position the target does not have, or a pool without room for one: refused
+    /// with no seat moved. Any later error ends the engine: its layers may stand at different positions.
+    pub(crate) fn step(
+        &mut self,
+        steps: &[NanoStep],
+        answers: &mut [RowAnswer<'_>],
+    ) -> AmdPluginResult<Duration> {
+        let mut rows = Vec::with_capacity(steps.len());
+        for (step, answer) in steps.iter().zip(answers.iter()) {
+            self.admit(step.seat, step.position, &[step.token])?;
+            rows.push(StepAsked {
+                seat: step.seat,
+                token: StepToken::Given(step.token),
+                ask: match answer {
+                    RowAnswer::Row(_) => StepAsk::Row,
+                    RowAnswer::Pick(_) => StepAsk::Greedy,
+                    RowAnswer::Sampled(params, _) => StepAsk::Sampled(*params),
+                    RowAnswer::Speculative(..) => return Err(nano_refused("verify pass")),
+                },
+            });
+        }
+        if rows.len() != answers.len() || rows.len() != steps.len() {
+            return Err(AmdPluginRefusal::MalformedStepPayload(
+                "a step of another count of answers than seats",
+            ));
+        }
+        let began = Instant::now();
+        for step in steps {
+            self.start_at(step.seat, step.position)?;
+        }
+        let answered = self.target.step(&rows);
+        let answered = answered.map_err(|error| self.refusal(&error))?;
+        for (into, answer) in answers.iter_mut().zip(answered) {
+            put(into, answer)?;
         }
         Ok(began.elapsed())
     }
 
-    /// Empties the seat for another request. An empty one is left alone.
+    /// Queues a step behind the ones under way. `sources` names the row of the step before whose pick a row goes on from, and
+    /// `draws` what a sampled pick is drawn under, where a row asks for one instead of the greedy pick.
     ///
     /// # Errors
     ///
-    /// A card's refusal, which ends the engine.
-    pub(crate) fn empty(&mut self) -> AmdPluginResult<()> {
-        if self.position() == 0 && !self.target.failed() {
+    /// [`ChainRefused::Refused`] with no effect for a step that has to run alone, [`ChainRefused::Failed`] for one that broke
+    /// off, which ends the engine.
+    pub(crate) fn chain(
+        &mut self,
+        tokens: &[u32],
+        streams: &[BatchStream],
+        sources: &[u32],
+        draws: &[Option<SamplingParamsRepr>],
+    ) -> Result<(), ChainRefused> {
+        let steps = tokens.iter().zip(streams).zip(sources.iter().zip(draws));
+        // A row under a soft cap is drawn by the host.
+        if draws.iter().flatten().any(|params| params.soft_cap != 0.) {
+            return Err(ChainRefused::Refused(io::Error::other(
+                "a queued draw under a soft cap",
+            )));
+        }
+        let mut rows = Vec::with_capacity(tokens.len());
+        for ((&token, stream), (&source, draw)) in steps {
+            let seat = stream.region as usize;
+            if self.position(seat) != u64::from(stream.position) {
+                return Err(ChainRefused::Refused(io::Error::other(
+                    "a queued step elsewhere than where its seat will stand",
+                )));
+            }
+            rows.push(StepAsked {
+                seat,
+                token: match source {
+                    CHAIN_SOURCE_NONE => StepToken::Given(token),
+                    row => StepToken::Picked(row as usize),
+                },
+                ask: draw.map_or(StepAsk::Greedy, StepAsk::Sampled),
+            });
+        }
+        if let Err(error) = self.target.start(&rows) {
+            return Err(if self.target.failed() {
+                ChainRefused::Failed(error)
+            } else {
+                ChainRefused::Refused(error)
+            });
+        }
+        let sampled = draws.iter().map(Option::is_some);
+        self.chained.push_back(sampled.collect());
+        Ok(())
+    }
+
+    /// Waits for the oldest queued step and answers its picks, and how long the cards had it.
+    ///
+    /// # Errors
+    ///
+    /// No step, or a card's failure, which ends the engine.
+    pub(crate) fn complete_chained(&mut self) -> io::Result<(Vec<ChainedPick>, Duration)> {
+        let kinds = self.chained.pop_front().unwrap_or_default();
+        let (answers, took) = self.target.finish()?;
+        let picks = answers
+            .into_iter()
+            .zip(kinds)
+            .map(|(answer, sampled)| match answer {
+                StepAnswer::Greedy(pick) => Ok(ChainedPick::Greedy(pick)),
+                StepAnswer::Sampled(pick) => Ok(ChainedPick::Sampled(pick)),
+                StepAnswer::NoNumber => Ok(tenta_pool_runtime::tickets::no_token_record(sampled)),
+                StepAnswer::Row(_) => Err(io::Error::other("a queued step answered a row")),
+            });
+        Ok((picks.collect::<io::Result<_>>()?, took))
+    }
+
+    /// The steps queued and not completed.
+    pub(crate) fn chained_in_flight(&self) -> usize {
+        self.target.under_way()
+    }
+
+    /// Whether the cards have run the queued step `at` places behind the oldest one.
+    ///
+    /// # Errors
+    ///
+    /// A signal that cannot be read.
+    pub(crate) fn chained_done(&self, at: usize) -> io::Result<bool> {
+        self.target.done(at + 1)
+    }
+
+    /// The refusal of a word the target did not run, or the loss of a target that broke off inside it.
+    fn refusal(&self, error: &io::Error) -> AmdPluginRefusal {
+        if self.target.failed() {
+            return lost(error);
+        }
+        match error.kind() {
+            io::ErrorKind::OutOfMemory => AmdPluginRefusal::PoolRoomShort(error.to_string()),
+            _ => AmdPluginRefusal::StepRefused(error.to_string()),
+        }
+    }
+
+    // ---- the seats -------------------------------------------------------------------------------
+
+    /// Empties an admitted seat that starts over.
+    fn start_at(&mut self, seat: usize, first: u64) -> AmdPluginResult<()> {
+        if first == self.position(seat) {
             return Ok(());
         }
-        self.target.reset().map_err(|error| lost(&error))
+        self.empty(seat).map(|_| ())
     }
 
-    /// Blocks of the pool's size the seat's positions take.
-    pub(crate) fn held_blocks(&self) -> usize {
-        self.target.position().div_ceil(KV_BLOCK_POSITIONS)
+    /// Gives a seat its record. The answer is the bytes of one where the cards have no room for it, with nothing taken.
+    ///
+    /// # Errors
+    ///
+    /// A card's refusal. So for the words below.
+    pub(crate) fn acquire(&mut self, seat: usize) -> AmdPluginResult<Option<u64>> {
+        let given = self.target.acquire(seat);
+        let given = given.map_err(|error| self.refusal(&error))?;
+        Ok((!given).then(|| self.target.record_supply().1))
     }
 
-    /// The pool as the operator's line reads it: one seat, as long as the workspace's window or as its budgets hold.
+    /// Promises a seat the blocks of its first `positions` positions, no more than its window, which is all a prompt's padding
+    /// may ask for beyond. The answer is the blocks of the host's size it lacks and those there are for it, with nothing
+    /// taken.
+    pub(crate) fn reserve(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> AmdPluginResult<Option<(usize, usize)>> {
+        let short = self.target.promise(seat, positions);
+        let short = short.map_err(|error| self.refusal(&error))?;
+        Ok(short.map(|Shortage { wanted, free }| (wanted * HOST_BLOCKS, free * HOST_BLOCKS)))
+    }
+
+    /// Empties a seat for another request and answers the blocks of the host's size that went. It keeps those it is promised.
+    pub(crate) fn empty(&mut self, seat: usize) -> AmdPluginResult<usize> {
+        let given = self.target.reset(seat);
+        let given = given.map_err(|error| self.refusal(&error))?;
+        Ok(given * HOST_BLOCKS)
+    }
+
+    /// Takes a seat's record and all its blocks back.
+    pub(crate) fn retire(&mut self, seat: usize) -> AmdPluginResult<()> {
+        let given = self.target.retire(seat);
+        given.map(|_| ()).map_err(|error| self.refusal(&error))
+    }
+
+    /// Drops the prompt call that stopped, if the seat is one of its.
+    pub(crate) fn drop_stopped(&mut self, seat: usize) {
+        self.target.lapse(seat);
+    }
+
+    /// Gives idle memory back where another workspace shares a card.
+    pub(crate) fn trim(&mut self) -> AmdPluginResult<()> {
+        let trimmed = self.target.trim();
+        trimmed.map_err(|error| self.refusal(&error))
+    }
+
+    /// The seats that could be given a record now, and the bytes of one over both cards.
+    pub(crate) fn record_supply(&self) -> (usize, u64) {
+        self.target.record_supply()
+    }
+
+    /// The blocks of the host's size a seat has.
+    pub(crate) fn held_blocks(&self, seat: usize) -> usize {
+        self.target.held_blocks(seat) * HOST_BLOCKS
+    }
+
+    /// The pool as the operator's line reads it: what a lone seat could have, and what a seat could take now.
     pub(crate) fn kv_pool(&self) -> KvPool {
-        let blocks = self.target.window().div_ceil(KV_BLOCK_POSITIONS);
+        let [most, free] = self.target.blocks().map(|blocks| blocks * HOST_BLOCKS);
         KvPool::reported(
-            blocks,
-            blocks - self.held_blocks(),
-            self.held.bytes.iter().flat_map(|held| held.seat).sum(),
+            most,
+            free.min(most),
+            self.held.bytes.iter().flat_map(|held| held.seats).sum(),
             self.held.fitted.map(|(memory, _)| memory),
             if self.one_budget() {
                 KvPoolSize::FitDevice
@@ -692,14 +983,14 @@ impl NanoResidentPair {
         )
     }
 
-    /// Each card with the bytes of its budget the seat has mapped, or none under no budget.
+    /// Each card with the bytes of its budget the seats have mapped, or none under no budget.
     pub(crate) fn budgets(&self) -> impl Iterator<Item = (Option<u64>, &NativeContext)> {
         let mapped =
             |budget: &Option<PoolLedger>| budget.as_ref().map(|budget| budget.own_mapped());
         self.held.budgets.iter().map(mapped).zip(&self.held.cards)
     }
 
-    /// Whether the seat is a record of the one byte budget.
+    /// Whether the seats draw what they keep from the one byte budget.
     pub(crate) fn one_budget(&self) -> bool {
         self.held.budgets.iter().all(Option::is_some)
     }
@@ -710,18 +1001,18 @@ impl NanoResidentPair {
     ///
     /// A card's refusal to answer its memory.
     pub(crate) fn placements(&self) -> io::Result<Vec<(u32, Placement, RetentionReport)>> {
-        let shares = self.held.cards.iter().zip(&self.held.bytes);
+        let shares = self.budgets().zip(&self.held.bytes);
         shares
-            .zip(self.target.seats())
-            .map(|((card, held), seat)| {
+            .map(|((mapped, card), held)| {
                 let resident = card.resident();
+                let seats = mapped.unwrap_or_else(|| held.seats.iter().sum());
                 let plan = Placement::reported(
                     card.opened_with(),
                     card.device_memory()?.available(),
                     held.weights,
                     held.weights,
                     0,
-                    &seat,
+                    &[&[MappedPool(seats)]],
                     resident.on_the_card(),
                     resident.in_host_memory(),
                 );
@@ -751,6 +1042,56 @@ fn admit_first(first: u64, position: u64) -> AmdPluginResult<()> {
         "NemoChonk Nano: a run from position {first} on a seat that holds {position}: its recurrence goes on where it \
          stands or starts again at zero"
     )))
+}
+
+/// Writes a vocabulary row, or `NaN` for one that met a value that is no number.
+fn put_row(into: &mut [f32], row: Option<&[f32]>) -> AmdPluginResult<()> {
+    match row {
+        None => into.fill(f32::NAN),
+        Some(row) if row.len() == into.len() => into.copy_from_slice(row),
+        Some(_) => {
+            return Err(AmdPluginRefusal::MalformedStepPayload(
+                "a row that is not the vocabulary's width",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes what a prompt call answered for a chunk that decides: its vocabulary row, or the greedy pick of one.
+pub(crate) fn put_prompt(into: &mut RowAnswer<'_>, row: Option<&[f32]>) -> AmdPluginResult<()> {
+    match into {
+        RowAnswer::Row(into) => put_row(into, row),
+        RowAnswer::Pick(into) => {
+            **into = GreedyPickRepr::of_row(row.unwrap_or(&[f32::NAN]));
+            Ok(())
+        }
+        RowAnswer::Sampled(..) | RowAnswer::Speculative(..) => Err(
+            AmdPluginRefusal::MalformedStepPayload("a prompt chunk answers no sampled pick"),
+        ),
+    }
+}
+
+/// Writes what a step answered where the word asked for it.
+fn put(into: &mut RowAnswer<'_>, answer: StepAnswer) -> AmdPluginResult<()> {
+    match (into, answer) {
+        (RowAnswer::Row(into), StepAnswer::Row(row)) => return put_row(into, Some(&row)),
+        (RowAnswer::Row(into), StepAnswer::NoNumber) => return put_row(into, None),
+        (RowAnswer::Pick(into), StepAnswer::Greedy(pick)) => **into = pick,
+        (RowAnswer::Pick(into), StepAnswer::NoNumber) => {
+            **into = GreedyPickRepr::of_row(&[f32::NAN]);
+        }
+        (RowAnswer::Sampled(_, into), StepAnswer::Sampled(pick)) => **into = pick,
+        (RowAnswer::Sampled(params, into), StepAnswer::NoNumber) => {
+            **into = SampledPickRepr::of_row(&[f32::NAN], params);
+        }
+        _ => {
+            return Err(AmdPluginRefusal::MalformedStepPayload(
+                "a step answered another kind than the word asked for",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A pass that broke off after it was admitted. The model answers nothing until it is loaded again.

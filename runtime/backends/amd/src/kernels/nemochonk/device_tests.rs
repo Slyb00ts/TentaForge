@@ -11,13 +11,13 @@ use super::plan::{
     products,
 };
 use super::plan_tests::Noise;
-use super::price::{NemochonkAllowance, NemochonkQuote, NemochonkSeat};
+use super::price::{NemochonkAllowance, NemochonkQuote, NemochonkSeats};
 use super::target::{NemochonkTarget, NemochonkUpload};
 use super::{BLOCK_ROWS, NANO};
 use crate::discovery::Device;
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::DispatchRunner;
-use crate::memory::{ChargedAs, MemoryBuffer};
+use crate::memory::MemoryBuffer;
 use crate::submit::NativeContext;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -420,18 +420,18 @@ pub(crate) const SEAT: usize = 2048;
 /// The target of a file over every card this machine has, through the producer and the engine's own upload. Every card
 /// has to step its part of the recurrent heads.
 pub(super) fn loaded(file: &str) -> NemochonkTarget {
-    let (target, cards) = loaded_over(file, usize::MAX, false, SEAT);
+    let (target, cards) = loaded_over(file, usize::MAX, false, (1, SEAT));
     assert_eq!(target.stepping(), cards, "a card has no room for its heads");
     target
 }
 
-/// [`loaded`] with the recurrent heads on at most `most` cards, a seat of `positions` and, where `units` asks for it, the
+/// [`loaded`] with the recurrent heads on at most `most` cards, so many seats of so many positions and, where `units` asks for it, the
 /// prompt on the integer matrix unit; and the cards the target lies on.
 pub(super) fn loaded_over(
     file: &str,
     most: usize,
     units: bool,
-    positions: usize,
+    (seats, positions): (usize, usize),
 ) -> (NemochonkTarget, usize) {
     use tenta_serving::ManifestProducer;
     use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
@@ -492,9 +492,12 @@ pub(super) fn loaded_over(
     let plan = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
-    let seat = NemochonkSeat {
+    let seat = NemochonkSeats {
+        count: seats,
+        whole: seats,
         positions,
         units,
+        coded: units,
         requested: &plan,
         effective: &plan,
     };
@@ -515,7 +518,7 @@ pub(super) fn loaded_over(
         produced.content_address(),
         produced.metadata(),
         quote,
-        &vec![ChargedAs::Fixed; count],
+        &vec![None; count],
     )
     .expect("an open upload");
     produced
@@ -587,9 +590,9 @@ fn a_long_prompts_diagnostic_rate() {
     let mut target = loaded("whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf");
     let mut taken = Vec::new();
     for round in 0..13 {
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         let clock = Instant::now();
-        let row = target.prompt_block(&ids, true).unwrap().unwrap();
+        let row = target.prompt_block(0, &ids, true).unwrap().unwrap();
         let ms = clock.elapsed().as_secs_f64() * 1e3;
         assert_eq!(digest(&row), known, "round {round}");
         if round >= 2 {
@@ -608,11 +611,11 @@ fn a_long_prompts_diagnostic_rate() {
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn a_full_seats_state() {
     let mut target = loaded("whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf");
-    target.reset().unwrap();
+    target.reset(0).unwrap();
     let ids = story(SEAT);
-    let row = target.prompt_block(&ids, true).unwrap().unwrap();
+    let row = target.prompt_block(0, &ids, true).unwrap().unwrap();
     eprintln!("retained state: scores {}", digest(&row));
-    for (i, plane) in target.state_digests().unwrap().iter().enumerate() {
+    for (i, plane) in target.state_digests(0).unwrap().iter().enumerate() {
         let hex = plane.iter().map(|byte| format!("{byte:02x}"));
         eprintln!("retained state: plane {i} {}", hex.collect::<String>());
     }
@@ -629,9 +632,9 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
         let ids = story(length);
         // The first pass of a length warms the cards up. The rates are diagnostic, not a benchmark.
         for pass in 0..2 {
-            target.reset().unwrap();
+            target.reset(0).unwrap();
             let clock = Instant::now();
-            let row = target.prompt_block(&ids, true).unwrap().unwrap();
+            let row = target.prompt_block(0, &ids, true).unwrap().unwrap();
             let best = row
                 .iter()
                 .enumerate()
@@ -643,7 +646,7 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
             eprintln!(
                 "diagnostic: {length} tokens, pass {pass}, pick {best}: {rate:.1} tokens a second"
             );
-            assert_eq!((row.len(), target.position()), (NANO.vocabulary, length));
+            assert_eq!((row.len(), target.position(0)), (NANO.vocabulary, length));
             answers.push((length, digest(&row)));
         }
     }
@@ -660,15 +663,15 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
         (BLOCK_ROWS, vec![19, 311, 600]),
         (BLOCK_ROWS, vec![599, 600]),
     ] {
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         let mut first = 0;
         let mut row = None;
         for end in &ends {
             let last = *end == ids.len();
             row = target
-                .prompt_blocks_of(&ids[first..*end], last, most)
+                .prompt_blocks_of(0, &ids[first..*end], last, most)
                 .unwrap();
-            assert_eq!((row.is_some(), target.position()), (last, *end));
+            assert_eq!((row.is_some(), target.position(0)), (last, *end));
             first = *end;
         }
         let answer = digest(&row.unwrap());
@@ -679,28 +682,28 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
         );
     }
     // One token at a time against the retained answer of the shortest prompt.
-    target.reset().unwrap();
-    let row = target.prompt_blocks_of(&story(39), true, 1).unwrap();
+    target.reset(0).unwrap();
+    let row = target.prompt_blocks_of(0, &story(39), true, 1).unwrap();
     assert_eq!(digest(&row.unwrap()), ANSWERS[0].1);
     // Refusals before anything is submitted leave the seat where it was.
-    target.reset().unwrap();
+    target.reset(0).unwrap();
     let ids = story(39);
-    assert!(target.prompt_block(&ids[..20], false).unwrap().is_none());
-    assert!(target.prompt_block(&[], true).is_err());
+    assert!(target.prompt_block(0, &ids[..20], false).unwrap().is_none());
+    assert!(target.prompt_block(0, &[], true).is_err());
     assert!(
         target
-            .prompt_block(&[1, NANO.vocabulary as u32], true)
+            .prompt_block(0, &[1, NANO.vocabulary as u32], true)
             .is_err()
     );
-    assert!(target.prompt_block(&[1; SEAT - 19], true).is_err());
-    assert!(target.prompt_blocks_of(&ids[20..], true, 0).is_err());
+    assert!(target.prompt_block(0, &[1; SEAT - 19], true).is_err());
+    assert!(target.prompt_blocks_of(0, &ids[20..], true, 0).is_err());
     assert!(
         target
-            .prompt_blocks_of(&ids[20..], true, BLOCK_ROWS + 1)
+            .prompt_blocks_of(0, &ids[20..], true, BLOCK_ROWS + 1)
             .is_err()
     );
-    assert_eq!(target.position(), 20);
-    let row = target.prompt_block(&ids[20..], true).unwrap().unwrap();
+    assert_eq!(target.position(0), 20);
+    let row = target.prompt_block(0, &ids[20..], true).unwrap().unwrap();
     assert_eq!(digest(&row), ANSWERS[0].1);
 }
 
@@ -709,11 +712,14 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn heads_on_one_card_answer_alike() {
     let file = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
-    let (mut target, _) = loaded_over(file, 1, false, SEAT);
+    let (mut target, _) = loaded_over(file, 1, false, (1, SEAT));
     assert_eq!(target.stepping(), 1);
     for (length, known) in ANSWERS {
-        target.reset().unwrap();
-        let row = target.prompt_block(&story(length), true).unwrap().unwrap();
+        target.reset(0).unwrap();
+        let row = target
+            .prompt_block(0, &story(length), true)
+            .unwrap()
+            .unwrap();
         assert_eq!(digest(&row), known, "{length} tokens");
     }
 }
@@ -728,25 +734,25 @@ fn a_full_seat_preserves_every_plane_across_cuts() {
     assert_eq!(ids.len(), 2048);
     let mut expected = None;
     for (cut, width) in [(0, 256), (2047, 256), (511, 77)] {
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         if cut > 0 {
             assert!(
                 target
-                    .prompt_blocks_of(&ids[..cut], false, width)
+                    .prompt_blocks_of(0, &ids[..cut], false, width)
                     .unwrap()
                     .is_none()
             );
         }
         let logits = target
-            .prompt_blocks_of(&ids[cut..], true, width)
+            .prompt_blocks_of(0, &ids[cut..], true, width)
             .unwrap()
             .unwrap();
-        assert_eq!(target.position(), 2048);
-        let planes = target.state_digests().unwrap();
+        assert_eq!(target.position(0), 2048);
+        let planes = target.state_digests(0).unwrap();
         assert_eq!(planes.len(), 7);
-        assert!(target.prompt_block(&ids[..1], true).is_err());
-        assert_eq!(target.position(), 2048);
-        assert_eq!(target.state_digests().unwrap(), planes);
+        assert!(target.prompt_block(0, &ids[..1], true).is_err());
+        assert_eq!(target.position(0), 2048);
+        assert_eq!(target.state_digests(0).unwrap(), planes);
         let observed = (digest(&logits), planes);
         eprintln!(
             "full seat cut={cut} width={width} scores={} planes={}",

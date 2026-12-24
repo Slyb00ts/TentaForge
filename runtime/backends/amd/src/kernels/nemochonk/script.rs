@@ -1,13 +1,15 @@
 // =============================================================================
 // File: script.rs
 // Description: One card's packets for a whole NemoChonk block or step with the turns between them, the signals the cards and the host lower for one another, and the buffers both cards reach.
-// Example: script.stage([packet]); script.post(signals.address(slot))?; let ticket = submitted(&mut card, &script)?;
+// Example: script.stage([packet]); script.post(signals.address(slot))?; let ticket = submitted(&mut card, &script.whole())?;
 // =============================================================================
 
-//! A block of rows ([`super::block`]) and a single token ([`super::decode`]) reach a card as one submission each. Inside it
+//! A step ([`super::decode`]) reaches a card as one submission, and so does a block of rows ([`super::block`]) or those of
+//! its layers for which there is time. Inside it
 //! the card waits for the other card and for the host by signals. A signal stands at one until what it speaks of is
 //! there, and whoever wrote that lowers it.
 
+use super::plan::{HIDDEN_WORDS, HeadPlanes};
 use super::refused;
 use super::rows::READ_BEHIND;
 use super::sparse::Choice;
@@ -37,6 +39,38 @@ impl Shelf {
     }
 }
 
+/// What the planes of a card take of the buffer that keeps them, and of the scratch.
+///
+/// The scratch holds nothing between two layers of a block or between two steps. So the blocks on the matrix units, those the
+/// host leads and the steps all lie in it, each over what the others left. A prompt that stopped behind a layer finds the rest
+/// of its block in its own buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Room {
+    pub(super) kept: u64,
+    pub(super) scratch: u64,
+}
+
+/// The planes of a block the host leads in a card's scratch.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LedPlaces {
+    /// The [`HeadPlanes`] of the heads the card steps.
+    pub(super) heads: u64,
+    /// The rows between two products.
+    pub(super) hidden: u64,
+    pub(super) bytes: u64,
+}
+
+impl LedPlaces {
+    pub(super) fn over(scratch: u64, heads: &Range<usize>) -> Self {
+        let mut shelf = Shelf(scratch);
+        Self {
+            heads: shelf.take(HeadPlanes::of(heads).words() * 4),
+            hidden: shelf.take(HIDDEN_WORDS * 4),
+            bytes: shelf.0 - scratch,
+        }
+    }
+}
+
 /// The packets of one card, with the turns between them.
 #[derive(Default)]
 pub(super) struct Script {
@@ -45,16 +79,87 @@ pub(super) struct Script {
     pub(super) gate: Option<u64>,
     /// Behind a packet: the signal it lowers, and the one the next packet waits for. Zero is none.
     pub(super) turns: Vec<(usize, u64, u64)>,
-    /// The packets that score positions, and the block's rows each scores them for. Their workgroups follow the block's
-    /// place in the seat.
+    /// The packets that score positions, and the rows each scores them for. Their workgroups follow how many positions the
+    /// last of those rows sees.
     scored: Vec<(usize, Range<usize>)>,
+    /// How many packets there are up to the end of each layer.
+    ends: Vec<usize>,
+    /// How many there are without those of [`Self::ask`].
+    own: Option<usize>,
+}
+
+/// Packets of a script that lie behind each other, for one submission.
+pub(super) struct ScriptPart<'a> {
+    pub(super) plan: &'a [Dispatch],
+    gate: Option<u64>,
+    turns: Vec<(usize, u64, u64)>,
 }
 
 impl Script {
-    /// Sets the packets to a block that starts at position `first`.
-    pub(super) fn set(&mut self, first: usize) -> io::Result<()> {
+    /// Ends a layer, behind which the card may stop. A submission cannot end with a turn, so there is no turn behind the
+    /// last packet.
+    pub(super) fn end_layer(&mut self) -> io::Result<()> {
+        let end = self.plan.len();
+        if end == 0
+            || self
+                .turns
+                .last()
+                .is_some_and(|(after, ..)| after + 1 == end)
+        {
+            return Err(refused("a layer that ends with a turn"));
+        }
+        self.ends.push(end);
+        Ok(())
+    }
+    /// The packets of some layers, with what lies in front of the first one and behind the last one.
+    pub(super) fn part(&self, layers: Range<usize>) -> io::Result<ScriptPart<'_>> {
+        let last = self.ends.len();
+        if layers.is_empty() || layers.end > last {
+            return Err(refused("a part of no or too many layers"));
+        }
+        let start = layers
+            .start
+            .checked_sub(1)
+            .map_or(0, |layer| self.ends[layer]);
+        let end = if layers.end == last {
+            self.plan.len()
+        } else {
+            self.ends[layers.end - 1]
+        };
+        Ok(self.cut(start..end))
+    }
+    pub(super) fn whole(&self) -> ScriptPart<'_> {
+        self.cut(0..self.plan.len())
+    }
+    fn cut(&self, packets: Range<usize>) -> ScriptPart<'_> {
+        let Range { start, end } = packets;
+        // What the packet in front of the part holds back is its first one.
+        let held = self.turns.iter().rev();
+        let held = { held }.find(|(after, _, wait)| after + 1 == start && *wait != 0);
+        let turns = self
+            .turns
+            .iter()
+            .filter(|(after, ..)| (start..end).contains(after));
+        let turns = turns.map(|&(after, post, wait)| {
+            (after - start, post, if after + 1 == end { 0 } else { wait })
+        });
+        ScriptPart {
+            gate: if start == 0 {
+                self.gate
+            } else {
+                held.map(|turn| turn.2)
+            },
+            turns: turns
+                .filter(|&(_, post, wait)| (post, wait) != (0, 0))
+                .collect(),
+            plan: &self.plan[packets],
+        }
+    }
+
+    /// Sets the packets to rows of which each sees `visible` positions.
+    pub(super) fn set(&mut self, visible: impl Fn(usize) -> usize) -> io::Result<()> {
         for (packet, rows) in &self.scored {
-            let groups = Choice::groups(rows.len(), first + rows.end);
+            let groups = Choice::groups(rows.len(), visible(rows.end - 1));
             self.plan[*packet].workgroups = u32::try_from(groups).map_err(super::other)?;
         }
         Ok(())
@@ -66,13 +171,32 @@ impl Script {
             self.plan.push(packet);
         }
     }
-    /// The choice of positions for `rows` of the block: the scores, then the lists.
-    pub(super) fn choose(&mut self, choice: &Choice, rows: Range<usize>) -> io::Result<()> {
-        self.scored.push((self.plan.len(), rows));
-        for packet in choice.packets(choice.stride)? {
-            self.stage([packet]);
-        }
+    /// Puts what one submission asks behind the script's own packets, in the place of what the last one asked.
+    pub(super) fn ask(&mut self, stages: impl IntoIterator<Item = Vec<Dispatch>>) {
+        let own = *self.own.get_or_insert(self.plan.len());
+        self.plan.truncate(own);
+        stages.into_iter().for_each(|stage| self.stage(stage));
+    }
+    /// The choice of positions for the rows from `first` on: the scores, then the lists.
+    pub(super) fn choose(&mut self, choice: &Choice, first: usize) -> io::Result<()> {
+        let (scores, lists) = choice.packets(choice.stride)?;
+        let each = choice.rows / scores.len();
+        let packets = (self.plan.len()..).take(scores.len());
+        let rows = (first..).step_by(each).map(|row| row..row + each);
+        self.scored.extend(packets.zip(rows));
+        self.stage(scores);
+        self.stage([lists]);
         Ok(())
+    }
+    /// The host memory of the packets and the turns.
+    pub(super) fn bytes(&self) -> u64 {
+        let arguments = self.plan.iter().map(|packet| packet.arguments.capacity());
+        let bytes = self.plan.capacity() * size_of::<Dispatch>()
+            + arguments.sum::<usize>() * size_of::<(usize, u64)>()
+            + self.turns.capacity() * size_of::<(usize, u64, u64)>()
+            + self.scored.capacity() * size_of::<(usize, Range<usize>)>()
+            + self.ends.capacity() * size_of::<usize>();
+        bytes as u64
     }
     /// Lowers a signal once all packets so far have retired.
     pub(super) fn post(&mut self, signal: u64) -> io::Result<()> {
@@ -97,16 +221,24 @@ impl Script {
     }
 }
 
-/// Submits a script without waiting for it. The caller waits with [`PairCard::finish_plan`].
-pub(super) fn submitted(card: &mut PairCard, script: &Script) -> io::Result<SubmittedPlan> {
-    if let Some(gate) = script.gate {
+/// Submits packets without waiting for them: behind everything the card was given, or on one of its lanes behind what the other
+/// one still runs. The caller waits with [`PairCard::finish_plan`] for the same lane.
+pub(super) fn submitted(
+    card: &mut PairCard,
+    part: &ScriptPart<'_>,
+    lane: Option<usize>,
+) -> io::Result<SubmittedPlan> {
+    if let Some(gate) = part.gate {
         card.runner.gate_next(gate);
     }
-    let turns = script.turns.iter();
+    let turns = part.turns.iter();
     let submitted = turns
         .copied()
         .try_for_each(|(after, posted, done)| card.runner.turn_to_host_after(after, posted, done))
-        .and_then(|()| card.runner.submit_deferred(&script.plan));
+        .and_then(|()| match lane {
+            Some(lane) => card.runner.submit_chained(part.plan, lane),
+            None => card.runner.submit_deferred(part.plan),
+        });
     if submitted.is_err() {
         card.runner.unlink();
     }

@@ -39,8 +39,8 @@
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v3, v3, s[8:9]
         s_wait_loadcnt 0x0
-        v_lshlrev_b32 v2, 8, v2
-        v_lshlrev_b32 v3, 8, v3
+        v_mad_co_u64_u32 v[44:45], null, v2, 0x100, s[6:7]
+        v_mad_co_u64_u32 v[46:47], null, v3, 0x100, s[6:7]
         v_mov_b32 v8, 0
         v_mov_b32 v9, 0
         v_mov_b32 v10, 0
@@ -73,20 +73,20 @@
         v_mov_b32 v37, 0
         v_mov_b32 v38, 0
         v_mov_b32 v39, 0
-        global_load_dwordx4 v[64:67], v2, s[6:7] offset:0
-        global_load_dwordx4 v[68:71], v2, s[6:7] offset:16
-        global_load_dwordx4 v[72:75], v3, s[6:7] offset:0
-        global_load_dwordx4 v[76:79], v3, s[6:7] offset:16
+        global_load_dwordx4 v[64:67], v[44:45], off offset:0
+        global_load_dwordx4 v[68:71], v[44:45], off offset:16
+        global_load_dwordx4 v[72:75], v[46:47], off offset:0
+        global_load_dwordx4 v[76:79], v[46:47], off offset:16
         s_load_dwordx16 s[24:39], s[4:5], 0x0
         s_load_dwordx16 s[40:55], s[4:5], 0x40
         s_mov_b32 s22, 4
 .Lcolumns:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
-        global_load_dwordx4 v[80:83], v2, s[6:7] offset:32
-        global_load_dwordx4 v[84:87], v2, s[6:7] offset:48
-        global_load_dwordx4 v[88:91], v3, s[6:7] offset:32
-        global_load_dwordx4 v[92:95], v3, s[6:7] offset:48
+        global_load_dwordx4 v[80:83], v[44:45], off offset:32
+        global_load_dwordx4 v[84:87], v[44:45], off offset:48
+        global_load_dwordx4 v[88:91], v[46:47], off offset:32
+        global_load_dwordx4 v[92:95], v[46:47], off offset:48
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_load_dwordx16 s[56:71], s[4:5], 0x80
@@ -683,10 +683,10 @@
         s_wait_loadcnt 0x0
         s_cmp_eq_u32 s22, 1
         s_cbranch_scc1 .Lissued
-        global_load_dwordx4 v[64:67], v2, s[6:7] offset:64
-        global_load_dwordx4 v[68:71], v2, s[6:7] offset:80
-        global_load_dwordx4 v[72:75], v3, s[6:7] offset:64
-        global_load_dwordx4 v[76:79], v3, s[6:7] offset:80
+        global_load_dwordx4 v[64:67], v[44:45], off offset:64
+        global_load_dwordx4 v[68:71], v[44:45], off offset:80
+        global_load_dwordx4 v[72:75], v[46:47], off offset:64
+        global_load_dwordx4 v[76:79], v[46:47], off offset:80
 .Lissued:
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -1283,8 +1283,10 @@
         v_dual_fmac_f32 v38, s86, v43 :: v_dual_fmac_f32 v39, s87, v43
         s_add_u32 s4, s4, 4096
         s_addc_u32 s5, s5, 0
-        s_add_u32 s6, s6, 64
-        s_addc_u32 s7, s7, 0
+        v_add_co_u32 v44, vcc_lo, 64, v44
+        v_add_co_ci_u32 v45, vcc_lo, 0, v45, vcc_lo
+        v_add_co_u32 v46, vcc_lo, 64, v46
+        v_add_co_ci_u32 v47, vcc_lo, 0, v47, vcc_lo
         s_sub_u32 s22, s22, 1
         s_cmp_lg_u32 s22, 0
         s_cbranch_scc1 .Lcolumns

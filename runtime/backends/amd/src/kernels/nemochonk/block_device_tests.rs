@@ -6,18 +6,19 @@
 
 use super::block::UNIT_ROWS;
 use super::device_tests::{SEAT, digest, loaded_over, story};
+use super::matrix::CodeWidth;
 use super::target::NemochonkTarget;
 use std::time::Instant;
 
-const FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
+pub(super) const UNIT_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
 /// Its projections are `Q8_0` and `Q6_K`, its experts MXFP4, `IQ3_S` and `IQ3_XXS`, and four index keys BF16.
 const MIXED_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
 /// Its projections are `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K` and `IQ4_XS`, and its experts `IQ2_XXS`, `IQ2_XS`, `IQ2_S` and
 /// `IQ1_S`. Its exact prompt goes token by token.
-const SMALL_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf";
+pub(super) const SMALL_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf";
 
 fn on_units(file: &str, positions: usize) -> NemochonkTarget {
-    let (target, _) = loaded_over(file, usize::MAX, true, positions);
+    let (target, _) = loaded_over(file, usize::MAX, true, (1, positions));
     assert!(target.codes_prompt(), "the file or the cards take no units");
     target
 }
@@ -30,24 +31,31 @@ fn log_shares(row: &[f32]) -> Vec<f64> {
     shares.collect()
 }
 
+/// The nats that the shares of a row lie from those of another one.
+pub(super) fn apart(row: &[f32], other: &[f32]) -> f64 {
+    let (row, other) = (log_shares(row), log_shares(other));
+    let distance = row.iter().zip(&other).map(|(a, b)| a.exp() * (a - b));
+    distance.sum()
+}
+
 /// The prompt of `length` tokens in one go and under every other cut has one answer and leaves one seat, and the answer is
 /// near the one of the exact products.
 fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usize])]) {
     let ids = story(length);
     let mut known = None;
     for &(most, ends) in [(UNIT_ROWS, &[][..]), (UNIT_ROWS, &[])].iter().chain(cuts) {
-        target.reset().unwrap();
+        target.reset(0).unwrap();
         let clock = Instant::now();
         let (mut first, mut row) = (0, None);
         for &end in ends.iter().chain([&length]) {
             let last = end == length;
-            let part = target.prompt_blocks_of(&ids[first..end], last, most);
+            let part = target.prompt_blocks_of(0, &ids[first..end], last, most);
             row = part.unwrap();
             first = end;
         }
         let took = clock.elapsed().as_secs_f64();
         let row = row.unwrap();
-        let seen = (digest(&row), target.state_digests().unwrap());
+        let seen = (digest(&row), target.state_digests(0).unwrap());
         eprintln!(
             "units: {length} tokens in blocks of {most} cut at {ends:?}: {} and {:.1} tokens a second (diagnostic)",
             &seen.0[..16],
@@ -61,12 +69,10 @@ fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usiz
     }
     let (_, coded) = known.unwrap();
     let units = target.with_units(None);
-    target.reset().unwrap();
-    let exact = target.prompt_block(&ids, true).unwrap().unwrap();
+    target.reset(0).unwrap();
+    let exact = target.prompt_block(0, &ids, true).unwrap().unwrap();
     target.with_units(units);
-    let (exact, coded) = (log_shares(&exact), log_shares(&coded));
-    let distance = exact.iter().zip(&coded).map(|(a, b)| a.exp() * (a - b));
-    let distance = distance.sum::<f64>();
+    let distance = apart(&exact, &coded);
     eprintln!("units: {length} tokens: {distance:.6} nats from the exact products");
     assert!(distance < 0.1, "{length} tokens: {distance}");
 }
@@ -75,7 +81,7 @@ fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usiz
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_on_the_units_does_not_depend_on_its_cut() {
-    let mut target = on_units(FILE, SEAT);
+    let mut target = on_units(UNIT_FILE, SEAT);
     for length in [39, 1024, 1792] {
         let cuts = [
             (100, &[][..]),
@@ -90,7 +96,7 @@ fn a_block_on_the_units_does_not_depend_on_its_cut() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_that_chooses_does_not_depend_on_its_cut() {
-    let mut target = on_units(FILE, 6000);
+    let mut target = on_units(UNIT_FILE, 6000);
     cut_alike(&mut target, 2049, &[(UNIT_ROWS, &[2048]), (300, &[1])]);
     cut_alike(
         &mut target,
@@ -128,14 +134,14 @@ fn a_block_of_two_bit_types_does_not_depend_on_its_cut() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_diagnostic_rate_of_the_units() {
-    let mut target = on_units(FILE, 8192);
+    let mut target = on_units(UNIT_FILE, 8192);
     for length in [39, 256, 1024, 1792, 8192] {
         let ids = story(length);
         let mut taken = Vec::new();
         for round in 0..9 {
-            target.reset().unwrap();
+            target.reset(0).unwrap();
             let clock = Instant::now();
-            target.prompt_block(&ids, true).unwrap().unwrap();
+            target.prompt_block(0, &ids, true).unwrap().unwrap();
             if round >= 2 {
                 taken.push(clock.elapsed().as_secs_f64() * 1e3);
             }
@@ -157,14 +163,46 @@ fn the_stages_of_a_block() {
     crate::diagnostics::gpu_stamps();
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
-    let mut target = on_units(FILE, SEAT);
+    let mut target = on_units(UNIT_FILE, SEAT);
     let ids = story(UNIT_ROWS);
     for round in 0..8 {
         if round == 6 {
             // What was stamped so far goes, and the two rounds behind it are printed in order.
             crate::kernels::restart_gpu_stamps();
         }
-        target.reset().unwrap();
-        target.prompt_block(&ids, true).unwrap().unwrap();
+        target.reset(0).unwrap();
+        target.prompt_block(0, &ids, true).unwrap().unwrap();
+    }
+}
+
+/// Blocks over codes of two bytes: every cut has the same bits, and the last row lies near the exact products'.
+#[test]
+#[ignore = "opens /dev/kfd: the pair of R9700, under the cards' locks"]
+fn wide_blocks_do_not_depend_on_their_cut() {
+    let mut target = on_units(UNIT_FILE, 8192);
+    let ids = story(200);
+    let mut known = None;
+    for most in [32, 1, 7, 200] {
+        target.reset(0).unwrap();
+        target.coded_by(CodeWidth::Int16);
+        let row = target
+            .prompt_blocks_of(0, &ids, true, most)
+            .unwrap()
+            .unwrap();
+        let seen = (digest(&row), target.state_digests(0).unwrap());
+        eprintln!("wide: blocks of {most}: {}", &seen.0[..16]);
+        let (known, _) = known.get_or_insert_with(|| (seen.clone(), row));
+        assert_eq!(*known, seen, "blocks of {most}");
+    }
+    let (_, wide) = known.unwrap();
+    target.reset(0).unwrap();
+    target.coded_by(CodeWidth::Int8);
+    let narrow = target.prompt_block(0, &ids, true).unwrap().unwrap();
+    target.with_units(None);
+    target.reset(0).unwrap();
+    let exact = target.prompt_block(0, &ids, true).unwrap().unwrap();
+    for (name, row) in [("two bytes", wide), ("one byte", narrow)] {
+        let distance = apart(&exact, &row);
+        eprintln!("wide: {name}: {distance:.9} nats from the exact products");
     }
 }

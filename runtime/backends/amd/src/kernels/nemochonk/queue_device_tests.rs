@@ -1,0 +1,216 @@
+// =============================================================================
+// File: queue_device_tests.rs
+// Description: Steps of several NemoChonk seats that wait on the cards behind the one before them, against the same steps one by one.
+// Example: cargo test --release -p tenta-backend-amd --features amd --lib kernels::nemochonk::queue_device_tests -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+use super::NANO;
+use super::block_device_tests::{SMALL_FILE, UNIT_FILE};
+use super::decode_device_tests::{coded, own};
+use super::round::{StepAnswer, StepAsk, StepToken};
+use super::step::MOST_STEP_ROWS;
+use super::target::{NemochonkTarget, StepAsked};
+use std::time::Instant;
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+
+const SEATS: usize = 9;
+/// The seats of each round. Some join and some leave, and the order changes.
+const ROUNDS: [&[usize]; 9] = [
+    &[0, 1, 2, 3, 4],
+    &[0, 1, 2, 3, 4, 5, 6],
+    &[6, 1, 3, 0],
+    &[8, 7, 6, 5, 4, 3, 2, 1, 0],
+    &[8, 7, 6, 5, 4, 3, 2, 1, 0],
+    &[2],
+    &[2],
+    &[2, 5, 8],
+    &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+];
+
+/// Every third seat draws its token.
+fn ask(seat: usize, round: usize) -> StepAsk {
+    if seat % 3 != 2 {
+        return StepAsk::Greedy;
+    }
+    StepAsk::Sampled(SamplingParamsRepr {
+        temperature: 1.1,
+        top_p: 0.95,
+        top_k: if seat == 2 { 40 } else { 0 },
+        soft_cap: 0.,
+        seed: seat as u64 * 1_000_003,
+        position: round as u64,
+    })
+}
+
+/// A pick as its words, and its token.
+type Pick = ([u32; 4], u32);
+
+fn greedy(pick: &GreedyPickRepr) -> Pick {
+    (
+        [pick.token, pick.candidates, pick.value, pick.reserved],
+        pick.token,
+    )
+}
+
+fn sampled(pick: &SampledPickRepr) -> Pick {
+    (
+        [pick.token, pick.candidates, pick.draws, pick.reserved],
+        pick.token,
+    )
+}
+
+fn picked(answer: &StepAnswer) -> Option<Pick> {
+    match answer {
+        StepAnswer::NoNumber => None,
+        StepAnswer::Row(_) => panic!("a row nobody asked for"),
+        StepAnswer::Greedy(pick) => Some(greedy(pick)),
+        StepAnswer::Sampled(pick) => Some(sampled(pick)),
+    }
+}
+
+/// Every seat behind a prompt of its own length, on both sides of the choice, and its next token.
+fn filled(target: &mut NemochonkTarget) -> Vec<u32> {
+    for seat in 0..SEATS {
+        target.reset(seat).unwrap();
+        let ids = own(seat, 30 + 270 * seat);
+        target.prompt_block(seat, &ids, false).unwrap();
+    }
+    (0..SEATS as u32).map(|seat| 700 + seat).collect()
+}
+
+fn queued_steps(file: &str) {
+    let mut target = coded(file, SEATS, 4096);
+    for ill in [None, Some(3)] {
+        let spoil = |target: &mut NemochonkTarget| {
+            if let Some(seat) = ill {
+                target.spoil(1, seat).unwrap();
+            }
+        };
+        // One by one, with the picks of the host.
+        let mut next = filled(&mut target);
+        spoil(&mut target);
+        let mut known = Vec::new();
+        for (round, seats) in ROUNDS.iter().enumerate() {
+            let rows = seats
+                .iter()
+                .map(|&seat| (seat, next[seat]))
+                .collect::<Vec<_>>();
+            let rows = target.decode(&rows).unwrap();
+            let picks = seats.iter().zip(rows).map(|(&seat, row)| {
+                let row = row?;
+                let pick = match ask(seat, round) {
+                    StepAsk::Sampled(params) => sampled(&SampledPickRepr::of_row(&row, &params)),
+                    _ => greedy(&GreedyPickRepr::of_row(&row)),
+                };
+                next[seat] = pick.1;
+                Some(pick)
+            });
+            known.push(picks.collect::<Vec<_>>());
+        }
+        let state = |target: &NemochonkTarget| {
+            let seats = (0..SEATS).filter(|seat| Some(*seat) != ill);
+            seats
+                .map(|seat| target.state_digests(seat).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let left = state(&target);
+        assert_eq!(known.iter().flatten().any(Option::is_none), ill.is_some());
+        // The same with a round behind the one that runs. A seat of the round before goes on from its pick there.
+        let mut next = filled(&mut target);
+        spoil(&mut target);
+        let mut given = Vec::new();
+        for (round, seats) in ROUNDS.iter().enumerate() {
+            if target.under_way() == 2 {
+                let (answers, _) = target.finish().unwrap();
+                let picks = answers.iter().map(picked).collect::<Vec<_>>();
+                for (&seat, pick) in ROUNDS[round - 2].iter().zip(&picks) {
+                    next[seat] = pick.map_or(0, |pick| pick.1);
+                }
+                given.push(picks);
+            }
+            let before = if round > 0 { ROUNDS[round - 1] } else { &[] };
+            let rows = seats.iter().map(|&seat| StepAsked {
+                seat,
+                token: match before.iter().position(|&other| other == seat) {
+                    Some(row) => StepToken::Picked(row),
+                    None => StepToken::Given(next[seat]),
+                },
+                ask: ask(seat, round),
+            });
+            target.start(&rows.collect::<Vec<_>>()).unwrap();
+        }
+        assert!(target.start(&[]).is_err());
+        while target.under_way() > 0 {
+            given.push(target.finish().unwrap().0.iter().map(picked).collect());
+        }
+        assert_eq!(given, known, "with the ill seat {ill:?}");
+        assert_eq!(state(&target), left, "with the ill seat {ill:?}");
+    }
+}
+
+/// A round that waits on the cards behind the one before it, and goes on from its picks, leaves what the same round leaves
+/// alone: the picks of both kinds, the seats, and an ill seat that ends alone.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_queued_step_is_the_step_alone() {
+    queued_steps(UNIT_FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"]
+fn a_queued_step_over_two_bit_types_is_the_step_alone() {
+    queued_steps(SMALL_FILE);
+}
+
+/// The time of a round by its rows, one by one and with the next one queued. A diagnostic, not a benchmark: no server is
+/// involved.
+#[test]
+#[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_pace_of_queued_steps() {
+    const TURNS: usize = 60;
+    let mut target = coded(UNIT_FILE, MOST_STEP_ROWS, 4096);
+    for seat in 0..MOST_STEP_ROWS {
+        target
+            .prompt_block(seat, &own(seat, 1000 + seat), false)
+            .unwrap();
+    }
+    for codes in [false, true] {
+        target.coded_steps(codes);
+        for count in [1, 2, 4, 8, 16, 32] {
+            if count > target.most_seats() {
+                continue;
+            }
+            let rows = |token: &dyn Fn(usize) -> StepToken| {
+                let rows = (0..count).map(|seat| StepAsked {
+                    seat,
+                    token: token(seat),
+                    ask: StepAsk::Greedy,
+                });
+                rows.collect::<Vec<_>>()
+            };
+            let first =
+                rows(&|seat| StepToken::Given((1000 + 77 * seat) as u32 % NANO.vocabulary as u32));
+            let mut picks = first.clone();
+            let clock = Instant::now();
+            for _ in 0..TURNS {
+                let answers = target.step(&picks).unwrap();
+                for (row, answer) in picks.iter_mut().zip(&answers) {
+                    row.token = StepToken::Given(picked(answer).unwrap().1);
+                }
+            }
+            let alone = clock.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
+            let clock = Instant::now();
+            target.start(&first).unwrap();
+            for _ in 1..TURNS {
+                target.start(&rows(&StepToken::Picked)).unwrap();
+                target.finish().unwrap();
+            }
+            target.finish().unwrap();
+            let queued = clock.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
+            eprintln!(
+                "diagnostic queued: coded={codes} rows={count} alone_ms={alone:.3} queued_ms={queued:.3} per_s={:.0}",
+                count as f64 * 1e3 / queued
+            );
+        }
+    }
+}

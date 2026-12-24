@@ -6,9 +6,8 @@
 
 use super::device_tests::blocks_of;
 use super::matrix::{
-    Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, Records, STEP_BYTES,
-    SourceRows, TILE_ROWS, TokenTiles, column, lane_table, matrix_products, quantized,
-    recorded_products, tile_bytes, unit_programs,
+    CodeWidth, Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, Records, SourceRows,
+    TILE_ROWS, TokenTiles, column, lane_table, matrix_products, quantized, recorded_products,
 };
 use super::plan::{Product, ProductMatrix, TileStorage, copied_quads, lone_product};
 use super::plan_tests::Noise;
@@ -17,6 +16,7 @@ use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 use crate::submit::NativeContext;
+use tenta_quant::block_int16::{Int16Block, int16_halves, quantize_block_int16};
 
 pub(super) fn runner() -> DispatchRunner {
     let context = NativeContext::open(Device::First).expect("a card");
@@ -41,40 +41,86 @@ pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
     words.map(|word| f32::from_le_bytes(*word)).collect()
 }
 
-/// One `Q8B32` row by the definition.
+const WIDTHS: [CodeWidth; 2] = [CodeWidth::Int8, CodeWidth::Int16];
+
+/// One `Q8B32` or `Q16B32` row by the definition.
 #[derive(Clone)]
 struct Codes {
-    codes: Vec<i8>,
+    width: CodeWidth,
+    codes: Vec<i32>,
     scales: Vec<f32>,
 }
 
-fn codes(row: &[f32]) -> Codes {
-    let mut of = Codes {
-        codes: vec![0; row.len()],
-        scales: vec![0.; row.len() / 32],
+fn codes(row: &[f32], width: CodeWidth) -> Codes {
+    let mut scales = vec![0.; row.len() / 32];
+    let codes = match width {
+        CodeWidth::Int8 => {
+            let mut codes = vec![0_i8; row.len()];
+            tenta_w4a8::quantize_row(row, &mut codes, &mut scales).unwrap();
+            codes.into_iter().map(i32::from).collect()
+        }
+        CodeWidth::Int16 => {
+            let mut codes = Vec::with_capacity(row.len());
+            for (block, scale) in row.as_chunks::<32>().0.iter().zip(&mut scales) {
+                let own;
+                (own, *scale) = quantize_block_int16(block);
+                codes.extend(own.map(i32::from));
+            }
+            codes
+        }
     };
-    tenta_w4a8::quantize_row(row, &mut of.codes, &mut of.scales).unwrap();
-    of
+    Codes {
+        width,
+        codes,
+        scales,
+    }
+}
+
+/// The bytes the matrix unit reads of a code, the upper one first.
+fn halves(code: i32, width: CodeWidth) -> Vec<u8> {
+    match width {
+        CodeWidth::Int8 => vec![code as u8],
+        CodeWidth::Int16 => int16_halves(code as i16).map(|half| half as u8).to_vec(),
+    }
 }
 
 /// The token tiles of rows, as the programs lay them.
-fn tiled(rows: &[Codes]) -> Vec<u8> {
-    let blocks = rows[0].scales.len();
-    let mut out = vec![0; rows.len().div_ceil(TILE_ROWS) * blocks * STEP_BYTES];
+fn tiled(rows: &[Codes], width: CodeWidth) -> Vec<u8> {
+    let (blocks, bytes) = (rows[0].scales.len(), width.step_bytes());
+    let mut out = vec![0; rows.len().div_ceil(TILE_ROWS) * blocks * bytes];
     for (i, row) in rows.iter().enumerate() {
         let (tile, token) = (i / TILE_ROWS, i % TILE_ROWS);
         for block in 0..blocks {
-            let step = &mut out[(tile * blocks + block) * STEP_BYTES..][..STEP_BYTES];
+            let step = &mut out[(tile * blocks + block) * bytes..][..bytes];
             step[4 * token..][..4].copy_from_slice(&row.scales[block].to_le_bytes());
             for half in 0..2 {
                 for at in 0..16 {
-                    step[64 + (16 * half + token) * 16 + at] =
-                        row.codes[32 * block + column(half, at)] as u8;
+                    let code = row.codes[32 * block + column(half, at)];
+                    for (run, byte) in halves(code, width).into_iter().enumerate() {
+                        step[64 + 512 * run + (16 * half + token) * 16 + at] = byte;
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Whether the tiles a program left beside its rows are the definition's of the rows it left. A block with no number has
+/// a scale that is none, of any sign and payload.
+pub(super) fn assert_tiled(what: &str, tiles: &[u8], rows: &[f32], columns: usize) {
+    let width = CodeWidth::Int16;
+    let rows = rows.chunks(columns).map(|row| codes(row, width));
+    let want = tiled(&rows.collect::<Vec<_>>(), width);
+    assert_eq!(tiles.len(), want.len(), "{what}");
+    for (at, (got, want)) in tiles.chunks(4).zip(want.chunks(4)).enumerate() {
+        let scale = at * 4 % width.step_bytes() < 64;
+        let [a, b] = [got, want].map(|word| f32::from_le_bytes(word.try_into().unwrap()));
+        assert!(
+            got == want || scale && a.is_nan() && b.is_nan(),
+            "{what}, word {at}: {got:?}, not {want:?}"
+        );
+    }
 }
 
 /// A stored matrix row: its integer codes, the integer scale of each sixteen of them, and the scale of each 32 with the
@@ -216,17 +262,31 @@ fn tenta_numerics_f16(bits: u16) -> f32 {
 fn product(matrix: &StoredRow, token: &Codes) -> f32 {
     let mut sum = 0_f32;
     for (block, (w, d)) in matrix.scales.iter().zip(&token.scales).enumerate() {
-        let dot: i32 = (2 * block..2 * block + 2)
+        if token.width == CodeWidth::Int16 {
+            let own = Int16Block {
+                codes: std::array::from_fn(|at| matrix.codes[32 * block + at] as i8),
+                groups: [0, 1].map(|group| matrix.groups[2 * block + group] as i8),
+                scale: *w,
+                minimum: matrix.minimums.get(block).copied(),
+            };
+            let codes = std::array::from_fn(|at| token.codes[32 * block + at] as i16);
+            sum = own.step(&codes, *d, sum);
+            continue;
+        }
+        let dot: i64 = (2 * block..2 * block + 2)
             .map(|group| {
                 let run = 16 * group..16 * group + 16;
                 let codes = matrix.codes[run.clone()].iter().zip(&token.codes[run]);
-                matrix.groups[group] * codes.map(|(&a, &b)| a * i32::from(b)).sum::<i32>()
+                let dot = codes
+                    .map(|(&a, &b)| i64::from(a) * i64::from(b))
+                    .sum::<i64>();
+                i64::from(matrix.groups[group]) * dot
             })
             .sum();
         sum = match matrix.minimums.get(block) {
             Some(minimum) => {
                 let codes = token.codes[32 * block..][..32].iter();
-                let count: i32 = codes.map(|&b| i32::from(b)).sum();
+                let count: i32 = codes.sum();
                 (count as f32)
                     .mul_add(-minimum, dot as f32 * w)
                     .mul_add(*d, sum)
@@ -254,7 +314,7 @@ fn lane_table_on(runner: &mut DispatchRunner, code: u32) -> Option<MemoryBuffer>
 
 /// What the products of a type can leave.
 fn left(code: u32, stride: usize) -> Vec<Leaves> {
-    let (_, activated) = unit_programs(code).unwrap();
+    let (_, activated) = CodeWidth::Int8.programs(code).unwrap();
     let activated = activated.map(|_| Leaves::Activated);
     [Leaves::Rows { stride }]
         .into_iter()
@@ -319,7 +379,9 @@ fn same(got: f32, want: f32, place: &str) {
 fn token_tiles_hold_the_definition() {
     let mut runner = runner();
     let mut noise = Noise(7);
-    for (columns, rows) in [(256, 5), (768, 40), (3072, 33), (4096, 16)] {
+    let shapes = [(256, 5), (768, 40), (3072, 33), (4096, 16)];
+    for (width, (columns, rows)) in WIDTHS.iter().flat_map(|&w| shapes.map(|shape| (w, shape))) {
+        let tile_bytes = |columns| width.tile_bytes(columns);
         let stride = columns + 256;
         let made = made_rows(&mut noise, rows, stride, true);
         let mut from = runner.allocate_device((made.len() * 4) as u64).unwrap();
@@ -352,27 +414,28 @@ fn token_tiles_hold_the_definition() {
             let tiles = TokenTiles {
                 address: to.va(),
                 columns,
+                width,
             };
             runner.submit(&[quantized(&rows, tiles).unwrap()]).unwrap();
             let got = read(&mut runner, &to, bytes + 64);
             let want = slots
                 .iter()
                 .map(|&row| match row {
-                    NO_ROW | NO_TILE => codes(&vec![0.; columns]),
-                    row => codes(&made[row as usize * stride..][..columns]),
+                    NO_ROW | NO_TILE => codes(&vec![0.; columns], width),
+                    row => codes(&made[row as usize * stride..][..columns], width),
                 })
                 .collect::<Vec<_>>();
-            let mut want = tiled(&want);
+            let mut want = tiled(&want, width);
             for (tile, of) in slots.chunks(TILE_ROWS).enumerate() {
                 if of[0] == NO_TILE {
                     want[tile * tile_bytes(columns)..][..tile_bytes(columns)].fill(0xa5);
                 }
             }
             let astray = got.iter().zip(&want).position(|(a, b)| a != b);
-            assert_eq!(astray, None, "{columns} columns, list {named:?}");
+            assert_eq!(astray, None, "{width:?}, {columns} columns, list {named:?}");
             assert!(got[bytes..].iter().all(|&b| b == 0xa5));
         }
-        println!("{columns} columns, {rows} rows: the definition's tiles");
+        println!("{width:?}, {columns} columns, {rows} rows: the definition's tiles");
     }
 }
 
@@ -383,7 +446,9 @@ fn token_tiles_hold_the_definition() {
 fn products_hold_the_definition() {
     let mut runner = runner();
     let mut noise = Noise(11);
-    for code in [8, 39, 14, 21, 18, 13, 12, 23, 22, 17, 16, 19] {
+    let types = [8, 39, 14, 21, 18, 13, 12, 23, 22, 17, 16, 19];
+    for (width, code) in WIDTHS.iter().flat_map(|&w| types.map(|code| (w, code))) {
+        let tile_bytes = |columns| width.tile_bytes(columns);
         let map = lane_table_on(&mut runner, code);
         for (height, columns, counts) in [
             (32, 256, [1, 16, 17]),
@@ -418,13 +483,15 @@ fn products_hold_the_definition() {
                 .map(|n: &usize| n.next_multiple_of(TILE_ROWS))
                 .sum();
             let rows = made_rows(&mut noise, slots, columns, false);
-            let tokens = rows.chunks_exact(columns).map(codes).collect::<Vec<_>>();
-            let host_tiles = tiled(&tokens);
+            let tokens = rows.chunks_exact(columns);
+            let tokens = tokens.map(|row| codes(row, width)).collect::<Vec<_>>();
+            let host_tiles = tiled(&tokens, width);
             let mut held = runner.allocate_device(host_tiles.len() as u64).unwrap();
             held.write(0, &host_tiles).unwrap();
             let tiles = TokenTiles {
                 address: held.va(),
                 columns,
+                width,
             };
             let stride = height + 32;
             let mut table = runner.allocate_device(4096).unwrap();
@@ -436,7 +503,7 @@ fn products_hold_the_definition() {
             for leaves in left(code, stride) {
                 out.write(0, &vec![0xff; row_bytes.max(tile_space)])
                     .unwrap();
-                let mut parts = ProductParts::at(table.va(), 128);
+                let mut parts = ProductParts::at(table.va(), 128, width);
                 let mut slot = 0;
                 let mut list = Vec::new();
                 for (index, &rows) in counts.iter().enumerate() {
@@ -497,7 +564,7 @@ fn products_hold_the_definition() {
                         .collect::<Vec<_>>();
                     let place = |token: usize, row: usize| {
                         format!(
-                            "type {code}, {height} by {columns}, {leaves:?}, matrix {index}, token {token}, row {row}"
+                            "{width:?}, type {code}, {height} by {columns}, {leaves:?}, matrix {index}, token {token}, row {row}"
                         )
                     };
                     match leaves {
@@ -514,9 +581,9 @@ fn products_hold_the_definition() {
                         Leaves::Activated => {
                             let activated = sums
                                 .iter()
-                                .map(|sums| codes(&activations(&mut runner, sums)))
+                                .map(|sums| codes(&activations(&mut runner, sums), width))
                                 .collect::<Vec<_>>();
-                            let want = tiled(&activated);
+                            let want = tiled(&activated, width);
                             let from = slot / TILE_ROWS * tile_bytes(height);
                             let got = &got[from..][..want.len()];
                             let astray = got.iter().zip(&want).position(|(a, b)| a != b);
@@ -527,7 +594,7 @@ fn products_hold_the_definition() {
                 }
             }
             println!(
-                "type {code}, {height} rows by {columns} columns, {counts:?} token rows: exact"
+                "{width:?}, type {code}, {height} rows by {columns} columns, {counts:?} token rows: exact"
             );
         }
     }
@@ -575,7 +642,7 @@ fn product_rates() {
     let mut noise = Noise(5);
     let mut table = runner.allocate_device(1 << 20).unwrap();
     // name, type, rows, columns, matrices, token rows of each
-    for (name, code, height, columns, matrices, rows) in [
+    let shapes = [
         ("k of a recurrent layer", 8, 9216, 3072, 1, 1024_usize),
         ("shared down", 8, 3072, 4096, 1, 1024),
         ("latent up", 8, 768, 3072, 1, 1024),
@@ -599,7 +666,19 @@ fn product_rates() {
         ("expert downs", 17, 768, 4096, 256, 20),
         ("expert downs", 19, 768, 4096, 256, 20),
         ("expert downs", 22, 768, 4096, 256, 20),
-    ] {
+        // a decode pass of 32 rows, and one of one row
+        ("head", 8, 131_072, 3072, 1, 32),
+        ("k of a recurrent layer", 8, 9216, 3072, 1, 32),
+        ("k of a recurrent layer", 14, 9216, 3072, 1, 32),
+        ("expert ups", 39, 4096, 768, 160, 1),
+        ("expert downs", 39, 768, 4096, 160, 1),
+        ("head", 8, 131_072, 3072, 1, 1),
+        ("k of a recurrent layer", 8, 9216, 3072, 1, 1),
+        ("k of a recurrent layer", 14, 9216, 3072, 1, 1),
+    ];
+    for (width, (name, code, height, columns, matrices, rows)) in
+        WIDTHS.iter().flat_map(|&w| shapes.map(|shape| (w, shape)))
+    {
         let map = lane_table_on(&mut runner, code);
         let shape = ProductMatrix {
             rank: 0,
@@ -615,6 +694,7 @@ fn product_rates() {
         for index in 0..matrices {
             weights.write(index * bytes, &some).unwrap();
         }
+        let tile_bytes = |columns| width.tile_bytes(columns);
         let slots = matrices * rows.next_multiple_of(TILE_ROWS);
         let mut source = runner.allocate_device((1024 * columns * 4) as u64).unwrap();
         source
@@ -630,6 +710,7 @@ fn product_rates() {
         let tiles = TokenTiles {
             address: held.va(),
             columns,
+            width,
         };
         let from = SourceRows {
             address: source.va(),
@@ -649,7 +730,7 @@ fn product_rates() {
                 Leaves::Activated => tile_count * tile_bytes(height),
             };
             let out = runner.allocate_device(space as u64).unwrap();
-            let mut parts = ProductParts::at(table.va(), 1 << 15);
+            let mut parts = ProductParts::at(table.va(), 1 << 15, width);
             let each = space / matrices;
             let list = (0..matrices)
                 .map(|index| ProductPart {
@@ -673,7 +754,7 @@ fn product_rates() {
             let best = times.iter().min().unwrap().as_secs_f64();
             let macs = (matrices * rows * height * columns) as f64;
             println!(
-                "{name}, type {code}: {leaves:?} {:.3} ms, {:.1} TMAC/s, {:.0} GB/s of weights, quantizer {:.3} ms",
+                "{width:?}: {name}, type {code}, {matrices} by {rows} rows: {leaves:?} {:.3} ms, {:.1} TMAC/s, {:.0} GB/s of weights, quantizer {:.3} ms",
                 best * 1e3,
                 macs / best / 1e12,
                 (matrices * bytes) as f64 / best / 1e9,

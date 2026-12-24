@@ -1825,7 +1825,6 @@ fn resolve_declared_window(
             *original_refusal = Some(std::rc::Rc::clone(&source));
             let context = declared_context_of(&source, &declared.path)?;
             let sparse_block = source.borrow_original()?.declared_sparse_block_original();
-            let family = source.family_original(&declared.path)?;
             *original_refusal = None;
             let cpu = cpu_default_window(arguments.backend, context);
             if cpu < context && arguments.command == Command::Serve {
@@ -1841,15 +1840,7 @@ fn resolve_declared_window(
                     declared.name
                 );
             }
-            let reach = backend::engine_reach(arguments.backend, Some(family))
-                .map_or(served, |(_, positions)| served.min(positions));
-            if reach < served {
-                println!(
-                    "tenta window model={} window={reach} native={context} reason=engine-reach (the backend's engine serves this model over at most {reach} positions; a written --positions past it is refused by name)",
-                    declared.name
-                );
-            }
-            reach
+            served
         } else {
             named
         };
@@ -12980,19 +12971,7 @@ fn server_seats(
                 "backend-seat-ids",
             )
         } else {
-            // (an engine that serves a family on fewer seats bounds the ids: [`backend::engine_reach`])
-            admitted
-                .iter()
-                .filter_map(|(_, _, artifact)| {
-                    backend::engine_reach(arguments.backend, artifact.plan_family())
-                })
-                .map(|(seats, _)| seats)
-                .min()
-                .filter(|seats| *seats < ceiling)
-                .map_or_else(
-                    || (ceiling, at_ceiling.name()),
-                    |seats| (seats, "engine-seats"),
-                )
+            (ceiling, at_ceiling.name())
         };
         let bound = soft_cap_of(arguments)?.map_or(ceiling, |cap| cap.min(ceiling));
         // **A hybrid model's embedding table is in host memory by default, whatever its drafter** (the coordinator's ruling
@@ -37587,26 +37566,6 @@ fn one_budget_applies(",
             default_window_in_reach(backend::Backend::Cpu, 1_048_576, Some(4)),
             1_048_576
         );
-    }
-
-    /// **A default start is held to an engine's reach**: AMD's NemoChonk Nano pair and NVIDIA's engine have one seat of the
-    /// model's whole window, and a default start asked the pair for 128 (2026-12-23); the Apple GPU's engine and AMD's
-    /// other families keep the start's own bounds.
-    ///
-    /// **Mutation caught:** the reach dropped, or applied to every family of the backend.
-    #[test]
-    fn a_default_start_is_held_to_the_engines_reach() {
-        use tenta_serving::ModelFamily::{NemoChonkNano, Qwen4Exp};
-        let reach = |backend, family| backend::engine_reach(backend, Some(family));
-        assert_eq!(
-            reach(backend::Backend::Amd, NemoChonkNano),
-            Some((1, 1_048_576))
-        );
-        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        assert_eq!(reach(backend::Backend::Nvidia, NemoChonkNano), None);
-        assert_eq!(reach(backend::Backend::Amd, Qwen4Exp), None);
-        assert_eq!(reach(backend::Backend::Cpu, NemoChonkNano), None);
-        assert_eq!(backend::engine_reach(backend::Backend::Amd, None), None);
     }
 
     /// **The CPU's default window is the reference request** (owner decision of 2026-11-06): a model that reaches 262,144

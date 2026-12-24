@@ -43,8 +43,8 @@ const F32: u32 = 0;
 /// Fixed code 1: BF16, the tensor group's default exchange (ADR-0050 amendment of 2026-11-08).
 const BF16: u32 = 1;
 use tenta_core_types::encoding_code::{
-    PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8, PLAN_MXFP4 as MXFP4,
-    PLAN_Q8_BLOCKS as Q8_BLOCKS,
+    PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8, PLAN_INT16 as INT16,
+    PLAN_MXFP4 as MXFP4, PLAN_Q8_BLOCKS as Q8_BLOCKS,
 };
 /// The BF16 rerank's candidates a slice (TF-P02-095 S19).
 const RERANK_CANDIDATES: u64 = 16;
@@ -53,14 +53,15 @@ const RERANK_CANDIDATES: u64 = 16;
 pub(crate) fn capability_rows() -> Vec<Row> {
     vec![
         Row::native(role::WEIGHT_STORAGE),
-        // `Q8_BLOCKS` is NemoChonk Nano's alone (`super::nano`)
+        // `Q8_BLOCKS` and `INT16` are NemoChonk Nano's alone (`super::nano`)
         Row::native(role::PROMPT_ACTIVATION)
             .with(FP8_E4M3)
             .with(INT8)
             .with(Q8_BLOCKS),
         Row::native(role::DECODE_ACTIVATION)
             .with(FP8_E4M3)
-            .with(INT8),
+            .with(INT8)
+            .with(INT16),
         Row::native(role::VOCABULARY_HEAD).with(MXFP4),
         Row::native(role::ATTENTION_QK).with(FP8_E4M3),
         Row::native(role::ATTENTION_PV).with(FP8_E4M3),
@@ -862,6 +863,9 @@ pub(crate) struct ModelReport {
     /// Whether NemoChonk Nano's prompt runs on INT8 activations with a scale a block of 32 (ADR-0050 amendment of
     /// 2026-12-23 on Nano's prompt units); none for any other model.
     pub coded_prompt: Option<bool>,
+    /// Whether its steps run on INT16 activations of the same blocks (ADR-0050 amendment of 2026-12-23 on Nano's 16-bit
+    /// decode); none for any other model.
+    pub coded_decode: Option<bool>,
 }
 
 impl ModelReport {
@@ -901,6 +905,7 @@ impl ModelReport {
             verify_lanes: None,
             token_int8: TokenInt8::NONE,
             coded_prompt: None,
+            coded_decode: None,
         }
     }
 }
@@ -1054,6 +1059,14 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                     // a file with a matrix no unit product reads runs the exact chain, whatever was preferred
                     let runs = if report.coded_prompt == Some(true) {
                         Q8_BLOCKS
+                    } else {
+                        Role::NATIVE
+                    };
+                    settle(runs, [0; 4], Role::REASON_NOT_COMPUTED)
+                }
+                role::DECODE_ACTIVATION if report.coded_decode.is_some() => {
+                    let runs = if report.coded_decode == Some(true) {
+                        INT16
                     } else {
                         Role::NATIVE
                     };
@@ -2032,22 +2045,37 @@ mod tests {
     ///
     /// **Mutation caught:** the exact chain answered by the arm of a model without the part.
     #[test]
-    fn a_nano_prompt_without_the_units_is_not_computed() {
-        let plan = [request(role::PROMPT_ACTIVATION, Role::PREFERRED, Q8_BLOCKS)];
+    fn a_nano_prompt_or_step_without_the_units_is_not_computed() {
+        let kinds = [
+            (role::PROMPT_ACTIVATION, Q8_BLOCKS),
+            (role::DECODE_ACTIVATION, INT16),
+        ];
+        let plan = kinds.map(|(id, encoding)| request(id, Role::PREFERRED, encoding));
         let mut report = ModelReport::of(ModelPrecision::EXACT, &[], CacheStreams::FP8, 256);
-        for (coded, want) in [
-            (Some(true), (Q8_BLOCKS, Role::REASON_HONOURED)),
-            (Some(false), (Role::NATIVE, Role::REASON_NOT_COMPUTED)),
-            (None, (Role::NATIVE, Role::REASON_NOT_IN_MODEL)),
-        ] {
-            report.coded_prompt = coded;
+        for coded in [Some(true), Some(false)] {
+            (report.coded_prompt, report.coded_decode) = (coded, coded);
             let effective = effective_plan(&report, &plan);
-            let entry = effective
-                .iter()
-                .find(|entry| entry.role == role::PROMPT_ACTIVATION);
-            let entry = entry.expect("entry");
-            assert_eq!((entry.encoding, entry.reason), want, "{coded:?}");
+            for (id, encoding) in kinds {
+                let want = if coded == Some(true) {
+                    (encoding, Role::REASON_HONOURED)
+                } else {
+                    (Role::NATIVE, Role::REASON_NOT_COMPUTED)
+                };
+                let entry = effective.iter().find(|entry| entry.role == id);
+                let entry = entry.expect("entry");
+                assert_eq!((entry.encoding, entry.reason), want, "{id}: {coded:?}");
+            }
         }
+        report.coded_prompt = None;
+        let effective = effective_plan(&report, &plan);
+        let entry = effective
+            .iter()
+            .find(|entry| entry.role == role::PROMPT_ACTIVATION);
+        let entry = entry.expect("entry");
+        assert_eq!(
+            (entry.encoding, entry.reason),
+            (Role::NATIVE, Role::REASON_NOT_IN_MODEL)
+        );
     }
 
     /// **The E4M3 exchange runs past a pair only for the group size its row names** (ADR-0049

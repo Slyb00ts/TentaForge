@@ -5,9 +5,11 @@
 // =============================================================================
 
 //! The load writes them once. The prompt blocks ([`super::block`]) and the steps ([`super::decode`]) read the same ones.
+//! The first card computes the exponents of all heads, so the decays of all of them lie there.
 
 use super::plan::{DECAYS, ProductPair};
 use super::rows::VISIT_WORDS;
+use super::step::OWN_EXPERT_BYTES;
 use super::target::{
     ExpertLayer, Forward, RecurrentLayer, TargetLayer, TokenMixer, Vectors, vector,
 };
@@ -30,19 +32,20 @@ pub(super) const fn align(bytes: usize) -> usize {
     bytes.next_multiple_of(256)
 }
 
-/// A bound on the bytes of the tables of the card `rank`, which steps so many heads.
-pub(super) const fn table_bytes(rank: usize, heads: usize) -> usize {
+/// A bound on the bytes of the tables of the card `rank` of so many.
+pub(super) const fn table_bytes(rank: usize, cards: usize) -> usize {
     let norm = 2 * align(INDEX_CODES * 4);
-    let decays = align(heads * STREAM_WORDS * 4) + 2 * align(heads * 4);
+    let own = align(NEMOCHONK_EXPERTS / cards * OWN_EXPERT_BYTES);
     let first = if rank == 0 {
         let reads = VISITS * (VISIT_BYTES + 2 * align(STREAM_WORDS * 4));
         let asking = 2 * align(STREAM_WORDS * 4);
         let routed = align(LATENT_WORDS * 4) + align(NEMOCHONK_EXPERTS * (4 + PLACE_BYTES));
-        reads + NANO.layers * (asking + routed)
+        let decays = align(DECAYS * STREAM_WORDS * 4) + 2 * cards * align(DECAYS * 4);
+        reads + NANO.layers * (asking + routed + decays)
     } else {
         0
     };
-    first + NANO.layers * (norm + decays)
+    first + NANO.layers * (norm + own)
 }
 
 /// A visit's constants and the gains of its reads.
@@ -61,8 +64,10 @@ pub(super) struct LayerTables {
     pub(super) asking: [u64; 2],
     /// The gain and the bias of the norm of an index row, on every card.
     pub(super) stored: Vec<[u64; 2]>,
-    /// The weights, the biases and the decays of the heads of each card that steps some.
+    /// The weights, the biases and the decays of the heads of each card that steps some, on the first card.
     pub(super) decays: Vec<[u64; 3]>,
+    /// How far behind the lowest one the two projections of each own expert lie, on each card of a pair.
+    pub(super) experts: Vec<u64>,
     /// The gain of the experts' sum, the corrections of their scores, and where each expert lies, on the first card.
     pub(super) gain: u64,
     pub(super) corrections: u64,
@@ -115,6 +120,11 @@ impl CardTables {
                 tables.gain = words(put, 0, &layer.gain)?;
                 tables.corrections = words(put, 0, &layer.bias)?;
                 tables.places = put(0, &places(layer)?)?;
+                for (rank, bank) in layer.banks.iter().enumerate() {
+                    tables
+                        .experts
+                        .push(put(rank, &bank.offsets(&layer.experts)?)?);
+                }
             }
             Ok(tables)
         });
@@ -126,8 +136,7 @@ impl CardTables {
 }
 
 fn decays(layer: &RecurrentLayer, put: Put<'_>) -> io::Result<Vec<[u64; 3]>> {
-    let homes = layer.homes.iter().enumerate();
-    let homes = homes.map(|(rank, home)| {
+    let homes = layer.homes.iter().map(|home| {
         let Range { start, end } = home.heads;
         let whole = &layer.decays;
         if start >= end || end > DECAYS {
@@ -136,11 +145,11 @@ fn decays(layer: &RecurrentLayer, put: Put<'_>) -> io::Result<Vec<[u64; 3]>> {
         Ok([
             words(
                 put,
-                rank,
+                0,
                 &whole.alpha[start * STREAM_WORDS..end * STREAM_WORDS],
             )?,
-            words(put, rank, &whole.bias[start..end])?,
-            words(put, rank, &whole.decay[start..end])?,
+            words(put, 0, &whole.bias[start..end])?,
+            words(put, 0, &whole.decay[start..end])?,
         ])
     });
     homes.collect()

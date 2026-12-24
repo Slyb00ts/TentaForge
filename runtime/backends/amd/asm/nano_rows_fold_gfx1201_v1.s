@@ -7,6 +7,7 @@
         .text
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[12:15], s[0:1], 0x20
+        s_load_dwordx2 s[72:73], s[0:1], 0x30
         v_and_b32 v0, 31, v0
         s_lshl_b32 s18, ttmp9, 10
         s_lshl_b32 s17, ttmp9, 3
@@ -133,4 +134,105 @@
         v_mul_f32 v47, v47, v16
         global_store_dwordx4 v1, v[40:43], s[12:13]
         global_store_dwordx4 v1, v[44:47], s[12:13] offset:16
+        s_cmp_eq_u64 s[72:73], 0
+        s_cbranch_scc1 .Ldone
+        s_lshr_b32 s19, ttmp9, 4
+        v_lshlrev_b32 v3, 3, v0
+        s_lshr_b32 s20, ttmp9, 8
+        s_mul_i32 s20, s20, 139264
+        s_and_b32 s21, ttmp9, 15
+        s_mul_i32 s21, s21, 8704
+        s_add_u32 s20, s20, s21
+        s_add_u32 s72, s72, s20
+        s_addc_u32 s73, s73, 0
+        s_and_b32 s20, s19, 15
+        v_lshrrev_b32 v48, 5, v3
+        v_mul_u32_u24 v61, 1088, v48
+        v_and_b32 v48, 7, v3
+        v_add_nc_u32 v60, v61, v48
+        v_bfe_u32 v48, v3, 4, 1
+        v_lshl_add_u32 v60, v48, 3, v60
+        v_bfe_u32 v48, v3, 3, 1
+        v_lshl_add_u32 v60, v48, 8, v60
+        s_lshl_b32 s21, s20, 4
+        v_add_nc_u32 v60, s21, v60
+        s_lshl_b32 s21, s20, 2
+        v_add_nc_u32 v61, s21, v61
+        v_maximum_f32 v50, |v40|, |v41|
+        v_maximum3_f32 v50, v50, |v42|, |v43|
+        v_maximum3_f32 v50, v50, |v44|, |v45|
+        v_maximum3_f32 v50, v50, |v46|, |v47|
+        v_maximum_f32_e64_dpp v50, v50, v50 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_maximum_f32_e64_dpp v50, v50, v50 row_xmask:1 row_mask:0xf bank_mask:0xf
+        v_mov_b32 v51, 0x46fefe00
+        v_div_scale_f32 v52, null, v51, v51, v50
+        v_rcp_f32 v53, v52
+        v_xor_b32 v52, 0x80000000, v52
+        v_fma_f32 v54, v52, v53, 1.0
+        v_fmac_f32 v53, v54, v53
+        v_div_scale_f32 v54, vcc_lo, v50, v51, v50
+        v_mul_f32 v55, v54, v53
+        v_fma_f32 v56, v52, v55, v54
+        v_fmac_f32 v55, v56, v53
+        v_fmac_f32 v54, v52, v55
+        v_div_fmas_f32 v52, v54, v53, v55
+        v_div_fixup_f32 v48, v52, v51, v50
+        v_div_scale_f32 v52, null, v50, v50, v51
+        v_rcp_f32 v53, v52
+        v_xor_b32 v52, 0x80000000, v52
+        v_fma_f32 v54, v52, v53, 1.0
+        v_fmac_f32 v53, v54, v53
+        v_div_scale_f32 v54, vcc_lo, v51, v50, v51
+        v_mul_f32 v55, v54, v53
+        v_fma_f32 v56, v52, v55, v54
+        v_fmac_f32 v55, v56, v53
+        v_fmac_f32 v54, v52, v55
+        v_div_fmas_f32 v52, v54, v53, v55
+        v_div_fixup_f32 v49, v52, v50, v51
+        v_cmp_class_f32 s20, v50, 0x203
+        v_cmp_gt_f32 s21, 0x0d800000, v50
+        s_or_b32 vcc_lo, s20, s21
+        v_cndmask_b32_e64 v48, v48, 0, s21
+        v_cndmask_b32_e64 v48, v48, 0x7fc00000, s20
+        v_mul_f32 v40, v40, v49
+        v_mul_f32 v41, v41, v49
+        v_mul_f32 v42, v42, v49
+        v_mul_f32 v43, v43, v49
+        v_mul_f32 v44, v44, v49
+        v_mul_f32 v45, v45, v49
+        v_mul_f32 v46, v46, v49
+        v_mul_f32 v47, v47, v49
+        v_add_f32 v40, 0x4b400080, v40
+        v_add_f32 v41, 0x4b400080, v41
+        v_add_f32 v42, 0x4b400080, v42
+        v_add_f32 v43, 0x4b400080, v43
+        v_add_f32 v44, 0x4b400080, v44
+        v_add_f32 v45, 0x4b400080, v45
+        v_add_f32 v46, 0x4b400080, v46
+        v_add_f32 v47, 0x4b400080, v47
+        v_perm_b32 v56, v41, v40, 0x0c0c0501
+        v_perm_b32 v52, v43, v42, 0x05010c0c
+        v_or_b32 v56, v56, v52
+        v_perm_b32 v58, v41, v40, 0x0c0c0400
+        v_perm_b32 v52, v43, v42, 0x04000c0c
+        v_or_b32 v58, v58, v52
+        v_xor_b32 v58, 0x80808080, v58
+        v_perm_b32 v57, v45, v44, 0x0c0c0501
+        v_perm_b32 v52, v47, v46, 0x05010c0c
+        v_or_b32 v57, v57, v52
+        v_perm_b32 v59, v45, v44, 0x0c0c0400
+        v_perm_b32 v52, v47, v46, 0x04000c0c
+        v_or_b32 v59, v59, v52
+        v_xor_b32 v59, 0x80808080, v59
+        v_mov_b32 v51, 0
+        v_cndmask_b32 v56, v56, v51, vcc_lo
+        v_cndmask_b32 v58, v58, v51, vcc_lo
+        v_cndmask_b32 v57, v57, v51, vcc_lo
+        v_cndmask_b32 v59, v59, v51, vcc_lo
+        global_store_dwordx2 v60, v[56:57], s[72:73] offset:64
+        global_store_dwordx2 v60, v[58:59], s[72:73] offset:576
+        s_mov_b32 exec_lo, 0x11111111
+        global_store_dword v61, v48, s[72:73]
+        s_mov_b32 exec_lo, -1
+.Ldone:
         s_endpgm

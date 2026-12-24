@@ -460,23 +460,6 @@ pub(crate) enum Backend {
     Nvidia,
 }
 
-/// **The seats and the window an engine is cut to for a family it serves no wider** (`(seats, positions)`), or `None`
-/// where the start's own rules bound them. AMD's pair serves NemoChonk Nano on one seat of the model's whole window, whose
-/// recurrent state no other seat could be given a copy of. AMD cuts the seat to what the byte budgets of its cards
-/// hold and reports that pool, so the served window follows from it. Every other request waits in the queue. An unwritten
-/// `--positions` and the workspace's seat ids are held to it, so a default start serves what the engine computes; a written
-/// window past it is refused by the backend by name.
-pub(crate) fn engine_reach(
-    backend: Backend,
-    family: Option<tenta_serving::ModelFamily>,
-) -> Option<(usize, usize)> {
-    if family != Some(tenta_serving::ModelFamily::NemoChonkNano) {
-        return None;
-    }
-    let window = tenta_serving::ModelShape::nemochonk_nano().context;
-    (backend == Backend::Amd).then_some((1, window))
-}
-
 /// **The longest window `backend` serves a model whose sparse attention pools `sparse_block` positions a block key**
 /// (`None`: no sparse attention, or no bound of the backend's own): AMD's `qsa_index_select` selects among the mask words
 /// of one workgroup ([`tenta_backend_amd::kernels::schedule::SPARSE_ATTENTION_MOST_BLOCKS`], 32,768 blocks: 131,072
@@ -1511,6 +1494,7 @@ pub(crate) fn packed_prefill_rows(
         Backend::Amd if !seats_rewind && shape.stream.stream_present == 1 => {
             tenta_backend_amd::kernels::schedule::PACKED_PROMPT_ROWS
         }
+        Backend::Amd if shape.gdp[0] != 0 => tenta_backend_amd::plugin::NANO_BLOCK_ROWS,
         _ => 0,
     }
 }
@@ -3269,7 +3253,8 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
 /// **Whether a long prompt's lone chunk beside decoders is offered what the gap leaves, as a packed call is, and not a
 /// share of the last round** ([`prompt_cut`]): NemoChonk Nano on the Apple GPU's matrix units, whose every prompt pass
 /// stops at a block's end (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5), and on NVIDIA, where
-/// [`NVIDIA_NANO_CUT`] stops one at a layer's end (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 3).
+/// [`NVIDIA_NANO_CUT`] stops one at a layer's end (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 3), as
+/// [`AMD_NANO_CUT`] does on AMD's pair.
 pub(crate) fn a_long_prompt_takes_the_gap(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -3280,6 +3265,7 @@ pub(crate) fn a_long_prompt_takes_the_gap(
         Backend::AppleGpu => shape.gdp[0] != 0 && offered > 0,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => shape.gdp[0] != 0,
+        Backend::Amd => shape.gdp[0] != 0,
         _ => {
             let _ = (shape, offered);
             false
@@ -3367,6 +3353,20 @@ pub(crate) const NVIDIA_NANO_CUT: tenta_serving::concurrent::PackedCut =
         led_whole: 0,
     };
 
+/// **AMD's row for NemoChonk Nano's pair**: a pass takes the rows of any seats and lengths, and a call beside decoders
+/// stops at a layer's end. Every seat of such a call walks a copy of its recurrent state, and the engine keeps
+/// `NANO_CUT_RUNS` of them, 32 MB each, so a call beside decoders carries that many seats. A burst is led by its shortest
+/// prompt where one pass holds it. So served, the clients that decoded beside a prompt of 29,217 tokens waited 99 ms at
+/// the longest when they were 8, and 122 when they were 31 (`evidence/TF-P02-142/amd-seats-20261224.md`).
+pub(crate) const AMD_NANO_CUT: tenta_serving::concurrent::PackedCut =
+    tenta_serving::concurrent::PackedCut {
+        runs: tenta_backend_amd::plugin::NANO_CUT_RUNS,
+        least: 1,
+        seats: tenta_backend_amd::plugin::NANO_CUT_RUNS,
+        burst_lead: tenta_backend_amd::plugin::NANO_BLOCK_ROWS,
+        led_whole: 0,
+    };
+
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -3398,6 +3398,7 @@ pub(crate) fn packed_cut(
                 led_whole: 0,
             })
         }
+        Backend::Amd if shape.gdp[0] != 0 => Some(AMD_NANO_CUT),
         Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 && cards <= 1 => {
             // (the smallest card present: the engine's pass is halved with its card)
             let card_total = tenta_backend_amd::discovery::Device::present()
@@ -3983,7 +3984,7 @@ pub(crate) fn nano_prompt(
 /// the products answers exact; `--decode-precision exact` keeps the exact ones, and `--decode-activation-precision int16`
 /// requires the codes where no row stands. A row lands with its kernels, after they held the amendment's guard, and stands
 /// for every row count: a row has the same bits alone and in a crowd.
-pub(crate) const NANO_DECODE_ROWS: &[&str] = &[];
+pub(crate) const NANO_DECODE_ROWS: &[&str] = &["amd"];
 
 /// The decode a load of NemoChonk Nano alone takes on `backend`, named by its CLI name, where one of `rows`
 /// ([`NANO_DECODE_ROWS`]) names it.
@@ -9916,10 +9917,18 @@ mod pass_rules_tests {
             );
         }
         assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0), 1), None);
+        // NemoChonk Nano's calls on AMD's pair are cut whatever the start offers, beside a burst's lead too
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        for offered in [0, 1_024] {
+            let cut = packed_cut(Backend::Amd, &nano, (1_024, offered), 2);
+            assert_eq!(cut, Some(AMD_NANO_CUT));
+        }
+        assert_eq!(packed_prefill_rows(Backend::Amd, false, &nano, 2), 1_024);
+        assert!(a_long_prompt_takes_the_gap(Backend::Amd, &nano, 0));
+        assert!(!a_long_prompt_takes_the_gap(Backend::Amd, &stream, 1_024));
         // NemoChonk Nano's calls on NVIDIA are cut on one card and on a span, beside a burst's lead too
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
-            let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
             for cards in [1, 3] {
                 let cut = packed_cut(Backend::Nvidia, &nano, (1_024, 0), cards);
                 assert_eq!(cut, Some(NVIDIA_NANO_CUT));
@@ -9929,7 +9938,6 @@ mod pass_rules_tests {
                 );
             }
             assert_eq!(packed_cut(Backend::Nvidia, &stream, (1_024, 0), 1), None);
-            assert_eq!(packed_cut(Backend::Amd, &nano, (1_024, 0), 1), None);
         }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {

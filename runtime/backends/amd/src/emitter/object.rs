@@ -202,13 +202,23 @@ use super::{
     nano_int8_q4k_program, nano_int8_q4k_up_program, nano_int8_q5k_program,
     nano_int8_q5k_up_program, nano_int8_q6k_program, nano_int8_q6k_up_program,
     nano_int8_q8_program, nano_int8_q8_up_program, nano_int8_quantize_program,
-    nano_lone_combine_program, nano_lone_rates_program, nano_lone_route_program,
-    nano_lone_store_program, nano_lone_visit_program, nano_product_program,
-    nano_product_tiles_program, nano_rows_combine_program, nano_rows_fold_program,
-    nano_rows_mix_program, nano_rows_visit_program, nano_sparse_dots_program,
-    nano_sparse_join_program, nano_sparse_norm_program, nano_sparse_scores_program,
-    nano_sparse_select_program, nano_sparse_shares_program, nano_sparse_sums_program,
-    nano_sparse_turn_program, nano_wide_tiles_program, nucleus_sampling_program,
+    nano_int16_iq1s_program, nano_int16_iq2s_program, nano_int16_iq2xs_program,
+    nano_int16_iq2xs_up_program, nano_int16_iq2xxs_program, nano_int16_iq2xxs_up_program,
+    nano_int16_iq3s_program, nano_int16_iq3xxs_program, nano_int16_iq4xs_program,
+    nano_int16_iq4xs_up_program, nano_int16_mxfp4_program, nano_int16_mxfp4_up_program,
+    nano_int16_q4k_program, nano_int16_q4k_up_program, nano_int16_q5k_program,
+    nano_int16_q5k_up_program, nano_int16_q6k_program, nano_int16_q6k_up_program,
+    nano_int16_q8_program, nano_int16_q8_up_program, nano_int16_quantize_program,
+    nano_product_program, nano_product_tiles_program, nano_rows_combine_program,
+    nano_rows_fold_program, nano_rows_mix_program, nano_rows_visit_program,
+    nano_sparse_dots_program, nano_sparse_join_program, nano_sparse_norm_program,
+    nano_sparse_scores_program, nano_sparse_select_program, nano_sparse_shares_program,
+    nano_sparse_sums_program, nano_sparse_turn_program, nano_step_combine_program,
+    nano_step_delta_program, nano_step_embed_q4k_program, nano_step_embed_q5k_program,
+    nano_step_embed_q6k_program, nano_step_embed_q8_program, nano_step_gather_program,
+    nano_step_mix_program, nano_step_norm_program, nano_step_order_program,
+    nano_step_rates_program, nano_step_route_program, nano_step_store_program,
+    nano_step_visit_program, nano_wide_tiles_program, nucleus_sampling_program,
     nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
     nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
     phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
@@ -2753,6 +2763,69 @@ pub(super) fn build_nano_int8_iq2xxs_up(emitter: Emitter) -> Result<NativeModule
 pub(super) fn build_nano_int8_iq1s(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_int8_iq1s_spec())
 }
+pub(super) fn build_nano_int16_quantize(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_quantize_spec())
+}
+pub(super) fn build_nano_int16_q8(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q8_spec())
+}
+pub(super) fn build_nano_int16_q8_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q8_up_spec())
+}
+pub(super) fn build_nano_int16_mxfp4(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_mxfp4_spec())
+}
+pub(super) fn build_nano_int16_mxfp4_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_mxfp4_up_spec())
+}
+pub(super) fn build_nano_int16_q6k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q6k_spec())
+}
+pub(super) fn build_nano_int16_q6k_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q6k_up_spec())
+}
+pub(super) fn build_nano_int16_iq3s(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq3s_spec())
+}
+pub(super) fn build_nano_int16_iq3xxs(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq3xxs_spec())
+}
+pub(super) fn build_nano_int16_q5k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q5k_spec())
+}
+pub(super) fn build_nano_int16_q5k_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q5k_up_spec())
+}
+pub(super) fn build_nano_int16_q4k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q4k_spec())
+}
+pub(super) fn build_nano_int16_q4k_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_q4k_up_spec())
+}
+pub(super) fn build_nano_int16_iq4xs(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq4xs_spec())
+}
+pub(super) fn build_nano_int16_iq4xs_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq4xs_up_spec())
+}
+pub(super) fn build_nano_int16_iq2s(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq2s_spec())
+}
+pub(super) fn build_nano_int16_iq2xs(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq2xs_spec())
+}
+pub(super) fn build_nano_int16_iq2xs_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq2xs_up_spec())
+}
+pub(super) fn build_nano_int16_iq2xxs(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq2xxs_spec())
+}
+pub(super) fn build_nano_int16_iq2xxs_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq2xxs_up_spec())
+}
+pub(super) fn build_nano_int16_iq1s(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_iq1s_spec())
+}
 pub(super) fn build_nano_rows_visit(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_visit_spec())
 }
@@ -2765,20 +2838,47 @@ pub(super) fn build_nano_rows_mix(emitter: Emitter) -> Result<NativeModule, Emit
 pub(super) fn build_nano_rows_fold(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_fold_spec())
 }
-pub(super) fn build_nano_lone_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_lone_route_spec())
+pub(super) fn build_nano_step_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_route_spec())
 }
-pub(super) fn build_nano_lone_rates(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_lone_rates_spec())
+pub(super) fn build_nano_step_rates(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_rates_spec())
 }
-pub(super) fn build_nano_lone_store(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_lone_store_spec())
+pub(super) fn build_nano_step_store(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_store_spec())
 }
-pub(super) fn build_nano_lone_visit(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_lone_visit_spec())
+pub(super) fn build_nano_step_visit(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_visit_spec())
 }
-pub(super) fn build_nano_lone_combine(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_lone_combine_spec())
+pub(super) fn build_nano_step_combine(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_combine_spec())
+}
+pub(super) fn build_nano_step_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_mix_spec())
+}
+pub(super) fn build_nano_step_delta(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_delta_spec())
+}
+pub(super) fn build_nano_step_norm(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_norm_spec())
+}
+pub(super) fn build_nano_step_order(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_order_spec())
+}
+pub(super) fn build_nano_step_gather(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_gather_spec())
+}
+pub(super) fn build_nano_step_embed_q8(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_embed_q8_spec())
+}
+pub(super) fn build_nano_step_embed_q4k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_embed_q4k_spec())
+}
+pub(super) fn build_nano_step_embed_q5k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_embed_q5k_spec())
+}
+pub(super) fn build_nano_step_embed_q6k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_step_embed_q6k_spec())
 }
 pub(super) fn build_nano_sparse_norm(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_norm_spec())
@@ -7042,11 +7142,11 @@ fn nano_delta_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanogdp1");
     source_bytes[16..18].copy_from_slice(&256_u16.to_le_bytes());
-    source_bytes[18..20].copy_from_slice(&40_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&48_u16.to_le_bytes());
     ModuleSpec {
         instruction_set_version: "gfx1201-nano-delta-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 40,
+        kernarg_bytes: 48,
         compute_pgm_rsrc1: 0xe00c_000f,
         source_bytes,
         program: nano_delta_program().to_vec(),
@@ -7166,28 +7266,28 @@ fn nano_int8_quantize_spec() -> ModuleSpec {
 }
 fn nano_int8_q8_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001c,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_int8_q8_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-int8-q8-v1", b"gfx1201-nanoi8q8")
     }
 }
 fn nano_int8_q8_up_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001c,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_int8_q8_up_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-int8-q8-up-v1", b"gfx1201-nanoi8qu")
     }
 }
 fn nano_int8_mxfp4_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001c,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_int8_mxfp4_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-int8-mxfp4-v1", b"gfx1201-nanoi8mx")
     }
 }
 fn nano_int8_mxfp4_up_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001c,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_int8_mxfp4_up_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-int8-mxfp4-up-v1", b"gfx1201-nanoi8mu")
     }
@@ -7304,6 +7404,153 @@ fn nano_int8_iq1s_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-int8-iq1s-v1", b"gfx1201-nanoi81s")
     }
 }
+fn nano_int16_quantize_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: nano_int16_quantize_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-quantize-v1", b"gfx1201-nanoijqz")
+    }
+}
+fn nano_int16_q8_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q8_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q8-v1", b"gfx1201-nanoijq8")
+    }
+}
+fn nano_int16_q8_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q8_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q8-up-v1", b"gfx1201-nanoijqu")
+    }
+}
+fn nano_int16_mxfp4_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_mxfp4_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-mxfp4-v1", b"gfx1201-nanoijmx")
+    }
+}
+fn nano_int16_mxfp4_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_mxfp4_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-mxfp4-up-v1", b"gfx1201-nanoijmu")
+    }
+}
+fn nano_int16_q6k_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q6k_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q6k-v1", b"gfx1201-nanoij6k")
+    }
+}
+fn nano_int16_q6k_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q6k_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q6k-up-v1", b"gfx1201-nanoij6u")
+    }
+}
+fn nano_int16_iq3s_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq3s_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq3s-v1", b"gfx1201-nanoij3s")
+    }
+}
+fn nano_int16_iq3xxs_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq3xxs_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq3xxs-v1", b"gfx1201-nanoij3x")
+    }
+}
+fn nano_int16_q5k_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q5k_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q5k-v1", b"gfx1201-nanoij5k")
+    }
+}
+fn nano_int16_q5k_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q5k_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q5k-up-v1", b"gfx1201-nanoij5u")
+    }
+}
+fn nano_int16_q4k_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q4k_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q4k-v1", b"gfx1201-nanoij4k")
+    }
+}
+fn nano_int16_q4k_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_q4k_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-q4k-up-v1", b"gfx1201-nanoij4u")
+    }
+}
+fn nano_int16_iq4xs_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq4xs_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq4xs-v1", b"gfx1201-nanoij4x")
+    }
+}
+fn nano_int16_iq4xs_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq4xs_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq4xs-up-v1", b"gfx1201-nanoijxu")
+    }
+}
+fn nano_int16_iq2s_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq2s_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq2s-v1", b"gfx1201-nanoij2s")
+    }
+}
+fn nano_int16_iq2xs_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq2xs_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq2xs-v1", b"gfx1201-nanoij2x")
+    }
+}
+fn nano_int16_iq2xs_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq2xs_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq2xs-up-v1", b"gfx1201-nanoijzu")
+    }
+}
+fn nano_int16_iq2xxs_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq2xxs_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq2xxs-v1", b"gfx1201-nanoij2y")
+    }
+}
+fn nano_int16_iq2xxs_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq2xxs_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq2xxs-up-v1", b"gfx1201-nanoijyu")
+    }
+}
+fn nano_int16_iq1s_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: nano_int16_iq1s_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-iq1s-v1", b"gfx1201-nanoij1s")
+    }
+}
 fn nano_rows_visit_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001d,
@@ -7333,39 +7580,106 @@ fn nano_rows_fold_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-rows-fold-v1", b"gfx1201-nanorwfo")
     }
 }
-fn nano_lone_route_spec() -> ModuleSpec {
+fn nano_step_route_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0010,
-        program: nano_lone_route_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-lone-route-v1", b"gfx1201-nanolnro")
+        program: nano_step_route_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-route-v1", b"gfx1201-nanostro")
     }
 }
-fn nano_lone_rates_spec() -> ModuleSpec {
+fn nano_step_rates_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0010,
-        program: nano_lone_rates_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-lone-rates-v1", b"gfx1201-nanolnra")
+        program: nano_step_rates_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-rates-v1", b"gfx1201-nanostra")
     }
 }
-fn nano_lone_store_spec() -> ModuleSpec {
+fn nano_step_store_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001a,
-        program: nano_lone_store_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-lone-store-v1", b"gfx1201-nanolnst")
+        program: nano_step_store_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-store-v1", b"gfx1201-nanostst")
     }
 }
-fn nano_lone_visit_spec() -> ModuleSpec {
+fn nano_step_visit_spec() -> ModuleSpec {
     ModuleSpec {
+        kernarg_bytes: 112,
         compute_pgm_rsrc1: 0xe00f_0015,
-        program: nano_lone_visit_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-lone-visit-v1", b"gfx1201-nanolnvi")
+        program: nano_step_visit_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-visit-v1", b"gfx1201-nanostvi")
     }
 }
-fn nano_lone_combine_spec() -> ModuleSpec {
+fn nano_step_combine_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0011,
-        program: nano_lone_combine_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-lone-combine-v1", b"gfx1201-nanolnco")
+        program: nano_step_combine_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-combine-v1", b"gfx1201-nanostco")
+    }
+}
+fn nano_step_mix_spec() -> ModuleSpec {
+    ModuleSpec {
+        // Subnormals are flushed, as the prompt's program does.
+        compute_pgm_rsrc1: 0xe00c_0005,
+        program: nano_step_mix_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-mix-v1", b"gfx1201-nanostmi")
+    }
+}
+fn nano_step_delta_spec() -> ModuleSpec {
+    ModuleSpec {
+        // Subnormals are flushed, as the prompt's program does.
+        compute_pgm_rsrc1: 0xe00c_0007,
+        program: nano_step_delta_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-delta-v1", b"gfx1201-nanostde")
+    }
+}
+fn nano_step_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        // The gate flushes subnormals and the norm keeps them: the program sets the mode of each.
+        compute_pgm_rsrc1: 0xe00f_0003,
+        program: nano_step_norm_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-norm-v1", b"gfx1201-nanostno")
+    }
+}
+fn nano_step_order_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0000,
+        program: nano_step_order_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-order-v1", b"gfx1201-nanostor")
+    }
+}
+fn nano_step_gather_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0009,
+        program: nano_step_gather_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-gather-v1", b"gfx1201-nanostga")
+    }
+}
+fn nano_step_embed_q8_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0000,
+        program: nano_step_embed_q8_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-embed-q8-v1", b"gfx1201-nanoste8")
+    }
+}
+fn nano_step_embed_q4k_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0002,
+        program: nano_step_embed_q4k_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-embed-q4k-v1", b"gfx1201-nanoste4")
+    }
+}
+fn nano_step_embed_q5k_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0002,
+        program: nano_step_embed_q5k_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-embed-q5k-v1", b"gfx1201-nanoste5")
+    }
+}
+fn nano_step_embed_q6k_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0001,
+        program: nano_step_embed_q6k_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-step-embed-q6k-v1", b"gfx1201-nanoste6")
     }
 }
 fn nano_sparse_norm_spec() -> ModuleSpec {
@@ -9192,15 +9506,45 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-int8-iq2xxs-v1" => Ok(nano_int8_iq2xxs_spec()),
         "gfx1201-nano-int8-iq2xxs-up-v1" => Ok(nano_int8_iq2xxs_up_spec()),
         "gfx1201-nano-int8-iq1s-v1" => Ok(nano_int8_iq1s_spec()),
+        "gfx1201-nano-int16-quantize-v1" => Ok(nano_int16_quantize_spec()),
+        "gfx1201-nano-int16-q8-v1" => Ok(nano_int16_q8_spec()),
+        "gfx1201-nano-int16-q8-up-v1" => Ok(nano_int16_q8_up_spec()),
+        "gfx1201-nano-int16-mxfp4-v1" => Ok(nano_int16_mxfp4_spec()),
+        "gfx1201-nano-int16-mxfp4-up-v1" => Ok(nano_int16_mxfp4_up_spec()),
+        "gfx1201-nano-int16-q6k-v1" => Ok(nano_int16_q6k_spec()),
+        "gfx1201-nano-int16-q6k-up-v1" => Ok(nano_int16_q6k_up_spec()),
+        "gfx1201-nano-int16-iq3s-v1" => Ok(nano_int16_iq3s_spec()),
+        "gfx1201-nano-int16-iq3xxs-v1" => Ok(nano_int16_iq3xxs_spec()),
+        "gfx1201-nano-int16-q5k-v1" => Ok(nano_int16_q5k_spec()),
+        "gfx1201-nano-int16-q5k-up-v1" => Ok(nano_int16_q5k_up_spec()),
+        "gfx1201-nano-int16-q4k-v1" => Ok(nano_int16_q4k_spec()),
+        "gfx1201-nano-int16-q4k-up-v1" => Ok(nano_int16_q4k_up_spec()),
+        "gfx1201-nano-int16-iq4xs-v1" => Ok(nano_int16_iq4xs_spec()),
+        "gfx1201-nano-int16-iq4xs-up-v1" => Ok(nano_int16_iq4xs_up_spec()),
+        "gfx1201-nano-int16-iq2s-v1" => Ok(nano_int16_iq2s_spec()),
+        "gfx1201-nano-int16-iq2xs-v1" => Ok(nano_int16_iq2xs_spec()),
+        "gfx1201-nano-int16-iq2xs-up-v1" => Ok(nano_int16_iq2xs_up_spec()),
+        "gfx1201-nano-int16-iq2xxs-v1" => Ok(nano_int16_iq2xxs_spec()),
+        "gfx1201-nano-int16-iq2xxs-up-v1" => Ok(nano_int16_iq2xxs_up_spec()),
+        "gfx1201-nano-int16-iq1s-v1" => Ok(nano_int16_iq1s_spec()),
         "gfx1201-nano-rows-visit-v1" => Ok(nano_rows_visit_spec()),
         "gfx1201-nano-rows-combine-v1" => Ok(nano_rows_combine_spec()),
         "gfx1201-nano-rows-mix-v1" => Ok(nano_rows_mix_spec()),
         "gfx1201-nano-rows-fold-v1" => Ok(nano_rows_fold_spec()),
-        "gfx1201-nano-lone-route-v1" => Ok(nano_lone_route_spec()),
-        "gfx1201-nano-lone-rates-v1" => Ok(nano_lone_rates_spec()),
-        "gfx1201-nano-lone-store-v1" => Ok(nano_lone_store_spec()),
-        "gfx1201-nano-lone-visit-v1" => Ok(nano_lone_visit_spec()),
-        "gfx1201-nano-lone-combine-v1" => Ok(nano_lone_combine_spec()),
+        "gfx1201-nano-step-route-v1" => Ok(nano_step_route_spec()),
+        "gfx1201-nano-step-rates-v1" => Ok(nano_step_rates_spec()),
+        "gfx1201-nano-step-store-v1" => Ok(nano_step_store_spec()),
+        "gfx1201-nano-step-visit-v1" => Ok(nano_step_visit_spec()),
+        "gfx1201-nano-step-combine-v1" => Ok(nano_step_combine_spec()),
+        "gfx1201-nano-step-mix-v1" => Ok(nano_step_mix_spec()),
+        "gfx1201-nano-step-delta-v1" => Ok(nano_step_delta_spec()),
+        "gfx1201-nano-step-norm-v1" => Ok(nano_step_norm_spec()),
+        "gfx1201-nano-step-order-v1" => Ok(nano_step_order_spec()),
+        "gfx1201-nano-step-gather-v1" => Ok(nano_step_gather_spec()),
+        "gfx1201-nano-step-embed-q8-v1" => Ok(nano_step_embed_q8_spec()),
+        "gfx1201-nano-step-embed-q4k-v1" => Ok(nano_step_embed_q4k_spec()),
+        "gfx1201-nano-step-embed-q5k-v1" => Ok(nano_step_embed_q5k_spec()),
+        "gfx1201-nano-step-embed-q6k-v1" => Ok(nano_step_embed_q6k_spec()),
         "gfx1201-nano-sparse-norm-v1" => Ok(nano_sparse_norm_spec()),
         "gfx1201-nano-sparse-turn-v1" => Ok(nano_sparse_turn_spec()),
         "gfx1201-nano-sparse-scores-v1" => Ok(nano_sparse_scores_spec()),

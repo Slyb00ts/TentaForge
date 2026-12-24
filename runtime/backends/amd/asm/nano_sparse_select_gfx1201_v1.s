@@ -6,6 +6,7 @@
 
         .text
         s_load_dwordx16 s[4:19], s[0:1], 0x0
+        s_load_dwordx4 s[48:51], s[0:1], 0x40
         v_and_b32 v0, 0x3ff, v0
         v_lshrrev_b32 v1, 5, v0
         v_readfirstlane_b32 s29, v1
@@ -23,6 +24,12 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_load_dword s23, s[6:7], s30
+        s_mul_i32 s31, ttmp9, s50
+        s_add_u32 s48, s48, s31
+        s_addc_u32 s49, s49, 0
+        s_load_dwordx2 s[52:53], s[48:49], 0x8
+        s_and_b32 s54, s19, 0xffff
+        s_lshr_b32 s55, s19, 16
         s_mul_i32 s31, ttmp9, s18
         s_lshl_b32 s31, s31, 2
         s_add_u32 s4, s4, s31
@@ -1932,8 +1939,10 @@
 .Lcount_done:
         s_cmp_eq_u32 s36, 0
         s_cbranch_scc1 .Lsound
+        s_cmp_le_u32 s23, 2048
+        s_cbranch_scc1 .Lsound
         s_mov_b32 exec_lo, 1
-        v_mov_b32 v4, 0
+        v_mov_b32 v4, s30
         global_store_dword v4, v6, s[16:17]
         s_mov_b32 exec_lo, -1
 .Lsound:
@@ -2011,23 +2020,28 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_cmpx_gt_u32 s23, v2
+        s_lshl_b32 s47, s22, 4
+        s_load_dwordx4 s[56:59], s[52:53], s47
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
         v_xor_b32 v4, 0xffffff, v2
         v_cmp_eq_u32 s47, s26, v8
         v_cmp_le_u32 vcc_lo, s27, v4
         s_and_b32 s47, s47, vcc_lo
         v_cmp_lt_u32 vcc_lo, s26, v8
         s_or_b32 s46, s47, vcc_lo
-        v_lshrrev_b32 v4, 5, v2
-        v_lshlrev_b32 v4, 4, v4
-        v_and_b32 v5, 15, v2
-        v_or_b32 v4, v4, v5
+        v_and_b32 v7, 15, v2
+        s_mul_i32 s60, s56, s54
+        s_mul_i32 s61, s56, s55
         s_and_b32 exec_lo, s46, 0xffff
+        v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[8:9]
         s_bcnt1_i32_b32 s47, exec_lo
         s_add_u32 s34, s34, s47
         s_and_b32 exec_lo, s46, 0xffff0000
+        v_add_nc_u32 v4, s61, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s35
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[10:11]
@@ -2042,17 +2056,18 @@
         s_and_b32 s47, s47, vcc_lo
         v_cmp_lt_u32 vcc_lo, s26, v9
         s_or_b32 s46, s47, vcc_lo
-        v_lshrrev_b32 v4, 5, v2
-        v_lshlrev_b32 v4, 4, v4
-        v_and_b32 v5, 15, v2
-        v_or_b32 v4, v4, v5
+        v_and_b32 v7, 15, v2
+        s_mul_i32 s60, s57, s54
+        s_mul_i32 s61, s57, s55
         s_and_b32 exec_lo, s46, 0xffff
+        v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[8:9]
         s_bcnt1_i32_b32 s47, exec_lo
         s_add_u32 s34, s34, s47
         s_and_b32 exec_lo, s46, 0xffff0000
+        v_add_nc_u32 v4, s61, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s35
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[10:11]
@@ -2067,17 +2082,18 @@
         s_and_b32 s47, s47, vcc_lo
         v_cmp_lt_u32 vcc_lo, s26, v10
         s_or_b32 s46, s47, vcc_lo
-        v_lshrrev_b32 v4, 5, v2
-        v_lshlrev_b32 v4, 4, v4
-        v_and_b32 v5, 15, v2
-        v_or_b32 v4, v4, v5
+        v_and_b32 v7, 15, v2
+        s_mul_i32 s60, s58, s54
+        s_mul_i32 s61, s58, s55
         s_and_b32 exec_lo, s46, 0xffff
+        v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[8:9]
         s_bcnt1_i32_b32 s47, exec_lo
         s_add_u32 s34, s34, s47
         s_and_b32 exec_lo, s46, 0xffff0000
+        v_add_nc_u32 v4, s61, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s35
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[10:11]
@@ -2092,17 +2108,18 @@
         s_and_b32 s47, s47, vcc_lo
         v_cmp_lt_u32 vcc_lo, s26, v11
         s_or_b32 s46, s47, vcc_lo
-        v_lshrrev_b32 v4, 5, v2
-        v_lshlrev_b32 v4, 4, v4
-        v_and_b32 v5, 15, v2
-        v_or_b32 v4, v4, v5
+        v_and_b32 v7, 15, v2
+        s_mul_i32 s60, s59, s54
+        s_mul_i32 s61, s59, s55
         s_and_b32 exec_lo, s46, 0xffff
+        v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[8:9]
         s_bcnt1_i32_b32 s47, exec_lo
         s_add_u32 s34, s34, s47
         s_and_b32 exec_lo, s46, 0xffff0000
+        v_add_nc_u32 v4, s61, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s35
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[10:11]

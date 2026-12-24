@@ -6,9 +6,11 @@
 
         .text
         s_load_dwordx8 s[4:11], s[0:1], 0x0
-        s_load_dwordx4 s[12:15], s[0:1], 0x20
+        s_load_dwordx8 s[12:19], s[0:1], 0x20
         v_and_b32 v0, 31, v0
         s_wait_kmcnt 0x0
+        s_load_dwordx2 s[24:25], s[16:17], 0x8
+        s_mov_b32 s26, s18
         s_mul_hi_u32 s16, ttmp9, s15
         s_cmp_eq_u32 s14, 1
         s_cselect_b32 s16, ttmp9, s16
@@ -17,7 +19,10 @@
         s_lshl_b32 s17, s17, 1
         s_lshl_b32 s18, s16, 7
         v_or_b32 v1, s18, v0
-        v_lshlrev_b32 v2, 7, v1
+        v_lshlrev_b32 v2, 7, v0
+        s_lshl_b32 s19, s16, 4
+        s_wait_kmcnt 0x0
+        s_load_dwordx4 s[28:31], s[24:25], s19
         s_lshl_b32 s19, s17, 4
         s_add_u32 s20, s8, s19
         s_addc_u32 s21, s9, 0
@@ -27,38 +32,55 @@
         s_addc_u32 s21, s7, 0
         s_add_u32 s22, s20, 2048
         s_addc_u32 s23, s21, 0
-        global_load_dwordx4 v[64:67], v2, s[4:5] offset:0
-        global_load_dwordx4 v[68:71], v2, s[4:5] offset:16
-        global_load_dwordx4 v[72:75], v2, s[4:5] offset:32
-        global_load_dwordx4 v[76:79], v2, s[4:5] offset:48
-        global_load_dwordx4 v[80:83], v2, s[4:5] offset:64
-        global_load_dwordx4 v[84:87], v2, s[4:5] offset:80
-        global_load_dwordx4 v[88:91], v2, s[4:5] offset:96
-        global_load_dwordx4 v[92:95], v2, s[4:5] offset:112
-        global_load_dwordx4 v[96:99], v2, s[4:5] offset:4096
-        global_load_dwordx4 v[100:103], v2, s[4:5] offset:4112
-        global_load_dwordx4 v[104:107], v2, s[4:5] offset:4128
-        global_load_dwordx4 v[108:111], v2, s[4:5] offset:4144
-        global_load_dwordx4 v[112:115], v2, s[4:5] offset:4160
-        global_load_dwordx4 v[116:119], v2, s[4:5] offset:4176
-        global_load_dwordx4 v[120:123], v2, s[4:5] offset:4192
-        global_load_dwordx4 v[124:127], v2, s[4:5] offset:4208
-        global_load_dwordx4 v[128:131], v2, s[4:5] offset:8192
-        global_load_dwordx4 v[132:135], v2, s[4:5] offset:8208
-        global_load_dwordx4 v[136:139], v2, s[4:5] offset:8224
-        global_load_dwordx4 v[140:143], v2, s[4:5] offset:8240
-        global_load_dwordx4 v[144:147], v2, s[4:5] offset:8256
-        global_load_dwordx4 v[148:151], v2, s[4:5] offset:8272
-        global_load_dwordx4 v[152:155], v2, s[4:5] offset:8288
-        global_load_dwordx4 v[156:159], v2, s[4:5] offset:8304
-        global_load_dwordx4 v[160:163], v2, s[4:5] offset:12288
-        global_load_dwordx4 v[164:167], v2, s[4:5] offset:12304
-        global_load_dwordx4 v[168:171], v2, s[4:5] offset:12320
-        global_load_dwordx4 v[172:175], v2, s[4:5] offset:12336
-        global_load_dwordx4 v[176:179], v2, s[4:5] offset:12352
-        global_load_dwordx4 v[180:183], v2, s[4:5] offset:12368
-        global_load_dwordx4 v[184:187], v2, s[4:5] offset:12384
-        global_load_dwordx4 v[188:191], v2, s[4:5] offset:12400
+        s_wait_kmcnt 0x0
+        s_mul_i32 s96, s28, s26
+        s_mul_hi_u32 s97, s28, s26
+        s_add_u32 s96, s96, s4
+        s_addc_u32 s97, s97, s5
+        global_load_dwordx4 v[64:67], v2, s[96:97] offset:0
+        global_load_dwordx4 v[68:71], v2, s[96:97] offset:16
+        global_load_dwordx4 v[72:75], v2, s[96:97] offset:32
+        global_load_dwordx4 v[76:79], v2, s[96:97] offset:48
+        global_load_dwordx4 v[80:83], v2, s[96:97] offset:64
+        global_load_dwordx4 v[84:87], v2, s[96:97] offset:80
+        global_load_dwordx4 v[88:91], v2, s[96:97] offset:96
+        global_load_dwordx4 v[92:95], v2, s[96:97] offset:112
+        s_mul_i32 s98, s29, s26
+        s_mul_hi_u32 s99, s29, s26
+        s_add_u32 s98, s98, s4
+        s_addc_u32 s99, s99, s5
+        global_load_dwordx4 v[96:99], v2, s[98:99] offset:0
+        global_load_dwordx4 v[100:103], v2, s[98:99] offset:16
+        global_load_dwordx4 v[104:107], v2, s[98:99] offset:32
+        global_load_dwordx4 v[108:111], v2, s[98:99] offset:48
+        global_load_dwordx4 v[112:115], v2, s[98:99] offset:64
+        global_load_dwordx4 v[116:119], v2, s[98:99] offset:80
+        global_load_dwordx4 v[120:123], v2, s[98:99] offset:96
+        global_load_dwordx4 v[124:127], v2, s[98:99] offset:112
+        s_mul_i32 s100, s30, s26
+        s_mul_hi_u32 s101, s30, s26
+        s_add_u32 s100, s100, s4
+        s_addc_u32 s101, s101, s5
+        global_load_dwordx4 v[128:131], v2, s[100:101] offset:0
+        global_load_dwordx4 v[132:135], v2, s[100:101] offset:16
+        global_load_dwordx4 v[136:139], v2, s[100:101] offset:32
+        global_load_dwordx4 v[140:143], v2, s[100:101] offset:48
+        global_load_dwordx4 v[144:147], v2, s[100:101] offset:64
+        global_load_dwordx4 v[148:151], v2, s[100:101] offset:80
+        global_load_dwordx4 v[152:155], v2, s[100:101] offset:96
+        global_load_dwordx4 v[156:159], v2, s[100:101] offset:112
+        s_mul_i32 s102, s31, s26
+        s_mul_hi_u32 s103, s31, s26
+        s_add_u32 s102, s102, s4
+        s_addc_u32 s103, s103, s5
+        global_load_dwordx4 v[160:163], v2, s[102:103] offset:0
+        global_load_dwordx4 v[164:167], v2, s[102:103] offset:16
+        global_load_dwordx4 v[168:171], v2, s[102:103] offset:32
+        global_load_dwordx4 v[172:175], v2, s[102:103] offset:48
+        global_load_dwordx4 v[176:179], v2, s[102:103] offset:64
+        global_load_dwordx4 v[180:183], v2, s[102:103] offset:80
+        global_load_dwordx4 v[184:187], v2, s[102:103] offset:96
+        global_load_dwordx4 v[188:191], v2, s[102:103] offset:112
         v_mov_b32 v8, 0
         v_mov_b32 v9, 0
         v_mov_b32 v10, 0

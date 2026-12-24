@@ -43,11 +43,16 @@ use crate::asm::{LoadQueue, Source};
 
 /// Bytes of one block of a token tile: sixteen scales and 32 lanes of sixteen codes.
 pub const STEP_BYTES: usize = 64 + 512;
+/// The same with two bytes a code: the scales, the lanes of the upper bytes, then those of the lower ones.
+pub const WIDE_STEP_BYTES: usize = STEP_BYTES + 512;
 /// Blocks one wave of the quantizer answers.
 pub const QUANTIZE_BLOCKS: usize = 8;
 
 /// The scalar that holds the bits of `1.5 · 2^23`.
 const MAGIC_SGPR: &str = "s60";
+/// Of a wide product: what an upper byte counts, and the bits of `1.5 · 2^23 + 128`.
+const UPPER_SGPR: &str = "s58";
+const ROUND_SGPR: &str = "s59";
 
 /// What a product reads and what it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +60,18 @@ pub(crate) struct Shape {
     pub weights: NanoStored,
     /// Whether it stores the activation of every sum as token tiles, or the sums as FP32 rows.
     pub activated: bool,
+    /// Whether a code of a token has two bytes.
+    pub wide: bool,
+}
+
+/// Bytes of a block of a token tile.
+const fn step_bytes(wide: bool) -> usize {
+    if wide { WIDE_STEP_BYTES } else { STEP_BYTES }
+}
+
+/// The bits of the largest code as a float: 127, or `127 · 257`.
+const fn largest_code(wide: bool) -> &'static str {
+    if wide { "0x46fefe00" } else { "0x42fe0000" }
 }
 
 /// **The quantizer.** Arguments: `0x00` FP32 rows, `0x08` token tiles, `0x10` a list of source rows or zero, `0x18`
@@ -62,17 +79,27 @@ pub(crate) struct Shape {
 /// bytes from one source row to the next. Slot `i` is source row `list[i]`, or `i`
 /// without a list. A slot past the last one, and one that names row `2^32 - 1`, holds zeros. A tile whose slots name row
 /// `2^32 - 2` is not written: a list may be shorter than the packet that was made for it.
-pub fn quantize() -> String {
+pub fn quantize(wide: bool) -> String {
+    let (file, codes) = if wide {
+        ("nano_int16_quantize_gfx1201_v1.s", "Q16B32")
+    } else {
+        ("nano_int8_quantize_gfx1201_v1.s", "Q8B32")
+    };
     let mut out = Source::new(
-        "nano_int8_quantize_gfx1201_v1.s",
-        "Q8B32 token tiles of sixteen rows from FP32 rows, eight blocks a wave.",
+        file,
+        &format!("{codes} token tiles of sixteen rows from FP32 rows, eight blocks a wave."),
     );
+    // a wide code is rounded 128 higher: its second byte is then the upper one, and its first the lower one plus 128
+    let round = if wide { "0x4b400080" } else { "0x4b400000" };
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
-s_load_dwordx4 s[12:15], s[0:1], 0x20
-s_mov_b32 s60, 0x4b400000
-s_mov_b32 s76, 0x76543210
+s_load_dwordx4 s[12:15], s[0:1], 0x20",
+    );
+    out.line(&format!("s_mov_b32 s60, {round}"));
+    ops(
+        &mut out,
+        "s_mov_b32 s76, 0x76543210
 s_mov_b32 s77, 0xfedcba98
 v_and_b32 v0, 31, v0
 s_waitcnt lgkmcnt(0)
@@ -105,9 +132,11 @@ s_and_b32 s20, s20, vcc_lo",
     );
     out.label(".Lplain");
     out.comment("v4 and v5 the lane's two runs of eight values, v6 its codes, v7 its scale");
+    let step = step_bytes(wide);
     ops(
         &mut out,
-        "v_cndmask_b32_e64 v2, 0, v2, s20
+        &format!(
+            "v_cndmask_b32_e64 v2, 0, v2, s20
 v_mul_lo_u32 v2, v2, s14
 s_lshl_b32 s18, s17, 10
 v_add_nc_u32 v2, s18, v2
@@ -116,14 +145,16 @@ v_add_nc_u32 v5, 64, v4
 s_mul_i32 s18, s16, s10
 s_lshl_b32 s19, s17, 3
 s_add_u32 s18, s18, s19
-s_mul_hi_u32 s19, s18, 576
-s_mul_i32 s18, s18, 576
+s_mul_hi_u32 s19, s18, {step}
+s_mul_i32 s18, s18, {step}
 s_add_u32 s6, s6, s18
 s_addc_u32 s7, s7, s19
 v_lshlrev_b32 v6, 4, v0
 v_lshlrev_b32 v7, 2, v0
-v_mov_b32 v60, 0x42fe0000
+v_mov_b32 v60, {}
 v_mov_b32 v61, 0",
+            largest_code(wide)
+        ),
     );
     for block in 0..QUANTIZE_BLOCKS {
         for (run, address) in [(0, 4), (1, 5)] {
@@ -186,6 +217,20 @@ v_mov_b32 v17, v16",
             ));
         }
         for quad in 0..4 {
+            if !wide {
+                break;
+            }
+            let (q, upper) = (x + 4 * quad, 24 + quad);
+            out.line(&format!("v_perm_b32 v28, v{}, v{q}, 0x0c0c0501", q + 1));
+            out.line(&format!(
+                "v_perm_b32 v29, v{}, v{}, 0x05010c0c",
+                q + 3,
+                q + 2
+            ));
+            out.line(&format!("v_or_b32 v{upper}, v28, v29"));
+            out.line(&format!("v_cndmask_b32 v{upper}, v{upper}, v61, vcc_lo"));
+        }
+        for quad in 0..4 {
             let q = x + 4 * quad;
             out.line(&format!("v_perm_b32 v{q}, v{}, v{q}, 0x0c0c0400", q + 1));
             out.line(&format!(
@@ -195,12 +240,21 @@ v_mov_b32 v17, v16",
                 q + 2
             ));
             out.line(&format!("v_or_b32 v{}, v{q}, v{}", 20 + quad, q + 2));
+            if wide {
+                out.line(&format!("v_xor_b32 v{0}, 0x80808080, v{0}", 20 + quad));
+            }
             out.line(&format!("v_cndmask_b32 v{0}, v{0}, v61, vcc_lo", 20 + quad));
         }
-        let at = STEP_BYTES * block;
+        let at = step * block;
+        if wide {
+            out.line(&format!(
+                "global_store_dwordx4 v6, v[24:27], s[6:7] offset:{}",
+                at + 64
+            ));
+        }
         out.line(&format!(
             "global_store_dwordx4 v6, v[20:23], s[6:7] offset:{}",
-            at + 64
+            at + step - 512
         ));
         out.line("s_mov_b32 exec_lo, 0xffff");
         out.line(&format!("global_store_dword v7, v10, s[6:7] offset:{at}"));
@@ -210,6 +264,157 @@ v_mov_b32 v17, v16",
     out.line("s_endpgm");
     out.finish()
 }
+
+/// **A row's columns as the `Q16B32` codes of its place in a token tile, in the program that made them**, bit for bit what
+/// [`quantize`] makes of the row. A wave has whole blocks of 32 columns, each lane 2, 4 or 8 that lie together, in the
+/// order of the lanes.
+#[derive(Clone, Copy)]
+pub(super) struct CodedColumns {
+    /// The first of a lane's values. They are used up.
+    pub values: u32,
+    /// The values of a lane.
+    pub count: u32,
+    /// Fourteen registers. The last two hold the places of a lane's codes and of its block's scale.
+    pub scratch: u32,
+    /// Two scalars.
+    pub scalars: [u32; 2],
+}
+
+impl CodedColumns {
+    const SCALE: u32 = 0;
+    const UPPER: u32 = 8;
+    const LOWER: u32 = 10;
+    const PLACE: u32 = 12;
+
+    /// The lane's places behind the address of its wave's first block in the tile of its row. `v[first]` is the lane's first
+    /// column behind that block, `s[row]` the row.
+    pub(super) fn placed(&self, out: &mut Source, first: u32, row: &str) {
+        let (codes, scale) = (self.scratch + Self::PLACE, self.scratch + Self::PLACE + 1);
+        let (at, [token, bytes]) = (self.scratch, self.scalars);
+        ops(
+            out,
+            &format!(
+                "s_and_b32 s{token}, {row}, 15
+v_lshrrev_b32 v{at}, 5, v{first}
+v_mul_u32_u24 v{scale}, {WIDE_STEP_BYTES}, v{at}
+v_and_b32 v{at}, 7, v{first}
+v_add_nc_u32 v{codes}, v{scale}, v{at}
+v_bfe_u32 v{at}, v{first}, 4, 1
+v_lshl_add_u32 v{codes}, v{at}, 3, v{codes}
+v_bfe_u32 v{at}, v{first}, 3, 1
+v_lshl_add_u32 v{codes}, v{at}, 8, v{codes}
+s_lshl_b32 s{bytes}, s{token}, 4
+v_add_nc_u32 v{codes}, s{bytes}, v{codes}
+s_lshl_b32 s{bytes}, s{token}, 2
+v_add_nc_u32 v{scale}, s{bytes}, v{scale}"
+            ),
+        );
+    }
+
+    /// Makes the codes.
+    pub(super) fn code(&self, out: &mut Source) {
+        let x = self.values;
+        let at = |i: u32| self.scratch + i;
+        let (scale, back, largest, most) = (at(Self::SCALE), at(1), at(2), at(3));
+        let division = [4, 5, 6, 7, 8].map(at);
+        let [unfit, small] = self.scalars;
+        out.line(&format!("v_maximum_f32 v{largest}, |v{x}|, |v{}|", x + 1));
+        for i in (2..self.count).step_by(2) {
+            out.line(&format!(
+                "v_maximum3_f32 v{largest}, v{largest}, |v{}|, |v{}|",
+                x + i,
+                x + i + 1
+            ));
+        }
+        let mut step = INT16_LANES / self.count;
+        while step > 1 {
+            step /= 2;
+            out.line(&format!(
+                "v_maximum_f32_e64_dpp v{largest}, v{largest}, v{largest} row_xmask:{step} row_mask:0xf bank_mask:0xf"
+            ));
+        }
+        out.line(&format!("v_mov_b32 v{most}, {}", largest_code(true)));
+        divide_f32(out, scale, largest, most, division);
+        divide_f32(out, back, most, largest, division);
+        ops(
+            out,
+            &format!(
+                "v_cmp_class_f32 s{unfit}, v{largest}, 0x203
+v_cmp_gt_f32 s{small}, 0x0d800000, v{largest}
+s_or_b32 vcc_lo, s{unfit}, s{small}
+v_cndmask_b32_e64 v{scale}, v{scale}, 0, s{small}
+v_cndmask_b32_e64 v{scale}, v{scale}, 0x7fc00000, s{unfit}"
+            ),
+        );
+        for v in x..x + self.count {
+            out.line(&format!("v_mul_f32 v{v}, v{v}, v{back}"));
+        }
+        // rounded 128 higher, as the quantizer does
+        for v in x..x + self.count {
+            out.line(&format!("v_add_f32 v{v}, 0x4b400080, v{v}"));
+        }
+        for word in 0..self.count.div_ceil(4) {
+            let v = x + 4 * word;
+            for (to, low, high) in [
+                (Self::UPPER, "0x0c0c0501", "0x05010c0c"),
+                (Self::LOWER, "0x0c0c0400", "0x04000c0c"),
+            ] {
+                let to = at(to + word);
+                out.line(&format!("v_perm_b32 v{to}, v{}, v{v}, {low}", v + 1));
+                if self.count > 2 {
+                    let half = at(4);
+                    out.line(&format!(
+                        "v_perm_b32 v{half}, v{}, v{}, {high}",
+                        v + 3,
+                        v + 2
+                    ));
+                    out.line(&format!("v_or_b32 v{to}, v{to}, v{half}"));
+                }
+            }
+            let lower = at(Self::LOWER + word);
+            out.line(&format!("v_xor_b32 v{lower}, 0x80808080, v{lower}"));
+        }
+        out.line(&format!("v_mov_b32 v{most}, 0"));
+        for word in 0..self.count.div_ceil(4) {
+            for to in [Self::UPPER, Self::LOWER].map(|to| at(to + word)) {
+                out.line(&format!("v_cndmask_b32 v{to}, v{to}, v{most}, vcc_lo"));
+            }
+        }
+    }
+
+    /// Stores them behind `s[base]`, the wave's first block in the tile of the row.
+    pub(super) fn stored(&self, out: &mut Source, base: u32) {
+        let at = |i: u32| self.scratch + i;
+        let base = format!("s[{base}:{}]", base + 1);
+        for (run, first) in [Self::UPPER, Self::LOWER].map(at).into_iter().enumerate() {
+            let (store, of) = match self.count {
+                2 => ("short", format!("v{first}")),
+                4 => ("dword", format!("v{first}")),
+                _ => ("dwordx2", format!("v[{first}:{}]", first + 1)),
+            };
+            out.line(&format!(
+                "global_store_{store} v{}, {of}, {base} offset:{}",
+                at(Self::PLACE),
+                64 + 512 * run
+            ));
+        }
+        let first = match self.count {
+            2 => "0x00010001",
+            4 => "0x01010101",
+            _ => "0x11111111",
+        };
+        out.line(&format!("s_mov_b32 exec_lo, {first}"));
+        out.line(&format!(
+            "global_store_dword v{}, v{}, {base}",
+            at(Self::PLACE + 1),
+            at(Self::SCALE)
+        ));
+        out.line("s_mov_b32 exec_lo, -1");
+    }
+}
+
+/// Columns under one scale, which are its lanes where a lane has one.
+const INT16_LANES: u32 = 32;
 
 /// Registers of a product's wave.
 pub(super) const LANE: u32 = 0;
@@ -223,6 +428,8 @@ pub(super) const GROUPS: [u32; 2] = [5, 6];
 const START: u32 = 8;
 const SUMS: u32 = 16;
 pub(super) const DOTS: u32 = 80;
+/// Sixteen registers of sums that a wide product, which takes half the token tiles, has none in.
+const SPARE: u32 = 32;
 pub(super) const RING: u32 = 96;
 
 /// The first register of the sums of row tile `rt` and token tile `tt`.
@@ -233,16 +440,31 @@ const fn sums(rt: u32, tt: u32) -> u32 {
 pub(super) struct BlockWalk {
     pub(super) weights: NanoStored,
     tiles: u32,
+    wide: bool,
+    /// Whether the loop passes over the token tiles a record has not.
+    passes_over: bool,
     pub(super) queue: LoadQueue,
 }
 
 impl BlockWalk {
-    /// A token tile's scales, then its codes.
+    /// Registers of one block of a token tile: its scales, then its codes, the upper bytes first.
+    const fn token_words(&self) -> u32 {
+        if self.wide { 16 } else { 12 }
+    }
     fn tokens(&self, set: usize, tt: u32) -> u32 {
-        self.weights.tokens() + (set as u32 * 4 + tt) * 12
+        self.weights.tokens() + (set as u32 * self.tiles + tt) * self.token_words()
+    }
+    /// The blocks of token codes a wave holds, the one at hand among them. Loads land in the order they were issued, so a
+    /// wait for a block of tokens waits for every weight asked for before it: with two of them the weights are never more
+    /// than a block and a half ahead. Four fit where the record has few tiles.
+    fn sets(&self) -> usize {
+        let loads = 4 * self.tiles * (3 + u32::from(self.wide));
+        let fits = self.weights.tokens() + 4 * self.tiles * self.token_words() <= 256;
+        if fits && loads <= 24 { 4 } else { 2 }
     }
     fn issue_tokens(&mut self, out: &mut Source, set: usize, block: usize) {
-        let at = block * STEP_BYTES;
+        let at = block * step_bytes(self.wide);
+        let halves = 1 + u32::from(self.wide);
         for tt in 0..self.tiles {
             let x = self.tokens(set, tt);
             let base = 32 + 2 * tt;
@@ -255,15 +477,17 @@ impl BlockWalk {
                     at + 16 * half as usize
                 ));
             }
-            out.line(&format!(
-                "global_load_dwordx4 v[{}:{}], v{AT_TOKENS}, {base} offset:{}",
-                x + 8,
-                x + 11,
-                at + 64
-            ));
+            for half in 0..halves {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{AT_TOKENS}, {base} offset:{}",
+                    x + 8 + 4 * half,
+                    x + 11 + 4 * half,
+                    at + 64 + 512 * half as usize
+                ));
+            }
         }
         self.queue
-            .issue(&format!("x{set}"), 3 * self.tiles as usize);
+            .issue(&format!("x{set}"), ((2 + halves) * self.tiles) as usize);
     }
 
     fn multiply(&self, out: &mut Source, block: usize, set: usize) {
@@ -283,7 +507,7 @@ impl BlockWalk {
         for rt in 0..2 {
             let (codes, scale) = self.decode(out, slot, rt, at as u32);
             for tt in 0..self.tiles {
-                if self.weights.passes_over() && matches!(tt, 1 | 2) {
+                if self.passes_over && matches!(tt, 1 | 2) {
                     let branch = ["scc0", "vccz"][tt as usize - 1];
                     out.line(&format!("s_cbranch_{branch} .Lpast{block}x{rt}"));
                 }
@@ -292,32 +516,54 @@ impl BlockWalk {
                 // a group of sixteen columns has a scale of its own, so each step leaves its own dots
                 let grouped = self.weights.grouped();
                 let above_minimum = self.weights.above_minimum();
+                let halves = 1 + u32::from(self.wide);
                 if above_minimum && rt == 0 {
-                    self.count(out, tt, x + 8);
+                    for half in 0..halves {
+                        self.count(out, tt * halves + half, x + 8 + 4 * half);
+                    }
+                    if self.wide {
+                        out.line(&format!(
+                            "v_fmac_f32 v{}, {UPPER_SGPR}, v{}",
+                            self.counted(2 * tt + 1),
+                            self.counted(2 * tt)
+                        ));
+                    }
                 }
-                let last = if grouped { DOTS } else { DOTS + 8 * (tt % 2) };
-                let steps = if grouped {
-                    [(0, DOTS, START), (2, DOTS + 8, START)]
-                } else {
-                    [(0, last, START), (2, last, last)]
+                // the dots of an upper and a lower byte, or of the one byte
+                let places = match (self.wide, grouped, tt % 2) {
+                    (true, true, _) | (true, false, 0) => [DOTS, SPARE],
+                    (true, false, _) => [DOTS + 8, SPARE + 8],
+                    (false, true, _) | (false, false, 0) => [DOTS; 2],
+                    (false, false, _) => [DOTS + 8; 2],
                 };
-                for (step, dots, start) in steps {
-                    out.line(&format!(
-                        "v_wmma_i32_16x16x16_iu8 v[{dots}:{}], v[{}:{}], v[{}:{}], v[{start}:{}] neg_lo:[1,1,0]",
-                        dots + 7,
-                        x + 8 + step,
-                        x + 9 + step,
-                        codes + step,
-                        codes + 1 + step,
-                        start + 7
-                    ));
+                let last = places[1];
+                for (half, &last) in (0..halves).zip(&places) {
+                    let steps = if grouped {
+                        [(0, last, START), (2, last + 8, START)]
+                    } else {
+                        [(0, last, START), (2, last, last)]
+                    };
+                    for (step, dots, start) in steps {
+                        let token = x + 8 + 4 * half + step;
+                        out.line(&format!(
+                            "v_wmma_i32_16x16x16_iu8 v[{dots}:{}], v[{token}:{}], v[{}:{}], v[{start}:{}] neg_lo:[1,1,0]",
+                            dots + 7,
+                            token + 1,
+                            codes + step,
+                            codes + 1 + step,
+                            start + 7
+                        ));
+                    }
                 }
                 let whole = |of: u32| {
                     move |e| format!("v_dual_subrev_f32 v{0}, {MAGIC_SGPR}, v{0}", of + e)
                 };
-                pairs(&whole(last), out);
-                if grouped {
-                    pairs(&whole(DOTS + 8), out);
+                for &last in &places[..halves as usize] {
+                    pairs(&whole(last), out);
+                    if !grouped {
+                        continue;
+                    }
+                    pairs(&whole(last + 8), out);
                     pairs(
                         &|e| format!("v_dual_mul_f32 v{0}, v{0}, v{1}", last + e, GROUPS[0]),
                         out,
@@ -334,6 +580,19 @@ impl BlockWalk {
                         out,
                     );
                 }
+                if self.wide {
+                    let upper = places[0];
+                    pairs(
+                        &|e| {
+                            format!(
+                                "v_dual_fmac_f32 v{}, {UPPER_SGPR}, v{}",
+                                last + e,
+                                upper + e
+                            )
+                        },
+                        out,
+                    );
+                }
                 if above_minimum {
                     pairs(
                         &|e| format!("v_dual_mul_f32 v{0}, v{0}, v{scale}", last + e),
@@ -343,7 +602,7 @@ impl BlockWalk {
                         out.line(&format!(
                             "v_fmac_f32_dpp v{}, v{}, v{} row_share:{e} row_mask:0xf bank_mask:0xf",
                             last + e,
-                            self.counted(tt),
+                            self.counted(tt * halves + halves - 1),
                             GROUPS[1]
                         ));
                     }
@@ -362,18 +621,17 @@ impl BlockWalk {
                     out,
                 );
             }
-            if self.weights.passes_over() {
+            if self.passes_over {
                 out.label(&format!(".Lpast{block}x{rt}"));
             }
         }
     }
 
-    /// Every block of the row, a few a turn, the weights of a turn ahead and the tokens one block.
+    /// Every block of the row, a few a turn, the weights of a turn ahead and the tokens of [`Self::sets`] blocks.
     fn run(&mut self, out: &mut Source) {
         let tiles = self.tiles;
         let (bytes, stored) = self.weights.stored();
         let (chunk, turn) = self.weights.strides();
-        let slots = turn / chunk;
         for tt in 0..tiles {
             for rt in 0..2 {
                 for e in (0..8).step_by(2) {
@@ -386,11 +644,16 @@ impl BlockWalk {
             }
         }
         // the loads in flight at a turn's start, in the order a turn leaves them
-        for slot in 0..slots - 1 {
-            self.issue_weights(out, slot);
+        let sets = self.sets();
+        for block in 0..turn {
+            if block + sets > turn {
+                let ahead = block + sets - 1 - turn;
+                self.issue_tokens(out, ahead % sets, ahead);
+            }
+            if (block + 1) % chunk == 0 {
+                self.issue_weights(out, block / chunk);
+            }
         }
-        self.issue_tokens(out, 0, 0);
-        self.issue_weights(out, slots - 1);
         out.line(&format!("s_lshr_b32 s40, s15, {}", turn.ilog2()));
         out.comment("what is ahead of the last turn is the row's start again, read and not used");
         let advance = |out: &mut Source, registers: &[u32], bytes: usize, row: &str| {
@@ -403,30 +666,37 @@ impl BlockWalk {
         };
         let own = self.weights.offsets();
         let weights = turn / stored * bytes;
-        out.line(&format!("s_mul_i32 s43, s15, {STEP_BYTES}"));
+        let step = step_bytes(self.wide);
+        out.line(&format!("s_mul_i32 s43, s15, {step}"));
         advance(out, own, weights, "s16");
+        let found = self.queue.clone();
         out.label(&format!(".Lturn{tiles}"));
         // vcc says whether the record has more than two token tiles, and scc whether it has more than one
         let more = |out: &mut Source| out.line("s_cmp_gt_u32 s49, 16");
-        if self.weights.passes_over() {
+        if self.passes_over {
             out.line("s_cmp_gt_u32 s49, 32");
             out.line("s_cselect_b32 vcc_lo, -1, 0");
             more(out);
         }
         for block in 0..turn {
-            if block + 1 == turn {
-                advance(out, &[AT_TOKENS, AT_SCALES], turn * STEP_BYTES, "s43");
-                if self.weights.passes_over() {
+            let ahead = block + sets - 1;
+            if ahead == turn {
+                advance(out, &[AT_TOKENS, AT_SCALES], turn * step, "s43");
+                if self.passes_over {
                     more(out);
                 }
             }
-            self.issue_tokens(out, (block + 1) % 2, (block + 1) % turn);
+            self.issue_tokens(out, ahead % sets, ahead % turn);
+            assert!(
+                self.queue.count() < 64,
+                "more loads in flight than a wait can count"
+            );
             let slot = block / chunk;
             if block % chunk == 0 {
                 self.queue.wait(out, &format!("w{slot}"));
             }
-            self.queue.wait(out, &format!("x{}", block % 2));
-            self.multiply(out, block, block % 2);
+            self.queue.wait(out, &format!("x{}", block % sets));
+            self.multiply(out, block, block % sets);
             if (block + 1) % chunk == 0 {
                 self.issue_weights(out, slot);
             }
@@ -435,6 +705,10 @@ impl BlockWalk {
         advance(out, own, weights, "s16");
         out.line("s_cmp_eq_u32 s40, 0");
         out.line(&format!("s_cbranch_scc0 .Lturn{tiles}"));
+        assert!(
+            self.queue.ends(&found),
+            "a turn leaves other loads in flight than it found"
+        );
     }
 }
 
@@ -446,16 +720,21 @@ impl BlockWalk {
 /// output's distance (both 64 bits), the first token tile, the live token rows, two zeros. A record without live rows
 /// does nothing.
 fn product(file: &str, shape: Shape) -> String {
-    let Shape { weights, activated } = shape;
+    let Shape {
+        weights,
+        activated,
+        wide,
+    } = shape;
+    let (kind, step) = (if wide { "Q16B32" } else { "Q8B32" }, step_bytes(wide));
     let mut out = Source::new(
         file,
         &format!(
-            "{} rows by Q8B32 token tiles on the integer matrix unit, {}.",
+            "{} rows by {kind} token tiles on the integer matrix unit, {}.",
             weights.name(),
             if activated {
-                "activated and stored as Q8B32 token tiles"
+                format!("activated and stored as {kind} token tiles")
             } else {
-                "stored as FP32 rows"
+                "stored as FP32 rows".into()
             }
         ),
     );
@@ -495,16 +774,26 @@ s_lshl_b32 s29, s16, 4
 s_add_u32 s28, s4, s29
 s_addc_u32 s29, s5, 0
 s_add_u32 s8, s8, s46
-s_addc_u32 s9, s9, s47
-s_mul_i32 s30, s15, 576
+s_addc_u32 s9, s9, s47",
+    );
+    ops(
+        &mut out,
+        &format!(
+            "s_mul_i32 s30, s15, {step}
 s_mul_hi_u32 s31, s48, s30
 s_mul_i32 s41, s48, s30
 s_add_u32 s32, s6, s41
-s_addc_u32 s33, s7, s31",
+s_addc_u32 s33, s7, s31"
+        ),
     );
-    for tt in 1..4 {
+    if wide {
+        out.line(&format!("s_mov_b32 {UPPER_SGPR}, 0x43800000"));
+        out.line(&format!("s_mov_b32 {ROUND_SGPR}, 0x4b400080"));
+    }
+    let loops = weights.loops(wide, activated);
+    for tt in 1..loops[0] {
         let at = 32 + 2 * tt;
-        if weights.loops().len() < 4 {
+        if loops.len() < loops[0] as usize {
             out.line(&format!("s_cmp_gt_u32 s49, {}", 16 * tt));
             out.line("s_cselect_b32 s30, s30, 0");
         }
@@ -533,19 +822,21 @@ v_lshlrev_b32 v{AT_SCALES}, 5, v6"
     for e in 0..8 {
         out.line(&format!("v_mov_b32 v{}, {MAGIC_SGPR}", START + e));
     }
-    for tiles in weights.loops().iter().rev().filter(|&&tiles| tiles < 4) {
+    for tiles in loops.iter().rev().filter(|&&tiles| tiles < loops[0]) {
         out.line(&format!("s_cmp_le_u32 s49, {}", 16 * tiles));
         out.line(&format!("s_cbranch_scc1 .Ltiles{tiles}"));
     }
-    for &tiles in weights.loops() {
+    for &tiles in loops {
         out.label(&format!(".Ltiles{tiles}"));
         let mut walk = BlockWalk {
             weights,
             tiles,
+            wide,
+            passes_over: weights.passes_over() && loops.len() == 1,
             queue: LoadQueue::default(),
         };
         walk.run(&mut out);
-        if Some(&tiles) != weights.loops().last() {
+        if Some(&tiles) != loops.last() {
             out.line("s_branch .Lstore");
         }
     }
@@ -556,9 +847,9 @@ v_lshlrev_b32 v{AT_SCALES}, 5, v6"
         out.line(&format!("v_mbcnt_lo_u32_b32 v{LANE}, -1, 0"));
     }
     if activated {
-        store_tiles(&mut out);
+        store_tiles(&mut out, loops[0], wide);
     } else {
-        store_rows(&mut out);
+        store_rows(&mut out, loops[0]);
     }
     out.label(".Ldone");
     out.line("s_endpgm");
@@ -566,7 +857,7 @@ v_lshlrev_b32 v{AT_SCALES}, 5, v6"
 }
 
 /// The sums of the live tokens as FP32 rows.
-fn store_rows(out: &mut Source) {
+fn store_rows(out: &mut Source, tiles: u32) {
     ops(
         out,
         "s_lshl_b32 s28, s27, 7
@@ -580,7 +871,7 @@ v_mul_u32_u24 v7, s17, v6
 v_add_nc_u32 v5, v5, v7",
     );
     out.comment("v5 the lane's place in its token's row, v6 the token");
-    for tt in 0..4 {
+    for tt in 0..tiles {
         for e in 0..8 {
             out.line("v_cmpx_gt_u32 s49, v6");
             for rt in 0..2 {
@@ -592,7 +883,7 @@ v_add_nc_u32 v5, v5, v7",
             }
             out.line("s_mov_b32 exec_lo, -1");
             if e == 7 {
-                if tt == 3 {
+                if tt + 1 == tiles {
                     return;
                 }
                 out.line(&format!("s_cmp_le_u32 s49, {}", 16 * (tt + 1)));
@@ -693,14 +984,15 @@ fn activate(out: &mut Source, tt: u32) {
 }
 
 /// The activated sums as one block of the output's token tiles. The 32 rows of the wave are the block's columns.
-fn store_tiles(out: &mut Source) {
+fn store_tiles(out: &mut Source, tiles: u32, wide: bool) {
     // v5 the byte of the lane's column behind its token's lane in the first row tile, v6 its token's scale
     ops(
         out,
-        "s_mul_i32 s28, s27, 576
+        &format!(
+            "s_mul_i32 s28, s27, {}
 s_add_u32 s8, s8, s28
 s_addc_u32 s9, s9, 0
-v_mov_b32 v95, 0x42fe0000
+v_mov_b32 v95, {}
 v_mov_b32 v94, 0
 v_and_b32 v7, 15, v0
 v_lshrrev_b32 v10, 4, v0
@@ -711,8 +1003,11 @@ v_lshl_add_u32 v6, v10, 3, v9
 v_lshlrev_b32 v6, 2, v6
 v_lshl_add_u32 v5, v8, 8, v5
 v_add_nc_u32 v5, v5, v9",
+            step_bytes(wide),
+            largest_code(wide)
+        ),
     );
-    for tt in 0..4 {
+    for tt in 0..tiles {
         activate(out, tt);
         out.comment(
             "each token's largest value, over both row tiles and the sixteen lanes of its half",
@@ -772,14 +1067,24 @@ s_mov_b32 exec_lo, -1",
             }
             for rt in 0..2 {
                 let v = sums(rt, tt) + e;
+                let at = 64 + 16 * e + 8 * rt;
+                if wide {
+                    // the second byte is the upper one, and the first the lower one plus 128
+                    out.line(&format!("v_add_f32 v{v}, {ROUND_SGPR}, v{v}"));
+                    out.line(&format!("v_lshrrev_b32 v92, 8, v{v}"));
+                    out.line(&format!("global_store_byte v5, v92, s[8:9] offset:{at}"));
+                    out.line(&format!("v_xor_b32 v{v}, 0x80, v{v}"));
+                    out.line(&format!(
+                        "global_store_byte v5, v{v}, s[8:9] offset:{}",
+                        at + 512
+                    ));
+                    continue;
+                }
                 out.line(&format!("v_add_f32 v{v}, s60, v{v}"));
-                out.line(&format!(
-                    "global_store_byte v5, v{v}, s[8:9] offset:{}",
-                    64 + 16 * e + 8 * rt
-                ));
+                out.line(&format!("global_store_byte v5, v{v}, s[8:9] offset:{at}"));
             }
         }
-        if tt < 3 {
+        if tt + 1 < tiles {
             out.line(&format!("s_cmp_le_u32 s49, {}", 16 * (tt + 1)));
             out.line("s_cbranch_scc1 .Ldone");
             out.line("s_add_u32 s8, s8, s17");
@@ -814,8 +1119,16 @@ const PRODUCTS: [(&str, NanoStored, bool); 20] = [
 
 /// The source of the product of that name, and its file.
 pub fn source(name: &str) -> Option<(String, &'static str)> {
-    let (name, weights, activated) = PRODUCTS.into_iter().find(|(of, ..)| *of == name)?;
+    let wide = name.starts_with("nano-int16-");
+    let (_, weights, activated) = PRODUCTS
+        .into_iter()
+        .find(|(of, ..)| *of == name.replace("nano-int16-", "nano-int8-"))?;
     let file = format!("{}_gfx1201_v1.s", name.replace('-', "_"));
-    let source = product(&file, Shape { weights, activated });
+    let shape = Shape {
+        weights,
+        activated,
+        wide,
+    };
+    let source = product(&file, shape);
     Some((source, Box::leak(file.into_boxed_str())))
 }

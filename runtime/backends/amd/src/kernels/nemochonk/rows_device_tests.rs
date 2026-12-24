@@ -6,13 +6,14 @@
 
 use super::block::UNIT_ROWS;
 use super::host::{Attended, fold_row};
-use super::matrix_device_tests::{floats, read, runner};
+use super::matrix::{CodeWidth, TILE_ROWS};
+use super::matrix_device_tests::{assert_tiled, floats, read, runner};
 use super::plan::{HeadPlanes, RecurrentHome};
 use super::plan_tests::Noise;
 use super::price::TAPS;
 use super::rows::{
-    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, VISIT_WORDS, Visit, folded,
-    stream_bytes,
+    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, ReadTiles, VISIT_WORDS, Visit,
+    folded, stream_bytes,
 };
 use super::sparse::HEADS;
 use super::{GATES, LATENT_WORDS, QUERY_WORDS, STREAM_WORDS};
@@ -60,8 +61,14 @@ fn stream_word(row: usize, stream: usize, column: usize) -> usize {
 fn a_visit_has_the_bits_of_the_hosts_rows() {
     let mut runner = runner();
     let mut noise = Noise(0x51ab);
-    for (rows, lone) in [(1, true), (1, false), (37, false), (64, false)] {
-        let packet = if lone { Visit::lone } else { Visit::packet };
+    for (rows, stepped) in [(1, true), (32, true), (1, false), (37, false), (64, false)] {
+        let packet = |visit: &Visit| {
+            if stepped {
+                visit.stepped(ReadTiles::default())
+            } else {
+                visit.packet()
+            }
+        };
         let first = small(&mut noise, rows * STREAM_WORDS);
         let updates = [(); 2].map(|()| small(&mut noise, rows * STREAM_WORDS));
         let words = small(&mut noise, VISIT_WORDS);
@@ -73,7 +80,7 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
         let gain = gains.each_ref().map(|gain| on_card(&runner, gain));
         let reads = [(); 2].map(|()| plane(&runner, rows * STREAM_WORDS * 4));
         let mut fault = runner.allocate_device(4096).unwrap();
-        fault.write(0, &[0; 64]).unwrap();
+        fault.write(0, &[0; 256]).unwrap();
         let [x, y] = [0, 1].map(|i| Read {
             to: reads[i].va(),
             gain: gain[i].va(),
@@ -139,15 +146,17 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
                     }
                 }
             }
-            assert_eq!(read(&mut runner, &fault, 4), [0; 4]);
+            assert_eq!(read(&mut runner, &fault, 256), [0; 256]);
         }
-        // one word that is no number, and only the fault says so
+        // one word that is no number, and only the fault of its row says so
         let mut poisoned = updates[0].clone();
         poisoned[rows * STREAM_WORDS - 1] = f32::INFINITY;
         let poisoned = on_card(&runner, &poisoned);
         let visit = visit(&poisoned, Change::Update { second: None }, None);
         runner.submit(&[packet(&visit).unwrap()]).unwrap();
-        assert_eq!(read(&mut runner, &fault, 4), [1, 0, 0, 0]);
+        let faults = read(&mut runner, &fault, 256);
+        let ill = (0..64).flat_map(|at| u32::from(at + 1 == rows).to_le_bytes());
+        assert_eq!(faults, ill.collect::<Vec<_>>(), "{rows} rows");
     }
 }
 
@@ -222,13 +231,16 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
             room.write_f32(planes.projected.first * 4, &x).unwrap();
             (room, on_card(&runner, &held))
         });
+        let entry = [sides[0].1.va(), 0].map(u64::to_le_bytes);
+        let mut place = plane(&runner, 16);
+        place.write(0, entry.as_flattened()).unwrap();
         let [one, two] = &sides;
         let home = RecurrentHome {
             heads: heads.clone(),
             inputs: Default::default(),
             planes: one.0.va(),
             state: 0,
-            history: one.1.va(),
+            history: 0,
             conv: taps.va(),
             gain: 0,
         };
@@ -257,11 +269,13 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
             workgroups: groups as u32,
             arguments,
         };
-        let plan = [
-            home.mixing(rows, &planes).unwrap(),
-            packet(Program::ConvCausal, channels / 128, conv),
-            packet(Program::RmsRow, rows * vectors, norm),
-        ];
+        let seat = super::plan::SeatRows {
+            rows: 0..rows,
+            entry: place.va(),
+        };
+        let mut plan = home.mixing(&[seat], &planes).unwrap();
+        plan.push(packet(Program::ConvCausal, channels / 128, conv));
+        plan.push(packet(Program::RmsRow, rows * vectors, norm));
         runner.submit(&plan).unwrap();
         let mut left = |buffer: &MemoryBuffer, first: usize, words: usize| {
             floats(&read(&mut runner, buffer, (first + words) * 4))[first..].to_vec()
@@ -318,9 +332,14 @@ fn a_folded_row_has_the_bits_of_the_hosts_fold() {
         let sums = sums.collect::<Vec<_>>();
         let heads = plane(&runner, rows * ExpertSums::ROW_BYTES);
         let second = sums.get(1).copied();
-        let packet = folded(sums[0], second, heads.va(), table.va(), rows).unwrap();
+        let tile_bytes = rows.div_ceil(TILE_ROWS) * CodeWidth::Int16.tile_bytes(QUERY_WORDS);
+        let tiles = on_card(&runner, &vec![0.; tile_bytes / 4]);
+        let to = (heads.va(), tiles.va());
+        let packet = folded(sums[0], second, to, table.va(), rows).unwrap();
         runner.submit(&[packet]).unwrap();
         let card = floats(&read(&mut runner, &heads, rows * ExpertSums::ROW_BYTES));
+        let tiles = read(&mut runner, &tiles, tile_bytes);
+        assert_tiled(&format!("{rows} folded rows"), &tiles, &card, QUERY_WORDS);
         for (row, card) in card.chunks(QUERY_WORDS).enumerate() {
             let parts = left.iter().map(|(values, marks)| {
                 let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
@@ -403,6 +422,6 @@ fn rates_of_the_rows() {
         values: left[0].va(),
         marks: left[1].va(),
     };
-    let fold = folded(sums, Some(sums), planes[1].va(), powers.va(), rows);
+    let fold = folded(sums, Some(sums), (planes[1].va(), 0), powers.va(), rows);
     time(&mut runner, "the fold", vec![fold.unwrap()]);
 }

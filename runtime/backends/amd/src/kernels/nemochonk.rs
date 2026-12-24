@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nemochonk.rs
-// Description: NemoChonk Nano prompt blocks of up to 256 rows and one-token steps over the RDNA4 cards that hold its experts.
-// Example: let logits = target.prompt_block(&tokens, true)?; let next = target.decode(token)?;
+// Description: NemoChonk Nano over the RDNA4 cards that hold its experts: prompt blocks of several seats, and steps that take a row of up to 32 seats at once.
+// Example: let answers = target.prompt(&runs, None)?; target.start(&rows)?; let picks = target.finish()?;
 // =============================================================================
 
 //! The engine of the Nano target's prompt and decode. A block runs one layer for all of its rows before the next layer
@@ -18,38 +18,48 @@
 //! copies of its heads' matrix rows and with their state, and the first card multiplies the joined rows by the
 //! output matrix. Where the other cards have no room for that, the first card keeps all heads.
 //!
-//! A one-token step gives the bits of a block of one row, over the same seat. Its packets are built at the load, and each
-//! card gets them as one submission: the cards pick the experts, compute the decays and store the position themselves, and
-//! wait for each other by signals. Two cards share its readout where the second one has room for half of the matrix.
+//! A step takes a row of up to 32 seats, and a row has the same bits alone and beside any others. Its packets are built
+//! once for each kind of step, and each card gets them as one submission: the cards pick the experts, compute the decays
+//! and store the position themselves, and wait for each other by signals. The next step may be queued while one runs. Two
+//! cards share its readout where the second one has room for half of the matrix.
+//!
+//! A step's products read 16-bit codes where the plan asks for them and the file's types have the programs (ADR-0050
+//! amendment of 2026-12-23 on Nano's 16-bit decode). Without them a step takes one row, and seats take turns.
 //!
 //! - `price` sizes every buffer before the first one is allocated, and refuses a start by the part that is short.
 //! - `plan` builds the packets. It opens no card, and its tests run them over a checked memory.
 //! - `host` is the host's arithmetic between two launches, on a lease of the process's worker pool.
-//! - `decode` is the one-token step, and `lone` what a card decides in it in the host's place.
+//! - `seats` is the memory of the seats: a record of the recurrent state for each one, and the blocks of the cache.
+//! - `decode` builds the packets of a step, `step` what a card decides in it in the host's place, and `round` runs the
+//!   steps, two at once at the most.
+//! - `prompt` writes a call of several seats' tokens, which may stop behind a layer and go on later.
 //! - `script` is one card's submission with the turns between its packets, and `tables` what the packets read beside the
 //!   matrices. Steps and prompt blocks share both.
 //! - `matrix`, `rows`, `block` and `lead` are the prompt on the integer matrix unit, where the plan asks for it and the
-//!   file's types allow it: blocks of up to 1,024 rows that stay on the two cards (ADR-0050 amendment of 2026-12-23 on
-//!   Nano's prompt units).
+//!   file's types allow it: blocks of up to 1,024 rows of up to eight seats that stay on the two cards (ADR-0050 amendment
+//!   of 2026-12-23 on Nano's prompt units).
 //! - `target` loads the weights, binds every matrix and runs the blocks and the steps.
 //!
 //! A row of a sparse layer attends to every position it sees up to 2,048 of them, and past that to as many that the
 //! layer's index chooses. The second card holds the index of all positions and chooses for both ([`sparse`]). Prompt
 //! blocks of either kind and steps run the same programs there.
 //!
-//! The Plugin ABI's road to it is `crate::plugin::nano`. Not here: more than one seat.
+//! The Plugin ABI's road to it is `crate::plugin::nano`.
 
 mod block;
 mod decode;
 mod host;
 mod lead;
-mod lone;
 mod matrix;
 mod plan;
 mod price;
+mod prompt;
+mod round;
 mod rows;
 mod script;
+mod seats;
 mod sparse;
+mod step;
 mod tables;
 mod target;
 
@@ -64,23 +74,31 @@ pub(crate) mod device_tests;
 #[cfg(test)]
 pub(crate) mod host_tests;
 #[cfg(test)]
-mod lone_device_tests;
-#[cfg(test)]
 mod matrix_device_tests;
 #[cfg(test)]
 mod plan_tests;
+#[cfg(test)]
+mod prompt_device_tests;
+#[cfg(test)]
+mod queue_device_tests;
 #[cfg(test)]
 mod rows_device_tests;
 #[cfg(test)]
 mod sparse_device_tests;
 #[cfg(test)]
 mod sparse_tests;
+#[cfg(test)]
+mod step_device_tests;
 
 use std::io;
 use tenta_core_types::ModelShape;
 
-pub(crate) use price::{NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeat};
-pub(crate) use target::{NemochonkTarget, NemochonkUpload};
+pub(crate) use block::UNIT_ROWS;
+pub(crate) use price::{NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats};
+pub(crate) use prompt::{SeatPrompt, VocabularyRows};
+pub(crate) use round::{StepAnswer, StepAsk, StepToken};
+pub(crate) use seats::{BLOCK_POSITIONS, SHADOWS as CUT_RUNS, Shortage};
+pub(crate) use target::{NemochonkTarget, NemochonkUpload, StepAsked};
 
 const NANO: ModelShape = ModelShape::nemochonk_nano();
 

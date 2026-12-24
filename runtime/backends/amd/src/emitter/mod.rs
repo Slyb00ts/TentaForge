@@ -337,6 +337,27 @@ mod nano_book_product;
 mod nano_delta;
 mod nano_expert_tiles;
 mod nano_grid_product;
+mod nano_int16_iq1s;
+mod nano_int16_iq2s;
+mod nano_int16_iq2xs;
+mod nano_int16_iq2xs_up;
+mod nano_int16_iq2xxs;
+mod nano_int16_iq2xxs_up;
+mod nano_int16_iq3s;
+mod nano_int16_iq3xxs;
+mod nano_int16_iq4xs;
+mod nano_int16_iq4xs_up;
+mod nano_int16_mxfp4;
+mod nano_int16_mxfp4_up;
+mod nano_int16_q4k;
+mod nano_int16_q4k_up;
+mod nano_int16_q5k;
+mod nano_int16_q5k_up;
+mod nano_int16_q6k;
+mod nano_int16_q6k_up;
+mod nano_int16_q8;
+mod nano_int16_q8_up;
+mod nano_int16_quantize;
 mod nano_int8_iq1s;
 mod nano_int8_iq2s;
 mod nano_int8_iq2xs;
@@ -358,11 +379,6 @@ mod nano_int8_q6k_up;
 mod nano_int8_q8;
 mod nano_int8_q8_up;
 mod nano_int8_quantize;
-mod nano_lone_combine;
-mod nano_lone_rates;
-mod nano_lone_route;
-mod nano_lone_store;
-mod nano_lone_visit;
 mod nano_product;
 mod nano_product_tiles;
 mod nano_rows_combine;
@@ -377,6 +393,20 @@ mod nano_sparse_select;
 mod nano_sparse_shares;
 mod nano_sparse_sums;
 mod nano_sparse_turn;
+mod nano_step_combine;
+mod nano_step_delta;
+mod nano_step_embed_q4k;
+mod nano_step_embed_q5k;
+mod nano_step_embed_q6k;
+mod nano_step_embed_q8;
+mod nano_step_gather;
+mod nano_step_mix;
+mod nano_step_norm;
+mod nano_step_order;
+mod nano_step_rates;
+mod nano_step_route;
+mod nano_step_store;
+mod nano_step_visit;
 mod nano_wide_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
@@ -885,15 +915,45 @@ pub enum Instruction {
     NanoInt8Iq2xxsProgram,
     NanoInt8Iq2xxsUpProgram,
     NanoInt8Iq1sProgram,
+    NanoInt16QuantizeProgram,
+    NanoInt16Q8Program,
+    NanoInt16Q8UpProgram,
+    NanoInt16Mxfp4Program,
+    NanoInt16Mxfp4UpProgram,
+    NanoInt16Q6kProgram,
+    NanoInt16Q6kUpProgram,
+    NanoInt16Iq3sProgram,
+    NanoInt16Iq3xxsProgram,
+    NanoInt16Q5kProgram,
+    NanoInt16Q5kUpProgram,
+    NanoInt16Q4kProgram,
+    NanoInt16Q4kUpProgram,
+    NanoInt16Iq4xsProgram,
+    NanoInt16Iq4xsUpProgram,
+    NanoInt16Iq2sProgram,
+    NanoInt16Iq2xsProgram,
+    NanoInt16Iq2xsUpProgram,
+    NanoInt16Iq2xxsProgram,
+    NanoInt16Iq2xxsUpProgram,
+    NanoInt16Iq1sProgram,
     NanoRowsVisitProgram,
     NanoRowsCombineProgram,
     NanoRowsMixProgram,
     NanoRowsFoldProgram,
-    NanoLoneRouteProgram,
-    NanoLoneRatesProgram,
-    NanoLoneStoreProgram,
-    NanoLoneVisitProgram,
-    NanoLoneCombineProgram,
+    NanoStepRouteProgram,
+    NanoStepRatesProgram,
+    NanoStepStoreProgram,
+    NanoStepVisitProgram,
+    NanoStepCombineProgram,
+    NanoStepMixProgram,
+    NanoStepDeltaProgram,
+    NanoStepNormProgram,
+    NanoStepOrderProgram,
+    NanoStepGatherProgram,
+    NanoStepEmbedQ8Program,
+    NanoStepEmbedQ4kProgram,
+    NanoStepEmbedQ5kProgram,
+    NanoStepEmbedQ6kProgram,
     NanoSparseNormProgram,
     NanoSparseTurnProgram,
     NanoSparseScoresProgram,
@@ -9496,6 +9556,90 @@ impl Emitter {
                 output.extend_from_slice(&nano_int8_iq1s::program());
                 return Ok(());
             }
+            Instruction::NanoInt16QuantizeProgram => {
+                output.extend_from_slice(&nano_int16_quantize::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q8Program => {
+                output.extend_from_slice(&nano_int16_q8::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q8UpProgram => {
+                output.extend_from_slice(&nano_int16_q8_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Mxfp4Program => {
+                output.extend_from_slice(&nano_int16_mxfp4::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Mxfp4UpProgram => {
+                output.extend_from_slice(&nano_int16_mxfp4_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q6kProgram => {
+                output.extend_from_slice(&nano_int16_q6k::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q6kUpProgram => {
+                output.extend_from_slice(&nano_int16_q6k_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq3sProgram => {
+                output.extend_from_slice(&nano_int16_iq3s::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq3xxsProgram => {
+                output.extend_from_slice(&nano_int16_iq3xxs::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q5kProgram => {
+                output.extend_from_slice(&nano_int16_q5k::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q5kUpProgram => {
+                output.extend_from_slice(&nano_int16_q5k_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q4kProgram => {
+                output.extend_from_slice(&nano_int16_q4k::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Q4kUpProgram => {
+                output.extend_from_slice(&nano_int16_q4k_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq4xsProgram => {
+                output.extend_from_slice(&nano_int16_iq4xs::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq4xsUpProgram => {
+                output.extend_from_slice(&nano_int16_iq4xs_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq2sProgram => {
+                output.extend_from_slice(&nano_int16_iq2s::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq2xsProgram => {
+                output.extend_from_slice(&nano_int16_iq2xs::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq2xsUpProgram => {
+                output.extend_from_slice(&nano_int16_iq2xs_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq2xxsProgram => {
+                output.extend_from_slice(&nano_int16_iq2xxs::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq2xxsUpProgram => {
+                output.extend_from_slice(&nano_int16_iq2xxs_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Iq1sProgram => {
+                output.extend_from_slice(&nano_int16_iq1s::program());
+                return Ok(());
+            }
             Instruction::NanoRowsVisitProgram => {
                 output.extend_from_slice(&nano_rows_visit::program());
                 return Ok(());
@@ -9512,24 +9656,60 @@ impl Emitter {
                 output.extend_from_slice(&nano_rows_fold::program());
                 return Ok(());
             }
-            Instruction::NanoLoneRouteProgram => {
-                output.extend_from_slice(&nano_lone_route::program());
+            Instruction::NanoStepRouteProgram => {
+                output.extend_from_slice(&nano_step_route::program());
                 return Ok(());
             }
-            Instruction::NanoLoneRatesProgram => {
-                output.extend_from_slice(&nano_lone_rates::program());
+            Instruction::NanoStepRatesProgram => {
+                output.extend_from_slice(&nano_step_rates::program());
                 return Ok(());
             }
-            Instruction::NanoLoneStoreProgram => {
-                output.extend_from_slice(&nano_lone_store::program());
+            Instruction::NanoStepStoreProgram => {
+                output.extend_from_slice(&nano_step_store::program());
                 return Ok(());
             }
-            Instruction::NanoLoneVisitProgram => {
-                output.extend_from_slice(&nano_lone_visit::program());
+            Instruction::NanoStepVisitProgram => {
+                output.extend_from_slice(&nano_step_visit::program());
                 return Ok(());
             }
-            Instruction::NanoLoneCombineProgram => {
-                output.extend_from_slice(&nano_lone_combine::program());
+            Instruction::NanoStepCombineProgram => {
+                output.extend_from_slice(&nano_step_combine::program());
+                return Ok(());
+            }
+            Instruction::NanoStepMixProgram => {
+                output.extend_from_slice(&nano_step_mix::program());
+                return Ok(());
+            }
+            Instruction::NanoStepDeltaProgram => {
+                output.extend_from_slice(&nano_step_delta::program());
+                return Ok(());
+            }
+            Instruction::NanoStepNormProgram => {
+                output.extend_from_slice(&nano_step_norm::program());
+                return Ok(());
+            }
+            Instruction::NanoStepOrderProgram => {
+                output.extend_from_slice(&nano_step_order::program());
+                return Ok(());
+            }
+            Instruction::NanoStepGatherProgram => {
+                output.extend_from_slice(&nano_step_gather::program());
+                return Ok(());
+            }
+            Instruction::NanoStepEmbedQ8Program => {
+                output.extend_from_slice(&nano_step_embed_q8::program());
+                return Ok(());
+            }
+            Instruction::NanoStepEmbedQ4kProgram => {
+                output.extend_from_slice(&nano_step_embed_q4k::program());
+                return Ok(());
+            }
+            Instruction::NanoStepEmbedQ5kProgram => {
+                output.extend_from_slice(&nano_step_embed_q5k::program());
+                return Ok(());
+            }
+            Instruction::NanoStepEmbedQ6kProgram => {
+                output.extend_from_slice(&nano_step_embed_q6k::program());
                 return Ok(());
             }
             Instruction::NanoSparseNormProgram => {
@@ -11877,6 +12057,69 @@ impl Emitter {
     pub fn emit_nano_int8_iq1s(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_int8_iq1s(self)
     }
+    pub fn emit_nano_int16_quantize(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_quantize(self)
+    }
+    pub fn emit_nano_int16_q8(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q8(self)
+    }
+    pub fn emit_nano_int16_q8_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q8_up(self)
+    }
+    pub fn emit_nano_int16_mxfp4(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_mxfp4(self)
+    }
+    pub fn emit_nano_int16_mxfp4_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_mxfp4_up(self)
+    }
+    pub fn emit_nano_int16_q6k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q6k(self)
+    }
+    pub fn emit_nano_int16_q6k_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q6k_up(self)
+    }
+    pub fn emit_nano_int16_iq3s(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq3s(self)
+    }
+    pub fn emit_nano_int16_iq3xxs(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq3xxs(self)
+    }
+    pub fn emit_nano_int16_q5k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q5k(self)
+    }
+    pub fn emit_nano_int16_q5k_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q5k_up(self)
+    }
+    pub fn emit_nano_int16_q4k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q4k(self)
+    }
+    pub fn emit_nano_int16_q4k_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_q4k_up(self)
+    }
+    pub fn emit_nano_int16_iq4xs(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq4xs(self)
+    }
+    pub fn emit_nano_int16_iq4xs_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq4xs_up(self)
+    }
+    pub fn emit_nano_int16_iq2s(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq2s(self)
+    }
+    pub fn emit_nano_int16_iq2xs(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq2xs(self)
+    }
+    pub fn emit_nano_int16_iq2xs_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq2xs_up(self)
+    }
+    pub fn emit_nano_int16_iq2xxs(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq2xxs(self)
+    }
+    pub fn emit_nano_int16_iq2xxs_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq2xxs_up(self)
+    }
+    pub fn emit_nano_int16_iq1s(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_iq1s(self)
+    }
     pub fn emit_nano_rows_visit(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_visit(self)
     }
@@ -11889,20 +12132,47 @@ impl Emitter {
     pub fn emit_nano_rows_fold(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_fold(self)
     }
-    pub fn emit_nano_lone_route(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_lone_route(self)
+    pub fn emit_nano_step_route(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_route(self)
     }
-    pub fn emit_nano_lone_rates(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_lone_rates(self)
+    pub fn emit_nano_step_rates(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_rates(self)
     }
-    pub fn emit_nano_lone_store(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_lone_store(self)
+    pub fn emit_nano_step_store(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_store(self)
     }
-    pub fn emit_nano_lone_visit(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_lone_visit(self)
+    pub fn emit_nano_step_visit(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_visit(self)
     }
-    pub fn emit_nano_lone_combine(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_lone_combine(self)
+    pub fn emit_nano_step_combine(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_combine(self)
+    }
+    pub fn emit_nano_step_mix(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_mix(self)
+    }
+    pub fn emit_nano_step_delta(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_delta(self)
+    }
+    pub fn emit_nano_step_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_norm(self)
+    }
+    pub fn emit_nano_step_order(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_order(self)
+    }
+    pub fn emit_nano_step_gather(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_gather(self)
+    }
+    pub fn emit_nano_step_embed_q8(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_embed_q8(self)
+    }
+    pub fn emit_nano_step_embed_q4k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_embed_q4k(self)
+    }
+    pub fn emit_nano_step_embed_q5k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_embed_q5k(self)
+    }
+    pub fn emit_nano_step_embed_q6k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_embed_q6k(self)
     }
     pub fn emit_nano_sparse_norm(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_norm(self)
@@ -13879,6 +14149,69 @@ fn nano_int8_iq2xxs_up_program() -> [Instruction; 1] {
 fn nano_int8_iq1s_program() -> [Instruction; 1] {
     [Instruction::NanoInt8Iq1sProgram]
 }
+fn nano_int16_quantize_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16QuantizeProgram]
+}
+fn nano_int16_q8_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q8Program]
+}
+fn nano_int16_q8_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q8UpProgram]
+}
+fn nano_int16_mxfp4_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Mxfp4Program]
+}
+fn nano_int16_mxfp4_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Mxfp4UpProgram]
+}
+fn nano_int16_q6k_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q6kProgram]
+}
+fn nano_int16_q6k_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q6kUpProgram]
+}
+fn nano_int16_iq3s_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq3sProgram]
+}
+fn nano_int16_iq3xxs_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq3xxsProgram]
+}
+fn nano_int16_q5k_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q5kProgram]
+}
+fn nano_int16_q5k_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q5kUpProgram]
+}
+fn nano_int16_q4k_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q4kProgram]
+}
+fn nano_int16_q4k_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Q4kUpProgram]
+}
+fn nano_int16_iq4xs_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq4xsProgram]
+}
+fn nano_int16_iq4xs_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq4xsUpProgram]
+}
+fn nano_int16_iq2s_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq2sProgram]
+}
+fn nano_int16_iq2xs_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq2xsProgram]
+}
+fn nano_int16_iq2xs_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq2xsUpProgram]
+}
+fn nano_int16_iq2xxs_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq2xxsProgram]
+}
+fn nano_int16_iq2xxs_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq2xxsUpProgram]
+}
+fn nano_int16_iq1s_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Iq1sProgram]
+}
 fn nano_rows_visit_program() -> [Instruction; 1] {
     [Instruction::NanoRowsVisitProgram]
 }
@@ -13891,20 +14224,47 @@ fn nano_rows_mix_program() -> [Instruction; 1] {
 fn nano_rows_fold_program() -> [Instruction; 1] {
     [Instruction::NanoRowsFoldProgram]
 }
-fn nano_lone_route_program() -> [Instruction; 1] {
-    [Instruction::NanoLoneRouteProgram]
+fn nano_step_route_program() -> [Instruction; 1] {
+    [Instruction::NanoStepRouteProgram]
 }
-fn nano_lone_rates_program() -> [Instruction; 1] {
-    [Instruction::NanoLoneRatesProgram]
+fn nano_step_rates_program() -> [Instruction; 1] {
+    [Instruction::NanoStepRatesProgram]
 }
-fn nano_lone_store_program() -> [Instruction; 1] {
-    [Instruction::NanoLoneStoreProgram]
+fn nano_step_store_program() -> [Instruction; 1] {
+    [Instruction::NanoStepStoreProgram]
 }
-fn nano_lone_visit_program() -> [Instruction; 1] {
-    [Instruction::NanoLoneVisitProgram]
+fn nano_step_visit_program() -> [Instruction; 1] {
+    [Instruction::NanoStepVisitProgram]
 }
-fn nano_lone_combine_program() -> [Instruction; 1] {
-    [Instruction::NanoLoneCombineProgram]
+fn nano_step_combine_program() -> [Instruction; 1] {
+    [Instruction::NanoStepCombineProgram]
+}
+fn nano_step_mix_program() -> [Instruction; 1] {
+    [Instruction::NanoStepMixProgram]
+}
+fn nano_step_delta_program() -> [Instruction; 1] {
+    [Instruction::NanoStepDeltaProgram]
+}
+fn nano_step_norm_program() -> [Instruction; 1] {
+    [Instruction::NanoStepNormProgram]
+}
+fn nano_step_order_program() -> [Instruction; 1] {
+    [Instruction::NanoStepOrderProgram]
+}
+fn nano_step_gather_program() -> [Instruction; 1] {
+    [Instruction::NanoStepGatherProgram]
+}
+fn nano_step_embed_q8_program() -> [Instruction; 1] {
+    [Instruction::NanoStepEmbedQ8Program]
+}
+fn nano_step_embed_q4k_program() -> [Instruction; 1] {
+    [Instruction::NanoStepEmbedQ4kProgram]
+}
+fn nano_step_embed_q5k_program() -> [Instruction; 1] {
+    [Instruction::NanoStepEmbedQ5kProgram]
+}
+fn nano_step_embed_q6k_program() -> [Instruction; 1] {
+    [Instruction::NanoStepEmbedQ6kProgram]
 }
 fn nano_sparse_norm_program() -> [Instruction; 1] {
     [Instruction::NanoSparseNormProgram]
