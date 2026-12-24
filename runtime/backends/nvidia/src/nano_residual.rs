@@ -1,12 +1,12 @@
 // =============================================================================
 // File: nano_residual.rs
 // Description: The three residual streams of a Nano row or prompt block, kept on the coordinator.
-// Example: ops.open(token)?; ops.advance((0, false), |ops| ops.recur(0, &seat))?;
+// Example: ops.open(&tokens, pass, &mut uploads)?; ops.advance((0, false), |ops| ops.recur(0))?;
 // =============================================================================
 
 use super::super::error;
 use super::super::products::{NanoTurn, ROW_AT, shortcut_at};
-use super::{Gains, MODEL, NanoOperators, Update, WIDTH};
+use super::{Gains, MODEL, NanoOperators, RowToken, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH as LATENT, NANO_KEEP, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES,
@@ -14,7 +14,7 @@ use crate::emitter::kernels::nemochonk::residual::{
 };
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
-use crate::nano_state::NanoState;
+use crate::row_staging::Uploads;
 use std::ops::Range;
 use std::sync::Arc;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS as EXPERTS, nemochonk_branches};
@@ -126,6 +126,12 @@ pub(super) struct Residual {
     work: DeviceBuffer,
     /// Whether the last turn leaves the row of the head.
     head: bool,
+}
+
+/// A prompt block between two of its layers: the last turn it took.
+pub(super) struct AsideRows {
+    turn: usize,
+    pass: NanoTurn,
 }
 
 fn invalid() -> EngineError {
@@ -289,11 +295,16 @@ impl Residual {
 /// it. An error leaves the operators failed. The caller must invalidate the
 /// seat then.
 impl NanoOperators {
-    /// Take the token of one row, whose parts follow. A later stage of a span starts from the streams that the stage
-    /// before left, whatever the token is.
-    pub(super) fn open(&mut self, token: usize) -> Result<(), EngineError> {
+    /// Take the tokens of a decode pass, whose parts follow. A later stage of a span starts from the streams that the
+    /// stage before left, whatever the tokens are.
+    pub(super) fn open(
+        &mut self,
+        tokens: &[RowToken],
+        pass: NanoTurn,
+        uploads: &mut Uploads,
+    ) -> Result<(), EngineError> {
         if self.lookup.is_some() {
-            return self.look_up(token);
+            return self.look_up(tokens, pass, uploads);
         }
         if self.failed {
             return Err(invalid());
@@ -313,7 +324,7 @@ impl NanoOperators {
     pub(super) fn pass_streams(&self, pass: NanoTurn) -> Result<DeviceBuffer, EngineError> {
         match pass {
             NanoTurn::Row => Ok(self.residual.work.alias(0, STREAMS)?),
-            NanoTurn::Block(tokens) => self.products.streams_alias(tokens),
+            NanoTurn::Rows(_) | NanoTurn::Block(_) => self.products.streams_alias(pass),
         }
     }
 
@@ -323,32 +334,37 @@ impl NanoOperators {
     pub(super) fn queue_part(
         &mut self,
         part: &Range<usize>,
-        seat: &NanoState,
+        pass: NanoTurn,
     ) -> Result<(), EngineError> {
         let source = |index: usize| self.residual.steps.get(index).map(|step| step.source);
         let sources: Option<Vec<_>> = part.clone().map(source).collect();
         for (index, source) in part.clone().zip(sources.ok_or_else(invalid)?) {
             let update = match source {
                 None => {
-                    match &self.lookup {
-                        Some(lookup) => {
-                            let row = lookup.output.view(0, ROW)?;
-                            self.queue_turn(index, NanoTurn::Row, [&row; 2], 0)?;
-                        }
-                        None => self.resume(NanoTurn::Row)?,
+                    let row = match (&self.lookup, pass) {
+                        (Some(lookup), NanoTurn::Row) => Some(lookup.output.view(0, ROW)?),
+                        (Some(_), _) => Some(self.products.rows(ROW_AT, pass)?),
+                        _ => None,
+                    };
+                    match row {
+                        Some(row) => self.queue_turn(index, pass, [&row; 2], 0)?,
+                        None => self.resume(pass)?,
                     }
                     continue;
                 }
-                Some((id, true)) => self.queue_feed_forward(id)?,
+                Some((id, true)) => match pass {
+                    NanoTurn::Row => self.queue_feed_forward(id)?,
+                    _ => self.queue_feed_forward_pass(id, pass)?,
+                },
                 Some((id, false)) if nemochonk_branches(id).is_some_and(|(sparse, _)| sparse) => {
-                    Update {
-                        at: self.products.output(id)?,
-                        extra: None,
-                    }
+                    self.output(id, pass)?
                 }
-                Some((id, false)) => self.queue_recurrent(id, seat, None)?,
+                Some((id, false)) => match pass {
+                    NanoTurn::Row => self.queue_recurrent(id)?,
+                    _ => self.queue_recurrent_rows(id, pass)?,
+                },
             };
-            self.follow(index, NanoTurn::Row, &update)?;
+            self.follow(index, pass, &update)?;
         }
         Ok(())
     }
@@ -364,10 +380,14 @@ impl NanoOperators {
     }
 
     /// `open` for the consecutive tokens of a prompt block.
-    pub(super) fn open_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+    pub(super) fn open_rows(
+        &mut self,
+        tokens: &[RowToken],
+        uploads: &mut Uploads,
+    ) -> Result<(), EngineError> {
         let pass = NanoTurn::Block(tokens.len());
         if self.lookup.is_some() {
-            self.look_up_rows(tokens)?;
+            self.look_up(tokens, pass, uploads)?;
             let source = self.products.rows(ROW_AT, pass)?;
             self.queue_turn(0, pass, [&source; 2], 0)?;
         } else if self.failed {
@@ -392,7 +412,7 @@ impl NanoOperators {
         let kept = self.products.rows(shortcut_at(pass), pass)?;
         let streams = match pass {
             NanoTurn::Row => self.residual.streams()?,
-            NanoTurn::Block(tokens) => self.products.streams(tokens)?,
+            NanoTurn::Rows(_) | NanoTurn::Block(_) => self.products.streams(pass)?,
         };
         self.residual
             .queue(index, &streams, updates, [&row, &kept], terms)
@@ -417,50 +437,81 @@ impl NanoOperators {
         Ok(())
     }
 
+    /// Put a prompt block aside between two layers. Its rows and streams stay in the block scratch, which no decode row
+    /// uses, so decode rows may run until [`Self::take_up`].
+    pub(super) fn put_aside(&mut self) -> Result<AsideRows, EngineError> {
+        match self.turn.take() {
+            Some((turn, pass @ NanoTurn::Block(_))) => {
+                self.failed = false;
+                Ok(AsideRows { turn, pass })
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    /// Go on with the block that [`Self::put_aside`] left, behind the same turn.
+    pub(super) fn take_up(&mut self, aside: AsideRows) -> Result<(), EngineError> {
+        if self.failed || self.turn.is_some() {
+            return Err(invalid());
+        }
+        self.failed = true;
+        self.turn = Some((aside.turn, aside.pass));
+        Ok(())
+    }
+
     /// The rows of a pass whose turns are all queued.
     fn ended(&mut self) -> Option<NanoTurn> {
         let (turn, pass) = self.turn.take()?;
         (turn + 1 == self.residual.steps.len()).then_some(pass)
     }
 
-    /// End the row behind its last part. Its scores stay on the coordinator for the picks, unwaited, and carry every
-    /// earlier nonfinite value. A row without scores is waited for and checked. A stage of a span before the last leaves
-    /// the streams, unwaited.
-    pub(super) fn close(&mut self, scores: bool) -> Result<(), EngineError> {
-        if !self.residual.head {
-            self.failed = false;
-            return Ok(());
-        }
-        if scores {
-            self.score()?;
-        } else {
-            self.products.fetch(ROW_AT)?;
+    /// End the rows of a decode pass behind their last part. With `scores` those of every row stay on the coordinator for
+    /// the picks, unwaited, and carry every earlier nonfinite value. A stage of a span before the last leaves the streams.
+    pub(super) fn close(&mut self, pass: NanoTurn, scores: bool) -> Result<(), EngineError> {
+        if self.residual.head && scores {
+            match pass {
+                NanoTurn::Row => self.score()?,
+                _ => {
+                    self.products.queue_scores_rows(pass)?;
+                    self.picks()?.queue(true, pass.tokens())?;
+                }
+            }
         }
         self.failed = false;
         Ok(())
     }
 
-    /// Wait for a prompt block, check its last row and leave the scores of that row as `close` does.
-    pub(super) fn close_rows(&mut self, scores: bool) -> Result<(), EngineError> {
+    /// End a prompt block and leave the scores of the rows at `ends` as `close` does.
+    pub(super) fn close_rows(&mut self, ends: &[usize]) -> Result<(), EngineError> {
         let Some(NanoTurn::Block(tokens)) = self.ended() else {
             return Err(invalid());
         };
-        if !self.residual.head {
-            self.failed = false;
-            return Ok(());
-        }
-        let last = self.products.fetch_last(tokens)?;
-        if scores {
-            self.products.load(ROW_AT, &last)?;
-            self.score()?;
+        if self.residual.head && !ends.is_empty() {
+            self.products.hand_rows(tokens, ends)?;
+            if ends.len() == 1 {
+                self.score()?;
+            } else {
+                self.products
+                    .queue_scores_rows(NanoTurn::Rows(ends.len()))?;
+                self.picks()?.queue(true, ends.len())?;
+            }
         }
         self.failed = false;
         Ok(())
+    }
+
+    /// The update of a sparse layer from the merged rows that its attention left.
+    pub(super) fn output(&mut self, id: usize, pass: NanoTurn) -> Result<Update, EngineError> {
+        let at = match pass {
+            NanoTurn::Row => self.products.output(id)?,
+            _ => self.products.output_rows(id, pass)?,
+        };
+        Ok(Update { at, extra: None })
     }
 
     fn score(&mut self) -> Result<(), EngineError> {
         self.products.queue_scores()?;
-        self.picks()?.mask()
+        self.picks()?.queue(false, 1)
     }
 }
 

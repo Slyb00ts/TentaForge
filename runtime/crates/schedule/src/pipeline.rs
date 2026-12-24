@@ -35,6 +35,22 @@ pub struct WaveCell {
     pub slot_free: Option<(usize, usize)>,
 }
 
+impl WaveCell {
+    /// Pass `pass` of stage `stage` among `stages`, with `depth` hand-off slots between two stages.
+    #[must_use]
+    pub fn of(stage: usize, pass: usize, stages: usize, depth: usize) -> Self {
+        Self {
+            stage,
+            pass,
+            slot: pass % depth,
+            after: stage.checked_sub(1).map(|before| (before, pass)),
+            slot_free: (stage + 1 < stages)
+                .then(|| pass.checked_sub(depth).map(|earlier| (stage + 1, earlier)))
+                .flatten(),
+        }
+    }
+}
+
 /// **The order to enqueue `passes` consecutive passes of one prompt over `stages` layer stages with `depth` hand-off
 /// slots between two stages**: tick by tick, every stage `s` whose pass `t - s` exists, the last stage first (a backend
 /// whose host writes of a stage's pass wait for that stage's card has fed every later stage by then); each cell names the
@@ -65,15 +81,7 @@ pub fn wavefront(passes: usize, stages: usize, depth: usize) -> io::Result<Vec<W
             let Some(pass) = tick.checked_sub(stage).filter(|pass| *pass < passes) else {
                 continue;
             };
-            cells.push(WaveCell {
-                stage,
-                pass,
-                slot: pass % depth,
-                after: stage.checked_sub(1).map(|before| (before, pass)),
-                slot_free: (stage + 1 < stages)
-                    .then(|| pass.checked_sub(depth).map(|earlier| (stage + 1, earlier)))
-                    .flatten(),
-            });
+            cells.push(WaveCell::of(stage, pass, stages, depth));
         }
     }
     Ok(cells)

@@ -40,6 +40,7 @@ pub(crate) mod dflash;
 mod graph;
 pub(crate) mod group;
 mod pool;
+pub(crate) use pool::{PageMaps, page_arena, pool_arena, stream_extent_blocks};
 mod serve;
 pub(crate) mod span;
 pub(crate) mod step;

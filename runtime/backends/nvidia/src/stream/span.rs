@@ -13,7 +13,7 @@ use super::step::RoutedStreamPass;
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::StepEngine;
 use crate::plugin::WidePass;
-use crate::span_wave::SpanLinks;
+use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLinks};
 use tenta_execution_artifact::DFlashShape;
 
 /// The refusal of a word a span by layers has no part for.
@@ -88,7 +88,7 @@ impl NvidiaStreamSpan {
             .zip(inboxes)
             .map(|(stage, bytes)| (&stage._card, bytes))
             .collect();
-        let links = SpanLinks::new(&ends)?;
+        let links = SpanLinks::new(&ends, SPAN_HANDOFF_SLOTS)?;
         Ok(Self {
             stages,
             links,

@@ -73,6 +73,8 @@ struct Cut {
     warps: [u32; 2],
     /// Blocks a multiprocessor should hold, which bounds the registers.
     resident: u32,
+    /// Turns of a row that the second cache is asked for before they are read, or none.
+    ahead: u32,
 }
 
 /// The cut of every full block. A lane holds 64 sums under it.
@@ -80,9 +82,21 @@ const CUT: Cut = Cut {
     tile: [8, 8],
     warps: [4, 2],
     resident: 1,
+    ahead: 0,
 };
 
 impl Cut {
+    /// The same cut as a target reads an encoding. The memory of the GB10 answers these faster where the second cache was asked
+    /// a turn before the first: 2 to 32 tokens of a matrix of 4,608 or 9,216 rows took 6 to 18 % less. IQ4_XS and the
+    /// encodings without blocks do not gain.
+    fn ahead(self, target: Target, ggml: u32) -> Self {
+        let ahead = match (target, ggml) {
+            (Target::Sm121a, 8 | 12..=14) => 1,
+            _ => 0,
+        };
+        Self { ahead, ..self }
+    }
+
     /// The same cut for an axis that may be shorter than its tile. Such an axis takes the widest power of
     /// two that it fills, in one tile a block.
     fn fit(self, axes: [u32; 2]) -> Option<Self> {
@@ -194,6 +208,7 @@ pub fn prefill_product(
     let (Some(launch), Some(cut)) = (prefill_grid(ggml, width, axes, bytes), CUT.fit(axes)) else {
         return Err(invalid);
     };
+    let cut = cut.ahead(target, ggml);
     Ok((program(target, ggml, width, cut, activate)?, launch))
 }
 
@@ -341,6 +356,15 @@ impl Near {
             let (at, turn) = self.starts[start];
             let offset = offset + turns * turn;
             k.line(format!("{guard}ld.global.{kind} {word}, [{at}+{offset}];"));
+        }
+    }
+
+    // Ask the second cache for the lane's share of the weights of that turn.
+    fn fetch(&self, k: &mut KernelBuilder, guard: &str, turns: u32) {
+        for &(start, offset, ..) in self.places.iter().filter(|place| place.0 == 0) {
+            let (at, turn) = self.starts[start];
+            let offset = offset + turns * turn;
+            k.line(format!("{guard}prefetch.global.L2 [{at}+{offset}];"));
         }
     }
 }
@@ -761,12 +785,19 @@ fn program(
         .collect();
     let seen = k.reg(RegClass::B32);
     k.line(format!("mov.b32 {seen}, 0;"));
+    let ahead = cut.ahead.min(width / TURN);
+    (0..ahead).for_each(|turn| near.fetch(k, "", turn));
     near.ask(k, "", 0);
     k.line(format!("mov.u32 {n}, {};", width / TURN));
     k.label("turn_loop")?;
     // Whether a turn lies behind this one.
     k.line(format!("sub.u32 {n}, {n}, 1;"));
     k.line(format!("setp.ne.u32 {p}, {n}, 0;"));
+    if (1..width / TURN).contains(&ahead) {
+        let reached = k.reg(RegClass::Pred);
+        k.line(format!("setp.ge.u32 {reached}, {n}, {ahead};"));
+        near.fetch(k, &format!("@{reached} "), ahead);
+    }
     for g in 0u32..8 {
         let shared = match ggml {
             12 | 13 => g.is_multiple_of(4),

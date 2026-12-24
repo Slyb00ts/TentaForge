@@ -13,7 +13,8 @@
 //! rule, attention, cache append) each run over their own seat's rows with the seat's own state and table.
 //!
 //! The engine's pass carries `per_seat` consecutive rows for each seat, so chunks of one length share a pass; a
-//! chunk of another length goes in a pass of its own length. Chunks beyond the pass's rows fill further passes.
+//! chunk of another length goes in a pass of its own length. Chunks beyond the pass's rows fill further passes. An engine
+//! that packs prompts ([`StepEngine::packs_prompts`]) takes the prompt chunks of a call whole and cuts the passes itself.
 //!
 //! **A chunk's class is the word's, never its width** (ABI 65): a chunk marked `PREFILL_CHUNK_DECODE_ROW` (a mixed
 //! round's decode row) is a decode step of its seat, its recurrence the per-token rule; every other chunk, a one-token
@@ -76,6 +77,15 @@ pub(crate) struct PrefillChunkIn {
     pub(crate) tokens: Vec<u32>,
     /// The absolute position one past the chunk's prompt (ABI 48).
     pub(crate) prompt_end: u64,
+}
+
+/// How the chunks of a call run side by side.
+#[derive(Clone, Copy)]
+enum Together {
+    /// One pass over runs of any length and class ([`StepEngine::step_runs`]).
+    Mixed,
+    /// Prompt chunks in passes that the engine cuts, under the call's cut budget ([`StepEngine::step_prompts`]).
+    Prompts(Option<Duration>),
 }
 
 /// The chunks that share one pass, by index into the call: one length and one class.
@@ -233,7 +243,23 @@ impl<E: StepEngine> ServedModel<E> {
             && total_rows <= self.prompt_pass_rows()
             && self.engine.mixed_pass()
             && !images_involved;
-        if mixed {
+        // an engine that cuts a call into passes of its own takes every call of prompt rows, under the call's cut budget
+        let packs = self.engine.packs_prompts()
+            && !images_involved
+            && chunks.iter().all(|chunk| !chunk.decode_row);
+        let together = if packs {
+            // a chunk from zero over a seat that holds positions resets it, an effect: such a call runs whole
+            let resets = |(chunk, seat): (&PrefillChunkIn, &usize)| {
+                chunk.first == 0 && self.seats.held(*seat) > 0
+            };
+            let budget = self.prompt_cut;
+            Some(Together::Prompts(
+                budget.filter(|_| !chunks.iter().zip(&seats).any(resets)),
+            ))
+        } else {
+            mixed.then_some(Together::Mixed)
+        };
+        if together.is_some() {
             // refused before any effect: a seat with a verify run pending takes no other word
             for &seat in &seats {
                 self.not_pending(seat)?;
@@ -251,8 +277,8 @@ impl<E: StepEngine> ServedModel<E> {
             runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
         let through = reaches.iter().map(|&(_, reach)| reach).max().unwrap_or(0);
         self.retake_staging_windows(&prompts, &reaches, through)?;
-        if mixed {
-            return self.prefill_mixed(chunks, &seats, &destination, rows, answers);
+        if let Some(road) = together {
+            return self.prefill_together(chunks, &seats, &destination, road, rows, answers);
         }
         // **a lone prompt chunk under a cut budget** (ABI 80): one chunk of prompt rows, no image, on an engine that cuts
         // over this pool's lanes; every other call runs its passes whole
@@ -489,29 +515,35 @@ impl<E: StepEngine> ServedModel<E> {
         Ok(())
     }
 
-    /// **The chunks of one call as one engine pass** ([`crate::engine::Engine::step_runs`]): `seats[i]` is chunk `i`'s
-    /// seat, every chunk already admitted, `destination[i]` where its answer goes. The head is read for the deciding
-    /// chunks' last rows only, so a decode row (a deciding chunk of one token) is answered exactly as `decode_batched`
-    /// answers it. Where a chunk is flagged for its pick the engine picks every head row on the card
-    /// ([`StepEngine::greedy_picks`]) and only the unflagged rows cross; an engine that picks nothing on its card has
-    /// the flagged rows read and scanned here.
-    fn prefill_mixed(
+    /// **The chunks of one call in passes that they share** ([`Together`]): `seats[i]` is chunk `i`'s seat, every chunk
+    /// already admitted, `destination[i]` where its answer goes. The head is read for the deciding chunks' last rows only,
+    /// so a decode row (a deciding chunk of one token) is answered exactly as `decode_batched` answers it. Where a chunk is
+    /// flagged for its pick the engine picks every head row on the card ([`StepEngine::greedy_picks`]) and only the
+    /// unflagged rows cross; an engine that picks nothing on its card has the flagged rows read and scanned here.
+    ///
+    /// # Errors
+    /// [`NvidiaRefusal::StepInFlight`] `a-prompt-pass-cut` for a call that stopped at a layer's end with nothing
+    /// committed, or a refusal met in its passes ([`rows_partial`]).
+    fn prefill_together(
         &mut self,
         chunks: &[PrefillChunkIn],
         seats: &[usize],
         destination: &[Option<Answer>],
+        road: Together,
         rows: &mut [&mut [f32]],
         answers: &mut [GreedyPickRepr],
     ) -> NvidiaResult<u64> {
         let partial = rows_partial;
         let mut heads = Vec::new();
+        let mut deciding = Vec::new();
         // each head's answer, in head order
         let mut answer_of = Vec::new();
         let mut end = 0usize;
-        for (chunk, answer) in chunks.iter().zip(destination) {
+        for (at, (chunk, answer)) in chunks.iter().zip(destination).enumerate() {
             end += chunk.tokens.len();
             if let Some(answer) = answer {
                 heads.push(u32::try_from(end - 1).map_err(|_| NvidiaRefusal::TooLarge)?);
+                deciding.push(at);
                 answer_of.push(*answer);
             }
         }
@@ -521,29 +553,43 @@ impl<E: StepEngine> ServedModel<E> {
         let started = Instant::now();
         let answered = self
             .run(seats, |served| {
-                let mut runs = Vec::with_capacity(chunks.len());
+                let runs = chunks
+                    .iter()
+                    .map(|chunk| {
+                        Ok(MixedRun {
+                            slot: chunk.slot,
+                            first: u32::try_from(chunk.first)
+                                .map_err(|_| NvidiaRefusal::TooLarge)?,
+                            tokens: &chunk.tokens,
+                            decode: chunk.decode_row,
+                        })
+                    })
+                    .collect::<NvidiaResult<Vec<_>>>()?;
+                // a call that goes on is not prepared again: its seats stand where their last committed chunks left them
+                let goes_on = matches!(road, Together::Prompts(_))
+                    && served.engine.resumes_prompts(&runs, &deciding);
                 let mut marks = Vec::new();
-                for chunk in chunks {
-                    let seat = index(chunk.slot)?;
-                    let first =
-                        usize::try_from(chunk.first).map_err(|_| NvidiaRefusal::TooLarge)?;
-                    served.prepare(seat, first + chunk.tokens.len(), first == 0)?;
+                for (&seat, run) in seats.iter().zip(&runs) {
+                    let first = run.first as usize;
+                    if !goes_on {
+                        served.prepare(seat, first + run.tokens.len(), first == 0)?;
+                    }
                     marks.extend(served.seats.take_marks(std::iter::once((
                         seat,
-                        tenta_pool_runtime::next_pass_first(first, chunk.tokens.len(), false),
+                        tenta_pool_runtime::next_pass_first(first, run.tokens.len(), false),
                     ))));
-                    runs.push(MixedRun {
-                        slot: chunk.slot,
-                        first: u32::try_from(first).map_err(|_| NvidiaRefusal::TooLarge)?,
-                        tokens: &chunk.tokens,
-                        decode: chunk.decode_row,
-                    });
                 }
-                served.make_ring_room(runs.iter().map(|run| run.slot as usize))?;
-                served
-                    .engine
-                    .step_runs(&runs, &heads)
-                    .map_err(engine_failed("engine-step"))?;
+                served.make_ring_room(seats.iter().copied())?;
+                let stopped = match road {
+                    Together::Mixed => served.engine.step_runs(&runs, &heads).map(|()| false),
+                    Together::Prompts(budget) => {
+                        served.engine.step_prompts(&runs, &deciding, budget)
+                    }
+                }
+                .map_err(engine_failed("engine-step"))?;
+                if stopped {
+                    return Ok(None);
+                }
                 for chunk in chunks {
                     served.seats.set_held(
                         index(chunk.slot)?,
@@ -565,10 +611,12 @@ impl<E: StepEngine> ServedModel<E> {
                         read.push(served.read_row(head)?);
                     }
                 }
-                Ok((picks, read, marks))
+                Ok(Some((picks, read, marks)))
             })
             .map_err(partial)?;
-        let (picks, read, marks) = answered;
+        let Some((picks, read, marks)) = answered else {
+            return Err(NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT));
+        };
         self.commit_ring_marks(marks);
         let mut read = read.into_iter();
         for (head, answer) in answer_of.into_iter().enumerate() {

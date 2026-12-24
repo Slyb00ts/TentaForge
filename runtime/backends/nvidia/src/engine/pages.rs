@@ -175,6 +175,11 @@ impl RecurrentPagePool {
         }
     }
 
+    /// The bytes of one page over every arena.
+    pub(crate) const fn page_bytes(&self) -> u64 {
+        self.page_bytes
+    }
+
     /// The seat's page, if it holds one.
     pub(crate) fn page(&self, seat: usize) -> Option<u32> {
         self.table.slot(RecordKind::State, seat)

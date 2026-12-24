@@ -1365,11 +1365,13 @@ extern "C" fn get_placement_ledger(
             let report = crate::plugin::placement::report(
                 &crate::plugin::card::CardFacts::of_card(&dev.card),
             )?;
-            if let Some(held) = state.nano_holding(&dev, &seat)? {
-                return crate::plugin::nano::ledger(
-                    &held,
-                    (report.device_total, report.device_free),
-                );
+            if state.runs_nano(&dev, &seat)? {
+                // what its seats hold changes as they grow, so the engine answers
+                drop(state);
+                let ledger = with_seat(&seat, GroupFunction::GetPlacementLedger, |served, _| {
+                    served.engine().rank_ledger(0)
+                });
+                return ledger?.ok_or(NvidiaRefusal::OutOfRange);
             }
             if tower {
                 return crate::plugin::seats::tower_placement_ledger(

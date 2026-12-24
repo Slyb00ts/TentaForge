@@ -9,7 +9,7 @@ use super::*;
 #[test]
 fn the_program_builds_and_joins_its_lanes() {
     for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-        let kernel = nano_route(target).unwrap();
+        let kernel = nano_route(target, Jobs::Own).unwrap();
         let bounds = kernel.descriptor.bounds;
         assert_eq!(bounds.max_local_bytes, 0);
         assert_eq!(bounds.static_shared_bytes, 2768);
@@ -24,24 +24,50 @@ fn the_program_builds_and_joins_its_lanes() {
     );
 }
 
-/// The launches do not depend on the picks, so they are those that a host's choice of any ten experts gets.
+/// What the host writes for the jobs of a pass, whose experts come row by row, and the launches over it: the up
+/// descriptors, the latent rows and the down descriptors.
+fn host_packet(
+    target: Target,
+    [up, down]: [u64; 2],
+    ids: &[[usize; 10]],
+    latents: &[u8],
+) -> (Vec<u8>, [LaunchConfig; 2]) {
+    let jobs = ids.as_flattened();
+    let rows: Vec<_> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i / 10))
+        .collect();
+    let lines: Vec<_> = jobs.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut packet = vec![0; ROUTE_PACKET * ids.len()];
+    let (above, below) = packet.split_at_mut(DOWN_AT as usize * ids.len());
+    let (heads, body) = above.split_at_mut(16 * jobs.len());
+    body.copy_from_slice(latents);
+    let activated = jobs.len() * 4 * INNER as usize;
+    let bank = (target, 8);
+    let shape = (LATENT, INNER);
+    let up = block_descriptors(bank, shape, up, &rows, latents.len(), activated, heads);
+    let shape = (INNER, LATENT);
+    let found = jobs.len() * 4 * LATENT as usize;
+    let down = block_descriptors(bank, shape, down, &lines, activated, found, below);
+    (packet, [up.unwrap(), down.unwrap()])
+}
+
+/// The launches do not depend on the picks, so they are those that a host's choice of any ten experts a row gets.
 #[test]
 fn the_launches_are_those_of_any_choice() {
     let target = Target::Sm121a;
     let [up, down] = [4096 * 24, 768 * 128].map(|blocks| 34 * blocks * u64::from(EXPERTS));
-    let (strides, launches) =
-        nano_expert_launches([((target, 8), up), ((target, 8), down)]).unwrap();
-    assert_eq!(strides, [up, down].map(|bytes| bytes / 512));
-    let ids = [511, 3, 77, 200, 0, 9, 450, 31, 32, 256];
-    let mut packet = [0; ROUTE_PACKET];
-    let (above, below) = packet.split_at_mut(DOWN_AT as usize);
-    let activated = 40 * INNER as usize;
-    let host = [
-        pack_experts((target, 8), LATENT, up, &ids, &[0.; 768], activated, above),
-        down_descriptors((target, 8), down, &ids, activated, 30_720, below),
-    ];
-    assert_eq!(host.map(Option::unwrap), launches);
-    assert!(nano_expert_launches([((target, 8), up + 1), ((target, 8), down)]).is_none());
+    let banks = [((target, 8), up), ((target, 8), down)];
+    for rows in 1..=8 {
+        let (strides, launches) = nano_expert_launches(banks, rows).unwrap();
+        assert_eq!(strides, [up, down].map(|bytes| bytes / 512));
+        let ids = vec![[511, 3, 77, 200, 0, 9, 450, 31, 32, 256]; rows];
+        let latents = vec![0; 4 * 768 * rows];
+        let (_, host) = host_packet(target, [up, down], &ids, &latents);
+        assert_eq!(host, launches);
+    }
+    assert!(nano_expert_launches([((target, 8), up + 1), ((target, 8), down)], 1).is_none());
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -164,20 +190,25 @@ mod card {
 
     #[test]
     #[ignore = "opens card 0"]
-    fn a_row_is_routed_to_the_bits_of_the_host() {
+    fn every_row_of_a_pass_is_routed_to_the_bits_of_the_host() {
         let card = Driver::load().unwrap().open(0).unwrap();
         let target = crate::engine::target_of(&card).unwrap();
         let modules = ModuleMap::new();
-        let kernel = nano_route(target).unwrap();
+        let kernel = nano_route(target, Jobs::Own).unwrap();
         let route = modules
             .load(&card, &kernel.descriptor, &kernel.image)
             .unwrap();
-        let [scores, bias, packet, gates] =
-            [ROUTE_SCORES, ROUTE_BIAS, ROUTE_PACKET, ROUTE_GATES].map(|n| card.alloc(n).unwrap());
+        let bias = card.alloc(ROUTE_BIAS).unwrap();
         let (up, down) = (1_671_168_u64, 1_720_320_u64);
         let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
-        let run = |x: &[f32], b: &[f32], latent: &[f32]| {
-            scores.write(&bytes(&[x, latent].concat())).unwrap();
+        // The scores of every row lie before the latent rows.
+        let run = |x: &[Vec<f32>], b: &[f32], latents: &[Vec<f32>]| {
+            let n = x.len();
+            let [scores, packet, gates] = [ROUTE_SCORES, ROUTE_PACKET, ROUTE_GATES]
+                .map(|bytes| card.alloc(n * bytes).unwrap());
+            scores
+                .write(&bytes(&[x.concat(), latents.concat()].concat()))
+                .unwrap();
             bias.write(&bytes(b)).unwrap();
             let args = [
                 Arg::Ptr(&scores),
@@ -187,56 +218,67 @@ mod card {
                 Arg::U64(up),
                 Arg::U64(down),
             ];
-            route.launch(&ROUTE_GRID, &args, None).unwrap();
-            let mut found = [vec![0; ROUTE_PACKET], vec![0; ROUTE_GATES]];
+            route.launch(&route_grid(n as u32), &args, None).unwrap();
+            let mut found = [vec![0; packet.len()], vec![0; gates.len()]];
             packet.read(&mut found[0]).unwrap();
             gates.read(&mut found[1]).unwrap();
             found
         };
         for index in 0..ROWS {
-            let [x, b] = case(index, &mut noise);
-            let latent = noise.row(768, 3.);
-            let (ids, weights) = expert_route(&x, &b).unwrap();
-            let mut expected = vec![0; ROUTE_PACKET];
-            let (head, tail) = expected.split_at_mut(DOWN_AT as usize);
-            let activated = 40 * INNER as usize;
-            for (at, (packed, stride)) in [(&mut *head, up), (&mut *tail, down)]
-                .into_iter()
-                .enumerate()
-            {
-                for (gate, &id) in ids.iter().enumerate() {
-                    let words = &mut packed[16 * gate..][..16];
-                    words[..8].copy_from_slice(&(stride * id as u64).to_le_bytes());
-                    let input = 160 + at * gate * 4 * INNER as usize;
-                    let output = gate * [4 * INNER as usize, 4 * 768][at];
-                    words[8..12].copy_from_slice(&(input as u32).to_le_bytes());
-                    words[12..].copy_from_slice(&(output as u32).to_le_bytes());
+            let rows = index % 8 + 1;
+            // The rows of a pass share the layer's correction.
+            let [_, b] = case(index, &mut noise);
+            let x: Vec<_> = (0..rows)
+                .map(|row| case(index + row, &mut noise)[0].clone())
+                .collect();
+            let latents: Vec<_> = (0..rows).map(|_| noise.row(768, 3.)).collect();
+            let routed = x.iter().map(|x| expert_route(x, &b).unwrap());
+            let (ids, weights): (Vec<_>, Vec<_>) = routed.unzip();
+            let banks = [up, down].map(|stride| stride * 512);
+            // The strides are not those of a bank of `Q8_0`, whose descriptors the host writes here.
+            let bank = 34 * 4096 * 24 * 512_u64;
+            let (mut expected, _) = host_packet(target, [bank; 2], &ids, &bytes(&latents.concat()));
+            let at = rows * DOWN_AT as usize;
+            for (job, &id) in ids.as_flattened().iter().enumerate() {
+                for (from, bank) in [0, at].into_iter().zip(banks) {
+                    let offset = bank / 512 * id as u64;
+                    expected[from + 16 * job..][..8].copy_from_slice(&offset.to_le_bytes());
                 }
             }
-            head[160..].copy_from_slice(&bytes(&latent));
-            let [found, gates] = run(&x, &b, &latent);
-            assert!(found == expected, "packet of row {index}");
-            let places = (0..10).map(|gate| NANO_LOCAL_ROW + gate);
-            let words = weights.iter().map(|w| w.to_bits()).chain(places);
-            let expected: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
-            assert!(gates == expected, "gates of row {index}: {weights:?}");
-
-            // The packets are those of the host for a bank of `Q8_0`, whose expert has other bytes.
-            let bank = 34 * 4096 * 24 * 512_u64;
-            let mut host = vec![0; ROUTE_PACKET];
-            let (above, below) = host.split_at_mut(DOWN_AT as usize);
-            pack_experts((target, 8), 768, bank, &ids, &latent, activated, above).unwrap();
-            down_descriptors((target, 8), bank, &ids, activated, 30_720, below).unwrap();
-            for (at, (own, other)) in host.chunks(4).zip(found.chunks(4)).enumerate() {
-                let strided = at % 4 < 2 && (at < 40 || at >= DOWN_AT as usize / 4);
-                assert!(strided || own == other, "word {at} of row {index}");
-            }
+            let [found, gates] = run(&x, &b, &latents);
+            assert!(found == expected, "packet of pass {index}");
+            let expected: Vec<u8> = weights
+                .iter()
+                .enumerate()
+                .flat_map(|(row, weights)| {
+                    let places = (0..10).map(move |gate| NANO_LOCAL_ROW + 10 * row as u32 + gate);
+                    weights.iter().map(|w| w.to_bits()).chain(places)
+                })
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert!(gates == expected, "gates of pass {index}: {weights:?}");
         }
+        // A row with a value that is no number has no weights, and the rows beside it keep theirs.
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            for at in [0, 31, 511, 512, 1023, 1024, 1279, 1280, 1791] {
-                let mut row = noise.row(1792, 2.);
-                row[at] = bad;
-                let [_, gates] = run(&row[..512], &row[1280..], &row[512..1280]);
+            for at in [0, 31, 511, 512, 1023, 1024, 1279] {
+                let mut x: Vec<_> = (0..3).map(|_| noise.row(512, 2.)).collect();
+                let mut latents: Vec<_> = (0..3).map(|_| noise.row(768, 2.)).collect();
+                let b = noise.row(512, 2.);
+                let [_, whole] = run(&x, &b, &latents);
+                if at < 512 {
+                    x[1][at] = bad;
+                } else {
+                    latents[1][at - 512] = bad;
+                }
+                let [_, gates] = run(&x, &b, &latents);
+                assert!(gates[..80] == whole[..80] && gates[160..] == whole[160..]);
+                let weights = gates[80..120].as_chunks::<4>().0;
+                assert!(weights.iter().all(|w| f32::from_le_bytes(*w).is_nan()));
+            }
+            for at in [0, 511] {
+                let mut b = noise.row(512, 2.);
+                b[at] = bad;
+                let [_, gates] = run(&[noise.row(512, 2.)], &b, &[noise.row(768, 2.)]);
                 let weights = gates[..40].as_chunks::<4>().0;
                 assert!(weights.iter().all(|w| f32::from_le_bytes(*w).is_nan()));
             }

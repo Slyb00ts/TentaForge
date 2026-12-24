@@ -22,13 +22,72 @@
 //! more) and the card copies them into the run's other rows, doubling the filled rows a copy, before the launches. The
 //! table the launches read is the same bytes, row for row.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::driver::{Card, DeviceBuffer, DeviceView, DriverError, Event, PinnedBuffer, Stream};
+use crate::driver::{
+    Card, DeviceBuffer, DeviceView, DriverError, Event, PinnedBuffer, Stream, StreamKind,
+};
 use crate::engine::StepRow;
 
 /// Bytes a staged upload is aligned to inside a region.
 const ALIGN: usize = 16;
+
+/// The staged uploads of an engine whose launches run on the default stream, on a stream of their own. It is a blocking
+/// one, so a copy runs behind what the default stream was given before it and ahead of what it is given after.
+pub(crate) struct Uploads {
+    staging: RowStaging,
+    /// The lock keeps the owners `Sync`: only an owner that nobody shares queues an upload.
+    stream: Mutex<Stream>,
+}
+
+impl Uploads {
+    /// Two regions of `region_bytes` each.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn new(card: &Arc<Card>, region_bytes: usize) -> Result<Self, DriverError> {
+        Ok(Self {
+            staging: RowStaging::new(card, region_bytes)?,
+            stream: Mutex::new(card.create_stream(StreamKind::blocking())?),
+        })
+    }
+
+    /// Start the uploads of the next pass. It waits for the copies of the pass before the last alone.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn begin(&mut self) -> Result<(), DriverError> {
+        let stream = self
+            .stream
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.staging.begin(stream)
+    }
+
+    /// Queue `bytes` into `view`, of their length.
+    ///
+    /// # Errors
+    /// A driver refusal, or `bytes` of another length than the view.
+    pub(crate) fn put(&mut self, view: &DeviceView<'_>, bytes: &[u8]) -> Result<(), DriverError> {
+        let stream = self
+            .stream
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.staging.put(view, bytes, stream)
+    }
+
+    /// Queue zeros into `view`, in order with the uploads.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn clear(&mut self, view: &DeviceView<'_>) -> Result<(), DriverError> {
+        let stream = self
+            .stream
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        view.fill_async(0, stream)
+    }
+}
 
 /// Two pinned regions, each with the event that ends its last use.
 pub(crate) struct RowStaging {

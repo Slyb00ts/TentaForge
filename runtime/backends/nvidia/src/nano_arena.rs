@@ -9,6 +9,7 @@ use crate::driver::{
 };
 use crate::engine::EngineError;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
+use crate::nano_seats::NanoSeatPlaces;
 use crate::plugin::runtime_overhead::{registration_growth_bytes, registration_table_bytes};
 use crate::span_wave::SPAN_HANDOFF_SLOTS;
 use std::collections::BTreeMap;
@@ -434,21 +435,9 @@ mod tests {
         original
     }
 
-    pub(super) fn seat(capacity: usize) -> NanoSeatPlan {
-        use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
-        let modes = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
-            PrecisionRoleRepr::request(
-                role,
-                PrecisionRoleRepr::REQUIRED,
-                tenta_core_types::encoding_code::PLAN_FP8_E4M3,
-                [0; 4],
-            )
-        });
+    pub(super) fn seat(positions: usize) -> NanoSeatPlan {
         NanoSeatPlan {
-            requested: modes.to_vec(),
-            effective: modes.to_vec(),
-            capacity,
-            verification: true,
+            places: NanoSeatPlaces::alone(positions),
             coded_prompt: false,
             ends: None,
         }
@@ -503,32 +492,30 @@ mod tests {
 
     #[test]
     #[ignore = "reads the retained Nano Q3 target"]
-    fn manifest_reservation_checks_every_rank_and_host_before_upload() {
+    fn manifest_reservation_checks_every_card_and_host_before_upload() {
         let original = retained_target();
         let manifest = original.produced().unwrap().manifest();
-        let mut plan = seat(128);
-        for ranks in [1, 2, 4] {
+        for ends in [None, Some(vec![20, 40]), Some(vec![10, 20, 30, 40])] {
+            let cards = ends.as_ref().map_or(1, Vec::len);
+            let plan = NanoSeatPlan { ends, ..seat(128) };
             let (limits, host) = plan
-                .required_bytes(manifest, &vec![u64::MAX; ranks], u64::MAX)
+                .required_bytes(manifest, &vec![u64::MAX; cards], u64::MAX)
                 .unwrap();
-            assert_eq!(limits.len(), ranks);
+            assert_eq!(limits.len(), cards);
             assert_eq!(
                 plan.required_bytes(manifest, &limits, host).unwrap(),
                 (limits.clone(), host)
             );
             assert!(plan.required_bytes(manifest, &limits, host - 1).is_err());
-            for rank in 0..ranks {
+            for card in 0..cards {
                 let mut short = limits.clone();
-                short[rank] -= 1;
+                short[card] -= 1;
                 assert!(plan.required_bytes(manifest, &short, host).is_err());
             }
-            plan.verification = false;
-            let (plain, plain_host) = plan.required_bytes(manifest, &limits, host).unwrap();
-            assert!(plain[0] < limits[0]);
-            assert_eq!(plain[1..], limits[1..]);
-            assert_eq!(plain_host, host);
-            plan.verification = true;
         }
+        // The experts of one stage lie on one card.
+        let shared = seat(128).required_bytes(manifest, &[u64::MAX; 2], u64::MAX);
+        assert!(shared.is_err());
     }
 
     #[test]
@@ -573,8 +560,10 @@ mod tables;
 
 #[path = "nano_operators.rs"]
 mod operators;
-use operators::STREAMS;
-pub use operators::{NanoOperators, NanoSession, NanoSpan};
+use operators::{GROUP_ROWS, GROUP_SLOTS, STREAMS};
+pub use operators::{
+    NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanToken,
+};
 
 /// Every loaded form is `Send` and `Sync`. A part that is only `Send`, such as
 /// the stream of a cached target, must not take either away from callers.
@@ -587,21 +576,16 @@ const _: () = {
     shared::<NanoTargetUpload>();
 };
 
-use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_execution_artifact::ExecutionManifest;
 
-/// One serialized target seat. The caller budgets code and staging separately.
+/// The seats of a target. The caller budgets code, staging and the memory that the seats take as they grow separately.
 pub struct NanoSeatPlan {
-    pub capacity: usize,
-    pub verification: bool,
+    pub places: NanoSeatPlaces,
     /// Whether the linear projections of a prompt read INT8 activations (ADR-0050 amendment of 2026-12-22). The rows
     /// of a decode step never do.
     pub coded_prompt: bool,
-    /// The layers that the stages of a span by layers end at, a card each. `None` shares the experts over the cards and
-    /// runs every layer on the first.
+    /// The layers that the stages of a span by layers end at, a card each. `None` runs every layer on one card.
     pub ends: Option<Vec<usize>>,
-    pub requested: Vec<PrecisionRoleRepr>,
-    pub effective: Vec<PrecisionRoleRepr>,
 }
 
 /// What one part takes of its cards beside the weights and of the host: the allowances before it, and after.
@@ -611,10 +595,15 @@ struct Reserve {
     after: (Vec<u64>, u64),
 }
 
-/// The card bytes that a later stage of a span takes for the streams of the stage before.
+/// The card bytes that a later stage of a span takes for the streams of the stage before: the slots of the prompt passes
+/// and those of the decode groups.
 const fn inbox_bytes(prompt: PromptShape) -> u64 {
-    let slot = (STREAMS * prompt.rows) as u64;
-    SPAN_HANDOFF_SLOTS as u64 * slot.next_multiple_of(CLASS_GRANULE)
+    let [passes, groups] = [(prompt.rows, SPAN_HANDOFF_SLOTS), (GROUP_ROWS, GROUP_SLOTS)];
+    slot_bytes(passes) + slot_bytes(groups)
+}
+
+const fn slot_bytes((rows, slots): (usize, usize)) -> u64 {
+    slots as u64 * ((STREAMS * rows) as u64).next_multiple_of(CLASS_GRANULE)
 }
 
 impl NanoSeatPlan {
@@ -645,7 +634,7 @@ impl NanoSeatPlan {
         inbox_bytes(PromptShape::of(false, self.coded_prompt))
     }
 
-    /// Price the seat's work of every part over `device`, what the weights leave of each card. The parts share the host.
+    /// Price the seats' work of every part over `device`, what the weights leave of each card. The parts share the host.
     fn reserve(
         &self,
         manifest: &ExecutionManifest,
@@ -662,19 +651,15 @@ impl NanoSeatPlan {
                 if !part.first() {
                     before.0 = debit(&[inbox_bytes(prompt)], &before.0)?;
                 }
+                for bytes in operators::beside(part.first(), part.last()) {
+                    before.0 = debit(&[bytes], &before.0)?;
+                }
                 let scope = NanoScope {
                     manifest,
                     layout,
                     part: &part,
                 };
-                let after = NanoSession::workspace(
-                    scope,
-                    (&before.0, host),
-                    self.capacity,
-                    self.verification,
-                    (&self.requested, &self.effective),
-                    prompt,
-                )?;
+                let after = NanoSession::workspace(scope, (&before.0, host), &self.places, prompt)?;
                 host = after.1;
                 Ok(Reserve {
                     part,
@@ -687,7 +672,8 @@ impl NanoSeatPlan {
 
     /// Host bytes that the seat registers with a card.
     pub(crate) const fn registered_bytes(&self) -> u64 {
-        handoff_bytes(PromptShape::of(false, self.coded_prompt).rows) as u64
+        let rows = PromptShape::of(false, self.coded_prompt).rows;
+        (handoff_bytes(rows) + operators::pinned_bytes(rows)) as u64
     }
 
     /// Estimate per-rank device bytes and host vector and sparse workspace bytes for this target and seat.
@@ -949,7 +935,7 @@ impl NanoTargetUpload {
         self.upload.put(component, offset, bytes, hash)
     }
 
-    /// Bind the seat over its parts, in the order of their layers: one, or one a stage of a span.
+    /// Bind the seats over their parts, in the order of their layers: one, or one a stage of a span.
     pub fn finish(self, manifest: &ExecutionManifest) -> Result<NanoSpan, EngineError> {
         if manifest.content_address().map_err(error)? != self.upload.address {
             return Err("wrong Nano target seal address".into());
@@ -962,11 +948,8 @@ impl NanoTargetUpload {
             let (session, left, host) = NanoSession::bind(
                 Arc::new(weights),
                 manifest,
-                device,
-                *host,
-                self.plan.capacity,
-                self.plan.verification,
-                (&self.plan.requested, &self.plan.effective),
+                (device, *host),
+                self.plan.places,
             )?;
             if (left, host) != part.after {
                 return Err("Nano target reservation changed at seal".into());

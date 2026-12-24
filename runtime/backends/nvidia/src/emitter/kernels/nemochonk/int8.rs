@@ -403,8 +403,8 @@ pub fn int8_rows_grid([columns, tokens]: [u32; 2]) -> Option<LaunchConfig> {
     )
 }
 
-/// Turn contiguous FP32 rows into rows of codes. A block that holds no finite magnitude raises the word `raised` and
-/// leaves nothing to trust. Bind `input` and `out`, a multiple of 16 bytes each, `raised`, then the columns of a row.
+/// Turn contiguous FP32 rows into rows of codes. A block that holds no finite magnitude raises its row's word of `raised`
+/// and leaves nothing to trust. Bind `input` and `out`, a multiple of 16 bytes each, `raised`, then the columns of a row.
 /// # Errors
 /// Invalid PTX.
 pub fn int8_rows(target: Target) -> Result<PtxKernel, EmitError> {
@@ -487,6 +487,7 @@ pub fn int8_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.eq.u32 {p}, {t}, 0;"));
     k.line(format!("@{p} st.global.f32 [{scales}], {scale};"));
     k.line(format!("setp.geu.f32 {p}, {most}, 0f7f800000;"));
+    k.line(format!("mad.wide.u32 {raised}, {token}, 4, {raised};"));
     k.line(format!("mov.b32 {tmp}, 1;"));
     k.line(format!("@{p} st.global.b32 [{raised}], {tmp};"));
     k.line("ret;");

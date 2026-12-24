@@ -1,20 +1,18 @@
 // =============================================================================
 // File: nano_operators.rs
 // Description: Nano token embedding, immutable gains and routed feed-forward.
-// Example: let embedding = operators.embedding(token)?;
+// Example: operators.open(&tokens, pass, &mut uploads)?;
 // =============================================================================
 
 use super::products::{NanoTurn, ROW_AT, SHORTCUT_AT};
 use super::routed::Latents;
 use super::tables::{self, LaneTable, LaneTables};
 use super::{NanoArenas, NanoExperts, NanoFeedForward, error};
-use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
-use crate::emitter::kernels::nano_product::{
-    nano_embedding_q6, nano_embedding_q6_grid, nano_packed_embedding, nano_packed_embedding_grid,
-};
+use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::emitter::kernels::nano_product::{TOKEN_SOURCE, nano_embedding, nano_embedding_grid};
 use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_HEAD;
 use crate::engine::{EngineError, target_of};
-use crate::kernel::LaunchConfig;
+use crate::row_staging::Uploads;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tenta_core_types::ModelShape;
@@ -37,13 +35,34 @@ const MODEL: ModelShape = ModelShape::nemochonk_nano();
 const WIDTH: usize = MODEL.hidden;
 type Gains = Vec<BTreeMap<String, Vec<f32>>>;
 
+/// Where a row of a pass takes its token from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowToken {
+    Id(u32),
+    /// The device address of a word that holds it once the pass runs. A number that is no token is read as the last one.
+    Word(u64),
+}
+
+impl RowToken {
+    /// Whether it may be a token of the target.
+    fn admits(self) -> bool {
+        match self {
+            Self::Id(token) => (token as usize) < MODEL.vocabulary,
+            Self::Word(at) => at != 0 && at.is_multiple_of(4),
+        }
+    }
+}
+
 struct Lookup {
     function: Arc<LoadedKernel>,
-    grid: LaunchConfig,
+    code: u32,
+    /// Bytes of a token's row, and where the matrix starts.
     stride: usize,
     offset: usize,
-    rows: usize,
+    /// The embedding of a decode row alone, and behind it where the rows of the next pass find their tokens.
     output: DeviceBuffer,
+    /// Most rows of a pass.
+    most: usize,
     map: Option<LaneTable>,
 }
 
@@ -70,44 +89,75 @@ impl Lookup {
             .ok_or("missing Nano embedding")?;
         let g = t.nano_row_geometry().map_err(error)?;
         let (rank, start, len) = weights.resident(t.span, t.offset, g.rows)?;
-        if rank != 0 || len != t.length || g.columns != WIDTH as u64 {
+        let whole = [g.columns, g.rows] == [WIDTH, MODEL.vocabulary].map(|n| n as u64);
+        if rank != 0 || len != t.length || !whole {
             return Err("invalid Nano embedding placement".into());
         }
-        let stride = usize::try_from(g.stride).map_err(error)?;
         let card = weights.buffers[rank].card();
-        let target = target_of(card)?;
         let code = g.ggml_type;
-        let size = WIDTH * 4;
-        debit(left, size)?;
-        let map = if code == 12 { tables.of(code)? } else { None };
-        let (kernel, grid) = if code == 14 {
-            (
-                nano_embedding_q6(target),
-                nano_embedding_q6_grid([stride, size]),
-            )
-        } else {
-            (
-                nano_packed_embedding(target, code),
-                nano_packed_embedding_grid(
-                    code,
-                    [stride, size, map.as_ref().map_or(0, LaneTable::len)],
-                ),
-            )
-        };
-        let grid = grid.ok_or("unsupported Nano embedding")?;
+        let most = weights.prompt().rows;
+        debit(left, Self::work(most))?;
+        let kernel = nano_embedding(target_of(card)?, code);
         let kernel = kernel.map_err(|e| EngineError(format!("{e:?}")))?;
         let function = ModuleMap::new()
             .load(card, &kernel.descriptor, &kernel.image)
             .map_err(error)?;
         Ok(Self {
             function,
-            grid,
-            stride,
+            code,
+            stride: usize::try_from(g.stride).map_err(error)?,
             offset: usize::try_from(start).map_err(error)?,
-            rows: usize::try_from(g.rows).map_err(error)?,
-            output: card.alloc(size)?,
-            map,
+            output: card.alloc(Self::work(most))?,
+            most,
+            map: if code == 12 { tables.of(code)? } else { None },
         })
+    }
+
+    /// Bytes for passes of at most `rows` rows.
+    const fn work(rows: usize) -> usize {
+        4 * WIDTH + rows * (TOKEN_SOURCE + 4)
+    }
+
+    /// Queue the embeddings of a pass's rows into `out`.
+    fn queue(
+        &self,
+        arena: &DeviceBuffer,
+        tokens: &[RowToken],
+        out: &DeviceView<'_>,
+        uploads: &mut Uploads,
+    ) -> Result<(), EngineError> {
+        let invalid = || EngineError::from("invalid Nano lookup");
+        let rows = tokens.len();
+        if rows > self.most || !tokens.iter().all(|token| token.admits()) {
+            return Err(invalid());
+        }
+        let map = self.map.as_ref().map(LaneTable::view).transpose()?;
+        let table = map.as_ref().map_or(0, DeviceView::len);
+        let sources = self.output.view(4 * WIDTH, rows * TOKEN_SOURCE)?;
+        let bytes = [self.stride, sources.len(), out.len(), table];
+        let grid = nano_embedding_grid(self.code, rows, bytes).ok_or_else(invalid)?;
+        let ids = self.output.view(4 * WIDTH + sources.len(), 4 * rows)?;
+        let mut sent = Vec::with_capacity(sources.len() + ids.len());
+        for (row, token) in tokens.iter().enumerate() {
+            let at = match *token {
+                RowToken::Id(_) => ids.address() + 4 * row as u64,
+                RowToken::Word(at) => at,
+            };
+            sent.extend(at.to_le_bytes());
+        }
+        for token in tokens {
+            let id = match *token {
+                RowToken::Id(id) => id,
+                RowToken::Word(_) => 0,
+            };
+            sent.extend(id.to_le_bytes());
+        }
+        uploads.put(&self.output.view(4 * WIDTH, sent.len())?, &sent)?;
+        let matrix = arena.view(self.offset, MODEL.vocabulary * self.stride)?;
+        let mut args = vec![Arg::View(&matrix), Arg::View(&sources), Arg::View(out)];
+        args.extend(map.as_ref().map(Arg::View));
+        args.push(Arg::U32(MODEL.vocabulary as u32));
+        self.function.launch(&grid, &args, None).map_err(error)
     }
 }
 
@@ -248,7 +298,10 @@ impl NanoOperators {
         left[0] = remainder;
         let picks = if weights.part.last() {
             debit(&mut left[0], picks::WORK)?;
-            Some(CardPicks::bind(products.scores()?)?)
+            Some(CardPicks::bind(
+                products.scores()?,
+                products.scores_rows()?,
+            )?)
         } else {
             None
         };
@@ -280,35 +333,23 @@ impl NanoOperators {
         picks.ok_or_else(|| "this Nano stage has no head".into())
     }
 
-    pub fn embedding(&mut self, token: usize) -> Result<[f32; WIDTH], EngineError> {
-        self.look_up(token)?;
-        let mut bytes = [0u8; WIDTH * 4];
-        self.lookup()?.output.view(0, 4 * WIDTH)?.read(&mut bytes)?;
-        let out: [f32; WIDTH] =
-            std::array::from_fn(|i| f32::from_le_bytes(bytes.as_chunks::<4>().0[i]));
-        if !row_fits(&out) {
-            return Err("nonfinite Nano embedding".into());
-        }
-        self.failed = false;
-        Ok(out)
-    }
-
-    /// Queue one lookup and leave its row on the coordinator.
-    fn look_up(&mut self, token: usize) -> Result<(), EngineError> {
+    /// Queue the embeddings of a pass's rows, a decode row's to its own place and those of several to the start of their
+    /// scratch.
+    fn look_up(
+        &mut self,
+        tokens: &[RowToken],
+        pass: NanoTurn,
+        uploads: &mut Uploads,
+    ) -> Result<(), EngineError> {
         let l = self.lookup()?;
-        if self.failed || token >= l.rows {
+        if self.failed || pass.tokens() != tokens.len() || !self.products.admits(pass) {
             return Err("invalid Nano lookup".into());
         }
-        let start = token
-            .checked_mul(l.stride)
-            .and_then(|b| l.offset.checked_add(b))
-            .ok_or("Nano embedding offset")?;
-        let src = self.weights.buffers[0].view(start, l.stride)?;
-        let dst = l.output.view(0, 4 * WIDTH)?;
-        let mut args = vec![Arg::View(&src), Arg::View(&dst)];
-        let map = l.map.as_ref().map(LaneTable::view).transpose()?;
-        args.extend(map.as_ref().map(Arg::View));
-        let queued = l.function.launch(&l.grid, &args, None).map_err(error);
+        let out = match pass {
+            NanoTurn::Row => l.output.view(0, 4 * WIDTH)?,
+            NanoTurn::Rows(_) | NanoTurn::Block(_) => self.products.rows(ROW_AT, pass)?,
+        };
+        let queued = l.queue(&self.weights.buffers[0], tokens, &out, uploads);
         self.failed = true;
         queued
     }
@@ -378,7 +419,7 @@ impl NanoOperators {
             let head = target.part(0, NANO_PACKET_HEAD)?;
             let experts = &mut self.experts;
             self.products.route_on_card(id, |scores| {
-                experts.choose(id, [scores, &correction, &head])
+                experts.choose((id, 1), [scores, &correction, &head])
             })?;
             // The shared branch has run beside them.
             self.experts.join()?;
@@ -407,57 +448,32 @@ impl Drop for NanoOperators {
 
 #[path = "nano_context.rs"]
 mod context;
+#[path = "nano_passes.rs"]
+mod passes;
 #[path = "nano_session.rs"]
 mod session;
-pub use session::NanoSession;
+pub use session::{NanoSession, SeatRows};
 #[path = "nano_span.rs"]
 mod span;
-pub use span::NanoSpan;
+pub(super) use span::{GROUP_ROWS, GROUP_SLOTS, beside, pinned_bytes};
+pub use span::{NanoSpan, ROUND_ROWS, SpanRow, SpanToken};
 
 impl NanoOperators {
-    /// `look_up` for the consecutive tokens of a prompt block. Their rows go to the start of the block
-    /// scratch.
-    fn look_up_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
-        let l = self.lookup()?;
-        if self.failed
-            || !self.products.admits(tokens.len())
-            || tokens.iter().any(|&t| t as usize >= l.rows)
-        {
-            return Err("invalid Nano lookup".into());
-        }
-        let mut places = Vec::with_capacity(tokens.len());
-        for (i, &token) in tokens.iter().enumerate() {
-            let start = (token as usize)
-                .checked_mul(l.stride)
-                .and_then(|b| l.offset.checked_add(b))
-                .ok_or("Nano embedding offset")?;
-            let src = self.weights.buffers[0].view(start, l.stride)?;
-            places.push((src, self.products.block_row(i)?));
-        }
-        let map = l.map.as_ref().map(LaneTable::view).transpose()?;
-        let queued = places.iter().try_for_each(|(src, dst)| {
-            let mut args = vec![Arg::View(src), Arg::View(dst)];
-            args.extend(map.as_ref().map(Arg::View));
-            l.function.launch(&l.grid, &args, None).map_err(error)
-        });
-        self.failed = true;
-        queued
-    }
-
     /// Queue the router of a routed layer's block, whose rows are there before its attention operator. The host then
     /// chooses the experts while the coordinator runs that operator and the shared branch.
     fn queue_router_rows(&mut self, id: usize, tokens: usize) -> Result<(), EngineError> {
-        self.products
-            .score_rows(id, tokens, !self.experts.coded(id))
+        let pass = NanoTurn::Block(tokens);
+        self.products.score_rows(id, pass, !self.experts.coded(id))
     }
 
     /// `queue_feed_forward` for a prompt block whose router is queued. The coordinator runs the shared branch while the
     /// host picks the experts of every row and packs them by matrix.
     fn queue_feed_forward_rows(&mut self, id: usize, tokens: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch block");
+        let pass = NanoTurn::Block(tokens);
         match nemochonk_branches(id).ok_or_else(invalid)?.1 {
             1 => {
-                let at = self.products.dense_rows(id, tokens)?;
+                let at = self.products.dense_rows(id, pass)?;
                 return Ok(Update { at, extra: None });
             }
             2 => {}
@@ -465,9 +481,9 @@ impl NanoOperators {
         }
         let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
         let coded = self.experts.coded(id);
-        let (routes, host) = self.products.route_rows(id, tokens, bias)?;
+        let (routes, host) = self.products.route_rows(id, pass, bias)?;
         let (routes, weights): (Vec<_>, Vec<_>) = routes.into_iter().unzip();
-        let [target, latents] = self.products.reduction(tokens)?;
+        let [target, latents] = self.products.reduction(pass)?;
         let latent = if coded {
             let (plane, coding) = self.products.latents(tokens)?.ok_or_else(invalid)?;
             Latents::Card(plane, coding)
@@ -480,7 +496,41 @@ impl NanoOperators {
         let local = self.experts.local(tokens)?;
         target.write(&packet)?;
         self.residual.reduce(id, [&target, &local, &latents])?;
-        let [at, expanded] = self.products.expand_rows(id, tokens)?;
+        let [at, expanded] = self.products.expand_rows(id, pass)?;
+        Ok(Update {
+            at,
+            extra: Some(expanded),
+        })
+    }
+
+    /// `queue_feed_forward` for the decode rows of a pass on one card with every expert, which picks those of each row.
+    fn queue_feed_forward_pass(
+        &mut self,
+        id: usize,
+        pass: NanoTurn,
+    ) -> Result<Update, EngineError> {
+        let invalid = || EngineError::from("invalid Nano branch pass");
+        match nemochonk_branches(id).ok_or_else(invalid)?.1 {
+            1 => {
+                let at = self.products.dense_rows(id, pass)?;
+                return Ok(Update { at, extra: None });
+            }
+            2 if self.experts.chooses() => {}
+            _ => return Err(invalid()),
+        }
+        let rows = pass.tokens();
+        let correction = self.residual.correction(id)?;
+        let experts = &mut self.experts;
+        self.products
+            .route_rows_on_card(id, pass, |[scores, packet]| {
+                let heads = packet.part(0, rows * NANO_PACKET_HEAD)?;
+                experts.choose((id, rows), [scores, &correction, &heads])
+            })?;
+        self.experts.join()?;
+        let [target, latents] = self.products.reduction(pass)?;
+        let local = self.experts.local(rows)?;
+        self.residual.reduce(id, [&target, &local, &latents])?;
+        let [at, expanded] = self.products.expand_rows(id, pass)?;
         Ok(Update {
             at,
             extra: Some(expanded),

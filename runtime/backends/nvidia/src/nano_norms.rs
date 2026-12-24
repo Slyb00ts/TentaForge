@@ -103,8 +103,8 @@ impl Norms {
         })
     }
 
-    /// Queue the norm of contiguous FP32 rows in their place, with the bits of `nano_sparse::normalize`. `spread` holds
-    /// [`SPREAD`] bytes a row meanwhile. A result that is not finite raises the word.
+    /// Queue the norm of contiguous FP32 rows in their place, with the bits of `nano_attention::normalize`. `spread` holds
+    /// [`SPREAD`] bytes a row meanwhile. A result that is not finite raises the word of its row.
     pub(super) fn queue(
         &self,
         arena: &DeviceBuffer,

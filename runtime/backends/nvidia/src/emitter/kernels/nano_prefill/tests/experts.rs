@@ -24,6 +24,7 @@ const fn cut([rows, tokens, warps, resident]: [u32; 4]) -> ExpertTileShape {
         tokens,
         warps,
         resident,
+        ahead: 0,
     }
 }
 

@@ -269,7 +269,7 @@ struct ModelRecord {
     /// prefix may end on (ADR-0052 amendment), the engine's [`StepEngine::prompt_cut_grid`], zero (none) for every model but
     /// Gemma 4's program.
     prompt_pass: crate::plugin::precision::PromptPassAnswer,
-    /// What NemoChonk Nano holds, for its ledger; `None` for every other model.
+    /// What NemoChonk Nano holds from its seal on; `None` for every other model.
     nano: Option<crate::plugin::nano::NanoHolding>,
 }
 
@@ -2324,7 +2324,7 @@ impl Models {
         Ok(ModelHandle::new(model_raw, generation))
     }
 
-    /// [`Self::seal_model`] of NemoChonk Nano: its upload binds the engine, whose one seat holds its cache whole.
+    /// [`Self::seal_model`] of NemoChonk Nano: its upload binds the engine of its seats.
     fn seal_nano(
         &mut self,
         device: &ModelDevice,
@@ -2607,7 +2607,7 @@ impl Models {
                 Ok(answers) => answers,
                 Err(why) => return Ok(Err(why)),
             };
-            nano.plan(plan, &answers);
+            nano.plan(&answers);
             record.one_budget = crate::plugin::precision::one_budget(plan);
             record.account_cap = crate::plugin::precision::account_cap(plan);
             return Ok(Ok(answers));
@@ -3227,15 +3227,14 @@ impl Models {
         ))
     }
 
-    /// What the model a seat names holds where it is NemoChonk Nano.
-    pub(crate) fn nano_holding(
+    /// Whether the model a seat names is NemoChonk Nano.
+    pub(crate) fn runs_nano(
         &mut self,
         device: &ModelDevice,
         seat: &SeatContextRepr,
-    ) -> NvidiaResult<Option<crate::plugin::nano::NanoHolding>> {
-        Ok(self
-            .seat_model(device, seat, GroupFunction::GetPlacementLedger)?
-            .nano)
+    ) -> NvidiaResult<bool> {
+        let model = self.seat_model(device, seat, GroupFunction::GetPlacementLedger)?;
+        Ok(model.nano.is_some())
     }
 
     /// The cell of the served model a seat names.

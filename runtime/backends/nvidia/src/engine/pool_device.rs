@@ -442,6 +442,14 @@ pub(crate) trait PoolEngine {
     fn pool_store_spots(&self) -> Option<StoreSpots>;
     /// Whether the engine streams a host store.
     fn streams_a_store(&self) -> bool;
+    /// **Waits until the engine's own threads have queued what they were given**, so that the card's waits and the order of
+    /// its streams hold for it. Nothing for an engine whose words queue their work themselves.
+    ///
+    /// # Errors
+    /// The failure of a thread.
+    fn settle_work(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// **The store is the tier** (one depth, `engine::tier_store`): the engine's store is the disk itself.
     fn store_is_the_tier(&self) -> bool {
         false
@@ -927,6 +935,13 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
         self.engine.deep_lost()
     }
 
+    /// [`PoolEngine::settle_work`], its failure the device's.
+    fn settle_work(&self) -> NvidiaResult<()> {
+        self.engine
+            .settle_work()
+            .map_err(crate::plugin::engine_failed("engine-settle-work"))
+    }
+
     /// The staging the card's two-leg moves cross ([`PoolEngine::tier_staging`]).
     pub(crate) fn tier_staging(&self) -> Option<tenta_pool_runtime::TierStaging> {
         self.engine.tier_staging()
@@ -1265,6 +1280,7 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
     /// back: the manager never asks it (`scratch_extents_of`), so an ask is refused by name before any pool unmaps, and a
     /// cut that asks it fails instead of counting a give that did not happen.
     fn unmap_extent(&mut self, index: u32) -> NvidiaResult<bool> {
+        self.settle_work()?;
         let scratch = self.scratch_bytes();
         let mut freed = 0;
         for arena in 0..self.engine.pool_maps().len() {
@@ -1336,6 +1352,7 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
     ///   that rule is load-bearing for trims as for steps: with more than one piece in the driver a trim, or any
     ///   buffer dropped on the loop, stalls for all of them.
     fn quiesce(&mut self) -> NvidiaResult<()> {
+        self.settle_work()?;
         self.engine.pool_card().synchronize().map_err(refused)
     }
 
@@ -1359,6 +1376,7 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
                 code: 700,
             });
         }
+        self.settle_work()?;
         // a copy into a stored lane the landing in flight covers waits for it: the landing may read the slot's old host
         // bytes on the transfer stream and land them over this copy's card lane (`tenta_pool_runtime::stored_lanes`)
         if self.engine.stored_lanes().is_some_and(|lanes| {
@@ -1513,23 +1531,18 @@ pub(crate) fn engine_row_of(
 /// mapped block ([`crate::emitter::kernels::TABLE_ENTRIES_READ_PAST`]); the engine keeps its whole rows as they were, so
 /// its host code that walks a row (a stream's cut, a pool's map) sees what it saw.
 pub(crate) fn engine_row(bytes: &[u8], max_blocks: usize) -> Vec<u32> {
-    let mut row: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .take(max_blocks)
-        .map(|word| u32::from_le_bytes(*word))
-        .collect();
-    row.resize(max_blocks, tenta_cache::capacity::UNMAPPED);
-    if let Some(last) = row
-        .iter()
-        .rposition(|entry| *entry != tenta_cache::capacity::UNMAPPED)
-    {
-        let repeat = row[last];
-        for entry in &mut row[last + 1..] {
-            *entry = repeat;
-        }
-    }
+    let words = bytes.as_chunks::<4>().0.iter().take(max_blocks);
+    let row = words.map(|word| u32::from_le_bytes(*word)).collect();
+    repeat_last(row, max_blocks)
+}
+
+/// The row of `max_blocks` entries whose first ones are `row`: every entry past the last that names a block repeats it.
+pub(crate) fn repeat_last(mut row: Vec<u32>, max_blocks: usize) -> Vec<u32> {
+    let unmapped = tenta_cache::capacity::UNMAPPED;
+    let named = row.iter().rposition(|entry| *entry != unmapped);
+    row.truncate(named.map_or(0, |last| last + 1));
+    let repeat = row.last().copied().unwrap_or(unmapped);
+    row.resize(max_blocks, repeat);
     row
 }
 

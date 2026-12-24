@@ -1069,6 +1069,7 @@ mod card {
             tile,
             warps,
             resident,
+            ahead: 0,
         };
         let cuts = [
             CUT,

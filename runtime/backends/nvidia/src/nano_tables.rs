@@ -26,10 +26,6 @@ pub(super) struct LaneTable {
 }
 
 impl LaneTable {
-    pub(super) fn len(&self) -> usize {
-        self.at.len()
-    }
-
     pub(super) fn view(&self) -> Result<DeviceView<'_>, EngineError> {
         Ok(self.memory.view(self.at.start, self.at.len())?)
     }

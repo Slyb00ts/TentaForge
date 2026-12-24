@@ -8,11 +8,11 @@
 //! `tenta_numerics::nano_cache::target_row`. Every program here has their bits: sums run in their order, and each
 //! binary64 step is the correctly rounded one that the host takes.
 //!
-//! A value that a definition refuses raises a word instead, which the caller reads at the end of its pass. Nothing
-//! that a raised pass left behind may be used.
+//! A value that a definition refuses raises a word of its row instead, which the caller reads at the end of its pass.
+//! Nothing that a raised row left behind may be used. The words of a launch follow each other in the order of its rows.
 
 use super::serial::{Add, Real, emit_serial_sum};
-use super::{RECORD, cached_value, nano_group};
+use super::{CACHE_BLOCK, RECORD, cached_value, nano_group};
 use crate::emitter::kernels::kv_e4m3::emit_e4m3_encode;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -302,7 +302,7 @@ pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
 }
 
 /// Normalize FP32 rows of `width` values in their place, by what [`index_mean`] left, the gain and the bias. The host's
-/// definition is `nano_sparse::normalize`. A result that is not finite raises the word.
+/// definition is `nano_attention::normalize`. A result that is not finite raises the word of its row.
 /// # Errors
 /// Invalid PTX program.
 pub fn index_norm(target: Target) -> Result<PtxKernel, EmitError> {
@@ -326,6 +326,7 @@ pub fn index_norm(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mov.u32 {row}, %ctaid.y;"));
     k.line(format!("mad.lo.u32 {at}, {at}, 32, {lane};"));
     k.line(format!("mad.wide.u32 {spread}, {row}, {SPREAD}, {spread};"));
+    k.line(format!("mad.wide.u32 {raised}, {row}, 4, {raised};"));
     k.line(format!("ld.global.f64 {mean}, [{spread}];"));
     k.line(format!("ld.global.f64 {deviation}, [{spread}+8];"));
     k.line(format!("mad.wide.u32 {gain}, {at}, 16, {gain};"));
@@ -369,24 +370,30 @@ pub fn cache_rows_grid(rows: u32) -> Option<LaunchConfig> {
         })
 }
 
-/// Encode the FP32 planes `[rows,256]`, `[rows,256]` and `[rows,128]`, which follow each other, as the E4M3 rows of a
-/// key, a value and an index plane. A value that is not finite raises the word.
+/// Encode the rows of a pass, FP32 planes `[rows,256]`, `[rows,256]` and `[rows,128]` which follow each other, as E4M3 rows of
+/// a key, a value and an index plane whose blocks lie `block` bytes apart. `places` has the cache row of each. A value that is not
+/// finite raises the word of its row.
 /// # Errors
 /// Invalid PTX program.
 pub fn cache_rows(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_cache_rows")?;
     k.exact_block([32, 1, 1])?;
-    for name in ["planes", "keys", "values", "index", "raised"] {
+    for name in ["planes", "keys", "values", "index", "places", "raised"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    k.param("rows", ArgKind::U32)?;
+    for name in ["rows", "block"] {
+        k.param(name, ArgKind::U32)?;
+    }
     let from = k.ld_param("planes")?;
     let keys = k.ld_param("keys")?;
     let values = k.ld_param("values")?;
     let index = k.ld_param("index")?;
+    let places = k.ld_param("places")?;
     let raised = k.ld_param("raised")?;
     let rows = k.ld_param("rows")?;
+    let block = k.ld_param("block")?;
     let [lane, part, row, plane, off, word, code, width] = regs(&mut k, RegClass::B32);
+    let [place, inside] = regs(&mut k, RegClass::B32);
     let [second, third, bad, finite] = regs(&mut k, RegClass::Pred);
     // A lane takes four values of a part of 128.
     k.line(format!("mov.u32 {lane}, %tid.x;"));
@@ -397,14 +404,23 @@ pub fn cache_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.eq.u32 {third}, {plane}, 2;"));
     k.line(format!("selp.b32 {width}, 128, 256, {third};"));
     k.line(format!("and.b32 {part}, {part}, 1;"));
-    k.line(format!("mul.lo.u32 {off}, {row}, {width};"));
-    k.line(format!("mad.lo.u32 {off}, {part}, 128, {off};"));
-    k.line(format!("mad.lo.u32 {off}, {lane}, 4, {off};"));
+    k.line(format!("mul.lo.u32 {inside}, {part}, 128;"));
+    k.line(format!("mad.lo.u32 {inside}, {lane}, 4, {inside};"));
     k.line(format!("selp.b64 {keys}, {values}, {keys}, {second};"));
     k.line(format!("selp.b64 {keys}, {index}, {keys}, {third};"));
-    k.line(format!("mad.wide.u32 {keys}, {off}, 1, {keys};"));
+    for table in [places, raised] {
+        k.line(format!("mad.wide.u32 {table}, {row}, 4, {table};"));
+    }
+    k.line(format!("ld.global.u32 {place}, [{places}];"));
+    let slot = k.reg(RegClass::B32);
+    k.line(format!("shr.u32 {off}, {place}, {};", CACHE_BLOCK.ilog2()));
+    k.line(format!("and.b32 {slot}, {place}, {};", CACHE_BLOCK - 1));
+    k.line(format!("mad.lo.u32 {slot}, {slot}, {width}, {inside};"));
+    k.line(format!("mad.wide.u32 {keys}, {off}, {block}, {keys};"));
+    k.line(format!("mad.wide.u32 {keys}, {slot}, 1, {keys};"));
     k.line(format!("mul.lo.u32 {plane}, {plane}, {rows};"));
-    k.line(format!("mad.lo.u32 {off}, {plane}, 256, {off};"));
+    k.line(format!("mad.lo.u32 {off}, {plane}, 256, {inside};"));
+    k.line(format!("mad.lo.u32 {off}, {row}, {width}, {off};"));
     k.line(format!("mad.wide.u32 {from}, {off}, 4, {from};"));
     let x = load_four(&mut k, from);
     k.line(format!("mov.u32 {word}, 0;"));
@@ -432,9 +448,11 @@ pub fn index_scan_grid(rows: u32, visible: u32) -> Option<LaunchConfig> {
     })
 }
 
-/// Score normalized, unit-scale E4M3 index rows for every row of a group. Bind the compact local prefix
-/// `[visible,128]`, the FP32 queries `[rows,4,128]`, the signed FP32 weights `[rows,4]` and the scores
-/// `[rows,visible]`. A row may read only the scores of its own prefix. A dot that is not finite makes its score a NaN.
+/// Score normalized, unit-scale E4M3 index rows for the rows of one seat. Bind the index plane, whose blocks of
+/// [`CACHE_BLOCK`] rows lie `block` bytes apart, the FP32 queries `[rows,4,128]`, the signed FP32 weights `[rows,4]` and the
+/// scores `[rows,stride]`. `table` is the address of the seat's blocks in the order of its positions, or zero where the
+/// positions are the rows of the plane. A row may read only the scores of its own prefix. A dot that is not finite makes
+/// its score a NaN.
 ///
 /// A dot is four products a lane and then the sum over the lanes, in halves. The rows meet inside those sums: where two
 /// rows wait for the same step, each half of the warp finishes one of them, so eight rows cost seven exchanges and not
@@ -447,16 +465,22 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     for name in ["index", "queries", "weights", "scores"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["rows", "visible"] {
+    for name in ["rows", "visible", "stride", "block"] {
         k.param(name, ArgKind::U32)?;
     }
+    k.param("table", ArgKind::U64)?;
     let index = k.ld_param("index")?;
     let queries = k.ld_param("queries")?;
     let weights = k.ld_param("weights")?;
     let scores = k.ld_param("scores")?;
     let rows = k.ld_param("rows")?;
     let visible = k.ld_param("visible")?;
+    let stride = k.ld_param("stride")?;
+    let block = k.ld_param("block")?;
+    let table = k.ld_param("table")?;
     let [lane, position, first, row, code, left, tmp] = regs(&mut k, RegClass::B32);
+    let [walked, group] = regs(&mut k, RegClass::B32);
+    let [named, turns] = regs(&mut k, RegClass::Pred);
     let [skip, again, stores, finite] = regs(&mut k, RegClass::Pred);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {position}, %ctaid.x;"));
@@ -514,15 +538,35 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     for w in w {
         k.line(format!("mul.rn.f32 {w}, {w}, 0f{scale:08x};"));
     }
-    k.line(format!("mad.wide.u32 {index}, {position}, 128, {index};"));
     k.line(format!("mad.wide.u32 {index}, {lane}, 4, {index};"));
     let wide = k.reg(RegClass::B64);
-    k.line(format!("mul.wide.u32 {wide}, {row}, {visible};"));
+    k.line(format!("mul.wide.u32 {wide}, {row}, {stride};"));
     k.line(format!("shl.b64 {wide}, {wide}, 2;"));
     k.line(format!("add.u64 {scores}, {scores}, {wide};"));
     k.line(format!("mad.wide.u32 {scores}, {position}, 4, {scores};"));
     k.line(format!("sub.u32 {left}, {visible}, {position};"));
     k.line(format!("min.u32 {left}, {left}, {WALKED};"));
+    // The warp walks two blocks. The table has no entry for one behind the last position.
+    k.line(format!(
+        "shr.u32 {group}, {position}, {};",
+        CACHE_BLOCK.ilog2()
+    ));
+    k.line(format!("setp.ne.u64 {named}, {table}, 0;"));
+    k.line(format!("mad.wide.u32 {table}, {group}, 4, {table};"));
+    const _: () = assert!(WALKED == 2 * CACHE_BLOCK);
+    k.line(format!(
+        "setp.gt.and.u32 {turns}, {left}, {CACHE_BLOCK}, {named};"
+    ));
+    let blocks: [Reg; 2] = std::array::from_fn(|i| {
+        let [id, at] = [k.reg(RegClass::B32), k.reg(RegClass::B64)];
+        k.line(format!("add.u32 {id}, {group}, {i};"));
+        let guard = if i == 0 { named } else { turns };
+        k.line(format!("@{guard} ld.global.u32 {id}, [{table}+{}];", 4 * i));
+        k.line(format!("mad.wide.u32 {at}, {id}, {block}, {index};"));
+        at
+    });
+    let [index, behind] = blocks;
+    k.line(format!("mov.u32 {walked}, 0;"));
     k.line("next_position:");
     k.line(format!("ld.global.u32 {code}, [{index}];"));
     let keys: [Reg; 4] = std::array::from_fn(|i| {
@@ -591,6 +635,9 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.line(format!("@{stores} st.global.f32 [{scores}], {score};"));
     k.line(format!("add.u64 {index}, {index}, 128;"));
+    k.line(format!("add.u32 {walked}, {walked}, 1;"));
+    k.line(format!("setp.eq.u32 {turns}, {walked}, {CACHE_BLOCK};"));
+    k.line(format!("@{turns} mov.u64 {index}, {behind};"));
     k.line(format!("add.u64 {scores}, {scores}, 4;"));
     k.line(format!("sub.u32 {left}, {left}, 1;"));
     k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
@@ -608,9 +655,11 @@ pub fn index_pick_grid(rows: u32) -> Option<LaunchConfig> {
     })
 }
 
-/// Pick the 2,048 best positions of every row that sees more, and leave them in order. Bind the scores `[rows,stride]`,
-/// the lanes of `nano_partial_grid`, whose lists start at their third word, and the lists. A larger score comes first,
-/// then the earlier position, and both zeros are one score. A score of a row's prefix that is not finite raises the word.
+/// Pick the 2,048 best positions of every row that sees more, and leave their cache rows in the order of the positions. Bind
+/// the scores, the lanes of `nano_partial_grid`, whose lists start at their third word, the lists, and for each row four
+/// words: the positions it sees, the first word of its seat's blocks counted from the start of the lists, its first score,
+/// and one unread. A larger score comes first, then the earlier position, and both zeros are one score. A score of a row's
+/// prefix that is not finite raises the word of the row.
 ///
 /// Each row counts its scores by eight bits at a time, from the top, until it holds the last score that it takes. It then
 /// takes every larger one and the first of the equal ones.
@@ -622,15 +671,16 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
     // A count for each value of a digit, then the larger and the equal scores of each warp. While a digit is looked for,
     // the scores that each warp counted stand there, and behind them the digit and the scores above it.
     k.shared(4 * 256 + 8 * 8, 0);
-    for name in ["scores", "lanes", "lists", "raised"] {
+    for name in ["scores", "lanes", "lists", "reach", "raised"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    k.param("stride", ArgKind::U32)?;
     let scores = k.ld_param("scores")?;
     let lanes = k.ld_param("lanes")?;
     let lists = k.ld_param("lists")?;
+    let reach = k.ld_param("reach")?;
     let raised = k.ld_param("raised")?;
-    let stride = k.ld_param("stride")?;
+    let table = k.reg(RegClass::B64);
+    let [blocks, begin, unread] = regs(&mut k, RegClass::B32);
     let [thread, lane, warp, row, tmp, visible, list] = regs(&mut k, RegClass::B32);
     let [start, end, at, key, digit, mask, need, held, count] = regs(&mut k, RegClass::B32);
     let [smem, bin] = regs(&mut k, RegClass::B32);
@@ -642,14 +692,17 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("shr.u32 {warp}, {thread}, 5;"));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
     k.line(format!("mad.wide.u32 {lanes}, {row}, 16, {lanes};"));
-    k.line(format!("ld.global.u32 {visible}, [{lanes}+4];"));
+    k.line(format!("mad.wide.u32 {reach}, {row}, 16, {reach};"));
+    k.line(format!("mad.wide.u32 {raised}, {row}, 4, {raised};"));
+    k.line(format!(
+        "ld.global.v4.u32 {{{visible}, {blocks}, {begin}, {unread}}}, [{reach}];"
+    ));
     k.line(format!("ld.global.u32 {list}, [{lanes}+8];"));
     k.line(format!("setp.le.u32 {skip}, {visible}, {PICKS};"));
     k.line(format!("@{skip} ret;"));
+    k.line(format!("mad.wide.u32 {table}, {blocks}, 4, {lists};"));
     k.line(format!("mad.wide.u32 {lists}, {list}, 4, {lists};"));
-    k.line(format!("mul.wide.u32 {from}, {row}, {stride};"));
-    k.line(format!("shl.b64 {from}, {from}, 2;"));
-    k.line(format!("add.u64 {scores}, {scores}, {from};"));
+    k.line(format!("mad.wide.u32 {scores}, {begin}, 4, {scores};"));
     // Each warp owns a run of whole lines, and its lanes walk them side by side.
     k.line(format!("add.u32 {tmp}, {visible}, 255;"));
     k.line(format!("shr.u32 {tmp}, {tmp}, 8;"));
@@ -814,7 +867,7 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("@{upper} add.u32 {total}, {total}, {count};"));
         }
     }
-    let [below, place, rank] = regs(&mut k, RegClass::B32);
+    let [below, place, rank, held] = regs(&mut k, RegClass::B32);
     k.line(format!("mov.u32 {below}, %lanemask_lt;"));
     walk(&mut k, "take", &mut |k| {
         k.line(format!("and.b32 {place}, {larger}, {below};"));
@@ -828,8 +881,15 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("or.pred {taken}, {taken}, {equal};"));
         k.line(format!("min.u32 {rank}, {rank}, {need};"));
         k.line(format!("add.u32 {place}, {place}, {rank};"));
+        k.line(format!("shr.u32 {held}, {at}, {};", CACHE_BLOCK.ilog2()));
+        k.line(format!("mad.wide.u32 {from}, {held}, 4, {table};"));
+        k.line(format!("@{taken} ld.global.u32 {held}, [{from}];"));
+        k.line(format!(
+            "bfi.b32 {held}, {held}, {at}, {}, 28;",
+            CACHE_BLOCK.ilog2()
+        ));
         k.line(format!("mad.wide.u32 {from}, {place}, 4, {lists};"));
-        k.line(format!("@{taken} st.global.u32 [{from}], {at};"));
+        k.line(format!("@{taken} st.global.u32 [{from}], {held};"));
         k.line(format!("popc.b32 {larger}, {larger};"));
         k.line(format!("popc.b32 {equals}, {equals};"));
         k.line(format!("add.u32 {above}, {above}, {larger};"));
@@ -971,7 +1031,7 @@ pub fn fold_grid(lanes: &[[u32; 4]], first: u32, buffers: [usize; 5]) -> Option<
 /// Fold the records of `nano_partial` in tile order, each weighed by its peak under the row's largest. Lanes are the
 /// same. `whole` is one where the card holds every position of a row, whose output is then finished. Zero leaves the sums
 /// that `combine_slice_records` takes from a rank. Either way the peak and the mass of each head go to the slices
-/// `[rows,16,2]`. A peak that is not finite or a mass outside one to the tile's positions raises the word. A row without
+/// `[rows,16,2]`. A peak that is not finite or a mass outside one to the tile's positions raises the word of the row. A row without
 /// records leaves a zero mass and keeps its output.
 /// # Errors
 /// Invalid PTX program.
@@ -1001,6 +1061,7 @@ pub fn fold(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mov.u32 {row}, %ctaid.y;"));
     k.line(format!("setp.eq.u32 {lead}, {lane}, 0;"));
     k.line(format!("mad.wide.u32 {lanes}, {row}, 16, {lanes};"));
+    k.line(format!("mad.wide.u32 {raised}, {row}, 4, {raised};"));
     k.line(format!(
         "ld.global.v4.b32 {{{selected}, {cap}, {list}, {record}}}, [{lanes}];"
     ));

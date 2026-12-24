@@ -53,6 +53,8 @@ pub(crate) enum ServedPoolDevice<'a> {
     /// The `Stream` engine's pools and indexer lanes on its card (arenas of two block sizes, no scratch block, no host
     /// store).
     Stream(NvidiaPoolDevice<'a, crate::stream::NvidiaStreamEngine>),
+    /// NemoChonk Nano's cache on its card: one arena of every layer's planes, no scratch block, no host store.
+    Nano(NvidiaPoolDevice<'a, crate::plugin::nano::CudaNanoEngine>),
     /// The host tests' scripted arenas ([`scripted::ScriptedArenas`]).
     #[cfg(test)]
     Scripted(&'a mut scripted::ScriptedArenas),
@@ -71,6 +73,7 @@ macro_rules! on_device {
             ServedPoolDevice::Card($inner) => $body,
             ServedPoolDevice::Dense($inner) => $body,
             ServedPoolDevice::Stream($inner) => $body,
+            ServedPoolDevice::Nano($inner) => $body,
             #[cfg(test)]
             ServedPoolDevice::Scripted($inner) => $body,
             ServedPoolDevice::None => $none,
@@ -281,6 +284,7 @@ impl CardJobsLender<'_> {
             ServedPoolDevice::Card(card) => card.with_jobs(|_, queue| queue.target()),
             ServedPoolDevice::Dense(card) => card.with_jobs(|_, queue| queue.target()),
             ServedPoolDevice::Stream(card) => card.with_jobs(|_, queue| queue.target()),
+            ServedPoolDevice::Nano(card) => card.with_jobs(|_, queue| queue.target()),
             #[cfg(test)]
             ServedPoolDevice::Scripted(arenas) => arenas.target,
             ServedPoolDevice::None => None,
@@ -314,6 +318,9 @@ impl LendJobs for CardJobsLender<'_> {
             ServedPoolDevice::Stream(card) => {
                 card.with_jobs(|jobs, queue| call(jobs, &mut SpillCopies::Card(queue)))
             }
+            ServedPoolDevice::Nano(card) => {
+                card.with_jobs(|jobs, queue| call(jobs, &mut SpillCopies::Card(queue)))
+            }
             _ => call(&mut self.cardless.borrow_mut(), &mut SpillCopies::Empty),
         }
     }
@@ -340,6 +347,7 @@ impl LendJobs for CardJobsLender<'_> {
             ServedPoolDevice::Card(card) => card.tier_staging(),
             ServedPoolDevice::Dense(card) => card.tier_staging(),
             ServedPoolDevice::Stream(card) => card.tier_staging(),
+            ServedPoolDevice::Nano(card) => card.tier_staging(),
             #[cfg(test)]
             ServedPoolDevice::Scripted(arenas) => arenas.tier_staging.clone(),
             ServedPoolDevice::None => None,
@@ -353,6 +361,7 @@ impl LendJobs for CardJobsLender<'_> {
             ServedPoolDevice::Card(card) => card.deep_lost(),
             ServedPoolDevice::Dense(card) => card.deep_lost(),
             ServedPoolDevice::Stream(card) => card.deep_lost(),
+            ServedPoolDevice::Nano(card) => card.deep_lost(),
             _ => false,
         }
     }

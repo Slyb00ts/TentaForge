@@ -16,12 +16,19 @@ fn refused_unless_exact<const N: usize>(
     blocks: [u32; 3],
     warps: u32,
 ) {
+    // A table of runs may have any whole number of entries up to the pass's rows.
+    let whole = |i: usize, wrong: usize| {
+        bytes[i] < RUN * (MOST_RUNS + 1)
+            && wrong.is_multiple_of(RUN)
+            && (1..=MOST_RUNS.min(tokens)).contains(&(wrong / RUN))
+    };
     let shape = grid(tokens, bytes).unwrap();
     assert_eq!([shape.grid, shape.block], [blocks, [32, warps, 1]]);
     for i in 0..N {
         for wrong in [0, bytes[i] - 1, bytes[i] + 1, usize::MAX] {
             let mut views = bytes;
             views[i] = wrong;
+            assert!(!whole(i, wrong));
             assert!(grid(tokens, views).is_none(), "{tokens} {i} {wrong}");
         }
     }
@@ -35,14 +42,13 @@ fn a_launch_needs_the_exact_block() {
     for t in 1..=MOST_TOKENS {
         let n = t as u32;
         let [planes, rates, row] = [67584, 384, 6144].map(|bytes| bytes * t);
-        refused_unless_exact(
-            nano_recurrence_rows_grid,
-            t,
-            [planes, 270336, 202752, rates, 786432, row],
-            [48, 1, 1],
-            8,
-        );
-        refused_unless_exact(nano_history_rows_grid, t, [planes, 202752], [132, 1, 1], 1);
+        for runs in 1..=MOST_RUNS.min(t) {
+            let (table, views) = (RUN * runs, runs as u32);
+            let bytes = [planes, 270336, table, rates, row];
+            refused_unless_exact(nano_recurrence_rows_grid, t, bytes, [48, views, 1], 8);
+            let bytes = [planes, table];
+            refused_unless_exact(nano_history_rows_grid, t, bytes, [132, views, 1], 1);
+        }
         refused_unless_exact(nano_rates_rows_grid, t, [rates, 192, rates], [3, n, 1], 1);
         let views = [row, row, 6144, row];
         refused_unless_exact(nano_gate_rows_grid, t, views, [24, n, 1], 1);
@@ -110,9 +116,10 @@ fn the_two_sides_of_the_recurrence_change_places_at_one_barrier() {
             "ld.shared",
             "bar.sync",
         ];
-        // The taps, the rows before the block, and a whole tile with one rate, asked for before and inside the loop.
+        // The run's entry, the taps, the rows before the run, and a whole tile with one rate, asked for before and inside
+        // the loop.
         let (start, tile) = mix.split_once("mix_tile:").unwrap();
-        assert_eq!(count(start, ops), [20 + 15 + 41, 0, 0, 0, 0]);
+        assert_eq!(count(start, ops), [3 + 20 + 15 + 41, 0, 0, 0, 0]);
         // Both roads store the same 40 cells, and the last warp the rate.
         assert_eq!(count(tile, ops), [41, 0, 2 * 40 + 1, 0, 1]);
         let (short, long) = tile.split_once("mix_long:").unwrap();
@@ -139,7 +146,8 @@ fn the_two_sides_of_the_recurrence_change_places_at_one_barrier() {
 fn the_history_is_read_before_it_moves() {
     let kernel = nano_history_rows(Target::Sm121a).unwrap();
     let text = kernel.image.text();
-    assert_eq!(count(text, ["ld.global", "st.global"]), [12, 12]);
+    // The run's entry, then four reads and four stores a plane.
+    assert_eq!(count(text, ["ld.global", "st.global"]), [3 + 12, 12]);
     assert!(text.rfind("ld.global").unwrap() < text.find("st.global").unwrap());
 }
 
@@ -353,7 +361,15 @@ mod card {
             1, 2, 3, 5, 8, 9, 10, 11, 15, 16, 17, 33, 63, 64, 65, 127, 128, 255,
         ];
         let blocks = lengths.map(|t| (t, 6.)).into_iter();
-        for (t, range) in blocks.chain([(MOST_TOKENS, 6.), (17, 0.), (33, 1e-19), (40, 90.)]) {
+        let cases = blocks.chain([(MOST_TOKENS, 6.), (17, 0.), (33, 1e-19), (40, 90.)]);
+        // Every block is one run, and once more the runs of several seats, the last of which has the rows left over.
+        let cases = cases.flat_map(|(t, range)| {
+            let several = [1, 2, 3, 8, 32].into_iter().filter(move |&runs| runs <= t);
+            several.map(move |runs| (t, range, runs))
+        });
+        for (t, range, runs) in cases {
+            let ends: Vec<_> = (1..runs).chain([t]).collect();
+            let seat_of = |token: usize| ends.iter().position(|&end| token < end).unwrap();
             let count = Arg::U32(t as u32);
             let mut qkv = bench.noise(16896 * t, range);
             if range == 0. {
@@ -363,14 +379,14 @@ mod card {
             }
             let projected = bench.noise(96 * t, 4.);
             let filter = bench.noise(16896 * 4, 0.7);
-            let lags = bench.noise(16896 * 3, 3.);
+            let lags = bench.noise(16896 * 3 * runs, 3.);
             let mut scales = bench.noise(48, 2.);
             for v in &mut scales[24..] {
                 *v = -v.abs();
             }
             // One head's log decay falls on both sides of the -87 where its exponential is halved.
             scales[24] = -40.;
-            let start = bench.noise(24 * 64 * 128, 0.5);
+            let start = bench.noise(24 * 64 * 128 * runs, 0.5);
             let gates = bench.noise(1536 * t, 4.);
             let norm = bench.noise(1536, 2.);
 
@@ -398,12 +414,15 @@ mod card {
                     Arg::U64(b.view(i * bytes, bytes).unwrap().address())
                 };
                 let [x, p, g] = &row_inputs;
+                let seat = seat_of(i);
+                let history = &history.view(202752 * seat, 202752).unwrap();
+                let state = &state.view(786432 * seat, 786432).unwrap();
                 conv.launch(
                     &nano_convolution_grid([67584, filter.len(), history.len(), 67584]).unwrap(),
                     &[
                         row(x, 67584),
                         Arg::Ptr(&filter),
-                        Arg::Ptr(history),
+                        Arg::View(history),
                         Arg::Ptr(&mixed),
                     ],
                     None,
@@ -422,7 +441,7 @@ mod card {
                         &[
                             Arg::Ptr(&mixed),
                             row(rate, 384),
-                            Arg::Ptr(state),
+                            Arg::View(state),
                             row(result, 6144),
                             Arg::U32(1),
                         ],
@@ -453,22 +472,66 @@ mod card {
                     None,
                 )
                 .unwrap();
-            let views = [&x, &filter, history, rate, state, result];
-            let [a, b, c, d, e, f] = views.map(Arg::Ptr);
+            // The records of the seats, each a matrix some way in and a history behind it.
+            const RECORD: usize = 1 << 20;
+            let [matrices, histories] = [4096, 4096 + 786_432];
+            let records = bench.card.alloc(RECORD * runs).unwrap();
+            let planes = [(state, matrices, 786_432), (history, histories, 202_752)];
+            for (seat, (plane, at, bytes)) in (0..runs).flat_map(|i| planes.map(|p| (i, p))) {
+                let own = plane.alias(bytes * seat, bytes).unwrap();
+                records
+                    .view(RECORD * seat, RECORD)
+                    .unwrap()
+                    .write_peer(at, &own)
+                    .unwrap();
+            }
+            let entries: Vec<_> = (0..runs)
+                .map(|seat| {
+                    let first = if seat == 0 { 0 } else { ends[seat - 1] };
+                    let record = records.view(RECORD * seat, 16).unwrap().address();
+                    nano_run(record, [first, ends[seat] - first].map(|n| n as u32))
+                })
+                .collect();
+            let table = bench.card.alloc(RUN * runs).unwrap();
+            table.write(entries.as_flattened()).unwrap();
+            let views = [&x, &filter, &table, rate, result];
+            let [a, b, c, d, e] = views.map(Arg::Ptr);
             recurrence
                 .launch(
                     &nano_recurrence_rows_grid(t, views.map(DeviceBuffer::len)).unwrap(),
-                    &[a, b, c, d, e, f, count],
+                    &[
+                        a,
+                        b,
+                        c,
+                        d,
+                        e,
+                        count,
+                        Arg::U64(matrices as u64),
+                        Arg::U64(histories as u64),
+                    ],
                     None,
                 )
                 .unwrap();
             history_rows
                 .launch(
-                    &nano_history_rows_grid(t, [x.len(), history.len()]).unwrap(),
-                    &[Arg::Ptr(&x), Arg::Ptr(history), count],
+                    &nano_history_rows_grid(t, [x.len(), table.len()]).unwrap(),
+                    &[
+                        Arg::Ptr(&x),
+                        Arg::Ptr(&table),
+                        count,
+                        Arg::U64(histories as u64),
+                    ],
                     None,
                 )
                 .unwrap();
+            for (seat, (plane, at, bytes)) in (0..runs).flat_map(|i| planes.map(|p| (i, p))) {
+                let kept = records.alias(RECORD * seat + at, bytes).unwrap();
+                plane
+                    .view(bytes * seat, bytes)
+                    .unwrap()
+                    .write_peer(0, &kept)
+                    .unwrap();
+            }
             let views = [result, g, &norm, gated];
             gate_rows
                 .launch(
@@ -479,7 +542,8 @@ mod card {
                 .unwrap();
             let names = ["history", "rates", "state", "result", "gated"];
             for ((name, rows), one) in names.iter().zip(&block).zip(&one) {
-                same(rows, one, &format!("{name} of {t} tokens in {range}"));
+                let case = format!("{name} of {t} tokens of {runs} seats in {range}");
+                same(rows, one, &case);
             }
         }
     }

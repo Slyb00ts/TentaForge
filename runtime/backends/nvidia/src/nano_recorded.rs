@@ -1,15 +1,14 @@
 // =============================================================================
 // File: nano_recorded.rs
 // Description: The launches of a Nano decode row between its attentions, recorded once and replayed for every row.
-// Example: for part in &parts { part.run(&mut ops, &seat, &cache)?; }
+// Example: for part in &parts { part.run(&mut ops, &sparse)?; }
 // =============================================================================
 
 use super::super::residual;
-use super::{NanoOperators, SparseContext};
+use super::{NanoOperators, NanoTurn, SparseContext};
 use crate::driver::StreamKind;
 use crate::driver::ffi::CapturedGraph;
 use crate::engine::EngineError;
-use crate::nano_state::NanoState;
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -21,6 +20,7 @@ pub(super) const WORK: usize = 4 << 20;
 /// One part of a decode row. Its launches, their arguments and their order are the same for every token and position, so
 /// a card that chooses its own experts replays them as one graph. What moves with the position is the attention behind it.
 pub(super) struct RowPart {
+    pass: NanoTurn,
     turns: Range<usize>,
     /// The layer whose attention follows.
     pub(super) attention: Option<usize>,
@@ -34,15 +34,16 @@ impl RowPart {
     /// which sees launches alone.
     pub(super) fn all(
         ops: &mut NanoOperators,
-        seat: &NanoState,
         cache: &SparseContext,
         layers: &Range<usize>,
+        pass: NanoTurn,
     ) -> Result<Vec<Self>, EngineError> {
         let parts = residual::parts(layers.clone())
             .ok_or("invalid Nano parts")?
             .into_iter();
         let mut parts: Vec<_> = parts
             .map(|(turns, attention)| Self {
+                pass,
                 turns,
                 attention,
                 graph: None,
@@ -52,7 +53,7 @@ impl RowPart {
             let card = ops.weights.buffers[0].card().clone();
             let stream = card.create_stream(StreamKind::blocking())?;
             for part in &mut parts {
-                let recorded = stream.record(|| part.queue(ops, seat, cache))?;
+                let recorded = stream.record(|| part.queue(ops, cache))?;
                 part.graph = recorded
                     .map(|graph| graph.instantiate().map(Mutex::new))
                     .transpose()?;
@@ -67,7 +68,6 @@ impl RowPart {
     pub(super) fn run(
         &self,
         ops: &mut NanoOperators,
-        seat: &NanoState,
         cache: &SparseContext,
     ) -> Result<(), EngineError> {
         match &self.graph {
@@ -75,30 +75,29 @@ impl RowPart {
                 let graph = graph.lock().map_err(|_| "poisoned Nano graph")?;
                 Ok(graph.replay()?)
             }
-            None => self.queue(ops, seat, cache),
+            None => self.queue(ops, cache),
         }
     }
 
-    fn queue(
-        &self,
-        ops: &mut NanoOperators,
-        seat: &NanoState,
-        cache: &SparseContext,
-    ) -> Result<(), EngineError> {
-        ops.queue_part(&self.turns, seat)?;
-        self.attention.map_or(Ok(()), |id| cache.project(ops, id))
+    fn queue(&self, ops: &mut NanoOperators, cache: &SparseContext) -> Result<(), EngineError> {
+        ops.queue_part(&self.turns, self.pass)?;
+        let project = |id| cache.project(ops, id, self.pass);
+        self.attention.map_or(Ok(()), project)
     }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod tests {
-    use crate::driver::{Arg, Driver, ModuleMap, StreamKind};
+    use super::super::super::MODEL;
+    use crate::driver::{Arg, DeviceBuffer, Driver, ModuleMap, StreamKind};
     use crate::emitter::{KernelBuilder, RegClass};
     use crate::engine::{EngineError, target_of};
     use crate::kernel::{ArgKind, LaunchConfig};
-    use crate::nano_arena::{NanoSeatPlan, NanoSpan, NanoTargetUpload};
-    use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
-    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role};
+    use crate::nano_arena::{
+        NanoSeatPlan, NanoSession, NanoSpan, NanoTargetUpload, RowToken, SeatRows,
+    };
+    use crate::nano_attention::POSITIONS;
+    use crate::nano_seats::NanoSeatPlaces;
     use tenta_execution_artifact::{
         AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_METADATA,
         ResidentMetadataContext, lookup_resident_profile,
@@ -180,11 +179,22 @@ mod tests {
         assert_eq!(run(5, &work), expected);
     }
 
-    /// The model on card 0 behind the host's own reading of its file, or nothing where the file or the memory for it is
-    /// not here.
-    fn session(capacity: usize) -> Option<NanoSpan> {
-        let path = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
-        let path = std::path::PathBuf::from(tenta_test_models::path(path));
+    /// The file whose steps the launches one by one and the shared passes are held to.
+    const MXFP4: &str = "MXFP4";
+
+    /// The blocks of a seat, whose neighbours belong to the other seats.
+    fn blocks(seat: usize, seats: usize, positions: usize) -> Vec<u32> {
+        let window = positions.div_ceil(POSITIONS);
+        (0..window)
+            .map(|block| (block * seats + seat) as u32)
+            .collect()
+    }
+
+    /// The model on card 0 behind the host's own reading of its `file`, or nothing where the file or the memory for it is
+    /// not here. Each of its seats has its blocks for every position.
+    fn session(file: &str, seats: usize, positions: usize) -> Option<NanoSpan> {
+        let path = format!("whole/NemoChonk-Nano-95B-A7B-Preview-{file}.gguf");
+        let path = std::path::PathBuf::from(tenta_test_models::path(&path));
         let card = Driver::load().unwrap().open(0).unwrap();
         let (free, least) = (card.free_memory().unwrap() >> 30, 60);
         if !path.exists() {
@@ -221,18 +231,17 @@ mod tests {
                 hash: manifest.binding_schema_hash.clone(),
             },
         };
-        let cache = [precision_role::KV_CACHE_KEY, precision_role::KV_CACHE_VALUE]
-            .map(|id| Role::request(id, Role::REQUIRED, PLAN_FP8_E4M3, [0; 4]));
-        let answers = cache
-            .each_ref()
-            .map(|e| Role::answer(e, e.encoding, e.parameters, Role::REASON_HONOURED));
+        let window = positions.div_ceil(POSITIONS);
         let plan = NanoSeatPlan {
-            capacity,
-            verification: false,
+            places: NanoSeatPlaces {
+                seats,
+                window,
+                blocks: seats * window,
+                copies: 4,
+                grows: false,
+            },
             coded_prompt: true,
             ends: None,
-            requested: cache.to_vec(),
-            effective: answers.to_vec(),
         };
         let (address, limits) = (produced.content_address(), [60 << 30]);
         let metadata = produced.metadata();
@@ -247,7 +256,472 @@ mod tests {
             Ok(())
         });
         sent.unwrap();
-        Some(upload.finish(manifest).unwrap())
+        let mut session = upload.finish(manifest).unwrap();
+        for seat in 0..seats {
+            session.take(seat).unwrap();
+            let blocks = blocks(seat, seats, positions);
+            session.place_seat(seat, &blocks).unwrap();
+        }
+        Some(session)
+    }
+
+    fn ids(tokens: impl IntoIterator<Item = u32>) -> Vec<RowToken> {
+        tokens.into_iter().map(RowToken::Id).collect()
+    }
+
+    fn prompt(seat: usize, count: usize) -> Vec<RowToken> {
+        ids((0..count).map(|i| (1000 + (i + 977 * seat) * 7919 % 90_000) as u32))
+    }
+
+    /// Queue a pass of `(seat, tokens)` runs.
+    fn pass(session: &mut NanoSpan, runs: &[(usize, Vec<RowToken>)]) {
+        let runs = runs.to_vec();
+        let pass = move |session: &mut NanoSession| {
+            let rows = runs.iter().map(|(seat, tokens)| SeatRows {
+                seat: *seat,
+                tokens,
+            });
+            session.step_pass(&rows.collect::<Vec<_>>(), true)
+        };
+        session.ask(pass).unwrap();
+    }
+
+    fn load(session: &mut NanoSpan, seat: usize, tokens: &[RowToken]) {
+        let tokens = tokens.to_vec();
+        let load = move |session: &mut NanoSession| {
+            session.reset(seat)?;
+            session.prompt_block(
+                SeatRows {
+                    seat,
+                    tokens: &tokens,
+                },
+                true,
+            )
+        };
+        session.ask(load).unwrap();
+    }
+
+    /// The words at `at` of what the last pass left, which is healthy.
+    fn left(session: &mut NanoSpan, scores: bool, at: std::ops::Range<usize>) -> Vec<u32> {
+        let left = move |session: &mut NanoSession| {
+            let words = |buffer: &DeviceBuffer| {
+                let mut bytes = vec![0; buffer.len()];
+                buffer.read(&mut bytes)?;
+                let words = bytes.as_chunks::<4>().0.iter();
+                Ok::<_, EngineError>(
+                    words
+                        .map(|word| u32::from_le_bytes(*word))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let end = session.pass_end()?;
+            assert!(words(&end.faults)?.iter().all(|word| *word == 0));
+            let buffer = if scores { end.scores } else { end.picks }.unwrap();
+            let end = at.end.min(buffer.len() / 4);
+            words(&buffer.alias(4 * at.start, 4 * (end - at.start))?)
+        };
+        session.ask(left).unwrap().remove(0)
+    }
+
+    fn picks(session: &mut NanoSpan) -> Vec<u32> {
+        let words = left(session, false, 0..usize::MAX);
+        words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pick| pick[0])
+            .collect()
+    }
+
+    fn bits(session: &mut NanoSpan, row: usize) -> Vec<u32> {
+        left(
+            session,
+            true,
+            row * MODEL.vocabulary..(row + 1) * MODEL.vocabulary,
+        )
+    }
+
+    /// The rows of a pass have the scores of steps, whether they belong to one seat or each to its own, on both sides of the
+    /// position from which the index selects.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn a_pass_has_the_scores_of_its_rows_one_by_one() {
+        const SEATS: usize = 32;
+        const STEPS: usize = 8;
+        let Some(mut session) = session(MXFP4, SEATS, 4096) else {
+            return;
+        };
+        // Every fourth prompt of the second round is longer than the positions before the index selects.
+        let counts = [0, 1].map(|round| {
+            let count = move |seat: usize| match (round, seat % 4) {
+                (1, 1) => 2049 + 13 * seat,
+                _ => 39 + 17 * seat,
+            };
+            std::array::from_fn::<usize, SEATS, _>(count)
+        });
+        for counts in counts {
+            // Each seat's tokens and scores, one step at a time in the first seat.
+            let mut alone = Vec::new();
+            for (seat, &count) in counts.iter().enumerate() {
+                load(&mut session, 0, &prompt(seat, count));
+                let step = |_| {
+                    let token = picks(&mut session)[0];
+                    pass(&mut session, &[(0, ids([token]))]);
+                    (token, bits(&mut session, 0))
+                };
+                alone.push((0..STEPS).map(step).collect::<Vec<(u32, Vec<u32>)>>());
+            }
+            let same = |session: &mut NanoSpan, row: usize, expected: &[u32], case: &str| {
+                let found = bits(session, row);
+                let other = found.iter().zip(expected).filter(|(a, b)| a != b).count();
+                assert_eq!(other, 0, "scores with other bits, {case}");
+            };
+            // One row of each of the first seats.
+            for rows in [1, 2, 3, 4, 8, 13, 32] {
+                (0..rows).for_each(|seat| load(&mut session, seat, &prompt(seat, counts[seat])));
+                for step in 0..STEPS {
+                    let expected = alone[..rows].iter().map(|steps| &steps[step]);
+                    let runs = expected.clone().enumerate();
+                    let runs: Vec<_> = runs.map(|(seat, step)| (seat, ids([step.0]))).collect();
+                    pass(&mut session, &runs);
+                    for (row, (_, expected)) in expected.enumerate() {
+                        let case = format!("seat {row} of {rows}, step {step}");
+                        same(&mut session, row, expected, &case);
+                    }
+                }
+            }
+            // Consecutive rows of one seat, and of several.
+            let cuts = [
+                vec![2],
+                vec![3],
+                vec![4],
+                vec![8],
+                vec![4, 4],
+                vec![1, 3],
+                vec![2, 1, 5],
+                vec![4; 8],
+            ];
+            for cut in cuts {
+                (0..cut.len())
+                    .for_each(|seat| load(&mut session, seat, &prompt(seat, counts[seat])));
+                let steps = |seat: usize| &alone[seat][..cut[seat]];
+                let runs: Vec<_> = (0..cut.len())
+                    .map(|seat| (seat, ids(steps(seat).iter().map(|step| step.0))))
+                    .collect();
+                pass(&mut session, &runs);
+                let expected = (0..cut.len()).flat_map(steps);
+                for (row, (_, expected)) in expected.enumerate() {
+                    let case = format!("row {row} of the runs {cut:?}");
+                    same(&mut session, row, expected, &case);
+                }
+            }
+        }
+    }
+
+    /// The rows of a decode round have the picks and scores of rounds of their own, whatever the size of the round, which
+    /// seats stand in it and in which order, while seats leave their memory and join again between the rounds. The seats stand
+    /// on both sides of the position from which the index selects.
+    fn rounds_keep_the_bits_of_their_rows(file: &str) {
+        use crate::nano_arena::{SpanRow, SpanToken};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        const SEATS: usize = 32;
+        const STEPS: usize = 5;
+        const WINDOW: usize = 4096;
+        let Some(mut span) = session(file, SEATS, WINDOW) else {
+            return;
+        };
+        let count = |seat: usize| match seat % 4 {
+            1 => 2049 + 13 * seat,
+            _ => 39 + 17 * seat,
+        };
+        // The pick behind the prompt of each seat. Prompts that wait together share their passes.
+        let join = |span: &mut NanoSpan, seats: &[usize]| -> Vec<u32> {
+            for &seat in seats {
+                span.take(seat).unwrap();
+                let blocks = blocks(seat, SEATS, WINDOW);
+                span.place_seat(seat, &blocks).unwrap();
+                span.reset(seat).unwrap();
+            }
+            let tokens: Vec<_> = seats.iter().map(|&s| prompt(s, count(s))).collect();
+            let chunks = seats.iter().zip(&tokens);
+            let chunks: Vec<_> = chunks
+                .map(|(&seat, tokens)| SeatRows { seat, tokens })
+                .collect();
+            let scored: Vec<_> = (0..seats.len()).collect();
+            assert!(!span.prompt(&chunks, &scored, None).unwrap());
+            let picks = span.prompt_picks().unwrap();
+            picks.iter().map(|pick| pick[0]).collect()
+        };
+        // The pick of each row and the hash of its scores.
+        let round = |span: &mut NanoSpan, rows: &[(usize, u32)]| -> Vec<(u32, u64)> {
+            let row = |&(seat, token): &(usize, u32)| SpanRow {
+                seat,
+                position: span.position(seat),
+                token: SpanToken::Id(token),
+            };
+            let rows: Vec<_> = rows.iter().map(row).collect();
+            let picks = span.step(&rows).unwrap();
+            let of = |(row, pick): (usize, &[u32; 4])| {
+                let scores = span.scores(row).unwrap();
+                assert!(scores.iter().all(|score| !score.is_nan()));
+                let mut hash = DefaultHasher::new();
+                scores
+                    .iter()
+                    .for_each(|score| score.to_bits().hash(&mut hash));
+                (pick[0], hash.finish())
+            };
+            picks.iter().enumerate().map(of).collect()
+        };
+        let every: Vec<_> = (0..SEATS).collect();
+        let first = join(&mut span, &every);
+        let mut alone = Vec::new();
+        for seat in every {
+            let mut token = first[seat];
+            let step = |_| {
+                let row = round(&mut span, &[(seat, token)])[0];
+                token = row.0;
+                row
+            };
+            alone.push((0..STEPS).map(step).collect::<Vec<_>>());
+            span.give_back(seat).unwrap();
+        }
+        // Three of the first eight seats, then rounds of every size over seats that lie apart and out of order.
+        let holes = [[1, 4, 6], [7, 0, 5], [2, 6, 3], [4, 0, 7]].map(|seats| seats.to_vec());
+        let sizes = [2, 3, 5, 8, 1, 16, 31, 32, 3, 5, 31, 2, 16, 8, 32, 1];
+        let apart = |(turn, rows): (usize, usize)| -> Vec<usize> {
+            (0..rows).map(|row| (5 * turn + 11 * row) % SEATS).collect()
+        };
+        let rounds = holes
+            .into_iter()
+            .chain(sizes.into_iter().enumerate().map(apart));
+        // The step that a seat takes next, or none where it has left.
+        let mut stands = [None; SEATS];
+        for (turn, seats) in rounds.enumerate() {
+            let away = |seat: &usize| stands[*seat].is_none();
+            let joining: Vec<_> = seats.iter().copied().filter(away).collect();
+            if !joining.is_empty() {
+                let picks = join(&mut span, &joining);
+                for (&seat, pick) in joining.iter().zip(picks) {
+                    assert_eq!(pick, first[seat], "{file}: the prompt of seat {seat}");
+                    stands[seat] = Some(0);
+                }
+            }
+            let token = |&seat: &usize| match stands[seat] {
+                Some(step) if step > 0 => (seat, alone[seat][step - 1].0),
+                _ => (seat, first[seat]),
+            };
+            let rows: Vec<_> = seats.iter().map(token).collect();
+            let found = round(&mut span, &rows);
+            let steps: Vec<usize> = seats.iter().map(|&s| stands[s].unwrap_or(0)).collect();
+            let expected = seats.iter().zip(&steps);
+            let expected: Vec<_> = expected.map(|(&seat, &step)| alone[seat][step]).collect();
+            let wrong = seats.iter().zip(found.iter().zip(&expected));
+            let wrong: Vec<_> = wrong.filter(|(_, (a, b))| a != b).map(|(s, _)| s).collect();
+            assert!(
+                wrong.is_empty(),
+                "{file}: seats {wrong:?} of the round {seats:?} have other bits than alone"
+            );
+            for (row, &seat) in seats.iter().enumerate() {
+                stands[seat] = Some(steps[row] + 1).filter(|&next| next < STEPS);
+                // Every third row's client goes away.
+                if (row + turn) % 3 == 0 || stands[seat].is_none() {
+                    stands[seat] = None;
+                    span.give_back(seat).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn rounds_keep_the_bits_of_their_rows_in_mxfp4() {
+        rounds_keep_the_bits_of_their_rows(MXFP4);
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (50 GB)"]
+    fn rounds_keep_the_bits_of_their_rows_in_q3() {
+        rounds_keep_the_bits_of_their_rows("UD-Q3_K_XL");
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn rounds_keep_the_bits_of_their_rows_in_q4() {
+        rounds_keep_the_bits_of_their_rows("UD-Q4_K_XL-00001-of-00002");
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (27 GB)"]
+    fn rounds_keep_the_bits_of_their_rows_in_iq2() {
+        rounds_keep_the_bits_of_their_rows("UD-IQ2_XXS");
+    }
+
+    /// Prompts of several seats leave in the passes they share what each leaves alone: the scores of its last row and of the
+    /// decode row behind it. So they do on both sides of the position from which the index selects, and where the call stops
+    /// between two layers for decode rows of two more seats, which keep their bits too. A call that is given up leaves its
+    /// seats where they stood, and a seat that met no number is lost alone.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn prompts_share_passes_that_stop_and_keep_their_bits() {
+        use crate::nano_arena::{SpanRow, SpanToken};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::time::{Duration, Instant};
+        const SHORT: usize = 32;
+        const DECODING: [usize; 2] = [SHORT, SHORT + 1];
+        let Some(mut span) = session(MXFP4, SHORT + 2, 4096) else {
+            return;
+        };
+        let hash = |span: &NanoSpan, row: usize| {
+            let scores = span.scores(row).unwrap();
+            if scores.iter().any(|score| score.is_nan()) {
+                assert!(scores.iter().all(|score| score.is_nan()));
+                return None;
+            }
+            let mut hash = DefaultHasher::new();
+            scores
+                .iter()
+                .for_each(|score| score.to_bits().hash(&mut hash));
+            Some(hash.finish())
+        };
+        let walk =
+            |span: &mut NanoSpan, chunks: &[(usize, Vec<RowToken>)], scored: &[usize], budget| {
+                let chunks = chunks.iter().map(|(seat, tokens)| SeatRows {
+                    seat: *seat,
+                    tokens,
+                });
+                span.prompt(&chunks.collect::<Vec<_>>(), scored, budget)
+                    .unwrap()
+            };
+        // One decode row of each seat, and the scores of each.
+        let step = |span: &mut NanoSpan, seats: &[usize], token: &dyn Fn(usize) -> u32| -> Vec<_> {
+            let row = |&seat: &usize| SpanRow {
+                seat,
+                position: span.position(seat),
+                token: SpanToken::Id(token(seat)),
+            };
+            let rows: Vec<_> = seats.iter().map(row).collect();
+            span.step(&rows).unwrap();
+            (0..seats.len()).map(|row| hash(span, row)).collect()
+        };
+        let next = |seat: usize| 7000 + seat as u32;
+        let start = |span: &mut NanoSpan, seat: usize, behind: usize| {
+            span.reset(seat).unwrap();
+            if behind > 0 {
+                assert!(!walk(span, &[(seat, prompt(seat, behind))], &[], None));
+            }
+        };
+        // The decode rows that run between two walks, each seat's alone.
+        let decoding = |turn: usize| move |_: usize| 9000 + 13 * turn as u32;
+        let decoded = DECODING.map(|seat| {
+            start(&mut span, seat, 50);
+            let steps = (0..200).map(|turn| step(&mut span, &[seat], &decoding(turn))[0]);
+            steps.collect::<Vec<_>>()
+        });
+        // A seat whose state holds no number, between two healthy ones.
+        let chunks = [0, 1, 2].map(|seat| (seat, prompt(seat, 90)[50..].to_vec()));
+        for budget in [None, Some(Duration::ZERO)] {
+            let mut left = Vec::new();
+            for spoilt in [false, true] {
+                (0..3).for_each(|seat| start(&mut span, seat, 50));
+                if spoilt {
+                    span.ask(|stage: &mut NanoSession| stage.seats().spoil(1))
+                        .unwrap();
+                }
+                while walk(&mut span, &chunks, &[0, 1, 2], budget) {}
+                left.push([0, 1, 2].map(|row| hash(&span, row)));
+            }
+            assert!(left[0].iter().all(Option::is_some));
+            assert_eq!(left[1], [left[0][0], None, left[0][2]]);
+        }
+        // How many positions each seat has behind it, and how many its chunk has.
+        let calls: [Vec<(usize, usize)>; 6] = [
+            vec![(0, 700)],
+            vec![(0, 39), (0, 1), (100, 64), (1000, 300)],
+            vec![(2048, 30), (2500, 200), (0, 7), (3000, 1)],
+            vec![(1900, 300), (0, 39)],
+            vec![(0, 39), (0, 700), (0, 2138), (0, 2045)],
+            vec![(0, 39); SHORT],
+        ];
+        for call in &calls {
+            let rows: usize = call.iter().map(|(_, rows)| rows).sum();
+            let chunk = |(seat, &(behind, rows)): (usize, &(usize, usize))| {
+                (seat, prompt(seat, behind + rows)[behind..].to_vec())
+            };
+            let chunks: Vec<_> = call.iter().enumerate().map(chunk).collect();
+            let seats: Vec<_> = (0..call.len()).collect();
+            let mut spent = 0.;
+            let mut alone = Vec::new();
+            for (seat, &(behind, _)) in call.iter().enumerate() {
+                start(&mut span, seat, behind);
+                let begun = Instant::now();
+                walk(&mut span, &chunks[seat..=seat], &[0], None);
+                spent += begun.elapsed().as_secs_f64() * 1e3;
+                let last = hash(&span, 0);
+                alone.push([last, step(&mut span, &[seat], &next)[0]]);
+                assert!(alone[seat].iter().all(Option::is_some));
+            }
+            let budgets = [None, Some(0), Some(24), Some(75)];
+            let budgets = budgets.map(|ms| ms.map(Duration::from_millis));
+            let stops = call.len() <= span.copies();
+            for budget in budgets.into_iter().take(if stops { 4 } else { 1 }) {
+                for (seat, &(behind, _)) in call.iter().enumerate() {
+                    start(&mut span, seat, behind);
+                }
+                // Not every chunk of a call ends its prompt.
+                let scored: Vec<_> = seats
+                    .iter()
+                    .copied()
+                    .step_by(1 + usize::from(budget.is_some()))
+                    .collect();
+                if budget.is_some() {
+                    DECODING.iter().for_each(|&seat| start(&mut span, seat, 50));
+                    // Given up by the word of a seat, and then by another call.
+                    for _ in 0..7 {
+                        assert!(walk(&mut span, &chunks, &scored, Some(Duration::ZERO)));
+                    }
+                    span.leave_prompt(call.len() - 1).unwrap();
+                    for _ in 0..3 {
+                        assert!(walk(&mut span, &chunks[..1], &[], Some(Duration::ZERO)));
+                    }
+                    if call.len() == 1 {
+                        span.leave_prompt(0).unwrap();
+                    }
+                }
+                let begun = Instant::now();
+                let (mut turn, mut longest) = (0, 0.);
+                let mut since = begun;
+                while walk(&mut span, &chunks, &scored, budget) {
+                    for (steps, own) in
+                        decoded
+                            .iter()
+                            .zip(step(&mut span, &DECODING, &decoding(turn)))
+                    {
+                        assert!(own == steps[turn], "decode row {turn} beside {call:?}");
+                    }
+                    let gap = since.elapsed().as_secs_f64() * 1e3;
+                    (since, longest) = (Instant::now(), f64::max(longest, gap));
+                    turn += 1;
+                }
+                let took = begun.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "{rows} rows of {} seats under {budget:?}: {took:.0} ms with {turn} rounds between, the longest {longest:.0} ms; one after another {spent:.0} ms",
+                    call.len()
+                );
+                assert_eq!(turn > 0, budget.is_some());
+                for (row, &seat) in scored.iter().enumerate() {
+                    assert!(
+                        hash(&span, row) == alone[seat][0],
+                        "the last of seat {seat}, {call:?}, {budget:?}"
+                    );
+                }
+                for (seat, own) in step(&mut span, &seats, &next).into_iter().enumerate() {
+                    assert!(
+                        own == alone[seat][1],
+                        "behind seat {seat}, {call:?}, {budget:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Every score of every decode step of the whole model has the bits that the same launches leave one by one. The
@@ -256,32 +730,26 @@ mod tests {
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn a_recorded_step_has_the_scores_of_its_launches_one_by_one() {
         const STEPS: usize = 12;
-        let Some(mut session) = session(4096) else {
+        let Some(mut session) = session(MXFP4, 1, 4096) else {
             return;
         };
         let run = |count: usize, session: &mut NanoSpan| {
-            if session.position() > 0 {
-                session.reset().unwrap();
-            }
-            let prompt: Vec<u32> = (0..count as u32)
-                .map(|i| 1000 + i * 7919 % 90_000)
-                .collect();
-            session.prompt_block(&prompt, true).unwrap();
+            load(session, 0, &prompt(0, count));
             let step = |_| {
-                let [token, ..] = session.greedy().unwrap();
-                session.step(token as usize, true).unwrap();
-                let scores = session.scores().unwrap();
-                (token, scores.into_iter().map(f32::to_bits).collect())
+                let token = picks(session)[0];
+                pass(session, &[(0, ids([token]))]);
+                (token, bits(session, 0))
             };
             (0..STEPS).map(step).collect::<Vec<(u32, Vec<u32>)>>()
         };
-        for stage in session.sessions() {
-            assert!(stage.parts.iter().all(|part| part.graph.is_some()));
-        }
+        let recorded = session.ask(|stage| Ok(stage.parts.iter().all(|part| part.graph.is_some())));
+        assert!(recorded.unwrap().into_iter().all(|whole| whole));
         let recorded = [39, 2100].map(|count| run(count, &mut session));
-        for stage in session.sessions() {
+        let forget = |stage: &mut NanoSession| {
             stage.parts.iter_mut().for_each(|part| part.graph = None);
-        }
+            Ok(())
+        };
+        session.ask(forget).unwrap();
         let queued = [39, 2100].map(|count| run(count, &mut session));
         for (recorded, queued) in recorded.iter().zip(&queued) {
             for (step, (a, b)) in recorded.iter().zip(queued).enumerate() {

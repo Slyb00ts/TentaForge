@@ -282,6 +282,9 @@ pub fn prefill_call_rows(
     compute_capability: Option<(u32, u32)>,
     ranks: u64,
 ) -> u64 {
+    if crate::plugin::nano::is_nano(shape) {
+        return crate::plugin::NANO_BLOCK_ROWS as u64;
+    }
     if packs_rewinding_prompts(shape) {
         return muse_glimmer_call_rows(card_total, ranks);
     }
@@ -315,6 +318,10 @@ pub fn prefill_call_rule(
     compute_capability: Option<(u32, u32)>,
     ranks: u64,
 ) -> String {
+    if crate::plugin::nano::is_nano(shape) {
+        let rows = crate::plugin::NANO_BLOCK_ROWS;
+        return format!("pass_rule=nano-packed-call prefill_call_rows={rows}");
+    }
     if packs_rewinding_prompts(shape) {
         let rows = muse_glimmer_call_rows(card_total, ranks);
         return format!(

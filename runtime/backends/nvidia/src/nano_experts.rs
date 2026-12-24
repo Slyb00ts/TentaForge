@@ -26,10 +26,14 @@ use crate::emitter::kernels::nemochonk::int8::{
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
 };
-use crate::emitter::kernels::nemochonk::route::{
-    ROUTE_BIAS, ROUTE_GATES, ROUTE_GRID, ROUTE_PACKET, ROUTE_SCORES, nano_expert_launches,
-    nano_route,
+use crate::emitter::kernels::nemochonk::route::shared::{
+    SHARED_PACKET, nano_expert_tiles, nano_shared_launches, shared_down, shared_grid,
 };
+use crate::emitter::kernels::nemochonk::route::{
+    Jobs, ROUTE_BIAS, ROUTE_GATES, ROUTE_PACKET, ROUTE_SCORES, nano_expert_launches, nano_route,
+    route_grid,
+};
+use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::{LaunchConfig, Target};
 use crate::nano_cache::MIN_SLOTS as ROUTES;
@@ -87,7 +91,8 @@ struct Bank {
     bytes: usize,
     source: Option<Source>,
     function: Arc<LoadedKernel>,
-    /// The prompt block's program, for an encoding that has one. It reads a matrix once for several tokens.
+    /// The program that reads a matrix once for several tokens, for an encoding that has one. A prompt block over codes
+    /// has another.
     tiles: Option<Arc<LoadedKernel>>,
     /// The prompt block's program over rows of codes, in both banks of a layer or in none.
     coded: Option<Coded>,
@@ -231,19 +236,30 @@ struct Beside {
     done: Event,
     stream: std::sync::Mutex<Stream>,
     route: Arc<LoadedKernel>,
+    /// The choice whose rows share their experts, and what cuts it into tiles.
+    shared: [Arc<LoadedKernel>; 2],
 }
 const _: () = assert!(ROUTE_PACKET == 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH);
+const _: () = assert!(SHARED_PACKET + 4 * ROUTES * INNER <= ROW_INPUT);
 
 impl Beside {
     fn bind(card: &Arc<crate::driver::Card>, modules: &ModuleMap) -> Result<Self, EngineError> {
-        let route = nano_route(target_of(card)?).map_err(|e| EngineError(format!("{e:?}")))?;
-        let route = modules.load(card, &route.descriptor, &route.image);
+        let target = target_of(card)?;
+        let load = |image: Result<PtxKernel, EmitError>| {
+            let image = image.map_err(|e| EngineError(format!("{e:?}")))?;
+            let loaded = modules.load(card, &image.descriptor, &image.image);
+            loaded.map_err(super::error)
+        };
         let stream = card.create_stream(crate::driver::StreamKind::blocking())?;
         Ok(Self {
             scored: card.create_event()?,
             done: card.create_event()?,
             stream: std::sync::Mutex::new(stream),
-            route: route.map_err(super::error)?,
+            route: load(nano_route(target, Jobs::Own))?,
+            shared: [
+                load(nano_route(target, Jobs::Shared))?,
+                load(nano_expert_tiles(target))?,
+            ],
         })
     }
 }
@@ -612,7 +628,7 @@ impl NanoExperts {
                         }
                         None => None,
                     };
-                    let tiles = if coded.is_none() && shares_tiles(code) {
+                    let tiles = if shares_tiles(code) {
                         let image = expert_tiles(target, code, cols as u32, up)
                             .map_err(|e| EngineError(format!("{e:?}")))?;
                         let loaded = modules.load(card, &image.descriptor, &image.image);
@@ -705,12 +721,16 @@ impl NanoExperts {
         self.beside.is_some()
     }
 
-    /// Queue the choice of a decode row's experts and the ten pairs beside the work already queued. Bind the router's
-    /// rows, the correction of every expert and the head of the reduction's packet. The default stream waits for the
-    /// pairs from [`Self::join`] on. A row with a value that is no number gets gate weights that are none.
+    /// Queue the choice of the experts of a pass of `rows` decode rows and the ten pairs of each beside the work already
+    /// queued. Bind the router's planes, the correction of every expert and the heads of the reduction's packet. The
+    /// default stream waits for the pairs from [`Self::join`] on. A row with a value that is no number gets gate weights
+    /// that are none.
+    ///
+    /// Several rows read an expert that they share once, where both banks have a program for that. A row's bits are those
+    /// of its own pair.
     pub(super) fn choose(
         &mut self,
-        layer: usize,
+        (layer, rows): (usize, usize),
         [scores, correction, gates]: [&DeviceView<'_>; 3],
     ) -> Result<(), EngineError> {
         let invalid = || EngineError::from("invalid Nano expert choice");
@@ -724,23 +744,36 @@ impl NanoExperts {
             return Err(invalid());
         };
         if [scores, correction, gates].map(DeviceView::len)
-            != [ROUTE_SCORES, ROUTE_BIAS, ROUTE_GATES]
+            != [rows * ROUTE_SCORES, ROUTE_BIAS, rows * ROUTE_GATES]
+            || !(1..=self.rows).contains(&rows)
         {
             return Err(invalid());
         }
         let banks = rank.layers.get(&layer).ok_or_else(invalid)?;
-        let shapes = banks
-            .each_ref()
-            .map(|bank| ((bank.target, bank.code), bank.bytes as u64));
-        let (strides, grids) = nano_expert_launches(shapes).ok_or_else(invalid)?;
-        // The second descriptors lie behind the latent row, and their activations behind them.
-        let packet = rank.work.view(0, ROUTE_PACKET)?;
-        let below = ROUTE_PACKET - HEADER * ROUTES;
-        let activated = 4 * ROUTES * INNER;
-        let input = rank.work.view(below, HEADER * ROUTES + activated)?;
+        let shares = rows > 1 && banks.iter().all(|bank| bank.tiles.is_some());
+        let (strides, grids) = if shares {
+            let shapes = banks.each_ref().map(|bank| (bank.code, bank.bytes as u64));
+            nano_shared_launches(shapes, rows)
+        } else {
+            let shapes = banks
+                .each_ref()
+                .map(|bank| ((bank.target, bank.code), bank.bytes as u64));
+            nano_expert_launches(shapes, rows)
+        }
+        .ok_or_else(invalid)?;
+        // The second descriptors lie behind the latent rows, and their activations behind them.
+        let (end, below) = if shares {
+            (rows * SHARED_PACKET, shared_down(rows))
+        } else {
+            let end = rows * ROUTE_PACKET;
+            (end, end - rows * HEADER * ROUTES)
+        };
+        let packet = rank.work.view(0, end)?;
+        let activated = rows * 4 * ROUTES * INNER;
+        let input = rank.work.view(below, end - below + activated)?;
         let places = [
-            (&packet, rank.work.view(ROUTE_PACKET, activated)?),
-            (&input, rank.work.view(results, ROW_RESULT)?),
+            (&packet, rank.work.view(end, activated)?),
+            (&input, rank.work.view(results, rows * ROW_RESULT)?),
         ];
         let views = [scores, correction, &packet, gates].map(Arg::View);
         let args = [views.as_slice(), &strides.map(Arg::U64)].concat();
@@ -750,8 +783,19 @@ impl NanoExperts {
         let queued = (|| -> Result<(), EngineError> {
             beside.scored.record(None)?;
             stream.wait_event(&beside.scored)?;
-            let route = beside.route.launch(&ROUTE_GRID, &args, Some(stream));
+            let grid = route_grid(rows as u32);
+            let [route, tiles] = &beside.shared;
+            let route = if shares { route } else { &beside.route };
+            let route = route.launch(&grid, &args, Some(stream));
             route.map_err(super::error)?;
+            if shares {
+                // A tile's offsets are 32 bits wide, so the bytes of one expert are too.
+                let mut args = [&packet, gates].map(Arg::View).to_vec();
+                args.extend(strides.map(|bytes| Arg::U32(bytes as u32)));
+                args.push(Arg::U32(rows as u32));
+                let cut = tiles.launch(&shared_grid(), &args, Some(stream));
+                cut.map_err(super::error)?;
+            }
             for (((bank, grid), (input, output)), width) in banks
                 .iter()
                 .zip(&grids)
@@ -759,11 +803,22 @@ impl NanoExperts {
                 .zip([EXPERT_WIDTH, INNER])
             {
                 let weights = arena.view(bank.offset, bank.bytes)?;
+                let views = [weights.address(), input.address(), output.address()];
+                // A tile takes the rows of a matrix, a grouped job its columns.
+                let (function, extent) = match &bank.tiles {
+                    Some(tiles) if shares => {
+                        if !tile_views(bank.code, views) {
+                            return Err("unaligned Nano expert tile".into());
+                        }
+                        (tiles, bank.rows)
+                    }
+                    _ => (&bank.function, width as u32),
+                };
                 let mut args = [&weights, input, output].map(Arg::View).to_vec();
-                args.push(Arg::U32(width as u32));
+                args.push(Arg::U32(extent));
                 let table = bank.table.as_ref().map(LaneTable::view).transpose()?;
                 args.extend(table.as_ref().map(Arg::View));
-                bank.function
+                function
                     .launch(grid, &args, Some(stream))
                     .map_err(super::error)?;
             }
@@ -1037,7 +1092,7 @@ impl NanoExperts {
     ) -> Result<Vec<Vec<ExpertJob>>, EngineError> {
         let values = routes.len() * EXPERT_WIDTH;
         let fits = match latent {
-            Latents::Host(rows) => rows.len() == values && rows.iter().all(|v| v.is_finite()),
+            Latents::Host(rows) => rows.len() == values,
             Latents::Card(rows, _) => rows.len() == 4 * values,
         };
         if self.failed

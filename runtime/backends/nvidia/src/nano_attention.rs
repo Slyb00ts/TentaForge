@@ -1,0 +1,962 @@
+// =============================================================================
+// File: nano_attention.rs
+// Description: Nano's sparse attention over the seats of one card, whose cache rows lie in blocks of a shared pool.
+// Example: attention.stage(&runs, blocks)?; attention.store(&planes, &cache)?; attention.run(places, index, &cache)?;
+// =============================================================================
+
+use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::emitter::kernels::nemochonk::sparse::partial::whole::{
+    TILE_PEAKS, TILE_SCORES, nano_row_grids, nano_row_scores, nano_row_sums,
+};
+use crate::emitter::kernels::nemochonk::sparse::{
+    cache_rows, cache_rows_grid, fold, fold_grid, index_pick, index_pick_grid, index_scan,
+    index_scan_grid,
+};
+use crate::emitter::kernels::nemochonk::{CACHE_BLOCK, nano_partial, nano_partial_grid};
+use crate::emitter::{EmitError, PtxKernel};
+use crate::engine::{EngineError, target_of};
+use crate::kernel::Target;
+use crate::row_staging::Uploads;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Bytes of a row's queries, sixteen heads of 256 FP32 values.
+const QUERY: usize = 4096 * 4;
+const HEADS: usize = QUERY / (256 * 4);
+/// Positions that a row reads at the most. One that sees more picks them by its index.
+pub(crate) const PICKS: usize = 2048;
+/// Bytes of the longest list of a row.
+const LIST: usize = 4 * PICKS;
+/// Bytes of one row's index queries, and of their weights.
+const INDEX_QUERY: usize = 512 * 4;
+const INDEX_WEIGHT: usize = 4 * 4;
+/// Bytes that a pass of one row leaves for a tile of 32 positions: the sums of its heads, their peaks and their masses.
+const RECORDS: usize = HEADS * (256 + 2) * 4;
+/// Bytes of a row in the uploads of a pass: its lane, its reach, its cache row and its fault word.
+const LANE: usize = 16;
+const REACH: usize = 16;
+const PLACE: usize = 4;
+const FAULT: usize = 4;
+/// Bytes of the peak and the mass of every head of a row.
+const SLICES: usize = HEADS * 8;
+/// Positions of a block of the pool.
+pub(crate) const POSITIONS: usize = CACHE_BLOCK as usize;
+/// Bytes of a cache row in the planes of the keys, the values and the index.
+const WIDTHS: [usize; 3] = [256, 256, 128];
+/// Bytes that the three planes of one layer take of a block of the pool.
+pub(crate) const LAYER_BLOCK: usize = (WIDTHS[0] + WIDTHS[1] + WIDTHS[2]) * POSITIONS;
+
+fn invalid() -> EngineError {
+    EngineError::from("invalid Nano sparse input")
+}
+
+fn error(e: impl std::fmt::Display) -> EngineError {
+    EngineError(e.to_string())
+}
+
+fn words(x: &[u32]) -> Vec<u8> {
+    x.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Normalize one row of the index in binary64: its mean and its variance are summed in the order of the row. The program
+/// `index_norm` has the same bits.
+pub(crate) fn normalize(x: &[f32], gain: &[f32], bias: &[f32]) -> Result<Vec<f32>, EngineError> {
+    if x.is_empty() || x.len() != gain.len() || x.len() != bias.len() {
+        return Err("invalid Nano sparse input".into());
+    }
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / x.len() as f64;
+    let var = x
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / x.len() as f64;
+    let denom = (var + 1e-6).sqrt();
+    Ok(x.iter()
+        .zip(gain)
+        .zip(bias)
+        .map(|((&a, &g), &b)| ((f64::from(a) - mean) / denom * f64::from(g) + f64::from(b)) as f32)
+        .collect())
+}
+
+/// Tiles of a row that sees `visible` positions.
+fn tiles(visible: usize) -> usize {
+    visible.min(PICKS).div_ceil(32)
+}
+
+/// The planes of one layer in the blocks of a pool: the keys, the values and the index.
+pub(crate) struct CachePlanes<'a> {
+    planes: [DeviceView<'a>; 3],
+    /// Bytes from a block of the pool to the next.
+    block: usize,
+}
+
+impl<'a> CachePlanes<'a> {
+    /// The planes of the `layer`-th sparse layer of a pool whose blocks hold `layers` of them.
+    pub(crate) fn of(
+        pool: &'a DeviceBuffer,
+        [layer, layers]: [usize; 2],
+    ) -> Result<Self, EngineError> {
+        let block = layers * LAYER_BLOCK;
+        let mut at = layer * LAYER_BLOCK;
+        if layer >= layers || pool.len() < block {
+            return Err(invalid());
+        }
+        let mut plane = |width: usize| {
+            let view = pool.view(at, pool.len() - at);
+            at += width * POSITIONS;
+            view
+        };
+        let planes = [plane(WIDTHS[0])?, plane(WIDTHS[1])?, plane(WIDTHS[2])?];
+        Ok(Self { planes, block })
+    }
+}
+
+/// Consecutive rows of one seat in a pass.
+#[derive(Clone, Copy)]
+pub(crate) struct SeatRun {
+    pub(crate) seat: usize,
+    /// The position of its first row.
+    pub(crate) first: usize,
+    pub(crate) rows: usize,
+}
+
+/// The index scores of the rows of one seat in a group.
+struct Scan {
+    /// The rows of the group.
+    rows: Range<usize>,
+    seat: usize,
+    /// The positions that its last row sees.
+    visible: usize,
+    /// Its first score, behind the lists of the group.
+    at: usize,
+}
+
+/// Rows of a pass that share their launches and the room of the answers.
+struct Group {
+    /// The rows of the pass.
+    rows: Range<usize>,
+    lanes: Vec<[u32; 4]>,
+    /// Rows that pick, each with a list at the start of the answers.
+    picks: usize,
+    scans: Vec<Scan>,
+}
+
+/// How many of the rows that see `visible` positions share one group, whose lists and scores take at most `room` bytes. One
+/// row always fits. The groups of a pass share its work evenly, and one of many rows is a multiple of the `blocks` that run
+/// side by side. The last group keeps all of its rows, even if they are no such multiple. The cut never moves a row's bits.
+fn gathered(visible: &[usize], room: usize, blocks: usize) -> usize {
+    let list = |n: usize| if n > PICKS { LIST } else { 0 };
+    let work = |n: usize| tiles(n) * (TILE_SCORES + TILE_PEAKS) + list(n);
+    let rest: usize = visible.iter().copied().map(work).sum();
+    let share = rest.div_ceil(rest.div_ceil(room).max(1));
+    let [mut used, mut scored, mut count] = [0; 3];
+    for &n in visible {
+        // The index scores of the group lie behind its lists too, the rows of a seat as far apart as its last one sees.
+        let scores = if n > PICKS { LIST + 4 * n } else { 0 };
+        let needs = (used + work(n)).max(scored + scores);
+        // A group stops at its share on a full launch, so that no rows of the share are cut off again.
+        let shared = used >= share && (blocks == 0 || count % blocks == 0);
+        if count > 0 && (shared || needs > room) {
+            break;
+        }
+        used += work(n);
+        scored += scores;
+        count += 1;
+    }
+    if blocks > 0 && count > blocks && count < visible.len() {
+        count -= count % blocks;
+    }
+    count
+}
+
+/// What the seats of a card may ask of its attention.
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionShape {
+    pub(crate) seats: usize,
+    /// The most positions of a seat.
+    pub(crate) window: usize,
+    /// The most rows of a pass.
+    pub(crate) rows: usize,
+    /// The rows of a widest prefix whose answers fit together.
+    pub(crate) lanes: usize,
+}
+
+/// Where each part of the work starts. A list names cache rows, and every list lies in the work: the first positions of
+/// each seat, and the picks of a group at the start of the answers.
+#[derive(Clone, Copy)]
+struct Places {
+    reach: usize,
+    cached: usize,
+    faults: usize,
+    slices: usize,
+    heads: usize,
+    tables: usize,
+    /// Bytes of a seat's table, a word for each block of its window.
+    table: usize,
+    answers: usize,
+    room: usize,
+}
+
+impl Places {
+    fn of(shape: AttentionShape) -> Self {
+        let AttentionShape {
+            seats,
+            window,
+            rows,
+            lanes,
+        } = shape;
+        let reach = LANE * rows;
+        let cached = reach + REACH * rows;
+        let faults = (cached + PLACE * rows).next_multiple_of(16);
+        let slices = (faults + FAULT * rows).next_multiple_of(16);
+        let heads = slices + SLICES;
+        let tables = heads + seats * LIST;
+        let table = 4 * window.div_ceil(POSITIONS);
+        let answers = (tables + seats * table).next_multiple_of(256);
+        Self {
+            reach,
+            cached,
+            faults,
+            slices,
+            heads,
+            tables,
+            table,
+            answers,
+            room: lanes * (LIST + (4 * window).max(tiles(window) * RECORDS)),
+        }
+    }
+
+    const fn bytes(&self) -> usize {
+        self.answers + self.room
+    }
+}
+
+/// Card memory of the attention of `shape`.
+pub(crate) fn work(shape: AttentionShape) -> usize {
+    Places::of(shape).bytes()
+}
+
+struct Programs {
+    store: Arc<LoadedKernel>,
+    scan: Arc<LoadedKernel>,
+    pick: Arc<LoadedKernel>,
+    /// A pass of one row: the records of its tiles, and their folds.
+    one: [Arc<LoadedKernel>; 2],
+    /// Several rows, for the same bits: their scores, and their sums.
+    rows: [Arc<LoadedKernel>; 2],
+}
+
+/// The attention of a card that holds every position of its seats. No row crosses to the host.
+pub(crate) struct SeatAttention {
+    programs: Programs,
+    work: DeviceBuffer,
+    shape: AttentionShape,
+    at: Places,
+    /// The blocks of each seat in the order of its positions, as the card has them.
+    tables: Vec<Vec<u32>>,
+    /// Blocks that the card runs side by side at the least, one on each of its processors.
+    side_by_side: usize,
+    /// The rows of the staged pass, its groups, and the runs of its rows that pick.
+    rows: usize,
+    groups: Vec<Group>,
+    picking: Vec<Range<usize>>,
+}
+
+impl SeatAttention {
+    pub(crate) fn bind(card: &Arc<Card>, shape: AttentionShape) -> Result<Self, EngineError> {
+        if [shape.seats, shape.window, shape.rows, shape.lanes].contains(&0) {
+            return Err(invalid());
+        }
+        let modules = ModuleMap::new();
+        let target = target_of(card)?;
+        let load = |build: fn(Target) -> Result<PtxKernel, EmitError>| {
+            let kernel = build(target).map_err(|e| EngineError(format!("{e:?}")))?;
+            let loaded = modules.load(card, &kernel.descriptor, &kernel.image);
+            loaded.map_err(error)
+        };
+        let at = Places::of(shape);
+        let work = card.alloc(at.bytes())?;
+        work.view(0, at.answers)?.fill(0)?;
+        Ok(Self {
+            programs: Programs {
+                store: load(cache_rows)?,
+                scan: load(index_scan)?,
+                pick: load(index_pick)?,
+                one: [load(|target| nano_partial(target, false))?, load(fold)?],
+                rows: [load(nano_row_scores)?, load(nano_row_sums)?],
+            },
+            work,
+            shape,
+            at,
+            tables: vec![Vec::new(); shape.seats],
+            side_by_side: card.info().multiprocessors as usize,
+            rows: 0,
+            groups: Vec::new(),
+            picking: Vec::new(),
+        })
+    }
+
+    /// Name the blocks of a seat, in the order of its positions. Only what changes goes to the card, behind the passes that
+    /// were queued before.
+    pub(crate) fn place_seat(
+        &mut self,
+        seat: usize,
+        blocks: &[u32],
+        uploads: &mut Uploads,
+    ) -> Result<(), EngineError> {
+        let known = self.tables.get(seat).ok_or_else(invalid)?;
+        if 4 * blocks.len() > self.at.table {
+            return Err(invalid());
+        }
+        let same = known.iter().zip(blocks).take_while(|(a, b)| a == b).count();
+        let news = &blocks[same..];
+        if !news.is_empty() {
+            let table = self.at.tables + seat * self.at.table + 4 * same;
+            uploads.put(&self.work.view(table, 4 * news.len())?, &words(news))?;
+            let first = PICKS / POSITIONS;
+            let listed = &blocks[same.min(first)..blocks.len().min(first)];
+            let rows = listed
+                .iter()
+                .flat_map(|block| (0..CACHE_BLOCK).map(move |slot| block * CACHE_BLOCK + slot));
+            let rows = words(&rows.collect::<Vec<_>>());
+            if !rows.is_empty() {
+                let at = self.at.heads + seat * LIST + 4 * same * POSITIONS;
+                uploads.put(&self.work.view(at, rows.len())?, &rows)?;
+            }
+        }
+        let table = &mut self.tables[seat];
+        table.truncate(same);
+        table.extend(news);
+        Ok(())
+    }
+
+    /// The positions of a seat that have their blocks.
+    pub(crate) fn placed(&self, seat: usize) -> usize {
+        self.tables
+            .get(seat)
+            .map_or(0, |table| table.len() * POSITIONS)
+    }
+
+    /// Lay out a pass over the seats' rows and send what every sparse layer of it reads. Every position up to the last row
+    /// of a run has its block, one of the first `blocks` of the pool. Call it before the pass queues anything.
+    pub(crate) fn stage(
+        &mut self,
+        runs: &[SeatRun],
+        blocks: usize,
+        uploads: &mut Uploads,
+    ) -> Result<(), EngineError> {
+        let mut rows = Vec::new();
+        let mut cached = Vec::new();
+        for run in runs {
+            let end = run.first.checked_add(run.rows).filter(|_| run.rows > 0);
+            let end = end.filter(|&end| end <= self.shape.window);
+            let end = end.ok_or_else(invalid)?;
+            let table = self.tables.get(run.seat).ok_or_else(invalid)?;
+            let held = table.get(..end.div_ceil(POSITIONS)).ok_or_else(invalid)?;
+            if held.iter().any(|&block| block as usize >= blocks) {
+                return Err(invalid());
+            }
+            for position in run.first..end {
+                rows.push((run.seat, position + 1));
+                let slot = (position % POSITIONS) as u32;
+                cached.push(held[position / POSITIONS] * CACHE_BLOCK + slot);
+            }
+        }
+        if rows.is_empty() || rows.len() > self.shape.rows {
+            return Err(invalid());
+        }
+        let seen: Vec<_> = rows.iter().map(|(_, visible)| *visible).collect();
+        let cap = u32::try_from(blocks * POSITIONS).map_err(error)?;
+        let mut groups = Vec::new();
+        let mut reach = Vec::with_capacity(rows.len());
+        let mut done = 0;
+        while done < rows.len() {
+            let count = gathered(&seen[done..], self.at.room, self.side_by_side);
+            let group = &rows[done..done + count];
+            let picks = group.iter().filter(|(_, visible)| *visible > PICKS).count();
+            let mut scans: Vec<Scan> = Vec::new();
+            let mut lanes = Vec::with_capacity(count);
+            let [mut records, mut listed, mut scored] = [0; 3];
+            for (row, &(seat, visible)) in group.iter().enumerate() {
+                let selected = visible.min(PICKS);
+                let list = if visible > PICKS {
+                    listed += 1;
+                    self.at.answers + (listed - 1) * LIST
+                } else {
+                    self.at.heads + seat * LIST
+                };
+                lanes.push([selected, 0, list / 4, records].map(|n| n as u32));
+                records += HEADS * selected.div_ceil(32);
+                if visible > PICKS {
+                    match scans.last_mut() {
+                        Some(scan) if scan.seat == seat && scan.rows.end == row => {
+                            scan.rows.end += 1;
+                            scan.visible = visible;
+                        }
+                        _ => scans.push(Scan {
+                            rows: row..row + 1,
+                            seat,
+                            visible,
+                            at: 0,
+                        }),
+                    }
+                }
+            }
+            let mut starts = vec![0; count];
+            for scan in &mut scans {
+                scan.at = scored;
+                scored += scan.rows.len() * scan.visible;
+                for (i, row) in scan.rows.clone().enumerate() {
+                    starts[row] = scan.at + i * scan.visible;
+                }
+            }
+            for (lane, (&(seat, visible), start)) in lanes.iter_mut().zip(group.iter().zip(starts))
+            {
+                lane[1] = cap;
+                let table = (self.at.tables + seat * self.at.table) / 4;
+                reach.push([visible, table, start, 0].map(|n| n as u32));
+            }
+            if picks * LIST + 4 * scored > self.at.room {
+                return Err(invalid());
+            }
+            groups.push(Group {
+                rows: done..done + count,
+                lanes,
+                picks,
+                scans,
+            });
+            done += count;
+        }
+        let lanes: Vec<_> = groups
+            .iter()
+            .flat_map(|group| &group.lanes)
+            .copied()
+            .collect();
+        let sent = [
+            (0, words(lanes.as_flattened())),
+            (self.at.reach, words(reach.as_flattened())),
+            (self.at.cached, words(&cached)),
+        ];
+        for (at, bytes) in sent {
+            uploads.put(&self.work.view(at, bytes.len())?, &bytes)?;
+        }
+        self.picking.clear();
+        for (row, _) in seen.iter().enumerate().filter(|(_, n)| **n > PICKS) {
+            match self.picking.last_mut() {
+                Some(range) if range.end == row => range.end += 1,
+                _ => self.picking.push(row..row + 1),
+            }
+        }
+        self.rows = rows.len();
+        self.groups = groups;
+        Ok(())
+    }
+
+    /// The rows of the staged pass.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The runs of rows whose index picks their positions.
+    pub(crate) fn picking(&self) -> &[Range<usize>] {
+        &self.picking
+    }
+
+    /// A word for each of some rows of a pass, raised by a value of the row that no definition admits.
+    pub(crate) fn faults(&self, rows: Range<usize>) -> Result<DeviceView<'_>, EngineError> {
+        if rows.end > self.shape.rows {
+            return Err(invalid());
+        }
+        let at = self.at.faults + FAULT * rows.start;
+        Ok(self.work.view(at, FAULT * rows.len())?)
+    }
+
+    /// [`Self::faults`] for an owner of its own. The attention outlives it.
+    pub(crate) fn fault_words(&self, rows: Range<usize>) -> Result<DeviceBuffer, EngineError> {
+        let own = self.faults(rows.clone())?.len();
+        let at = self.at.faults + FAULT * rows.start;
+        Ok(self.work.alias(at, own)?)
+    }
+
+    /// Queue the cache rows of the staged pass, from the FP32 planes `[rows,256]`, `[rows,256]` and `[rows,128]`.
+    pub(crate) fn store(
+        &self,
+        planes: &DeviceView<'_>,
+        cache: &CachePlanes<'_>,
+    ) -> Result<(), EngineError> {
+        let grid = cache_rows_grid(self.rows as u32).ok_or_else(invalid)?;
+        if planes.len() != self.rows * 4 * WIDTHS.iter().sum::<usize>() {
+            return Err(invalid());
+        }
+        let places = self.work.view(self.at.cached, PLACE * self.rows)?;
+        let faults = self.faults(0..self.rows)?;
+        let [k, v, index] = &cache.planes;
+        let [planes, k, v, index, places, faults] =
+            [planes, k, v, index, &places, &faults].map(Arg::View);
+        let [rows, block] = [self.rows, cache.block].map(|n| Arg::U32(n as u32));
+        let args = [planes, k, v, index, places, faults, rows, block];
+        self.programs
+            .store
+            .launch(&grid, &args, None)
+            .map_err(error)
+    }
+
+    /// Attend with the rows of the staged pass. Their queries lie in the first of `places`, `[rows,4096]`, and the finished
+    /// rows go to the second. `index` holds the index queries and weights of the pass where a row picks. Nothing is read
+    /// back: the words of [`Self::faults`] close the pass. The rows share launches, never a sum, so each has the bits of a pass of its
+    /// own.
+    pub(crate) fn run(
+        &self,
+        places: [&DeviceView<'_>; 2],
+        index: Option<[&DeviceView<'_>; 2]>,
+        cache: &CachePlanes<'_>,
+    ) -> Result<(), EngineError> {
+        if places.map(DeviceView::len) != [self.rows * QUERY; 2] {
+            return Err(invalid());
+        }
+        self.groups.iter().try_for_each(|group| {
+            if group.picks > 0 {
+                self.pick(group, index.ok_or_else(invalid)?, cache)?;
+            }
+            if self.rows > 1 {
+                self.finish(group, places, cache)
+            } else {
+                self.finish_one(group, places, cache)
+            }
+        })
+    }
+
+    /// Bytes of the work before the scores of a group: every list lies there.
+    fn listed(&self, group: &Group) -> usize {
+        self.at.answers + group.picks * LIST
+    }
+
+    /// The lanes of a group.
+    fn lanes(&self, group: &Group) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self
+            .work
+            .view(LANE * group.rows.start, LANE * group.rows.len())?)
+    }
+
+    /// Queue the lists of the rows of a group that see more than [`PICKS`] positions.
+    fn pick(
+        &self,
+        group: &Group,
+        [queries, weights]: [&DeviceView<'_>; 2],
+        cache: &CachePlanes<'_>,
+    ) -> Result<(), EngineError> {
+        let behind = self.listed(group);
+        for scan in &group.scans {
+            let first = group.rows.start + scan.rows.start;
+            let rows = scan.rows.len();
+            let queries = queries.part(first * INDEX_QUERY, rows * INDEX_QUERY)?;
+            let weights = weights.part(first * INDEX_WEIGHT, rows * INDEX_WEIGHT)?;
+            let scores = 4 * rows * scan.visible;
+            let scores = self.work.view(behind + 4 * scan.at, scores)?;
+            let table = self.at.tables + scan.seat * self.at.table;
+            let table = self.work.view(table, self.at.table)?.address();
+            let [rows, visible] = [rows, scan.visible].map(|n| n as u32);
+            let grid = index_scan_grid(rows, visible).ok_or_else(invalid)?;
+            let args = [
+                Arg::View(&cache.planes[2]),
+                Arg::View(&queries),
+                Arg::View(&weights),
+                Arg::View(&scores),
+                Arg::U32(rows),
+                Arg::U32(visible),
+                Arg::U32(visible),
+                Arg::U32(cache.block as u32),
+                Arg::U64(table),
+            ];
+            self.programs
+                .scan
+                .launch(&grid, &args, None)
+                .map_err(error)?;
+        }
+        let rows = group.rows.len();
+        let scores = self.work.view(behind, self.work.len() - behind)?;
+        let lists = self.work.view(0, behind)?;
+        let reach = self.at.reach + REACH * group.rows.start;
+        let reach = self.work.view(reach, REACH * rows)?;
+        let (lanes, faults) = (self.lanes(group)?, self.faults(group.rows.clone())?);
+        let args = [&scores, &lanes, &lists, &reach, &faults].map(Arg::View);
+        let grid = index_pick_grid(rows as u32).ok_or_else(invalid)?;
+        self.programs.pick.launch(&grid, &args, None).map_err(error)
+    }
+
+    /// Queue the scores and then the sums of a group. The scores lie where the index scores were, which the lists have read.
+    fn finish(
+        &self,
+        group: &Group,
+        [queries, out]: [&DeviceView<'_>; 2],
+        cache: &CachePlanes<'_>,
+    ) -> Result<(), EngineError> {
+        let behind = self.listed(group);
+        let lists = self.work.view(0, behind)?;
+        let lanes = self.lanes(group)?;
+        let count = group.lanes.iter().map(|lane| lane[0].div_ceil(32) as usize);
+        let count = count.sum::<usize>();
+        let scores = self.work.view(behind, count * TILE_SCORES)?;
+        let peaks = self.work.view(behind + scores.len(), count * TILE_PEAKS)?;
+        let [k, v, _] = &cache.planes;
+        let views = [k, v, queries, &lists, &lanes, &scores, &peaks, out];
+        let [first, block] = [group.rows.start, cache.block].map(|n| n as u32);
+        let grids = nano_row_grids(&group.lanes, [first, block], views.map(DeviceView::len));
+        let [scored, summed] = grids.ok_or_else(invalid)?;
+        let faults = self.faults(group.rows.clone())?;
+        let [k, v, queries, lists, lanes, scores, peaks, out] = views.map(Arg::View);
+        let [first, block] = [first, block].map(Arg::U32);
+        let args = [k, queries, lists, lanes, scores, peaks, first, block];
+        let [score, sum] = &self.programs.rows;
+        score.launch(&scored, &args, None).map_err(error)?;
+        let faults = Arg::View(&faults);
+        let args = [v, lists, lanes, scores, peaks, out, faults, first, block];
+        sum.launch(&summed, &args, None).map_err(error)
+    }
+
+    /// Queue the records of a row alone, and their folds.
+    fn finish_one(
+        &self,
+        group: &Group,
+        [queries, out]: [&DeviceView<'_>; 2],
+        cache: &CachePlanes<'_>,
+    ) -> Result<(), EngineError> {
+        let behind = self.listed(group);
+        let lists = self.work.view(0, behind)?;
+        let lanes = self.lanes(group)?;
+        let records = HEADS * group.lanes[0][0].div_ceil(32) as usize;
+        let sums = self.work.view(behind, records * 1024)?;
+        let marks = self.work.view(behind + sums.len(), records * 8)?;
+        let slices = self.work.view(self.at.slices, SLICES)?;
+        let faults = self.faults(group.rows.clone())?;
+        let [k, v, _] = &cache.planes;
+        let views = [k, v, queries, &lists, &lanes, &sums, &marks];
+        let block = cache.block as u32;
+        let grid = nano_partial_grid(&group.lanes, [0, block], false, views.map(DeviceView::len));
+        let [attend, fold] = &self.programs.one;
+        let [k, v, queries, lists, lane, y, peaks] = views.map(Arg::View);
+        let [first, block] = [0, block].map(Arg::U32);
+        let args = [k, v, queries, lists, lane, y, peaks, first, block];
+        let grid = grid.ok_or_else(invalid)?;
+        attend.launch(&grid, &args, None).map_err(error)?;
+        let views = [&sums, &marks, &lanes, out, &slices];
+        let grid = fold_grid(&group.lanes, 0, views.map(DeviceView::len)).ok_or_else(invalid)?;
+        let [y, marks, lanes, out, slices] = views.map(Arg::View);
+        let whole = Arg::U32(1);
+        let args = [
+            y,
+            marks,
+            lanes,
+            out,
+            slices,
+            Arg::View(&faults),
+            first,
+            whole,
+        ];
+        fold.launch(&grid, &args, None).map_err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::LOG2_E;
+    use tenta_tensor_parallel::nemochonk::{NanoPartialOrder, merge_selected};
+
+    /// Words that all sixteen heads leave for one tile of 32 positions: their sums, then a peak and a mass each.
+    const PARTIAL: usize = HEADS * 258;
+
+    const fn shape(seats: usize, window: usize, rows: usize) -> AttentionShape {
+        AttentionShape {
+            seats,
+            window,
+            rows,
+            lanes: 16,
+        }
+    }
+
+    /// The groups of a pass hold every row once, and their lists and scores fit in the room of the answers.
+    #[test]
+    fn a_pass_is_a_few_groups_that_fit() {
+        let cut = |seen: &[usize], window: usize, blocks| {
+            let room = Places::of(shape(1, window, seen.len())).room;
+            let mut done = 0;
+            let mut groups = Vec::new();
+            while done < seen.len() {
+                let count = gathered(&seen[done..], room, blocks);
+                assert!(count > 0);
+                let group = &seen[done..done + count];
+                let picks = group.iter().filter(|&&n| n > PICKS);
+                let lists = picks.clone().count() * LIST;
+                let used: usize = group.iter().map(|&n| tiles(n)).sum();
+                assert!(lists + used * (TILE_SCORES + TILE_PEAKS) <= room);
+                assert!(lists + 4 * picks.sum::<usize>() <= room);
+                groups.push(count);
+                done += count;
+            }
+            groups
+        };
+        let run = |first: usize, rows: usize| (first + 1..=first + rows).collect::<Vec<_>>();
+        assert_eq!(cut(&run(0, 1024), 8192, 1).len(), 3);
+        assert_eq!(
+            cut(&run(7168, 1024), 8192, 48),
+            [vec![96; 10], vec![64]].concat()
+        );
+        // Seats at every depth in one pass of decode rows.
+        let mixed: Vec<_> = (0..32).map(|seat| 1 + seat * 1000).collect();
+        assert_eq!(cut(&mixed, 1 << 15, 48), [32]);
+        assert_eq!(
+            cut(&vec![1 << 20; 32], 1 << 20, 48).iter().sum::<usize>(),
+            32
+        );
+        for window in [16, 64, 1280, 2048, 2064, 8192, 300_000, 1 << 20] {
+            for first in [0, 1, 40, 960, 1984, 2047, 2048, 8128, 262_000] {
+                for rows in [2, 64, 2048] {
+                    for blocks in [1, 48, 82] {
+                        if first + rows <= window {
+                            cut(&run(first, rows), window, blocks);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The parts of the work follow each other, and what a seat costs is its table and its first positions.
+    #[test]
+    fn a_seat_costs_its_table_and_its_first_positions() {
+        let at = Places::of(shape(32, 1 << 20, 2048));
+        let starts = [
+            at.reach, at.cached, at.faults, at.slices, at.heads, at.tables, at.answers,
+        ];
+        assert!(starts.is_sorted() && starts.iter().all(|at| at.is_multiple_of(16)));
+        let [one, two] = [1, 2].map(|seats| work(shape(seats, 1 << 20, 32)));
+        assert!((two - one).abs_diff(LIST + (4 << 20) / POSITIONS) < 256);
+    }
+
+    #[test]
+    fn a_layers_planes_lie_side_by_side_in_a_block() {
+        assert_eq!([LAYER_BLOCK, POSITIONS], [10_240, 16]);
+    }
+
+    /// The fold of one head's tiles, from their peaks and masses: the start and the scale that `nano_fold` finds for the
+    /// head. Appends the weight of every tile. These are the words of `merge_selected`. A single tile is its own sum, so
+    /// the sums start at the zero that changes no sign.
+    fn fold_words(marks: &[[f32; 2]], weights: &mut Vec<f32>) -> [f32; 2] {
+        let peaks = marks.iter().map(|mark| mark[0]);
+        let largest = peaks.fold(f32::NEG_INFINITY, f32::max).max(-f32::MAX);
+        let mut total = 0_f32;
+        for &[peak, mass] in marks {
+            let weight = ((peak - largest) * LOG2_E).exp2();
+            total = weight.mul_add(mass, total);
+            weights.push(weight);
+        }
+        let start = if marks.len() == 1 { -0. } else { 0. };
+        [start, total.recip()]
+    }
+
+    /// The fold on the card against the definition, bit for bit: one tile and many, zeros of both signs, and peaks so far
+    /// apart that a weight or a product vanishes.
+    #[test]
+    fn a_fold_on_the_card_has_the_bits_of_the_definition() {
+        let mut seed = 342_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for visible in [1, 16, 17, 32, 33, 64, 65, 200] {
+            for spread in [0., 1., 40., 90., 300.] {
+                let picks: Vec<_> = (0..visible).collect();
+                let tiles = tiles(visible);
+                let mut words = Vec::new();
+                for record in 0..HEADS * tiles {
+                    let rows = (visible - 32 * (record % tiles)).min(32);
+                    words.extend((0..256).map(|_| match noise() % 8 {
+                        0 => 0.,
+                        1 => -0.,
+                        2 => -f32::from_bits(noise() % 64),
+                        _ => noise() as f32 / (1 << 21) as f32 - 4.,
+                    }));
+                    let unit = |bits: u32| bits as f32 / (1 << 24) as f32;
+                    words.push(spread * (unit(noise()) - 0.5));
+                    words.push(1. + (rows - 1) as f32 * unit(noise()));
+                }
+                assert_eq!(words.len(), tiles * PARTIAL);
+                let order = NanoPartialOrder::HeadTiles;
+                let expected = merge_selected(&picks, visible, order, &[&words]).unwrap();
+                let heads = words.chunks(258 * tiles).flat_map(|head| {
+                    let own: Vec<_> = head.chunks(258).map(|r| [r[256], r[257]]).collect();
+                    let mut weights = Vec::new();
+                    let [start, scale] = fold_words(&own, &mut weights);
+                    (0..256).map(move |i| {
+                        let tiles = weights.iter().zip(head.chunks(258));
+                        scale * (tiles.fold(start, |sum, (w, r)| w.mul_add(r[i], sum)) + 0.)
+                    })
+                });
+                let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                assert_eq!(bits(heads.collect()), bits(expected), "{visible} {spread}");
+            }
+        }
+    }
+
+    /// Hardware run. Rows of three seats, whose blocks lie scattered in one pool, against passes of one row each, on both
+    /// sides of the selection. Each pass of one row has the bits of the host's definition too, and a value that no
+    /// definition admits is the fault of its own row alone.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn rows_of_several_seats_have_the_bits_of_a_pass_of_their_own() {
+        const WINDOW: usize = 4160;
+        const SEATS: usize = 3;
+        const ROWS: usize = 256;
+        const BLOCKS: usize = SEATS * WINDOW / POSITIONS;
+        const LAYERS: usize = 2;
+        let card = crate::driver::Driver::load().unwrap().open(0).unwrap();
+        let mut seed = 207_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        // Magnitudes below two, with both signs. The other layer of a block is the code of no number.
+        let mut pool = vec![0x7f; BLOCKS * LAYERS * LAYER_BLOCK];
+        for block in pool.chunks_mut(LAYERS * LAYER_BLOCK) {
+            block[LAYER_BLOCK..].fill_with(|| {
+                let v = noise();
+                (v % 0x40) as u8 | ((v >> 8) as u8 & 0x80)
+            });
+        }
+        let memory = card.alloc(pool.len()).unwrap();
+        memory.write(&pool).unwrap();
+        let cache = CachePlanes::of(&memory, [1, LAYERS]).unwrap();
+        let mut row = |count: usize| -> Vec<f32> {
+            let mut value = || noise() as f32 / (1 << 23) as f32 - 1.;
+            (0..count).map(|_| value()).collect()
+        };
+        let bytes = |x: &[f32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let floats = |view: &DeviceView<'_>| {
+            let mut raw = vec![0; view.len()];
+            view.read(&mut raw).unwrap();
+            let words = raw.as_chunks::<4>().0.iter();
+            words.map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
+        };
+        let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let inputs = [QUERY, INDEX_QUERY, INDEX_WEIGHT].map(|width| {
+            let buffer = card.alloc(ROWS * width).unwrap();
+            buffer.write(&bytes(&row(ROWS * width / 4))).unwrap();
+            buffer
+        });
+        let out = card.alloc(ROWS * QUERY).unwrap();
+        let mut attention = SeatAttention::bind(&card, shape(SEATS, WINDOW, ROWS)).unwrap();
+        let mut uploads = Uploads::new(&card, 1 << 16).unwrap();
+        uploads.begin().unwrap();
+        let tables: [Vec<u32>; SEATS] = std::array::from_fn(|seat| {
+            let place = |i: usize| ((i * SEATS + seat) * 271 % BLOCKS) as u32;
+            (0..WINDOW / POSITIONS).map(place).collect()
+        });
+        for (seat, table) in tables.iter().enumerate() {
+            // A seat grows a part of its window at a time.
+            for held in [1, 100, 129, table.len()] {
+                attention
+                    .place_seat(seat, &table[..held], &mut uploads)
+                    .unwrap();
+            }
+        }
+        // The finished rows and the fault words of a pass over some of the inputs.
+        let mut answer = |runs: &[SeatRun], from: usize| {
+            uploads.begin().unwrap();
+            attention.stage(runs, BLOCKS, &mut uploads).unwrap();
+            let rows = attention.rows();
+            let place = |buffer: &'_ DeviceBuffer, width: usize| {
+                buffer.alias(from * width, rows * width).unwrap()
+            };
+            let [queries, index, weights] = [
+                place(&inputs[0], QUERY),
+                place(&inputs[1], INDEX_QUERY),
+                place(&inputs[2], INDEX_WEIGHT),
+            ];
+            let out = place(&out, QUERY);
+            let whole = |b: &'_ DeviceBuffer| b.len();
+            let views = [
+                queries.view(0, whole(&queries)).unwrap(),
+                out.view(0, whole(&out)).unwrap(),
+                index.view(0, whole(&index)).unwrap(),
+                weights.view(0, whole(&weights)).unwrap(),
+            ];
+            let [queries, out, index, weights] = views.each_ref();
+            let picks = !attention.picking().is_empty();
+            let index = picks.then_some([index, weights]);
+            attention.run([queries, out], index, &cache).unwrap();
+            let faults = attention.faults(0..rows).unwrap();
+            let raised = bits(&floats(&faults));
+            faults.fill(0).unwrap();
+            let found = floats(out);
+            // What the definition makes of the records of a row alone, at the positions that it read.
+            let defined = (rows == 1).then(|| {
+                let group = &attention.groups[0];
+                let [selected, _, list, _] = group.lanes[0].map(|n| n as usize);
+                let read =
+                    |at: usize, bytes: usize| floats(&attention.work.view(at, bytes).unwrap());
+                let mut picked: Vec<usize> = bits(&read(4 * list, 4 * selected))
+                    .into_iter()
+                    .map(|row| {
+                        let (block, slot) = (row / CACHE_BLOCK, row % CACHE_BLOCK);
+                        let table = &tables[runs[0].seat];
+                        let at = table.iter().position(|&held| held == block).unwrap();
+                        at * POSITIONS + slot as usize
+                    })
+                    .collect();
+                assert!(picked.is_sorted());
+                picked.dedup();
+                assert_eq!(picked.len(), selected);
+                let (behind, records) = (attention.listed(group), HEADS * tiles(selected));
+                let sums = read(behind, records * 1024);
+                let marks = read(behind + records * 1024, records * 8);
+                let rows = sums.chunks(256).zip(marks.chunks(2));
+                let words: Vec<f32> = rows.flat_map(|(s, m)| [s, m].concat()).collect();
+                let order = NanoPartialOrder::HeadTiles;
+                merge_selected(&picked, runs[0].first + 1, order, &[&words]).unwrap()
+            });
+            (found, raised, defined)
+        };
+        let run = |seat, first, rows| SeatRun { seat, first, rows };
+        let passes = [
+            vec![run(0, 0, 64)],
+            vec![run(1, 5, 27), run(0, 1000, 24), run(2, 2030, 40)],
+            vec![run(2, 1984, 64), run(1, 2048, 64)],
+            vec![run(0, 2050, 2), run(1, 4000, 160), run(2, 3000, 1)],
+            vec![run(1, 2100, 200)],
+        ];
+        for runs in passes {
+            let (block, raised, _) = answer(&runs, 0);
+            assert!(raised.iter().all(|word| *word == 0));
+            let rows = runs
+                .iter()
+                .flat_map(|r| (0..r.rows).map(|i| run(r.seat, r.first + i, 1)));
+            for (i, own) in rows.enumerate() {
+                let (alone, raised, defined) = answer(&[own], i);
+                assert_eq!(raised, [0]);
+                let found = &block[i * QUERY / 4..][..QUERY / 4];
+                assert!(alone.iter().any(|v| *v != 0.));
+                let case = format!("seat {}, position {}", own.seat, own.first);
+                assert!(bits(found) == bits(&alone), "{case}");
+                assert!(bits(&alone) == bits(&defined.unwrap()), "{case}, defined");
+            }
+        }
+        // A query of the index that is no number, which only the rows that pick read.
+        let runs = [run(0, 2046, 4), run(1, 2060, 3)];
+        let (healthy, ..) = answer(&runs, 0);
+        for bad in [1, 3, 5] {
+            let place = inputs[1].view(bad * INDEX_QUERY + 77 * 4, 4).unwrap();
+            let before = floats(&place);
+            place.write(&f32::NAN.to_le_bytes()).unwrap();
+            let (found, raised, _) = answer(&runs, 0);
+            place.write(&bytes(&before)).unwrap();
+            let read = |row: usize| bad == row && row >= 2;
+            for (row, word) in raised.iter().enumerate() {
+                assert_eq!(*word != 0, read(row), "row {row} beside {bad}");
+                let own = row * QUERY / 4..(row + 1) * QUERY / 4;
+                let same = bits(&found[own.clone()]) == bits(&healthy[own]);
+                assert!(same || read(row), "row {row} beside {bad}");
+            }
+        }
+    }
+}

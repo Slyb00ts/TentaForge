@@ -29,13 +29,13 @@ fn plan_with(more: &[Role]) -> Vec<Role> {
     [&cache_pair(), more].concat()
 }
 
-/// One seat of 1 to 1,048,576 positions, its pool whole or under the byte budget.
+/// Up to 128 seats of 1 to 1,048,576 positions, their pool whole or under the byte budget.
 #[test]
 fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
     type Change = fn(&mut Policy);
     let refused: [(Change, &str); 7] = [
         (|policy| policy.seats = 0, "0 seats"),
-        (|policy| policy.seats = 2, "2 seats"),
+        (|policy| policy.seats = 129, "129 seats"),
         (|policy| policy.selected_context = 0, "0 positions"),
         (
             |policy| policy.selected_context = WINDOW + 1,
@@ -57,12 +57,13 @@ fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
     }
 }
 
-/// The byte budget holds the recurrent state first, then as many blocks as are left, and never more than the window.
+/// The byte budget holds the recurrent state of a seat first, then as many blocks as are left, and never more than the
+/// windows of the seats.
 #[test]
 fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     let window = WINDOW / BLOCK as u64;
-    let beside = state_bytes(&LAYERS).unwrap() + CACHE_PLANES * CLASS_GRANULE;
-    let block = block_bytes().unwrap();
+    let beside = state_bytes(&LAYERS).unwrap() + FIXED_SLACK;
+    let block = block_bytes(&LAYERS);
     // 64 bytes of keys, 512 of values and 64 of index a position, over eight sparse layers
     assert_eq!(block, 5_120 * BLOCK as u64);
     let blocks = |bytes| {
@@ -86,6 +87,47 @@ fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     assert_eq!(cut(40 * BLOCK as u64).unwrap().pool_blocks, 40);
     assert_eq!(cut(2 * WINDOW).unwrap().pool_blocks as u64, window);
     assert!(cut(0).is_err());
+    // 128 seats share the pool, and each may take a whole window of it.
+    let many = |pool_kind, pool_value| {
+        limits(&Policy {
+            seats: 128,
+            ..policy(pool_kind, pool_value)
+        })
+        .unwrap()
+    };
+    let shared = many(Policy::POOL_ONE_BUDGET, beside + 40 * block);
+    assert_eq!((shared.seats, shared.pool_blocks), (128, 40));
+    assert_eq!(shared.max_blocks as u64, window);
+    // the block table names 2^17 blocks, however many the budget holds
+    let table = many(Policy::POOL_ONE_BUDGET, u64::MAX);
+    assert_eq!(table.pool_blocks, 1 << 17);
+    let whole = many(Policy::POOL_WHOLE, 0);
+    assert_eq!(whole.pool_blocks as u64, 128 * window);
+}
+
+/// A table row names a seat's blocks and repeats the last one to its end.
+#[test]
+fn a_table_row_names_blocks_up_to_the_first_repeat() {
+    let row = |blocks: &[u32]| {
+        let bytes: Vec<_> = blocks
+            .iter()
+            .flat_map(|block| block.to_le_bytes())
+            .collect();
+        crate::engine::pool_device::engine_row(&bytes, 6)
+    };
+    for blocks in [&[][..], &[3], &[3, 0], &[0, 1, 2], &[5, 4, 3, 2, 1, 0]] {
+        assert_eq!(blocks_of(&row(blocks)), blocks);
+        assert_eq!(blocks_of(blocks), blocks);
+    }
+}
+
+/// The rows of a round and the chunks of a prompt call are kept in their order, and a run keeps its last row alone.
+#[test]
+fn a_row_is_answered_from_the_scores_that_its_pass_kept() {
+    let rows = |answered: Answered| [0, 1, 2].map(|row| answered.kept(row));
+    assert_eq!(rows(Answered::Nothing), [None; 3]);
+    assert_eq!(rows(Answered::Rows(2)), [Some(0), Some(1), None]);
+    assert_eq!(rows(Answered::Last(1)), [None, Some(0), None]);
 }
 
 /// The stages of a span hold the state and the cache of one card between them.
@@ -93,11 +135,8 @@ fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
 fn stages_divide_the_seat() {
     for ends in [&[20, 40][..], &[13, 27, 40], &[8, 18, 28, 40]] {
         let stages = stage_layers(Some(ends));
-        let cache = |layers| cache_bytes(layers, BLOCK, 1).unwrap().iter().sum::<u64>();
-        assert_eq!(
-            stages.iter().map(cache).sum::<u64>(),
-            block_bytes().unwrap()
-        );
+        let cache = stages.iter().map(block_bytes).sum::<u64>();
+        assert_eq!(cache, block_bytes(&LAYERS));
         let state = |layers| state_bytes(layers).unwrap();
         assert!(stages.iter().map(state).sum::<u64>() >= state(&LAYERS));
     }
@@ -110,12 +149,10 @@ fn a_block_is_priced_as_the_cache_is_cut() {
     const FP8: u32 = KvBlockBytesRepr::ENCODING_FP8_E4M3;
     let price = kv_block_bytes(FP8, FP8).unwrap();
     let layer = price.key_bytes_per_block + price.value_bytes_per_block;
-    assert_eq!(layer * price.cache_layers, block_bytes().unwrap());
-    let planes = cache_bytes(&LAYERS, WINDOW as usize, 1).unwrap();
-    assert_eq!(
-        planes.iter().sum::<u64>(),
-        layer * price.cache_layers * (WINDOW / BLOCK as u64)
-    );
+    assert_eq!(layer * price.cache_layers, block_bytes(&LAYERS));
+    // Keys of 256 bytes a position with index rows of 128, and values of 256.
+    assert_eq!(price.key_bytes_per_block, 384 * BLOCK as u64);
+    assert_eq!(price.value_bytes_per_block, 256 * BLOCK as u64);
     for pair in [(FP8, 1), (1, FP8), (1, 1), (0, 0)] {
         kv_block_bytes(pair.0, pair.1).unwrap_err();
     }
@@ -201,7 +238,7 @@ fn a_prompt_reads_codes_only_where_the_plan_asks_for_them() {
         let answers = resolve_plan(plan).unwrap();
         (
             answers[2..].to_vec(),
-            seat_plan(BLOCK, (plan, &answers), None).coded_prompt,
+            seat_plan(NanoSeatPlaces::alone(BLOCK), &answers, None).coded_prompt,
         )
     };
     let plan = asked(Role::REQUIRED, [0; 4]);
@@ -244,4 +281,16 @@ fn a_model_past_one_card_leaves_its_weights_to_the_manifest() {
         assert_eq!(one_cards_weights(weights, Some(card)), answered);
         assert_eq!(one_cards_weights(weights, None), weights);
     }
+}
+
+/// **Mutation caught.** Leaving [`FIRST_PASSES`] out of the price, or pricing one target's figure on another.
+#[test]
+fn what_the_driver_takes_behind_the_load_is_priced_by_target() {
+    for ((major, minor), bytes) in FIRST_PASSES {
+        let target = Some((*major, *minor));
+        let kept = crate::plugin::runtime_overhead::runtime_overhead_bytes(target);
+        assert_eq!(code_bytes(target), [kept + bytes]);
+    }
+    assert!(code_bytes(Some((8, 0))).is_empty());
+    assert!(code_bytes(None).is_empty());
 }

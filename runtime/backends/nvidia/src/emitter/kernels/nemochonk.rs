@@ -12,6 +12,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 pub mod block;
 pub mod int8;
 pub mod residual;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub mod route;
 mod serial;
 pub mod sparse;
@@ -145,11 +146,36 @@ pub fn nano_delta_f32(target: Target, heads: u32) -> Result<PtxKernel, EmitError
 
 /// Words of one partial record: the weighted sums of 32 positions in one query head.
 const RECORD: usize = 256;
+/// Rows of a block of a cache plane, which follow each other in it.
+pub const CACHE_BLOCK: u32 = 16;
+/// Most rows of a cache plane.
+const MOST_CACHE_ROWS: u32 = 1 << 28;
+
+/// Bytes from the start of a plane to the end of its first `rows` rows of `width` bytes, where a block of the plane starts
+/// `block` bytes behind the one before it.
+#[must_use]
+pub fn cache_plane_bytes(rows: usize, width: usize, block: usize) -> usize {
+    let last = rows.saturating_sub(1);
+    let slots = CACHE_BLOCK as usize;
+    last / slots * block + (rows - last / slots * slots) * width
+}
+
+/// The address of a row of `width` bytes in a cache plane, whose blocks start `block` bytes apart.
+fn cache_row(k: &mut KernelBuilder, plane: Reg, row: Reg, width: u32, block: Reg) -> Reg {
+    let [group, slot] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let to = k.reg(RegClass::B64);
+    k.line(format!("shr.u32 {group}, {row}, {};", CACHE_BLOCK.ilog2()));
+    k.line(format!("and.b32 {slot}, {row}, {};", CACHE_BLOCK - 1));
+    k.line(format!("mad.wide.u32 {to}, {group}, {block}, {plane};"));
+    k.line(format!("mad.wide.u32 {to}, {slot}, {width}, {to};"));
+    to
+}
+
 /// Bytes of one row's sixteen query heads, before the attention and after it.
 const HEADS_BYTES: usize = 16 * 256 * 4;
 
 /// The most tiles of a row, and the records of all rows, of one group of prompt rows. Each lane names its row's
-/// selected positions, the local prefix it may read, the first word of its list and its first record. The records
+/// selected positions, the cache rows it may read, the first word of its list and its first record. The records
 /// of a lane follow those of the lane before, `[16 heads, tiles]`. A row that reads nothing here selects none.
 fn nano_group(lanes: &[[u32; 4]], first: u32) -> Option<[usize; 2]> {
     // CUDA grid Y and Z have 16-bit limits. PTX indexes words within a 4096-word row before widening.
@@ -159,7 +185,7 @@ fn nano_group(lanes: &[[u32; 4]], first: u32) -> Option<[usize; 2]> {
     let [mut most, mut records] = [0; 2];
     for &[selected, visible, list, record] in lanes {
         list.checked_add(selected.saturating_sub(1))?;
-        if visible > 1 << 20 || selected > visible.min(2048) || record as usize != records {
+        if visible > MOST_CACHE_ROWS || selected > visible.min(2048) || record as usize != records {
             return None;
         }
         let tiles = selected.div_ceil(32) as usize;
@@ -169,12 +195,12 @@ fn nano_group(lanes: &[[u32; 4]], first: u32) -> Option<[usize; 2]> {
     (most > 0).then_some([most, records])
 }
 
-/// One launch for a group of rows, whose query rows start at row `first`. Pass byte lengths in key, value, query,
-/// list, lane, record and mark order. Bind disjoint output storage and use the same precision when loading the
-/// kernel.
+/// One launch for a group of rows, whose query rows start at row `first` and whose cache blocks lie `block` bytes apart.
+/// Pass byte lengths in key, value, query, list, lane, record and mark order. Bind disjoint output storage and use the
+/// same precision when loading the kernel.
 pub fn nano_partial_grid(
     lanes: &[[u32; 4]],
-    first: u32,
+    [first, block]: [u32; 2],
     half: bool,
     buffers: [usize; 7],
 ) -> Option<LaunchConfig> {
@@ -183,7 +209,7 @@ pub fn nano_partial_grid(
     let listed = lanes
         .iter()
         .map(|lane| u64::from(lane[2]) + u64::from(lane[0]));
-    let plane = widest * if half { 512 } else { 256 };
+    let plane = cache_plane_bytes(widest, if half { 512 } else { 256 }, block as usize);
     let needs = [
         plane,
         plane,
@@ -213,8 +239,8 @@ fn cached_value(k: &mut KernelBuilder, value: Reg, code: Reg) {
     k.line(format!("mul.rn.f32 {value}, {value}, 0f7b800000;"));
 }
 
-/// Read FP8 target planes or native MTP half planes, both in [capacity,256]. No cache row holds a NaN code.
-/// Lists name compact rank positions in chronological order. Queries are [rows,16,256] and lanes as in
+/// Read FP8 target planes or native MTP half planes, both of rows of 256 values in blocks of [`CACHE_BLOCK`]. No cache row
+/// holds a NaN code. Lists name the cache rows of a row's positions in chronological order. Queries are [rows,16,256] and lanes as in
 /// [`nano_partial_grid`]. Each independent warp leaves the 256 weighted sums of at most 32 positions of one row
 /// and head in its record, and their peak and mass in its mark. The caller must reject a nonfinite peak and a
 /// mass outside one to the tile's positions.
@@ -228,9 +254,12 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     ] {
         k.param(name, ArgKind::Ptr)?;
     }
-    k.param("first", ArgKind::U32)?;
+    for name in ["first", "block"] {
+        k.param(name, ArgKind::U32)?;
+    }
     let keys = k.ld_param("keys")?;
     let values = k.ld_param("values")?;
+    let block = k.ld_param("block")?;
     let queries = k.ld_param("queries")?;
     let rows = k.ld_param("lists")?;
     let lanes = k.ld_param("lanes")?;
@@ -239,7 +268,6 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     let query = k.ld_param("first")?;
     let [lane, tile, head, off, pos, count, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [selected, cap, list, record] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [key, value] = std::array::from_fn(|_| k.reg(RegClass::B64));
     let [bad, again, first] = std::array::from_fn(|_| k.reg(RegClass::Pred));
     let [peak, mass, score, other, next, delta, decoded] =
         std::array::from_fn(|_| k.reg(RegClass::F32));
@@ -279,18 +307,21 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     k.line(format!("mov.f32 {peak}, 0fff7fffff;"));
     k.line(format!("mov.f32 {mass}, 0f00000000;"));
     k.line(format!("ld.global.u32 {pos}, [{rows}];"));
+    let width: u32 = if half { 2 } else { 1 };
+    for plane in [keys, values] {
+        k.line(format!("mad.wide.u32 {plane}, {lane}, {width}, {plane};"));
+    }
     k.line("next_row:");
     k.line(format!("setp.ge.u32 {bad}, {pos}, {cap};"));
     k.line(format!("@{bad} bra invalid;"));
-    k.line(format!("mad.lo.u32 {off}, {pos}, 256, {lane};"));
     let (width, class, kind) = if half {
         (2, RegClass::B16, "u16")
     } else {
         (1, RegClass::B32, "s8")
     };
     // One wait covers both planes of a position and the place of the next one.
-    let codes = [(key, keys), (value, values)].map(|(ptr, base)| {
-        k.line(format!("mad.wide.u32 {ptr}, {off}, {width}, {base};"));
+    let codes = [keys, values].map(|plane| {
+        let ptr = cache_row(&mut k, plane, pos, 256 * width as u32, block);
         let codes: [Reg; 8] = std::array::from_fn(|_| k.reg(class));
         for (i, code) in codes.iter().enumerate() {
             let at = i * 32 * width;
@@ -348,57 +379,6 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
     k.line(format!("@{first} st.global.f32 [{marks}], {peak};"));
     k.line(format!("@{first} st.global.f32 [{marks}+4], {mass};"));
-    k.finish()
-}
-
-/// Combine rank-major FP32 slices into the coordinator's output. Each
-/// thread owns one channel. A negative coefficient marks an absent
-/// slice whose data must never be read. The last coefficient is the
-/// reciprocal mass computed by the same host arithmetic as one step.
-#[cfg(any(test, target_os = "linux", target_os = "windows"))]
-pub(crate) fn rank_merge(target: Target, ranks: usize) -> Result<PtxKernel, EmitError> {
-    if !(2..=32).contains(&ranks) {
-        return Err(EmitError::BadOperand("invalid Nano rank count"));
-    }
-    let mut k = KernelBuilder::new(target, "nano_rank_merge")?;
-    k.exact_block([256, 1, 1])?;
-    for name in ["data", "params", "output"] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    for name in ["stride", "first"] {
-        k.param(name, ArgKind::U32)?;
-    }
-    let data = k.ld_param("data")?;
-    let params = k.ld_param("params")?;
-    let output = k.ld_param("output")?;
-    let stride = k.ld_param("stride")?;
-    let first = k.ld_param("first")?;
-    let [lane, head, row, offset] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [sum, value, w] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let skip = k.reg(RegClass::Pred);
-    k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u32 {head}, %ctaid.x;"));
-    k.line(format!("mov.u32 {row}, %ctaid.y;"));
-    k.line(format!("mad.lo.u32 {head}, {row}, 16, {head};"));
-    k.line(format!(
-        "mad.wide.u32 {params}, {head}, {}, {params};",
-        4 * (ranks + 1)
-    ));
-    k.line(format!("mad.lo.u32 {offset}, {head}, 256, {lane};"));
-    k.line(format!("mad.wide.u32 {data}, {offset}, 4, {data};"));
-    k.line(format!("mad.lo.u32 {offset}, {first}, 4096, {offset};"));
-    k.line(format!("mad.wide.u32 {output}, {offset}, 4, {output};"));
-    k.line(format!("mov.f32 {sum}, 0f00000000;"));
-    for r in 0..ranks {
-        k.line(format!("ld.global.f32 {w}, [{params}+{}];", 4 * r));
-        k.line(format!("setp.lt.f32 {skip}, {w}, 0f00000000;"));
-        k.line(format!("@!{skip} ld.global.f32 {value}, [{data}];"));
-        k.line(format!("@!{skip} fma.rn.f32 {sum}, {w}, {value}, {sum};"));
-        k.line(format!("mad.wide.u32 {data}, {stride}, 1, {data};"));
-    }
-    k.line(format!("ld.global.f32 {w}, [{params}+{}];", 4 * ranks));
-    k.line(format!("mul.rn.f32 {sum}, {w}, {sum};"));
-    k.line(format!("st.global.f32 [{output}], {sum};"));
     k.finish()
 }
 
@@ -721,13 +701,13 @@ mod tests {
         let room = [usize::MAX; 7];
         for n in [1, 31, 32, 33, 2047, 2048] {
             let lanes = [[n, 1 << 20, 0, 0]];
-            let g = nano_partial_grid(&lanes, 0, false, room).unwrap();
+            let g = nano_partial_grid(&lanes, [0, 4096], false, room).unwrap();
             assert_eq!(g.grid, [n.div_ceil(32), 16, 1]);
             assert_eq!(g.block, [32, 1, 1]);
         }
         let lanes = prefixes(&[31, 0, 32, 33, 96]);
         assert!(lanes.iter().map(|lane| lane[3]).eq([0, 16, 16, 32, 64]));
-        let g = nano_partial_grid(&lanes, 7, false, room).unwrap();
+        let g = nano_partial_grid(&lanes, [7, 4096], false, room).unwrap();
         assert_eq!(g.grid, [3, 16, 5]);
         let g = sparse::fold_grid(&lanes, 7, [usize::MAX; 5]).unwrap();
         assert_eq!((g.grid, g.block), ([16, 5, 1], [32, 1, 1]));
@@ -737,7 +717,7 @@ mod tests {
             (u32::MAX, false),
         ] {
             assert_eq!(
-                nano_partial_grid(&lanes, start, false, room).is_some(),
+                nano_partial_grid(&lanes, [start, 4096], false, room).is_some(),
                 fits
             );
             assert_eq!(
@@ -753,12 +733,15 @@ mod tests {
             vec![[0, 64, 0, 0]],
             vec![[2, 1, 0, 0]],
             vec![[2049, 4096, 0, 0]],
-            vec![[1, (1 << 20) + 1, 0, 0]],
+            vec![[1, MOST_CACHE_ROWS + 1, 0, 0]],
             vec![[1, 1, 0, 1]],
             vec![[33, 33, 0, 0], [1, 1, 0, 16]],
             vec![[33, 33, 0, 0], [1, 1, 0, 48]],
         ] {
-            assert!(nano_partial_grid(&bad, 0, false, room).is_none(), "{bad:?}");
+            assert!(
+                nano_partial_grid(&bad, [0, 4096], false, room).is_none(),
+                "{bad:?}"
+            );
             assert!(sparse::fold_grid(&bad, 0, [usize::MAX; 5]).is_none());
         }
     }
@@ -768,8 +751,9 @@ mod tests {
         // The second row reads 33 of its 40 positions through a list of its own.
         let lanes = [[5, 5, 0, 0], [33, 40, 5, 16]];
         let records = 48;
-        for half in [false, true] {
-            let plane = if half { 40 * 512 } else { 40 * 256 };
+        for (half, block) in [(false, 4096), (true, 8192), (false, 81_920)] {
+            let width = if half { 512 } else { 256 };
+            let plane = 2 * block as usize + 8 * width;
             let sizes = [
                 plane,
                 plane,
@@ -779,29 +763,12 @@ mod tests {
                 records * 1024,
                 records * 8,
             ];
-            assert!(nano_partial_grid(&lanes, 3, half, sizes).is_some());
-            assert!(nano_partial_grid(&lanes, 4, half, sizes).is_none());
+            assert!(nano_partial_grid(&lanes, [3, block], half, sizes).is_some());
+            assert!(nano_partial_grid(&lanes, [4, block], half, sizes).is_none());
             for i in 0..sizes.len() {
                 let mut short = sizes;
                 short[i] -= 1;
-                assert!(nano_partial_grid(&lanes, 3, half, short).is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn rank_merge_skips_absent_slices_and_uses_one_fma_per_rank() {
-        for target in [Target::Sm86, Target::Sm121a] {
-            for ranks in [0, 1, 33] {
-                assert!(rank_merge(target, ranks).is_err());
-            }
-            for ranks in [2, 3, 4, 32] {
-                let program = rank_merge(target, ranks).unwrap();
-                let text = program.image.text();
-                assert_eq!(text.matches("fma.rn.f32").count(), ranks);
-                assert_eq!(text.matches("@!").count(), 2 * ranks);
-                assert_eq!(text.matches("st.global.f32").count(), 1);
-                assert!(!text.contains("ex2") && !text.contains("rcp"));
+                assert!(nano_partial_grid(&lanes, [3, block], half, short).is_none());
             }
         }
     }

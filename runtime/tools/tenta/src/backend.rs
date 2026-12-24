@@ -461,8 +461,8 @@ pub(crate) enum Backend {
 }
 
 /// **The seats and the window an engine is cut to for a family it serves no wider** (`(seats, positions)`), or `None`
-/// where the start's own rules bound them. AMD's pair and NVIDIA serve NemoChonk Nano on one seat of the model's whole window,
-/// whose recurrent state no other seat could be given a copy of. AMD cuts the seat to what the byte budgets of its cards
+/// where the start's own rules bound them. AMD's pair serves NemoChonk Nano on one seat of the model's whole window, whose
+/// recurrent state no other seat could be given a copy of. AMD cuts the seat to what the byte budgets of its cards
 /// hold and reports that pool, so the served window follows from it. Every other request waits in the queue. An unwritten
 /// `--positions` and the workspace's seat ids are held to it, so a default start serves what the engine computes; a written
 /// window past it is refused by the backend by name.
@@ -474,7 +474,7 @@ pub(crate) fn engine_reach(
         return None;
     }
     let window = tenta_serving::ModelShape::nemochonk_nano().context;
-    (backend == Backend::Amd || backend.is_nvidia()).then_some((1, window))
+    (backend == Backend::Amd).then_some((1, window))
 }
 
 /// **The longest window `backend` serves a model whose sparse attention pools `sparse_block` positions a block key**
@@ -3002,8 +3002,8 @@ pub(crate) const fn run_word(
 /// stream engine runs a run's wide passes as a wavefront over its stages (`tenta_schedule::pipeline::wavefront`), its
 /// fill and drain a stage's pass less than a pass a stage, so a run cut by the hold at two passes runs half its stages
 /// idle. Four wide passes of 2,048 rows a stage: a run of `stages · 4 · 2,048` tokens, held to the ABI's run bound.
-/// NemoChonk Nano's engine runs its passes the same way, but it has one seat: a request that arrives waits for the seat
-/// whatever the run, so its run is [`NVIDIA_NANO_SPAN_RUN`]. Zero on one card, a tensor group and every other backend.
+/// NemoChonk Nano's engine runs its passes the same way, and its run is [`NVIDIA_NANO_SPAN_RUN`]. Zero on one card, a
+/// tensor group and every other backend.
 pub(crate) const fn span_run_word(
     backend: Backend,
     stages: usize,
@@ -3024,9 +3024,10 @@ pub(crate) const fn span_run_word(
 }
 
 /// The rows of NemoChonk Nano's chunk run on an NVIDIA span by layers. Cut at 24,576 rows on three RTX 3090s, a 32K
-/// prompt drained the stages once more, 0.4 of its 5.1 s (`evidence/TF-P02-142/nvidia-span-20261223.md`). A client that
-/// leaves is noticed between two runs, so the run is held to what the cards write in about ten seconds.
-const NVIDIA_NANO_SPAN_RUN: usize = 65_536;
+/// prompt drained the stages once more, 0.4 of its 5.1 s (`evidence/TF-P02-142/nvidia-span-20261223.md`). A request that
+/// arrives behind a lone prompt waits for the end of a run, so the run holds that prompt and no more, about five seconds
+/// on those cards.
+const NVIDIA_NANO_SPAN_RUN: usize = 32_768;
 
 /// The wide passes a stage of an NVIDIA span by layers runs in one chunk run ([`span_run_word`]).
 const NVIDIA_SPAN_PASSES_A_STAGE: usize = 4;
@@ -3225,7 +3226,8 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
 
 /// **Whether a long prompt's lone chunk beside decoders is offered what the gap leaves, as a packed call is, and not a
 /// share of the last round** ([`prompt_cut`]): NemoChonk Nano on the Apple GPU's matrix units, whose every prompt pass
-/// stops at a block's end (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5).
+/// stops at a block's end (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5), and on NVIDIA, where
+/// [`NVIDIA_NANO_CUT`] stops one at a layer's end (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 3).
 pub(crate) fn a_long_prompt_takes_the_gap(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -3234,6 +3236,8 @@ pub(crate) fn a_long_prompt_takes_the_gap(
     match backend {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu => shape.gdp[0] != 0 && offered > 0,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => shape.gdp[0] != 0,
         _ => {
             let _ = (shape, offered);
             false
@@ -3276,7 +3280,8 @@ pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
 /// (`cards`), so a tensor group, whose packed calls run whole, states no cut and its call stays capped at what the
 /// budget writes (the review of the pair's wide passes, its first Medium). NVIDIA cuts a lone chunk's pass only and
 /// runs a packed call whole (its `prefill_rows_cut` cuts a call of one chunk alone), so its call stays capped at what the
-/// budget writes, **but for Muse Glimmer's dense program on one card** ([`NVIDIA_MUSE_GLIMMER_CUT`]): that row cuts
+/// budget writes, **but for NemoChonk Nano** ([`NVIDIA_NANO_CUT`]), whose calls are cut, **and for Muse Glimmer's dense
+/// program on one card** ([`NVIDIA_MUSE_GLIMMER_CUT`]): that row cuts
 /// nothing either, it keeps the burst whole beside decoders, so eight clients seated together answer together and the
 /// eight-client median client is not stretched by prompts written one after another. Every other Apple GPU engine's call
 /// stays capped at what the budget writes. A call carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU). **The Apple
@@ -3302,6 +3307,21 @@ pub(crate) const NVIDIA_MUSE_GLIMMER_CUT: tenta_serving::concurrent::PackedCut =
         least: 256,
         seats: 8,
         burst_lead: 0,
+        led_whole: 0,
+    };
+
+/// **NVIDIA's row for NemoChonk Nano**, on one card and on a span by layers: a pass takes rows of any seats and lengths,
+/// and a call beside decoders stops at a layer's end. Every seat of a call that may stop walks a copy of its recurrent
+/// state, and four copies are kept, 32 MB each. A burst is led by its shortest prompt, and its calls are cut beside the
+/// lead, so no reader waits for one (the owner's bar of 2026-12-23; the served cells:
+/// `evidence/TF-P02-142/nvidia-seats-20261223.md`).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+pub(crate) const NVIDIA_NANO_CUT: tenta_serving::concurrent::PackedCut =
+    tenta_serving::concurrent::PackedCut {
+        runs: 4,
+        least: 1,
+        seats: 4,
+        burst_lead: tenta_backend_nvidia::plugin::NANO_BLOCK_ROWS,
         led_whole: 0,
     };
 
@@ -3355,6 +3375,8 @@ pub(crate) fn packed_cut(
                 led_whole: AMD_LED_WHOLE_TOKENS,
             })
         }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if shape.gdp != [0; 4] => Some(NVIDIA_NANO_CUT),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia
             if cards <= 1 && tenta_backend_nvidia::plugin::packs_rewinding_prompts(shape) =>
@@ -3731,9 +3753,9 @@ pub(crate) fn nvidia_gemma4_pass(
 }
 
 /// **The exact prompt pass of NemoChonk Nano on NVIDIA** (printed `pass_rule=nano-wide-pass`): the backend's longest pass
-/// (1,024 rows). Its one seat has no other decode to hold up and no cached prefix to end a chunk on, and a row's bits do
-/// not depend on the block that holds it. A block reads each expert its rows picked once, and 256 rows already pick most
-/// of them.
+/// (1,024 rows). Beside decoders a pass stops at a layer's end, no cached prefix ends a chunk, and a row's bits do not
+/// depend on the block that holds it. A block reads each expert its rows picked once, and 256 rows already pick most of
+/// them.
 pub(crate) fn nvidia_nano_pass(
     backend: Backend,
     classes: &[tenta_serving::ModelClass],
@@ -9668,7 +9690,7 @@ mod pass_rules_tests {
 
     /// **An NVIDIA span by layers runs four wide passes a stage in one chunk run** (2026-12-16): the wavefront's fill and
     /// drain cost a pass a stage less one, so the run carries `stages · 4` passes of 2,048 rows, within the ABI's run
-    /// bound; NemoChonk Nano, whose one seat nobody waits beside, 65,536 rows; one card, a tensor group (a stage count of
+    /// bound; NemoChonk Nano, a 32K prompt whole, 32,768 rows; one card, a tensor group (a stage count of
     /// one) and every other backend state none.
     ///
     /// **Mutation caught:** a word for one stage, for AMD or the CPU, past the run bound, not four passes a stage, or
@@ -9682,7 +9704,7 @@ mod pass_rules_tests {
         {
             let most = tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS;
             for stages in [2, 3, 4] {
-                assert_eq!(span_run_word(Backend::Nvidia, stages, &nano), 65_536);
+                assert_eq!(span_run_word(Backend::Nvidia, stages, &nano), 32_768);
             }
             assert_eq!(span_run_word(Backend::Nvidia, 1, &nano), 0);
             assert_eq!(span_run_word(Backend::Nvidia, 1, &stream), 0);
@@ -9713,7 +9735,7 @@ mod pass_rules_tests {
         assert!(!late_probes(Backend::Cpu, &qwen4_35b_a3b()));
     }
 
-    /// **A packed prompt call is cut by the stream programs alone, within the records their cut walks** (ABI 82,
+    /// **A packed prompt call is cut by the stream programs and NVIDIA's Nano, within the records their cut walks** (ABI 82,
     /// ADR-0013 amendment of 2026-12-11 on a packed call's cut): a routed-stream shape on the Apple GPU under a wide word
     /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
     /// record walked) none; any other shape there none. On AMD a routed-stream shape states one run a whole 256-row
@@ -9724,7 +9746,7 @@ mod pass_rules_tests {
     /// with a drafter attached, stated on a load whose calls do not pack, stated on AMD's tensor group (whose packed calls
     /// run whole), past the records the cut walks or the words the pass holds, or AMD's row leading no burst.
     #[test]
-    fn a_packed_call_is_cut_by_the_stream_programs_alone() {
+    fn a_packed_call_is_cut_where_the_engine_walks_its_records() {
         let shape = qwen38_27b();
         let stream = qwen4_35b_a3b();
         let eight = Some(tenta_serving::concurrent::PackedCut {
@@ -9774,6 +9796,21 @@ mod pass_rules_tests {
             );
         }
         assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0), 1), None);
+        // NemoChonk Nano's calls on NVIDIA are cut on one card and on a span, beside a burst's lead too
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+            for cards in [1, 3] {
+                let cut = packed_cut(Backend::Nvidia, &nano, (1_024, 0), cards);
+                assert_eq!(cut, Some(NVIDIA_NANO_CUT));
+                assert_eq!(
+                    packed_prefill_rows(Backend::Nvidia, false, &nano, cards),
+                    2_048
+                );
+            }
+            assert_eq!(packed_cut(Backend::Nvidia, &stream, (1_024, 0), 1), None);
+            assert_eq!(packed_cut(Backend::Amd, &nano, (1_024, 0), 1), None);
+        }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let four = Some(tenta_serving::concurrent::PackedCut {

@@ -12,8 +12,10 @@ use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coord
 use crate::emitter::kernels::nemochonk::int8::Int8Weights;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
-use crate::nano_sparse::normalize;
+use crate::nano_attention::normalize;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::ops::Range;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
 use tenta_schedule::nemochonk::expert_route;
@@ -25,7 +27,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{PromptShape, RowCoding, work as block_work};
+pub(super) use block::{PromptShape, ROWS_SCORES, ROWS_WORK, RowCoding, work as block_work};
 #[path = "nano_handoff.rs"]
 mod handoff;
 use handoff::RouterHandoff;
@@ -45,8 +47,8 @@ struct Product {
     code: u32,
     /// Whether it is an up projection, whose activation is stored.
     up: bool,
-    /// The prompt-block programs. The logits have none, nor has a matrix with coded ones.
-    block: Option<block::Programs>,
+    /// The programs over several rows, for the bits of the one-row program.
+    block: block::Programs,
     /// The prompt-block programs over rows of codes, where the plan asks for them and the matrix has them.
     coded: Option<block::CodedPrograms>,
 }
@@ -100,18 +102,31 @@ fn alike(matrices: &[(u32, u32)]) -> Vec<Vec<Member>> {
 /// The experts of one token in gate order, and their weights.
 pub(super) type GateRoute = ([usize; 10], [f32; 10]);
 
-/// A decode row or a prompt block. Each has scratch of its own.
+/// A decode row, the decode rows of one pass or a prompt block. Each has scratch of its own. The rows of a pass have the
+/// bits of a decode row whatever their number, and a block has the prompt's arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NanoTurn {
     Row,
+    Rows(usize),
     Block(usize),
 }
+
+/// The scratch of the prompt's blocks.
+const BLOCK: usize = 0;
 
 impl NanoTurn {
     pub(super) const fn tokens(self) -> usize {
         match self {
             Self::Row => 1,
-            Self::Block(tokens) => tokens,
+            Self::Rows(tokens) | Self::Block(tokens) => tokens,
+        }
+    }
+
+    /// Whose scratch a pass of several rows has.
+    const fn place(self) -> usize {
+        match self {
+            Self::Rows(_) => 1,
+            Self::Row | Self::Block(_) => BLOCK,
         }
     }
 }
@@ -126,7 +141,7 @@ pub(super) const SHORTCUT_AT: usize = 96 * 1024;
 pub(super) const fn shortcut_at(pass: NanoTurn) -> usize {
     match pass {
         NanoTurn::Row => SHORTCUT_AT,
-        NanoTurn::Block(tokens) => block::kept_at(tokens),
+        NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => block::kept_at(tokens),
     }
 }
 
@@ -169,15 +184,6 @@ const SPARSE_AT: usize = MERGED_AT + QUERY_BYTES;
 const _: () = assert!(
     SHORTCUT_AT >= WORK_BYTES && SHORTCUT_AT >= GDP_END && SHORTCUT_AT >= SPARSE_AT + ROW_BYTES
 );
-
-/// One sparse input group on the host, without the query. The input row and its
-/// index weights come along only where the index selects positions.
-pub(super) struct SparseRow {
-    pub(super) key: Vec<f32>,
-    pub(super) value: Vec<f32>,
-    pub(super) index: Vec<f32>,
-    pub(super) select: Option<(Vec<f32>, [f32; INDEX_WEIGHTS as usize])>,
-}
 
 /// Device views of one staged GDP row. The gated row takes the place of the
 /// consumed input, where the output projection reads it.
@@ -329,11 +335,14 @@ fn shaped(matrices: &Matrices, columns: usize, rows: &[u32]) -> bool {
     list.iter().all(|m| m.columns as usize == columns) && list.iter().map(|m| &m.rows).eq(rows)
 }
 
-/// The finite values of host bytes.
-fn finite(bytes: &[u8]) -> Option<Vec<f32>> {
+/// The values of host bytes.
+fn values_of(bytes: &[u8]) -> Vec<f32> {
     let words = bytes.as_chunks::<4>().0.iter();
-    let values: Vec<_> = words.map(|b| f32::from_le_bytes(*b)).collect();
-    values.iter().all(|v| v.is_finite()).then_some(values)
+    words.map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+fn is_finite(values: &[f32]) -> bool {
+    values.iter().all(|v| v.is_finite())
 }
 
 fn row_bytes(row: &[f32]) -> Vec<u8> {
@@ -363,7 +372,8 @@ pub struct NanoFeedForward {
     /// Dropped before the two buffers below: it waits for its copy, which reads them.
     handoff: RouterHandoff,
     scratch: DeviceBuffer,
-    block: block::Block,
+    /// The scratch of a prompt block, then that of a pass of several decode rows with the scores of each behind it.
+    several: [block::Block; 2],
     norms: norms::Norms,
     arenas: Arc<NanoArenas>,
     staged: Option<(usize, Projection)>,
@@ -407,12 +417,13 @@ impl NanoFeedForward {
             .and_then(|left| {
                 left.checked_sub((block_work(prompt) as u64).next_multiple_of(CLASS_GRANULE))
             })
+            .and_then(|left| left.checked_sub((ROWS_WORK as u64).next_multiple_of(CLASS_GRANULE)))
             .ok_or("insufficient Nano scratch room")?;
         let modules = ModuleMap::new();
 
         let target = target_of(card)?;
         let arena_bytes = arenas.buffers[0].len();
-        let mut programs = BTreeMap::new();
+        let mut programs: BTreeMap<_, block::Programs> = BTreeMap::new();
         let mut coded = BTreeMap::new();
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
@@ -461,7 +472,7 @@ impl NanoFeedForward {
             let shape = [code, cols as u32, rows as u32];
             let coded = if let Some(weights) = Int8Weights::of(code).filter(|_| codes) {
                 let class = (weights, cols, up);
-                if let std::collections::btree_map::Entry::Vacant(slot) = coded.entry(class) {
+                if let Entry::Vacant(slot) = coded.entry(class) {
                     let shape = (weights, cols as u32);
                     slot.insert(block::coded_programs(card, target, &modules, shape, up)?);
                 }
@@ -469,15 +480,14 @@ impl NanoFeedForward {
             } else {
                 None
             };
-            let block = if name == "output.weight" || coded.is_some() {
-                None
-            } else {
-                // A program's text depends on the row count only below eight rows.
-                let class = (code, cols, rows.min(8), up);
-                if let std::collections::btree_map::Entry::Vacant(slot) = programs.entry(class) {
-                    slot.insert(block::programs(card, target, &modules, shape, bytes, up)?);
+            // A program's text depends on the row count only below eight rows.
+            let class = (code, cols, rows.min(8), up);
+            let block = match programs.entry(class) {
+                Entry::Occupied(known) => known.get().clone(),
+                Entry::Vacant(slot) => {
+                    let loaded = block::programs(card, target, &modules, shape, bytes, up)?;
+                    slot.insert(loaded).clone()
                 }
-                programs.get(&class).cloned()
             };
             Ok(Product {
                 function,
@@ -607,7 +617,10 @@ impl NanoFeedForward {
             .checked_sub(extra)
             .ok_or("insufficient Nano projection room")?;
         let scratch = card.alloc(largest)?;
-        let block = block::Block::new(card, prompt)?;
+        let several = [
+            block::Block::new(card, prompt, 0)?,
+            block::Block::new(card, PromptShape::ROWS, ROWS_SCORES)?,
+        ];
         let norms = norms::Norms::bind(&arenas, manifest, card, &modules)?;
         let handoff = RouterHandoff::bind(card, prompt.rows)?;
         Ok((
@@ -615,7 +628,7 @@ impl NanoFeedForward {
                 projections,
                 blocks,
                 scratch,
-                block,
+                several,
                 norms,
                 handoff,
                 arenas,
@@ -656,7 +669,7 @@ impl NanoFeedForward {
     fn scratch(&self, pass: NanoTurn) -> &DeviceBuffer {
         match pass {
             NanoTurn::Row => &self.scratch,
-            NanoTurn::Block(_) => &self.block.scratch,
+            NanoTurn::Rows(_) | NanoTurn::Block(_) => &self.several[pass.place()].scratch,
         }
     }
 
@@ -740,70 +753,6 @@ impl NanoFeedForward {
         Ok(update)
     }
 
-    /// Project the row at the scratch start for one sparse layer and wait for
-    /// all but the query in one copy. A selecting index also needs the row
-    /// itself and its index weights.
-    pub(super) fn sparse(&mut self, layer: usize, select: bool) -> Result<SparseRow, EngineError> {
-        let rows = self
-            .projections
-            .get(&(layer, Projection::Attention))
-            .filter(|m| shaped(m, WIDTH, &SPARSE_ROWS))
-            .ok_or("missing Nano product group")?;
-        let weights = self
-            .projections
-            .get(&(layer, Projection::IndexWeights))
-            .filter(|m| shaped(m, WIDTH, &[INDEX_WEIGHTS]))
-            .ok_or("missing Nano product group")?;
-        if self.failed {
-            return Err("invalid Nano product input".into());
-        }
-        let arena = &self.arenas.buffers[0];
-        let rows = Group::resolve(rows, arena, &self.scratch, ROW_AT, QUERY_AT)?;
-        let weights = Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?;
-        let span = if select {
-            ROW_AT..MERGED_AT
-        } else {
-            KEY_AT..WEIGHTS_AT
-        };
-        let mut bytes = vec![0u8; span.len()];
-        self.failed = true;
-        rows.submit()?;
-        if select {
-            weights.submit()?;
-        }
-        self.scratch
-            .view(span.start, span.len())?
-            .read(&mut bytes)?;
-        // The copy passes over the query and the room before it, which hold no value for the host.
-        let take = |at: usize, n: u32| -> Result<Vec<f32>, EngineError> {
-            let row = bytes[at - span.start..][..4 * n as usize]
-                .as_chunks::<4>()
-                .0;
-            let row: Vec<_> = row.iter().map(|b| f32::from_le_bytes(*b)).collect();
-            if !row.iter().all(|v| v.is_finite()) {
-                return Err("nonfinite Nano projection".into());
-            }
-            Ok(row)
-        };
-        let [_, key, value, index] = SPARSE_ROWS;
-        let value_at = KEY_AT + 4 * key as usize;
-        let row = SparseRow {
-            key: take(KEY_AT, key)?,
-            value: take(value_at, value)?,
-            index: take(value_at + 4 * value as usize, index)?,
-            select: if select {
-                let weights: [f32; INDEX_WEIGHTS as usize] = take(WEIGHTS_AT, INDEX_WEIGHTS)?
-                    .try_into()
-                    .map_err(|_| "invalid Nano index weights")?;
-                Some((take(ROW_AT, WIDTH as u32)?, weights))
-            } else {
-                None
-            },
-        };
-        self.failed = false;
-        Ok(row)
-    }
-
     /// Queue the products of a pass's sparse layer and leave them on the device: the queries, the planes of the cache with
     /// their index rows normalized, and where the index `selects` the index weights. A value that is not finite raises the
     /// word there or where the caller stores the planes.
@@ -837,10 +786,9 @@ impl NanoFeedForward {
                     Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?.submit()?;
                 }
             }
-            NanoTurn::Block(tokens) => {
+            NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
                 let weights = weights.map(|weights| weights.list.as_slice());
-                self.block
-                    .queue_sparse(arena, &sparse.list, weights, tokens)?;
+                self.several[pass.place()].queue_sparse(arena, &sparse.list, weights, tokens)?;
             }
         }
         let (scratch, tokens) = (self.scratch(pass), pass.tokens());
@@ -855,7 +803,11 @@ impl NanoFeedForward {
     }
 
     /// Queue the weights of a decode row's four index queries, from the row at the scratch start.
-    pub(super) fn queue_index_weights(&mut self, layer: usize) -> Result<(), EngineError> {
+    pub(super) fn queue_index_weights(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
         let weights = self
             .projections
             .get(&(layer, Projection::IndexWeights))
@@ -865,9 +817,15 @@ impl NanoFeedForward {
             return Err("invalid Nano product input".into());
         }
         let arena = &self.arenas.buffers[0];
-        let weights = Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?;
         self.failed = true;
-        weights.submit()?;
+        match pass {
+            NanoTurn::Row => {
+                Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?.submit()?;
+            }
+            NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
+                self.several[pass.place()].queue_index_weights(arena, &weights.list, tokens)?
+            }
+        }
         self.failed = false;
         Ok(())
     }
@@ -878,13 +836,13 @@ impl NanoFeedForward {
         Ok(scratch.view(tokens * KEY_AT, tokens * (WEIGHTS_AT - KEY_AT))?)
     }
 
-    /// Queue the index queries of the pass that [`Self::queue_sparse`] left, from the rows at its scratch start, which they
-    /// consume. The mean of a row is one long sum, which a card does no faster for one row than for a thousand, so a row
-    /// alone takes `gains` on the host.
+    /// Queue the index queries of those rows of the pass that [`Self::queue_sparse`] left which `own` names, from the rows
+    /// at its scratch start, which they consume. The mean of a row is one long sum, which a card does no faster for one row
+    /// than for a thousand, so a row alone takes `gains` on the host.
     pub(super) fn queue_index_queries(
         &mut self,
         layer: usize,
-        pass: NanoTurn,
+        (pass, own): (NanoTurn, Range<usize>),
         gains: [&[f32]; 2],
         raised: &DeviceView<'_>,
     ) -> Result<(), EngineError> {
@@ -913,15 +871,17 @@ impl NanoFeedForward {
                 group.input.write(&row_bytes(&row))?;
                 group.submit()?;
             }
-            NanoTurn::Block(tokens) => {
+            NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
                 self.failed = true;
-                let rows = self.block.scratch.view(ROW_AT, tokens * ROW_BYTES)?;
-                let room = tokens * (QUERY_AT - ROW_BYTES);
-                let spread = self.block.scratch.view(tokens * ROW_BYTES, room)?;
+                let block = &self.several[pass.place()];
+                let scratch = &block.scratch;
+                let rows = scratch.view(ROW_AT + own.start * ROW_BYTES, own.len() * ROW_BYTES)?;
+                let room = QUERY_AT - ROW_BYTES;
+                let spread = tokens * ROW_BYTES + own.start * room;
+                let spread = scratch.view(spread, own.len() * room)?;
                 self.norms
                     .queue(arena, (layer, IndexSide::Query), &rows, &spread, raised)?;
-                self.block
-                    .queue_index_queries(arena, &matrices.list, tokens)?;
+                block.queue_index_queries(arena, &matrices.list, (tokens, own))?;
             }
         }
         self.failed = false;
@@ -974,8 +934,10 @@ impl NanoFeedForward {
     ) -> Result<(GateRoute, Vec<f32>), EngineError> {
         self.score(layer, |handoff, scores| handoff.send(scores))?;
         let bytes = 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
-        let words = finite(self.handoff.take(bytes)?);
-        let words = words.ok_or("nonfinite Nano projection")?;
+        let words = values_of(self.handoff.take(bytes)?);
+        if !is_finite(&words) {
+            return Err("nonfinite Nano projection".into());
+        }
         let (scores, latent) = words
             .split_at_checked(ROUTER_ROWS[0] as usize)
             .ok_or("missing Nano scores")?;
@@ -1049,9 +1011,12 @@ impl NanoFeedForward {
         Ok([SHARED_OUT, EXPANDED_AT])
     }
 
-    /// Wait for the queued blocks and refuse a pass that met an activation with no finite magnitude.
-    pub(super) fn check(&self) -> Result<(), EngineError> {
-        self.block.coding.as_ref().map_or(Ok(()), RowCoding::check)
+    /// Name the words of a pass's rows, each raised by an activation of its row with no finite magnitude, where a prompt
+    /// reads its rows in codes.
+    pub(super) fn raise_into(&mut self, words: DeviceBuffer) {
+        if let Some(coding) = &mut self.several[BLOCK].coding {
+            coding.raised = Some(words);
+        }
     }
 
     /// Where [`Self::queue_scores`] leaves its row, as a buffer that must not outlive this one.

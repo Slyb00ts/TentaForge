@@ -106,13 +106,16 @@ pub mod engine;
 
 // the hand-offs and the wave of a span by layers, for every engine that has one
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+mod span_queue;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod span_wave;
 
+// the sparse attention of a Nano stage over the rows of its seats, and what each seat holds on the card
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub mod nano_state;
+mod nano_attention;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub mod nano_sparse;
+pub mod nano_seats;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod nano_arena;

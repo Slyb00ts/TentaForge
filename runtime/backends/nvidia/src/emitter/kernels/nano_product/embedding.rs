@@ -1,0 +1,145 @@
+// =============================================================================
+// File: embedding.rs
+// Description: The embeddings of the tokens of a Nano pass, whose numbers the card reads itself.
+// Example: let kernel = nano_embedding(Target::Sm121a, 14)?;
+// =============================================================================
+
+use super::{column, direct_load, direct_weight, q4_values, q6_values};
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, RegClass};
+use crate::kernel::{ArgKind, LaunchConfig, Target};
+
+/// Values of an embedding.
+const WIDTH: usize = 3072;
+/// Bytes of a row's entry in the table of sources: where the word lies that holds its token.
+pub const TOKEN_SOURCE: usize = 8;
+
+/// The bytes of a block of the matrix, the values it holds and the bytes of its lane table.
+fn encoding(ggml: u32) -> Option<[usize; 3]> {
+    match ggml {
+        8 => Some([34, 32, 0]),
+        12 => Some([144, 256, 4224]),
+        14 => Some([210, 256, 0]),
+        _ => None,
+    }
+}
+
+/// The launch over `rows` rows of a pass. The bytes are those of a row of the matrix, of the table of sources, of the
+/// output and of the lane table, which only Q4_K has.
+#[must_use]
+pub fn nano_embedding_grid(ggml: u32, rows: usize, bytes: [usize; 4]) -> Option<LaunchConfig> {
+    let [block, values, table] = encoding(ggml)?;
+    let blocks = WIDTH / values;
+    let exact = [blocks * block, rows * TOKEN_SOURCE, rows * 4 * WIDTH, table];
+    (rows > 0 && bytes == exact).then_some(LaunchConfig {
+        grid: [blocks as u32, u32::try_from(rows).ok()?, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Decode the embedding of every row's token into `[rows, 3072]` FP32, with the arithmetic of the products. Bind the
+/// matrix, the table of sources, a [`TOKEN_SOURCE`] a row, the output, for Q4_K its lane table, and then the tokens of the
+/// matrix. A number past them reads the last one, so that a pick which is no token stays inside the matrix.
+/// # Errors
+/// Invalid type, PTX or target.
+pub fn nano_embedding(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
+    let [block, values, table] =
+        encoding(ggml).ok_or(EmitError::BadOperand("invalid Nano embedding type"))?;
+    let mut k = KernelBuilder::new(target, &format!("nano_embedding_{ggml}"))?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["weights", "sources", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    if table > 0 {
+        k.param("table", ArgKind::Ptr)?;
+    }
+    k.param("tokens", ArgKind::U32)?;
+    let [w, source, y] = {
+        let mut of = |name: &str| k.ld_param(name);
+        [of("weights")?, of("sources")?, of("out")?]
+    };
+    let last = k.ld_param("tokens")?;
+    let [lane, row, token, at] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!(
+        "mad.wide.u32 {source}, {row}, {TOKEN_SOURCE}, {source};"
+    ));
+    k.line(format!("ld.global.u64 {source}, [{source}];"));
+    k.line(format!("ld.global.u32 {token}, [{source}];"));
+    k.line(format!("sub.u32 {last}, {last}, 1;"));
+    k.line(format!("min.u32 {token}, {token}, {last};"));
+    let stride = WIDTH / values * block;
+    k.line(format!("mad.wide.u32 {w}, {token}, {stride}, {w};"));
+    k.line(format!("mad.wide.u32 {y}, {row}, {}, {y};", 4 * WIDTH));
+    k.line(format!("mov.u32 {at}, %ctaid.x;"));
+    k.line(format!("mad.wide.u32 {w}, {at}, {block}, {w};"));
+    k.line(format!("mad.lo.u32 {at}, {at}, {values}, {lane};"));
+    k.line(format!("mad.wide.u32 {y}, {at}, 4, {y};"));
+    match ggml {
+        8 => {
+            let at = column(&mut k, ggml, w, lane);
+            let raw = direct_load(&mut k, ggml, w, at, 0);
+            let value = direct_weight(&mut k, ggml, lane, raw);
+            k.line(format!("st.global.f32 [{y}], {value};"));
+        }
+        12 => q4_values(&mut k, w, lane, |k, offset, value| {
+            k.line(format!("st.global.f32 [{y}+{offset}], {value};"));
+        }),
+        _ => q6_values(&mut k, w, lane, |k, offset, value| {
+            k.line(format!("st.global.f32 [{y}+{offset}], {value};"));
+        }),
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_launch_takes_whole_rows_of_its_own_encoding() {
+        for (ggml, row, table) in [(8, 3264, 0), (12, 1728, 4224), (14, 2520, 0)] {
+            let sizes = |rows: usize| [row, 8 * rows, 12_288 * rows, table];
+            for rows in [1, 32, 2048] {
+                let launch = nano_embedding_grid(ggml, rows, sizes(rows)).unwrap();
+                let blocks = if ggml == 8 { 96 } else { 12 };
+                assert_eq!(
+                    (launch.grid, launch.block),
+                    ([blocks, rows as u32, 1], [32, 1, 1])
+                );
+                for i in 0..4 {
+                    let mut wrong = sizes(rows);
+                    wrong[i] += 1;
+                    assert!(nano_embedding_grid(ggml, rows, wrong).is_none());
+                }
+            }
+            assert!(nano_embedding_grid(ggml, 0, sizes(0)).is_none());
+        }
+        assert!(nano_embedding_grid(39, 1, [1632, 8, 12_288, 0]).is_none());
+        assert!(nano_embedding(Target::Sm86, 39).is_err());
+    }
+
+    #[test]
+    fn a_token_past_the_matrix_reads_its_last_row() {
+        for target in [Target::Sm86, Target::Sm121a] {
+            for ggml in [8, 12, 14] {
+                let kernel = nano_embedding(target, ggml).unwrap();
+                let names: Vec<_> = kernel
+                    .descriptor
+                    .args
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect();
+                let table = if ggml == 12 { Some("table") } else { None };
+                let expected = ["weights", "sources", "out"].into_iter().chain(table);
+                assert!(names.into_iter().eq(expected.chain(["tokens"])));
+                let ptx = kernel.image.text();
+                let clamp = ptx.find("min.u32").unwrap();
+                assert!(ptx.find("ld.global.u32").unwrap() < clamp);
+                assert_eq!(ptx.matches("min.u32").count(), 1);
+            }
+        }
+    }
+}

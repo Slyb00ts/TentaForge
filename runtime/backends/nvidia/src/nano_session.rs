@@ -1,76 +1,123 @@
 // =============================================================================
 // File: nano_session.rs
-// Description: A serialized Nano target seat across an expert and KV grid.
-// Example: session.step(token, true)?; let record = session.greedy()?;
+// Description: The layers of one Nano stage on its card, run by passes over the rows of any of its seats.
+// Example: session.step_pass(&[SeatRows { seat, tokens: &[token] }], true)?; let picks = session.greedy()?;
 // =============================================================================
 
 use super::super::{
     NanoArenas, NanoScope, error,
-    products::{NanoTurn, PromptShape, handoff_bytes},
+    products::{NanoTurn, PromptShape, ROWS_WORK, handoff_bytes},
     tables,
 };
-use super::{MODEL, NanoOperators, context::SparseContext, picks::CardPicks};
+use super::{MODEL, NanoOperators, RowToken, context::SparseContext};
 use crate::driver::{Card, DeviceBuffer};
 #[path = "nano_recorded.rs"]
 mod recorded;
+#[path = "nano_stops.rs"]
+mod stops;
 use crate::engine::EngineError;
-use crate::nano_sparse::prediction::host_scratch;
-use crate::nano_state::NanoState;
+use crate::nano_attention::{self, AttentionShape, POSITIONS, SeatRun};
+use crate::nano_seats::{NanoSeatPlaces, NanoSeats, SeatMaps, fixed_bytes};
+use crate::row_staging::Uploads;
 use recorded::RowPart;
+use std::ops::Range;
 use std::sync::Arc;
-use tenta_device::plugin::repr::{PrecisionRoleRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
-use tenta_tensor_parallel::nemochonk::NanoGdpLayout;
 
 fn invalid() -> EngineError {
     EngineError::from("invalid Nano target step")
 }
 
-/// One seat, one checkpoint if funded. Only a complete step publishes a
-/// new prefix. Invalid tokens and positions fail before any submission.
-/// The session of a stage of a span runs its own layers of a pass. It starts
-/// from the streams that the stage before left and leaves its own, unwaited.
+/// Consecutive rows of one seat in a pass, which stand at its next positions.
+#[derive(Clone, Copy, Debug)]
+pub struct SeatRows<'a> {
+    pub seat: usize,
+    pub tokens: &'a [RowToken],
+}
+
+/// The rows of a pass over `runs`.
+pub(super) fn rows_of(runs: &[SeatRows<'_>]) -> usize {
+    runs.iter().map(|run| run.tokens.len()).sum()
+}
+
+/// Where a seat stands, and where it stood when its passes began to walk a copy of its record.
+#[derive(Clone, Copy, Default)]
+struct Standing {
+    position: usize,
+    kept: Option<usize>,
+}
+
+/// Bytes of a region of staged uploads: what a pass of the most rows names, and the blocks that its seats gained.
+const REGION: usize = 256 << 10;
+
+/// What a pass leaves on its card until the next one is queued.
+pub(super) struct PassEnd {
+    /// The greedy record of each scored row, as the words of `GreedyPickRepr`, and the scores, the suppressed tokens at
+    /// negative infinity. Only a stage with the head has them, behind a pass that was asked for its scores.
+    pub(super) picks: Option<DeviceBuffer>,
+    pub(super) scores: Option<DeviceBuffer>,
+    /// A word for each row of the pass. One that is not zero names a row that met a value which is no number, and its seat
+    /// has no answer until it starts again.
+    pub(super) faults: DeviceBuffer,
+}
+
+/// The seats of a stage and its layers. A pass takes rows of any seats and is queued without a wait for the card, but for a
+/// prompt's, whose experts the host picks. Invalid seats, tokens and positions fail before any submission, and an error
+/// after it fails every seat. The session of a stage of a span starts from the streams that the stage before left and
+/// leaves its own.
 pub struct NanoSession {
     ops: NanoOperators,
+    /// The parts of a decode row alone, and of a pass of each row count, recorded when the first such pass comes.
     parts: Vec<RowPart>,
-    gdp: NanoState,
-    cache: SparseContext,
+    passes: [Option<Vec<RowPart>>; PromptShape::ROWS.rows],
+    seats: NanoSeats,
+    /// The maps behind the seats' memory, until the driver's side takes them.
+    maps: SeatMaps,
+    standing: Vec<Standing>,
+    sparse: SparseContext,
+    uploads: Uploads,
+    /// The rows of the last pass, those of them whose scores stand, and whether these lie where several rows' do.
+    rows: usize,
+    scored: usize,
+    several: bool,
+    stops: stops::Stops,
+    /// Positions of a seat at the most.
     capacity: usize,
-    position: usize,
-    verification: bool,
-    saved: Option<usize>,
     failed: bool,
-    pending: Vec<u32>,
-    committed_boundary: Option<usize>,
-    /// Whether the last pass left scores.
-    scored: bool,
+}
+
+/// What the attention of a target cut as `prompt` is asked by the seats of a stage.
+fn attention(places: &NanoSeatPlaces, prompt: PromptShape) -> AttentionShape {
+    AttentionShape {
+        seats: places.seats,
+        window: places.window * POSITIONS,
+        rows: prompt.rows.max(PromptShape::ROWS.rows),
+        lanes: prompt.lanes,
+    }
 }
 
 impl NanoSession {
-    /// Remaining payload allowances after one serialized seat. Call only
-    /// with the authenticated target manifest. Arena, code, non-sparse transient host
-    /// copies and allocator metadata are priced separately by the caller.
+    /// Remaining payload allowances after the seats' work. Call only with the authenticated target manifest. Arena, code,
+    /// non-sparse transient host copies, allocator metadata and what the seats take as they grow are priced separately by
+    /// the caller.
     pub(in crate::nano_arena) fn workspace(
         scope: NanoScope<'_>,
         (device, mut host): (&[u64], u64),
-        capacity: usize,
-        verification: bool,
-        precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+        places: &NanoSeatPlaces,
         prompt: PromptShape,
     ) -> Result<(Vec<u64>, u64), EngineError> {
-        use super::{context, debit, gain, picks, recurrence};
-        use crate::driver::CLASS_GRANULE;
+        use super::{Lookup, debit, gain, picks, recurrence};
 
         let part = scope.part;
-        let ranks = device.len();
-        if !(1..=MODEL.context).contains(&capacity) || !(1..=512).contains(&ranks) {
+        let &[mut left] = device else {
+            return Err("the experts of a Nano target are not shared over cards here".into());
+        };
+        if !places.admits() || places.window * POSITIONS > MODEL.context {
             return Err(invalid());
         }
         host = host
-            .checked_sub(host_scratch(capacity, ranks, prompt.lanes, prompt.rows))
-            .and_then(|host| host.checked_sub(handoff_bytes(prompt.rows) as u64))
-            .ok_or("Nano sparse host budget exhausted")?;
-        let planes = crate::nano_sparse::planes(&part.layers, ranks, capacity, precision)?;
+            .checked_sub(handoff_bytes(prompt.rows) as u64)
+            .ok_or("Nano host budget exhausted")?;
         for t in &scope.manifest.tensors {
             if !scope.holds(t.span, t.offset) {
                 continue;
@@ -87,326 +134,96 @@ impl NanoSession {
                     .ok_or("Nano vector budget exhausted")?;
             }
         }
-        let mut left = device.to_vec();
-        for (i, free) in left.iter_mut().enumerate() {
-            tables::debit(&tables::encodings(scope, i)?, free)?;
-            *free = planes[i].debit(*free).map_err(error)?;
-            debit(free, context::scratch(capacity, i, ranks, prompt.lanes))?;
-            debit(free, super::super::routed::work(prompt.rows))?;
-        }
-        let first = &mut left[0];
-        debit(first, recurrence::WORK)?;
+        tables::debit(&tables::encodings(scope, 0)?, &mut left)?;
+        debit(&mut left, super::super::routed::work(prompt.rows))?;
+        debit(&mut left, recurrence::WORK)?;
         if part.first() {
-            debit(first, 4 * MODEL.hidden)?;
+            debit(&mut left, Lookup::work(prompt.rows))?;
         }
         // The vocabulary projection has the widest combined input and
         // output of all groups in this profile. The groups of a stage
         // without it fill the same granule.
-        debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
-        debit(first, super::super::products::block_work(prompt))?;
+        debit(&mut left, 4 * (MODEL.hidden + MODEL.vocabulary))?;
+        debit(&mut left, super::super::products::block_work(prompt))?;
+        debit(&mut left, ROWS_WORK)?;
         if part.last() {
-            debit(first, picks::WORK)?;
+            debit(&mut left, picks::WORK)?;
         }
-        if ranks == 1 {
-            debit(first, recorded::WORK)?;
-        }
-        *first = Self::gdp(&part.layers)?
-            .debit(*first, CLASS_GRANULE, 1, u64::from(verification))
-            .map_err(error)?;
-        Ok((left, host))
-    }
-
-    /// The recurrent state of `layers` on one card.
-    fn gdp(layers: &std::ops::Range<usize>) -> Result<NanoGdpLayout, EngineError> {
-        let whole = NanoGdpLayout::for_ranks(1).map_err(error)?.pop();
-        whole.ok_or_else(invalid)?.stage(layers).map_err(error)
+        debit(&mut left, nano_attention::work(attention(places, prompt)))?;
+        debit(&mut left, recorded::WORK)?;
+        let seats = fixed_bytes(&part.layers, places)?;
+        let left = left
+            .checked_sub(seats)
+            .ok_or("Nano seat budget exhausted")?;
+        Ok((vec![left], host))
     }
 
     pub(in crate::nano_arena) fn bind(
         weights: Arc<NanoArenas>,
         m: &ExecutionManifest,
-        device: &[u64],
-        host: u64,
-        capacity: usize,
-        verification: bool,
-        precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+        (device, host): (&[u64], u64),
+        places: NanoSeatPlaces,
     ) -> Result<(Self, Vec<u64>, u64), EngineError> {
-        if weights.buffers.len() != device.len()
+        if weights.buffers.len() != 1
+            || device.len() != 1
             || m.content_address().map_err(error)? != weights.address
         {
             return Err(invalid());
         }
         let prompt = weights.prompt();
-        let scope = weights.scope(m);
-        let expected = Self::workspace(
-            scope,
-            (device, host),
-            capacity,
-            verification,
-            precision,
-            prompt,
-        )?;
+        let expected = Self::workspace(weights.scope(m), (device, host), &places, prompt)?;
+        let card = Arc::clone(weights.buffers[0].card());
+        let layers = weights.layers();
         let (mut ops, mut left, host) = NanoOperators::bind(weights, m, device, host)?;
         let host = host
-            .checked_sub(host_scratch(
-                capacity,
-                device.len(),
-                prompt.lanes,
-                prompt.rows,
-            ))
-            .and_then(|host| host.checked_sub(handoff_bytes(prompt.rows) as u64))
-            .ok_or("Nano sparse host budget exhausted")?;
-        let cache = SparseContext::bind(&ops, capacity, precision, &mut left)?;
-        let layers = ops.weights.layers();
-        let layout = Self::gdp(&layers)?;
-        let (gdp, remaining) =
-            NanoState::allocate(ops.weights.buffers[0].card(), layout, verification, left[0])?;
-        left[0] = remaining;
-        if device.len() == 1 {
-            super::debit(&mut left[0], recorded::WORK)?;
-        }
-        if expected.0 != left || expected.1 != host {
+            .checked_sub(handoff_bytes(prompt.rows) as u64)
+            .ok_or("Nano host budget exhausted")?;
+        let shape = attention(&places, prompt);
+        let sparse = SparseContext::bind(&ops, shape, &mut left[0])?;
+        super::debit(&mut left[0], recorded::WORK)?;
+        let taken = fixed_bytes(&layers, &places)?;
+        left[0] = left[0]
+            .checked_sub(taken)
+            .ok_or("Nano seat budget exhausted")?;
+        if expected != (left.clone(), host) {
             return Err("Nano workspace does not match the bound allocations".into());
         }
-        let parts = RowPart::all(&mut ops, &gdp, &cache, &layers)?;
+        let (seats, maps) = NanoSeats::open(&card, &layers, places)?;
+        let parts = RowPart::all(&mut ops, &sparse, &layers, NanoTurn::Row)?;
+        ops.products
+            .raise_into(sparse.faults(ops.weights.prompt().rows)?);
         Ok((
             Self {
                 ops,
                 parts,
-                gdp,
-                cache,
-                capacity,
-                position: 0,
-                verification,
-                saved: None,
+                passes: [const { None }; PromptShape::ROWS.rows],
+                standing: vec![Standing::default(); places.seats],
+                capacity: shape.window,
+                seats,
+                maps,
+                sparse,
+                uploads: Uploads::new(&card, REGION)?,
+                rows: 0,
+                scored: 0,
+                several: false,
+                stops: stops::Stops::default(),
                 failed: false,
-                pending: Vec::new(),
-                committed_boundary: None,
-                scored: false,
             },
             left,
             host,
         ))
     }
 
+    /// Fail every seat for good and wait for the card.
     pub(super) fn fence(&mut self) {
         self.failed = true;
-        self.gdp.invalidate();
-        for b in &self.ops.weights.buffers {
-            let _ = b.card().synchronize();
-        }
+        let _ = self.card().synchronize();
     }
 
-    pub fn position(&self) -> usize {
-        self.committed_boundary.unwrap_or(self.position)
-    }
-
-    pub fn save(&mut self) -> Result<(), EngineError> {
-        if self.failed || !self.verification || self.saved.is_some() {
-            return Err(invalid());
-        }
-        if let Err(e) = self.gdp.save(self.position) {
-            self.fence();
-            return Err(e);
-        }
-        self.saved = Some(self.position);
-        Ok(())
-    }
-
-    pub fn finish_verification(&mut self, accepted_all: bool) -> Result<(), EngineError> {
-        if self.failed || !self.pending.is_empty() {
-            return Err(invalid());
-        }
-        let pos = self.saved.ok_or_else(invalid)?;
-        let result = if accepted_all {
-            self.gdp.accept_all(pos)
-        } else {
-            self.gdp.restore(pos)
-        };
-        if let Err(e) = result {
-            self.fence();
-            return Err(e);
-        }
-        if !accepted_all {
-            self.position = pos;
-        }
-        self.saved = None;
-        Ok(())
-    }
-
-    /// One target verification run. The caller retains the rows for the
-    /// proposal comparison. Only a singleton advances without a commit.
-    pub fn verify_run(
-        &mut self,
-        first: usize,
-        tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>, EngineError> {
-        if self.failed
-            || self.saved.is_some()
-            || !self.verification
-            || first != self.position
-            || !(1..=crate::engine::VERIFY_MAX_TOKENS).contains(&tokens.len())
-            || tokens.len() > self.capacity - first
-            || tokens.iter().any(|&t| t as usize >= MODEL.vocabulary)
-        {
-            return Err(invalid());
-        }
-        let mut rows = Vec::with_capacity(tokens.len());
-        if tokens.len() > 1 {
-            self.save()?;
-            self.committed_boundary = Some(first);
-        }
-        for &token in tokens {
-            self.step(token as usize, true)?;
-            rows.push(self.scores().inspect_err(|_| self.fence())?);
-        }
-        if tokens.len() > 1 {
-            self.pending.extend_from_slice(tokens);
-        }
-        Ok(rows)
-    }
-
-    /// Keep a prefix, including the anchor when retained. A partial commit
-    /// restores GDP and KV visibility together, then recomputes only the
-    /// accepted rows. Input IDs come exclusively from the verified run.
-    pub fn commit_run(&mut self, keep: usize) -> Result<(), EngineError> {
-        if self.failed || self.pending.is_empty() || keep > self.pending.len() {
-            return Err(invalid());
-        }
-        let tokens = std::mem::take(&mut self.pending);
-        self.finish_verification(keep == tokens.len())?;
-        if keep < tokens.len() {
-            for &id in &tokens[..keep] {
-                self.step(id as usize, false)?;
-            }
-        }
-        self.committed_boundary = None;
-        Ok(())
-    }
-
-    pub fn reset(&mut self) -> Result<(), EngineError> {
-        if self.failed || self.saved.is_some() {
-            return Err(invalid());
-        }
-        if let Err(e) = self.gdp.reset() {
-            self.fence();
-            return Err(e);
-        }
-        self.position = 0;
-        Ok(())
-    }
-
-    /// The tokens that no later pick answers.
-    pub fn suppress(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
-        let picks = self.ops.picks.as_mut();
-        picks.ok_or("this Nano stage has no head")?.suppress(tokens)
-    }
-
-    /// Wait for what the last pass left of its last row, and refuse a pass whose attention met a nonfinite value.
-    fn answer<T>(
-        &self,
-        read: impl FnOnce(&CardPicks) -> Result<T, EngineError>,
-    ) -> Result<T, EngineError> {
-        if self.failed || !self.scored {
-            return Err("no scores of a Nano pass".into());
-        }
-        let answer = read(self.ops.picks()?)?;
-        self.cache.close()?;
-        Ok(answer)
-    }
-
-    /// The scores of the last row, the suppressed tokens at negative infinity.
-    pub fn scores(&self) -> Result<Vec<f32>, EngineError> {
-        self.answer(CardPicks::read)
-    }
-
-    /// The greedy pick of the last row, as the words of `GreedyPickRepr`. The row does not cross to the host.
-    pub fn greedy(&self) -> Result<[u32; 4], EngineError> {
-        self.answer(CardPicks::greedy)
-    }
-
-    /// The draw from the last row, as the words of `SampledPickRepr`. The row does not cross to the host.
-    pub fn sampled(&self, params: SamplingParamsRepr) -> Result<[u32; 4], EngineError> {
-        self.answer(|picks| picks.sampled(params))
-    }
-
-    /// Run one row. With `scores` it returns before the card is done, and an answer above waits for it.
-    pub fn step(&mut self, token: usize, scores: bool) -> Result<(), EngineError> {
-        if self.failed
-            || !self.pending.is_empty()
-            || self.position >= self.capacity
-            || token >= MODEL.vocabulary
-        {
-            return Err(invalid());
-        }
-        let result = self.evaluate(token, scores);
-        if result.is_err() {
-            self.fence();
-        } else {
-            self.position += 1;
-        }
-        result
-    }
-
-    fn evaluate(&mut self, token: usize, scores: bool) -> Result<(), EngineError> {
-        self.scored = false;
-        self.cache.open(self.position, 1)?;
-        self.ops.open(token)?;
-        for part in &self.parts {
-            part.run(&mut self.ops, &self.gdp, &self.cache)?;
-            if let Some(id) = part.attention {
-                self.cache.attend(&mut self.ops, id, self.position)?;
-            }
-        }
-        self.ops.close(scores)?;
-        self.end(scores)
-    }
-
-    /// A pass with scores is checked with them, and a stage's pass with [`Self::settle`].
-    fn end(&mut self, scores: bool) -> Result<(), EngineError> {
-        let head = self.ops.weights.part.last();
-        self.scored = scores && head;
-        if scores || !head {
-            Ok(())
-        } else {
-            self.cache.close()
-        }
-    }
-}
-
-/// What a span needs of its stages.
-impl NanoSession {
-    pub(super) fn card(&self) -> &Arc<Card> {
-        self.ops.weights.buffers[0].card()
-    }
-
-    pub(super) fn layers(&self) -> std::ops::Range<usize> {
-        self.ops.weights.layers()
-    }
-
-    /// The streams of a decode row, or of a pass of `tokens` prompt rows, which the next pass overwrites.
-    pub(super) fn streams(&self, tokens: Option<usize>) -> Result<DeviceBuffer, EngineError> {
-        let pass = tokens.map_or(NanoTurn::Row, |tokens| self.pass_of(tokens));
-        self.ops.pass_streams(pass)
-    }
-
-    /// Wait for every pass of a stage and refuse them if one met a value that is not finite. The words that say so are
-    /// never lowered, so one call after several passes answers for all of them.
-    pub(super) fn settle(&self) -> Result<(), EngineError> {
-        self.cache.close()?;
-        self.ops.products.check()
-    }
-}
-impl NanoSession {
-    /// Whether the seat takes these rows of a prompt next.
-    pub(super) fn accepts(&self, tokens: &[u32]) -> bool {
-        !self.failed
-            && self.saved.is_none()
-            && self.committed_boundary.is_none()
-            && self.pending.is_empty()
-            && !tokens.is_empty()
-            && tokens.len() <= self.capacity - self.position
-            && tokens.iter().all(|&t| (t as usize) < MODEL.vocabulary)
+    /// The first position of the seat that no pass has run.
+    #[must_use]
+    pub fn position(&self, seat: usize) -> usize {
+        self.standing.get(seat).map_or(0, |seat| seat.position)
     }
 
     /// The most rows of a prompt that run as one block.
@@ -415,42 +232,275 @@ impl NanoSession {
         self.ops.weights.prompt().rows
     }
 
-    /// Consume consecutive prompt tokens. Only the final cut leaves scores,
-    /// when requested. A failed submission fences the seat.
-    ///
-    /// # Errors
-    /// Reject invalid positions, token IDs and active verification before submission.
-    /// Propagate execution and state errors from every layer.
-    pub fn prompt_block(&mut self, tokens: &[u32], scores: bool) -> Result<(), EngineError> {
-        if !self.accepts(tokens) {
+    /// The tokens that no later pick answers.
+    pub fn suppress(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        let picks = self.ops.picks.as_mut();
+        picks.ok_or("this Nano stage has no head")?.suppress(tokens)
+    }
+}
+
+/// The memory of the seats.
+impl NanoSession {
+    pub(crate) fn seats(&self) -> &NanoSeats {
+        &self.seats
+    }
+
+    /// The maps behind the seats' memory, for the one who gives them memory from now on.
+    pub(super) fn take_maps(&mut self) -> SeatMaps {
+        std::mem::take(&mut self.maps)
+    }
+
+    /// Give the seat the record `page`, zeroed where another seat has `used` it. The zeros are queued behind every pass that
+    /// the card has, so a record may go from one seat to another while a pass of the first still reads it.
+    pub(crate) fn hold(&mut self, seat: usize, page: usize, used: bool) -> Result<(), EngineError> {
+        if self.failed {
             return Err(invalid());
         }
-        let start = self.position;
-        let end = start + tokens.len();
+        *self.standing.get_mut(seat).ok_or_else(invalid)? = Standing::default();
+        self.guarded(|session| session.seats.hold(seat, page, used))
+    }
+
+    /// Give the record of the seat back, and with it where it stands. No pass of the seat may be queued behind this.
+    pub fn give_back(&mut self, seat: usize) {
+        self.leave_pass(seat);
+        self.seats.give_back(seat);
+        if let Some(standing) = self.standing.get_mut(seat) {
+            *standing = Standing::default();
+        }
+    }
+
+    /// Name the cache blocks of the seat, in the order of its positions. A pass needs every block up to its last row.
+    pub fn place_seat(&mut self, seat: usize, blocks: &[u32]) -> Result<(), EngineError> {
+        self.sparse.place_seat(seat, blocks, &mut self.uploads)
+    }
+
+    /// Start the seat again at position zero.
+    pub fn reset(&mut self, seat: usize) -> Result<(), EngineError> {
+        if self.failed || !self.seats.holds(seat) {
+            return Err(invalid());
+        }
+        self.leave_pass(seat);
+        self.standing[seat] = Standing::default();
+        self.guarded(|session| session.seats.clear(seat))
+    }
+
+    /// Let the next passes of the seat walk a copy of its record, which [`Self::adopt`] makes its own and
+    /// [`Self::give_shadow`] forgets. `false` where no memory is left for one, and then they run on its own.
+    pub fn shadow(&mut self, seat: usize) -> Result<bool, EngineError> {
+        let walks = self.guarded(|session| session.seats.shadow(seat))?;
+        let standing = self.standing.get_mut(seat).ok_or_else(invalid)?;
+        if walks {
+            standing.kept.get_or_insert(standing.position);
+        }
+        Ok(walks)
+    }
+
+    /// Let the seat stand on the walked copy, behind its last pass.
+    pub fn adopt(&mut self, seat: usize) -> Result<(), EngineError> {
+        self.standing.get_mut(seat).ok_or_else(invalid)?.kept = None;
+        self.guarded(|session| session.seats.adopt(seat))
+    }
+
+    /// Forget the walked copy. The seat stands again where it did before.
+    pub fn give_shadow(&mut self, seat: usize) {
+        self.leave_pass(seat);
+        self.seats.give_shadow(seat);
+        if let Some(standing) = self.standing.get_mut(seat)
+            && let Some(kept) = standing.kept.take()
+        {
+            standing.position = kept;
+        }
+    }
+
+    fn guarded<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        run(self).inspect_err(|_| self.fence())
+    }
+}
+
+/// The answers of the last pass.
+impl NanoSession {
+    /// What the last pass leaves on the card, which stands until the next one is queued.
+    pub(super) fn pass_end(&self) -> Result<PassEnd, EngineError> {
+        if self.failed || self.rows == 0 {
+            return Err("no Nano pass that ended".into());
+        }
+        let answers = match self.scored {
+            0 => None,
+            rows => Some(self.ops.picks()?.answers(self.several, rows)?),
+        };
+        let [picks, scores] = match answers {
+            Some([picks, scores]) => [Some(picks), Some(scores)],
+            None => [None, None],
+        };
+        let faults = self.sparse.faults(self.rows)?;
+        Ok(PassEnd {
+            picks,
+            scores,
+            faults,
+        })
+    }
+}
+
+/// The passes.
+impl NanoSession {
+    pub(super) fn card(&self) -> &Arc<Card> {
+        self.ops.weights.buffers[0].card()
+    }
+
+    pub(super) fn layers(&self) -> Range<usize> {
+        self.ops.weights.layers()
+    }
+
+    /// The streams of a pass, which the next one overwrites. Those of row `i` start `i` times 36,864 bytes behind.
+    pub(super) fn streams(&self, pass: NanoTurn) -> Result<DeviceBuffer, EngineError> {
+        self.ops.pass_streams(pass)
+    }
+
+    /// Whether every seat of a pass stands where it may take these rows next, without any effect.
+    #[must_use]
+    pub fn accepts(&self, runs: &[SeatRows<'_>]) -> bool {
+        let run = |run: &SeatRows<'_>| {
+            let Some(seat) = self.standing.get(run.seat) else {
+                return false;
+            };
+            let end = seat.position + run.tokens.len();
+            !run.tokens.is_empty()
+                && end <= self.capacity
+                && self.seats.holds(run.seat)
+                && self.sparse.placed(run.seat) >= end
+                && run.tokens.iter().all(|token| token.admits())
+        };
+        let apart = |(i, run): (usize, &SeatRows<'_>)| {
+            runs[..i].iter().all(|before| before.seat != run.seat)
+        };
+        !self.failed
+            && !runs.is_empty()
+            && runs.iter().all(run)
+            && runs.iter().enumerate().all(apart)
+    }
+
+    /// How a decode pass over so many rows runs. A row alone has a road of its own, for the same bits.
+    pub(super) const fn decode_pass(rows: usize) -> NanoTurn {
+        match rows {
+            1 => NanoTurn::Row,
+            _ => NanoTurn::Rows(rows),
+        }
+    }
+
+    /// Queue one pass of decode rows. With `scores`, [`Self::pass_end`] has those of every row and its greedy pick. A row
+    /// has the bits of a pass of its own, whatever the others are.
+    ///
+    /// # Errors
+    /// Rows that [`Self::accepts`] refuses, or more than a pass takes, before any effect. A later failure fails every seat.
+    pub fn step_pass(&mut self, runs: &[SeatRows<'_>], scores: bool) -> Result<(), EngineError> {
+        let rows = rows_of(runs);
+        if !(1..=PromptShape::ROWS.rows).contains(&rows) || !self.accepts(runs) {
+            return Err(invalid());
+        }
+        self.run(runs, |session| {
+            session.decode(runs, Self::decode_pass(rows), scores)
+        })
+    }
+
+    /// Queue a pass and let its seats stand behind it.
+    fn run(
+        &mut self,
+        runs: &[SeatRows<'_>],
+        pass: impl FnOnce(&mut Self) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.guarded(|session| {
+            session.open(runs)?;
+            pass(session)
+        })?;
+        for run in runs {
+            self.standing[run.seat].position += run.tokens.len();
+        }
+        Ok(())
+    }
+
+    /// Tell the card which seats the next pass has and where they stand, and lower the words that the last one may have
+    /// raised.
+    fn open(&mut self, runs: &[SeatRows<'_>]) -> Result<(), EngineError> {
+        self.scored = 0;
+        self.uploads.begin()?;
+        let words = self.sparse.faults(self.rows.max(1))?;
+        self.uploads.clear(&words.view(0, words.len())?)?;
+        self.rows = rows_of(runs);
+        let seats = runs.iter().map(|run| SeatRun {
+            seat: run.seat,
+            first: self.standing[run.seat].position,
+            rows: run.tokens.len(),
+        });
+        let seats: Vec<_> = seats.collect();
+        let blocks = self.seats.places().blocks;
+        self.sparse.open(&seats, blocks, &mut self.uploads)?;
+        let records = seats
+            .iter()
+            .map(|run| Ok((self.seats.record(run.seat)?, run.rows)));
+        let records = records.collect::<Result<Vec<_>, EngineError>>()?;
+        self.ops.seat_runs(&records, &mut self.uploads)
+    }
+
+    fn decode(
+        &mut self,
+        runs: &[SeatRows<'_>],
+        pass: NanoTurn,
+        scores: bool,
+    ) -> Result<(), EngineError> {
+        let parts = match pass {
+            NanoTurn::Rows(rows) => {
+                let known = &mut self.passes[rows - 1];
+                if known.is_none() {
+                    let layers = self.ops.weights.layers();
+                    *known = Some(RowPart::all(&mut self.ops, &self.sparse, &layers, pass)?);
+                }
+                known.as_ref().ok_or_else(invalid)?
+            }
+            _ => &self.parts,
+        };
+        let tokens: Vec<_> = runs.iter().flat_map(|run| run.tokens).copied().collect();
+        self.ops.open(&tokens, pass, &mut self.uploads)?;
+        for part in parts {
+            part.run(&mut self.ops, &self.sparse)?;
+            if let Some(id) = part.attention {
+                self.sparse.attend(&mut self.ops, id, &self.seats, pass)?;
+            }
+        }
+        self.ops.close(pass, scores)?;
+        if scores && self.ops.weights.part.last() {
+            self.scored = tokens.len();
+            self.several = pass != NanoTurn::Row;
+        }
+        Ok(())
+    }
+
+    /// Consume consecutive tokens of a seat's prompt. Only the last one leaves scores, when requested.
+    ///
+    /// # Errors
+    /// Rows that [`Self::accepts`] refuses, before any effect. A later failure fails every seat.
+    pub fn prompt_block(&mut self, rows: SeatRows<'_>, scores: bool) -> Result<(), EngineError> {
+        if !self.accepts(&[rows]) {
+            return Err(invalid());
+        }
+        let start = self.position(rows.seat);
+        let end = start + rows.tokens.len();
         // Rows may select disjoint experts. A cached seat runs those that its
         // slots cannot hold together in turns, so no slot count cuts a block.
         let width = self.block_rows();
         let cuts = tenta_schedule::nemochonk::prompt_cuts(start..end, width).ok_or_else(invalid)?;
         for cut in cuts.flat_map(super::context::split_selection) {
-            let slice = &tokens[cut.start - start..cut.end - start];
-            self.prompt_pass(slice, scores && cut.end == end)?;
+            let tokens = &rows.tokens[cut.start - start..cut.end - start];
+            let scored: &[usize] = if scores && cut.end == end { &[0] } else { &[] };
+            self.walk_pass(&[SeatRows { tokens, ..rows }], scored, None)?;
         }
         Ok(())
     }
 
-    /// Run the rows of one cut and publish them. A failure fences the seat.
-    pub(super) fn prompt_pass(&mut self, tokens: &[u32], scores: bool) -> Result<(), EngineError> {
-        let result = self.prompt_slice(tokens, scores);
-        if result.is_err() {
-            self.fence();
-        } else {
-            self.position += tokens.len();
-        }
-        result
-    }
-
     /// How the rows of one cut run. A row alone takes the decode road, unless the prompt has arithmetic of its own.
-    fn pass_of(&self, tokens: usize) -> NanoTurn {
+    pub(super) fn prompt_turn(&self, tokens: usize) -> NanoTurn {
         if tokens == 1 && !self.ops.weights.prompt().coded {
             NanoTurn::Row
         } else {
@@ -458,35 +508,41 @@ impl NanoSession {
         }
     }
 
-    /// `evaluate` for the consecutive rows of one cut, layer by layer.
-    fn prompt_slice(&mut self, tokens: &[u32], scores: bool) -> Result<(), EngineError> {
-        if let [token] = *tokens
-            && self.pass_of(1) == NanoTurn::Row
-        {
-            return self.evaluate(token as usize, scores);
-        }
-        self.scored = false;
-        let rows = tokens.len();
-        self.cache.open(self.position, rows)?;
-        self.ops.open_rows(tokens)?;
-        for id in self.ops.weights.layers() {
-            let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
-            self.ops.advance((id, false), |ops| {
-                if branch == 2 {
-                    ops.queue_router_rows(id, rows)?;
-                }
-                if sparse {
-                    self.cache.attend_rows(ops, id, self.position, rows)
-                } else {
-                    ops.queue_recurrent_rows(id, &self.gdp, rows)
-                }
-            })?;
-            if branch != 0 {
-                self.ops
-                    .advance((id, true), |ops| ops.queue_feed_forward_rows(id, rows))?;
+    /// Queue one layer of the open prompt pass.
+    fn prompt_layer(&mut self, id: usize, rows: usize) -> Result<(), EngineError> {
+        let pass = NanoTurn::Block(rows);
+        let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
+        self.ops.advance((id, false), |ops| {
+            if branch == 2 {
+                ops.queue_router_rows(id, rows)?;
             }
+            if sparse {
+                self.sparse.attend(ops, id, &self.seats, pass)?;
+                ops.output(id, pass)
+            } else {
+                ops.queue_recurrent_rows(id, pass)
+            }
+        })?;
+        if branch != 0 {
+            self.ops
+                .advance((id, true), |ops| ops.queue_feed_forward_rows(id, rows))?;
         }
-        self.ops.close_rows(scores)?;
-        self.end(scores)
+        Ok(())
+    }
+
+    /// End the open prompt pass behind its last layer.
+    fn close_slice(&mut self, runs: &[SeatRows<'_>], scored: &[usize]) -> Result<(), EngineError> {
+        let ends = runs.iter().scan(0, |end, run| {
+            *end += run.tokens.len();
+            Some(*end - 1)
+        });
+        let ends: Vec<_> = ends.collect();
+        let ends: Vec<_> = scored.iter().map(|&run| ends[run]).collect();
+        self.ops.close_rows(&ends)?;
+        if self.ops.weights.part.last() {
+            self.scored = ends.len();
+            self.several = ends.len() > 1;
+        }
+        Ok(())
     }
 }

@@ -197,7 +197,7 @@ mod card {
             }
             let [gain, bias] = [0; 2].map(|_| bench.row(width));
             let places = [&gain, &bias].map(|v| bench.floats(v));
-            let raised = bench.buffer(&[0; 16]);
+            let raised = bench.buffer(&vec![0; 4 * rows]);
             let values = bench.floats(&x);
             let spread = bench.buffer(&vec![0; SPREAD * rows]);
             let [mean, scale] = index_norm_grids(rows as u32, width as u32).unwrap();
@@ -222,9 +222,9 @@ mod card {
             };
             run();
             let found = bench.words(&values);
-            assert_eq!(bench.words(&raised)[0], 0);
+            assert!(bench.words(&raised).iter().all(|word| *word == 0));
             for (row, found) in x.chunks(width).zip(found.chunks(width)) {
-                let expected = crate::nano_sparse::normalize(row, &gain, &bias).unwrap();
+                let expected = crate::nano_attention::normalize(row, &gain, &bias).unwrap();
                 assert!(
                     expected
                         .iter()
@@ -232,10 +232,16 @@ mod card {
                         .eq(found.iter().copied())
                 );
             }
-            x[width - 1] = f32::INFINITY;
+            x[width * rows - 1] = f32::INFINITY;
             values.write(&bytes(x.iter().map(|v| v.to_bits()))).unwrap();
             run();
-            assert_eq!(bench.words(&raised)[0], 1);
+            let raised = bench.words(&raised);
+            let raised = raised.iter().enumerate();
+            assert!(
+                raised
+                    .into_iter()
+                    .all(|(row, word)| *word == u32::from(row == rows - 1))
+            );
         }
     }
 
@@ -310,40 +316,54 @@ mod card {
                 .chain(plane(512, 128))
                 .collect();
             let from = bench.floats(&planes);
-            let cache = [256, 256, 128].map(|width| bench.buffer(&vec![0x55; rows * width]));
-            let raised = bench.buffer(&[0; 16]);
+            // One block of the pool holds sixteen rows of each plane, and the rows of a pass lie anywhere in them.
+            const BLOCK: usize = 640 * 16;
+            let slots = rows.next_multiple_of(16);
+            let places: Vec<u32> = (0..rows).map(|r| (r * 37 % slots) as u32).collect();
+            let pool = bench.buffer(&vec![0x55; slots * 640]);
+            let cache = [0, 4096, 8192].map(|at| pool.view(at, pool.len() - at).unwrap());
+            let slot = bench.buffer(&bytes(places.iter().copied()));
+            let raised = bench.buffer(&vec![0; 4 * rows]);
             let run = || {
                 let args = [
                     Arg::Ptr(&from),
-                    Arg::Ptr(&cache[0]),
-                    Arg::Ptr(&cache[1]),
-                    Arg::Ptr(&cache[2]),
+                    Arg::View(&cache[0]),
+                    Arg::View(&cache[1]),
+                    Arg::View(&cache[2]),
+                    Arg::Ptr(&slot),
                     Arg::Ptr(&raised),
                     Arg::U32(rows as u32),
+                    Arg::U32(BLOCK as u32),
                 ];
                 let grid = cache_rows_grid(rows as u32).unwrap();
                 store.launch(&grid, &args, None).unwrap();
-                bench.words(&raised)[0]
+                let raised = bench.words(&raised).into_iter().enumerate();
+                let raised = raised.filter(|(_, word)| *word != 0);
+                raised.map(|(row, _)| row).collect::<Vec<_>>()
             };
-            assert_eq!(run(), 0);
-            let found = [0, 1, 2].map(|i| {
-                let mut read = vec![0; cache[i].len()];
-                cache[i].read(&mut read).unwrap();
-                read
-            });
+            assert_eq!(run(), [0; 0]);
+            let mut found = vec![0; pool.len()];
+            pool.read(&mut found).unwrap();
             for (r, row) in x.as_chunks::<640>().0.iter().enumerate() {
                 let expected = target_row(row).unwrap();
-                assert_eq!(&expected[..256], &found[0][256 * r..][..256]);
-                assert_eq!(&expected[256..512], &found[1][256 * r..][..256]);
-                assert_eq!(&expected[512..], &found[2][128 * r..][..128]);
+                let place = places[r] as usize;
+                let (block, slot) = (&found[place / 16 * BLOCK..], place % 16);
+                assert_eq!(&expected[..256], &block[256 * slot..][..256]);
+                assert_eq!(&expected[256..512], &block[4096 + 256 * slot..][..256]);
+                assert_eq!(&expected[512..], &block[8192 + 128 * slot..][..128]);
             }
-            for (at, bad) in [(3, f32::NAN), (planes.len() - 1, f32::NEG_INFINITY)] {
+            let written = found.iter().filter(|code| **code != 0x55).count();
+            assert!(written <= 640 * rows, "a row past those of the pass");
+            for (at, bad, row) in [
+                (3, f32::NAN, 0),
+                (planes.len() - 1, f32::NEG_INFINITY, rows - 1),
+            ] {
                 let mut planes = planes.clone();
                 planes[at] = bad;
-                raised.write(&[0; 16]).unwrap();
+                raised.write(&vec![0; 4 * rows]).unwrap();
                 from.write(&bytes(planes.iter().map(|v| v.to_bits())))
                     .unwrap();
-                assert_eq!(run(), 1);
+                assert_eq!(run(), [row]);
             }
         }
     }
@@ -380,21 +400,33 @@ mod card {
                 .enumerate()
                 .flat_map(|(i, &n)| [n.min(2048) as u32, n as u32, 2048 * i as u32, 0]);
             let lanes = bench.buffer(&bytes(lanes));
-            let lists = bench.buffer(&vec![0xff; seen.len() * 8192]);
-            let raised = bench.buffer(&[0; 16]);
+            // The blocks of the seat lie behind the lists, in no order of theirs.
+            let blocks = STRIDE.div_ceil(16);
+            let table: Vec<u32> = (0..blocks).map(|i| (i * 100 % blocks) as u32).collect();
+            let listed = 2048 * seen.len();
+            let lists = vec![u32::MAX; listed]
+                .into_iter()
+                .chain(table.iter().copied());
+            let lists = bench.buffer(&bytes(lists));
+            let reach = seen.iter().enumerate();
+            let reach = reach.flat_map(|(i, &n)| [n, listed, i * STRIDE, 0].map(|n| n as u32));
+            let reach = bench.buffer(&bytes(reach));
+            let raised = bench.buffer(&vec![0; 4 * seen.len()]);
             let run = || {
                 let args = [
                     Arg::Ptr(&scores),
                     Arg::Ptr(&lanes),
                     Arg::Ptr(&lists),
+                    Arg::Ptr(&reach),
                     Arg::Ptr(&raised),
-                    Arg::U32(STRIDE as u32),
                 ];
                 let grid = index_pick_grid(seen.len() as u32).unwrap();
                 pick.launch(&grid, &args, None).unwrap();
-                bench.words(&raised)[0]
+                let raised = bench.words(&raised).into_iter().enumerate();
+                let raised = raised.filter(|(_, word)| *word != 0);
+                raised.map(|(row, _)| row).collect::<Vec<_>>()
             };
-            assert_eq!(run(), 0);
+            assert_eq!(run(), [0; 0]);
             let found = bench.words(&lists);
             for ((&n, row), found) in seen.iter().zip(&rows).zip(found.chunks(2048)) {
                 if n <= 2048 {
@@ -402,7 +434,9 @@ mod card {
                     continue;
                 }
                 let expected = selected_positions(&[&row[..n]], n).unwrap();
-                let expected = expected.into_iter().map(|p| p as u32);
+                let expected = expected
+                    .into_iter()
+                    .map(|p| table[p / 16] * 16 + (p % 16) as u32);
                 assert!(
                     expected.eq(found.iter().copied()),
                     "kind {kind}, {n} positions"
@@ -411,9 +445,9 @@ mod card {
             // A row never looks past its own prefix.
             let place = |row: usize, at: usize| scores.view(4 * (row * STRIDE + at), 4).unwrap();
             place(1, 2049).write(&f32::NAN.to_le_bytes()).unwrap();
-            assert_eq!(run(), 0);
+            assert_eq!(run(), [0; 0]);
             place(1, 2048).write(&f32::INFINITY.to_le_bytes()).unwrap();
-            assert_eq!(run(), 1);
+            assert_eq!(run(), [1]);
         }
     }
 
@@ -441,30 +475,46 @@ mod card {
     fn a_position_scores_the_same_alone_and_in_any_group() {
         let mut bench = Bench::open();
         let scan = bench.load(index_scan);
-        let visible = 300;
+        let visible = 300_usize;
         let codes: Vec<u8> = (0..128 * visible)
             .map(|_| {
                 let bits = bench.next();
                 (bits % 0x48) as u8 | ((bits >> 9) as u8 & 0x80)
             })
             .collect();
-        let index = bench.buffer(&codes);
+        // The positions as rows of one plane, and in blocks of a pool whose other planes lie between them.
+        const BLOCK: usize = 640 * 16;
+        let blocks = visible.div_ceil(16);
+        let table: Vec<u32> = (0..blocks).map(|i| (i * 7 % blocks) as u32).collect();
+        let mut pool = vec![0x7f; blocks * BLOCK];
+        for (rows, &block) in codes.chunks(16 * 128).zip(&table) {
+            pool[block as usize * BLOCK..][..rows.len()].copy_from_slice(rows);
+        }
+        let (index, pool) = (bench.buffer(&codes), bench.buffer(&pool));
+        let table = bench.buffer(&bytes(table));
+        let cases = [(&index, 16 * 128, 0), (&pool, BLOCK, table.address())];
         let keys: Vec<f32> = codes
             .iter()
             .map(|&code| crate::emitter::kernels::kv_e4m3::e4m3_decode_bits(code).unwrap())
             .collect();
-        for rows in [1, 7, 8, 16, 29] {
+        for (rows, (index, block, table)) in [1, 7, 8, 16, 29]
+            .into_iter()
+            .flat_map(|rows| cases.map(|case| (rows, case)))
+        {
             let queries = bench.row(512 * rows);
             let weights = bench.row(4 * rows);
             let places = [&queries, &weights].map(|v| bench.floats(v));
             let scores = bench.buffer(&vec![0xff; 4 * rows * visible + 64]);
             let args = [
-                Arg::Ptr(&index),
+                Arg::Ptr(index),
                 Arg::Ptr(&places[0]),
                 Arg::Ptr(&places[1]),
                 Arg::Ptr(&scores),
                 Arg::U32(rows as u32),
                 Arg::U32(visible as u32),
+                Arg::U32(visible as u32),
+                Arg::U32(block as u32),
+                Arg::U64(table),
             ];
             let grid = index_scan_grid(rows as u32, visible as u32).unwrap();
             scan.launch(&grid, &args, None).unwrap();

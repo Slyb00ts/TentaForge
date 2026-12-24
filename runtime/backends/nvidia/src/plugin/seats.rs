@@ -1363,11 +1363,19 @@ impl NvidiaSeatPool {
     /// Region `region`'s row for `Engine::set_table_row` (one lane's region is its seat): one pool block id per block of
     /// the window, every entry past the table's slack repeating it (`pool_device::engine_row`).
     fn row_of(&self, region: usize) -> NvidiaResult<Vec<u32>> {
-        let bytes = self.map().row_le_bytes(region).map_err(refused)?;
-        Ok(crate::engine::pool_device::engine_row(
-            &bytes,
-            self.window / self.block(),
-        ))
+        // the held entries alone are read: a window of a million positions has 65,536, and a step asks for every seat's row
+        let (table, entries) = (self.map(), self.window / self.block());
+        let held = table.held(region).map_err(refused)?.min(entries);
+        let named = (0..held).map(|block| table.mapped(region, block));
+        let mut row = Vec::with_capacity(entries);
+        for block in named {
+            row.push(
+                block
+                    .map_err(refused)?
+                    .unwrap_or(tenta_cache::capacity::UNMAPPED),
+            );
+        }
+        Ok(crate::engine::pool_device::repeat_last(row, entries))
     }
 
     /// **The blocks an image of `seat` standing at `end` reads, in the image's order** (ADR-0013 amendment of 2026-12-05,

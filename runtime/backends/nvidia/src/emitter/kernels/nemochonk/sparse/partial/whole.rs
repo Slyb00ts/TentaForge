@@ -11,7 +11,7 @@
 
 use super::super::{exp2, raise};
 use super::*;
-use crate::emitter::kernels::nemochonk::{HEADS_BYTES, nano_group};
+use crate::emitter::kernels::nemochonk::{HEADS_BYTES, cache_plane_bytes, cache_row, nano_group};
 
 /// Bytes of the scores of a tile for the sixteen heads of a row, `[head][position]`, and of their peaks.
 pub(crate) const TILE_SCORES: usize = 16 * 32 * 4;
@@ -25,12 +25,12 @@ const SUM_WEIGHTS: u32 = 32 * 8 * SUM_HEADS as u32;
 const TILE_WEIGHTS: u32 = 64 * 4 * SUM_HEADS as u32;
 
 /// The launches of [`nano_row_scores`] and [`nano_row_sums`] for a group of rows, whose query and output rows start at
-/// row `first`. Pass byte lengths in key, value, query, list, lane, score, peak and output order, and the lanes of
+/// row `first` and whose cache blocks lie `block` bytes apart. Pass byte lengths in key, value, query, list, lane, score, peak and output order, and the lanes of
 /// `nano_partial_grid`.
 #[must_use]
 pub fn nano_row_grids(
     lanes: &[[u32; 4]],
-    first: u32,
+    [first, block]: [u32; 2],
     buffers: [usize; 8],
 ) -> Option<[LaunchConfig; 2]> {
     let [tiles, records] = nano_group(lanes, first)?;
@@ -39,9 +39,10 @@ pub fn nano_row_grids(
         .iter()
         .map(|lane| u64::from(lane[2]) + u64::from(lane[0]));
     let rows = (first as usize + lanes.len()).checked_mul(HEADS_BYTES)?;
+    let plane = cache_plane_bytes(widest, 256, block as usize);
     let needs = [
-        widest * 256,
-        widest * 256,
+        plane,
+        plane,
         rows,
         usize::try_from(listed.max()? * 4).ok()?,
         lanes.len() * 16,
@@ -67,9 +68,9 @@ pub fn nano_row_grids(
     })
 }
 
-/// Score every position of a group's rows. Bind the FP8 keys `[capacity,256]`, the queries `[rows,16,256]`, the lists and
+/// Score every position of a group's rows. Bind the FP8 keys, the queries `[rows,16,256]`, the lists and
 /// the lanes of `nano_partial`, then the scores `[tiles,16,32]` and the peaks `[row][head][tile]` of the group. A place
-/// behind a row's last position holds the lowest number, and a position outside its prefix one that is no number.
+/// behind a row's last position holds the lowest number, and a cache row that the row may not read one that is no number.
 /// # Errors
 /// Invalid PTX program.
 pub fn nano_row_scores(target: Target) -> Result<PtxKernel, EmitError> {
@@ -80,7 +81,10 @@ pub fn nano_row_scores(target: Target) -> Result<PtxKernel, EmitError> {
     for name in names {
         k.param(name, ArgKind::Ptr)?;
     }
-    k.param("first", ArgKind::U32)?;
+    for name in ["first", "block"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let block = k.ld_param("block")?;
     let [keys, queries, list, lanes, out, tops] = names.map(|name| k.ld_param(name));
     let [keys, queries, list, lanes, out, tops] = [keys?, queries?, list?, lanes?, out?, tops?];
     let query = k.ld_param("first")?;
@@ -138,8 +142,7 @@ pub fn nano_row_scores(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mad.wide.u32 {row}, {place}, 4, {list};"));
         k.line(format!("ld.global.u32 {place}, [{row}];"));
         k.line(format!("min.u32 {place}, {place}, {limit};"));
-        k.line(format!("mad.wide.u32 {row}, {place}, 256, {from};"));
-        row
+        cache_row(&mut k, from, place, 256, block)
     });
     k.line(format!("mad.lo.u32 {tmp}, {query}, 16, {head};"));
     k.line(format!("mad.lo.u32 {tmp}, {tmp}, 256, {column};"));
@@ -200,8 +203,8 @@ pub fn nano_row_scores(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
-/// Finish the rows whose scores [`nano_row_scores`] left. Bind the FP8 values `[capacity,256]`, the lists, the lanes, the
-/// scores and the peaks, the output `[rows,16,256]` and the word that a score without a number raises.
+/// Finish the rows whose scores [`nano_row_scores`] left. Bind the FP8 values, the lists, the lanes, the
+/// scores and the peaks, the output `[rows,16,256]` and the words of the rows, which a score without a number raises.
 ///
 /// A block owns a row and a warp four of its heads. The warps bring and turn a tile together, and ask for the next one
 /// before they work on it.
@@ -217,7 +220,10 @@ pub fn nano_row_sums(target: Target) -> Result<PtxKernel, EmitError> {
     for name in names {
         k.param(name, ArgKind::Ptr)?;
     }
-    k.param("first", ArgKind::U32)?;
+    for name in ["first", "block"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let block = k.ld_param("block")?;
     let [values, list, lanes, scores, tops, out, raised] = names.map(|name| k.ld_param(name));
     let [values, list, lanes, scores, tops, out, raised] =
         [values?, list?, lanes?, scores?, tops?, out?, raised?];
@@ -236,6 +242,7 @@ pub fn nano_row_sums(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u32 {turned}, {base}, {PLANE};"));
     k.line(format!("add.u32 {row}, {row}, {tmp};"));
     k.line(format!("mad.wide.u32 {lanes}, {tmp}, 16, {lanes};"));
+    k.line(format!("mad.wide.u32 {raised}, {tmp}, 4, {raised};"));
     k.line(format!(
         "ld.global.v4.b32 {{{selected}, {cap}, {start}, {record}}}, [{lanes}];"
     ));
@@ -282,10 +289,9 @@ pub fn nano_row_sums(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("{guard}ld.global.u32 {place}, [{from}];"));
     };
     let copy = |k: &mut KernelBuilder, guard: &str| {
-        let from = k.reg(RegClass::B64);
         let held = k.reg(RegClass::B32);
         k.line(format!("min.u32 {held}, {place}, {cap};"));
-        k.line(format!("mad.wide.u32 {from}, {held}, 256, {values};"));
+        let from = cache_row(k, values, held, 256, block);
         for at in [0, 16, 32, 48] {
             k.line(format!(
                 "{guard}cp.async.cg.shared.global [{copy_to}+{at}], [{from}+{at}], 16;"

@@ -1,30 +1,29 @@
 // =============================================================================
 // File: nano_picks.rs
-// Description: The scores of a Nano pass on the coordinator: the model's suppressed tokens masked, then picked there or read by the host.
-// Example: let record = picks.greedy()?;
+// Description: The scores of a Nano pass on its card: the model's suppressed tokens masked, then picked there.
+// Example: picks.queue(several, rows)?; let [records, scores] = picks.answers(several, rows)?;
 // =============================================================================
 
 use super::{MODEL, error};
 use crate::driver::{Arg, DeviceBuffer, Function, LoadedModule, Stream, StreamKind};
 use crate::emitter::kernels::greedy_pick::{greedy_pick_f32, launch_config};
 use crate::engine::{EngineError, e, load_kernel, target_of};
-use crate::sampled_picker::SampledPicker;
 use crate::suppressed::SuppressedMask;
 use std::sync::{Arc, Mutex, PoisonError};
-use tenta_device::plugin::repr::SamplingParamsRepr;
 
-/// The records, the parameters and the token list. Each is far below a page and the driver keeps them in one granule.
+/// The records and the token list. Each is far below a page and the driver keeps them in one granule.
 pub(super) const WORK: usize = 4096;
 /// The bytes of a greedy record: `GreedyPickRepr`.
-const RECORD: usize = 16;
+pub(super) const RECORD: usize = 16;
 const COLUMNS: u32 = MODEL.vocabulary as u32;
 
-/// The picks over one row of scores, which lies in the projections' scratch and stands until the next pass.
+/// The picks over the scores of a pass, which lie in the projections' scratch and stand until the next pass.
 pub(super) struct CardPicks {
+    /// The row of a decode row or of a prompt's last, and the rows of a pass.
     scores: DeviceBuffer,
+    rows: DeviceBuffer,
     greedy: Function,
     record: DeviceBuffer,
-    sampler: SampledPicker,
     mask: Option<SuppressedMask>,
     /// It takes its turn after the default stream, which every projection runs on. The lock keeps the picks `Sync`.
     stream: Mutex<Stream>,
@@ -33,8 +32,9 @@ pub(super) struct CardPicks {
 
 impl CardPicks {
     /// `scores` is an alias of the projections' scratch, whose owner outlives the picks.
-    pub(super) fn bind(scores: DeviceBuffer) -> Result<Self, EngineError> {
-        if scores.len() != 4 * MODEL.vocabulary {
+    pub(super) fn bind(scores: DeviceBuffer, rows: DeviceBuffer) -> Result<Self, EngineError> {
+        let most = rows.len() / (4 * MODEL.vocabulary);
+        if scores.len() != 4 * MODEL.vocabulary || rows.len() != most * scores.len() {
             return Err("invalid Nano score row".into());
         }
         let card = scores.card();
@@ -42,12 +42,12 @@ impl CardPicks {
         let mut modules = Vec::new();
         Ok(Self {
             greedy: load_kernel(card, e(greedy_pick_f32(target))?, &mut modules)?,
-            record: card.alloc(RECORD)?,
-            sampler: SampledPicker::new(card, target, 1)?,
+            record: card.alloc(most * RECORD)?,
             mask: None,
             stream: Mutex::new(card.create_stream(StreamKind::blocking())?),
             _modules: modules,
             scores,
+            rows,
         })
     }
 
@@ -57,51 +57,32 @@ impl CardPicks {
         Ok(())
     }
 
-    /// Mask the scores that a pass queued.
-    pub(super) fn mask(&self) -> Result<(), EngineError> {
-        match &self.mask {
-            Some(mask) => {
-                let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-                mask.apply(&self.scores, 1, &stream)
-            }
-            None => Ok(()),
-        }
+    /// Where the scores of a pass lie, those of `several` rows or of a row alone.
+    fn scored(&self, several: bool) -> &DeviceBuffer {
+        if several { &self.rows } else { &self.scores }
     }
 
-    /// Wait for the greedy pick, as the words of `GreedyPickRepr`.
-    pub(super) fn greedy(&self) -> Result<[u32; 4], EngineError> {
-        let launch = launch_config(1).ok_or("Nano greedy launch")?;
-        let args = [
-            Arg::Ptr(&self.scores),
-            Arg::Ptr(&self.record),
-            Arg::U32(COLUMNS),
-        ];
+    /// Mask the scores that a pass queued, and queue the greedy pick of every row behind them.
+    pub(super) fn queue(&self, several: bool, rows: usize) -> Result<(), EngineError> {
+        let scores = self.scored(several);
+        if let Some(mask) = &self.mask {
+            let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+            mask.apply(scores, rows as u32, &stream)?;
+        }
+        let launch = launch_config(rows as u32).ok_or("Nano greedy launch")?;
+        let args = [Arg::Ptr(scores), Arg::Ptr(&self.record), Arg::U32(COLUMNS)];
         self.greedy
             .launch(launch.grid, launch.block, 0, &args, None)
-            .map_err(error)?;
-        let mut bytes = [0; RECORD];
-        self.record.read(&mut bytes)?;
-        let words = bytes.as_chunks::<4>().0;
-        Ok(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+            .map_err(error)
     }
 
-    /// Wait for the draw under `params`, as the words of `SampledPickRepr`.
-    pub(super) fn sampled(&self, params: SamplingParamsRepr) -> Result<[u32; 4], EngineError> {
-        let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        let picks = self
-            .sampler
-            .pick(&stream, &self.scores, COLUMNS, &[(0, params)])?;
-        picks
-            .first()
-            .copied()
-            .ok_or_else(|| "missing Nano draw".into())
-    }
-
-    /// Wait for the whole row.
-    pub(super) fn read(&self) -> Result<Vec<f32>, EngineError> {
-        let mut bytes = vec![0; self.scores.len()];
-        self.scores.read(&mut bytes)?;
-        let words = bytes.as_chunks::<4>().0;
-        Ok(words.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    /// The records of the queued picks, as the words of `GreedyPickRepr`, and the scores that they are of.
+    pub(super) fn answers(
+        &self,
+        several: bool,
+        rows: usize,
+    ) -> Result<[DeviceBuffer; 2], EngineError> {
+        let scores = self.scored(several).alias(0, rows * 4 * MODEL.vocabulary)?;
+        Ok([self.record.alias(0, rows * RECORD)?, scores])
     }
 }

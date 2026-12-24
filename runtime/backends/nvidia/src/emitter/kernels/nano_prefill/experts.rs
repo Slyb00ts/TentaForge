@@ -21,7 +21,8 @@
 //! **Packet.** `weights` (the bank), `input`, `out` (pointers), `rows` (u32, the rows of one matrix) and, for
 //! the IQ types, `table`. `input` starts with a descriptor a tile: the matrix's byte offset, its tokens, the
 //! first output line and a zero, then the byte offset of each token's activations, all u32. A tile short of
-//! tokens repeats its last one, whose sums it does not store. Output line `i` has `rows` FP32 values.
+//! tokens repeats its last one, whose sums it does not store, and one of no tokens does nothing. Output line `i` has `rows`
+//! FP32 values.
 //!
 //! **Work.** Four lanes share a group of rows, and each owns eight of every 32 columns, so a lane's codes
 //! are one word, or in the IQ2 types and IQ1_S one grid index. A warp holds eight groups. The grid's x walks
@@ -76,6 +77,8 @@ pub(super) struct ExpertTileShape {
     pub(super) warps: u32,
     /// Blocks a multiprocessor should hold, which bounds the registers.
     pub(super) resident: u32,
+    /// Turns of a row that the second cache is asked for before they are read, or none.
+    pub(super) ahead: u32,
 }
 
 /// The cut of every launch. A lane holds 64 sums under it.
@@ -84,10 +87,24 @@ pub(super) const CUT: ExpertTileShape = ExpertTileShape {
     tokens: 4,
     warps: 2,
     resident: 6,
+    ahead: 0,
 };
 
-/// The descriptor bytes of one tile.
+/// The descriptor bytes of one tile, and its most tokens.
 pub(crate) const TILE: usize = CUT.header();
+pub(crate) const TILE_TOKENS: usize = CUT.tokens as usize;
+
+/// The cut as a target reads an encoding. The memory of the GB10 answers more of a bank whose rows the second cache was asked
+/// for first. The up and the down tiles of 32 decode rows took 1.71 and 1.82 ms in MXFP4 and take 1.33 and 1.25 ms; the IQ
+/// types take 3 to 23 % less.
+pub(super) const fn cut_for(target: Target, ggml: u32) -> ExpertTileShape {
+    let ahead = match (target, ggml) {
+        (Target::Sm121a, 39) => 4,
+        (Target::Sm121a, _) => 2,
+        _ => 0,
+    };
+    ExpertTileShape { ahead, ..CUT }
+}
 
 impl ExpertTileShape {
     /// Whole 16-byte units, the alignment of the activations behind the descriptors.
@@ -214,27 +231,12 @@ pub(super) fn pack(
     [input_bytes, output_bytes]: [usize; 2],
     descriptors: &mut [u8],
 ) -> Option<LaunchConfig> {
-    let own = encoding(from.ggml)?;
-    if !cut.holds()
-        || from.columns == 0
-        || !from.columns.is_multiple_of(own.columns)
-        || from.rows == 0
-        || !from.rows.is_multiple_of(cut.block_rows())
-    {
-        return None;
-    }
-    let stride = (from.columns / own.columns).checked_mul(own.bytes)?;
-    let matrix = usize::try_from(u64::from(stride) * u64::from(from.rows)).ok()?;
+    let count = tiles(jobs, cut).count();
+    let (matrix, launch) = cut_bank(cut, from, count)?;
     let bank = usize::try_from(from.bytes).ok()?;
     let input = 4 * from.columns as usize;
-    let count = tiles(jobs, cut).count();
     let header = count * cut.header();
-    // Every offset is a u32.
-    let fits = |bytes: Option<usize>| bytes.is_some_and(|b| u32::try_from(b).is_ok());
-    if !(1..=MOST_TILES).contains(&count)
-        || !bank.is_multiple_of(matrix)
-        || !fits(Some(bank))
-        || !input_bytes.is_multiple_of(input)
+    if !input_bytes.is_multiple_of(input)
         || !fits(header.checked_add(input_bytes))
         || jobs.len().checked_mul(4 * from.rows as usize) != Some(output_bytes)
         || !fits(Some(output_bytes))
@@ -260,11 +262,41 @@ pub(super) fn pack(
         }
         line += tile.len();
     }
-    Some(LaunchConfig {
+    Some(launch)
+}
+
+// Every offset of a descriptor is a u32.
+fn fits(bytes: Option<usize>) -> bool {
+    bytes.is_some_and(|b| u32::try_from(b).is_ok())
+}
+
+/// The bytes of one matrix of a bank, and the launch of `count` tiles over it.
+fn cut_bank(cut: ExpertTileShape, from: Matrices, count: usize) -> Option<(usize, LaunchConfig)> {
+    let own = encoding(from.ggml)?;
+    if !cut.holds()
+        || from.columns == 0
+        || !from.columns.is_multiple_of(own.columns)
+        || from.rows == 0
+        || !from.rows.is_multiple_of(cut.block_rows())
+        || !(1..=MOST_TILES).contains(&count)
+    {
+        return None;
+    }
+    let stride = (from.columns / own.columns).checked_mul(own.bytes)?;
+    let matrix = usize::try_from(u64::from(stride) * u64::from(from.rows)).ok()?;
+    let bank = usize::try_from(from.bytes).ok()?;
+    let launch = LaunchConfig {
         grid: [from.rows / cut.block_rows(), count as u32, 1],
         block: [32, cut.warps, 1],
         dynamic_shared_bytes: 0,
-    })
+    };
+    (bank.is_multiple_of(matrix) && fits(Some(bank))).then_some((matrix, launch))
+}
+
+/// The launch of `tiles` tiles whose descriptors the card writes.
+#[must_use]
+pub fn tile_grid(from: Matrices, tiles: usize) -> Option<LaunchConfig> {
+    cut_bank(CUT, from, tiles).map(|(_, launch)| launch)
 }
 
 /// Whether the device addresses of the bank, the packet and the output are aligned for the program. The
@@ -289,7 +321,7 @@ pub fn expert_tiles(
     columns: u32,
     activate: bool,
 ) -> Result<PtxKernel, EmitError> {
-    program(target, ggml, columns, CUT, activate)
+    program(target, ggml, columns, cut_for(target, ggml), activate)
 }
 
 /// Where a lane reads: the start of its first row, its codes there, for MXFP4 the scales it reads and for the IQ
@@ -865,6 +897,60 @@ fn touch(
     }
 }
 
+/// What a lane asks the second cache for: its sector of the rows of its group, some turns before they are read.
+struct Fetch {
+    next: Reg,
+    ahead: u32,
+}
+
+impl Fetch {
+    // Ask for the first turns, a sector a lane and one lane in four the same place.
+    fn start(k: &mut KernelBuilder, turns: &Turns) -> Option<Self> {
+        let ahead = turns.cut.ahead.min(turns.count);
+        if ahead == 0 {
+            return None;
+        }
+        let bytes = ahead * turns.own.bytes;
+        let [share, own] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        let [at, next] = std::array::from_fn(|_| k.reg(RegClass::B64));
+        k.line(format!("mov.u32 {share}, %tid.x;"));
+        k.line(format!("and.b32 {share}, {share}, {};", LANES - 1));
+        for from in (0..bytes).step_by((LANES * SECTOR) as usize) {
+            // The sectors and the last byte touch every sector, wherever the first one starts.
+            k.line(format!("mad.lo.u32 {own}, {share}, {SECTOR}, {from};"));
+            k.line(format!("min.u32 {own}, {own}, {};", bytes - 1));
+            k.line(format!("mad.wide.u32 {at}, {own}, 1, {};", turns.at.row));
+            for row in 0..turns.cut.rows {
+                k.line(format!("prefetch.global.L2 [{at}+{}];", row * turns.stride));
+            }
+        }
+        if ahead == turns.count {
+            return None;
+        }
+        k.line(format!("mul.lo.u32 {own}, {share}, {SECTOR};"));
+        k.line(format!("min.u32 {own}, {own}, {};", turns.own.bytes - 1));
+        k.line(format!("mad.wide.u32 {next}, {own}, 1, {};", turns.at.row));
+        Some(Self { next, ahead })
+    }
+
+    // Ask for a later turn, where the ones that are left with this one reach it.
+    fn turn(&self, k: &mut KernelBuilder, turns: &Turns) {
+        let p = k.reg(RegClass::Pred);
+        k.line(format!("setp.ge.u32 {p}, {}, {};", turns.left, self.ahead));
+        for row in 0..turns.cut.rows {
+            k.line(format!(
+                "@{p} prefetch.global.L2 [{}+{}];",
+                self.next,
+                self.ahead * turns.own.bytes + row * turns.stride
+            ));
+        }
+        k.line(format!(
+            "add.u64 {0}, {0}, {1};",
+            self.next, turns.own.bytes
+        ));
+    }
+}
+
 // Sum an MXFP4 tile, in a loop of its own for every number of tokens. A row's block and a token's activations are
 // read again right after their last use, which leaves the most work before the next one. The answer is the union
 // of the touched words.
@@ -892,6 +978,7 @@ fn minifloat_turns(k: &mut KernelBuilder, turns: &Turns, near: [Reg; 2]) -> Resu
         .map(|_| k.reg(RegClass::B32))
         .collect();
     let seen = k.reg(RegClass::B32);
+    let fetch = Fetch::start(k, turns);
     touch(k, "", turns, near, 0, &touched);
     for row in &rows {
         row.read(k, "", at, 0);
@@ -914,6 +1001,9 @@ fn minifloat_turns(k: &mut KernelBuilder, turns: &Turns, near: [Reg; 2]) -> Resu
         k.line(".pragma \"nounroll\";");
         k.line(format!("sub.u32 {left}, {left}, 1;"));
         k.line(format!("setp.ne.u32 {more}, {left}, 0;"));
+        if let Some(fetch) = &fetch {
+            fetch.turn(k, turns);
+        }
         for b in 0..blocks {
             // What lies behind the last block belongs to the next turn.
             let guard = if b + 1 == blocks { again.as_str() } else { "" };
@@ -979,8 +1069,13 @@ fn grid_turns(
             factors: Vec::new(),
         })
         .collect();
+    let fetch = Fetch::start(k, turns);
     k.line(format!("mov.u32 {left}, {};", turns.count));
     k.label("turn_loop")?;
+    k.line(format!("sub.u32 {left}, {left}, 1;"));
+    if let Some(fetch) = &fetch {
+        fetch.turn(k, turns);
+    }
     for group in 0..own.columns / 32 {
         let g = (group % AHEAD) as usize;
         if g == 0 {
@@ -1031,7 +1126,6 @@ fn grid_turns(
     for pointer in moving {
         k.line(format!("add.u64 {pointer}, {pointer}, {};", own.bytes));
     }
-    k.line(format!("sub.u32 {left}, {left}, 1;"));
     k.line(format!("setp.ne.u32 {p}, {left}, 0;"));
     k.line(format!("@{p} bra.uni turn_loop;"));
     Ok(())
@@ -1078,6 +1172,9 @@ pub(super) fn program(
     };
     let [share, first] = place(k, cut);
     let ([matrix, tokens, ..], tile) = head(k, cut, input);
+    let empty = k.reg(RegClass::Pred);
+    k.line(format!("setp.eq.u32 {empty}, {tokens}, 0;"));
+    k.line(format!("@{empty} ret;"));
     k.line(format!("mad.wide.u32 {row}, {matrix}, 1, {row};"));
     k.line(format!("mad.wide.u32 {row}, {first}, {stride}, {row};"));
     let near = (ggml == 39).then(|| lines_near(k, cut, share, tile, [row, input]));

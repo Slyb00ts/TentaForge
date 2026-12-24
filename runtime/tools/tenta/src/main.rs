@@ -37655,10 +37655,7 @@ fn one_budget_applies(",
             Some((1, 1_048_576))
         );
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        assert_eq!(
-            reach(backend::Backend::Nvidia, NemoChonkNano),
-            Some((1, 1_048_576))
-        );
+        assert_eq!(reach(backend::Backend::Nvidia, NemoChonkNano), None);
         assert_eq!(reach(backend::Backend::Amd, Qwen4Exp), None);
         assert_eq!(reach(backend::Backend::Cpu, NemoChonkNano), None);
         assert_eq!(backend::engine_reach(backend::Backend::Amd, None), None);

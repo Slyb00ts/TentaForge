@@ -416,6 +416,29 @@ pub(crate) trait StepEngine {
     /// **A word that moves seat `slot` gives up the pass a cut left on it** (ABI 80): its next call runs from its first
     /// layer. Nothing on an engine whose cut is given up by its own seat words alone.
     fn drop_prompt_cut(&mut self, _slot: usize) {}
+    /// **Whether the engine cuts the prompt chunks of a call into passes of its own** ([`Self::step_prompts`]), chunks of any
+    /// lengths side by side, and stops the call at a layer's end under a cut budget (ABI 80, ABI 82); none by default.
+    fn packs_prompts(&self) -> bool {
+        false
+    }
+    /// Whether the call of `runs` is the one that [`Self::step_prompts`] stopped: it goes on, its seats not prepared again.
+    fn resumes_prompts(&self, _runs: &[crate::engine::MixedRun<'_>], _deciding: &[usize]) -> bool {
+        false
+    }
+    /// **The prompt chunks of one call**, one a seat: to their end, or under a `budget` until a layer's end near it, which
+    /// answers `true` with nothing committed, and the same call goes on from there. Another call gives the stopped one up.
+    /// At the end [`Self::logits`]`(j)` and [`Self::greedy_picks`] answer the last row of the `j`-th chunk of `deciding`.
+    ///
+    /// # Errors
+    /// An engine that packs no prompts, or as [`Self::step`].
+    fn step_prompts(
+        &mut self,
+        _runs: &[crate::engine::MixedRun<'_>],
+        _deciding: &[usize],
+        _budget: Option<std::time::Duration>,
+    ) -> Result<bool, EngineError> {
+        Err("this engine packs no prompt chunks".into())
+    }
     /// Whether the engine can run runs of different lengths in one pass ([`Self::step_runs`]): a hybrid engine with
     /// no drafter attached (a drafter follows `step`'s rows only).
     fn mixed_pass(&self) -> bool {
@@ -6658,6 +6681,10 @@ mod tests {
         image_rows: Vec<usize>,
         /// An engine that folds runs of any length in one pass (the hybrid engine without a drafter).
         mixed: bool,
+        /// How many times an engine that packs the prompt chunks of a call stops one under a budget, and the call that
+        /// stands stopped, each chunk's seat, first position and rows, with the stops it has left.
+        prompt_stops: Option<usize>,
+        stopped: Option<(Vec<[usize; 3]>, usize)>,
         /// The engine runs no staged pass, by this sentence (Gemma 4's program).
         staged_refused: Option<&'static str>,
         /// A snapshot record the card refuses (`Some(true)`), one the engine keeps none of (`Some(false)`); `None` the default.
@@ -7198,6 +7225,14 @@ mod tests {
             }
             self.hold_under_budget(p, cap)
         }
+    }
+
+    /// Each run's seat, first position and rows.
+    fn places(runs: &[crate::engine::MixedRun<'_>]) -> Vec<[usize; 3]> {
+        let place = |run: &crate::engine::MixedRun<'_>| {
+            [run.slot as usize, run.first as usize, run.tokens.len()]
+        };
+        runs.iter().map(place).collect()
     }
 
     /// The fake's pass scratch ([`FakeEngine::scratch`]).
@@ -8233,6 +8268,50 @@ mod tests {
 
         fn mixed_pass(&self) -> bool {
             self.mixed
+        }
+
+        fn packs_prompts(&self) -> bool {
+            self.prompt_stops.is_some()
+        }
+
+        fn resumes_prompts(
+            &self,
+            runs: &[crate::engine::MixedRun<'_>],
+            _deciding: &[usize],
+        ) -> bool {
+            let same = |(call, _): &(Vec<[usize; 3]>, usize)| *call == places(runs);
+            self.stopped.as_ref().is_some_and(same)
+        }
+
+        fn drop_prompt_cut(&mut self, slot: usize) {
+            self.stopped
+                .take_if(|(call, _)| call.iter().any(|[seat, ..]| *seat == slot));
+        }
+
+        fn step_prompts(
+            &mut self,
+            runs: &[crate::engine::MixedRun<'_>],
+            deciding: &[usize],
+            budget: Option<std::time::Duration>,
+        ) -> Result<bool, EngineError> {
+            let goes_on = self.resumes_prompts(runs, deciding);
+            let left = self
+                .stopped
+                .take()
+                .filter(|_| goes_on)
+                .map(|(_, left)| left);
+            let left = left.or(self.prompt_stops).unwrap_or(0);
+            if budget.is_some() && left > 0 {
+                self.stopped = Some((places(runs), left - 1));
+                return Ok(true);
+            }
+            let ends = runs.iter().scan(0, |end, run| {
+                *end += run.tokens.len() as u32;
+                Some(*end - 1)
+            });
+            let ends: Vec<_> = ends.collect();
+            let heads: Vec<_> = deciding.iter().map(|&run| ends[run]).collect();
+            self.step_runs(runs, &heads).map(|()| false)
         }
 
         fn step_runs(
@@ -13854,6 +13933,72 @@ mod tests {
             together.prefill_rows(&fault, &mut views),
             Err(NvidiaRefusal::PrefillRowsPartial(_))
         ));
+    }
+
+    /// **An engine that packs the prompt chunks of a call takes them whole and stops the call under its budget** (ABI 82):
+    /// a stop moves no seat, and the same call goes on without its seats prepared again, to the rows of the lone words. A
+    /// call beside a decode row, and one without a budget, never stop, and a seat's own word gives the stopped call up.
+    #[test]
+    fn a_packed_prompt_call_stops_and_goes_on_to_the_lone_words_rows() {
+        let mut together = served(5, 20, 16);
+        together.engine.prompt_stops = Some(2);
+        let mut alone = served(5, 20, 16);
+        for served in [&mut together, &mut alone] {
+            let chunk = chunk_of(1, true, 0, 4, 2);
+            served
+                .prefill(chunk.slot, chunk.first, &chunk.tokens, served.row_bytes())
+                .expect("a prefix");
+        }
+        let chunks = [
+            chunk_of(0, true, 0, 6, 1),
+            chunk_of(1, true, 4, 3, 5),
+            chunk_of(2, false, 0, 9, 3),
+        ];
+        let calls = together.engine.calls.len();
+        let mut rows = vec![vec![0.0f32; VOCABULARY]; 2];
+        let stopped = Err(NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT));
+        let ask = |served: &mut ServedModel<FakeEngine>, rows: &mut [Vec<f32>], cut_ms| {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            served.prefill_rows_cut(&chunks, &mut views, cut_ms)
+        };
+        let held =
+            |served: &ServedModel<FakeEngine>| [0, 1, 2].map(|seat| served.seats().held(seat));
+        // given up by a word of one of its seats, it starts again
+        assert_eq!(ask(&mut together, &mut rows, 24), stopped);
+        together.drop_prompt_cut(2);
+        assert!(together.engine.stopped.is_none());
+        for _ in 0..2 {
+            assert_eq!(ask(&mut together, &mut rows, 24), stopped);
+            assert_eq!(held(&together), [0, 4, 0]);
+        }
+        let prepared = together.engine.resets.borrow().len();
+        assert_eq!(ask(&mut together, &mut rows, 24), Ok(2));
+        assert_eq!(
+            together.engine.resets.borrow().len(),
+            prepared,
+            "prepared once"
+        );
+        assert_eq!(together.engine.calls[calls..], [(18, 0)], "one pass");
+        assert_eq!(held(&together), [6, 7, 9]);
+        let mut lone = Vec::new();
+        for chunk in &chunks {
+            let row = alone
+                .prefill(chunk.slot, chunk.first, &chunk.tokens, alone.row_bytes())
+                .expect("a lone chunk");
+            lone.extend(chunk.decides.then_some(row));
+        }
+        assert_eq!(rows, lone);
+        // without a budget nothing stops
+        let more = [chunk_of(0, true, 6, 2, 1), chunk_of(2, true, 9, 1, 4)];
+        let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+        assert_eq!(together.prefill_rows(&more, &mut views), Ok(2));
+        // a decode row's class is its own word's
+        let mut row = chunk_of(0, true, 8, 1, 1);
+        row.decode_row = true;
+        let mixed = [row, chunk_of(2, true, 10, 1, 4)];
+        let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+        assert_eq!(together.prefill_rows_cut(&mixed, &mut views, 24), Ok(2));
+        assert!(together.engine.stopped.is_none());
     }
 
     /// **Chunks of different lengths on an engine that folds runs in place run as one pass; each deciding chunk's row

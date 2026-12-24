@@ -412,8 +412,8 @@ pub(crate) enum NvidiaResidentEngine {
     /// **VoxCPM2** (`voxcpm2`, ADR-0071): a seated speech model spoken a patch a step through group 51; its seats' keys and
     /// values are blocks of the pool, its stream state a record of `P`.
     VoxCpm2(Box<crate::voxcpm2::VoxEngine>),
-    /// **NemoChonk Nano** (`nemochonk-nano`, schedule class 7): one seat whose cache and state it holds whole, on one
-    /// card or a span by layers.
+    /// **NemoChonk Nano** (`nemochonk-nano`, schedule class 7): seats under the one byte budget on one card, or whole over a
+    /// span by layers.
     Nano(Box<crate::plugin::nano::CudaNanoEngine>),
     /// The gated-residual routed engine (`qwen4-exp` version 3 in llama.cpp's form, a `qwen4exp` GGUF): one card.
     Stream(Box<crate::stream::NvidiaStreamEngine>),
@@ -2535,10 +2535,31 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn packs_prompts(&self) -> bool {
+        matches!(self, Self::Nano(engine) if engine.packs_prompts())
+    }
+
+    fn resumes_prompts(&self, runs: &[crate::engine::MixedRun<'_>], deciding: &[usize]) -> bool {
+        matches!(self, Self::Nano(engine) if engine.resumes_prompts(runs, deciding))
+    }
+
+    fn step_prompts(
+        &mut self,
+        runs: &[crate::engine::MixedRun<'_>],
+        deciding: &[usize],
+        budget: Option<std::time::Duration>,
+    ) -> Result<bool, EngineError> {
+        match self {
+            Self::Nano(engine) => engine.step_prompts(runs, deciding, budget),
+            _ => Err("this engine packs no prompt chunks".into()),
+        }
+    }
+
     fn drop_prompt_cut(&mut self, slot: usize) {
         match self {
             Self::Dense(engine) => engine.drop_prompt_cut(slot),
             Self::DenseGroup(group) => group.engine.drop_prompt_cut(slot),
+            Self::Nano(engine) => engine.drop_prompt_cut(slot),
             _ => {}
         }
     }
@@ -4072,6 +4093,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => {
                 StepEngine::state_records_still_wanted(&engine.engine, promised)
             }
+            Self::Nano(engine) => StepEngine::state_records_still_wanted(&**engine, promised),
             _ => (self
                 .state_pages_missing(promised)
                 .saturating_sub(self.state_pages_spare()) as u64)
@@ -4141,6 +4163,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::pool_device(&mut **engine, in_flight),
             Self::StreamSpan(engine) => StepEngine::pool_device(&mut **engine, in_flight),
             Self::StreamGroup(engine) => StepEngine::pool_device(&mut engine.engine, in_flight),
+            Self::Nano(engine) => StepEngine::pool_device(&mut **engine, in_flight),
             _ => crate::plugin::serving::ServedPoolDevice::None,
         }
     }
@@ -4197,6 +4220,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::pool_extents(&**engine),
             Self::StreamSpan(engine) => StepEngine::pool_extents(&**engine),
             Self::StreamGroup(engine) => StepEngine::pool_extents(&engine.engine),
+            Self::Nano(engine) => StepEngine::pool_extents(&**engine),
             _ => None,
         }
     }
@@ -4361,6 +4385,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::join_device_ledger(&mut **engine, p),
             Self::StreamSpan(engine) => StepEngine::join_device_ledger(&mut **engine, p),
             Self::StreamGroup(engine) => StepEngine::join_device_ledger(&mut engine.engine, p),
+            Self::Nano(engine) => StepEngine::join_device_ledger(&mut **engine, p),
             Self::Dense(engine) => {
                 let granule = engine.growable_granule_bytes();
                 if granule == 0 {

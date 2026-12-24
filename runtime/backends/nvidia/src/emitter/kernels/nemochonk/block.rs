@@ -50,6 +50,46 @@ const VALUES_AT: u32 = 4 * 512;
 const RATES_AT: u32 = VALUES_AT + 16 * 32;
 const HELD: u32 = RATES_AT + 16;
 
+/// Bytes of one run in the table of a pass: where the record of its seat starts, the run's first row in the pass and its
+/// rows.
+pub const RUN: usize = 16;
+/// Most runs of a pass, which are its rows where every row has a seat of its own.
+pub const MOST_RUNS: usize = 32;
+
+/// One entry of the table that [`nano_recurrence_rows`] and [`nano_history_rows`] read.
+#[must_use]
+pub fn nano_run(record: u64, [first, rows]: [u32; 2]) -> [u8; RUN] {
+    let mut entry = [0; RUN];
+    entry[..8].copy_from_slice(&record.to_le_bytes());
+    entry[8..12].copy_from_slice(&first.to_le_bytes());
+    entry[12..].copy_from_slice(&rows.to_le_bytes());
+    entry
+}
+
+/// The block's run, by its first row in the pass and its rows, and where each named parameter lies in the record of the
+/// run's seat.
+fn run_of<const N: usize>(
+    k: &mut KernelBuilder,
+    places: [&str; N],
+) -> Result<([Reg; 2], [Reg; N]), EmitError> {
+    let runs = k.ld_param("runs")?;
+    let index = k.reg(RegClass::B32);
+    k.line(format!("mov.u32 {index}, %ctaid.y;"));
+    k.line(format!("mad.wide.u32 {runs}, {index}, {RUN}, {runs};"));
+    let [first, rows] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let record = k.reg(RegClass::B64);
+    k.line(format!("ld.global.u64 {record}, [{runs}];"));
+    k.line(format!("ld.global.u32 {first}, [{runs}+8];"));
+    k.line(format!("ld.global.u32 {rows}, [{runs}+12];"));
+    let mut found = [record; N];
+    for (found, name) in found.iter_mut().zip(places) {
+        let place = k.ld_param(name)?;
+        k.line(format!("add.u64 {place}, {place}, {record};"));
+        *found = place;
+    }
+    Ok(([first, rows], found))
+}
+
 fn launch(tokens: usize, grid: [u32; 2]) -> Option<LaunchConfig> {
     (1..=MOST_TOKENS).contains(&tokens).then_some(LaunchConfig {
         grid: [grid[0], grid[1], 1],
@@ -58,20 +98,27 @@ fn launch(tokens: usize, grid: [u32; 2]) -> Option<LaunchConfig> {
     })
 }
 
-/// Exact byte views of the projection planes, filters, layer history, rates, the layer's state and the results, in
+/// Exact byte views of the projection planes, the filters, the table of the pass's runs, the rates and the results, in
 /// binding order.
-pub fn nano_recurrence_rows_grid(tokens: usize, bytes: [usize; 6]) -> Option<LaunchConfig> {
-    let mut shape = launch(tokens, [2 * HEADS, 1])?;
+pub fn nano_recurrence_rows_grid(tokens: usize, bytes: [usize; 5]) -> Option<LaunchConfig> {
+    let runs = bytes[2] / RUN;
+    let mut shape = launch(tokens, [2 * HEADS, table_rows(tokens, runs)?])?;
     shape.block[1] = STEP_WARPS + PLANE_WARPS;
     let needs = [
         67584 * tokens,
         270336,
-        202752,
+        RUN * runs,
         384 * tokens,
-        786432,
         6144 * tokens,
     ];
     (bytes == needs).then_some(shape)
+}
+
+/// The rows of a table that a pass of `tokens` may have.
+fn table_rows(tokens: usize, runs: usize) -> Option<u32> {
+    (1..=MOST_RUNS.min(tokens))
+        .contains(&runs)
+        .then_some(runs as u32)
 }
 
 /// Tokens before a token that its convolution reads.
@@ -79,13 +126,14 @@ const LAGS: usize = 3;
 /// Columns of a normalized plane that a lane of a mixing warp holds. Its fifth column is a value's.
 const STEPS: usize = 4;
 
-/// Mix the consecutive GDP tokens of a block and take them into the state of the 24 heads. Bind the FP32 planes Q
-/// [tokens,3072], K [tokens,9216] and V [tokens,4608] back to back, weights [16896,4] oldest first, the layer's
-/// history [3,16896] newest first, rates [tokens,96], mutable state [24,64,128] and results [tokens,24,64], then the
-/// token count. The state and the results must not overlap the other views, and the state starts at a multiple of 16
-/// bytes. The history stays as it is: [`nano_history_rows`] moves it on once this launch is queued.
+/// Mix the GDP tokens of a pass and take them into the states of the 24 heads. Bind the FP32 planes Q [tokens,3072],
+/// K [tokens,9216] and V [tokens,4608] back to back, weights [16896,4] oldest first, the pass's runs ([`nano_run`]),
+/// rates [tokens,96] and results [tokens,24,64], then the token count and where the layer's mutable state [24,64,128] and
+/// its history [3,16896], newest first, lie in the record of a seat. A run is consecutive tokens of one seat, and one of
+/// no rows does nothing. The states and the results must not overlap the other views, and a state starts at a multiple of
+/// 16 bytes. The histories stay as they are: [`nano_history_rows`] moves them on once this launch is queued.
 ///
-/// A block owns 32 state rows of one head. Four of its warps mix a tile of tokens into shared memory while the other
+/// A block belongs to one run. It owns 32 state rows of one head. Four of its warps mix a tile of tokens into shared memory while the other
 /// four take the tile before it into the state, so neither the mixed rows nor the wait for the planes cost the state
 /// rule a turn. Each side has a tile of its own, and they change places at one barrier.
 /// # Errors
@@ -94,14 +142,17 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_recurrence_rows")?;
     k.exact_block([32, STEP_WARPS + PLANE_WARPS, 1])?;
     k.shared(2 * TILE * HELD, 0);
-    for name in ["planes", "weights", "history", "rates", "state", "out"] {
+    for name in ["planes", "weights", "runs", "rates", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("tokens", ArgKind::U32)?;
-    let [x, w, h, r, s, y] =
-        ["planes", "weights", "history", "rates", "state", "out"].map(|name| k.ld_param(name));
-    let [x, w, h, r, s, y] = [x?, w?, h?, r?, s?, y?];
-    let n = k.ld_param("tokens")?;
+    for name in ["state", "history"] {
+        k.param(name, ArgKind::U64)?;
+    }
+    let [x, w, r, y] = ["planes", "weights", "rates", "out"].map(|name| k.ld_param(name));
+    let [x, w, r, y] = [x?, w?, r?, y?];
+    let all = k.ld_param("tokens")?;
+    let ([before, n], [s, h]) = run_of(&mut k, ["state", "history"])?;
     let [lane, warp, block, head, half] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [tiles, tile, base] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [test, steps] = std::array::from_fn(|_| k.reg(RegClass::Pred));
@@ -116,6 +167,8 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("div.u32 {tiles}, {tiles}, {TILE};"));
     k.line(format!("mov.u32 {tile}, 0;"));
     k.line(format!("mov.u32 {base}, smem;"));
+    k.line(format!("mad.wide.u32 {r}, {before}, 384, {r};"));
+    k.line(format!("mad.wide.u32 {y}, {before}, {}, {y};", HEADS * 256));
     k.line(format!("setp.lt.u32 {steps}, {warp}, {STEP_WARPS};"));
     k.line(format!("@{steps} bra step_state;"));
     k.line(format!("sub.u32 {warp}, {warp}, {STEP_WARPS};"));
@@ -128,6 +181,8 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
         tile,
         base,
         tokens: n,
+        before,
+        all,
     };
     mix_tiles(&mut k, &place, [x, w, h, r])?;
     k.label("step_state")?;
@@ -136,7 +191,8 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
 }
 
 /// Where a thread of [`nano_recurrence_rows`] stands: its lane, its warp among those of its side, the head and the
-/// half of its rows, the block's tiles, the next of them, the shared memory and the token count.
+/// half of its rows, the block's tiles, the next of them, the shared memory, the tokens of its run, those of the pass
+/// before them and those of the whole pass.
 struct Place {
     lane: Reg,
     warp: Reg,
@@ -146,6 +202,8 @@ struct Place {
     tile: Reg,
     base: Reg,
     tokens: Reg,
+    before: Reg,
+    all: Reg,
 }
 
 /// Between these a mixed value and its norm divide with quotients and remainders that binary32 holds: the smallest
@@ -263,12 +321,18 @@ fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Resul
         k.line(format!("mad.wide.u32 {to}, {index}, {bytes}, {from};"));
         to
     };
-    // The plane of a column starts behind `tokens` rows of the columns before the plane.
-    let plane = |k: &mut KernelBuilder, column: Reg, start: Reg| {
+    // The plane of a column starts behind the whole pass's rows of the columns before the plane, and the run's first row
+    // `pitch` bytes behind that for each row before it.
+    let plane = |k: &mut KernelBuilder, column: Reg, start: Reg, pitch: &str| {
         let place = k.reg(RegClass::B32);
         k.line(format!("sub.u32 {place}, {column}, {start};"));
-        k.line(format!("mad.lo.u32 {place}, {start}, {n}, {place};"));
-        wide(k, place, 4, x)
+        k.line(format!("mad.lo.u32 {place}, {start}, {}, {place};", at.all));
+        let from = wide(k, place, 4, x);
+        k.line(format!(
+            "mad.wide.u32 {from}, {}, {pitch}, {from};",
+            at.before
+        ));
+        from
     };
     k.line(format!(
         "mad.lo.u32 {column}, {warp}, {}, {lane};",
@@ -283,7 +347,7 @@ fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Resul
         4 * PLANES[0],
         4 * PLANES[1]
     ));
-    let normal = plane(k, column, start);
+    let normal = plane(k, column, start, &pitch.to_string());
     let [normal_taps, normal_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
     // The warp without a value of its own mixes the one before it again and stores nothing of it.
     k.line(format!("setp.lt.u32 {valued}, {warp}, 3;"));
@@ -299,7 +363,7 @@ fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Resul
         PLANES[0] + PLANES[1]
     ));
     k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
-    let value = plane(k, column, start);
+    let value = plane(k, column, start, &(4 * PLANES[2]).to_string());
     let [value_taps, value_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
 
     let four = |k: &mut KernelBuilder| -> [Reg; STEPS + 1] {
@@ -734,26 +798,32 @@ fn step_tiles(k: &mut KernelBuilder, at: &Place, [s, y]: [Reg; 2]) -> Result<(),
     Ok(())
 }
 
-/// Exact byte views of the projection planes and the layer history.
+/// Exact byte views of the projection planes and the table of the pass's runs.
 pub fn nano_history_rows_grid(tokens: usize, bytes: [usize; 2]) -> Option<LaunchConfig> {
-    let shape = launch(tokens, [COLUMNS / 128, 1])?;
-    (bytes == [67584 * tokens, 202752]).then_some(shape)
+    let runs = bytes[1] / RUN;
+    let shape = launch(tokens, [COLUMNS / 128, table_rows(tokens, runs)?])?;
+    (bytes == [67584 * tokens, RUN * runs]).then_some(shape)
 }
 
-/// Leave the last three rows of a block as the history of its layer, newest first. Bind the planes and the history of
-/// [`nano_recurrence_rows`], then the token count, and launch it behind that program.
+/// Leave the last three rows of every run as the history of the layer in its seat, newest first. Bind the planes and the
+/// runs of [`nano_recurrence_rows`], then the token count and where the layer's history lies in the record of a seat, and
+/// launch it behind that program.
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_history_rows(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_history_rows")?;
     k.exact_block([32, 1, 1])?;
-    for name in ["planes", "history"] {
+    for name in ["planes", "runs"] {
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("tokens", ArgKind::U32)?;
+    k.param("history", ArgKind::U64)?;
     let x = k.ld_param("planes")?;
-    let h = k.ld_param("history")?;
-    let n = k.ld_param("tokens")?;
+    let all = k.ld_param("tokens")?;
+    let ([before, n], [h]) = run_of(&mut k, ["history"])?;
+    let idle = k.reg(RegClass::Pred);
+    k.line(format!("setp.eq.u32 {idle}, {n}, 0;"));
+    k.line(format!("@{idle} ret;"));
     let [group, index, start, pitch, at, token] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let inside = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {group}, %ctaid.x;"));
@@ -771,8 +841,9 @@ pub fn nano_history_rows(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("@{inside} mov.u32 {pitch}, {};", 4 * columns));
     }
     k.line(format!("sub.u32 {at}, {index}, {start};"));
-    k.line(format!("mad.lo.u32 {at}, {start}, {n}, {at};"));
+    k.line(format!("mad.lo.u32 {at}, {start}, {all}, {at};"));
     k.line(format!("mad.wide.u32 {x}, {at}, 4, {x};"));
+    k.line(format!("mad.wide.u32 {x}, {before}, {pitch}, {x};"));
     k.line(format!("mad.wide.u32 {h}, {index}, 4, {h};"));
     // A block of one or two tokens keeps some old planes, so every read comes before the first store.
     let rows: [[Reg; 4]; LAGS] = std::array::from_fn(|i| {

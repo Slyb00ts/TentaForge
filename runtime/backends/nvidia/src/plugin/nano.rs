@@ -1,28 +1,44 @@
 // =============================================================================
 // File: plugin/nano.rs
-// Description: NemoChonk Nano behind the plugin: what a load of it may ask for, what it holds on its card and in host memory, the upload its chunks land in, and the seat the serving words step.
+// Description: NemoChonk Nano behind the plugin: what a load of it may ask for, what it holds on its card and in host memory, the upload its chunks land in, and the seats the serving words step.
 // Example: load.nano.put(&session, &cards, room, (COMPONENT_WEIGHTS, offset, bytes, &hash))?;
 // =============================================================================
 
-//! One seat over [`NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
-//! several (ADR-0049 amendment of 2026-12-23 on Nano's span). Its key/value
-//! cache is FP8 E4M3 alone and the plan has to require it. The seat's cache and its recurrent state are allocated whole at
-//! the seal, inside the workspace's byte budget; nothing of them is mapped later. A seat is not rewound, copied, parked,
-//! verified or given images, and every such word is refused by name.
+//! The seats of [`NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
+//! several (ADR-0049 amendment of 2026-12-23 on Nano's span). The key/value cache is FP8 E4M3 alone and the plan has to
+//! require it. A seat is not rewound, copied, parked, verified or given images, and every such word is refused by name.
+//!
+//! **Memory.** On one card under the byte budget the cache and the records of recurrent state take memory as the seats grow:
+//! the shared pool manager maps the cache's extents ([`PoolEngine`]) and a seat takes its record when it is acquired. A pool
+//! cut any other way, a span's among them, is whole from the seal on. The records that prompts which may stop walk are part of
+//! the working set on every road, so no such prompt can lack one.
 //!
 //! The upload authenticates every chunk against the manifest itself, so a chunk is hashed once.
 
-use crate::driver::{CLASS_GRANULE, Card};
-use crate::engine::{
-    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, EngineShape, SpeculativeRun, StepRow,
+use crate::driver::{
+    CLASS_GRANULE, Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, Stream, StreamKind,
 };
-use crate::nano_arena::{NanoSeatPlan, NanoSpan, NanoTargetUpload};
+use crate::engine::pages::PageTake;
+use crate::engine::pool_device::{NvidiaPoolDevice, PoolEngine, StoreSpots, pool_extents_for};
+use crate::engine::transfer::TransferJobs;
+use crate::engine::{
+    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, EngineShape, MixedRun, NO_STATE_PAGE,
+    NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
+};
+use crate::nano_arena::{
+    NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanToken,
+};
+use crate::nano_seats::{self, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
 use crate::plugin::placement;
-use crate::plugin::serving::{StepEngine, WidePass};
+use crate::plugin::serving::{ServedPoolDevice, StepEngine, WidePass, engine_failed};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
+use tenta_cache::capacity::UNMAPPED;
+use tenta_cache::device_ledger::Account;
+use tenta_cache::one_budget::PoolMode;
 use tenta_core_types::ContentHash;
 use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
@@ -30,16 +46,16 @@ use tenta_device::plugin::repr::{
     SamplingParamsRepr, WorkspacePolicyRepr as Policy, precision_role as role,
 };
 use tenta_execution_artifact::{DFlashEncoding, DFlashShape, ExecutionManifest};
-use tenta_pool_runtime::{SeatRecords, WorkingParts};
-use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, stage_backing};
+use tenta_pool_runtime::{InFlight, SeatRecords, WorkingParts};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
-/// Planes of the seat's cache on a card, each allocated in whole granules: keys, values and index rows.
-const CACHE_PLANES: u64 = 3;
 
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
+
+/// The records that prompts which may stop walk: the seats of the host's packed call that is cut by its layers.
+const COPIES: usize = 4;
 
 /// Whether a placement word names the model.
 pub(crate) fn is_nano(shape: &ModelShapeRepr) -> bool {
@@ -96,11 +112,11 @@ pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> 
     })
 }
 
-/// Refuses more seats, or a longer or an empty window, than the engine serves.
+/// Refuses more seats than a decode round has rows, or a longer or an empty window than the model's.
 fn admit_window(seats: u64, positions: u64) -> NvidiaResult<()> {
-    if seats != 1 {
+    if !(1..=ROUND_ROWS as u64).contains(&seats) {
         return Err(unanswered(&format!(
-            "a workspace of {seats} seats, and this engine has one"
+            "a workspace of {seats} seats, and this engine steps 1 to {ROUND_ROWS} at once"
         )));
     }
     let most = tenta_core_types::ModelShape::nemochonk_nano().context as u64;
@@ -115,32 +131,24 @@ fn admit_window(seats: u64, positions: u64) -> NvidiaResult<()> {
 /// Every layer of the model.
 const LAYERS: Range<usize> = 0..tenta_core_types::ModelShape::nemochonk_nano().layers;
 
-/// The bytes of the seat's cache of `positions` on the card of `layers`, its planes in whole `granule`s.
-fn cache_bytes(layers: &Range<usize>, positions: usize, granule: u64) -> NvidiaResult<[u64; 3]> {
-    let pair = cache_pair();
-    let planes = stage_backing(positions, layers, granule, (&pair, &pair)).map_err(refused)?;
-    Ok([planes.keys, planes.values, planes.index])
-}
-
 /// The one cache the model has, as a plan asks for it.
 fn cache_pair() -> [Role; 2] {
     [role::KV_CACHE_KEY, role::KV_CACHE_VALUE]
         .map(|id| Role::request(id, Role::REQUIRED, PLAN_FP8_E4M3, [0; 4]))
 }
 
-/// The recurrent state of the seat on the card of `layers`, in whole granules: a record of the byte budget where there is one.
+/// The recurrent state of a seat on the card of `layers`: a record of the byte budget where there is one.
 fn state_bytes(layers: &Range<usize>) -> NvidiaResult<u64> {
-    let layouts = NanoGdpLayout::for_ranks(1).map_err(refused)?;
-    let [layout] = &layouts[..] else {
-        return Err(unanswered("one card with no recurrent state"));
-    };
-    Ok(layout
-        .stage(layers)
-        .map_err(refused)?
-        .lengths()
-        .into_iter()
-        .map(|bytes| (bytes as u64).next_multiple_of(CLASS_GRANULE))
-        .sum())
+    let bytes = nano_seats::record_bytes(layers).map_err(|error| unanswered(&error.0))?;
+    Ok(bytes as u64)
+}
+
+/// What the maps of a pool that grows may hold past its blocks and records: a granule each for the cache and the records.
+const FIXED_SLACK: u64 = 2 * CLASS_GRANULE;
+
+/// The bytes of a pool block over the sparse layers among `layers`.
+fn block_bytes(layers: &Range<usize>) -> u64 {
+    nano_seats::block_bytes(layers) as u64
 }
 
 /// The records of the byte budget a seat takes beside its blocks. It takes no verify lane.
@@ -161,25 +169,22 @@ pub(crate) fn kv_block_bytes(key: u32, value: u32) -> NvidiaResult<KvBlockBytesR
         ));
     }
     let layers = tenta_core_types::ModelShape::nemochonk_nano().attention_layers() as u64;
-    let [keys, values, index] = cache_bytes(&LAYERS, BLOCK, 1)?;
+    // The keys of 256 bytes a position lie beside the values of as many and the index rows of half.
+    let block = block_bytes(&LAYERS);
+    let values = block / 5 * 2;
     Ok(KvBlockBytesRepr {
         struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
         key_encoding: key,
         value_encoding: value,
         block_positions: BLOCK as u64,
         cache_layers: layers,
-        key_bytes_per_block: (keys + index) / layers,
+        key_bytes_per_block: (block - values) / layers,
         value_bytes_per_block: values / layers,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
         // A budget cut to the cache's reach would leave the recurrent state no room.
         most_pool_bytes: 0,
     })
-}
-
-/// The bytes of a pool block over every sparse layer.
-fn block_bytes() -> NvidiaResult<u64> {
-    Ok(cache_bytes(&LAYERS, BLOCK, 1)?.iter().sum())
 }
 
 /// What the engine computes of each entry of `plan`.
@@ -266,26 +271,27 @@ fn codes_a_prompt(entry: &Role) -> bool {
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
 }
 
-/// The cache entries of a plan and of its answers, which is what the engine's own planes are cut by.
-fn cache_entries(plan: &[Role]) -> Vec<Role> {
-    let pair = |entry: &&Role| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE);
-    plan.iter().filter(pair).copied().collect()
-}
-
-/// The seat that a plan and its answers ask for, over stages that end at `ends` where it is a span.
-fn seat_plan(
-    capacity: usize,
-    (plan, answers): (&[Role], &[Role]),
-    ends: Option<&[usize]>,
-) -> NanoSeatPlan {
+/// The seats that the answers to a plan ask for, over stages that end at `ends` where it is a span.
+fn seat_plan(places: NanoSeatPlaces, answers: &[Role], ends: Option<&[usize]>) -> NanoSeatPlan {
     NanoSeatPlan {
         ends: ends.map(<[usize]>::to_vec),
-        capacity,
-        verification: false,
+        places,
         coded_prompt: answers.iter().any(codes_a_prompt),
-        requested: cache_entries(plan),
-        effective: cache_entries(answers),
     }
+}
+
+/// The seats of a question about the working set. The pool is not its part, so a window a seat stands for it.
+fn asked_places(query: &placement::NvidiaCardQuery, grows: bool) -> NvidiaResult<NanoSeatPlaces> {
+    admit_window(query.seats, query.positions)?;
+    let whole = |value: u64| usize::try_from(value).map_err(refused);
+    let (seats, window) = (whole(query.seats)?, whole(query.positions)?.div_ceil(BLOCK));
+    Ok(NanoSeatPlaces {
+        seats,
+        window,
+        blocks: seats * window,
+        copies: COPIES,
+        grows,
+    })
 }
 
 /// The layers of each stage that ends at one of `ends`, or of the one card.
@@ -295,12 +301,13 @@ fn stage_layers(ends: Option<&[usize]>) -> Vec<Range<usize>> {
     starts.zip(ends).map(|(start, &end)| start..end).collect()
 }
 
-/// **The limits of a workspace of the model**: one seat whose blocks are its window, what the byte budget holds of it
-/// beside the recurrent state, or the positions that the host cut a span by layers to.
+/// **The limits of a workspace of the model**: its seats, and a pool of every seat's window, of the positions that the host
+/// cut a span by layers to, or of what the byte budget could hold beside one seat's recurrent state and the block table can
+/// name. The budget's own account holds the blocks to what the seats leave of it.
 ///
 /// # Errors
-/// More than one seat, a window the model does not have, a cache in host memory, a pool cut any other way, or a budget with
-/// room for no block.
+/// More seats than a round has rows, a window the model does not have, a cache in host memory, a pool cut any other way, or
+/// a budget with room for no block.
 pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
     admit_window(u64::from(policy.seats), policy.selected_context)?;
     if policy.kv_in_host != 0 {
@@ -310,16 +317,20 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
         return Err(unanswered("a prompt chunk of no rows"));
     }
     let window = policy.selected_context.div_ceil(BLOCK as u64);
+    let every = window * u64::from(policy.seats);
     let blocks = match policy.pool_kind {
-        Policy::POOL_WHOLE => window,
-        Policy::POOL_POSITIONS => (policy.pool_value / BLOCK as u64).min(window),
+        Policy::POOL_WHOLE => every,
+        Policy::POOL_POSITIONS => (policy.pool_value / BLOCK as u64).min(every),
         Policy::POOL_ONE_BUDGET => {
-            let beside = state_bytes(&LAYERS)?.saturating_add(CACHE_PLANES * CLASS_GRANULE);
-            (policy.pool_value.saturating_sub(beside) / block_bytes()?).min(window)
+            let beside = state_bytes(&LAYERS)?.saturating_add(FIXED_SLACK);
+            // a budget can hold more blocks than the block table names, 2,097,152 positions
+            let table = crate::plugin::models::addressable_pool_blocks(0);
+            let held = policy.pool_value.saturating_sub(beside) / block_bytes(&LAYERS);
+            held.min(every).min(table)
         }
         other => {
             return Err(unanswered(&format!(
-                "a pool of kind {other}, and the seat is cut whole, to positions or under the one byte budget"
+                "a pool of kind {other}, and this one is cut whole, to positions or under the one byte budget"
             )));
         }
     };
@@ -329,7 +340,7 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
         ));
     }
     Ok(EngineLimits {
-        seats: 1,
+        seats: usize::try_from(policy.seats).map_err(refused)?,
         pool_blocks: usize::try_from(blocks).map_err(refused)?,
         max_blocks: usize::try_from(window).map_err(refused)?,
         max_rows: usize::try_from(policy.prefill_chunk_tokens).map_err(refused)?,
@@ -339,8 +350,9 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
     })
 }
 
-/// What a target and its seat hold: on a card the weights, the cache, the recurrent state and the pass buffers, and in host
-/// memory the vectors and the attention's lists. The host's part of a whole span stands with its first stage.
+/// What a target and its seats hold from the seal on: on a card the weights, the pass buffers, and the cache and the
+/// recurrent state where they are whole, and in host memory the vectors and the attention's lists. The host's part of a whole
+/// span stands with its first stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NanoHolding {
     pub(crate) weights: u64,
@@ -353,7 +365,7 @@ pub(crate) struct NanoHolding {
 }
 
 impl NanoHolding {
-    /// The price of `manifest` with the seat of `seat` on the cards of its stages, each of which may take its own of `cards`
+    /// The price of `manifest` with the seats of `seat` on the cards of its stages, each of which may take its own of `cards`
     /// bytes, and all of them `host` bytes of host memory. It reads the manifest alone and allocates nothing.
     ///
     /// # Errors
@@ -376,10 +388,21 @@ impl NanoHolding {
         let mut answers = Vec::with_capacity(stages.len());
         for (stage, ((layers, held), weights)) in stages.iter().zip(held).zip(weights).enumerate() {
             let weights = weights.next_multiple_of(CLASS_GRANULE);
-            let cache = cache_bytes(layers, seat.capacity, CLASS_GRANULE)?
-                .iter()
-                .sum();
-            let state = state_bytes(layers)?;
+            let NanoSeatPlaces {
+                seats,
+                blocks,
+                grows,
+                ..
+            } = seat.places;
+            let whole = |count: usize, bytes: u64| {
+                if grows {
+                    0
+                } else {
+                    granules(count * bytes as usize)
+                }
+            };
+            let cache = whole(blocks, block_bytes(layers));
+            let state = whole(seats, state_bytes(layers)?);
             let scratch = held
                 .checked_sub(weights)
                 .and_then(|left| left.checked_sub(cache))
@@ -403,32 +426,29 @@ impl NanoHolding {
     }
 }
 
-/// **What the model opens beside its cache** for one seat of `positions`, by part. Under the byte budget the recurrent state
-/// is the budget's record; under a pool cut whole it is a part here.
+/// **What the model opens beside its cache** for its seats of `positions` each, by part. Under the byte budget the recurrent
+/// states are the budget's records; under a pool cut whole they are a part here.
 ///
 /// # Errors
 /// A question without the manifest, which alone prices the model, or as [`limits`] and [`NanoHolding::of`].
 pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<WorkingParts> {
-    admit_window(query.seats, query.positions)?;
+    let places = asked_places(query, query.mode == PoolMode::OneBudget)?;
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
     let answers = resolve_plan(&beside.plan).map_err(NvidiaRefusal::NotComputed)?;
-    let capacity = usize::try_from(query.positions)
-        .map_err(refused)?
-        .next_multiple_of(BLOCK);
-    let seat = seat_plan(capacity, (&beside.plan, &answers), None);
+    let seat = seat_plan(places, &answers, None);
     let held = NanoHolding::of(&beside.manifest, &seat, (&[u64::MAX], u64::MAX))?;
     let [held] = held[..] else {
         return Err(unanswered("a price of no card"));
     };
     let state = match query.mode {
-        tenta_cache::one_budget::PoolMode::OneBudget => Vec::new(),
-        tenta_cache::one_budget::PoolMode::Seats => vec![held.state],
+        PoolMode::OneBudget => Vec::new(),
+        PoolMode::Seats => vec![held.state],
     };
     Ok(WorkingParts {
         device_weights: one_cards_weights(held.weights, query.card_total),
-        code: code_bytes(query),
+        code: code_bytes(query.compute_capability),
         pass_scratch: vec![held.scratch],
         unattributed: state,
         host_held: held.host,
@@ -447,13 +467,21 @@ fn one_cards_weights(weights: u64, total: Option<u64>) -> u64 {
     }
 }
 
-/// What the driver keeps on a card beside every allocation.
-fn code_bytes(query: &placement::NvidiaCardQuery) -> Vec<u64> {
-    let bytes = crate::plugin::runtime_overhead::runtime_overhead_bytes(query.compute_capability);
+/// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it, and it
+/// comes behind the load, whose check of the ceiling does not see it. On the GB10 prompt passes and decode passes of one row
+/// take nothing, decode passes of 2 to 32 rows 106 MiB, and with prompts written between them it is 118 to 136
+/// (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5). A target that is not measured answers zero.
+const FIRST_PASSES: &[((u32, u32), u64)] = &[((12, 1), 136 << 20)];
+
+/// What the driver keeps on a card of the target beside every allocation.
+fn code_bytes(target: Option<(u32, u32)>) -> Vec<u64> {
+    let first = FIRST_PASSES.iter().find(|row| Some(row.0) == target);
+    let bytes = crate::plugin::runtime_overhead::runtime_overhead_bytes(target)
+        + first.map_or(0, |row| row.1);
     Some(bytes).filter(|bytes| *bytes > 0).into_iter().collect()
 }
 
-/// A card's page tables of the host memory that a stage of the seat registers.
+/// A card's page tables of the host memory that a stage of the seats registers.
 fn tables(seat: &NanoSeatPlan, plan: &[Role], query: &placement::NvidiaCardQuery) -> Vec<u64> {
     let registered = vec![seat.registered_bytes()];
     placement::registration_tables(registered, Some(plan), query.compute_capability)
@@ -485,7 +513,7 @@ fn charged_weights(manifest: &ExecutionManifest, layers: &Range<usize>) -> u64 {
 }
 
 /// **What each stage of a span by layers opens beside its cache**, whose stages end at `ends`. A stage's weights are the
-/// host's figure. What its arena holds past them (the constants, the metadata, the rounding) and its recurrent state stand
+/// host's figure. What its arena holds past them (the constants, the metadata, the rounding) and its recurrent states stand
 /// in no named part.
 ///
 /// # Errors
@@ -494,15 +522,12 @@ pub(crate) fn stage_working_parts(
     query: &placement::NvidiaCardQuery,
     ends: &[usize],
 ) -> NvidiaResult<Vec<WorkingParts>> {
-    admit_window(query.seats, query.positions)?;
+    let places = asked_places(query, false)?;
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
     let answers = resolve_plan(&beside.plan).map_err(NvidiaRefusal::NotComputed)?;
-    let capacity = usize::try_from(query.positions)
-        .map_err(refused)?
-        .next_multiple_of(BLOCK);
-    let seat = seat_plan(capacity, (&beside.plan, &answers), Some(ends));
+    let seat = seat_plan(places, &answers, Some(ends));
     let cards = vec![u64::MAX; ends.len()];
     let held = NanoHolding::of(&beside.manifest, &seat, (&cards, u64::MAX))?;
     let stages = stage_layers(Some(ends));
@@ -517,7 +542,7 @@ pub(crate) fn stage_working_parts(
             };
             let charged = charged_weights(&beside.manifest, layers);
             WorkingParts {
-                code: code_bytes(query),
+                code: code_bytes(query.compute_capability),
                 pass_scratch: vec![held.scratch - inbox],
                 exchange: Some(inbox).filter(|bytes| *bytes > 0).into_iter().collect(),
                 unattributed: vec![held.state, held.weights.saturating_sub(charged)],
@@ -529,7 +554,7 @@ pub(crate) fn stage_working_parts(
         .collect())
 }
 
-/// The ledger of a sealed model against what its card says.
+/// The ledger of what a sealed model holds now against what its card says.
 ///
 /// # Errors
 /// A figure past 64 bits.
@@ -597,8 +622,8 @@ pub(crate) type ComponentChunk<'a> = (u32, u64, &'a [u8], &'a ContentHash);
 /// **A load of the model between its plan and its seal.** Its memory is taken at the first chunk past the metadata.
 #[derive(Default)]
 pub(crate) struct CudaNanoLoad {
-    /// The plan and its answers.
-    plan: Option<(Vec<Role>, Vec<Role>)>,
+    /// The answers to the plan.
+    plan: Option<Vec<Role>>,
     /// The cards of a span by layers, each with the layer that its stage ends at.
     span: Option<Vec<(Arc<Card>, usize)>>,
     upload: Option<(Box<NanoTargetUpload>, Vec<NanoHolding>)>,
@@ -606,8 +631,8 @@ pub(crate) struct CudaNanoLoad {
 
 impl CudaNanoLoad {
     /// Keeps a plan [`resolve_plan`] answered.
-    pub(crate) fn plan(&mut self, plan: &[Role], answers: &[Role]) {
-        self.plan = Some((plan.to_vec(), answers.to_vec()));
+    pub(crate) fn plan(&mut self, answers: &[Role]) {
+        self.plan = Some(answers.to_vec());
     }
 
     /// Whether the load runs as a span.
@@ -626,7 +651,9 @@ impl CudaNanoLoad {
         }
         for layers in stage_layers(Some(&ends)) {
             state_bytes(&layers)?;
-            cache_bytes(&layers, BLOCK, 1)?;
+            if block_bytes(&layers) == 0 {
+                return Err(unanswered("a stage of a span without a sparse layer"));
+            }
         }
         let cards = stages.iter().map(|(card, _)| Arc::clone(card));
         self.span = Some(cards.zip(ends).collect());
@@ -634,7 +661,7 @@ impl CudaNanoLoad {
     }
 
     /// Takes one chunk past the metadata: checked against the manifest, then placed. The first one prices the target and its
-    /// seat in what the card and the host have now, and takes their memory.
+    /// seats in what the card and the host have now, and takes their memory.
     ///
     /// # Errors
     /// No plan, no room, metadata that is not the manifest's, or bytes that are not the file's. The load is over after any.
@@ -663,10 +690,9 @@ impl CudaNanoLoad {
         card: &Arc<Card>,
         limits: &EngineLimits,
     ) -> NvidiaResult<(Box<NanoTargetUpload>, Vec<NanoHolding>)> {
-        let (plan, answers) = self.plan.as_ref().ok_or_else(|| {
+        let answers = self.plan.as_ref().ok_or_else(|| {
             unanswered("a load without the plan that requires its FP8 E4M3 cache")
         })?;
-        let capacity = limits.pool_blocks * BLOCK;
         let manifest = session.manifest();
         let (cards, ends): (Vec<_>, Option<Vec<_>>) = match &self.span {
             Some(stages) => {
@@ -682,7 +708,14 @@ impl CudaNanoLoad {
         let free: Vec<_> = rooms.iter().map(|room| room.card).collect();
         let host = rooms.iter().map(|room| room.host).min();
         let host = host.ok_or_else(|| unanswered("a load on no card"))?;
-        let seat = seat_plan(capacity, (plan, answers), ends.as_deref());
+        let places = NanoSeatPlaces {
+            seats: limits.seats,
+            window: limits.max_blocks.min(limits.pool_blocks),
+            blocks: limits.pool_blocks,
+            copies: COPIES,
+            grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
+        };
+        let seat = seat_plan(places, answers, ends.as_deref());
         let held = NanoHolding::of(manifest, &seat, (&free, host))?;
         for (stage, (held, room)) in held.iter().zip(&rooms).enumerate() {
             eprintln!(
@@ -712,42 +745,111 @@ impl CudaNanoLoad {
         let (upload, held) = self
             .upload
             .ok_or_else(|| NvidiaRefusal::ModelManifest("the load wrote no weights".to_owned()))?;
-        let mut seat = upload
+        let mut span = upload
             .finish(manifest)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
-        seat.suppress(suppressed)
+        span.suppress(suppressed)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
-        Ok(CudaNanoEngine {
-            seat,
-            held,
-            blocks: limits.pool_blocks,
-            block_bytes: block_bytes()?,
-            last: None,
-        })
+        CudaNanoEngine::over(span, held, *limits)
     }
 }
 
-/// **The seat behind the serving words.** The seat pool counts its blocks, and the engine holds them whole.
+/// What the kept scores of the last pass are the scores of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Answered {
+    #[default]
+    Nothing,
+    /// The first rows of a decode round, or the chunks of a prompt call that were asked for their scores.
+    Rows(usize),
+    /// This row, the last of a run.
+    Last(usize),
+}
+
+impl Answered {
+    /// The kept row that holds the scores of row `row`.
+    fn kept(self, row: usize) -> Option<usize> {
+        match self {
+            Self::Rows(rows) if row < rows => Some(row),
+            Self::Last(last) if row == last => Some(0),
+            _ => None,
+        }
+    }
+}
+
+/// The memory of a cache that grows, and the streams that the shared pool manager moves its blocks by.
+struct GrownCache {
+    card: Arc<Card>,
+    maps: Vec<GrowableBuffer>,
+    /// The blocks from the first on that have memory.
+    frontier: usize,
+    /// The compactions' copies. It takes turns with the default stream, which every operator runs on.
+    stream: Stream,
+    transfer: TransferJobs,
+}
+
+/// **The seats behind the serving words.**
 pub(crate) struct CudaNanoEngine {
-    seat: NanoSpan,
-    /// What each stage holds, one on a card alone.
+    // the span goes first: its passes read the memory of the cache
+    span: NanoSpan,
+    /// `None` where the cache is whole.
+    grown: Option<GrownCache>,
+    /// What each stage holds from the seal on, one on a card alone.
     held: Vec<NanoHolding>,
-    blocks: usize,
-    block_bytes: u64,
-    /// The index of the last step's last row, where its scores were asked for. The seat holds them on its last card.
-    last: Option<usize>,
+    limits: EngineLimits,
+    /// The blocks of each seat, as the span was told them.
+    rows: Vec<Vec<u32>>,
+    answered: Answered,
+    /// The greedy picks of the kept rows.
+    picks: Vec<[u32; 4]>,
 }
 
 impl CudaNanoEngine {
+    fn over(
+        mut span: NanoSpan,
+        held: Vec<NanoHolding>,
+        limits: EngineLimits,
+    ) -> NvidiaResult<Self> {
+        let maps = span.memory_mut().take_cache();
+        let grown = match span.card(0).filter(|_| !maps.is_empty()) {
+            Some(card) => Some(GrownCache {
+                card: Arc::clone(card),
+                maps,
+                frontier: 0,
+                stream: card.create_stream(StreamKind::blocking())?,
+                transfer: TransferJobs::new(card, false)?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            span,
+            grown,
+            held,
+            rows: vec![Vec::new(); limits.seats],
+            limits,
+            answered: Answered::Nothing,
+            picks: Vec::new(),
+        })
+    }
+
     /// An engine that stands on no card and holds nothing, for what the serving words ask before a step.
     #[cfg(test)]
     pub(crate) fn on_no_card() -> Self {
         Self {
-            seat: NanoSpan::of_no_stage(NANO_BLOCK_ROWS),
+            span: NanoSpan::of_no_stage(NANO_BLOCK_ROWS),
+            grown: None,
             held: Vec::new(),
-            blocks: 0,
-            block_bytes: 0,
-            last: None,
+            limits: EngineLimits {
+                seats: 1,
+                pool_blocks: 0,
+                max_blocks: 0,
+                max_rows: 0,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: None,
+            },
+            rows: vec![Vec::new()],
+            answered: Answered::Nothing,
+            picks: Vec::new(),
         }
     }
 
@@ -755,77 +857,263 @@ impl CudaNanoEngine {
         &self.held
     }
 
-    /// The recurrent state over every stage.
-    fn state(&self) -> u64 {
-        self.held.iter().map(|held| held.state).sum()
-    }
-
     /// The ledger of a stage against what its card says, and `None` past the last.
     ///
     /// # Errors
     /// A card that reports no memory, or a figure past 64 bits.
     pub(crate) fn stage_ledger(&self, stage: usize) -> NvidiaResult<Option<PlacementLedgerRepr>> {
-        let (Some(held), Some(card)) = (self.held.get(stage), self.seat.card(stage)) else {
+        let (Some(held), Some(card)) = (self.held.get(stage), self.span.card(stage)) else {
             return Ok(None);
         };
+        let mut held = *held;
+        if let Some(grown) = &self.grown {
+            held.cache = mapped_bytes(&grown.maps);
+            held.state = self.span.memory().mapped_bytes();
+        }
         let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
-        ledger(held, (report.device_total, report.device_free)).map(Some)
+        ledger(&held, (report.device_total, report.device_free)).map(Some)
     }
 
-    /// Runs consecutive rows of the seat from where it stands, or from zero over whatever it holds. The rows of a prompt
-    /// take its arithmetic whatever their number, and a row of a step the decode's.
-    fn run(&mut self, rows: &[&StepRow], scores: bool, prompt: bool) -> Result<(), EngineError> {
+    fn grown(&self) -> &GrownCache {
+        match &self.grown {
+            Some(grown) => grown,
+            None => unreachable!("a pool device over a cache that is whole"),
+        }
+    }
+
+    /// Give the seat its record and let it stand at `position`, where its next row goes: where it is, or at zero again.
+    fn stand(&mut self, seat: usize, position: usize) -> Result<(), EngineError> {
+        self.acquire_state(seat)?;
+        let stands = self.span.position(seat);
+        if position == stands {
+            return Ok(());
+        }
+        if position == 0 {
+            return self.span.reset(seat);
+        }
+        Err(EngineError(format!(
+            "a run from position {position} on seat {seat}, which stands at {stands}: its recurrence goes on where it stands \
+             or starts again at zero"
+        )))
+    }
+
+    /// Run a decode round, a row a seat.
+    fn round(&mut self, rows: &[StepRow]) -> Result<(), EngineError> {
+        self.answered = Answered::Nothing;
+        let mut round = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (seat, position) = (row.slot as usize, row.position as usize);
+            self.stand(seat, position)?;
+            round.push(SpanRow {
+                seat,
+                position,
+                token: SpanToken::Id(row.token),
+            });
+        }
+        self.picks = self.span.step(&round)?;
+        self.answered = Answered::Rows(rows.len());
+        Ok(())
+    }
+
+    /// Run consecutive rows of one seat's prompt. They take a prompt's arithmetic whatever their number.
+    fn run(&mut self, rows: &[&StepRow], scores: bool) -> Result<(), EngineError> {
+        self.answered = Answered::Nothing;
         let first = rows.first().ok_or("a step of no rows")?;
         let consecutive = rows
             .iter()
             .zip(first.position..)
-            .all(|(row, position)| (row.slot, row.position) == (0, position));
+            .all(|(row, position)| (row.slot, row.position) == (first.slot, position));
         if !consecutive {
-            return Err("the rows of a step are not one run of the one seat".into());
+            return Err("the rows of a prompt are not one run of one seat".into());
         }
-        let stands = self.seat.position();
-        match first.position as usize {
-            0 if stands != 0 => self.seat.reset()?,
-            at if at != stands => {
-                return Err(EngineError(format!(
-                    "a run from position {at} on a seat that stands at {stands}: its recurrence goes on where it stands or \
-                     starts again at zero"
-                )));
-            }
-            _ => {}
+        let seat = first.slot as usize;
+        self.stand(seat, first.position as usize)?;
+        let tokens: Vec<_> = rows.iter().map(|row| RowToken::Id(row.token)).collect();
+        let chunk = SeatRows {
+            seat,
+            tokens: &tokens,
+        };
+        self.span
+            .prompt(&[chunk], if scores { &[0] } else { &[] }, None)?;
+        self.picks = self.span.prompt_picks()?;
+        if scores {
+            self.answered = Answered::Last(rows.len() - 1);
         }
-        self.last = None;
-        if let ([row], false) = (rows, prompt) {
-            self.seat.step(row.token as usize, scores)?;
-        } else {
-            let tokens: Vec<u32> = rows.iter().map(|row| row.token).collect();
-            self.seat.prompt_block(&tokens, scores)?;
-        }
-        self.last = scores.then_some(rows.len() - 1);
         Ok(())
     }
 
-    fn the_seat(slot: usize) -> Result<(), EngineError> {
-        if slot == 0 {
+    /// Tell the span which blocks the seat has, where they are not the ones it was told. A block that moved ends the prompt
+    /// call that is open over it.
+    fn place(&mut self, seat: usize, row: &[u32]) -> Result<(), EngineError> {
+        let blocks = blocks_of(row);
+        let known = self.rows.get_mut(seat).ok_or("a table row of no seat")?;
+        if blocks == known {
             return Ok(());
         }
-        Err(EngineError(format!("seat {slot}, and this engine has one")))
+        let reach = match &self.grown {
+            Some(grown) => grown.frontier,
+            None => self.limits.pool_blocks,
+        };
+        if blocks.iter().any(|block| *block as usize >= reach) {
+            return Err(POOL_FULL.into());
+        }
+        if !blocks.starts_with(known) {
+            self.span.leave_prompt(seat)?;
+        }
+        self.span.place_seat(seat, blocks)?;
+        blocks.clone_into(known);
+        Ok(())
     }
 }
 
+/// The blocks that a table row names. Every entry behind them repeats the last one, so a long window is not read whole.
+fn blocks_of(row: &[u32]) -> &[u32] {
+    let repeated = row.windows(2).position(|pair| pair[0] == pair[1]);
+    let named = repeated.map_or(row.len(), |last| last + 1);
+    if row.first() == Some(&UNMAPPED) {
+        return &[];
+    }
+    &row[..named]
+}
+
+fn mapped_bytes(maps: &[GrowableBuffer]) -> u64 {
+    maps.iter().map(|map| map.mapped_bytes() as u64).sum()
+}
+
+/// The cache is one arena, whose blocks hold every layer's planes.
+impl PoolEngine for CudaNanoEngine {
+    fn pool_maps(&self) -> &[GrowableBuffer] {
+        self.grown.as_ref().map_or(&[], |grown| &grown.maps)
+    }
+
+    fn pool_maps_mut(&mut self) -> &mut [GrowableBuffer] {
+        self.grown.as_mut().map_or(&mut [], |grown| &mut grown.maps)
+    }
+
+    fn pool_block_size(&self) -> usize {
+        nano_seats::block_bytes(&LAYERS)
+    }
+
+    fn arena_buffers(&self) -> Vec<&DeviceBuffer> {
+        self.span.cache().into_iter().collect()
+    }
+
+    fn card_pool_blocks(&self) -> usize {
+        self.limits.pool_blocks
+    }
+
+    fn pool_frontier(&self) -> usize {
+        self.pool_mapped_blocks()
+    }
+
+    fn set_pool_frontier(&mut self, blocks: usize) {
+        if let Some(grown) = &mut self.grown {
+            grown.frontier = blocks;
+        }
+    }
+
+    fn maps_its_pool(&self) -> bool {
+        self.grown.is_some()
+    }
+
+    fn pool_card(&self) -> &Card {
+        &self.grown().card
+    }
+
+    fn pool_stream(&self) -> &Stream {
+        &self.grown().stream
+    }
+
+    fn transfer_parts(&mut self) -> (&mut TransferJobs, &Stream) {
+        match &mut self.grown {
+            Some(grown) => (&mut grown.transfer, &grown.stream),
+            None => unreachable!("a pool device over a cache that is whole"),
+        }
+    }
+
+    fn row_blocks(&self) -> usize {
+        self.limits.max_blocks
+    }
+
+    fn write_row(&mut self, seat: usize, row: &[u32]) -> Result<(), EngineError> {
+        self.place(seat, row)
+    }
+
+    /// The one arena is no layer's keys or values.
+    fn kv_pools(&self) -> Vec<[&DeviceBuffer; 2]> {
+        Vec::new()
+    }
+
+    fn holds_scratch_block(&self) -> bool {
+        false
+    }
+
+    fn pool_store_spots(&self) -> Option<StoreSpots> {
+        None
+    }
+
+    fn streams_a_store(&self) -> bool {
+        false
+    }
+
+    fn settle_work(&self) -> Result<(), EngineError> {
+        self.span.idle()
+    }
+
+    fn store_chunk(&self, _index: usize) -> Option<&PinnedBuffer> {
+        None
+    }
+
+    fn register_store_extent(&mut self, _index: u32) -> NvidiaResult<bool> {
+        Err(unanswered("a cache in host memory"))
+    }
+}
+
+/// The chunks of a prompt call as the seats take them.
+fn with_chunks<T>(runs: &[MixedRun<'_>], body: impl FnOnce(&[SeatRows<'_>]) -> T) -> T {
+    let ids = |run: &MixedRun<'_>| run.tokens.iter().copied().map(RowToken::Id).collect();
+    let tokens: Vec<Vec<_>> = runs.iter().map(ids).collect();
+    let chunks = runs.iter().zip(&tokens).map(|(run, tokens)| SeatRows {
+        seat: run.slot as usize,
+        tokens,
+    });
+    body(&chunks.collect::<Vec<_>>())
+}
+
 impl StepEngine for CudaNanoEngine {
-    /// The cache is one whole region of the one seat: its rows name nothing the engine reads.
-    fn set_table_row(&mut self, slot: usize, _row: &[u32]) -> Result<(), EngineError> {
-        Self::the_seat(slot)
+    fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
+        self.place(slot, row)
     }
 
     /// The next run from zero clears the state.
     fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
-        Self::the_seat(slot)
+        if slot < self.rows.len() {
+            Ok(())
+        } else {
+            Err("a reset of no seat".into())
+        }
     }
 
-    fn step(&mut self, rows: &[StepRow], _per_seat: usize) -> Result<(), EngineError> {
-        self.run(&rows.iter().collect::<Vec<_>>(), true, rows.len() > 1)
+    /// The seat gives its record back.
+    fn release_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.reset_slot(slot)?;
+        self.rows[slot].clear();
+        self.span.give_back(slot)
+    }
+
+    fn acquire_state(&self, slot: usize) -> Result<(), EngineError> {
+        match self.span.take(slot)? {
+            PageTake::Taken(_) => Ok(()),
+            PageTake::NoPage => Err(NO_STATE_PAGE.into()),
+            PageTake::NoRoom => Err(NO_STATE_PAGE_ROOM.into()),
+        }
+    }
+
+    fn step(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
+        if per_seat > 1 {
+            return self.run(&rows.iter().collect::<Vec<_>>(), true);
+        }
+        self.round(rows)
     }
 
     fn step_prompt(
@@ -834,21 +1122,21 @@ impl StepEngine for CudaNanoEngine {
         _per_seat: usize,
         headless: bool,
     ) -> Result<(), EngineError> {
-        self.run(&rows.iter().collect::<Vec<_>>(), !headless, true)
+        self.run(&rows.iter().collect::<Vec<_>>(), !headless)
     }
 
     fn step_headless(&mut self, rows: &[StepRow], _per_seat: usize) -> Result<(), EngineError> {
-        self.run(&rows.iter().collect::<Vec<_>>(), false, true)
+        self.run(&rows.iter().collect::<Vec<_>>(), false)
     }
 
     /// The rows of a block where they pass the host's chunk. A row's bits do not depend on the block it runs in, so the
     /// pieces of a run need no cut of their own.
     fn wide_pass_rows(&self) -> Option<usize> {
-        let rows = self.seat.block_rows();
+        let rows = self.span.block_rows();
         (rows > placement::NVIDIA_LONGEST_PROMPT_PASS as usize).then_some(rows)
     }
 
-    /// The block's scratch is the seat's from the load on.
+    /// The block's scratch is there from the load on.
     fn runs_wide_runs(&self) -> bool {
         true
     }
@@ -859,10 +1147,10 @@ impl StepEngine for CudaNanoEngine {
         _pieces: &[usize],
         headless: bool,
     ) -> Result<(), EngineError> {
-        self.run(&rows.iter().collect::<Vec<_>>(), !headless, true)
+        self.run(&rows.iter().collect::<Vec<_>>(), !headless)
     }
 
-    /// The rows of every pass as one run, which the seat cuts itself: a span overlaps its passes across the cards.
+    /// The rows of every pass as one run, which the span cuts itself: its passes overlap across the cards.
     fn step_wide_run(&mut self, passes: &[WidePass<'_>]) -> Result<(), EngineError> {
         let Some((last, before)) = passes.split_last() else {
             return Ok(());
@@ -871,37 +1159,65 @@ impl StepEngine for CudaNanoEngine {
             return Err("a run whose scores are asked for before its end".into());
         }
         let rows: Vec<_> = passes.iter().flat_map(|pass| pass.rows).collect();
-        self.run(&rows, !last.headless, true)?;
-        self.last = (!last.headless).then(|| last.rows.len() - 1);
+        self.run(&rows, !last.headless)?;
+        if !last.headless {
+            self.answered = Answered::Last(last.rows.len() - 1);
+        }
         Ok(())
     }
 
-    fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
-        if self.last != Some(row) {
-            return Err(no_road("logits of a row that is not a step's last"));
-        }
-        self.seat.scores()
+    fn packs_prompts(&self) -> bool {
+        true
     }
 
-    /// A step of one row, which is every decode step of the one seat.
-    fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
-        if (rows, self.last) != (1, Some(0)) {
-            return Ok(None);
+    fn resumes_prompts(&self, runs: &[MixedRun<'_>], deciding: &[usize]) -> bool {
+        with_chunks(runs, |chunks| self.span.goes_on(chunks, deciding))
+    }
+
+    fn step_prompts(
+        &mut self,
+        runs: &[MixedRun<'_>],
+        deciding: &[usize],
+        budget: Option<Duration>,
+    ) -> Result<bool, EngineError> {
+        self.answered = Answered::Nothing;
+        for run in runs {
+            self.stand(run.slot as usize, run.first as usize)?;
         }
-        Ok(Some(vec![self.seat.greedy()?]))
+        let stopped = with_chunks(runs, |chunks| self.span.prompt(chunks, deciding, budget))?;
+        if !stopped {
+            self.picks = self.span.prompt_picks()?;
+            self.answered = Answered::Rows(deciding.len());
+        }
+        Ok(stopped)
+    }
+
+    fn drop_prompt_cut(&mut self, slot: usize) {
+        // a stage that fails here has failed its span, and the next word that needs it says so
+        let _ = self.span.leave_prompt(slot);
+    }
+
+    fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
+        let kept = self.answered.kept(row);
+        self.span
+            .scores(kept.ok_or_else(|| no_road("scores of a row that no pass was asked for"))?)
+    }
+
+    fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
+        let answered = [Answered::Rows(rows), Answered::Last(0)];
+        let whole = self.answered == answered[0] || rows == 1 && self.answered == answered[1];
+        Ok(whole.then(|| self.picks.clone()))
     }
 
     fn sampled_picks(
         &mut self,
         picks: &[(u32, SamplingParamsRepr)],
     ) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
-        let &[(row, params)] = picks else {
-            return Ok(None);
+        let kept = |&(row, params): &(u32, SamplingParamsRepr)| {
+            Some((self.answered.kept(row as usize)? as u32, params))
         };
-        if self.last != Some(row as usize) {
-            return Ok(None);
-        }
-        Ok(Some(vec![self.seat.sampled(params)?]))
+        let kept: Option<Vec<_>> = picks.iter().map(kept).collect();
+        kept.map(|picks| self.span.sampled(&picks)).transpose()
     }
 
     fn kv_e4m3(&self) -> bool {
@@ -909,27 +1225,44 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn pool_block_bytes(&self) -> Option<u64> {
-        Some(self.block_bytes)
+        Some(block_bytes(&LAYERS))
     }
 
     fn pool_mapped_blocks(&self) -> usize {
-        self.blocks
+        match &self.grown {
+            Some(grown) => grown.frontier,
+            None => self.limits.pool_blocks,
+        }
     }
 
-    /// The cache's planes in the whole granules that the seal took.
+    /// The cache in whole granules.
     fn pool_mapped_bytes(&self, _block_bytes: u64) -> u64 {
-        self.held.iter().map(|held| held.cache).sum()
+        match &self.grown {
+            Some(grown) => mapped_bytes(&grown.maps),
+            None => self.held.iter().map(|held| held.cache).sum(),
+        }
+    }
+
+    fn pool_device(&mut self, in_flight: InFlight) -> ServedPoolDevice<'_> {
+        if self.grown.is_none() {
+            return ServedPoolDevice::None;
+        }
+        ServedPoolDevice::Nano(NvidiaPoolDevice::over(self, in_flight))
+    }
+
+    fn pool_extents(&self) -> Option<tenta_cache::kv_extents::KvExtents> {
+        self.grown.as_ref().and_then(|_| pool_extents_for(self))
     }
 
     /// Of a span, the placement of each stage names what its own card has free.
     fn card_free_now(&self) -> Option<u64> {
-        let card = self.seat.card(0).filter(|_| self.held.len() == 1)?;
+        let card = self.span.card(0).filter(|_| self.held.len() == 1)?;
         card.reported_free().ok()
     }
 
-    /// The state the seat folds its positions into: a seat that has one is never rewound.
+    /// The state a seat folds its positions into: a seat that has one is never rewound.
     fn snapshot_page_bytes(&self) -> u64 {
-        self.state()
+        self.state_page_bytes()
     }
 
     fn snapshot_slot(&self, _slot: usize) -> Result<Vec<u8>, EngineError> {
@@ -953,21 +1286,77 @@ impl StepEngine for CudaNanoEngine {
         None
     }
 
+    fn state_pages_missing(&self, seats: &[usize]) -> usize {
+        let memory = self.span.memory();
+        let missing = |seat: &&usize| memory.records().page(**seat).is_none();
+        seats.iter().filter(missing).count()
+    }
+
+    fn state_pages_free(&self) -> usize {
+        self.span.memory().records().free_pages()
+    }
+
+    fn state_pages_spare(&self) -> usize {
+        self.span.memory().records().spare_pages()
+    }
+
     fn state_page_bytes(&self) -> u64 {
-        self.state()
+        self.span.memory().records().page_bytes()
+    }
+
+    fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
+        let memory = self.span.memory();
+        memory
+            .records()
+            .records_still_wanted(|seat| promised.contains(&seat))
     }
 
     fn one_budget_state_mapped(&self) -> u64 {
-        self.state()
+        self.span.memory().mapped_bytes()
     }
 
-    /// The cache's planes end inside a granule each.
+    fn next_state_page_map_bytes(&self) -> u64 {
+        self.span.memory().next_map_bytes()
+    }
+
+    fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+        self.span.memory().takes_map_bytes(takes)
+    }
+
+    fn trim_state_pages(&self) -> NvidiaResult<usize> {
+        self.span
+            .trim()
+            .map_err(engine_failed("engine-trim-state-pages"))
+    }
+
     fn one_budget_fixed_slack(&self) -> u64 {
-        CACHE_PLANES * CLASS_GRANULE
+        self.grown.as_ref().map_or(0, |_| FIXED_SLACK)
     }
 
-    fn seat_record_bytes(&self, _slot: usize) -> u64 {
-        self.state()
+    fn seat_record_bytes(&self, slot: usize) -> u64 {
+        let memory = self.span.memory();
+        let held = self
+            .grown
+            .as_ref()
+            .and_then(|_| memory.records().page(slot));
+        held.map_or(0, |_| memory.records().page_bytes())
+    }
+
+    fn join_device_ledger(&mut self, p: u64) -> NvidiaResult<Option<Arc<Account>>> {
+        let Some(grown) = &mut self.grown else {
+            return Ok(None);
+        };
+        let attach = engine_failed("engine-attach-ledger");
+        let granule = grown.maps.first().map_or(0, GrowableBuffer::granule);
+        let account = grown.card.ledger().account(p, granule as u64);
+        let account = Arc::new(account.map_err(refused)?);
+        for map in &mut grown.maps {
+            map.attach_account(Arc::clone(&account))
+                .map_err(|error| attach(error.into()))?;
+        }
+        let records = self.span.memory_mut().attach(&account);
+        records.map_err(|error| attach(error.into()))?;
+        Ok(Some(account))
     }
 
     fn kv_image_bytes(&self, _blocks: usize) -> u64 {

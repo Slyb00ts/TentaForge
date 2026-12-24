@@ -239,7 +239,7 @@ fn rows_are_coded_as_the_host_codes_them_and_no_number_is_raised() {
         x[100] = f32::MAX;
         let run = |x: &[f32]| {
             let input = bench.buffer(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
-            let raised = bench.buffer(&[0; 16]);
+            let raised = bench.buffer(&vec![0; 4 * tokens]);
             let answer = bench.answer(tokens * int8_row_bytes(columns), |to| {
                 let args = [
                     Arg::Ptr(&input),
@@ -250,17 +250,24 @@ fn rows_are_coded_as_the_host_codes_them_and_no_number_is_raised() {
                 let grid = int8_rows_grid([columns as u32, tokens as u32]).unwrap();
                 module.launch(&grid, &args, None).unwrap();
             });
-            let mut word = [0; 16];
-            raised.read(&mut word).unwrap();
-            (answer, word != [0; 16])
+            let mut words = vec![0; 4 * tokens];
+            raised.read(&mut words).unwrap();
+            let words = words.as_chunks::<4>().0.iter();
+            (
+                answer,
+                words.map(|word| *word != [0; 4]).collect::<Vec<_>>(),
+            )
         };
         let (answer, raised) = run(&x);
-        assert!(answer == coded(&x, columns) && !raised, "{columns}");
+        assert!(answer == coded(&x, columns), "{columns}");
+        assert_eq!(raised, vec![false; tokens]);
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            let mut x = x.clone();
-            let last = x.len() - 3;
-            x[last] = bad;
-            assert!(run(&x).1, "{bad} at the end of {columns}");
+            for row in 0..tokens {
+                let mut x = x.clone();
+                x[(row + 1) * columns - 3] = bad;
+                let own: Vec<_> = (0..tokens).map(|other| other == row).collect();
+                assert_eq!(run(&x).1, own, "{bad} at the end of row {row} of {columns}");
+            }
         }
     }
 }

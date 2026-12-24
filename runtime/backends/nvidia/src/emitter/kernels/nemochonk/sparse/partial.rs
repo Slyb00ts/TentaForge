@@ -1,11 +1,11 @@
 // =============================================================================
 // File: partial.rs
-// Description: The partial sums of the Nano sparse attention for the rows of a prompt block, eight heads a warp.
-// Example: let kernel = nano_partial_rows(Target::Sm121a)?;
+// Description: How the Nano sparse attention takes a tile of positions for several heads of a row in one warp.
+// Example: let scores = slot_scores(&mut k, &queries, codes)?;
 // =============================================================================
 
 //! `nano_partial` takes the 32 positions of a tile one after another in one warp a head, and every position waits for
-//! five shuffles and two exponentials. This program has its records and marks, bit for bit, in another order of work.
+//! five shuffles and two exponentials. The programs of [`whole`] have its bits in another order of work.
 //!
 //! **Codes.** The heads of a row read the same positions, so a block owns one tile of one row, and its warps eight heads
 //! each. The two planes of the tile are turned once into shared memory, where one word holds four positions of a column.
@@ -20,7 +20,6 @@
 //!
 //! **Sums.** They run over the positions in order, as they must: a mass and a sum round at every step.
 
-use super::super::nano_partial_grid;
 use super::regs;
 use crate::emitter::kernels::elementwise::emit_exp_of_number;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -35,23 +34,9 @@ const HEAD_WARPS: u32 = 2;
 const CHANNELS: usize = 8;
 /// Shared bytes of one plane of a tile.
 const PLANE: u32 = 32 * 256;
-/// Shared bytes of the two weights of 32 positions for the heads of a warp.
-const WEIGHTS: u32 = 32 * 8 * WARP_HEADS as u32;
 /// The five bits of a lane in reverse.
 const fn reversed(lane: u32) -> u32 {
     lane.reverse_bits() >> 27
-}
-
-/// One launch for a group of rows, with the byte lengths of [`nano_partial_grid`].
-pub fn nano_partial_rows_grid(
-    lanes: &[[u32; 4]],
-    first: u32,
-    buffers: [usize; 7],
-) -> Option<LaunchConfig> {
-    let mut shape = nano_partial_grid(lanes, first, false, buffers)?;
-    shape.grid = [shape.grid[0], shape.grid[2], 1];
-    shape.block[1] = HEAD_WARPS;
-    Some(shape)
 }
 
 /// Turn part of a plane of a tile into shared memory: sixteen columns of 16 or 8 positions a lane, whose words `codes`
@@ -293,186 +278,6 @@ fn weighted_sums<const HEADS: usize>(
     k.line(format!("@{test} bra four_positions;"));
     k.label("summed")?;
     Ok(())
-}
-
-/// [`nano_partial`](super::super::nano_partial) over FP8 planes for the rows of a prompt block: its parameters, its
-/// records and its marks, bit for bit. A tile that it refuses has a mass that is no number here too, and other sums.
-/// # Errors
-/// Invalid PTX program.
-pub fn nano_partial_rows(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_partial_rows")?;
-    k.exact_block([32, HEAD_WARPS, 1])?;
-    k.shared(2 * PLANE + HEAD_WARPS * WEIGHTS, 0);
-    let names = [
-        "keys", "values", "queries", "lists", "lanes", "records", "marks",
-    ];
-    for name in names {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    k.param("first", ArgKind::U32)?;
-    let [keys, values, queries, list, lanes, out, marks] = names.map(|name| k.ld_param(name));
-    let [keys, values, queries, list, lanes, out, marks] =
-        [keys?, values?, queries?, list?, lanes?, out?, marks?];
-    let query = k.ld_param("first")?;
-    let [lane, warp, tile, column, tmp, last] = regs(&mut k, RegClass::B32);
-    let [selected, cap, start, record, count, base] = regs(&mut k, RegClass::B32);
-    let [test, bad] = regs(&mut k, RegClass::Pred);
-    k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u32 {warp}, %tid.y;"));
-    k.line(format!("mov.u32 {tile}, %ctaid.x;"));
-    k.line(format!("mov.u32 {tmp}, %ctaid.y;"));
-    k.line(format!("mov.u32 {base}, smem;"));
-    k.line(format!("add.u32 {query}, {query}, {tmp};"));
-    k.line(format!("mad.wide.u32 {lanes}, {tmp}, 16, {lanes};"));
-    k.line(format!(
-        "ld.global.v4.b32 {{{selected}, {cap}, {start}, {record}}}, [{lanes}];"
-    ));
-    // The grid is as wide as the longest row of the group.
-    k.line(format!("shl.b32 {tmp}, {tile}, 5;"));
-    k.line(format!("setp.ge.u32 {test}, {tmp}, {selected};"));
-    k.line(format!("@{test} ret;"));
-    k.line(format!("sub.u32 {count}, {selected}, {tmp};"));
-    k.line(format!("min.u32 {count}, {count}, 32;"));
-    k.line(format!("sub.u32 {last}, {count}, 1;"));
-    k.line(format!("add.u32 {start}, {start}, {tmp};"));
-    k.line(format!("mad.wide.u32 {list}, {start}, 4, {list};"));
-    k.line(format!("brev.b32 {column}, {lane};"));
-    k.line(format!("shr.u32 {column}, {column}, 27;"));
-
-    // Warp 0 turns the keys and warp 1 the values.
-    let [half, group, odd, place] = regs(&mut k, RegClass::B32);
-    let limit = k.reg(RegClass::B32);
-    k.line(format!("shr.u32 {half}, {lane}, 4;"));
-    k.line(format!("and.b32 {group}, {lane}, 15;"));
-    k.line(format!("and.b32 {odd}, {lane}, 1;"));
-    k.line(format!("sub.u32 {limit}, {cap}, 1;"));
-    let to: [Reg; 2] = std::array::from_fn(|other| {
-        let to = k.reg(RegClass::B32);
-        // [lane][group][channel]: the lowest bit of the lane, the half of the groups and the channel.
-        k.line(format!("mad.lo.u32 {to}, {warp}, {PLANE}, {base};"));
-        k.line(format!("mad.lo.u32 {to}, {odd}, 256, {to};"));
-        k.line(format!("xor.b32 {tmp}, {half}, {other};"));
-        k.line(format!("mad.lo.u32 {to}, {tmp}, 128, {to};"));
-        k.line(format!("shr.u32 {tmp}, {group}, 1;"));
-        k.line(format!("mad.lo.u32 {to}, {tmp}, 4, {to};"));
-        to
-    });
-    k.line(format!("setp.ne.u32 {test}, {warp}, 0;"));
-    for (plane, slots) in [(keys, true), (values, false)] {
-        if !slots {
-            k.label("turn_values")?;
-        } else {
-            k.line(format!("@{test} bra turn_values;"));
-        }
-        let from = k.reg(RegClass::B64);
-        k.line(format!("mad.wide.u32 {from}, {group}, 16, {plane};"));
-        let rows: [Reg; 16] = std::array::from_fn(|i| {
-            let row = k.reg(RegClass::B64);
-            k.line(format!("mad.lo.u32 {place}, {half}, 16, {i};"));
-            if slots {
-                k.line(format!("xor.b32 {place}, {place}, {odd};"));
-            }
-            k.line(format!("min.u32 {place}, {place}, {last};"));
-            k.line(format!("mad.wide.u32 {row}, {place}, 4, {list};"));
-            k.line(format!("ld.global.u32 {place}, [{row}];"));
-            k.line(format!("min.u32 {place}, {place}, {limit};"));
-            k.line(format!("mad.wide.u32 {row}, {place}, 256, {from};"));
-            row
-        });
-        let codes = rows.map(|row| sixteen_codes(&mut k, "global", row, 0));
-        turn(&mut k, &codes, &to, slots);
-        if slots {
-            k.line("bra turned;");
-        }
-    }
-    k.label("turned")?;
-    k.line("bar.sync 0;");
-
-    // The first record of the warp's heads.
-    let [tiles, head] = regs(&mut k, RegClass::B32);
-    k.line(format!("mul.lo.u32 {head}, {warp}, {WARP_HEADS};"));
-    k.line(format!("add.u32 {tiles}, {selected}, 31;"));
-    k.line(format!("shr.u32 {tiles}, {tiles}, 5;"));
-    k.line(format!("mad.lo.u32 {tmp}, {head}, {tiles}, {tile};"));
-    k.line(format!("add.u32 {record}, {record}, {tmp};"));
-    k.line(format!("mad.lo.u32 {tmp}, {query}, 16, {head};"));
-    k.line(format!("mad.lo.u32 {tmp}, {tmp}, 256, {column};"));
-    k.line(format!("mad.wide.u32 {queries}, {tmp}, 4, {queries};"));
-    let q: [[Reg; CHANNELS]; WARP_HEADS] = std::array::from_fn(|head| {
-        std::array::from_fn(|i| {
-            let q = k.reg(RegClass::F32);
-            let at = 1024 * head + 128 * i;
-            k.line(format!("ld.global.f32 {q}, [{queries}+{at}];"));
-            q
-        })
-    });
-    let code_at = k.reg(RegClass::B32);
-    k.line(format!("mad.lo.u32 {code_at}, {lane}, 256, {base};"));
-    let scores = slot_scores(&mut k, &q, code_at)?;
-
-    // The lane's position stands in the cache, or the lane has none and no part in the peaks.
-    let [absent, finite] = regs(&mut k, RegClass::Pred);
-    let own = k.reg(RegClass::B64);
-    k.line(format!("setp.ge.u32 {absent}, {lane}, {count};"));
-    k.line(format!("mad.wide.u32 {own}, {lane}, 4, {list};"));
-    k.line(format!("mov.u32 {tmp}, 0;"));
-    k.line(format!("@!{absent} ld.global.u32 {tmp}, [{own}];"));
-    k.line(format!("setp.ge.u32 {bad}, {tmp}, {cap};"));
-    for score in scores {
-        k.line(format!("testp.finite.f32 {finite}, {score};"));
-        k.line(format!("@{absent} mov.f32 {score}, {LOWEST};"));
-        k.line(format!("not.pred {finite}, {finite};"));
-        k.line(format!("@{absent} setp.ne.u32 {finite}, {lane}, {lane};"));
-        k.line(format!("or.pred {bad}, {bad}, {finite};"));
-    }
-    k.line(format!("vote.sync.any.pred {bad}, {bad}, 0xffffffff;"));
-    // A sum's part of a position, by 2^120 larger to meet the codes, and what it leaves of the sum before it.
-    let weights_at = k.reg(RegClass::B32);
-    k.line(format!(
-        "mad.lo.u32 {weights_at}, {warp}, {WEIGHTS}, {base};"
-    ));
-    let own_weights = k.reg(RegClass::B32);
-    k.line(format!(
-        "mad.lo.u32 {own_weights}, {lane}, 64, {weights_at};"
-    ));
-    let (peaks, weights) = position_weights(&mut k, lane, scores);
-    for (i, [a, b, c, d]) in weights.as_chunks::<4>().0.iter().enumerate() {
-        k.line(format!(
-            "st.shared.v4.f32 [{own_weights}+{}], {{{a}, {b}, {c}, {d}}};",
-            2 * PLANE as usize + 16 * i
-        ));
-    }
-    k.line("bar.warp.sync 0xffffffff;");
-
-    let masses: [Reg; WARP_HEADS] = regs(&mut k, RegClass::F32);
-    let sums = std::array::from_fn(|_| regs(&mut k, RegClass::F32));
-    k.line(format!("mad.lo.u32 {code_at}, {lane}, 256, {base};"));
-    k.line(format!("add.u32 {code_at}, {code_at}, {PLANE};"));
-    k.line(format!(
-        "add.u32 {weights_at}, {weights_at}, {};",
-        2 * PLANE
-    ));
-    weighted_sums(&mut k, [code_at, weights_at, count], &masses, &sums)?;
-
-    // The last lane has seen every position.
-    let ends = k.reg(RegClass::Pred);
-    k.line(format!("setp.eq.u32 {ends}, {lane}, 31;"));
-    k.line(format!("mad.wide.u32 {marks}, {record}, 8, {marks};"));
-    k.line(format!("mad.wide.u32 {out}, {record}, 1024, {out};"));
-    k.line(format!("mad.wide.u32 {out}, {column}, 4, {out};"));
-    for ((sums, mass), peak) in sums.iter().zip(masses).zip(peaks) {
-        for (i, sum) in sums.iter().enumerate() {
-            k.line(format!("st.global.f32 [{out}+{}], {sum};", 128 * i));
-        }
-        k.line(format!("mul.rn.f32 {mass}, {mass}, 0f03800000;"));
-        k.line(format!("@{bad} mov.f32 {mass}, 0f7fc00000;"));
-        k.line(format!(
-            "@{ends} st.global.v2.f32 [{marks}], {{{peak}, {mass}}};"
-        ));
-        k.line(format!("mad.wide.u32 {marks}, {tiles}, 8, {marks};"));
-        k.line(format!("mad.wide.u32 {out}, {tiles}, 1024, {out};"));
-    }
-    k.finish()
 }
 
 #[cfg(test)]
