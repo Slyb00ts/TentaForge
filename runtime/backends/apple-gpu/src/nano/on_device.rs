@@ -29,6 +29,8 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use tenta_schedule::nemochonk::{BlockTimes, Clock};
+
 use crate::device::{
     BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut,
 };
@@ -40,7 +42,6 @@ use crate::nano_price::{
 };
 use crate::refusal::AppleRefusal;
 
-use super::clock::{BlockTimes, Clock};
 use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::pass::{
     ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts, site,
@@ -1068,7 +1069,7 @@ impl NanoOnDevice {
             room: (0..wide::COUNT)
                 .map(|slot| device.allocate(wide_bytes(slot)))
                 .collect::<Result<_, _>>()?,
-            times: BlockTimes::default(),
+            times: BlockTimes::over(0),
         })
     }
 
@@ -1223,9 +1224,9 @@ fn walk<'s>(
     let mut next = BLOCKS;
     for block in from..BLOCKS {
         if let Some(clock) = &mut clock {
-            while let Some(buffer) = clock.awaited() {
+            while let Some(buffer) = clock.awaited(block) {
                 batch.wait_committed(buffer)?;
-                clock.ends(Instant::now());
+                clock.ends(Instant::now(), None);
             }
             if !clock.holds(block, block == from) {
                 next = block;
@@ -1254,7 +1255,7 @@ fn walk<'s>(
     if let Some(clock) = &mut clock {
         while let Some(buffer) = clock.oldest() {
             batch.wait_committed(buffer)?;
-            clock.ends(Instant::now());
+            clock.ends(Instant::now(), None);
         }
     }
     let asked = pass.heads.iter().map(|own| own.rows.count).sum();

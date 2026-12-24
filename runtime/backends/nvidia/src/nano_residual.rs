@@ -128,7 +128,7 @@ pub(super) struct Residual {
     head: bool,
 }
 
-/// A prompt block between two of its layers: the last turn it took.
+/// A prompt block between two of its operators: the last turn it took.
 pub(super) struct AsideRows {
     turn: usize,
     pass: NanoTurn,
@@ -418,6 +418,12 @@ impl NanoOperators {
             .queue(index, &streams, updates, [&row, &kept], terms)
     }
 
+    /// The operators of a pass in the order that [`Self::advance`] takes them.
+    pub(super) fn operators(&self) -> Vec<ResidualSource> {
+        let steps = self.residual.steps.iter();
+        steps.filter_map(|step| step.source).collect()
+    }
+
     /// Run the operator that the streams wait for, write its update and read
     /// the next inputs. Any other operator is refused before it runs. It must
     /// leave as many rows as the pass was opened with.
@@ -437,7 +443,7 @@ impl NanoOperators {
         Ok(())
     }
 
-    /// Put a prompt block aside between two layers. Its rows and streams stay in the block scratch, which no decode row
+    /// Put a prompt block aside between two operators. Its rows and streams stay in the block scratch, which no decode row
     /// uses, so decode rows may run until [`Self::take_up`].
     pub(super) fn put_aside(&mut self) -> Result<AsideRows, EngineError> {
         match self.turn.take() {

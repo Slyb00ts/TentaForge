@@ -31,7 +31,7 @@ use crate::emitter::kernels::graph_program::Stored;
 use crate::emitter::kernels::recurrence::StateFormat;
 use crate::encoder::Activation;
 use crate::engine::VERIFY_LANES;
-use crate::plugin::placement::{NVIDIA_LONGEST_PROMPT_PASS, NVIDIA_PROMPT_PASS, runs_prompt_pass};
+use crate::plugin::placement::{LONGEST_PASS_OF_ANY_ENGINE, NVIDIA_PROMPT_PASS, runs_prompt_pass};
 use crate::tp::ExchangeWire;
 use tenta_core_types::encoding_code::PLAN_FP8_E4M3 as E4M3;
 use tenta_core_types::encoding_code::PLAN_FP16 as FP16;
@@ -144,7 +144,7 @@ pub(crate) fn capability_rows() -> Vec<Row> {
             .with(FP16)
             .with_parameter(0, role::EXCHANGE_VERIFY_PARTIALS),
         Row::native(role::PROMPT_PASS)
-            .with_parameter(NVIDIA_PROMPT_PASS, NVIDIA_LONGEST_PROMPT_PASS),
+            .with_parameter(NVIDIA_PROMPT_PASS, LONGEST_PASS_OF_ANY_ENGINE),
         // the seats whose multi-token verification the host plans at once: the verify lanes (`engine::VERIFY_LANES` at
         // most), zero for a server that never verifies
         Row::native(role::VERIFY_LANES).with_parameter(0, VERIFY_LANES as u64),

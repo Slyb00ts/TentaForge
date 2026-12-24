@@ -3294,6 +3294,10 @@ struct ScriptedSteps {
     held_cut: Option<(Vec<(u32, u64)>, usize)>,
     cuts_answered: usize,
     cut_calls: Vec<Vec<(u32, u64)>>,
+    /// The budget each of [`Self::cut_calls`] was offered, in milliseconds, and when it began and ended.
+    cut_offers: Vec<(u16, Duration, Duration)>,
+    /// Whether it counts its device passes ([`Self::counting_passes`]); a runtime that counts none answers zero.
+    counts_passes: bool,
     cuts_given_up: Vec<(Vec<(u32, u64)>, usize)>,
     /// The slot whose own prefill step is refused, after any chunk a batched call held for it was taken.
     failing_prefill_slot: Option<u32>,
@@ -3658,6 +3662,8 @@ impl ScriptedSteps {
             held_cut: None,
             cuts_answered: 0,
             cut_calls: Vec::new(),
+            cut_offers: Vec::new(),
+            counts_passes: false,
             cuts_given_up: Vec::new(),
             failing_prefill_slot: None,
             mixes_rows: false,
@@ -4370,6 +4376,12 @@ impl ScriptedSteps {
         self
     }
 
+    /// Counts its device passes: every segment of a cut call and every decode step.
+    fn counting_passes(mut self) -> Self {
+        self.counts_passes = true;
+        self
+    }
+
     /// **Cuts a budgeted packed call's pass too** (ABI 82), as the Apple GPU's Stream program does: keyed by the whole
     /// call, so the same chunks in the same order go on with it and any other call gives it up.
     fn cutting_packed_passes(mut self) -> Self {
@@ -4555,6 +4567,14 @@ impl ScriptedSteps {
 }
 
 impl crate::execute::ModelStepExecutor for ScriptedSteps {
+    fn dispatches(&self) -> u64 {
+        if self.counts_passes {
+            (1 + self.cut_calls.len() + self.decoded.len()) as u64
+        } else {
+            0
+        }
+    }
+
     // the scripted backend refuses a step before anything of it is written, as every audited backend's ordinary BUSY
     fn busy_has_no_effect(&self, _prefill: bool) -> bool {
         true
@@ -6557,8 +6577,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .map(|chunk| self.prefill_pause_of(chunk.tokens.len()))
             .sum::<Duration>()
             / u32::try_from(self.cut_segments).unwrap_or(u32::MAX);
+        let began = self.virtual_elapsed();
         self.spend(share);
         self.cut_calls.push(key.clone());
+        self.cut_offers
+            .push((cut_ms, began, self.virtual_elapsed()));
         if ran + 1 < self.cut_segments {
             self.held_cut = Some((key, ran + 1));
             self.cuts_answered += 1;

@@ -314,8 +314,8 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 /// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
 /// one of a backend's [`BackendRules`].
 pub use tenta_schedule::planner::{
-    BackendRules, CHUNK_RUN_MOST_TOKENS, CUT_PROMPT_PAST, DRAFTER_VERIFY_TABLE, DraftBreakEven,
-    MixedRounds, PackedCut, TailBalance,
+    BackendRules, CHUNK_RUN_MOST_TOKENS, CUT_PROMPT_PAST, CUT_SHARE_PERCENT, DRAFTER_VERIFY_TABLE,
+    DraftBreakEven, MixedRounds, PackedCut, TailBalance,
 };
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).
@@ -398,9 +398,44 @@ struct GapClock {
     offer: Instant,
     segment: Instant,
     round_cost: std::time::Duration,
+    /// The least a prompt gets of a round ([`BackendRules::cut_share_percent`]).
+    percent: u32,
+    /// What prompts have run since the last round ([`ConcurrentServing::gap_written`]).
+    written: std::time::Duration,
+    /// What the gap before left of its share ([`ConcurrentServing::gap_owed`]).
+    owed: std::time::Duration,
 }
 
 impl GapClock {
+    /// The gap once prompts have run `written` of it: a slice reads its clock once and runs several calls.
+    fn after(self, written: std::time::Duration) -> Self {
+        Self { written, ..self }
+    }
+
+    fn share(&self) -> tenta_schedule::planner::GapShare {
+        tenta_schedule::planner::GapShare {
+            gap: self.gap,
+            round_cost: self.round_cost,
+            percent: self.percent,
+            written: self.written,
+            owed: self.owed,
+        }
+    }
+
+    /// **What a packed call is offered at `now`** ([`tenta_schedule::planner::GapShare::budget`]), `start` what its first
+    /// segment runs past its budget.
+    fn prompt_budget(&self, now: Instant, start: std::time::Duration) -> u16 {
+        let since = now.saturating_duration_since(self.offer);
+        self.share().budget(since, start)
+    }
+
+    /// **Whether a call behind another in this gap waits for the decoders' round**
+    /// ([`tenta_schedule::planner::GapShare::is_spent`]).
+    fn share_is_spent(&self, now: Instant, start: std::time::Duration) -> bool {
+        let since = now.saturating_duration_since(self.offer);
+        self.share().is_spent(since, start)
+    }
+
     /// Whether the slice pauses at `now` for a decode round before a call priced `next_call`
     /// ([`tenta_schedule::planner::decode_round_due`]).
     fn due(&self, now: Instant, next_call: std::time::Duration) -> bool {
@@ -421,12 +456,15 @@ impl GapClock {
     /// round, wrote no prompt until the decoders ended (Muse Glimmer on the GB10, TF-P02-141: seven 1K clients waited 22 s
     /// beside an eighth's 256 tokens). Near that line the time since the offer decides, which holds the host's work between
     /// the round's turns where `round_cost` does not, so a call yields once and then goes ([`ConcurrentServing::gap_yielded`]).
-    fn yields_a_round(&self, now: Instant) -> bool {
-        let share = tenta_schedule::planner::cut_share(self.gap, self.round_cost);
+    /// Behind another call it yields as well where that one spent the gap's share ([`Self::share_is_spent`], `start` as
+    /// there): a round leaves it a share again, however long the round is.
+    fn yields_a_round(&self, now: Instant, start: std::time::Duration) -> bool {
+        let share = tenta_schedule::planner::cut_share(self.gap, self.round_cost, self.percent);
         let left = self
             .gap
             .saturating_sub(now.saturating_duration_since(self.offer));
-        left <= share && self.gap.saturating_sub(self.round_cost) > share
+        self.share_is_spent(now, start)
+            || left <= share && self.gap.saturating_sub(self.round_cost) > share
     }
 }
 
@@ -677,6 +715,11 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// **A packed slice gave its boundary to a decode round** ([`Self::prefill_turn_packed`]), not again until one of its
     /// calls has gone: neither a decoder that cannot step nor rounds a little longer than their price starve the prompts.
     gap_yielded: bool,
+    /// **What packed calls that the backend cuts have run since the last round that stepped a decoder** (TF-P02-142): a gap
+    /// holds one share of a round for prompts ([`tenta_schedule::planner::GapShare`]), whichever calls run it.
+    gap_written: std::time::Duration,
+    /// What the gap before left of that share, because a segment ends with a layer ([`tenta_schedule::planner::GapShare::owes`]).
+    gap_owed: std::time::Duration,
     /// **The seats of the burst the last lead was written ahead of** ([`Self::leads_the_burst`]): while one of them is
     /// seated with its prompt left, no decode gap is kept ([`Self::gap_clock`]), so the burst's packed calls run whole
     /// and the lead's decode rounds go between them, never cutting them.
@@ -689,7 +732,7 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// as it would have had the seat survived ([`Self::count_passed_over_slots`]).
     passed_by_refused: Vec<RequestId>,
     /// **What the last packed call's first cut segment ran past its budget** (ABI 82): the pass's start, taken off the
-    /// next call's first budget ([`tenta_schedule::planner::packed_cut_budget`]).
+    /// next call's first budget ([`tenta_schedule::planner::GapShare`]).
     cut_start_overrun: std::time::Duration,
     /// **What one decode round costs, as this driver saw it**: the time of each round's own offer and claims, on the
     /// slice clock and inside this driver's turns only (never the boundary's other work, nor another model's turns on
@@ -835,6 +878,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             last_offer: None,
             offer_before: None,
             gap_yielded: false,
+            gap_written: std::time::Duration::ZERO,
+            gap_owed: std::time::Duration::ZERO,
             led_burst: Vec::new(),
             burst_leader: None,
             passed_by_refused: Vec::new(),
@@ -2853,6 +2898,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             offer,
             segment,
             round_cost: self.round_cost.unwrap_or_default(),
+            percent: self.rules.cut_share_percent,
+            written: self.gap_written,
+            owed: self.gap_owed,
         })
     }
 
@@ -2888,10 +2936,25 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **a round that ran no device pass stepped no decoder** (the first tokens of prompts just written, read
             // off their prompt rows: the served burst of 2026-12-11, where such a round restarted the gap and the
             // lead client waited a whole tail segment and a fresh call's first segment): the gap goes on from the
-            // offer before it (a runtime that counts no passes, zero, says nothing of it)
+            // offer before it (a runtime that counts no passes, zero, says nothing of it), what prompts ran of it stands,
+            // and its time is no round's price: next to nothing, it took a quarter off the price and off the prompts' share
             if passes > 0 && passes == self.round_passes {
                 self.last_offer = self.offer_before;
+                return;
             }
+            let share = self
+                .rules
+                .decode_gap
+                .zip(self.round_cost)
+                .map(|(gap, cost)| tenta_schedule::planner::GapShare {
+                    gap,
+                    round_cost: cost,
+                    percent: self.rules.cut_share_percent,
+                    written: self.gap_written,
+                    owed: self.gap_owed,
+                });
+            self.gap_owed = share.map_or(std::time::Duration::ZERO, |share| share.owes());
+            self.gap_written = std::time::Duration::ZERO;
             if round_was_walked(passes.wrapping_sub(self.round_passes)) {
                 return;
             }
@@ -2958,7 +3021,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // waited both); the slice stays open and goes on after the round
         if self.rules.packed_cut.is_some()
             && !self.gap_yielded
-            && gap.is_some_and(|gap| gap.yields_a_round(now))
+            && gap.is_some_and(|gap| gap.yields_a_round(now, self.cut_start_overrun))
         {
             self.gap_yielded = true;
             return Ok(None);
@@ -3151,16 +3214,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     })
             }) {
                 // a packed call is offered what the gap leaves; a long prompt's lone chunk a share of the round
-                Some(gap) if packed_cut => Some(tenta_schedule::planner::packed_cut_budget(
-                    gap.gap,
-                    call_started.saturating_duration_since(gap.offer),
-                    gap.round_cost,
-                    if held {
+                Some(gap) if packed_cut => {
+                    let start = if held {
                         std::time::Duration::ZERO
                     } else {
                         self.cut_start_overrun
-                    },
-                )),
+                    };
+                    Some(
+                        gap.after(self.gap_written)
+                            .prompt_budget(call_started, start),
+                    )
+                }
                 Some(gap) => Some(tenta_schedule::planner::cut_budget(gap.gap, gap.round_cost)),
                 // the held cut's chunk with no decoder waiting: the pass goes on from its cut to its end
                 None if held => Some(tenta_schedule::planner::HELD_CUT_BUDGET_MS),
@@ -3174,6 +3238,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     .map(crate::execute::PrefillCut::Held),
             };
             let took = slice_now(runtime).saturating_duration_since(call_started);
+            if packed_cut && gap.is_some() {
+                self.gap_written = self.gap_written.saturating_add(took);
+            }
             // a first segment's overrun is the pass's start: the backend sized its layers to the budget offered, so
             // what it ran past that is what the next fresh call's budget leaves room for
             if packed_cut
@@ -3403,8 +3470,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// only to a prompt whose whole remainder fits what is left ([`tenta_schedule::planner::prompt_fits`]: the backend's
     /// stated row where it states one, else [`tenta_schedule::planner::ObservedCost::fits`]). **Where `gap` is kept and
     /// a decode round is due before a call like this one** ([`GapClock::due`]), a slice that would carry on pauses
-    /// instead, to go on after the round with the same seat; the hold's own end is read first, so a slice that has
-    /// spent its hold ends as before.
+    /// instead, to go on after the round with the same seat; a slice that has spent its hold ends, but for one that has
+    /// some of the gap's share left.
     fn after_call(
         &mut self,
         slice: &mut PromptSlice,
@@ -3459,11 +3526,28 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 eprintln!("{line}");
             }
         }
-        if slice.hold.spent(now) {
+        let head = call.first().map(|(slot, _)| *slot);
+        // a call that spent the gap's share ends it as well ([`GapClock::share_is_spent`]): the next one goes after a round
+        let due = gap.is_some_and(|gap| {
+            gap.due(now, took)
+                || self.rules.packed_cut.is_some()
+                    && gap
+                        .after(self.gap_written)
+                        .share_is_spent(now, self.cut_start_overrun)
+        });
+        // **beside decoders the gap's share ends a slice of calls that the backend cuts, not the hold nor a written head**
+        // (ADR-0013 amendment of 2026-12-24): a pass that ends inside the share leaves the rest of it to the next call. A
+        // pass of 2,048 rows of NemoChonk Nano on the GB10 runs longer than the hold, so every one ended its slice and
+        // left up to 80 ms of its share unused. The lead of a burst still answers at once, and a backend where the rounds
+        // are worth more ends the slice with its hold ([`BackendRules::share_outlasts_hold`]).
+        let shares = gap.is_some()
+            && self.rules.packed_cut.is_some()
+            && self.rules.share_outlasts_hold
+            && !due
+            && !slice.leading;
+        if slice.hold.spent(now) && !shares {
             return SliceStep::Stop;
         }
-        let head = call.first().map(|(slot, _)| *slot);
-        let due = gap.is_some_and(|gap| gap.due(now, took));
         // **with no decoder waiting, a packed call whose prompt goes on hands the turn back** (the first burst after a
         // start, 2026-12-11): the server seats only between turns, so requests that arrive while a slice runs would wait
         // for its every call and then start beside the slice's first finished prompts as decoders, one chunk a call;
@@ -3496,6 +3580,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // The head's prompt has chunks left: the slice keeps writing it, after a decode round where one is due.
             Some(remaining) if remaining > 0 && (due || hand_back) => SliceStep::Pause(head),
             Some(remaining) if remaining > 0 => SliceStep::Carry(head),
+            _ if shares => SliceStep::Carry(None),
             // Written: the slice hands on only to a prompt whose whole remainder fits.
             _ => {
                 // a written prompt's first token waits for the slice's end: where decode rows ride the next prompt's
@@ -5257,16 +5342,40 @@ mod gap_yield_tests {
             offer,
             segment: offer,
             round_cost: Duration::from_millis(round_ms),
+            percent: tenta_schedule::planner::CUT_SHARE_PERCENT,
+            written: Duration::ZERO,
+            owed: Duration::ZERO,
         };
         let at = |ms| offer + Duration::from_millis(ms);
-        assert!(!clock(30).yields_a_round(at(30)), "the gap leaves 95 ms");
-        assert!(!clock(30).yields_a_round(at(80)), "the gap leaves 45 ms");
-        assert!(clock(30).yields_a_round(at(105)), "the gap leaves 20 ms");
-        assert!(!clock(68).yields_a_round(at(68)), "the gap leaves 57 ms");
-        assert!(clock(68).yields_a_round(at(90)), "the gap leaves 35 ms");
+        assert!(
+            !clock(30).yields_a_round(at(30), Duration::ZERO),
+            "the gap leaves 95 ms"
+        );
+        assert!(
+            !clock(30).yields_a_round(at(80), Duration::ZERO),
+            "the gap leaves 45 ms"
+        );
+        assert!(
+            clock(30).yields_a_round(at(105), Duration::ZERO),
+            "the gap leaves 20 ms"
+        );
+        assert!(
+            !clock(68).yields_a_round(at(68), Duration::ZERO),
+            "the gap leaves 57 ms"
+        );
+        assert!(
+            clock(68).yields_a_round(at(90), Duration::ZERO),
+            "the gap leaves 35 ms"
+        );
         // a round of 78 ms leaves the call 47 ms and its share is 46.8; one of 79 ms leaves 46 and the share is 47.4
-        assert!(clock(78).yields_a_round(at(81)), "the gap leaves 44 ms");
-        assert!(!clock(79).yields_a_round(at(82)), "the share is more");
+        assert!(
+            clock(78).yields_a_round(at(81), Duration::ZERO),
+            "the gap leaves 44 ms"
+        );
+        assert!(
+            !clock(79).yields_a_round(at(82), Duration::ZERO),
+            "the share is more"
+        );
     }
 }
 

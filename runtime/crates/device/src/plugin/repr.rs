@@ -3596,10 +3596,10 @@ const _: () = assert!(
 /// **Bits 16 to 31 are the call's cut budget in milliseconds** (ABI 80,
 /// [`PREFILL_CHUNK_CUT_SHIFT`], ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its
 /// layers): zero runs the pass whole, as before. Any other figure *permits* the backend to stop the
-/// call's pass after about that long, at a layer's end, with nothing committed: it answers the
-/// ordinary `BUSY` recorded `OTHER` with the whole sentence [`PROMPT_PASS_CUT`], every seat
-/// standing where it stood, and the next `prefill_rows` naming exactly the same chunks goes on with
-/// the pass from that layer. Every row of a pass so cut, and every seat's cache, is bit for bit the
+/// call's pass after about that long, at a layer's end or behind an operator inside it (note of
+/// 2026-12-24 there), with nothing committed: it answers the ordinary `BUSY` recorded `OTHER` with
+/// the whole sentence [`PROMPT_PASS_CUT`], every seat standing where it stood, and the next
+/// `prefill_rows` naming exactly the same chunks goes on with the pass from there. Every row of a pass so cut, and every seat's cache, is bit for bit the
 /// uncut pass's: the cut only lets other words (another seat's decode step) run between two of its
 /// layers. A backend may ignore the budget and run the pass whole. Every chunk of a call carries the
 /// same budget, never on a chunk marked a decode row; `prefill_chunk_run` carries none. **A call of

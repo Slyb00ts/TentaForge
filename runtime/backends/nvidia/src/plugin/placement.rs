@@ -26,7 +26,7 @@ use tenta_device::plugin::repr::{
 /// number of blocks.
 pub(crate) const NVIDIA_PROMPT_PASS: u64 = 256;
 const _: () = assert!(NVIDIA_PROMPT_PASS.is_multiple_of(CUDA_POOL_BLOCK_POSITIONS as u64));
-/// **The longest prompt pass the engine runs**, which the placement report names (ABI 19's longest pass): a host that
+/// **The longest prompt pass of every engine but NemoChonk Nano's** ([`LONGEST_PASS_OF_ANY_ENGINE`]): a host that
 /// cuts its prompts in chunks of a multiple of [`NVIDIA_PROMPT_PASS`] up to it runs each in one pass, with the same bits
 /// as in passes of 256 rows (a row's products, recurrence and attention are those of its seat's tokens whatever the
 /// pass holds). A tensor group's wider pass reads every rank's weights once a pass: 2,048 prompt tokens on four 3090s
@@ -49,10 +49,16 @@ pub fn pool_extent_blocks(block_bytes: u64, granule: u64) -> u64 {
 }
 const _: () = assert!(NVIDIA_LONGEST_PROMPT_PASS.is_multiple_of(NVIDIA_PROMPT_PASS));
 
-/// Whether a prompt pass of `rows` is one the engine runs: a whole number of [`NVIDIA_PROMPT_PASS`] up to
-/// [`NVIDIA_LONGEST_PROMPT_PASS`].
+/// **The longest prompt pass of any engine of the backend**, which the placement report names: NemoChonk Nano's block. A load
+/// of another model whose chunk is longer than [`NVIDIA_LONGEST_PROMPT_PASS`] is refused by name.
+pub(crate) const LONGEST_PASS_OF_ANY_ENGINE: u64 = crate::plugin::NANO_BLOCK_ROWS as u64;
+const _: () = assert!(LONGEST_PASS_OF_ANY_ENGINE.is_multiple_of(NVIDIA_PROMPT_PASS));
+const _: () = assert!(LONGEST_PASS_OF_ANY_ENGINE >= NVIDIA_LONGEST_PROMPT_PASS);
+
+/// Whether a prompt pass of `rows` is one that an engine runs: a whole number of [`NVIDIA_PROMPT_PASS`] up to
+/// [`LONGEST_PASS_OF_ANY_ENGINE`].
 pub(crate) const fn runs_prompt_pass(rows: u64) -> bool {
-    rows > 0 && rows.is_multiple_of(NVIDIA_PROMPT_PASS) && rows <= NVIDIA_LONGEST_PROMPT_PASS
+    rows > 0 && rows.is_multiple_of(NVIDIA_PROMPT_PASS) && rows <= LONGEST_PASS_OF_ANY_ENGINE
 }
 /// **The grid a program's prompt may be cut on with the same bits**, zero where it states none: Gemma 4's program
 /// [`NVIDIA_PROMPT_PASS`] (its rows are the same bits however its prompt is cut and wherever a row lies in its pass,
@@ -446,7 +452,7 @@ pub(crate) fn report(facts: &CardFacts) -> NvidiaResult<PlacementCapabilitiesRep
         alignment: GRANULE,
         driver_headroom: headroom.min(facts.total_memory),
         block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
-        prefill_chunk_positions: NVIDIA_LONGEST_PROMPT_PASS,
+        prefill_chunk_positions: LONGEST_PASS_OF_ANY_ENGINE,
     })
 }
 

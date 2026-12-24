@@ -9,7 +9,7 @@ use super::super::{
     products::{NanoTurn, PromptShape, ROWS_WORK, handoff_bytes},
     tables,
 };
-use super::{MODEL, NanoOperators, RowToken, context::SparseContext};
+use super::{MODEL, NanoOperators, RowToken, context::SparseContext, residual::ResidualSource};
 use crate::driver::{Card, DeviceBuffer};
 #[path = "nano_recorded.rs"]
 mod recorded;
@@ -508,11 +508,16 @@ impl NanoSession {
         }
     }
 
-    /// Queue one layer of the open prompt pass.
-    fn prompt_layer(&mut self, id: usize, rows: usize) -> Result<(), EngineError> {
+    /// Queue one operator of the open prompt pass: a layer's mixer, or the feed-forward behind it.
+    fn prompt_operator(&mut self, own: ResidualSource, rows: usize) -> Result<(), EngineError> {
+        let (id, feeds) = own;
+        if feeds {
+            let feed = |ops: &mut NanoOperators| ops.queue_feed_forward_rows(id, rows);
+            return self.ops.advance(own, feed);
+        }
         let pass = NanoTurn::Block(rows);
         let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
-        self.ops.advance((id, false), |ops| {
+        self.ops.advance(own, |ops| {
             if branch == 2 {
                 ops.queue_router_rows(id, rows)?;
             }
@@ -522,12 +527,7 @@ impl NanoSession {
             } else {
                 ops.queue_recurrent_rows(id, pass)
             }
-        })?;
-        if branch != 0 {
-            self.ops
-                .advance((id, true), |ops| ops.queue_feed_forward_rows(id, rows))?;
-        }
-        Ok(())
+        })
     }
 
     /// End the open prompt pass behind its last layer.

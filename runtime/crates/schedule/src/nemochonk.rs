@@ -7,8 +7,10 @@
 use crate::routed::ranks_above;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS as EXPERTS};
 
+mod clock;
 mod crew;
 mod rows;
+pub use clock::{BlockTimes, Clock, feed_forward};
 pub use crew::{Alone, Crew, hand_out};
 pub use rows::{
     RowOperators, RowSpace, advance_rows, prompt_cuts, route_rows, routed_rows, target_rows,

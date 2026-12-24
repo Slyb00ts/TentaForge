@@ -6448,6 +6448,16 @@ impl AdapterModelStepExecutor {
             .filter(|(_, source)| **source == Source::Fresh)
             .map(|(step, _)| step)
             .collect();
+        // **No chain starts before a prompt's call** (ADR-0062 amendment of 2026-12-24): the round would run its own pass and
+        // the one after, land both ([`Self::land_before_a_prompt`]) and only then answer, so every decoder waited one pass
+        // longer once a burst (NemoChonk Nano on the GB10: 68 ms between rounds of 34). A chain that runs goes on, one pass
+        // a round.
+        if self.next_call == tenta_schedule::planner::NextCall::Prompt
+            && live.is_none()
+            && fresh.len() == steps.len()
+        {
+            return Ok(None);
+        }
         let draws: Vec<bool> = steps
             .iter()
             .map(|step| self.chain_draws(step.slot))

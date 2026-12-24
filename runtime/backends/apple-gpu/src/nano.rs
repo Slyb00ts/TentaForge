@@ -21,7 +21,6 @@
 //! need not wait for all of it. Its rows wait in the streams, and the state it has written so far is a copy ([`CutPass`]):
 //! until its last block has run, its seats stand where they stood.
 
-mod clock;
 mod coded;
 #[cfg(test)]
 mod coded_device_tests;

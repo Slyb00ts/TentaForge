@@ -9,7 +9,7 @@
 //! every stage. A stage's thread queues them on its card in that order and hands the rows on. A target on one card is a
 //! lone stage and has no such thread: the driver's own queues the rows, so the card does not wait for another to wake.
 //! The passes of a prompt stand in a list of their own on every stage. Without a budget the stages walk it to its end,
-//! overlapped. Under one, each stage walks it for that long between two rounds and may stop between two layers of a
+//! overlapped. Under one, each stage walks it for that long between two rounds and may stop between two operators of a
 //! pass.
 //!
 //! **The gaps of a round.** The driver gives a prompt its walk once it has read the round before, so the round crosses the

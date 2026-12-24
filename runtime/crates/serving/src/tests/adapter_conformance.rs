@@ -9166,14 +9166,17 @@ fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
 /// in flight and none is adopted; on seats that rewind under any other plan, and on seats that cannot rewind, where the
 /// chained step is kept beside the chunk, every round chains its step after and lands it before the round ends: no
 /// step is left in flight for the prompt's call to wait on, and every seat holds the step adopted. Told a decode round
-/// comes next, every round leaves its step in flight. The picks are the same on every road.
+/// comes next, every round leaves its step in flight. **No chain starts before a prompt's call** (the same ADR's amendment
+/// of 2026-12-24): where every round is followed by one, no step runs ahead, so a round answers after its own pass; the
+/// kept rounds here go on with a chain that a round followed by a decode round began. The picks are the same on every road.
 ///
 /// **Mutation (run).** Read `NextCall::Prompt` as `NextCall::Decode` in `chain_rides` (or hand `kept_beside_a_prompt` as
 /// `true`): the lone-row rounds chain and the first assertion fails. Read it as `NextCall::Rides` (or hand
 /// `kept_beside_a_prompt` as `false`): the kept rounds stop chaining, adopt nothing, and the second fails. Drop the
 /// landing (`land_before_a_prompt` doing nothing): the kept rounds leave their steps in flight and the second fails.
 /// Land before the round's picks are held (inside `chain_round`): holding them drops the adopted steps and the second
-/// fails.
+/// fails. Let a chain start before a prompt's call (no such return in `chain_round`): the rounds that only prompts follow
+/// hold their next step adopted and the third fails.
 #[test]
 fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
     use crate::execute::{BatchedStep, DecodedRow};
@@ -9182,7 +9185,7 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
     let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
     // every round's chain positions after its batch and after each step, whether every seat holds an adopted step
     // after the round, and every pick
-    let run = |rewinds: bool, lone_row: bool, next: NextCall| {
+    let run = |rewinds: bool, lone_row: bool, first: NextCall, next: NextCall| {
         let (mut fixture, mut executor, _binding) =
             create_model_bound_executor_with_seats(vocab, 4);
         executor.set_chained_greedy(true);
@@ -9195,8 +9198,8 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
         }
         let mut state = [(2_u32, 4_u64), (5, 9)];
         let (mut chained, mut adopted, mut picks) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..6 {
-            executor.note_next_call(next);
+        for round in 0..6 {
+            executor.note_next_call(if round == 0 { first } else { next });
             let steps: Vec<BatchedStep> = slots
                 .iter()
                 .zip(&state)
@@ -9231,18 +9234,21 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
     let chains = |rounds: &[Vec<Option<u64>>]| rounds.iter().flatten().any(Option::is_some);
     let every_round_chains =
         |rounds: &[Vec<Option<u64>>]| rounds.iter().all(|round| round.iter().any(Option::is_some));
-    let (_, _, plain_picks) = run(true, true, NextCall::Decode);
-    let (cut, cut_adopted, cut_picks) = run(true, true, NextCall::Prompt);
+    let (_, _, plain_picks) = run(true, true, NextCall::Decode, NextCall::Decode);
+    let (cut, cut_adopted, cut_picks) = run(true, true, NextCall::Prompt, NextCall::Prompt);
     assert!(
         !chains(&cut) && !cut_adopted.iter().any(|held| *held),
         "a round a prompt's call follows chained on a lone-row plan: {cut:?}, adopted {cut_adopted:?}"
     );
     assert_eq!(cut_picks, plain_picks, "a pick moved on the lone-row plan");
     for (rewinds, lone_row) in [(true, false), (false, true), (false, false)] {
-        let (decode, _, decode_picks) = run(rewinds, lone_row, NextCall::Decode);
-        let (kept, kept_adopted, kept_picks) = run(rewinds, lone_row, NextCall::Prompt);
+        let (decode, _, decode_picks) = run(rewinds, lone_row, NextCall::Decode, NextCall::Decode);
+        let (kept, kept_adopted, kept_picks) =
+            run(rewinds, lone_row, NextCall::Decode, NextCall::Prompt);
         assert!(
-            every_round_chains(&decode) && !chains(&kept) && kept_adopted.iter().all(|held| *held),
+            every_round_chains(&decode)
+                && !chains(&kept[1..])
+                && kept_adopted[1..].iter().all(|held| *held),
             "a round whose chained step is kept beside a prompt did not land it adopted (rewinds {rewinds}, lone row \
              {lone_row}): {kept:?}, adopted {kept_adopted:?}, against {decode:?}"
         );
@@ -9250,11 +9256,22 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
             kept_picks, decode_picks,
             "a pick moved (rewinds {rewinds}, lone row {lone_row})"
         );
+        let (beside, beside_adopted, beside_picks) =
+            run(rewinds, lone_row, NextCall::Prompt, NextCall::Prompt);
+        assert!(
+            !chains(&beside) && !beside_adopted.iter().any(|held| *held),
+            "a chain started before a prompt's call (rewinds {rewinds}, lone row {lone_row}): {beside:?}, adopted \
+             {beside_adopted:?}"
+        );
+        assert_eq!(
+            beside_picks, decode_picks,
+            "a pick moved beside prompts (rewinds {rewinds}, lone row {lone_row})"
+        );
     }
 }
 
 /// **A seat that joins beside adopted steps before a prompt's call runs in their pass** (ADR-0062 amendment of
-/// 2026-12-07, the fold): two greedy seats ride the chain with a prompt's call after every round, so each round lands
+/// 2026-12-07, the fold): two greedy seats ride the chain with a prompt's call after every round but the first, so each lands
 /// its step after adopted; a third seat joins at the fourth round. That round runs the joiner's step and the others'
 /// next steps in one call: the joiner is answered, the others hold their next steps adopted, nothing is in flight.
 /// Three decode rounds follow (`NextCall::Decode`, the joiner catching up). On seats that rewind and on seats that
@@ -9290,7 +9307,7 @@ fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
             if round == 3 {
                 executor.open_request(slots[2], false);
             }
-            executor.note_next_call(if round < 6 {
+            executor.note_next_call(if (1..6).contains(&round) {
                 NextCall::Prompt
             } else {
                 NextCall::Decode

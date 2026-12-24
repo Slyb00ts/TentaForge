@@ -1062,6 +1062,191 @@ fn a_call_that_yielded_goes_after_the_round() {
     );
 }
 
+/// **What prompts were offered between every two steps of a decoder** (its budgets in milliseconds and the time they ran),
+/// where rounds take 90 ms beside a gap of 125 ms, so the gap leaves 35 ms and a prompt gets its share of 54. Two prompts
+/// of 360 tokens, a chunk of 128 a call, the backend cutting every call into two segments of `segment` for a whole chunk:
+/// the second one ends its pass inside a gap with the next call waiting. A slice holds `hold`, and `outlasts` is
+/// the backend's [`BackendRules::share_outlasts_hold`]. The gaps between the first call and the last.
+fn offers_a_gap(segment: Duration, hold: Duration, outlasts: bool) -> Vec<(Vec<u16>, Duration)> {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600], vec![1, 0, 1, 0], vec![0, 1, 0, 1]])
+        .pausing_prefill_per_token(segment * 2 / 128)
+        .pausing_decode(Duration::from_millis(90))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(2)
+        .cutting_packed_passes()
+        .counting_passes();
+    let mut world = ConcurrentWorld::over(steps).expect("a three-seat world");
+    world.serving.set_prefill_slice(hold);
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(125)),
+        prefill_call_rows: 128,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 1,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        share_outlasts_hold: outlasts,
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    // the driver's figure of a round's cost settles
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    // each prompt answers one token, read off its own rows: a round of it alone runs no pass and steps no decoder
+    for seat in 1..=2 {
+        world
+            .seat(&prompt_of(60).overriding(ConfigKey::MaxTokens, 1))
+            .unwrap_or_else(|_| panic!("prompt {seat}"));
+    }
+    for _ in 0..100_000 {
+        if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    let rounds: Vec<Duration> = steps
+        .order
+        .iter()
+        .zip(&steps.order_times)
+        .filter(|(step, _)| **step == (0, StepKind::Decode))
+        .map(|(_, at)| *at)
+        .collect();
+    let written = steps
+        .order
+        .iter()
+        .filter(|(slot, kind)| *slot > 0 && *kind == StepKind::Prefill)
+        .count();
+    assert!(written >= 6, "both prompts were written: {written} chunks");
+    let (first, last) = match steps.cut_offers.as_slice() {
+        [first, .., last] => (first.1, last.2),
+        offers => panic!("no call was cut: {offers:?}"),
+    };
+    assert!(
+        rounds.last().is_some_and(|round| *round > last),
+        "the decoder outlived the prompts"
+    );
+    rounds
+        .windows(2)
+        .filter(|pair| pair[1] > first && pair[0] < last)
+        .map(|pair| {
+            let own = steps
+                .cut_offers
+                .iter()
+                .filter(|(_, began, _)| *began >= pair[0] && *began < pair[1]);
+            (
+                own.clone().map(|(budget, _, _)| *budget).collect(),
+                own.map(|(_, began, ended)| *ended - *began).sum(),
+            )
+        })
+        .collect()
+}
+
+/// **A gap holds one share of prompt time, whichever calls run it** (ADR-0013 amendment of 2026-12-24): a pass that ends
+/// inside a gap leaves the call behind it the rest of the share, and where that is under the floor of 24 ms the decoders'
+/// round goes first. What a gap leaves of its share, because a segment ends with a layer, the next one adds to its own, up
+/// to the floor. **And a prompt moves in every gap**, however long the round is.
+///
+/// **Mutation caught.** Offering the second call a share of its own (`written` left at zero) runs 80 ms of prompts in a gap
+/// of 54; keeping what earlier gaps ran (no reset at a round, `note_round_turn`) offers less than a share behind a round;
+/// owing nothing (`gap_owed` left at zero) writes 40 ms a gap where the share is 54.
+#[test]
+fn calls_of_one_gap_share_one_share_and_a_prompt_moves_in_every_gap() {
+    // a prompt's last chunk is shorter, and so are its two segments: 17, 34 and 46 ms
+    let whole: [(u64, &[&[u16]]); 3] = [
+        (
+            20,
+            &[
+                &[54],
+                &[78, 58],
+                &[78, 58],
+                &[78, 60, 40],
+                &[74],
+                &[78, 58],
+                &[78],
+            ],
+        ),
+        (
+            40,
+            &[
+                &[54],
+                &[68, 28],
+                &[54],
+                &[68],
+                &[78, 43],
+                &[57],
+                &[71],
+                &[78, 38],
+                &[57],
+            ],
+        ),
+        (
+            54,
+            &[
+                &[54],
+                &[54],
+                &[54],
+                &[54],
+                &[54],
+                &[61],
+                &[69],
+                &[69],
+                &[69],
+                &[69],
+                &[69],
+                &[76],
+            ],
+        ),
+    ];
+    for (segment, budgets) in whole {
+        let gaps = offers_a_gap(Duration::from_millis(segment), crate::HOLD, true);
+        let offered: Vec<&[u16]> = gaps.iter().map(|(own, _)| own.as_slice()).collect();
+        assert_eq!(offered, budgets, "segments of {segment} ms: {gaps:?}");
+        let ran: Duration = gaps.iter().map(|(_, ran)| *ran).sum();
+        let share = Duration::from_millis(54) * u32::try_from(gaps.len()).expect("a few gaps");
+        assert!(
+            ran <= share,
+            "segments of {segment} ms ran {ran:?} of {share:?}"
+        );
+    }
+}
+
+/// **A slice beside decoders lasts as long as the gap's share, however short its hold**: a pass that spent the hold leaves
+/// the rest of the share to the next call, and so does the last pass of a prompt.
+///
+/// **Mutation caught.** Reading the hold first (`after_call`) ends the slice with every pass, and a gap of 54 ms holds one
+/// segment of 20.
+#[test]
+fn a_spent_hold_leaves_the_rest_of_the_share_to_the_next_call() {
+    for segment in [20, 40, 54] {
+        let [long, short] = [crate::HOLD, Duration::from_millis(1)]
+            .map(|hold| offers_a_gap(Duration::from_millis(segment), hold, true));
+        assert_eq!(long, short, "segments of {segment} ms");
+    }
+}
+
+/// **Where the backend's share does not outlast the hold, a spent hold ends the slice** ([`BackendRules::share_outlasts_hold`],
+/// the Apple GPU): a gap holds one call, whatever is left of its share. The gap in which the first prompt ends holds one of
+/// each prompt: the round that answers its only token steps no decoder, and a new slice begins behind it. A hold that lasts
+/// changes nothing.
+///
+/// **Mutation caught.** Going on without asking the rule offers a second call of 58 ms in the second gap.
+#[test]
+fn a_spent_hold_ends_the_slice_where_the_share_does_not_outlast_it() {
+    let segment = Duration::from_millis(20);
+    let spent = offers_a_gap(segment, Duration::from_millis(1), false);
+    let calls: Vec<usize> = spent.iter().map(|(own, _)| own.len()).collect();
+    assert_eq!(calls, [1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1], "{spent:?}");
+    let lasting = |outlasts| offers_a_gap(segment, crate::HOLD, outlasts);
+    assert_eq!(lasting(false), lasting(true));
+}
+
 /// **A held packed cut is re-issued exactly, and nothing joins it** (ABI 82): a shorter prompt seated while the first
 /// packed call's cut is held (the host's order names it first) waits for the held call's last segment; every segment of
 /// a cut call is the same chunks in the same order, so the backend never gives a held cut up, and the late prompt is

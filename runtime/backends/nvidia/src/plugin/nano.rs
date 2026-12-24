@@ -1185,7 +1185,7 @@ impl StepEngine for CudaNanoEngine {
     /// pieces of a run need no cut of their own.
     fn wide_pass_rows(&self) -> Option<usize> {
         let rows = self.span.block_rows();
-        (rows > placement::NVIDIA_LONGEST_PROMPT_PASS as usize).then_some(rows)
+        (rows > self.limits.max_rows).then_some(rows)
     }
 
     /// The block's scratch is there from the load on.

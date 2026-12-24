@@ -725,8 +725,8 @@ mod tests {
 
     /// Prompts of several seats leave in the passes they share what each leaves alone: the scores of its last row and of the
     /// decode row behind it. So they do on both sides of the position from which the index selects, and where the call stops
-    /// between two layers for decode rows of two more seats, which keep their bits too. A call that is given up leaves its
-    /// seats where they stood, and a seat that met no number is lost alone.
+    /// between two operators for decode rows of two more seats, which keep their bits too. A call that is given up leaves its
+    /// seats where they stood, and a seat that met no number is lost alone. A prompt's chunks may have any length.
     #[test]
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn prompts_share_passes_that_stop_and_keep_their_bits() {
@@ -781,7 +781,7 @@ mod tests {
         let decoding = |turn: usize| move |_: usize| 9000 + 13 * turn as u32;
         let decoded = DECODING.map(|seat| {
             start(&mut span, seat, 50);
-            let steps = (0..200).map(|turn| step(&mut span, &[seat], &decoding(turn))[0]);
+            let steps = (0..400).map(|turn| step(&mut span, &[seat], &decoding(turn))[0]);
             steps.collect::<Vec<_>>()
         });
         // A seat whose state holds no number, between two healthy ones.
@@ -889,6 +889,17 @@ mod tests {
                 }
             }
         }
+        // A prompt leaves the same however long its chunks are: a served one takes whole blocks on one card, half ones on a span.
+        let long = prompt(0, 4000);
+        let left = [256, 1024, 2048].map(|chunk| {
+            span.reset(0).unwrap();
+            for own in long.chunks(chunk) {
+                assert!(!walk(&mut span, &[(0, own.to_vec())], &[0], None));
+            }
+            [hash(&span, 0), step(&mut span, &[0], &next)[0]]
+        });
+        assert!(left[0].iter().all(Option::is_some));
+        assert_eq!(left, [left[0]; 3]);
     }
 
     /// Every score of every decode step of the whole model has the bits that the same launches leave one by one. The

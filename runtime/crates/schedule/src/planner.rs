@@ -180,11 +180,11 @@ pub const fn prompt_is_cut(rules: &BackendRules, tokens: usize) -> bool {
     }
 }
 
-/// **What a cut prompt pass runs between two decode rounds at the least**: [`CUT_SHARE_PERCENT`] of the last round's cost
+/// **What a cut prompt pass runs between two decode rounds at the least**: `percent` of the last round's cost
 /// (`round_cost`), at least [`CUT_FLOOR`] and at most `gap`.
 #[must_use]
-pub fn cut_share(gap: Duration, round_cost: Duration) -> Duration {
-    (round_cost * CUT_SHARE_PERCENT / 100)
+pub fn cut_share(gap: Duration, round_cost: Duration, percent: u32) -> Duration {
+    (round_cost * percent / 100)
         .max(CUT_FLOOR)
         .min(gap.max(CUT_FLOOR))
 }
@@ -194,34 +194,74 @@ fn budget_ms(budget: Duration) -> u16 {
     u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
 }
 
-/// **The cut budget the driver offers a prompt call while decoders wait** (ABI 80): [`cut_share`]. A backend may run the
-/// pass whole; where it cuts, the call is offered again after the round.
+/// **The cut budget the driver offers a prompt call while decoders wait** (ABI 80): [`cut_share`] of
+/// [`CUT_SHARE_PERCENT`]. A backend may run the pass whole; where it cuts, the call is offered again after the round.
 #[must_use]
 pub fn cut_budget(gap: Duration, round_cost: Duration) -> u16 {
-    budget_ms(cut_share(gap, round_cost))
+    budget_ms(cut_share(gap, round_cost, CUT_SHARE_PERCENT))
 }
 
-/// **The cut budget the driver offers a packed call the backend cuts while decoders wait** (ABI 82, the ADR-0013
-/// amendment of 2026-12-11 on a packed call's cut): what the decode gap still leaves of `gap` after `since_offer` (the
-/// time since the decoders' last offer) and, for a call's first segment, `start`: what a first segment last ran past its
-/// budget (the pass's start, which no layer count prices: the first segment of a 2,048-row packed pass of Qwen4-35B-A3B
-/// ran 295 to 308 ms on a 220 to 230 ms budget); at least [`cut_share`] of the last round's `round_cost`.
-/// **The gap runs from offer to offer** (ADR-0062, as in [`decode_round_due`]), so it holds one round: right after a round
-/// `since_offer` is that round, and the next one is the next gap's (ADR-0013 amendment of 2026-12-23 on a gap's one round).
-/// A burst of short prompts is written in a few such segments, the decoders served once a gap: [`cut_share`] alone cut
+/// **What prompts get of one decode gap** where the backend cuts packed calls (ABI 82, the ADR-0013 amendment of 2026-12-11
+/// on a packed call's cut): what the gap leaves, and at least a share of the last round. **The gap runs from offer to
+/// offer** (ADR-0062, as in [`decode_round_due`]), so it holds one round (ADR-0013 amendment of 2026-12-23), **and it holds
+/// one share, whichever calls run it** (the amendment of 2026-12-24).
+///
+/// A burst of short prompts is written in a few such segments, the decoders served once a gap: the share alone cut
 /// Qwen4-35B-A3B's packed 2,048-row passes into a layer each, a round between every two, and eight 1K prompts' last first
 /// token came at 7.3 s where whole passes took 3.6 s. Where rounds are so long that the gap leaves nothing, the share is
 /// what a long prompt's chunk gets beside them: 24 ms there would starve the prompt and hardly help the decoders
 /// (the coordinator, 2026-12-23).
-#[must_use]
-pub fn packed_cut_budget(
-    gap: Duration,
-    since_offer: Duration,
-    round_cost: Duration,
-    start: Duration,
-) -> u16 {
-    let budget = gap.saturating_sub(since_offer).saturating_sub(start);
-    budget_ms(budget.max(cut_share(gap, round_cost)))
+#[derive(Clone, Copy, Debug)]
+pub struct GapShare {
+    pub gap: Duration,
+    /// What the last round cost.
+    pub round_cost: Duration,
+    /// The share, in percent of a round ([`BackendRules::cut_share_percent`]).
+    pub percent: u32,
+    /// What prompts have run since that round.
+    pub written: Duration,
+    /// What the gap before left of its share ([`Self::owes`]).
+    pub owed: Duration,
+}
+
+impl GapShare {
+    fn left(&self, since_offer: Duration, start: Duration) -> Duration {
+        let share = cut_share(self.gap, self.round_cost, self.percent) + self.owed;
+        let gap = self.gap.saturating_sub(since_offer);
+        gap.saturating_sub(start)
+            .max(share.saturating_sub(self.written))
+    }
+
+    /// **The budget of the next call**, `since_offer` behind the decoders' last offer: what the gap leaves less, for a
+    /// call's first segment, `start` (what a first segment last ran past its budget, which no layer count prices: the first
+    /// segment of a 2,048-row packed pass of Qwen4-35B-A3B ran 295 to 308 ms on a 220 to 230 ms budget), or the rest of the
+    /// share if that is more. A call that goes although the share is spent (no round was ready) is offered the floor.
+    #[must_use]
+    pub fn budget(&self, since_offer: Duration, start: Duration) -> u16 {
+        budget_ms(self.left(since_offer, start).max(CUT_FLOOR))
+    }
+
+    /// **Whether a call behind another waits for the decoders' round**: where less than [`CUT_FLOOR`] is left to it. The first
+    /// call of a gap never does, so every gap moves a prompt.
+    ///
+    /// A pass that ended in a gap had the next one start behind it on a share of its own. On the GB10 24 and 32 clients of
+    /// NemoChonk Nano then waited 184 and 246 ms where a round and a share are 153 and 186 (TF-P02-142).
+    #[must_use]
+    pub fn is_spent(&self, since_offer: Duration, start: Duration) -> bool {
+        !self.written.is_zero() && self.left(since_offer, start) < CUT_FLOOR
+    }
+
+    /// **What the prompts of the next gap are owed**: the part of this share that they did not run, at most [`CUT_FLOOR`], and
+    /// nothing where none ran. A segment ends with a layer, and a layer that would end past the budget waits for the next
+    /// segment. On the GB10 a layer of 2,048 rows takes about 30 ms, so a share of 60 % wrote 41 to 48 % of a round
+    /// (TF-P02-142).
+    #[must_use]
+    pub fn owes(&self) -> Duration {
+        if self.written.is_zero() {
+            return Duration::ZERO;
+        }
+        self.left(self.gap, Duration::ZERO).min(CUT_FLOOR)
+    }
 }
 
 /// **What the chunks a slice has run so far say a prompt costs** (moved from the serving driver's `SlicePrice`, ADR-0069
@@ -1201,6 +1241,13 @@ pub struct BackendRules {
     /// waiting seat the cut pass takes ([`pack_cut_prompts`]) with the cut budget ([`packed_rows_while_decoders_wait`]);
     /// `None` elsewhere, where such a call runs whole and is capped at what the budget writes.
     pub packed_cut: Option<PackedCut>,
+    /// **What a packed call that is cut gets of a round at the least**, in percent ([`GapShare`]): [`CUT_SHARE_PERCENT`],
+    /// and what the owner chose for a target.
+    pub cut_share_percent: u32,
+    /// **Whether calls that are cut go on in a gap whose share lasts, though the slice's hold is spent** (ADR-0013 amendment of
+    /// 2026-12-24). It fills the gap, so a prompt ends sooner and fewer rounds fit beside it. A measured value of the backend;
+    /// `false` ends the slice with its hold.
+    pub share_outlasts_hold: bool,
     /// **Where the attached drafter's drafts stop paying** ([`DraftBreakEven`]): past its break-even a seat that has
     /// not drafted starts undrafted and drafts once the measured acceptance pays at the live seats. `None` where no row
     /// is measured: the gate decides as before.
@@ -1397,6 +1444,8 @@ impl BackendRules {
         decode_gap: None,
         prompt_cut: None,
         packed_cut: None,
+        cut_share_percent: CUT_SHARE_PERCENT,
+        share_outlasts_hold: true,
         draft_break_even: None,
         first_probe_after: None,
         late_probes: false,
@@ -1792,6 +1841,17 @@ pub fn plan_verify<S: Copy>(
 
 #[cfg(test)]
 mod tests {
+    /// A gap whose prompts have run nothing yet, on the share of every target without its own.
+    fn fresh(gap: Duration, round_cost: Duration) -> super::GapShare {
+        super::GapShare {
+            gap,
+            round_cost,
+            percent: super::CUT_SHARE_PERCENT,
+            written: Duration::ZERO,
+            owed: Duration::ZERO,
+        }
+    }
+
     /// **A short last chunk is balanced against the one before it, on the grid, and nothing else is** (ADR-0055
     /// amendment of 2026-12-15): over the chunk of 1,024, the grid of 256 and the floor of 240, every prompt length
     /// whose last chunk is 1 to 239 rows (and is longer than one chunk) is cut once in its last two chunks, on the grid,
@@ -3511,17 +3571,11 @@ mod tests {
     #[test]
     fn a_packed_cut_is_offered_what_the_decode_gap_leaves() {
         let ms = Duration::from_millis;
-        assert_eq!(super::packed_cut_budget(ms(250), ms(0), ms(18), ms(0)), 250);
+        assert_eq!(fresh(ms(250), ms(18)).budget(ms(0), ms(0)), 250);
+        assert_eq!(fresh(ms(250), ms(18)).budget(ms(100), ms(0)), 150);
+        assert_eq!(fresh(ms(250), ms(18)).budget(ms(0), ms(80)), 170);
         assert_eq!(
-            super::packed_cut_budget(ms(250), ms(100), ms(18), ms(0)),
-            150
-        );
-        assert_eq!(
-            super::packed_cut_budget(ms(250), ms(0), ms(18), ms(80)),
-            170
-        );
-        assert_eq!(
-            super::packed_cut_budget(ms(250), ms(240), ms(18), ms(0)),
+            fresh(ms(250), ms(18)).budget(ms(240), ms(0)),
             u16::try_from(CUT_FLOOR.as_millis()).expect("a floor in ms")
         );
     }
@@ -3536,7 +3590,7 @@ mod tests {
     fn a_packed_cut_beside_long_rounds_is_offered_a_rounds_share() {
         let ms = Duration::from_millis;
         let after = |gap, round| {
-            let budget = super::packed_cut_budget(ms(gap), ms(round), ms(round), ms(0));
+            let budget = fresh(ms(gap), ms(round)).budget(ms(round), ms(0));
             assert!(budget >= super::cut_budget(ms(gap), ms(round)));
             budget
         };
@@ -3549,6 +3603,51 @@ mod tests {
         assert_eq!(after(125, 90), 54);
         assert_eq!(after(125, 205), 123);
         assert_eq!(after(125, 250), 125);
+    }
+
+    /// **Two calls of one gap share one round's share** (TF-P02-142): beside rounds of 90 ms the gap of 125 ms leaves
+    /// less than the share of 54, so a call behind one of 20 ms gets 34, and behind one of 40 ms the decoders go first.
+    /// Beside short rounds the gap itself is longer than the share, and the time since the offer holds the first call.
+    /// What a gap leaves of its share is the next one's, up to the floor.
+    ///
+    /// **Mutation caught.** Offering the share whole again answers 54 behind both calls; making the first call of a gap
+    /// wait too writes no prompt beside a round past the gap; owing without a bound owes 34 behind 20 ms; reading
+    /// [`CUT_SHARE_PERCENT`] for the target's own percent answers 60 for 85.
+    #[test]
+    fn a_gap_holds_one_share() {
+        let ms = Duration::from_millis;
+        let share = |round, written, owed| super::GapShare {
+            written: ms(written),
+            owed: ms(owed),
+            ..fresh(ms(125), ms(round))
+        };
+        let after = |round, written, owed| {
+            let (own, since) = (share(round, written, owed), ms(round + written));
+            (own.budget(since, ms(0)), own.is_spent(since, ms(0)))
+        };
+        assert_eq!(after(90, 0, 0), (54, false));
+        assert_eq!(after(90, 20, 0), (34, false));
+        assert_eq!(after(90, 30, 0), (24, false));
+        assert!(after(90, 31, 0).1 && after(90, 40, 0).1 && after(90, 60, 0).1);
+        assert_eq!(after(90, 60, 0).0, 24, "no round was ready");
+        assert_eq!(after(90, 0, 14), (68, false));
+        assert_eq!(after(90, 40, 14), (28, false));
+        assert_eq!(after(30, 40, 0), (55, false));
+        assert!(after(30, 72, 0).1);
+        assert_eq!(share(90, 40, 0).owes(), ms(14));
+        assert_eq!(share(90, 60, 14).owes(), ms(8));
+        assert_eq!(share(90, 20, 0).owes(), CUT_FLOOR);
+        assert_eq!(share(90, 0, 14).owes(), ms(0), "no prompt ran");
+        assert_eq!(share(30, 70, 0).owes(), ms(0), "the gap gave more");
+        let most = super::GapShare {
+            percent: 85,
+            ..share(100, 0, 0)
+        };
+        assert_eq!(most.budget(ms(100), ms(0)), 85);
+        for round in [1, 30, 78, 125, 400] {
+            assert!(!after(round, 0, 0).1, "a round of {round} ms");
+            assert!(after(round, 0, 0).0 >= 24);
+        }
     }
 
     /// [`super::burst_lead`]: only where two prompts or more wait, none has started (or the head is the lead's own, going

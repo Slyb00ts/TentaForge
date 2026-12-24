@@ -22560,7 +22560,11 @@ fn precision_of(
             &classes,
         ) {
             (Some(rows), "gemma4-wide-pass")
-        } else if let Some(rows) = backend::nvidia_nano_pass(arguments.backend, &classes) {
+        } else if let Some(rows) = backend::nvidia_nano_pass(
+            arguments.backend,
+            arguments.member.is_none() && arguments.devices.len() <= 1,
+            &classes,
+        ) {
             (Some(rows), "nano-wide-pass")
         } else {
             (None, "default")
