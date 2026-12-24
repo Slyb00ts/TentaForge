@@ -1581,8 +1581,8 @@ impl HeldTower {
 
 /// **What a planned vision tower holds as one card's placement report reads it** (TF-P02-136):
 /// `(device, host)` bytes at `seats` seats on the tower's own card (`tower_card`), and nothing on
-/// any other — beside a tensor group the tower is a one-card model on rank zero's card, so the
-/// other ranks' reports are read as they stand.
+/// any other — beside a model over several cards the tower is a one-card model on the first, so the
+/// others' reports are read as they stand.
 pub(crate) fn tower_held_on(
     tower: crate::backend::TowerSizing,
     tower_card: u64,
@@ -1605,11 +1605,20 @@ fn tower_not_run(name: &str, profile: &str, backend: crate::backend::Backend) ->
     )
 }
 
+/// Why a span of layers on `backend` refuses the tower file `name` of `profile`, before anything is placed.
+fn tower_not_spanned(name: &str, profile: &str, backend: crate::backend::Backend) -> String {
+    format!(
+        "--mmproj {name}: a model the `{}` backend cuts by its layers over several cards reads no image rows of a tower \
+         of profile {profile}; serve it on one card, or as a tensor group (--span tensor) where the model has one",
+        backend.as_str()
+    )
+}
+
 /// **The start-up line of a loaded vision tower** (TF-P02-136), in the shape of `tenta drafter=`:
 /// what was loaded, the seats, the most rows one image may leave and the bytes a seat's region
 /// holds (the backend's `get_cross_region`), what the plan counted as held and what the card
-/// measured, and the time. `card` is the card the tower is on: the model's own, or rank zero's
-/// beside a tensor group.
+/// measured, and the time. `card` is the card the tower is on: the model's own, or the first of a
+/// model over several.
 fn tower_line(
     (name, profile): (&str, &str),
     card: u64,
@@ -2805,8 +2814,8 @@ pub(crate) struct PluginHost {
     /// (TF-P02-136, `--mmproj`): every placement report of the loading card counts its bytes at the
     /// report's seats as held, until the tower is loaded and the card holds them itself.
     tower_plan: std::cell::Cell<Option<crate::backend::TowerSizing>>,
-    /// **The card the vision tower loads on, when it is not the loading card** (TF-P02-136): rank
-    /// zero's beside an in-process tensor group, set before the tower is planned, so that card's
+    /// **The card the vision tower loads on, when it is not the loading card** (TF-P02-136): the
+    /// first of a model over several cards, set before the tower is planned, so that card's
     /// reports alone count the tower and its row opens there. `None`: the card loads begin on.
     tower_ordinal: std::cell::Cell<Option<u64>>,
     /// **The ceiling over everything this server holds on each device** (`--vram`, owner
@@ -5144,8 +5153,8 @@ impl PluginHost {
         self.ordinal.set(ordinal);
     }
 
-    /// **Where the vision tower loads** (TF-P02-136): rank zero's card beside an in-process tensor
-    /// group. Only that card's reports count the planned tower, and its row opens there.
+    /// **Where the vision tower loads** (TF-P02-136): the first card of a model over several. Only
+    /// that card's reports count the planned tower, and its row opens there.
     pub(crate) fn tower_on(&self, ordinal: u64) {
         self.tower_ordinal.set(Some(ordinal));
     }
@@ -7714,11 +7723,12 @@ impl PluginHost {
     /// **Plans the vision tower `--mmproj` names, before any placement is read** (TF-P02-136,
     /// ADR-0065): the backend must declare `tower-attachment` (ABI 38), the file must be an mmproj
     /// the vision artifact admits, of a tower an engine of the backend runs
-    /// ([`crate::backend::runs_tower`]), and from here every placement report of
+    /// ([`crate::backend::runs_tower`]) and, `over_layers`, whose rows a span of layers reads
+    /// ([`crate::backend::pairs_a_tower_with_a_span`]), and from here every placement report of
     /// the loading card counts the tower's bytes ([`crate::backend::tower_sizing`]) at the report's
     /// seats as held, so the slot count, the pool and the drafter leave it its room. **Every
     /// refusal stops the command**: an operator who wrote `--mmproj` wants images.
-    pub(crate) fn plan_tower(&self, path: &Path) -> io::Result<PlannedTower> {
+    pub(crate) fn plan_tower(&self, path: &Path, over_layers: bool) -> io::Result<PlannedTower> {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -7748,6 +7758,14 @@ impl PluginHost {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 tower_not_run(&name, artifact.profile(), self.chosen),
+            ));
+        }
+        if over_layers
+            && !crate::backend::pairs_a_tower_with_a_span(self.chosen, artifact.profile())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                tower_not_spanned(&name, artifact.profile(), self.chosen),
             ));
         }
         let vision = artifact
@@ -7791,6 +7809,7 @@ impl PluginHost {
             crate::backend::weights_the_backend_answered(&working).unwrap_or(arena),
             (u64::from(vision.max_rows), u64::from(vision.projection)),
             crate::backend::TowerWindow::of(&working),
+            crate::backend::tower_pool_images(artifact.profile()),
         );
         self.tower_plan.set(Some(sizing));
         Ok(PlannedTower {
@@ -11260,6 +11279,44 @@ mod tests {
         }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         assert!(runs_tower(Backend::AppleGpu, nano));
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        assert!(runs_tower(Backend::Nvidia, nano));
+    }
+
+    /// **A span of layers takes the rows of the towers its first card reads, and no other**: Nano's on NVIDIA; anywhere
+    /// else the start is refused with the file, the tower's profile and the backend.
+    ///
+    /// **Mutation.** Answer for every tower of a listed backend, or for every backend of Nano's tower: this fails.
+    #[test]
+    fn a_span_of_layers_names_the_tower_it_does_not_read() {
+        use crate::backend::{Backend, pairs_a_tower_with_a_span};
+        use tenta_serving::vision_artifact::{NEMOCHONK_VISION_PROFILE_NAME, VISION_PROFILE};
+        for backend in [Backend::Amd, Backend::Cpu] {
+            for profile in [NEMOCHONK_VISION_PROFILE_NAME, VISION_PROFILE] {
+                assert!(
+                    !pairs_a_tower_with_a_span(backend, profile),
+                    "{}",
+                    backend.as_str()
+                );
+                let said = super::tower_not_spanned("t.gguf", profile, backend);
+                for part in [
+                    "--mmproj t.gguf",
+                    profile,
+                    backend.as_str(),
+                    "by its layers",
+                ] {
+                    assert!(said.contains(part), "{part}: {said}");
+                }
+            }
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            assert!(pairs_a_tower_with_a_span(
+                Backend::Nvidia,
+                NEMOCHONK_VISION_PROFILE_NAME
+            ));
+            assert!(!pairs_a_tower_with_a_span(Backend::Nvidia, VISION_PROFILE));
+        }
     }
 
     /// **Group 26 is asked only of a declaration that makes it present** (S24-12b-i review L4): the

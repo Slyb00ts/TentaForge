@@ -170,7 +170,7 @@ impl<E: StepEngine> ServedModel<E> {
     ) -> NvidiaResult<()> {
         // a model that never chains is told so in its own words: only a live step is a wait the contract names
         // (every engine that chains defers a step but the Stream engine, whose plain passes stay synchronous)
-        if self.images.is_some() || !self.engine.chain_supported() {
+        if !self.images_run_as_text() || !self.engine.chain_supported() {
             return Err(NvidiaRefusal::StepInFlight(
                 "this model cannot take a chained step",
             ));
@@ -258,6 +258,8 @@ impl<E: StepEngine> ServedModel<E> {
                 position: u32::try_from(at).map_err(|_| NvidiaRefusal::TooLarge)?,
             });
         }
+        // a seat whose prompt has not read every image row takes no step
+        self.precheck_images(&[&rows], &[], true)?;
         // **a seat that drafts takes no chained step** (the shared chain rule of Gemma 4's drafter, ADR-0016 amendment of
         // 2026-12-07): the host's gate would find its step prepared and draft nothing after it
         if let Some(reason) = rows.iter().find_map(|row| {

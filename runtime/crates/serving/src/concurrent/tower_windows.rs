@@ -6,7 +6,7 @@
 // Example: if let Some(turn) = self.window_turn(runtime)? { /* the boundary's prompt slice is taken */ }
 // =============================================================================
 
-use super::{ConcurrentServing, Seat, Turn, slice_now, unix_ms};
+use super::{ConcurrentServing, GapClock, Seat, Turn, slice_now, unix_ms};
 use crate::error::ServingResult;
 use crate::ports::FlowRuntime;
 use std::time::{Duration, Instant};
@@ -54,7 +54,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         };
         let began = slice_now(runtime);
         let gap = self.decoders_gap(began);
-        if !self.gap_yielded && gap.is_some_and(|gap| gap.yields_a_round(began, Duration::ZERO)) {
+        let chosen_request = self.seated.get(chosen).map(|seat| seat.flight.request());
+        let begins = chosen_request != self.stopped_window;
+        let yields = |gap: GapClock| {
+            gap.yields_a_round(began, Duration::ZERO) || (begins && gap.yields_a_beginning(began))
+        };
+        if !self.gap_yielded && gap.is_some_and(yields) {
             self.gap_yielded = true;
             return Ok(Some(None));
         }

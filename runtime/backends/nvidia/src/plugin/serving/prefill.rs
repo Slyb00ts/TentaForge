@@ -245,7 +245,7 @@ impl<E: StepEngine> ServedModel<E> {
             && !images_involved;
         // an engine that cuts a call into passes of its own takes every call of prompt rows, under the call's cut budget
         let packs = self.engine.packs_prompts()
-            && !images_involved
+            && (!images_involved || self.images_run_as_text())
             && chunks.iter().all(|chunk| !chunk.decode_row);
         let together = if packs {
             // a chunk from zero over a seat that holds positions resets it, an effect: such a call runs whole
@@ -565,6 +565,10 @@ impl<E: StepEngine> ServedModel<E> {
                         })
                     })
                     .collect::<NvidiaResult<Vec<_>>>()?;
+                let images = match road {
+                    Together::Prompts(_) => served.place_images(&runs)?,
+                    Together::Mixed => Vec::new(),
+                };
                 // a call that goes on is not prepared again: its seats stand where their last committed chunks left them
                 let goes_on = matches!(road, Together::Prompts(_))
                     && served.engine.resumes_prompts(&runs, &deciding);
@@ -588,8 +592,10 @@ impl<E: StepEngine> ServedModel<E> {
                 }
                 .map_err(engine_failed("engine-step"))?;
                 if stopped {
+                    served.hold_image_rows(&images);
                     return Ok(None);
                 }
+                served.commit_images(images);
                 for chunk in chunks {
                     served.seats.set_held(
                         index(chunk.slot)?,

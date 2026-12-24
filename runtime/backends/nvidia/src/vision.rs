@@ -186,6 +186,7 @@ impl NvidiaVisionShape {
             projection: self.projection,
             max_patches,
             max_side: max_patches,
+            most_rows: self.max_rows,
             seat_rows: self.max_rows,
             breaks: false,
         }

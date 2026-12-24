@@ -7,7 +7,7 @@
 // =============================================================================
 
 use super::{ServedModel, StepEngine, engine_failed};
-use crate::engine::{EngineError, StepRow};
+use crate::engine::{EngineError, MixedRun, StepRow};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::{ImageLink, SeatImages, plan_pass, publish_consumed};
 
@@ -29,10 +29,14 @@ impl<E: StepEngine> ServedModel<E> {
         self.ensure_no_positions()?;
         match link {
             None => {
+                // a call that stopped may still read the rows, whose memory nothing holds behind this
+                self.engine
+                    .leave_placed_rows()
+                    .map_err(engine_failed("engine-leave-placed-rows"))?;
                 self.images = None;
                 Ok(())
             }
-            Some(link) => {
+            Some(mut link) => {
                 if !self.engine.supports_images() {
                     return Err(NvidiaRefusal::NotComputed(
                         "text-without-images: this model takes no image rows".to_owned(),
@@ -41,6 +45,15 @@ impl<E: StepEngine> ServedModel<E> {
                 self.engine.prepare_images().map_err(|error| {
                     NvidiaRefusal::NotComputed(format!("text-without-images: {}", error.0))
                 })?;
+                if let Some(card) = self.engine.placed_rows_card() {
+                    if link.source.card() != Some(card) {
+                        return Err(NvidiaRefusal::NotComputed(
+                            "text-without-images: the tower does not lie on the card of the model's first layer"
+                                .to_owned(),
+                        ));
+                    }
+                    link.placed = true;
+                }
                 let seats = vec![SeatImages::default(); self.seats.seats()];
                 self.images = Some(ImageSeats {
                     link,
@@ -137,23 +150,97 @@ impl<E: StepEngine> ServedModel<E> {
             decode,
             true,
         )?;
-        self.engine
-            .set_pass_images(plan.pass)
-            .map_err(engine_failed("engine-set-pass-images"))?;
+        let placed = images.link.placed;
+        if placed {
+            self.engine.place_image_rows(plan.placed)
+        } else {
+            self.engine.set_pass_images(plan.pass)
+        }
+        .map_err(engine_failed("engine-set-pass-images"))?;
         let stepped = body(&mut self.engine);
         // a pass that did not reach its rows leaves nothing handed over
-        let cleared = self.engine.set_pass_images(None);
+        let cleared = if placed {
+            self.engine.place_image_rows(Vec::new())
+        } else {
+            self.engine.set_pass_images(None)
+        };
         let value = stepped.map_err(engine_failed("engine-step"))?;
         cleared.map_err(engine_failed("engine-set-pass-images"))?;
+        self.commit_images(plan.after);
+        Ok(value)
+    }
+
+    /// The seats of a pass that ran hold what it left them.
+    pub(crate) fn commit_images(&mut self, after: Vec<(usize, SeatImages)>) {
         if let Some(images) = &mut self.images {
-            for (seat, state) in plan.after {
+            for (seat, state) in after {
                 publish_consumed(&images.link, seat, state.consumed);
                 if let Some(held) = images.seats.get_mut(seat) {
                     *held = state;
                 }
             }
         }
-        Ok(value)
+    }
+
+    /// **Whether an image's rows run on the roads of text**: no tower is attached, or the engine reads its rows in place at
+    /// ordinary positions ([`StepEngine::placed_rows_card`]). Every other engine steps a model with a tower one pass at a
+    /// time, whose positions it is handed.
+    pub(crate) fn images_run_as_text(&self) -> bool {
+        self.images.as_ref().is_none_or(|images| images.link.placed)
+    }
+
+    /// **Names the image rows of a packed prompt call to an engine that reads them in place**, before anything asks whether
+    /// the call goes on. Answers what the call leaves its seats once it has run whole; a call that stops leaves them as they
+    /// stood ([`Self::hold_image_rows`]).
+    ///
+    /// # Errors
+    /// As [`plan_pass`].
+    pub(crate) fn place_images(
+        &mut self,
+        runs: &[MixedRun<'_>],
+    ) -> NvidiaResult<Vec<(usize, SeatImages)>> {
+        let Some(images) = &self.images else {
+            return Ok(Vec::new());
+        };
+        let seats = runs.iter().map(|run| run.slot as usize);
+        let tokens = runs.iter().flat_map(|run| run.tokens);
+        let (placed, after) = if self.touches_images(seats, tokens) {
+            let rows: Vec<StepRow> = runs
+                .iter()
+                .flat_map(|run| {
+                    let row = |(&token, position)| StepRow {
+                        slot: run.slot,
+                        token,
+                        position,
+                    };
+                    run.tokens.iter().zip(run.first..).map(row)
+                })
+                .collect();
+            let mut held = images.seats.clone();
+            for run in runs.iter().filter(|run| run.first == 0) {
+                if let Some(state) = held.get_mut(run.slot as usize) {
+                    *state = SeatImages::default();
+                }
+            }
+            let plan = plan_pass(&images.link, &held, &rows, images.hidden, false, true)?;
+            (plan.placed, plan.after)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.engine
+            .place_image_rows(placed)
+            .map_err(engine_failed("engine-place-image-rows"))?;
+        Ok(after)
+    }
+
+    /// The tower keeps the rows of a call that stopped: its layers still to run may read them, so the tower seat takes no
+    /// window, as behind a call that ran.
+    pub(crate) fn hold_image_rows(&self, after: &[(usize, SeatImages)]) {
+        if let Some(images) = &self.images {
+            for (seat, state) in after {
+                publish_consumed(&images.link, *seat, state.consumed);
+            }
+        }
     }
 
     /// **Refuses, before anything is touched, a call whose passes the rules would refuse.** `passes` are the rows of the

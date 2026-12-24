@@ -10,7 +10,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 mod embedding;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
-pub use embedding::{TOKEN_SOURCE, nano_embedding, nano_embedding_grid};
+pub use embedding::{PLACED_ROW, TOKEN_SOURCE, nano_embedding, nano_embedding_grid};
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 mod expert_rows;
 mod grid_rows;

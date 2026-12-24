@@ -514,8 +514,7 @@ pub(crate) fn post_norm_working_bytes(shape: &ModelShapeRepr, integrated: bool) 
 
 /// **A vision tower's card memory by part**, from the vision block of its resident metadata: the buffers of its largest
 /// window ([`crate::vision::NvidiaVisionShape::step_sizes`]) and its weights as the cut lays them out in half precision,
-/// whatever the file stores them in. Its region pool is the host's to size; it has no cache, no graph and no page-locked
-/// memory, and the text model's working set holds the context they share.
+/// whatever the file stores them in.
 fn tower_working_parts(
     vision: &tenta_execution_artifact::VisionMetadata,
     integrated: bool,
@@ -523,11 +522,37 @@ fn tower_working_parts(
     let shape = crate::vision::NvidiaVisionShape::of(vision)
         .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
     let patches = usize::try_from(vision.max_patches()).map_err(|_| NvidiaRefusal::TooLarge)?;
-    Ok(tenta_pool_runtime::WorkingParts {
-        pass_scratch: crate::engine::held_allocations(shape.step_sizes(patches), integrated),
-        device_weights: crate::engine::held_bytes(shape.weight_sizes(), integrated),
+    let steps = shape.step_sizes(patches);
+    Ok(tower_parts(steps, shape.weight_sizes(), integrated))
+}
+
+/// Nano's tower the same way, from the metadata that says how each of its tensors is stored
+/// ([`crate::nano_vision::NanoVisionShape`]).
+fn nano_tower_working_parts(
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    integrated: bool,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    let shape = crate::nano_vision::NanoVisionShape::of(metadata)
+        .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+    Ok(tower_parts(
+        shape.step_sizes(),
+        shape.weight_sizes(),
+        integrated,
+    ))
+}
+
+/// A tower's parts: its step buffers and its weights. Its region pool is the host's to size; it has no cache, no graph and
+/// no page-locked memory, and the text model's working set holds the context they share.
+fn tower_parts(
+    steps: Vec<u64>,
+    weights: Vec<u64>,
+    integrated: bool,
+) -> tenta_pool_runtime::WorkingParts {
+    tenta_pool_runtime::WorkingParts {
+        pass_scratch: crate::engine::held_allocations(steps, integrated),
+        device_weights: crate::engine::held_bytes(weights, integrated),
         ..tenta_pool_runtime::WorkingParts::default()
-    })
+    }
 }
 
 /// The memory a speech model's engine holds beyond the dense engine's working set: the encoder's buffers for one 30 s
@@ -606,6 +631,29 @@ pub(crate) fn muse_glimmer_card_refusal(compute_capability: (u32, u32)) -> Optio
         .then_some(MUSE_GLIMMER_NO_TARGET)
 }
 
+/// Whether `plan` requires the exact products of one of `roles`: a native or `f32` entry the load may not answer otherwise.
+fn requires_exact(plan: &[tenta_device::plugin::repr::PrecisionRoleRepr], roles: &[u32]) -> bool {
+    use tenta_device::plugin::repr::PrecisionRoleRepr as Role;
+    plan.iter().any(|entry| {
+        roles.contains(&entry.role)
+            && matches!(entry.encoding, Role::NATIVE | super::precision::PLAN_F32)
+            && entry.requirement == Role::REQUIRED
+    })
+}
+
+/// Why NemoChonk Nano's vision tower does not load under `--prompt-precision exact`.
+pub(crate) const NANO_TOWER_EXACT_REFUSED: &str = "NemoChonk Nano's vision tower on an NVIDIA card multiplies INT8 \
+     activation blocks by its Q8_0 matrices and has no exact products: start the server without --prompt-precision exact, \
+     or without --mmproj";
+
+/// **The entry of a precision plan Nano's tower does not take**, by its sentence: the exact prompt, required.
+pub(crate) fn nano_tower_plan_refusal(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Option<&'static str> {
+    use tenta_device::plugin::repr::precision_role as role;
+    requires_exact(plan, &[role::PROMPT_ACTIVATION]).then_some(NANO_TOWER_EXACT_REFUSED)
+}
+
 /// **The entry of a precision plan Muse Glimmer's program does not take**, by its sentence: the exact road (a required
 /// native or `f32` entry of `prompt-activation` or `decode-activation`, `--prompt-precision exact` or
 /// `--decode-precision exact`), a required E4M3 cache, or a key/value store below the card (role 19 or 21); `None` for a
@@ -614,14 +662,8 @@ pub(crate) fn muse_glimmer_plan_refusal(
     plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
 ) -> Option<&'static str> {
     use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
-    let exact = plan.iter().any(|entry| {
-        matches!(
-            entry.role,
-            role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
-        ) && matches!(entry.encoding, Role::NATIVE | super::precision::PLAN_F32)
-            && entry.requirement == Role::REQUIRED
-    });
-    if exact {
+
+    if requires_exact(plan, &[role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]) {
         return Some(crate::dense::muse_glimmer::MUSE_GLIMMER_EXACT_REFUSED);
     }
     if plan
@@ -1851,10 +1893,21 @@ fn card_working_parts(
     if let Some(beside) = beside
         && super::model_load::is_tower(&beside.manifest.profile.name)
     {
-        let vision = beside
+        let metadata = beside
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.vision.as_ref())
+            .ok_or(NvidiaRefusal::PlacementUnanswered(
+                "a vision tower asked without its resident metadata",
+            ))?;
+        if beside.manifest.profile.name == super::model_load::NVIDIA_NANO_TOWER_PROFILE {
+            if let Some(why) = nano_tower_plan_refusal(&beside.plan) {
+                return Err(NvidiaRefusal::NotComputed(why.to_owned()));
+            }
+            return nano_tower_working_parts(metadata, integrated);
+        }
+        let vision = metadata
+            .vision
+            .as_ref()
             .ok_or(NvidiaRefusal::PlacementUnanswered(
                 "a vision tower asked without the metadata that carries its vision block",
             ))?;
@@ -5004,5 +5057,34 @@ mod tests {
                 "{capability:?}: {why}"
             );
         }
+    }
+
+    /// **Nano's tower refuses the exact prompt by name, and no other word of a start.** The default prompt of the text
+    /// model it stands beside is a preference, and the decode is no part of a tower.
+    ///
+    /// **Mutation.** Read a preferred entry as required, or the decode's entry as the prompt's: this fails.
+    #[test]
+    fn a_nano_tower_names_the_exact_prompt_it_does_not_run() {
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let asked = |role, requirement, encoding| {
+            nano_tower_plan_refusal(&[Role::request(role, requirement, encoding, [0; 4])])
+        };
+        for encoding in [Role::NATIVE, crate::plugin::precision::PLAN_F32] {
+            assert_eq!(
+                asked(role::PROMPT_ACTIVATION, Role::REQUIRED, encoding),
+                Some(NANO_TOWER_EXACT_REFUSED)
+            );
+            assert_eq!(
+                asked(role::PROMPT_ACTIVATION, Role::PREFERRED, encoding),
+                None
+            );
+            assert_eq!(
+                asked(role::DECODE_ACTIVATION, Role::REQUIRED, encoding),
+                None
+            );
+        }
+        let blocks = crate::plugin::precision::PLAN_Q8_BLOCKS;
+        assert_eq!(asked(role::PROMPT_ACTIVATION, Role::REQUIRED, blocks), None);
+        assert!(NANO_TOWER_EXACT_REFUSED.contains("--prompt-precision exact"));
     }
 }

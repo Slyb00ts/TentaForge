@@ -53,13 +53,16 @@ pub(crate) use pool_views::ServedPoolDevice;
 pub(crate) use verify::RunIn;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::driver::DeviceBuffer;
 use crate::engine::pool_device::pool_refusal;
 use crate::engine::{
     Engine, EngineError, EngineLimits, EngineShape, PassImages, SpeculativeRun, StepRow,
 };
 use crate::plugin::error::{AfterEffect, NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
+use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::seats::NvidiaSeatPool;
 use pool_views::room_constants;
 use tenta_device::plugin::repr::{
@@ -919,6 +922,46 @@ pub(crate) trait StepEngine {
             )),
         }
     }
+    /// **The ordinal of the card whose memory the engine reads image rows in**, where it takes them as the tower left them
+    /// ([`Self::place_image_rows`]) and gives them ordinary positions. Such a pass runs on every road that takes text, and a
+    /// decode row is the same whatever its seat has seen. `None` for an engine that is handed copies
+    /// ([`Self::set_pass_images`]).
+    fn placed_rows_card(&self) -> Option<u32> {
+        None
+    }
+    /// **Names where the image rows of the next prompt call lie**, in the order of its rows; none takes back what was named.
+    ///
+    /// # Errors
+    /// An engine that reads none in place.
+    fn place_image_rows(&mut self, _rows: Vec<PlacedRow>) -> Result<(), EngineError> {
+        Err(EngineError(
+            "this engine reads no image rows in place".into(),
+        ))
+    }
+    /// No pass reads a row that was named before: a prompt call that stopped is given up, and the card is through with every
+    /// other.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn leave_placed_rows(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// The card's address of each of `count` rows of a seat's region from row `first`.
+    ///
+    /// # Errors
+    /// An engine with no region, or a range past the rows held.
+    fn region_places(
+        &self,
+        _slot: usize,
+        _first: usize,
+        _count: usize,
+    ) -> Result<Vec<u64>, EngineError> {
+        Err(EngineError("this engine holds no image rows".into()))
+    }
+    /// The memory the seats' regions lie in, which outlives the engine for whoever holds it.
+    fn region_memory(&self) -> Option<Arc<DeviceBuffer>> {
+        None
+    }
     /// Whether the seat's region of image rows is drawn from the workspace's pool (a vision tower): its rows are mapped by the
     /// seat pool as windows arrive and taken back at `drop_cross`, and one block costs [`Self::pool_block_bytes`].
     fn region_pooled(&self) -> bool {
@@ -934,6 +977,11 @@ pub(crate) trait StepEngine {
     /// the tower writes between them.
     fn window_rows(&self, [across, down]: [usize; 2]) -> usize {
         across * down / 4
+    }
+    /// The most rows a seat's region holds over all its windows: one window's, unless the engine says more.
+    fn region_most_rows(&self) -> usize {
+        self.speech_region()
+            .map_or(0, |region| region.positions as usize)
     }
     /// The rows the seat's region of image rows holds; zero for an engine with none.
     fn region_rows(&self, _slot: usize) -> usize {
@@ -6691,6 +6739,9 @@ mod tests {
         /// stands stopped, each chunk's seat, first position and rows, with the stops it has left.
         prompt_stops: Option<usize>,
         stopped: Option<(Vec<[usize; 3]>, usize)>,
+        /// An engine that reads image rows in place, on card zero: the rows named for the next call, and what each pass had.
+        placed: Option<Vec<PlacedRow>>,
+        placed_passes: Vec<Vec<PlacedRow>>,
         /// The engine runs no staged pass, by this sentence (Gemma 4's program).
         staged_refused: Option<&'static str>,
         /// A snapshot record the card refuses (`Some(true)`), one the engine keeps none of (`Some(false)`); `None` the default.
@@ -8284,6 +8335,23 @@ mod tests {
             self.prompt_stops.is_some()
         }
 
+        fn supports_images(&self) -> bool {
+            self.placed.is_some()
+        }
+
+        fn prepare_images(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+
+        fn placed_rows_card(&self) -> Option<u32> {
+            self.placed.as_ref().map(|_| 0)
+        }
+
+        fn place_image_rows(&mut self, rows: Vec<PlacedRow>) -> Result<(), EngineError> {
+            self.placed = Some(rows);
+            Ok(())
+        }
+
         fn resumes_prompts(
             &self,
             runs: &[crate::engine::MixedRun<'_>],
@@ -8305,6 +8373,7 @@ mod tests {
             budget: Option<std::time::Duration>,
         ) -> Result<bool, EngineError> {
             let goes_on = self.resumes_prompts(runs, deciding);
+            self.placed_passes.extend(self.placed.clone());
             let left = self
                 .stopped
                 .take()
@@ -14029,6 +14098,97 @@ mod tests {
         let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
         assert_eq!(together.prefill_rows_cut(&mixed, &mut views, 24), Ok(2));
         assert!(together.engine.stopped.is_none());
+    }
+
+    /// **A packed prompt call names its image rows where they lie** to an engine that reads them there, beside the text of
+    /// another seat. A stop leaves the seat as it stood and holds the tower's rows; the call that goes on names them again,
+    /// and commits them once. A tower on another card is refused, and one that is attached switches no road of text off.
+    #[test]
+    fn a_packed_prompt_call_names_its_image_rows_where_they_lie() {
+        use crate::plugin::image_runs::{ImageLink, RowSource};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// The first seat holds one window of five rows, on this card.
+        struct Rows(u32);
+        impl RowSource for Rows {
+            fn windows(&self, slot: usize) -> NvidiaResult<Vec<(u32, u32)>> {
+                Ok(if slot == 0 { vec![(5, 1)] } else { Vec::new() })
+            }
+            fn rows(&self, _: usize, _: usize, _: usize) -> NvidiaResult<Vec<u16>> {
+                unreachable!("no copy is asked for")
+            }
+            fn places(&self, _: usize, first: usize, count: usize) -> NvidiaResult<Vec<u64>> {
+                Ok((first..first + count)
+                    .map(|row| 64 * (row as u64 + 1))
+                    .collect())
+            }
+            fn card(&self) -> Option<u32> {
+                Some(self.0)
+            }
+        }
+        const PAD: u32 = 7;
+        let mut served = served(5, 20, 16);
+        (served.engine.prompt_stops, served.engine.placed) = (Some(1), Some(Vec::new()));
+        let consumed: Arc<Vec<_>> = Arc::new((0..5).map(|_| AtomicUsize::new(0)).collect());
+        let link = |card| ImageLink {
+            source: Arc::new(Rows(card)),
+            pad: PAD,
+            consumed: Arc::clone(&consumed),
+            placed: false,
+        };
+        let refused = served.attach_images(Some(link(1)), 4);
+        assert!(
+            matches!(refused, Err(NvidiaRefusal::NotComputed(why)) if why.contains("first layer"))
+        );
+        served.attach_images(Some(link(0)), 4).expect("attached");
+        assert!(served.images_run_as_text());
+        let mut picture = chunk_of(0, true, 0, 7, 1);
+        picture.tokens = vec![1, PAD, PAD, PAD, PAD, PAD, 2];
+        let chunks = [chunk_of(1, true, 0, 3, 5), picture];
+        let mut rows = vec![vec![0.0f32; VOCABULARY]; 2];
+        let mut ask = |served: &mut ServedModel<FakeEngine>| {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            served.prefill_rows_cut(&chunks, &mut views, 24)
+        };
+        let stopped = Err(NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT));
+        assert_eq!(ask(&mut served), stopped);
+        assert_eq!(
+            consumed[0].load(Ordering::Relaxed),
+            5,
+            "the tower takes no window"
+        );
+        assert_eq!(served.seats().held(0), 0);
+        let step = [StepRow {
+            slot: 0,
+            token: 3,
+            position: 0,
+        }];
+        assert!(
+            served.precheck_images(&[&step], &[], true).is_err(),
+            "no row was read"
+        );
+        assert_eq!(ask(&mut served), Ok(2));
+        let named: Vec<_> = (0..5)
+            .map(|row| PlacedRow {
+                slot: 0,
+                position: 1 + row,
+                at: 64 * (u64::from(row) + 1),
+            })
+            .collect();
+        assert_eq!(served.engine.placed_passes, [named.clone(), named]);
+        assert_eq!(served.engine.calls, [(10, 0)], "one pass");
+        assert_eq!([0, 1].map(|seat| served.seats().held(seat)), [7, 3]);
+        // the seat goes on as any seat, and text alone names nothing
+        let step = [StepRow {
+            slot: 0,
+            token: 3,
+            position: 7,
+        }];
+        assert!(served.precheck_images(&[&step], &[], true).is_ok());
+        let mut one = [vec![0.0f32; VOCABULARY]];
+        let mut views: Vec<&mut [f32]> = one.iter_mut().map(Vec::as_mut_slice).collect();
+        let text = [chunk_of(1, true, 3, 4, 5)];
+        assert_eq!(served.prefill_rows(&text, &mut views), Ok(1));
+        assert_eq!(served.engine.placed_passes.last(), Some(&Vec::new()));
     }
 
     /// **Chunks of different lengths on an engine that folds runs in place run as one pass; each deciding chunk's row

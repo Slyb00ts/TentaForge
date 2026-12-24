@@ -357,9 +357,10 @@ impl<E: StepEngine> ServedModel<E> {
         }
     }
 
-    /// Whether a step could be left on the card now: an engine of one card with no drafter, and no tower attached.
+    /// Whether a step could be left on the card now: an engine of one card with no drafter, and no tower attached whose
+    /// rows turn the positions of the steps behind them.
     pub(crate) fn can_defer(&self) -> bool {
-        self.engine.defers_steps() && self.images.is_none()
+        self.engine.defers_steps() && self.images_run_as_text()
     }
 }
 

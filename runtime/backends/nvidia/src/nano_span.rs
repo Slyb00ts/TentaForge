@@ -1530,7 +1530,8 @@ impl NanoSpan {
         scored: &[usize],
         walks: bool,
     ) -> Result<(), EngineError> {
-        let known = |token: &RowToken| matches!(token, RowToken::Id(id) if (*id as usize) < MODEL.vocabulary);
+        // the word of a pick is a decode row's alone
+        let known = |token: &RowToken| !matches!(token, RowToken::Word(_)) && token.admits();
         let rounds = self.rounds.iter().flatten();
         let live = rounds.filter(|round| round.is_live());
         let busy: Vec<_> = live
@@ -2072,6 +2073,100 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The rows of each seat's prompt, and those of them that are a picture's. One picture ends where another begins but for a
+    /// row of text, and one crosses the blocks of a call.
+    const PICTURED: [(usize, [Range<usize>; 2]); SEATS] = [
+        (300, [5..200, 201..299]),
+        (39, [0..0, 0..0]),
+        (700, [0..600, 0..0]),
+        (2600, [1000..2400, 0..0]),
+    ];
+
+    /// A picture's rows run as rows of text do. Beside other seats, over the blocks of a call, stopped at every layer and
+    /// over two stages they leave the bits of each seat alone in short chunks. They are read where they lie: another value in
+    /// the last row of a picture moves its seat and no other.
+    #[test]
+    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    fn a_picture_leaves_the_same_bits_on_every_road() {
+        const ROW: usize = 2 * MODEL.hidden;
+        let mut targets = targets(&[&[8], &[4, 8]]);
+        let card = Arc::clone(targets[0].card(0).unwrap());
+        let value = |n: usize| ((n * 7919 % 4001) as f32 - 2000.0) / 65_536.0;
+        let rows = 1400 + SEATS;
+        let halves: Vec<u8> = (0..rows * MODEL.hidden)
+            .flat_map(|n| tenta_quant::f32_to_fp16(value(n)).to_le_bytes())
+            .collect();
+        let picture = card.alloc(halves.len()).unwrap();
+        picture.write(&halves).unwrap();
+        let prompt = |seat: usize| -> Vec<RowToken> {
+            let (rows, pictures) = &PICTURED[seat];
+            let row = |at: usize| match pictures.iter().find(|rows| rows.contains(&at)) {
+                Some(rows) => {
+                    let row = at - rows.start + seat;
+                    RowToken::Placed(picture.address() + (row * ROW) as u64)
+                }
+                None => RowToken::Id(token(seat, at)),
+            };
+            (0..*rows).map(row).collect()
+        };
+        let prompts: Vec<_> = (0..SEATS).map(prompt).collect();
+        let alone = |span: &mut NanoSpan| {
+            start(span);
+            for (seat, prompt) in prompts.iter().enumerate() {
+                for tokens in prompt.chunks(256) {
+                    assert!(
+                        !span
+                            .prompt(&[SeatRows { seat, tokens }], &[], None)
+                            .unwrap()
+                    );
+                }
+            }
+            ends(span, 0..SEATS)
+        };
+        let whole = alone(&mut targets[0]);
+        for span in &mut targets {
+            for budget in [None, Some(Duration::ZERO), Some(Duration::from_millis(5))] {
+                start(span);
+                let chunks: Vec<_> = prompts
+                    .iter()
+                    .enumerate()
+                    .map(|(seat, tokens)| SeatRows { seat, tokens })
+                    .collect();
+                let mut stops = 0;
+                while span.prompt(&chunks, &[1], budget).unwrap() {
+                    stops += 1;
+                }
+                assert_eq!(stops > 0, budget.is_some());
+                let ends = ends(span, 0..SEATS);
+                let wrong: Vec<_> = (0..ends.len()).filter(|&n| ends[n] != whole[n]).collect();
+                let stages = span.queues.len();
+                assert!(
+                    wrong.is_empty(),
+                    "rows {wrong:?}, {stages} stages, {budget:?}, {stops} stops"
+                );
+            }
+        }
+        // the last row of the third seat's picture, which no other seat's reaches
+        let last = (599 + 2) * ROW;
+        assert_eq!(
+            prompts[2][599],
+            RowToken::Placed(picture.address() + last as u64)
+        );
+        let other = tenta_quant::f32_to_fp16(0.5).to_le_bytes();
+        picture.view(last, 2).unwrap().write(&other).unwrap();
+        let moved = alone(&mut targets[0]);
+        let read = |seat: usize| {
+            PICTURED[seat]
+                .1
+                .iter()
+                .any(|rows| rows.start + 601 - seat < rows.end)
+        };
+        for (n, (moved, whole)) in moved.iter().zip(&whole).enumerate() {
+            let seat = n % SEATS;
+            assert_eq!(moved != whole, read(seat), "seat {seat}");
         }
     }
 }

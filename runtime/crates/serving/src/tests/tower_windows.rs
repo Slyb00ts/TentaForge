@@ -295,6 +295,51 @@ fn a_picture_is_read_in_segments_with_decode_rounds_between_before_its_prompt() 
     );
 }
 
+/// **A picture begins in a whole gap**: a request admitted when half the decoders' gap is spent has a decode round run before
+/// its first segment, which no budget makes shorter than one part, and the decoder waits no longer than its gap.
+///
+/// **Mutation caught.** Beginning at once in what is left (`yields_a_beginning` answering no) holds the decoder 65 ms.
+#[test]
+fn a_picture_begins_in_a_whole_gap() {
+    let gap = Duration::from_millis(50);
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 96], vec![1, 0, 1, SCRIPT_END_OF_SEQUENCE]])
+        .pausing_prefill(Duration::from_millis(5))
+        .pausing_decode(Duration::from_millis(2));
+    let coarse = Tower {
+        parts: 5,
+        part: Duration::from_millis(40),
+        rows_off: 0,
+    };
+    let mut pictures = Pictures::over(steps, coarse, Some(gap));
+    pictures
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoder, seat 0");
+    for _ in 0..8 {
+        pictures.world.advance().expect("seat 0 steps");
+    }
+    let from = pictures.ran();
+    pictures.seat(&asking(1, 20)).expect("the picture, seat 1");
+    // what the loop spends on the admission
+    pictures
+        .world
+        .steps
+        .borrow()
+        .spend(Duration::from_millis(23));
+    pictures.drain();
+    let order = pictures.order(from);
+    let decodes = places(&order, 0, StepKind::Decode);
+    let windows = places(&order, 1, StepKind::Window);
+    assert!(
+        decodes.first() < windows.first(),
+        "the window began in a gap half spent: {order:?}"
+    );
+    for pair in decodes.windows(2) {
+        let (before, after) = (order[pair[0]].2, order[pair[1]].2);
+        assert!(after - before <= gap, "a gap of {:?}", after - before);
+    }
+}
+
 /// **With nobody decoding a picture runs in long segments, so a request that arrives meanwhile is seated and goes first**:
 /// a window of two seconds, a short text request after its first segment.
 ///

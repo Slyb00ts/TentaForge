@@ -88,7 +88,7 @@ impl<E: StepEngine> ServedModel<E> {
         let floor = self.prompt_pass_rows();
         let total: usize = chunks.iter().map(|chunk| chunk.tokens.len()).sum();
         let joins = chunks.len() > 1
-            && self.images.is_none()
+            && self.images_run_as_text()
             && total > floor
             && self.engine.wide_pass_rows().is_some()
             && chunks.iter().all(|chunk| !chunk.decode_row);
@@ -206,6 +206,16 @@ impl<E: StepEngine> ServedModel<E> {
             .collect();
         let first = self.admit_run(seat, chunks[0].first, &tokens)?;
         let reach = first + tokens.len();
+        if self.images.is_some() {
+            let row = |(&token, position): (&u32, usize)| StepRow {
+                slot: chunks[0].slot,
+                token,
+                position: position as u32,
+            };
+            let rows: Vec<StepRow> = tokens.iter().zip(first..).map(row).collect();
+            let restarted: &[usize] = if first == 0 { &[seat] } else { &[] };
+            self.precheck_images(&[&rows], restarted, false)?;
+        }
         self.admit_blocks_from(&[(seat, first, first + self.room_reach(chunks, tokens.len()))])?;
         self.admit_state_pages(&[(seat, reach)])?;
         self.admit_rings(&[(seat, first, reach)])

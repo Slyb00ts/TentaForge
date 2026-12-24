@@ -28,13 +28,14 @@
 use std::sync::Arc;
 
 use crate::dense::DenseEngine;
-use crate::driver::Card;
+use crate::driver::{Card, DeviceBuffer};
 use crate::engine::{
     Engine, EngineError, EngineLimits, EngineShape, PassImages, SpeculativeRun, StepRow,
 };
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::executor::{self, ModelDevice};
 use crate::plugin::ffi;
+use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::{NvidiaArena, NvidiaSealedModel};
 use crate::plugin::models::models;
 use crate::plugin::placement;
@@ -883,6 +884,8 @@ pub(crate) enum WholePull {
     Whisper,
     Tower,
     PostNorm,
+    /// NemoChonk Nano's tower: its matrices as they are stored, any other tensor as `f32`.
+    NanoTower,
     /// A record as its span stores it (Gemma 4's and Muse Glimmer's programs).
     Record,
     /// **The routed stream engine's**: every record as it lies, as a load that places its weights as they arrive hands
@@ -903,6 +906,12 @@ impl WholePull {
             Self::Whisper => crate::whisper::whisper_pull(weights, name, pull),
             Self::Tower => crate::vision::tower_pull(weights, name, pull),
             Self::PostNorm => crate::vision::pull_tensor(weights, name, pull),
+            Self::NanoTower => match pull {
+                crate::weight_fill::Pull::Record => weights
+                    .record_bytes(name)
+                    .map(crate::weight_fill::Pulled::Bytes),
+                _ => crate::vision::pull_tensor(weights, name, pull),
+            },
             // Gemma 4's program: a vector's values as `f32` (a release's `BF16` widened), a resident matrix laid back
             // from its steps, any other record as it lies
             Self::Record => match pull {
@@ -931,7 +940,7 @@ fn one_card_only<A: NvidiaArena>(sealed: &NvidiaSealedModel<A>) -> Option<&'stat
     let name = sealed.profile.name;
     if name == crate::plugin::model_load::NVIDIA_WHISPER_PROFILE {
         Some("the Whisper engine runs on one card; a tensor group of it is not built")
-    } else if name == crate::plugin::model_load::NVIDIA_VISION_PROFILE {
+    } else if crate::plugin::model_load::is_tower(name) {
         Some("the vision tower runs on one card; a tensor group of it is not built")
     } else if name == crate::plugin::model_load::NVIDIA_POST_NORM_PROFILE {
         Some("the post-norm encoder runs on one card; a tensor group of it is not built")
@@ -1136,6 +1145,18 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             )
         })
         .map_err(not_computed);
+    }
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_NANO_TOWER_PROFILE {
+        let shape =
+            crate::nano_vision::NanoVisionShape::of(&sealed.metadata).map_err(not_computed)?;
+        return crate::nano_vision::cut(card, shape, (limits.seats, limits.pool_blocks))
+            .map(|cut| {
+                (
+                    cut.map(|engine| NvidiaResidentEngine::Vision(Box::new(engine))),
+                    WholePull::NanoTower,
+                )
+            })
+            .map_err(not_computed);
     }
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_POST_NORM_PROFILE {
         let block = sealed.metadata.post_norm.as_ref().ok_or_else(|| {
@@ -1993,6 +2014,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn supports_images(&self) -> bool {
         match self {
             Self::Card(engine) => StepEngine::supports_images(&**engine),
+            Self::Nano(engine) => StepEngine::supports_images(&**engine),
             Self::Group(_) => true,
             _ => false,
         }
@@ -2044,9 +2066,52 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn region_places(
+        &self,
+        slot: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u64>, EngineError> {
+        match self {
+            Self::Vision(engine) => StepEngine::region_places(&**engine, slot, first, count),
+            _ => Err(EngineError("this engine holds no image rows".into())),
+        }
+    }
+
+    fn region_memory(&self) -> Option<Arc<DeviceBuffer>> {
+        match self {
+            Self::Vision(engine) => StepEngine::region_memory(&**engine),
+            _ => None,
+        }
+    }
+
+    fn placed_rows_card(&self) -> Option<u32> {
+        match self {
+            Self::Nano(engine) => StepEngine::placed_rows_card(&**engine),
+            _ => None,
+        }
+    }
+
+    fn place_image_rows(&mut self, rows: Vec<PlacedRow>) -> Result<(), EngineError> {
+        match self {
+            Self::Nano(engine) => StepEngine::place_image_rows(&mut **engine, rows),
+            _ => Err(EngineError(
+                "this engine reads no image rows in place".into(),
+            )),
+        }
+    }
+
+    fn leave_placed_rows(&mut self) -> Result<(), EngineError> {
+        match self {
+            Self::Nano(engine) => StepEngine::leave_placed_rows(&mut **engine),
+            _ => Ok(()),
+        }
+    }
+
     fn prepare_images(&mut self) -> Result<(), EngineError> {
         match self {
             Self::Card(engine) => StepEngine::prepare_images(&mut **engine),
+            Self::Nano(engine) => StepEngine::prepare_images(&mut **engine),
             Self::Group(group) => group.engine.prepare_images(),
             _ => Err(EngineError(
                 "image rows are not built for this engine".into(),
@@ -3986,6 +4051,13 @@ impl StepEngine for NvidiaResidentEngine {
     fn window_rows(&self, grid: [usize; 2]) -> usize {
         match self {
             Self::Vision(engine) => StepEngine::window_rows(&**engine, grid),
+            _ => 0,
+        }
+    }
+
+    fn region_most_rows(&self) -> usize {
+        match self {
+            Self::Vision(engine) => StepEngine::region_most_rows(&**engine),
             _ => 0,
         }
     }

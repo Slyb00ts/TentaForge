@@ -23,10 +23,23 @@ use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use tenta_schedule::imrope::{ImageRun, SeatRope};
 
 /// Where a tower's rows are read from: the windows a seat's region holds (merged grid `(columns, rows)` each, in call
-/// order) and a range of its rows as half-precision bits.
+/// order; one line of all its rows where the tower writes break rows) and a range of its rows, as half-precision bits or as
+/// the card's address of each.
 pub(crate) trait RowSource: Send + Sync {
     fn windows(&self, slot: usize) -> NvidiaResult<Vec<(u32, u32)>>;
     fn rows(&self, slot: usize, first: usize, count: usize) -> NvidiaResult<Vec<u16>>;
+    fn places(&self, slot: usize, first: usize, count: usize) -> NvidiaResult<Vec<u64>>;
+    /// The ordinal of the card whose memory the rows lie in. It stands for as long as the source does.
+    fn card(&self) -> Option<u32>;
+}
+
+/// An image row of a prompt call that the text model reads where the tower left it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacedRow {
+    pub(crate) slot: u32,
+    pub(crate) position: u32,
+    /// The card's address of its values.
+    pub(crate) at: u64,
 }
 
 /// The tower attached to a text model: its rows, the pad token, and the rows each seat has consumed (shared with the
@@ -36,6 +49,9 @@ pub(crate) struct ImageLink {
     pub(crate) source: Arc<dyn RowSource>,
     pub(crate) pad: u32,
     pub(crate) consumed: Arc<Vec<AtomicUsize>>,
+    /// Whether the text model reads the rows where they lie ([`PlacedRow`]). Every row stands at its own position then, an
+    /// image's among them.
+    pub(crate) placed: bool,
 }
 
 /// What a seat has taken of its tower seat.
@@ -85,6 +101,8 @@ pub(crate) fn ids_at(runs: &[ImageRun], index: usize) -> Option<[u32; 3]> {
 pub(crate) struct PassPlan {
     /// What the engine is handed; `None` when no seat of the pass holds a run or a pad.
     pub(crate) pass: Option<PassImages>,
+    /// What it is handed instead where it reads the rows in place, in the order of the pass's rows.
+    pub(crate) placed: Vec<PlacedRow>,
     /// The state each named seat holds after the pass.
     pub(crate) after: Vec<(usize, SeatImages)>,
 }
@@ -184,11 +202,32 @@ pub(crate) fn plan_pass(
     }
     let after: Vec<(usize, SeatImages)> = state.into_iter().map(|(s, st, _)| (s, st)).collect();
     let touched = any_pad || after.iter().any(|(_, st)| !st.rope.is_plain());
-    if !touched {
-        return Ok(PassPlan { pass: None, after });
+    if !touched || !fetch {
+        return Ok(PassPlan {
+            pass: None,
+            placed: Vec::new(),
+            after,
+        });
     }
-    if !fetch {
-        return Ok(PassPlan { pass: None, after });
+    if link.placed {
+        let mut places = Vec::with_capacity(wanted);
+        for (seat, first, count, _) in &taken {
+            places.extend(link.source.places(*seat, *first, *count)?);
+        }
+        if places.len() != wanted {
+            return Err(mismatch("rows-mismatch: the tower seat holds fewer rows"));
+        }
+        let pads = rows.iter().filter(|row| substitutes(row));
+        let placed = pads.zip(places).map(|(row, at)| PlacedRow {
+            slot: row.slot,
+            position: row.position,
+            at,
+        });
+        return Ok(PassPlan {
+            pass: None,
+            placed: placed.collect(),
+            after,
+        });
     }
     let mut image = vec![0u16; 0];
     image.reserve(wanted * hidden);
@@ -205,6 +244,7 @@ pub(crate) fn plan_pass(
             rows: image,
             map,
         }),
+        placed: Vec::new(),
         after,
     })
 }
@@ -237,6 +277,16 @@ mod tests {
                 .flat_map(|g| std::iter::repeat_n(g as u16 + 1, self.hidden))
                 .collect())
         }
+
+        fn places(&self, _slot: usize, first: usize, count: usize) -> NvidiaResult<Vec<u64>> {
+            Ok((first..first + count)
+                .map(|g| 0x1000 + 4 * g as u64)
+                .collect())
+        }
+
+        fn card(&self) -> Option<u32> {
+            None
+        }
     }
 
     const PAD: u32 = 7;
@@ -249,6 +299,7 @@ mod tests {
             }),
             pad: PAD,
             consumed: Arc::new(vec![AtomicUsize::new(0)]),
+            placed: false,
         }
     }
 
@@ -317,6 +368,46 @@ mod tests {
         let step = rows_of(&[4], 10);
         let plan = plan_pass(&link, &held, &step, 2, true, true).expect("planned");
         assert_eq!(plan.pass.expect("shifted").rope, vec![[7, 7, 7]]);
+    }
+
+    /// **A row that is read in place is named by its seat, its position and where it lies**, over calls of several seats and a
+    /// run that crosses two of them, and a decode row behind it names nothing: it stands at its own position.
+    #[test]
+    fn a_row_read_in_place_is_named_where_it_lies() {
+        let link = ImageLink {
+            placed: true,
+            ..link(&[(5, 1), (2, 1)])
+        };
+        let held = vec![SeatImages::default(); 2];
+        let of = |slot: u32, tokens: &[u32], first: u32| {
+            let mut rows = rows_of(tokens, first);
+            rows.iter_mut().for_each(|row| row.slot = slot);
+            rows
+        };
+        let mut call = of(0, &[1, PAD, PAD, PAD], 0);
+        call.extend(of(1, &[1, 2, PAD, PAD, PAD, PAD, PAD, 3, PAD, PAD, 4], 0));
+        let plan = plan_pass(&link, &held, &call, 2, false, true).expect("planned");
+        assert!(plan.pass.is_none());
+        let named: Vec<_> = plan
+            .placed
+            .iter()
+            .map(|row| (row.slot, row.position, (row.at - 0x1000) / 4))
+            .collect();
+        let second = [(2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (8, 5), (9, 6)];
+        let mut expected = vec![(0, 1, 0), (0, 2, 1), (0, 3, 2)];
+        expected.extend(second.map(|(position, row)| (1, position, row)));
+        assert_eq!(named, expected);
+        // the first seat's run goes on in the next call
+        let mut held = held;
+        for (seat, state) in plan.after {
+            held[seat] = state;
+        }
+        assert_eq!((held[0].open, held[1].open), (2, 0));
+        let on = plan_pass(&link, &held, &of(0, &[PAD, PAD, 9], 4), 2, false, true).expect("on");
+        let named: Vec<_> = on.placed.iter().map(|row| (row.position, row.at)).collect();
+        assert_eq!(named, [(4, 0x100c), (5, 0x1010)]);
+        let step = plan_pass(&link, &held, &of(1, &[7], 11), 2, true, true).expect("a decode row");
+        assert!(step.pass.is_none() && step.placed.is_empty());
     }
 
     /// **The region may be given back once the last pad is read**: the seat goes on decoding at its shifted positions with

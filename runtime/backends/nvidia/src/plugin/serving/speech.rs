@@ -169,7 +169,7 @@ impl<E: StepEngine> ServedModel<E> {
         if grid_width % 2 != 0
             || grid_height % 2 != 0
             || !a_half_holds(values)
-            || (held_rows + rows) as u64 > u64::from(region.positions)
+            || held_rows + rows > self.engine.region_most_rows()
         {
             return Err(malformed(
                 "an image window with an odd grid, a value outside half precision, or past the region's rows",

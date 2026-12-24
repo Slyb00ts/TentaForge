@@ -6,7 +6,11 @@
 
 //! The seats of [`NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
 //! several (ADR-0049 amendment of 2026-12-23 on Nano's span). The key/value cache is FP8 E4M3 alone and the plan has to
-//! require it. A seat is not rewound, copied, parked, verified or given images, and every such word is refused by name.
+//! require it. A seat is not rewound, copied, parked or verified, and every such word is refused by name.
+//!
+//! **Pictures.** A row of a picture is read where its tower left it, in the memory of the first layer's card ([`PlacedRow`]),
+//! and stands at the next position like a row of text. So a prompt with pictures runs in the blocks of any prompt, and no
+//! step behind it asks what its seat has seen.
 //!
 //! **Memory.** On one card under the byte budget the cache and the records of recurrent state take memory as the seats grow:
 //! the shared pool manager maps the cache's extents ([`PoolEngine`]) and a seat takes its record when it is acquired. A pool
@@ -31,6 +35,7 @@ use crate::nano_arena::{
 };
 use crate::nano_seats::{self, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
 use crate::plugin::placement;
 use crate::plugin::serving::{ServedPoolDevice, StepEngine, WidePass, engine_failed};
@@ -504,13 +509,14 @@ fn one_cards_weights(weights: u64, total: Option<u64>) -> u64 {
     }
 }
 
-/// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it, and it
-/// comes behind the load, whose check of the ceiling does not see it. On the GB10 prompt passes and decode passes of one row
+/// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it. A span
+/// runs its decode passes at the load, whose check of the ceiling sees them; one card's come behind that check, and so do
+/// all prompt passes. On the GB10 prompt passes and decode passes of one row
 /// take nothing, decode passes of 2 to 32 rows 106 MiB, and with prompts written between them it is 118 to 136
 /// (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5). On an RTX 3090 the
-/// decode passes of 1 to 32 rows take 36 MiB, and the prompt passes and the rounds behind them 6 more
-/// (`evidence/TF-P02-142/nvidia-span-seats-20261224.md`, section 5). A target that is not measured answers zero.
-const FIRST_PASSES: &[((u32, u32), u64)] = &[((8, 6), 42 << 20), ((12, 1), 136 << 20)];
+/// decode passes of 1 to 32 rows over the 16-bit codes take up to 48 MiB, and the prompt passes and the rounds behind them
+/// 6 more (`evidence/TF-P02-142/nvidia-vision-20261224.md`, section 5). A target that is not measured answers zero.
+const FIRST_PASSES: &[((u32, u32), u64)] = &[((8, 6), 56 << 20), ((12, 1), 136 << 20)];
 
 /// What the driver keeps on a card of the target beside every allocation.
 fn code_bytes(target: Option<(u32, u32)>) -> Vec<u64> {
@@ -843,6 +849,8 @@ pub(crate) struct CudaNanoEngine {
     answered: Answered,
     /// The greedy picks of the kept rows.
     picks: Vec<[u32; 4]>,
+    /// The picture rows of the next prompt call, in the order of its rows.
+    placed: Vec<PlacedRow>,
 }
 
 impl CudaNanoEngine {
@@ -870,6 +878,7 @@ impl CudaNanoEngine {
             limits,
             answered: Answered::Nothing,
             picks: Vec::new(),
+            placed: Vec::new(),
         })
     }
 
@@ -892,6 +901,7 @@ impl CudaNanoEngine {
             rows: vec![Vec::new()],
             answered: Answered::Nothing,
             picks: Vec::new(),
+            placed: Vec::new(),
         }
     }
 
@@ -980,7 +990,7 @@ impl CudaNanoEngine {
         }
         let seat = first.slot as usize;
         self.stand(seat, first.position as usize)?;
-        let tokens: Vec<_> = rows.iter().map(|row| RowToken::Id(row.token)).collect();
+        let tokens: Vec<_> = rows_named(&self.placed, rows.iter().map(|row| **row)).collect();
         let chunk = SeatRows {
             seat,
             tokens: &tokens,
@@ -1121,13 +1131,42 @@ impl PoolEngine for CudaNanoEngine {
     }
 }
 
-/// The chunks of a prompt call as the seats take them.
-fn with_chunks<T>(runs: &[MixedRun<'_>], body: impl FnOnce(&[SeatRows<'_>]) -> T) -> T {
-    let ids = |run: &MixedRun<'_>| run.tokens.iter().copied().map(RowToken::Id).collect();
-    let tokens: Vec<Vec<_>> = runs.iter().map(ids).collect();
-    let chunks = runs.iter().zip(&tokens).map(|(run, tokens)| SeatRows {
-        seat: run.slot as usize,
-        tokens,
+/// The rows of a prompt call as the seats take them: a picture's where `placed` names one, which is in their order, and a
+/// token's everywhere else.
+fn rows_named(
+    placed: &[PlacedRow],
+    rows: impl Iterator<Item = StepRow>,
+) -> impl Iterator<Item = RowToken> {
+    let mut placed = placed.iter().peekable();
+    rows.map(move |row| {
+        let named = placed.next_if(|p| (p.slot, p.position) == (row.slot, row.position));
+        named.map_or(RowToken::Id(row.token), |p| RowToken::Placed(p.at))
+    })
+}
+
+/// The chunks of a prompt call as the seats take them, with the picture rows that `placed` names.
+fn with_chunks<T>(
+    placed: &[PlacedRow],
+    runs: &[MixedRun<'_>],
+    body: impl FnOnce(&[SeatRows<'_>]) -> T,
+) -> T {
+    let rows = runs.iter().flat_map(|run| {
+        let row = |(&token, position)| StepRow {
+            slot: run.slot,
+            token,
+            position,
+        };
+        run.tokens.iter().zip(run.first..).map(row)
+    });
+    let tokens: Vec<_> = rows_named(placed, rows).collect();
+    let mut behind = tokens.as_slice();
+    let chunks = runs.iter().map(|run| {
+        let (tokens, rest) = behind.split_at(run.tokens.len());
+        behind = rest;
+        SeatRows {
+            seat: run.slot as usize,
+            tokens,
+        }
     });
     body(&chunks.collect::<Vec<_>>())
 }
@@ -1222,8 +1261,36 @@ impl StepEngine for CudaNanoEngine {
         true
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
+    /// The rows are read with the tokens' embeddings, by the kernel of those.
+    fn prepare_images(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn placed_rows_card(&self) -> Option<u32> {
+        self.span.card(0).map(|card| card.info().ordinal)
+    }
+
+    fn place_image_rows(&mut self, rows: Vec<PlacedRow>) -> Result<(), EngineError> {
+        self.placed = rows;
+        Ok(())
+    }
+
+    fn leave_placed_rows(&mut self) -> Result<(), EngineError> {
+        self.placed.clear();
+        for seat in 0..self.rows.len() {
+            self.span.leave_prompt(seat)?;
+        }
+        self.span.idle()
+    }
+
     fn resumes_prompts(&self, runs: &[MixedRun<'_>], deciding: &[usize]) -> bool {
-        with_chunks(runs, |chunks| self.span.goes_on(chunks, deciding))
+        with_chunks(&self.placed, runs, |chunks| {
+            self.span.goes_on(chunks, deciding)
+        })
     }
 
     fn step_prompts(
@@ -1236,7 +1303,9 @@ impl StepEngine for CudaNanoEngine {
         for run in runs {
             self.stand(run.slot as usize, run.first as usize)?;
         }
-        let stopped = with_chunks(runs, |chunks| self.span.prompt(chunks, deciding, budget))?;
+        let stopped = with_chunks(&self.placed, runs, |chunks| {
+            self.span.prompt(chunks, deciding, budget)
+        })?;
         if !stopped {
             self.picks = self.span.prompt_picks()?;
             self.answered = Answered::Rows(deciding.len());

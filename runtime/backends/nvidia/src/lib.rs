@@ -70,6 +70,8 @@ mod encoder_kquant;
 pub mod asr_tower;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+mod nano_vision;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vision_region;

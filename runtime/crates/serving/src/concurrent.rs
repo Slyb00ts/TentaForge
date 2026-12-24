@@ -466,6 +466,17 @@ impl GapClock {
         self.share_is_spent(now, start)
             || left <= share && self.gap.saturating_sub(self.round_cost) > share
     }
+
+    /// **Whether a picture's window that would begin at `now` yields to a decode round first**: where a quarter or more of
+    /// what a round leaves of the gap is spent, on the request's own admission for one. A window's first segment is its
+    /// patches' way in and one block at the least, whatever it is offered: 78 ms for 12,100 patches on the GB10, which
+    /// begun with 37 ms of a gap of 125 left kept eight readers waiting 170 ms (TF-P02-142).
+    fn yields_a_beginning(&self, now: Instant) -> bool {
+        let left = self
+            .gap
+            .saturating_sub(now.saturating_duration_since(self.offer));
+        left < self.gap.saturating_sub(self.round_cost) * 3 / 4
+    }
 }
 
 /// The wall clock in milliseconds since the Unix epoch, for a diagnostic line a client's own clock can be read beside.

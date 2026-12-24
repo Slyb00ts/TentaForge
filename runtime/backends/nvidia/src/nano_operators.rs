@@ -9,7 +9,9 @@ use super::routed::Latents;
 use super::tables::{self, LaneTable, LaneTables};
 use super::{NanoArenas, NanoExperts, NanoFeedForward, error};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
-use crate::emitter::kernels::nano_product::{TOKEN_SOURCE, nano_embedding, nano_embedding_grid};
+use crate::emitter::kernels::nano_product::{
+    PLACED_ROW, TOKEN_SOURCE, nano_embedding, nano_embedding_grid,
+};
 use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_HEAD;
 use crate::engine::{EngineError, target_of};
 use crate::row_staging::Uploads;
@@ -35,20 +37,23 @@ const MODEL: ModelShape = ModelShape::nemochonk_nano();
 const WIDTH: usize = MODEL.hidden;
 type Gains = Vec<BTreeMap<String, Vec<f32>>>;
 
-/// Where a row of a pass takes its token from.
+/// Where a row of a pass takes its token from, or what it is instead of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowToken {
     Id(u32),
     /// The device address of a word that holds it once the pass runs. A number that is no token is read as the last one.
     Word(u64),
+    /// A picture's row: the address, on the card of the first layer, of its values in half precision.
+    Placed(u64),
 }
 
 impl RowToken {
-    /// Whether it may be a token of the target.
-    fn admits(self) -> bool {
+    /// Whether it may be a row of the target.
+    pub(super) fn admits(self) -> bool {
         match self {
             Self::Id(token) => (token as usize) < MODEL.vocabulary,
             Self::Word(at) => at != 0 && at.is_multiple_of(4),
+            Self::Placed(at) => at != 0 && at & PLACED_ROW == 0,
         }
     }
 }
@@ -142,13 +147,14 @@ impl Lookup {
             let at = match *token {
                 RowToken::Id(_) => ids.address() + 4 * row as u64,
                 RowToken::Word(at) => at,
+                RowToken::Placed(at) => at | PLACED_ROW,
             };
             sent.extend(at.to_le_bytes());
         }
         for token in tokens {
             let id = match *token {
                 RowToken::Id(id) => id,
-                RowToken::Word(_) => 0,
+                RowToken::Word(_) | RowToken::Placed(_) => 0,
             };
             sent.extend(id.to_le_bytes());
         }

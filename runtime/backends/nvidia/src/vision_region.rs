@@ -40,7 +40,8 @@ pub(crate) struct TowerFrame {
     /// The most patches of a window, and the most a side of one.
     pub max_patches: usize,
     pub max_side: usize,
-    /// The most rows a seat's region may hold.
+    /// The most rows one window leaves, and the most a seat's region may hold over all its windows.
+    pub most_rows: usize,
     pub seat_rows: usize,
     /// Whether a row of its own stands between two lines of merged rows.
     pub breaks: bool,
@@ -65,11 +66,11 @@ impl TowerFrame {
         (REGION_BLOCK_ROWS * self.projection * 2) as u64
     }
 
-    /// The most bytes one seat may hold of the region pool (what `get_cross_region` answers; the seats draw their blocks
-    /// from one pool).
+    /// The most bytes one window leaves in the region pool (what `get_cross_region` answers beside its rows; the seats draw
+    /// their blocks from one pool).
     #[must_use]
     pub const fn region_bytes(&self) -> u64 {
-        (self.seat_rows * self.projection * 2) as u64
+        (self.most_rows * self.projection * 2) as u64
     }
 
     /// The bytes of one window's block table.
@@ -121,7 +122,8 @@ pub struct NvidiaVisionEngine {
     walk: TowerWalk,
     /// The region pool: `[block][row of the block][projection]`, half precision, the blocks every seat's windows are laid
     /// in (a seat's table names them in row order).
-    region: DeviceBuffer,
+    /// A text model that reads its rows there holds it too.
+    region: Arc<DeviceBuffer>,
     pool_blocks: usize,
     /// The pool blocks each seat's rows lie in, in row order (the seat pool's table row, set before a window is encoded).
     tables: Vec<Vec<u32>>,
@@ -220,7 +222,7 @@ impl NvidiaVisionEngine {
             seats,
             walk: TowerWalk::of(graph.blocks()),
             graph,
-            region,
+            region: Arc::new(region),
             pool_blocks,
             tables: vec![Vec::new(); seats],
             table_d,
@@ -290,8 +292,8 @@ impl NvidiaVisionEngine {
 
     /// The device buffer of the region pool, `[block][row of the block][projection]` half precision.
     #[must_use]
-    pub const fn region(&self) -> &DeviceBuffer {
-        &self.region
+    pub fn region(&self) -> Arc<DeviceBuffer> {
+        Arc::clone(&self.region)
     }
 
     /// The blocks the region pool holds.
@@ -349,6 +351,29 @@ impl NvidiaVisionEngine {
             ));
         }
         Ok(())
+    }
+
+    /// **Where each of `count` rows of the seat's region from row `first` lies on the card**, for a text model that reads them
+    /// there.
+    ///
+    /// # Errors
+    /// As [`Self::read_rows_range`], but for the driver.
+    pub fn row_places(
+        &self,
+        slot: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u64>, NvidiaVisionError> {
+        self.admit_rows(slot, first, count)?;
+        let width = self.frame.projection * 2;
+        let place = |row: usize| {
+            let block = *self.tables[slot]
+                .get(row / REGION_BLOCK_ROWS)
+                .ok_or(NO_BLOCK)? as usize;
+            let row = block * REGION_BLOCK_ROWS + row % REGION_BLOCK_ROWS;
+            Ok(self.region.address() + (row * width) as u64)
+        };
+        (first..first + count).map(place).collect()
     }
 
     /// **Reads `count` rows of the seat's region from row `first`** as half-precision bits, gathered from the blocks the rows
@@ -508,6 +533,7 @@ mod tests {
             projection: 3072,
             max_patches: 110 * 110,
             max_side: 110,
+            most_rows: 3079,
             seat_rows: 3079 * 16,
             breaks,
         };

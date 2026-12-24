@@ -513,7 +513,8 @@ fn a_text_model_describes_the_retained_image() {
 
     let cell = super::models::ServedCell::new(tower);
     let link = ImageLink {
-        source: Arc::new(TowerRows(cell.clone())),
+        source: Arc::new(TowerRows::of(cell.clone()).expect("the tower")),
+        placed: false,
         pad: 248_056,
         consumed: Arc::new(vec![AtomicUsize::new(0)]),
     };
@@ -804,11 +805,13 @@ fn a_q8_tower_encodes_the_retained_images_as_the_bf16_tower_does() {
 /// **Mutation.** Begin a segment a block late, run one twice, or go on with a window whose seat was given back: the rows
 /// are another picture's, or none.
 #[test]
-#[ignore = "reads Qwen 3.8's mmproj and opens a card (hardware)"]
+#[ignore = "reads Nano's and Qwen 3.8's mmproj and opens a card (hardware)"]
 fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
     let card = Driver::load()
         .and_then(|driver| driver.open(0))
         .expect("a card");
+    let nano = "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";
+    stops_leave_the_bits(&card, nano, 588);
     let qwen = "mmproj-dl/mmproj-Qwen3.8-27B-BF16.gguf";
     stops_leave_the_bits(&card, qwen, 768);
 }
@@ -872,4 +875,57 @@ fn stops_leave_the_bits(card: &std::sync::Arc<crate::driver::Card>, path: &str, 
         );
         println!("{path}: {calls} segments, {again} again (given back: {given_back})");
     }
+}
+
+/// **Nano's tower answers the CPU oracle's rows** from its `Q8_0` mmproj, through the whole resident path: a picture of
+/// smooth waves and one of printed-like steps, wider than high and the other way round, one behind another in one seat.
+/// The oracle's products are `f32`, so a row is held to a cosine, not to its bits.
+///
+/// **Mutation.** Turn a key by its column where its row stands, leave the merger's second line out, or lay a panel's codes
+/// a row further: the rows are not the oracle's.
+#[test]
+#[ignore = "reads Nano's 1.2 GB mmproj and opens a card (hardware)"]
+fn nanos_tower_answers_the_oracles_rows() {
+    let path = tenta_test_models::path("whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf");
+    let picture = |across: usize, down: usize, steps: bool| -> Vec<f32> {
+        (0..across * down * 588)
+            .map(|value| {
+                let (patch, own) = (value / 588, value % 588);
+                let x = (patch % across * 14 + own % 14) as f32;
+                let y = (patch / across * 14 + own % 196 / 14) as f32;
+                let wave = (x * 0.05 + (own / 196) as f32).sin() + (y * 0.031).cos();
+                if steps { wave.signum() * 1.7 } else { wave }
+            })
+            .collect()
+    };
+    let windows = [(16, 6, false), (6, 12, true)]
+        .map(|(across, down, steps)| (across, down, picture(across, down, steps)));
+    let named = windows
+        .each_ref()
+        .map(|(across, down, patches)| (*across, *down, patches.as_slice()));
+    let oracle = tenta_vision_tower::nemochonk_rows(path, &named).expect("the oracle");
+    let card = Driver::load()
+        .and_then(|driver| driver.open(0))
+        .expect("a card");
+    let mut served = load_tower(&card, path.as_ref(), 2);
+    for (across, down, patches) in named {
+        let grid = (across as u32, down as u32);
+        let written = served
+            .encode_image(1, (588, grid.0 * grid.1), grid, (patches, None))
+            .expect("encoded");
+        assert_eq!(written as usize, across * down / 4 + down / 2 - 1);
+    }
+    let region = served.cross_region();
+    region.admit().expect("the region the host asks for");
+    assert_eq!((region.cross_positions, region.frames), (3079, 12_100));
+    let NvidiaResidentEngine::Vision(engine) = served.engine() else {
+        panic!("a vision tower");
+    };
+    let rows = engine.read_rows(1).expect("rows");
+    let mine: Vec<f32> = rows.into_iter().map(half).collect();
+    let cosines: Vec<f64> = row_errors(&mine, &oracle.concat(), 3072)
+        .into_iter()
+        .map(|own| own.0)
+        .collect();
+    assert!(cosines.iter().all(|own| *own >= 0.9999), "{cosines:.5?}");
 }

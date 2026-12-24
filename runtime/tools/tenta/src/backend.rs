@@ -5720,7 +5720,11 @@ impl TowerSizing {
 /// `nemochonk-vision-tower`, ADR-0016 amendment of 2026-12-23). A backend is written here with the engine that computes
 /// the graph and its run against the CPU oracle. The load capability is not enough to ask: a backend may answer a
 /// profile it does not know with its decoders' row.
-const NANO_TOWER_BACKENDS: &[&str] = &["apple-gpu"];
+const NANO_TOWER_BACKENDS: &[&str] = &["apple-gpu", "nvidia"];
+
+/// **The backends that pair Nano's tower with a text model cut by its layers over several cards**, by their CLI names: the
+/// first card of the span reads the image rows with its embeddings, so the tower stands on that card.
+const NANO_TOWER_SPAN_BACKENDS: &[&str] = &["nvidia"];
 
 /// **The backends that take the room of a picture's rows as the picture comes**, by their CLI names: the Apple GPU makes a
 /// seat's region with its first window. Every other backend holds its pool of rows from the load on.
@@ -5730,6 +5734,13 @@ const ROWS_AS_PICTURES_COME: &[&str] = &["apple-gpu"];
 pub(crate) fn runs_tower(backend: Backend, profile: &str) -> bool {
     profile != tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME
         || NANO_TOWER_BACKENDS.contains(&backend.as_str())
+}
+
+/// Whether a text model that `backend` cuts by its layers over several cards takes the image rows of a tower of
+/// `profile`.
+pub(crate) fn pairs_a_tower_with_a_span(backend: Backend, profile: &str) -> bool {
+    profile == tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME
+        && NANO_TOWER_SPAN_BACKENDS.contains(&backend.as_str())
 }
 
 /// **The working set a backend answered for a vision tower's largest window** ([`tower_sizing`]'s `window`): the bytes on
@@ -5750,6 +5761,17 @@ impl TowerWindow {
     }
 }
 
+/// **How many images of the most rows the row pool of a tower on the device holds.** Two in flight are room enough for a
+/// tower whose seat holds one of them (Qwen3-VL's). A request to NemoChonk Nano may carry several pictures, each read at
+/// its own size, and all of them are read before its prompt is: five of the largest, 95 MB.
+pub(crate) fn tower_pool_images(profile: &str) -> u64 {
+    if profile == tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME {
+        5
+    } else {
+        2
+    }
+}
+
 /// **A vision tower's planned bytes on `backend`** (TF-P02-136), from the weights the backend answered it holds (the CPU's
 /// sealed model charge, NVIDIA's half-precision tiles whatever the file stores; the manifest's arena where it answered
 /// zero) and its working set for the tower (`window`, read before the load by `PluginHost::plan_tower`), which every
@@ -5760,6 +5782,8 @@ impl TowerWindow {
 ///   patches and rows in host memory beside its row pool;
 /// - an image's rows: `max_rows` rows of `projection` values in the text model's activation type (half, `f32` on the CPU).
 ///
+/// `images` is how many of the largest a pool on the device holds ([`tower_pool_images`]).
+///
 /// Where each lives is the backends' own rule: AMD keeps one row pool of two regions in host memory
 /// (`MemoryKind::HostData`) whatever the seats, each seat's region a range of it, and the engine on
 /// the card; the CPU one pool and one window, a seat paying nothing; every other backend one pool
@@ -5769,6 +5793,7 @@ pub(crate) fn tower_sizing(
     weights: u64,
     (max_rows, projection): (u64, u64),
     window: TowerWindow,
+    images: u64,
 ) -> TowerSizing {
     let row_bytes = if matches!(backend, Backend::Cpu) {
         4
@@ -5797,17 +5822,17 @@ pub(crate) fn tower_sizing(
             pool_rows: max_rows.saturating_mul(2),
             not_at_the_load: 0,
         },
-        // One pool of two maximal images, shared by every seat, and nothing a seat: a seat's rows
-        // go back when the text prompt has read them, so two images in flight is room enough.
+        // One pool of `images` maximal images, shared by every seat, and nothing a seat: a seat's rows
+        // go back when the text prompt has read them.
         #[allow(unreachable_patterns)]
         _ => {
-            let pool = region.saturating_mul(2);
+            let pool = region.saturating_mul(images);
             TowerSizing {
                 device_fixed: weights.saturating_add(window.device).saturating_add(pool),
                 device_per_seat: 0,
                 host_fixed: 0,
                 host_per_seat: 0,
-                pool_rows: max_rows.saturating_mul(2),
+                pool_rows: max_rows.saturating_mul(images),
                 not_at_the_load: if ROWS_AS_PICTURES_COME.contains(&backend.as_str()) {
                     pool
                 } else {

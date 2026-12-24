@@ -96,7 +96,7 @@ impl StepEngine for NvidiaVisionEngine {
             frames: u32::try_from(self.max_patches())
                 .ok()?
                 .min(FEATURE_WINDOW_IMAGE_MAX_FRAMES),
-            positions: u32::try_from(frame.seat_rows).ok()?,
+            positions: u32::try_from(frame.most_rows).ok()?,
             bytes: frame.region_bytes(),
             flags: CROSS_REGION_FLAG_EMBEDDING_ROWS
                 | CROSS_REGION_FLAG_MULTI_WINDOW
@@ -117,7 +117,28 @@ impl StepEngine for NvidiaVisionEngine {
     }
 
     fn region_windows(&self, slot: usize) -> Vec<(u32, u32)> {
-        self.window_grids(slot).to_vec()
+        let breaks = self.frame().breaks;
+        let lines = |&(across, down): &(u32, u32)| {
+            if breaks {
+                (across * down + down.saturating_sub(1), 1)
+            } else {
+                (across, down)
+            }
+        };
+        self.window_grids(slot).iter().map(lines).collect()
+    }
+
+    fn region_places(
+        &self,
+        slot: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u64>, EngineError> {
+        self.row_places(slot, first, count).map_err(refusal)
+    }
+
+    fn region_memory(&self) -> Option<std::sync::Arc<crate::driver::DeviceBuffer>> {
+        Some(self.region())
     }
 
     fn region_read(
@@ -131,6 +152,10 @@ impl StepEngine for NvidiaVisionEngine {
 
     fn window_rows(&self, grid: [usize; 2]) -> usize {
         self.frame().rows_of(grid)
+    }
+
+    fn region_most_rows(&self) -> usize {
+        self.frame().seat_rows
     }
 
     fn region_rows(&self, slot: usize) -> usize {

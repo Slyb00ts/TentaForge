@@ -18,8 +18,8 @@
 
 use crate::driver::DeviceBuffer;
 use crate::emitter::kernels::{
-    bf16_gemm, f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q4_0_gemm,
-    q4k_token_gemm, q8_gemm,
+    bf16_gemm, f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, pair_product,
+    q4_0_gemm, q4k_token_gemm, q8_gemm,
 };
 use crate::encoder_kquant;
 use crate::engine::{EngineError, WeightSource};
@@ -1130,6 +1130,56 @@ enum Landing {
     /// **One half of a SwiGLU's gate|up plane** ([`GateUpPair`]): the gate's rows (half 0) or the up's (half 1), laid
     /// with the other half's as their tiles become whole.
     GateUp(Arc<Mutex<GateUpPair>>, usize),
+    /// `Q8_0` rows laid in panels ([`Panels`]) as each becomes whole.
+    Panels(Panels),
+}
+
+/// **A `Q8_0` matrix landing in panels of 128 rows** ([`pair_product::matrix_panels`]): the rows of a panel that has not
+/// come whole are held on the host.
+struct Panels {
+    into: DeviceBuffer,
+    rows: usize,
+    k: usize,
+    pending: Vec<u8>,
+    /// The bytes of the rows laid.
+    laid: usize,
+}
+
+impl Panels {
+    const fn row_bytes(&self) -> usize {
+        self.k / 32 * 34
+    }
+
+    fn write(&mut self, at: usize, bytes: &[u8], name: &str) -> R<()> {
+        let arrived = self.laid + self.pending.len();
+        if at != arrived || arrived + bytes.len() > self.rows * self.row_bytes() {
+            return Err(EngineError(format!(
+                "{name} at {at}: not where its {arrived} bytes end inside its {} rows",
+                self.rows
+            )));
+        }
+        let panel = pair_product::PANEL_ROWS as usize * self.row_bytes();
+        self.pending.extend_from_slice(bytes);
+        let whole = self.pending.len() / panel * panel;
+        if whole > 0 {
+            let laid = pair_product::matrix_panels(&self.pending[..whole], self.k)
+                .ok_or_else(|| EngineError(format!("{name}: a scale that is not finite")))?;
+            self.into
+                .alias(
+                    self.laid / panel * (laid.len() / (whole / panel)),
+                    laid.len(),
+                )
+                .and_then(|window| window.write(&laid))
+                .map_err(|error| EngineError(format!("{name} at {at}: {error}")))?;
+            self.pending.drain(..whole);
+            self.laid += whole;
+        }
+        if self.pending.is_empty() {
+            // a drain keeps its capacity
+            self.pending = Vec::new();
+        }
+        Ok(())
+    }
 }
 
 /// **A SwiGLU's gate and up `Q4_K` matrices landing as one plane of one-run tiles** in the layout
@@ -1248,6 +1298,7 @@ impl Landing {
                 let pair = pair.lock().unwrap_or_else(PoisonError::into_inner);
                 pair.rows * pair.row_bytes()
             }
+            Self::Panels(panels) => panels.rows * panels.row_bytes(),
         }
     }
 
@@ -1292,6 +1343,7 @@ impl Landing {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .write(*half, at, bytes, name),
+            Self::Panels(panels) => panels.write(at, bytes, name),
         }
     }
 }
@@ -1876,6 +1928,49 @@ impl WeightFill {
         Ok(())
     }
 
+    /// **Names the `Q8_0` matrix `name`, `rows` rows of `k` columns, as panels of `buffer` from `offset`** ([`Panels`]), its
+    /// record pulled as it is stored.
+    ///
+    /// # Errors
+    /// A range outside the buffer, rows of no whole panels, columns of no whole 256, a name pulled two ways.
+    pub(crate) fn name_panels(
+        &mut self,
+        name: &str,
+        buffer: &DeviceBuffer,
+        (offset, rows, k): (usize, usize, usize),
+    ) -> R<()> {
+        let (high, wide) = (
+            pair_product::PANEL_ROWS as usize,
+            pair_product::STAGE as usize,
+        );
+        if rows == 0 || !rows.is_multiple_of(high) || k == 0 || !k.is_multiple_of(256) {
+            return Err(EngineError(format!(
+                "the destination of {name}: {rows} rows of {k} columns, not whole panels"
+            )));
+        }
+        let into = buffer
+            .alias(
+                offset,
+                rows / high * (k / wide) * pair_product::MATRIX_STAGE as usize,
+            )
+            .map_err(|error| EngineError(format!("the destination of {name}: {error}")))?;
+        let form = WeightForm::Plain {
+            step: 272,
+            k: u32::try_from(k).map_err(|_| EngineError(format!("{name}: {k} columns")))?,
+        };
+        let panels = Panels {
+            into,
+            rows,
+            k,
+            pending: Vec::new(),
+            laid: 0,
+        };
+        self.add(
+            name,
+            Destination::new(Landing::Panels(panels), None, form, Pull::Record),
+        )
+    }
+
     /// **Names `length` bytes of host memory as a destination of `name`**, taken by [`Self::take_host`] once filled.
     ///
     /// # Errors
@@ -1902,7 +1997,10 @@ impl WeightFill {
             .iter_mut()
             .find_map(|destination| match &mut destination.into {
                 Landing::Host(bytes) => Some(std::mem::take(bytes)),
-                Landing::Card(_) | Landing::Strided(_) | Landing::GateUp(..) => None,
+                Landing::Card(_)
+                | Landing::Strided(_)
+                | Landing::GateUp(..)
+                | Landing::Panels(_) => None,
             })
     }
 
@@ -2968,7 +3066,7 @@ mod tests {
             .iter()
             .map(|d| match &d.into {
                 Landing::Host(bytes) => bytes.clone(),
-                Landing::Card(_) | Landing::Strided(_) | Landing::GateUp(..) => Vec::new(),
+                _ => Vec::new(),
             })
             .collect();
         assert!(
@@ -2983,7 +3081,7 @@ mod tests {
             .iter()
             .map(|d| match &d.into {
                 Landing::Host(bytes) => bytes.clone(),
-                Landing::Card(_) | Landing::Strided(_) | Landing::GateUp(..) => Vec::new(),
+                _ => Vec::new(),
             })
             .collect()
     }

@@ -887,11 +887,18 @@ fn plan_workspace(
     let post_norm = profile
         .as_ref()
         .is_ok_and(|name| crate::plugin::post_norm_profile(name));
+    let nano_tower = profile
+        .as_ref()
+        .is_ok_and(|name| *name == crate::plugin::model_load::NVIDIA_NANO_TOWER_PROFILE);
     let vision = profile.is_ok_and(crate::plugin::model_load::is_tower);
     // A tower's pool is its region: blocks of image rows, at the most `max_rows` rows (a merge group of patches a row) a seat.
     let (per_seat, block_bytes) = if vision {
         (
-            (snapshot.shape.context / placement::VISION_PATCHES_PER_ROW).div_ceil(block),
+            if nano_tower {
+                crate::nano_vision::SEAT_BLOCKS as u64
+            } else {
+                (snapshot.shape.context / placement::VISION_PATCHES_PER_ROW).div_ceil(block)
+            },
             block * snapshot.shape.vocabulary * 2,
         )
     } else {
@@ -1033,11 +1040,16 @@ fn plan_workspace(
     if vision {
         // A pool left whole (the host named none) is the default of two maximal images, the same for any number of seats;
         // whatever the pool, it holds at least one image of the most rows, so an idle tower can take any image it is sent,
-        // and no more than the seats could ever address.
+        // and no more than the seats could ever address. A seat of Nano's tower may hold several.
         if policy.pool_kind == WorkspacePolicyRepr::POOL_WHOLE {
             blocks = placement::VISION_DEFAULT_POOL_BLOCKS;
         }
-        blocks = blocks.max(per_seat).min(seats.saturating_mul(per_seat));
+        let image = if nano_tower {
+            crate::nano_vision::IMAGE_BLOCKS as u64
+        } else {
+            per_seat
+        };
+        blocks = blocks.max(image).min(seats.saturating_mul(per_seat));
     }
     limits.pool_blocks = usize::try_from(blocks).map_err(|_| NvidiaRefusal::TooLarge)?;
     if integrated {
@@ -2651,6 +2663,15 @@ impl Models {
         {
             return Ok(Err(why.to_owned()));
         }
+        // **the products of Nano's tower are the INT8 ones**: the exact prompt is refused by name, nothing changed
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_nano_tower)
+            && let Some(why) = placement::nano_tower_plan_refusal(plan)
+        {
+            return Ok(Err(why.to_owned()));
+        }
         // **VoxCPM2's one GPU road** (ADR-0050 amendment of 2026-12-18): the exact road is refused by name, and so is a
         // pool outside the one byte budget (its seats' keys, values and stream records are records of P), nothing changed
         if record
@@ -3359,13 +3380,13 @@ impl Models {
         }
         let dev = self.device_of_model(text.model)?;
         let text_raw = text.model.0.raw;
-        let (text_served, text_hidden, text_seats, text_vocabulary) = {
+        let (text_served, text_hidden, text_seats, pad) = {
             let record = self.seat_model(&dev, text, GroupFunction::AttachTower)?;
             (
                 record.served.clone(),
                 record.shape.hidden,
                 record.limits.seats,
-                record.shape.vocabulary,
+                image_pad_token(&record.shape),
             )
         };
         if tower.model.0.raw == 0 {
@@ -3406,7 +3427,7 @@ impl Models {
         if !is_tower {
             return Err(malformed("tower-not-a-tower"));
         }
-        let Some(pad) = image_pad_token(text_vocabulary) else {
+        let Some(pad) = pad else {
             return Err(malformed("text-without-images"));
         };
         if tower_hidden != text_hidden {
@@ -3565,10 +3586,19 @@ enum DrafterChange {
     },
 }
 
-/// The token the Qwen 3.5-family vocabularies spell `<|image_pad|>` (248,320 entries), by the vocabulary's size; the host
-/// reads the id by spelling and cross-checks it (ADR-0065 implementation note).
-fn image_pad_token(vocabulary: u32) -> Option<u32> {
-    (vocabulary == 248_320).then_some(248_056)
+/// The token a prompt writes once per image row, by what the text model's vocabulary and width say it is: `<|image_pad|>` of
+/// the Qwen 3.5 family (248,320 entries), `[IMG]` of NemoChonk Nano. The host reads the id by spelling and cross-checks it
+/// (ADR-0065 implementation note).
+fn image_pad_token(shape: &crate::engine::EngineShape) -> Option<u32> {
+    use tenta_schedule::image_rows::{NEMOCHONK_IMAGE_PAD_TOKEN, QWEN35_IMAGE_PAD_TOKEN};
+    let nano = tenta_core_types::ModelShape::nemochonk_nano();
+    let is_nano =
+        [shape.vocabulary, shape.hidden].map(|n| n as usize) == [nano.vocabulary, nano.hidden];
+    match shape.vocabulary {
+        248_320 => Some(QWEN35_IMAGE_PAD_TOKEN),
+        _ if is_nano => Some(NEMOCHONK_IMAGE_PAD_TOKEN),
+        _ => None,
+    }
 }
 
 /// What `attach_tower` does on the two cells once the map lock is dropped.
@@ -3590,13 +3620,26 @@ enum TowerChange {
     },
 }
 
-/// The rows of a tower model, read under its own lock.
-pub(crate) struct TowerRows(pub(crate) SharedServed);
+/// The rows of a tower model, read under its own lock, and the memory they lie in: a text model that reads them there keeps
+/// it for as long as the tower is attached, whatever becomes of the tower.
+pub(crate) struct TowerRows {
+    served: SharedServed,
+    memory: Option<Arc<DeviceBuffer>>,
+}
+
+impl TowerRows {
+    /// # Errors
+    /// A tower that was released.
+    pub(crate) fn of(served: SharedServed) -> NvidiaResult<Self> {
+        let memory = served.with(|served| Ok(served.engine().region_memory()))?;
+        Ok(Self { served, memory })
+    }
+}
 
 impl crate::plugin::image_runs::RowSource for TowerRows {
     fn windows(&self, slot: usize) -> NvidiaResult<Vec<(u32, u32)>> {
         match self
-            .0
+            .served
             .with(|served| Ok(served.engine().region_windows(slot)))
         {
             // a tower released since holds no window: the text model goes on as a text model
@@ -3606,12 +3649,26 @@ impl crate::plugin::image_runs::RowSource for TowerRows {
     }
 
     fn rows(&self, slot: usize, first: usize, count: usize) -> NvidiaResult<Vec<u16>> {
-        self.0.with(|served| {
+        self.served.with(|served| {
             served
                 .engine()
                 .region_read(slot, first, count)
                 .map_err(|_| malformed("rows-mismatch: the tower seat holds fewer rows"))
         })
+    }
+
+    fn places(&self, slot: usize, first: usize, count: usize) -> NvidiaResult<Vec<u64>> {
+        self.served.with(|served| {
+            served
+                .engine()
+                .region_places(slot, first, count)
+                .map_err(|_| malformed("rows-mismatch: the tower seat holds fewer rows"))
+        })
+    }
+
+    fn card(&self) -> Option<u32> {
+        let memory = self.memory.as_ref()?;
+        Some(memory.card().info().ordinal)
     }
 }
 
@@ -3655,9 +3712,10 @@ pub(crate) fn attach_tower(text: &SeatContextRepr, tower: &SeatContextRepr) -> N
                 .with(|served| served.set_consumed_view(Some(std::sync::Arc::clone(&counts))))
                 .and_then(|()| {
                     let link = crate::plugin::image_runs::ImageLink {
-                        source: std::sync::Arc::new(TowerRows(tower.clone())),
+                        source: std::sync::Arc::new(TowerRows::of(tower.clone())?),
                         pad,
                         consumed: std::sync::Arc::clone(&counts),
+                        placed: false,
                     };
                     text.with(|served| served.attach_images(Some(link), hidden))
                 });

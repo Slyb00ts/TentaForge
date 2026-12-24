@@ -42,6 +42,8 @@ pub mod graph_conv_mma;
 pub mod graph_program;
 pub mod greedy_pick;
 pub mod imrope;
+#[cfg(test)]
+mod interpreter;
 pub mod k_slices;
 pub mod kquant_gemm;
 pub mod kv_e4m3;
@@ -51,10 +53,19 @@ pub mod mxfp4_gemm_s8;
 pub mod mxfp4_quantize;
 pub mod nano_prefill;
 pub mod nano_product;
+// the engine that runs it is Linux and Windows only
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) mod nano_tower;
 pub mod nemochonk;
 pub mod paged_flash;
 pub mod paged_flash_decode;
 pub mod paged_flash_split;
+// the engine that runs it is Linux and Windows only
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows")),
+    allow(dead_code, unused_imports)
+)]
+pub(crate) mod pair_product;
 pub mod post_norm_kernels;
 pub mod q4_0_gemm;
 pub mod q4k_token_gemm;
@@ -70,6 +81,9 @@ pub mod stream_qsa;
 pub mod stream_residual;
 pub mod stream_routed;
 pub mod top_candidates;
+// the engine that runs it is Linux and Windows only
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) mod tower_attention;
 pub mod vision_kernels;
 pub mod vits_kernels;
 // the engine that runs it is Linux and Windows only

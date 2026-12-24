@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 17] = [
+pub(crate) const PROFILE_NAMES: [&str; 18] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -70,6 +70,7 @@ pub(crate) const PROFILE_NAMES: [&str; 17] = [
     NVIDIA_VOXCPM2_PROFILE,
     NVIDIA_MUSE_GLIMMER_PROFILE,
     NVIDIA_NANO_PROFILE,
+    NVIDIA_NANO_TOWER_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -83,7 +84,8 @@ pub(crate) const ENCODER_PROFILE_NAMES: [&str; 3] = [
 /// **The profiles that list more formats than this backend computes**: the encoders' (every format the family is
 /// stored in), Gemma 4's (version 2 adds a safetensors release's `BF16` vectors and MLX affine rows; its program reads
 /// the `BF16` vectors and the affine matrices of 4 and 8 bits in groups of 64, and refuses any other affine setting at its
-/// cut by name) and VoxCPM2's (version 3 adds an MLX int4 release's affine rows, which no product here reads). Their row
+/// cut by name), VoxCPM2's (version 3 adds an MLX int4 release's affine rows, which no product here reads) and Nano's
+/// tower's (its products read `Q8_0` matrices alone, any other refused at its cut by tensor and encoding). Their row
 /// advertises what this backend computes, and a manifest that stores another is refused at admission.
 fn lists_more_than_computed(name: &str) -> bool {
     // (`qwen4-exp` version 3 lists an MLX release's affine codes too, which the Stream engine refuses by tensor)
@@ -91,6 +93,7 @@ fn lists_more_than_computed(name: &str) -> bool {
         || name == NVIDIA_GEMMA4_PROFILE
         || name == NVIDIA_STREAM_PROFILE
         || name == NVIDIA_VOXCPM2_PROFILE
+        || name == NVIDIA_NANO_TOWER_PROFILE
 }
 
 /// The resident profile of the Whisper engine (ADR-0016 amendment of 2026-10-27): half-precision planes (destination code 2)
@@ -107,8 +110,13 @@ pub(crate) const NVIDIA_VISION_PROFILE: &str = "qwen3vl-vision-tower";
 /// **Whether `profile` is a vision tower's.** The profile decides, never the shape: a tower's feed-forward may be four
 /// times its width, as Whisper's is (the 0.8B's 3,072 beside 768).
 pub(crate) fn is_tower(profile: &str) -> bool {
-    profile == NVIDIA_VISION_PROFILE
+    profile == NVIDIA_VISION_PROFILE || profile == NVIDIA_NANO_TOWER_PROFILE
 }
+
+/// The resident profile of NemoChonk Nano's vision tower (ADR-0016 amendment of 2026-12-23): every tensor as its file
+/// stores it, on the encoder-decoder schedule's class.
+pub(crate) const NVIDIA_NANO_TOWER_PROFILE: &str =
+    tenta_execution_artifact::NEMOCHONK_VISION_PROFILE_NAME;
 
 /// The resident profile of the post-norm cross-encoder (ADR-0043 amendment of 2026-12-01, the Polish reranker): `F32`
 /// matrices and constants as released, on the text encoders' schedule (class 1), answered by the `encode` word.
@@ -230,7 +238,7 @@ pub(crate) fn schedule_class_of(profile: &ResidentProfile) -> u32 {
         NVIDIA_DENSE_SCHEDULE_CLASS
     } else if profile.name == NVIDIA_VOICE_PROFILE {
         tenta_execution_artifact::VOICE_SCHEDULE_CLASS
-    } else if profile.name == NVIDIA_WHISPER_PROFILE || profile.name == NVIDIA_VISION_PROFILE {
+    } else if profile.name == NVIDIA_WHISPER_PROFILE || is_tower(profile.name) {
         WHISPER_SCHEDULE_CLASS
     } else if profile.name == NVIDIA_STREAM_PROFILE {
         tenta_execution_artifact::STREAM_SCHEDULE_CLASS
@@ -272,6 +280,7 @@ pub(crate) fn computes_in(name: &str, code: u32) -> bool {
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
         || (name == NVIDIA_STREAM_PROFILE && code == tenta_execution_artifact::STREAM_GGUF_Q8_0)
         || (name == NVIDIA_NANO_PROFILE && NANO_DESTINATIONS.contains(&code))
+        || (name == NVIDIA_NANO_TOWER_PROFILE && code == super::resident_weights::NANO_Q8_0)
         || (name == NVIDIA_VOXCPM2_PROFILE
             && (code == tenta_execution_artifact::VOX_Q8_0
                 || code == tenta_execution_artifact::VOX_Q4_0))
@@ -528,7 +537,7 @@ pub(crate) fn admit_manifest(
         || profile.name == NVIDIA_GEMMA4_PROFILE
         || profile.name == NVIDIA_MUSE_GLIMMER_PROFILE
         || profile.name == NVIDIA_WHISPER_PROFILE
-        || profile.name == NVIDIA_VISION_PROFILE
+        || is_tower(profile.name)
         || profile.name == NVIDIA_POST_NORM_PROFILE
         || profile.name == NVIDIA_VOXCPM2_PROFILE
         || ENCODER_PROFILE_NAMES.contains(&profile.name);
@@ -956,6 +965,12 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
     pub(crate) fn runs_muse_glimmer(&self) -> bool {
         self.profile
             .is_some_and(|profile| profile.name == NVIDIA_MUSE_GLIMMER_PROFILE)
+    }
+
+    /// Whether the load's profile is the vision tower of NemoChonk Nano ([`NVIDIA_NANO_TOWER_PROFILE`]).
+    pub(crate) fn runs_nano_tower(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| profile.name == NVIDIA_NANO_TOWER_PROFILE)
     }
 
     /// Whether the load's profile is VoxCPM2's ([`NVIDIA_VOXCPM2_PROFILE`]).

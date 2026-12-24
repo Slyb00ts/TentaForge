@@ -232,10 +232,13 @@ pub(crate) fn interleaved_rows(
     Ok(out)
 }
 
+/// The resident code of a `Q8_0` matrix kept as the file stores it.
+pub(crate) const NANO_Q8_0: u32 = 9;
+
 /// **How a record's bytes arrive in a load's weights writes**, as this source reads them back: an interleaved record
 /// (group shift 5) in ADR-0016's groups of 32 rows, each step relayed as its encoding relays it (an MLX affine record
 /// in its own groups of 128-column steps); a plane (codes 0, 1 and 2: `f32`, `bfloat16` and half precision) row-major
-/// in its own elements; ggml's rows (codes 3 and 4) as they lie.
+/// in its own elements; ggml's rows (codes 3 and 4, and the `Q8_0` of Nano's tower, 9) as they lie.
 ///
 /// # Errors
 /// A record of a layout this source does not read.
@@ -249,7 +252,7 @@ pub(crate) fn layout_of(source: &ResidentMetadataSource) -> R<crate::weight_fill
             0 => Ok(RowLayout::Plane(PlaneStorage::F32)),
             1 => Ok(RowLayout::Plane(PlaneStorage::Bf16)),
             2 => Ok(RowLayout::Plane(PlaneStorage::F16)),
-            3 | 4 => Ok(RowLayout::Rows),
+            3 | 4 | NANO_Q8_0 => Ok(RowLayout::Rows),
             other => Err(bad(format!("encoding {other} row-major"))),
         },
         5 => {

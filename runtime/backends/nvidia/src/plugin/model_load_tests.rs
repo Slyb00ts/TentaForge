@@ -522,6 +522,7 @@ fn every_other_profile_is_refused() {
             "voxcpm2",
             "muse-glimmer-text",
             "nemochonk-nano",
+            "nemochonk-vision-tower",
         ]
         .contains(&profile.name)
         {
@@ -534,12 +535,11 @@ fn every_other_profile_is_refused() {
             );
         }
     }
-    // Nano's image tower is registered and has no program here, so its text decoder's name does not admit it.
+    // Nano's image tower is computed over its Q8_0 matrices and the F32 tensors beside them.
     let tower = reference(tenta_execution_artifact::NEMOCHONK_VISION_PROFILE_NAME);
-    assert!(matches!(
-        computed_profile(&tower),
-        Err(NvidiaRefusal::NotComputed(_))
-    ));
+    let row = capability_row(&tower).expect("the tower's profile is computed");
+    row.validate(&tower).expect("a row the host admits");
+    assert!(row.advertises(super::super::resident_weights::NANO_Q8_0));
     // The Piper voice (ADR-0016 amendment of 2026-11-01) is computed since TF-P02-082 runs it through group 34: F32
     // constants (code 0) on the voice schedule (class 3), and nothing else.
     let voice = reference("piper-vits");

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: embedding.rs
-// Description: The embeddings of the tokens of a Nano pass, whose numbers the card reads itself.
+// Description: The first streams of a Nano pass: the embeddings of its tokens, whose numbers the card reads itself, and the rows of its pictures.
 // Example: let kernel = nano_embedding(Target::Sm121a, 14)?;
 // =============================================================================
 
@@ -10,8 +10,11 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Values of an embedding.
 const WIDTH: usize = 3072;
-/// Bytes of a row's entry in the table of sources: where the word lies that holds its token.
+/// Bytes of a row's entry in the table of sources: where the word lies that holds its token, or a picture's row.
 pub const TOKEN_SOURCE: usize = 8;
+/// The bit of a source that says what lies there: with it a picture's row, its values in half precision, and without it the
+/// word of a token.
+pub const PLACED_ROW: u64 = 1;
 
 /// The bytes of a block of the matrix, the values it holds and the bytes of its lane table.
 fn encoding(ggml: u32) -> Option<[usize; 3]> {
@@ -39,7 +42,8 @@ pub fn nano_embedding_grid(ggml: u32, rows: usize, bytes: [usize; 4]) -> Option<
 
 /// Decode the embedding of every row's token into `[rows, 3072]` FP32, with the arithmetic of the products. Bind the
 /// matrix, the table of sources, a [`TOKEN_SOURCE`] a row, the output, for Q4_K its lane table, and then the tokens of the
-/// matrix. A number past them reads the last one, so that a pick which is no token stays inside the matrix.
+/// matrix. A number past them reads the last one, so that a pick which is no token stays inside the matrix. A row whose
+/// source has [`PLACED_ROW`] takes the values that lie there instead.
 /// # Errors
 /// Invalid type, PTX or target.
 pub fn nano_embedding(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
@@ -59,23 +63,27 @@ pub fn nano_embedding(target: Target, ggml: u32) -> Result<PtxKernel, EmitError>
         [of("weights")?, of("sources")?, of("out")?]
     };
     let last = k.ld_param("tokens")?;
-    let [lane, row, token, at] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [lane, row, token, at, column_of] = std::array::from_fn(|_| k.reg(RegClass::B32));
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!("mov.u32 {at}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {column_of}, {at}, {values}, {lane};"));
+    k.line(format!("mad.wide.u32 {y}, {row}, {}, {y};", 4 * WIDTH));
+    k.line(format!("mad.wide.u32 {y}, {column_of}, 4, {y};"));
     k.line(format!(
         "mad.wide.u32 {source}, {row}, {TOKEN_SOURCE}, {source};"
     ));
     k.line(format!("ld.global.u64 {source}, [{source}];"));
+    let (placed, is_placed) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
+    k.line(format!("and.b64 {placed}, {source}, {PLACED_ROW};"));
+    k.line(format!("setp.ne.u64 {is_placed}, {placed}, 0;"));
+    k.line(format!("@{is_placed} bra.uni placed_row;"));
     k.line(format!("ld.global.u32 {token}, [{source}];"));
     k.line(format!("sub.u32 {last}, {last}, 1;"));
     k.line(format!("min.u32 {token}, {token}, {last};"));
     let stride = WIDTH / values * block;
     k.line(format!("mad.wide.u32 {w}, {token}, {stride}, {w};"));
-    k.line(format!("mad.wide.u32 {y}, {row}, {}, {y};", 4 * WIDTH));
-    k.line(format!("mov.u32 {at}, %ctaid.x;"));
     k.line(format!("mad.wide.u32 {w}, {at}, {block}, {w};"));
-    k.line(format!("mad.lo.u32 {at}, {at}, {values}, {lane};"));
-    k.line(format!("mad.wide.u32 {y}, {at}, 4, {y};"));
     match ggml {
         8 => {
             let at = column(&mut k, ggml, w, lane);
@@ -89,6 +97,16 @@ pub fn nano_embedding(target: Target, ggml: u32) -> Result<PtxKernel, EmitError>
         _ => q6_values(&mut k, w, lane, |k, offset, value| {
             k.line(format!("st.global.f32 [{y}+{offset}], {value};"));
         }),
+    }
+    k.line("ret;");
+    k.label("placed_row")?;
+    let (half, value) = (k.reg(RegClass::B16), k.reg(RegClass::F32));
+    k.line(format!("sub.u64 {source}, {source}, {PLACED_ROW};"));
+    k.line(format!("mad.wide.u32 {source}, {column_of}, 2, {source};"));
+    for group in 0..values / 32 {
+        k.line(format!("ld.global.b16 {half}, [{source}+{}];", 64 * group));
+        k.line(format!("cvt.f32.f16 {value}, {half};"));
+        k.line(format!("st.global.f32 [{y}+{}], {value};", 128 * group));
     }
     k.line("ret;");
     k.finish()
@@ -121,6 +139,71 @@ mod tests {
         assert!(nano_embedding(Target::Sm86, 39).is_err());
     }
 
+    /// A picture's row is the halves that lie at its source, and the rows of tokens beside it keep the bits that they have
+    /// without it.
+    #[test]
+    fn a_placed_row_is_the_halves_that_lie_there() {
+        use crate::emitter::kernels::interpreter::{Memory, run};
+        const TOKENS: usize = 3;
+        for ggml in [8, 12, 14] {
+            let [block, values, table] = encoding(ggml).unwrap();
+            let stride = WIDTH / values * block;
+            let noise = |n: usize| ((n * 2_654_435_761) >> 13) as u8 & 0x3f;
+            let half = |row: usize, column: usize| {
+                let value = ((row * WIDTH + column) * 7919 % 4001) as f32 / 8192.0 - 0.25;
+                tenta_quant::f32_to_fp16(value)
+            };
+            let launch = |placed: bool| {
+                let mut memory = Memory::default();
+                let matrix = memory.add((0..TOKENS * stride).map(noise).collect());
+                let table_at = memory.add((0..table.max(8)).map(noise).collect());
+                let words = [2_u32, 0, 9].map(u32::to_le_bytes);
+                let words = memory.add(words.as_flattened().to_vec());
+                let halves = (0..2 * WIDTH).flat_map(|n| half(n / WIDTH, n % WIDTH).to_le_bytes());
+                let halves = memory.add(halves.collect());
+                let picture = |row: u64| (halves + row * 2 * WIDTH as u64) | PLACED_ROW;
+                let mut sources = vec![words, words + 4, words + 8];
+                if placed {
+                    sources.insert(1, picture(1));
+                    sources.push(picture(0));
+                }
+                let rows = sources.len();
+                let sources = sources.iter().flat_map(|at| at.to_le_bytes());
+                let sources = memory.add(sources.collect());
+                let out = memory.add(vec![0; rows * 4 * WIDTH]);
+                let grid =
+                    nano_embedding_grid(ggml, rows, [stride, 8 * rows, rows * 4 * WIDTH, table]);
+                let mut args = vec![matrix, sources, out];
+                args.extend((table > 0).then_some(table_at));
+                args.push(TOKENS as u64);
+                let kernel = nano_embedding(Target::Sm86, ggml).unwrap();
+                run(&kernel, &grid.unwrap(), &args, &mut memory);
+                let out = memory.bytes(out).chunks(4 * WIDTH).map(<[u8]>::to_vec);
+                out.collect::<Vec<_>>()
+            };
+            let (text, mixed) = (launch(false), launch(true));
+            let given = |row: usize| -> Vec<u8> {
+                let value = |column| tenta_quant::fp16_to_f32(half(row, column));
+                (0..WIDTH)
+                    .flat_map(|column| value(column).to_le_bytes())
+                    .collect()
+            };
+            assert!(text.iter().all(|row| row.iter().any(|&byte| byte != 0)));
+            assert!(
+                text[0] == text[2] && text[0] != text[1],
+                "a number past the matrix"
+            );
+            let [first, picture, second, third, last] = &mixed[..] else {
+                panic!("five rows")
+            };
+            assert!(
+                [first, second, third].into_iter().eq(&text),
+                "encoding {ggml}"
+            );
+            assert!(*picture == given(1) && *last == given(0), "encoding {ggml}");
+        }
+    }
+
     #[test]
     fn a_token_past_the_matrix_reads_its_last_row() {
         for target in [Target::Sm86, Target::Sm121a] {
@@ -138,6 +221,10 @@ mod tests {
                 let ptx = kernel.image.text();
                 let clamp = ptx.find("min.u32").unwrap();
                 assert!(ptx.find("ld.global.u32").unwrap() < clamp);
+                // a picture's row leaves before anything reads its source as a token's word
+                assert!(
+                    ptx.find("bra.uni placed_row").unwrap() < ptx.find("ld.global.u32").unwrap()
+                );
                 assert_eq!(ptx.matches("min.u32").count(), 1);
             }
         }

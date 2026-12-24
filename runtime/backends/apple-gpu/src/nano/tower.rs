@@ -27,7 +27,7 @@ use std::ops::Range;
 
 use tenta_execution_artifact::{ResidentMetadata, VisionMetadata, nemochonk_vision_encoding};
 use tenta_quant::f32_to_fp16;
-use tenta_vision_tower::MERGE;
+use tenta_schedule::nano_tower::{CELL_SIDE, NanoTowerShape};
 
 use crate::device::{
     MetalBatch, MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView,
@@ -48,8 +48,6 @@ const NAME: &str = "nano_tower";
 
 /// The rows of a slice: a whole number of the units' tiles.
 const SLICE: usize = 2048;
-/// The columns a product's rows are a multiple of.
-const COLUMNS: usize = 256;
 /// Blocks of a command buffer, but for the first, which the device starts on while the host encodes the rest.
 const COMMITTED: usize = 8;
 /// The channels of a head the attention kernel is compiled for.
@@ -67,7 +65,7 @@ const K: usize = 2;
 const V: usize = 3;
 /// What the attention leaves, rows; behind the last block, rows of the merger.
 const CONTEXT: usize = 4;
-/// The patches' rows, each padded with zeros to a whole number of [`COLUMNS`], which are read before any attention.
+/// The patches' rows, each padded with zeros to a whole number of 256 columns, which are read before any attention.
 const PATCHES: usize = CONTEXT;
 /// A slice's normalised rows.
 const INPUT: usize = 5;
@@ -94,22 +92,6 @@ fn invalid(reason: String) -> MetalError {
         kernel: NAME,
         reason,
     }
-}
-
-/// The tower's geometry.
-#[derive(Clone, Copy, Debug)]
-struct Shape {
-    hidden: usize,
-    heads: usize,
-    wide: usize,
-    /// Values of a patch, and the columns its row is padded to.
-    patch: usize,
-    padded: usize,
-    /// The most patches a side.
-    side: usize,
-    output: usize,
-    epsilon: f32,
-    theta: f64,
 }
 
 struct Block {
@@ -200,40 +182,26 @@ impl Directory<'_> {
     }
 }
 
-impl Shape {
-    fn of(vision: &VisionMetadata) -> AppleResult<Self> {
-        let count = |value: u32| value as usize;
-        let patch = count(vision.patch_size).pow(2) * count(vision.channels);
-        let shape = Self {
-            hidden: count(vision.hidden),
-            heads: count(vision.heads),
-            wide: count(vision.feed_forward),
-            patch,
-            padded: patch.next_multiple_of(COLUMNS),
-            side: count(vision.position_side),
-            output: count(vision.projection),
-            epsilon: f32::from_bits(vision.epsilon_bits),
-            theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
-        };
-        if shape.hidden != shape.heads * HEAD_CHANNELS
-            || count(vision.spatial_merge) != MERGE
-            || !patch.is_multiple_of(4)
-        {
-            return Err(refused(format!(
-                "{} heads over {} channels and patches of {patch} values, where a head is {HEAD_CHANNELS}",
-                shape.heads, shape.hidden
-            )));
-        }
-        Ok(shape)
-    }
+/// The tower's geometry, of heads as wide as the attention kernel's.
+fn shape_of(vision: &VisionMetadata) -> AppleResult<NanoTowerShape> {
+    NanoTowerShape::of(vision, HEAD_CHANNELS).map_err(refused)
+}
 
+/// What the tower takes on the GPU, by its geometry.
+trait Room {
+    fn window(self, exact: bool) -> [usize; 10];
+    fn tables(self) -> [usize; 2];
+    fn embedding(self) -> NanoPlace;
+}
+
+impl Room for NanoTowerShape {
     /// **The buffers of the largest window**, by slot: `cell` bytes a value of Q, K and V, and sums only where the
     /// products are the `exact` ones, for the units' never leave their tiles.
     fn window(self, exact: bool) -> [usize; 10] {
         let most = self.side * self.side;
-        let cells = [self.side / MERGE; 2];
+        let cells = [self.side / CELL_SIDE; 2];
         // a tile reads its whole height, 64 rows at most of a slice or of the merger, whose rows are four patches each
-        let every = most.next_multiple_of(64 * MERGE * MERGE);
+        let every = most.next_multiple_of(64 * CELL_SIDE * CELL_SIDE);
         let slice = every.min(SLICE);
         let cell = if exact { 4 } else { 2 };
         let sums = |width: usize| if exact { slice * width * ROW_VALUE } else { 16 };
@@ -257,7 +225,7 @@ impl Shape {
     }
 
     /// The bytes of the padded patch embedding and of the rotary's table.
-    const fn tables(self) -> [usize; 2] {
+    fn tables(self) -> [usize; 2] {
         [
             self.hidden * self.padded * 4,
             2 * self.side * HEAD_CHANNELS / 4 * 8,
@@ -265,7 +233,7 @@ impl Shape {
     }
 
     /// The patch embedding in [`NanoTower::taps`].
-    const fn embedding(self) -> NanoPlace {
+    fn embedding(self) -> NanoPlace {
         NanoPlace {
             at: 0,
             code: 0,
@@ -273,22 +241,6 @@ impl Shape {
             rows: self.hidden,
             stride: self.padded * 4,
         }
-    }
-
-    /// (cos, sin) of every pair a head's first half turns by at each row, then of its second half's at each column: with
-    /// `n` pairs, pair `j` of the first half turns by `theta^(-2j / n)` a row, of the second by
-    /// `theta^(-(2j + 1) / n)` a column.
-    fn turns(self) -> Vec<u8> {
-        let (pairs, section) = (HEAD_CHANNELS / 2, HEAD_CHANNELS / 4);
-        (0..2)
-            .flat_map(|half| (0..self.side).map(move |at| (half, at)))
-            .flat_map(|(half, at)| (0..section).map(move |pair| (at, 2 * pair + half)))
-            .flat_map(|(at, step)| {
-                let angle = at as f64 * self.theta.powf(-(step as f64) / pairs as f64);
-                [angle.cos() as f32, angle.sin() as f32]
-            })
-            .flat_map(f32::to_le_bytes)
-            .collect()
     }
 }
 
@@ -299,7 +251,7 @@ impl Shape {
 ///
 /// A geometry the tower does not run.
 pub(crate) fn price(vision: &VisionMetadata, exact: bool) -> AppleResult<(Vec<usize>, Vec<usize>)> {
-    let shape = Shape::of(vision)?;
+    let shape = shape_of(vision)?;
     Ok((shape.window(exact).to_vec(), shape.tables().to_vec()))
 }
 
@@ -386,7 +338,7 @@ impl Kernels {
 
 /// **One sealed tower.** Its matrices are read where they lie in the arena, which every call is handed again.
 pub(crate) struct NanoTower {
-    shape: Shape,
+    shape: NanoTowerShape,
     plan: Plan,
     products: Products,
     /// The exact products' tiles and, for either, the books of the coded types.
@@ -733,11 +685,11 @@ impl<'s> Window<'s> {
     /// The normalised rows of CONTEXT to the image rows.
     fn rows(self, batch: &mut MetalBatch<'s>) -> Result<(), MetalError> {
         let Self { own, across, .. } = self;
-        let Shape { hidden, output, .. } = own.shape;
-        let cells = self.patches / (MERGE * MERGE);
+        let NanoTowerShape { hidden, output, .. } = own.shape;
+        let cells = self.patches / (CELL_SIDE * CELL_SIDE);
         batch.encode(move |set| {
             let ([rows], [out]) = set.slots([CONTEXT], [STREAM])?;
-            let words = [cells, hidden / 4, across / MERGE].map(|word| word as u32);
+            let words = [cells, hidden / 4, across / CELL_SIDE].map(|word| word as u32);
             let bindings = vec![
                 MetalBinding::Read(rows),
                 MetalBinding::Write(out),
@@ -758,14 +710,14 @@ impl<'s> Window<'s> {
         self.product(batch, widen, [K, V], every, false)?;
         self.carry(batch, [V, CONTEXT], [cells, output], Carry::Gelu)?;
         self.product(batch, last, [CONTEXT, STREAM], every, false)?;
-        let lines = Carry::Lines(across / MERGE);
+        let lines = Carry::Lines(across / CELL_SIDE);
         self.carry(batch, [STREAM, ROWS], [cells, output], lines)
     }
 
     /// The patches' way in: their rows through the embedding and the first norm to STREAM.
     fn begin(self, batch: &mut MetalBatch<'s>) -> Result<(), MetalError> {
         let Self { own, patches, .. } = self;
-        let Shape {
+        let NanoTowerShape {
             hidden, epsilon, ..
         } = own.shape;
         let taps = UnitMatrix {
@@ -875,7 +827,7 @@ impl NanoTower {
                 device.identity().name
             )));
         }
-        let shape = Shape::of(vision)?;
+        let shape = shape_of(vision)?;
         let own = Directory {
             metadata,
             arena,
@@ -895,7 +847,7 @@ impl NanoTower {
                 down: own.matrix(&name("ffn_down"), [wide, hidden])?,
             })
         });
-        let merged = MERGE * MERGE * hidden;
+        let merged = CELL_SIDE * CELL_SIDE * hidden;
         let plan = Plan {
             start_gain: own.gain("v.pre_ln.weight", hidden)?,
             blocks: blocks.collect::<AppleResult<_>>()?,
@@ -987,8 +939,8 @@ impl NanoTower {
         values: &[f32],
         parts: Range<usize>,
     ) -> Result<f64, MetalError> {
-        let Shape { patch, side, .. } = self.shape;
-        let fits = |own: usize| own > 0 && own <= side && own.is_multiple_of(MERGE);
+        let NanoTowerShape { patch, side, .. } = self.shape;
+        let fits = |own: usize| own > 0 && own <= side && own.is_multiple_of(CELL_SIDE);
         if !fits(across) || !fits(down) || values.len() != across * down * patch {
             return Err(invalid(format!(
                 "{} values of a {across} x {down} patch grid of at most {side} a side",
@@ -1041,10 +993,10 @@ impl NanoTower {
         if parts.end < self.parts() {
             return Ok(spans.iter().sum());
         }
-        let line = across / MERGE;
+        let line = across / CELL_SIDE;
         let rows = set[ROWS].as_bytes_mut();
         let rows = rows.chunks_exact_mut(self.shape.output * 2);
-        for row in rows.skip(line).step_by(line + 1).take(down / MERGE - 1) {
+        for row in rows.skip(line).step_by(line + 1).take(down / CELL_SIDE - 1) {
             row.copy_from_slice(&self.between);
         }
         Ok(spans.iter().sum())
