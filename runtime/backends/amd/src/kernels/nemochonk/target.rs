@@ -19,7 +19,7 @@ use super::price::{
 };
 use super::prompt::{PromptCall, VocabularyRows};
 use super::round::{NextToken, Rounds, StepAnswer, StepAsk, StepRoom, StepSources, StepToken};
-use super::script::{Joint, LedPlaces};
+use super::script::{Joint, LedPlaces, finished};
 use super::seats::{CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
@@ -31,7 +31,7 @@ use super::{
     refused,
 };
 use crate::kernels::program::{Dispatch, Program};
-use crate::kernels::qwen::{DispatchRunner, SubmittedPlan};
+use crate::kernels::qwen::DispatchRunner;
 use crate::memory::{ChargedAs, F32Part, MemoryBuffer, PoolLedger};
 use crate::submit::NativeContext;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -71,6 +71,8 @@ pub(super) struct PairCard {
     /// The planes of the blocks the host leads in it.
     led: LedPlaces,
     pub(super) runner: DispatchRunner,
+    /// The queue the experts of a step run on, beside the one of everything else.
+    pub(super) aside: DispatchRunner,
 }
 
 /// A buffer of a priced size, refused where the allocator maps more.
@@ -86,55 +88,17 @@ fn priced(
 }
 
 impl PairCard {
-    /// Waits for a plan, on the lane it was submitted to if it has one.
-    /// The prompt and decode paths share a queue. Poll both so a prompt
-    /// does not immediately sleep on an event left by a previous step.
-    /// The normal wait still checks retirement, handles faults and drains
-    /// the pending plan on every exit, including a failed signal read.
-    pub(super) fn finish_plan(
-        &mut self,
-        ticket: &SubmittedPlan,
-        plan: &[Dispatch],
-        lane: Option<usize>,
-    ) -> io::Result<()> {
-        let start = std::time::Instant::now();
-        let observed = loop {
-            match self.plan_done(ticket, lane) {
-                Ok(true) => break Ok(()),
-                Err(error) => break Err(error),
-                Ok(false) if start.elapsed() >= std::time::Duration::from_millis(50) => {
-                    break Ok(());
-                }
-                Ok(false) => std::hint::spin_loop(),
-            }
-        };
-        let waited = match lane {
-            Some(lane) => self.runner.wait_chained(ticket, plan, lane).map(|_| ()),
-            None => self.runner.wait_deferred(ticket, plan).map(|_| ()),
-        };
-        waited.and(observed)
-    }
-
-    /// Whether a plan has run, without waiting for it.
-    pub(super) fn plan_done(
-        &self,
-        ticket: &SubmittedPlan,
-        lane: Option<usize>,
-    ) -> io::Result<bool> {
-        match lane {
-            Some(lane) => self.runner.chained_done(ticket, lane),
-            None => self.runner.deferred_done(ticket),
-        }
-    }
-
     fn open(
         mut runner: DispatchRunner,
         peer: Option<&NativeContext>,
         price: &CardPrice,
         results: u64,
     ) -> io::Result<Self> {
+        let mut aside = runner.open_beside()?;
         // A step may start behind the one that runs.
-        runner.open_chain_lane()?;
+        for runner in [&mut runner, &mut aside] {
+            runner.open_chain_lane()?;
+        }
         let device = |bytes: u64| priced(bytes, |n| runner.allocate_device(n));
         let weights = |bytes: u64| Ok::<_, io::Error>(device(bytes)?.held_as(ChargedAs::Weights));
         let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(other)?;
@@ -169,6 +133,7 @@ impl PairCard {
             scratch,
             led,
             runner,
+            aside,
         })
     }
     fn buffers(&self) -> BlockBuffers {
@@ -531,6 +496,9 @@ impl NemochonkUpload {
             ..
         } = arenas;
         let mut grid = PairCards { cards };
+        // The price has the copies for either.
+        let copied = room.is_some() || steps.coded();
+        let readers = if copied { grid.cards.len() } else { 1 };
         let vectors = grid.vectors(&layout, &self.directory)?;
         let decays = grid.decays(&layout, &self.directory, &vectors)?;
         let binder = Binder {
@@ -540,6 +508,7 @@ impl NemochonkUpload {
             twins: &twins,
             vectors: &vectors,
             seats: &seats,
+            readers,
         };
         let layers = binder.layers(decays)?;
         let heads = grid.cards.iter().map(|card| card.heads.clone());
@@ -613,12 +582,11 @@ pub(super) fn vector<'a>(
         .ok_or_else(|| refused(&format!("layer {id} has no {key} of {words} words")))
 }
 
-/// A recurrent layer: the part of each card that steps some of its heads, the first card's output and its decays.
+/// A recurrent layer: the part of each card that steps some of its heads, its output and its decays.
 pub(super) struct RecurrentLayer {
     pub(super) homes: Vec<RecurrentHome>,
-    /// The strengths' projections of each card's heads, all on the first card.
-    pub(super) betas: Vec<Vec<ProductMatrix>>,
-    pub(super) output: ProductMatrix,
+    /// The first card's output matrix, and the second one's copy where it has one ([`Binder::readers`]).
+    pub(super) outputs: Vec<ProductMatrix>,
     pub(super) decays: Decays,
 }
 
@@ -659,7 +627,8 @@ pub(super) enum TokenMixer {
 
 pub(super) enum Forward {
     None,
-    Dense(Box<ProductPair>),
+    /// The first card's pair, and the second one's copy where it has one ([`Binder::readers`]).
+    Dense(Vec<ProductPair>),
     Routed(Box<ExpertLayer>),
 }
 
@@ -685,6 +654,8 @@ struct Binder<'a> {
     twins: &'a [Vec<Twin>],
     vectors: &'a [Vectors],
     seats: &'a SeatRoom,
+    /// How many cards have every matrix a row reads.
+    readers: usize,
 }
 
 impl Binder<'_> {
@@ -757,6 +728,7 @@ impl Binder<'_> {
             weights: 0,
             map: 0,
             storage,
+            skipped: 0,
         };
         if rank == 0 {
             let part = self.placed(stored, run.start, part)?;
@@ -815,6 +787,7 @@ impl Binder<'_> {
                 weights: 0,
                 map: 0,
                 storage,
+                skipped: 0,
             };
             Ok::<_, io::Error>((stored, one))
         });
@@ -904,12 +877,13 @@ impl Binder<'_> {
         let homes = gdp.iter().enumerate();
         let homes = homes.map(|(rank, gdp)| self.home(id, rank, gdp));
         let homes = homes.collect::<io::Result<Vec<_>>>()?;
-        let betas = self.betas(0, id, &homes)?;
-        let [output] = self.of_layer(0, id, &[OUTPUT])?;
+        let outputs = (0..self.readers).map(|rank| {
+            let [output] = self.of_layer(rank, id, &[OUTPUT])?;
+            Ok(output)
+        });
         Ok(RecurrentLayer {
+            outputs: outputs.collect::<io::Result<_>>()?,
             homes,
-            betas,
-            output,
             decays,
         })
     }
@@ -1010,7 +984,10 @@ impl Binder<'_> {
             };
             let forward = match forward {
                 0 => Forward::None,
-                1 => Forward::Dense(Box::new(self.pair(0, id, &DENSE_PAIR)?)),
+                1 => {
+                    let pairs = (0..self.readers).map(|rank| self.pair(rank, id, &DENSE_PAIR));
+                    Forward::Dense(pairs.collect::<io::Result<_>>()?)
+                }
                 _ => Forward::Routed(Box::new(self.routed(id)?)),
             };
             layers.push(TargetLayer { attention, forward });
@@ -1066,7 +1043,7 @@ impl Binder<'_> {
                 Forward::None => ForwardMatrices::None,
                 Forward::Dense(_) => ForwardMatrices::Dense(self.pair(rank, id, &DENSE_PAIR)?),
                 Forward::Routed(_) => ForwardMatrices::Routed(
-                    self.of_layer(rank, id, &ROUTED_MATRICES)?,
+                    Box::new(self.of_layer(rank, id, &ROUTED_MATRICES)?),
                     self.pair(rank, id, &SHARED_PAIR)?,
                 ),
             };
@@ -1199,7 +1176,7 @@ impl PairCards {
             outcome = work(&mut self.cards);
         }
         for (rank, ticket, plan) in pending {
-            let waited = self.cards[rank].finish_plan(&ticket, plan, None);
+            let waited = finished(&mut self.cards[rank].runner, &ticket, plan, None);
             outcome = outcome.and(waited);
         }
         outcome
@@ -1391,7 +1368,9 @@ impl PairCards {
             let mut stages = plan::recurrent_stages(rows, buffers, home, &mut sheet)?;
             let mut left = rows * home.heads.len() * HEAD_WORDS;
             if rank == 0 {
-                let output = plan::recurrent_output(rows, buffers, home, layer.output, &mut sheet)?;
+                let output = layer.outputs.first();
+                let output = *output.ok_or_else(|| refused("a layer without its output"))?;
+                let output = plan::recurrent_output(rows, buffers, home, output, &mut sheet)?;
                 if count == 1 {
                     stages.stepped.push(output);
                     left = words;
@@ -1476,7 +1455,7 @@ impl PairCards {
             )?;
             let plan = far.landed(None, stages, words)?;
             let ticket = far.runner.submit_deferred(&plan)?;
-            far.finish_plan(&ticket, &plan, None)?;
+            finished(&mut far.runner, &ticket, &plan, None)?;
             if far.results.read_u32_volatile(FAULT * 4)? != 0 {
                 return Err(refused("the index scores a position with no number"));
             }
@@ -1763,7 +1742,10 @@ impl RowOperators<io::Error> for Hands<'_> {
         shortcut: Option<&[f32]>,
     ) -> io::Result<&[f32]> {
         match (self.layers.get(layer).map(|layer| &layer.forward), shortcut) {
-            (Some(Forward::Dense(pair)), None) => self.grid.dense(self.team, pair, y),
+            (Some(Forward::Dense(pairs)), None) => match pairs.first() {
+                Some(pair) => self.grid.dense(self.team, pair, y),
+                None => Err(refused("a layer without its pair")),
+            },
             (Some(Forward::Routed(layer)), Some(shortcut)) => {
                 self.grid
                     .routed(self.team, layer, self.retained, y, shortcut)
@@ -2290,6 +2272,37 @@ impl NemochonkTarget {
     pub(super) fn stepping(&self) -> usize {
         let cards = self.grid.cards.iter();
         cards.filter(|card| !card.heads.is_empty()).count()
+    }
+
+    /// Every card's two queues.
+    #[cfg(test)]
+    pub(super) fn queues_for_a_test(&self) -> impl Iterator<Item = &crate::queue::NativeQueue> {
+        let cards = self.grid.cards.iter();
+        cards.flat_map(|card| {
+            [
+                card.runner.queue_for_a_test(),
+                card.aside.queue_for_a_test(),
+            ]
+        })
+    }
+
+    /// Whether the firmware ever saved waves of each of those queues.
+    #[cfg(test)]
+    pub(super) fn saved_waves(&mut self) -> io::Result<Vec<bool>> {
+        let mut saved = Vec::new();
+        for card in &mut self.grid.cards {
+            for (from, bytes) in
+                [&card.runner, &card.aside].map(|r| r.queue_for_a_test().saves_for_a_test())
+            {
+                let held = card.runner.allocate(bytes as u64)?;
+                card.runner
+                    .submit(&[plan::copied_quads(held.va(), from, bytes / 16)?])?;
+                let mut words = vec![0; bytes];
+                held.read(0, &mut words)?;
+                saved.push(words.iter().any(|&byte| byte != 0));
+            }
+        }
+        Ok(saved)
     }
 
     /// Hash what a seat keeps: the state matrices, the past rows of the convolutions, and every card's keys, values and

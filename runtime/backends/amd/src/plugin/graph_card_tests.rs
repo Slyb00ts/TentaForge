@@ -3708,7 +3708,7 @@ fn diagnostic_supertonic_time_on_the_card() {
 /// **What each Supertonic-3 load's run state is made of** (diagnostic, TF-P02-082 performance slice):
 /// every graph at every bucket and row count the voice loads (`tenta voice`), loaded alone, and the
 /// parts its begin charges at the 2 MiB granule: the code buffer, the geometry buffer, the queue's
-/// EOP and context-save areas, and the seat's buffer (fused arena, input copies and their arguments).
+/// EOP buffer, and the seat's buffer (fused arena, input copies and their arguments).
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn diagnostic_supertonic_run_state_parts() {
@@ -3768,19 +3768,18 @@ fn diagnostic_supertonic_run_state_parts() {
             )
             .unwrap_or_else(|f| panic!("{label}: {:?}", f.cause));
         let claim = graph::claim_the_only_load(&mut executor::backend(), 0).expect("claimed");
-        let [code, geometry, eop, cwsr, seat, arena, seat_raw] =
-            graph::run_state_parts_for_a_test(&mut executor::backend(), &claim).expect("parts");
+        let [code, geometry, eop, seat, arena, seat_raw] =
+            graph::run_state_parts_for_a_test(&claim).expect("parts");
         // Since the ADR-0039 amendment of 2026-11-02 the code buffer and the queue are the card's
         // one graph executor, charged once a card; a load's own run state is its geometry and seat.
-        let executor_part = code + eop + cwsr;
+        let executor_part = code + eop;
         println!(
-            "supertonic-run-state {label} load_run_state_mib={:.1} card_executor_mib={:.1} code_mib={:.1} geometry_mib={:.1} eop_mib={:.1} context_save_mib={:.1} seat_mib={:.1} fused_arena_mib={:.2} seat_planned_mib={:.2}",
+            "supertonic-run-state {label} load_run_state_mib={:.1} card_executor_mib={:.1} code_mib={:.1} geometry_mib={:.1} eop_mib={:.1} seat_mib={:.1} fused_arena_mib={:.2} seat_planned_mib={:.2}",
             (geometry + seat) as f64 / MIB,
             executor_part as f64 / MIB,
             code as f64 / MIB,
             geometry as f64 / MIB,
             eop as f64 / MIB,
-            cwsr as f64 / MIB,
             seat as f64 / MIB,
             arena as f64 / MIB,
             seat_raw as f64 / MIB,
@@ -4281,8 +4280,7 @@ fn shared_queue_fault_fences_the_executor_wakes_waiters_and_refunds_after_the_de
         let loan = hosted.source();
         let source = loan.current().expect("the operation");
         let mut session = hosted.session(Arc::new(GraphCharges::new(UNREACHED_LIMIT)));
-        let executor_charge =
-            graph::executor_charge_for_a_test(&mut executor::backend()).expect("the card");
+        let executor_charge = graph::executor_charge_for_a_test().expect("the card");
         let base = class_charged();
         // Three sealed loads on one executor; each one's run state is its charge less its own span
         // and, for the first, the executor.
@@ -4470,7 +4468,7 @@ fn shared_queue_fault_fences_the_executor_wakes_waiters_and_refunds_after_the_de
         );
         assert!(
             destroyed.parked_on_the_card() >= parked.parked_on_the_card() + executor_charge,
-            "the executor's code, EOP and context-save buffers parked with the retention owner"
+            "the executor's code and EOP buffers parked with the retention owner"
         );
         assert!(
             matches!(drained, DrainOutcome::Completed { retired, quarantined: 0 } if retired > 0),

@@ -9,7 +9,8 @@
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_load_dwordx4 s[20:23], s[0:1], 0x40
         s_load_dwordx4 s[48:51], s[0:1], 0x50
-        s_load_dwordx2 s[52:53], s[0:1], 0x60
+        s_load_dwordx4 s[52:55], s[0:1], 0x60
+        s_load_dwordx2 s[56:57], s[0:1], 0x70
         v_and_b32 v0, 0x3ff, v0
         v_lshrrev_b32 v1, 5, v0
         v_readfirstlane_b32 s44, v1
@@ -44,6 +45,16 @@
         s_cselect_b32 s46, 0, s46
         s_add_u32 s12, s12, s46
         s_addc_u32 s13, s13, 0
+        s_mul_i32 s46, ttmp9, 12288
+        s_cmp_eq_u64 s[54:55], 0
+        s_cselect_b32 s46, 0, s46
+        s_add_u32 s54, s54, s46
+        s_addc_u32 s55, s55, 0
+        s_mul_i32 s46, ttmp9, 12288
+        s_cmp_eq_u64 s[56:57], 0
+        s_cselect_b32 s46, 0, s46
+        s_add_u32 s56, s56, s46
+        s_addc_u32 s57, s57, 0
         global_load_dwordx4 v[16:19], v1, s[4:5] offset:0
         global_load_dwordx4 v[20:23], v1, s[4:5] offset:64
         global_load_dwordx4 v[24:27], v1, s[4:5] offset:128
@@ -58,6 +69,16 @@
         v_add_f32 v30, v30, v34
         v_add_f32 v31, v31, v35
 .Lone:
+        s_cmp_eq_u64 s[54:55], 0
+        s_cbranch_scc1 .Ltwo
+        global_load_dwordx4 v[32:35], v2, s[54:55]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_add_f32 v28, v28, v32
+        v_add_f32 v29, v29, v33
+        v_add_f32 v30, v30, v34
+        v_add_f32 v31, v31, v35
+.Ltwo:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_wait_dscnt 0x0
@@ -557,6 +578,10 @@
         v_mul_f32 v66, v66, v38
         v_mul_f32 v67, v67, v39
         global_store_dwordx4 v2, v[64:67], s[10:11]
+        s_cmp_eq_u64 s[56:57], 0
+        s_cbranch_scc1 .Lhere
+        global_store_dwordx4 v2, v[64:67], s[56:57]
+.Lhere:
         // the codes of the first read, for this card and for another one
         s_or_b64 s[54:55], s[48:49], s[50:51]
         s_or_b64 s[54:55], s[54:55], s[52:53]

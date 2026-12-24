@@ -96,11 +96,14 @@ pub(super) struct Read {
     pub(super) gain: u64,
 }
 
-/// Where a visit also leaves its reads as token tiles of 16-bit codes, by address, and zero for a place it does not write.
+/// Where a visit also leaves its reads, by address, and zero for a place it does not write.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ReadTiles {
-    /// The first read's, on two cards.
-    pub(super) read: [u64; 2],
+pub(super) struct ReadCopies {
+    /// Token tiles of 16-bit codes of the first read, on two cards.
+    pub(super) tiles: [u64; 2],
+    /// The first read in FP32 on the second card.
+    pub(super) row: u64,
+    /// Token tiles of the shortcut's read.
     pub(super) shortcut: u64,
 }
 
@@ -125,13 +128,16 @@ impl Visit {
         packet(Program::NanoRowsVisit, groups, self.arguments()?)
     }
 
-    /// The visit with many waves a row. It has the bits of [`Self::packet`].
-    pub(super) fn stepped(&self, tiles: ReadTiles) -> io::Result<Dispatch> {
+    /// The visit with many waves a row. It has the bits of [`Self::packet`]. `third` is one more row to add to the update
+    /// and its second one, or zero.
+    pub(super) fn stepped(&self, copies: ReadCopies, third: u64) -> io::Result<Dispatch> {
         let mut arguments = self.arguments()?;
         arguments.extend([
-            (0x50, tiles.read[0]),
-            (0x58, tiles.read[1]),
-            (0x60, tiles.shortcut),
+            (0x50, copies.tiles[0]),
+            (0x58, copies.tiles[1]),
+            (0x60, copies.shortcut),
+            (0x68, third),
+            (0x70, copies.row),
         ]);
         packet(Program::NanoStepVisit, self.rows, arguments)
     }

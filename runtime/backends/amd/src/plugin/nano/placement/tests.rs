@@ -72,8 +72,8 @@ fn a_working_set_names_every_part() {
     );
 }
 
-/// What a host is told of the model's window holds for every seat, so a seat cut to its budget leaves the host's sums
-/// closed. The first card, which has the less room, is the busier one with and without a choice.
+/// What a host is told of the model's window holds for every seat. Only the second card has planes for a choice of
+/// positions, so where seats are too short for one it holds less than the host was told, by less than two granules.
 #[test]
 fn a_window_moves_no_working_set() {
     let working = |positions| {
@@ -83,9 +83,11 @@ fn a_window_moves_no_working_set() {
     let (longest, chosen, attended) = (working(WINDOW), working(2304), working(2048));
     assert_eq!(longest, chosen);
     assert_eq!(longest[0], attended[0]);
+    let busier = |held: &[u64]| held.iter().copied().max().unwrap();
+    let spare = busier(&longest) - busier(&attended);
     assert!(
-        attended[1] < longest[1] && longest[1] < longest[0],
-        "{longest:?}"
+        attended[1] < longest[1] && spare < 2 << 21,
+        "{longest:?}, {attended:?}"
     );
 }
 
@@ -136,7 +138,7 @@ fn the_periodic_words_refuse_the_shape_by_name() {
     let shape = ModelShapeRepr::nemochonk_nano();
     assert!(shape.admit_for(GroupFunction::GetKvBlockBytes).is_err());
     let words = [
-        crate::plugin::placement::working_set(&shape, 1, 256, 256, 0, None).map(drop),
+        crate::plugin::placement::working_set(&shape, 1, 256, 256, None).map(drop),
         crate::plugin::placement::streaming_window(&shape, 2, 0).map(drop),
     ];
     for answer in words {

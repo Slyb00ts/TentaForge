@@ -5,12 +5,12 @@
 // =============================================================================
 
 use super::block::ExpertBank;
-use super::decode::{StepBench, StepForm, StepHost, StepPlanes, WrittenStep, constants};
+use super::decode::{QUEUES, StepBench, StepForm, StepHost, StepPlanes, WrittenStep, constants};
 use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
 use super::plan::{
     DECAYS, DELTA_WORDS, MIXED_WORDS, NANO_TAPS, ONES, Product, ProductMatrix, ProductPair,
-    RECURRENT_MATRICES, STORAGES, TileStorage, copied_quads, head_runs, listed_products,
-    lone_product, lone_runs,
+    RECURRENT_MATRICES, STORAGES, TileStorage, copied_quads, listed_products, lone_product,
+    lone_runs,
 };
 use super::plan_tests::{
     Kept, Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, recurrent_words,
@@ -43,7 +43,7 @@ const TOKENS: usize = 4;
 /// Where the made-up signals start. No packet reads one.
 const SIGNALS: u64 = 1 << 60;
 
-/// How far a card is in its script.
+/// How far a queue is in its script.
 struct Walk<'a> {
     script: &'a Script,
     packet: usize,
@@ -53,7 +53,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Runs the card to its next turn, its packets in the memory where there is one. False where it is at its end, or waits for
+    /// Runs the queue to its next turn, its packets in the memory where there is one. False where it is at its end, or waits for
     /// a signal that still stands.
     fn on(&mut self, memory: &mut Option<&mut Memory>, lowered: &mut Vec<u64>) -> bool {
         let plan = &self.script.plan;
@@ -79,8 +79,9 @@ impl Walk<'_> {
     }
 }
 
-/// Runs the cards of a step to their ends. The card `ahead` runs whenever it can, and the other one moves only while that one
-/// waits. So of two packets that no signal orders either one is the first for one choice of it.
+/// Runs the queues of a step to their ends, each card's behind the ones of the card before. The queue `ahead` runs whenever
+/// it can, and another one moves only while all between the two wait. So of two packets that no signal orders either one is the
+/// first for some choice of it.
 fn walked(scripts: &[Script], ahead: usize, mut memory: Option<&mut Memory>) {
     let mut lowered = Vec::new();
     let walks = scripts.iter().map(|script| Walk {
@@ -91,15 +92,13 @@ fn walked(scripts: &[Script], ahead: usize, mut memory: Option<&mut Memory>) {
     });
     let mut walks = walks.collect::<Vec<_>>();
     let moved = |walks: &mut Vec<Walk<'_>>, memory: &mut Option<&mut Memory>, lowered: &mut _| {
-        [ahead, 1 - ahead].into_iter().any(|rank| {
-            let walk = walks.get_mut(rank);
-            walk.is_some_and(|walk| walk.on(memory, lowered))
-        })
+        let queues = walks.len();
+        (0..queues).any(|behind| walks[(ahead + behind) % queues].on(memory, lowered))
     };
     while moved(&mut walks, &mut memory, &mut lowered) {}
-    for (rank, walk) in walks.iter().enumerate() {
+    for (queue, walk) in walks.iter().enumerate() {
         let plan = &walk.script.plan;
-        assert_eq!(walk.packet, plan.len(), "card {rank} waits for ever");
+        assert_eq!(walk.packet, plan.len(), "queue {queue} waits for ever");
         assert!(plan.last().unwrap().barrier && walk.waits == 0);
     }
     let turns = scripts.iter().flat_map(|script| &script.turns);
@@ -291,18 +290,17 @@ impl World {
                     &records,
                     before.next().unwrap(),
                 );
-                let betas = homes.iter().map(|home| {
-                    let runs = head_runs(3, 1, &home.heads).into_iter();
-                    runs.map(|run| run_of(&matrices[3], 0, run)).collect()
-                });
-                let betas = betas.collect();
                 let decay = noise.row(DECAYS, 0.5).into_iter().map(|v| -v.abs());
                 let decays = Decays::checked(
                     noise.row(DECAYS * STREAM_WORDS, 0.01),
                     noise.row(DECAYS, 1.),
                     decay.collect(),
                 );
-                let output = matrices[5];
+                let outputs = (0..spread.cards).map(|rank| ProductMatrix {
+                    rank,
+                    ..matrices[5]
+                });
+                let outputs = outputs.collect();
                 known.push(Known::Recurrent(Box::new(Recurring {
                     matrices,
                     taps,
@@ -311,8 +309,7 @@ impl World {
                 })));
                 TokenMixer::Recurrent(Box::new(RecurrentLayer {
                     homes,
-                    betas,
-                    output,
+                    outputs,
                     decays: decays.unwrap(),
                 }))
             };
@@ -320,7 +317,11 @@ impl World {
                 0 => Forward::None,
                 1 => {
                     let [up, down] = DENSE_PAIR.map(|(_, rows, columns)| whole(rows, columns));
-                    Forward::Dense(Box::new(ProductPair { up, down }))
+                    let pairs = (0..spread.cards).map(|rank| ProductPair {
+                        up: ProductMatrix { rank, ..up },
+                        down: ProductMatrix { rank, ..down },
+                    });
+                    Forward::Dense(pairs.collect())
                 }
                 _ => {
                     let [router, narrow, widen] =
@@ -444,16 +445,18 @@ impl World {
     /// The scripts of an exact step, whose records lie on the cards.
     fn laid(&mut self, chosen: bool) -> Vec<Script> {
         let written = self.scripts(usize::from(chosen), exact(chosen)).unwrap();
-        let scripts = written.into_iter().map(|WrittenStep { script, records }| {
-            for (address, bytes) in records {
-                self.bench.memory.host_codes(address, &bytes);
-            }
-            script
-        });
+        let scripts = written
+            .into_iter()
+            .flat_map(|WrittenStep { scripts, records }| {
+                for (address, bytes) in records {
+                    self.bench.memory.host_codes(address, &bytes);
+                }
+                scripts
+            });
         scripts.collect()
     }
 
-    /// A step over scripts that may have run before, with the card `ahead` in front of the other one.
+    /// A step over scripts that may have run before, with the queue `ahead` in front of the others.
     fn step(
         &mut self,
         scripts: &mut [Script],
@@ -553,7 +556,7 @@ impl World {
             let y = || read(held, &streams, "hc_ffn_read.weight", "ffn_norm.weight");
             let update = match &layer.forward {
                 Forward::None => continue,
-                Forward::Dense(pair) => made_pair(pair, &y()),
+                Forward::Dense(pairs) => made_pair(&pairs[0], &y()),
                 Forward::Routed(layer) => {
                     let gain = "ffn_pre_exp_norm.weight";
                     let shortcut = read(held, &before, "hc_moe_read.weight", gain);
@@ -612,18 +615,19 @@ impl World {
 /// ones and another sparse one.
 const LAYERS: [usize; 6] = [0, 2, 3, 4, 5, 7];
 
-/// Two steps from `first` on: the first with the first card ahead of the other one, the second the other way round.
+/// A step for each queue from `first` on, which is ahead of the others in it.
 fn steps(spread: Spread, first: usize) {
-    let mut world = World::of(&LAYERS, spread, first + 2);
+    let queues = spread.cards * QUEUES;
+    let mut world = World::of(&LAYERS, spread, first + queues);
     let mut scripts = [None, None];
-    for turn in 0..2 {
+    for turn in 0..queues {
         let (token, position) = (3 - turn, first + turn);
         let chosen = position + 1 > NANO_CHOSEN_POSITIONS;
         let own = &mut scripts[usize::from(chosen)];
         let scripts = own.get_or_insert_with(|| world.laid(chosen));
         let row = world.step(scripts, token, position, turn);
         let want = world.defined(token, position);
-        assert!(same(&row, &want), "position {position}, card {turn} ahead");
+        assert!(same(&row, &want), "position {position}, queue {turn} ahead");
         world.check();
     }
 }
@@ -643,13 +647,13 @@ const HALVED: Spread = Spread {
     coded: false,
 };
 
-/// The first step still attends to every position, and the second asks the index for as many.
+/// The first step still attends to every position, and the others ask the index for as many.
 #[test]
 fn a_step_on_two_cards_follows_the_definition() {
     steps(HALVED, NANO_CHOSEN_POSITIONS - 1);
 }
 
-/// Both steps choose their positions, or neither does and the second one's position is the other card's.
+/// All steps choose their positions, or none does and those behind the first one have the other card's.
 #[test]
 fn steps_over_the_same_packets_follow_the_definition() {
     steps(HALVED, NANO_CHOSEN_POSITIONS + 14);
@@ -694,10 +698,10 @@ fn a_choice_off_a_pair_is_refused() {
     assert!(error.contains("a choice of positions"), "{error}");
 }
 
-/// Over the whole target every signal of a step is lowered once and awaited, neither card waits for ever, and the packets end
-/// behind all others, however many rows there are and whichever card is ahead.
+/// Over the whole target every signal of a step is lowered once and awaited, no queue waits for ever, and the packets end
+/// behind all others, however many rows there are and whichever queue is ahead.
 #[test]
-fn the_cards_of_a_step_never_wait_for_ever() {
+fn the_queues_of_a_step_never_wait_for_ever() {
     let ids = (0..NANO.layers).collect::<Vec<_>>();
     let spread = Spread {
         coded: true,
@@ -714,11 +718,12 @@ fn the_cards_of_a_step_never_wait_for_ever() {
                 coded,
             };
             let written = world.scripts(1, kind).unwrap().into_iter();
-            let mut scripts = written.map(|step| step.script).collect::<Vec<_>>();
+            let mut scripts = written.flat_map(|step| step.scripts).collect::<Vec<_>>();
             // What is asked of the rows, which waits for both halves of the readout.
             scripts[0].ask([vec![copied_quads(0, 0, 1).unwrap()]]);
-            walked(&scripts, 0, None);
-            walked(&scripts, 1, None);
+            for ahead in 0..scripts.len() {
+                walked(&scripts, ahead, None);
+            }
         }
     }
     let refused = |rows, coded| {

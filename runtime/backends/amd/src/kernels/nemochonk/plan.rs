@@ -328,9 +328,41 @@ pub(super) struct ProductMatrix {
     /// The lane table of an indexed type on the same card, else zero.
     pub(super) map: u64,
     pub(super) storage: TileStorage,
+    /// Bytes of a stored row that the matrix leaves out: none, but where it is some columns of a stored one.
+    pub(super) skipped: usize,
 }
 
 impl ProductMatrix {
+    /// Some of its rows.
+    pub(super) fn of_rows(self, rows: Range<usize>) -> io::Result<Self> {
+        if rows.end > self.rows {
+            return Err(refused("rows past a matrix"));
+        }
+        Self {
+            rows: rows.len(),
+            weights: self.weights + (rows.start * self.stride()) as u64,
+            ..self
+        }
+        .checked()
+    }
+    /// Some of its columns, for the matrix unit. The other programs take whole rows.
+    pub(super) fn of_columns(self, columns: Range<usize>) -> io::Result<Self> {
+        let whole = self.checked()?;
+        let parted =
+            [columns.start, columns.end].map(|at| at.is_multiple_of(whole.storage.elements));
+        if columns.is_empty() || columns.end > whole.columns || parted != [true; 2] {
+            return Err(refused(
+                "columns past a matrix, or within a block of its codes",
+            ));
+        }
+        let bytes = |columns: usize| columns / whole.storage.elements * whole.storage.bytes;
+        Ok(Self {
+            columns: columns.len(),
+            weights: whole.weights + bytes(columns.start) as u64,
+            skipped: whole.stride() - bytes(columns.len()),
+            ..whole
+        })
+    }
     pub(super) fn checked(self) -> io::Result<Self> {
         let bytes = self
             .stride()
@@ -342,14 +374,15 @@ impl ProductMatrix {
             || !self.columns.is_multiple_of(TURN_COLUMNS)
             || bytes.is_none()
             || (self.map != 0) != self.storage.indexed()
+            || self.skipped != 0
         {
             return Err(refused("a matrix no tile can read"));
         }
         Ok(self)
     }
-    /// Bytes of one stored row.
+    /// Bytes from one stored row to the next one's.
     pub(super) const fn stride(&self) -> usize {
-        self.columns / self.storage.elements * self.storage.bytes
+        self.columns / self.storage.elements * self.storage.bytes + self.skipped
     }
     /// Instructions the waves of [`products`] issue for the matrix over `count` token rows.
     pub(super) fn cost(&self, count: usize) -> u64 {
@@ -379,6 +412,14 @@ impl ProductPair {
             return Err(refused("an up and a down projection that do not meet"));
         }
         Ok(self)
+    }
+    /// The pair over some of the units between the two, for the matrix unit. The answers of its parts add up to the pair's.
+    pub(super) fn of_units(self, units: Range<usize>) -> io::Result<Self> {
+        Self {
+            up: self.up.of_rows(units.clone())?,
+            down: self.down.of_columns(units)?,
+        }
+        .checked()
     }
     fn cost(&self, count: usize) -> u64 {
         self.up.cost(count) + self.down.cost(count)
@@ -454,6 +495,9 @@ pub(super) fn products(
     let Some(first) = list.first() else {
         return Ok(None);
     };
+    if first.matrix.skipped != 0 {
+        return Err(refused("a tile over some columns of a matrix"));
+    }
     let kind = first.matrix.storage;
     let program = kind.tiles().map(|(program, _)| program);
     let program = program.ok_or_else(|| refused("a type only a lone row is multiplied by"))?;

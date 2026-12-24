@@ -182,12 +182,11 @@ pub(crate) fn post_norm_weight_bytes(metadata: &ResidentMetadata) -> io::Result<
 pub(crate) fn post_norm_working_set(
     metadata: &ResidentMetadata,
     window: u64,
-    cwsr_size: u32,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let shape = shape_of(metadata)?;
     let window = admit_window(&shape, window)?;
     let mut runner = WhisperRunner::<PostNormKernel>::card_bytes().to_vec();
-    runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
+    runner.push(crate::queue::EOP_BYTES);
     let scratch: Vec<u64> = scratch_bytes(&shape, window)
         .iter()
         .map(|bytes| allocated(*bytes))

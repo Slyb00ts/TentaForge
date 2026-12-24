@@ -96,6 +96,9 @@ pub enum MemoryKind {
     DeviceCode,
     DeviceData,
     QueueEop,
+    /// **Where the firmware saves a queue's waves** when it takes the queue off the card (another process's turn, an eviction):
+    /// host memory with the ring's flags, as ROCm's runtime allocates it. The card reads and writes it only then, so its 30 MiB
+    /// a queue are not taken from what the card holds.
     ContextSave,
     /// **Registered user pages** (ADR-0068 §4.3, gap G9): anonymous host pages this process
     /// allocated and holds, registered with KFD (`USERPTR`) and mapped into the card's VM at their
@@ -183,7 +186,7 @@ impl MemoryKind {
     const fn flags(self) -> u32 {
         match self {
             Self::HostData => FLAG_GTT | FLAG_WRITABLE | FLAG_COHERENT | FLAG_UNCACHED,
-            Self::QueueRing => {
+            Self::QueueRing | Self::ContextSave => {
                 FLAG_GTT
                     | FLAG_WRITABLE
                     | FLAG_EXECUTABLE
@@ -205,7 +208,6 @@ impl MemoryKind {
                     | FLAG_UNCACHED
             }
             Self::QueueEop => FLAG_VRAM | FLAG_WRITABLE | FLAG_EXECUTABLE | FLAG_NO_SUBSTITUTE,
-            Self::ContextSave => FLAG_VRAM | FLAG_WRITABLE | FLAG_NO_SUBSTITUTE,
             Self::UserPages => FLAG_USERPTR | FLAG_WRITABLE,
             Self::UserPagesCoherent => FLAG_USERPTR | FLAG_WRITABLE | FLAG_COHERENT | FLAG_UNCACHED,
             Self::HostStore | Self::HostRegion => FLAG_GTT | FLAG_WRITABLE,
@@ -4073,7 +4075,7 @@ mod tests {
         assert_eq!(MemoryKind::DeviceCode.flags(), 0xf000_0001);
         assert_eq!(MemoryKind::DeviceData.flags(), 0xb000_0001);
         assert_eq!(MemoryKind::QueueEop.flags(), 0xd000_0001);
-        assert_eq!(MemoryKind::ContextSave.flags(), 0x9000_0001);
+        assert_eq!(MemoryKind::ContextSave.flags(), 0xd600_0002);
         assert_eq!(MemoryKind::UserPages.flags(), 0x8000_0004);
         assert_eq!(MemoryKind::UserPagesCoherent.flags(), 0x8600_0004);
     }
@@ -4497,6 +4499,7 @@ mod tests {
                 MemoryKind::HostData
                 | MemoryKind::QueueRing
                 | MemoryKind::QueueControl
+                | MemoryKind::ContextSave
                 | MemoryKind::UserPages
                 | MemoryKind::UserPagesCoherent
                 | MemoryKind::HostStore
@@ -4504,8 +4507,7 @@ mod tests {
                 MemoryKind::DeviceCode
                 | MemoryKind::DeviceData
                 | MemoryKind::DeviceSignals
-                | MemoryKind::QueueEop
-                | MemoryKind::ContextSave => true,
+                | MemoryKind::QueueEop => true,
             };
             assert_eq!(
                 kind.on_the_card(),
@@ -4541,7 +4543,7 @@ mod tests {
         assert_eq!(ledger.in_host_memory(), 0);
 
         ledger.took(MemoryKind::DeviceData, 4096);
-        ledger.took(MemoryKind::ContextSave, 1024);
+        ledger.took(MemoryKind::QueueEop, 1024);
         ledger.took(MemoryKind::HostData, 64);
         ledger.took(MemoryKind::QueueRing, 32);
         assert_eq!(
@@ -4706,7 +4708,7 @@ mod tests {
         assert!(MemoryKind::DeviceData.crosses_the_pcie_aperture());
         assert!(MemoryKind::DeviceCode.crosses_the_pcie_aperture());
         assert!(MemoryKind::QueueEop.crosses_the_pcie_aperture());
-        assert!(MemoryKind::ContextSave.crosses_the_pcie_aperture());
+        assert!(!MemoryKind::ContextSave.crosses_the_pcie_aperture());
         assert!(!MemoryKind::HostData.crosses_the_pcie_aperture());
         assert!(!MemoryKind::QueueRing.crosses_the_pcie_aperture());
         assert!(!MemoryKind::QueueControl.crosses_the_pcie_aperture());

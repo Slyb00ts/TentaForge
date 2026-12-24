@@ -88,7 +88,7 @@ pub(crate) fn working_set(
         Ok(quote) => quote,
         Err(why) => return Ok(Err(why)),
     };
-    let parts = card_parts(&quote, runner_allocations(card), pool_mode_of(plan))?;
+    let parts = card_parts(&quote, runner_allocations(), pool_mode_of(plan))?;
     figures(&parts).map(Ok)
 }
 
@@ -112,7 +112,7 @@ pub(crate) fn tensor_placement(
         Ok(quote) => quote,
         Err(why) => return Ok(Err(why)),
     };
-    let parts = card_parts(&quote, runner_allocations(card), pool_mode_of(plan))?;
+    let parts = card_parts(&quote, runner_allocations(), pool_mode_of(plan))?;
     ranks(&quote, &block, parts).map(Ok)
 }
 

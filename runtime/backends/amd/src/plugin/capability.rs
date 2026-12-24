@@ -154,14 +154,12 @@ fn gemma4_dflash_device_bytes(
         })?;
     // the drafter's own queue's save area is the card's: the selected card's topology names it (none on a host
     // without a card, where nothing is placed)
-    let cwsr_size = crate::discovery::probe_primary().map_or(0, |profile| profile.cwsr_size);
     let granule = crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES;
     Ok(
         crate::kernels::qwen::allocation_bytes(layout.device_bytes() as u64).div_ceil(granule)
             * granule
             + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(
                 shape,
-                cwsr_size,
                 (seats, window),
                 crate::kernels::gemma4::dflash::Feed::of(shape, append_rows),
             )?,

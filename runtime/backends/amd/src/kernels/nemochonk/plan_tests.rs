@@ -691,7 +691,9 @@ impl Memory {
                 let [streams, update, second, read, shortcut, constants] =
                     [0, 8, 16, 24, 32, 40].map(long);
                 assert!(groups == 1 && word(72) == 1);
-                assert!([0x50, 0x58, 0x60].iter().all(|&tiles| long(tiles) == 0));
+                // Only a coded step has token tiles and a third addend. The copy goes to the second card.
+                assert!([0x50, 0x58, 0x60, 0x68].iter().all(|&at| long(at) == 0));
+                let copy = long(0x70);
                 let place = |stream: usize, column: usize| {
                     past(streams, (column / 16 * 3 + stream) * 16 + column % 16)
                 };
@@ -720,13 +722,13 @@ impl Memory {
                     }
                 }
                 let held = held.each_ref().map(Vec::as_slice);
-                for (to, mix, gain) in [(read, 12, 48), (shortcut, 15, 56)] {
-                    if to != 0 {
+                for (places, mix, gain) in [([read, copy], 12, 48), ([shortcut, 0], 15, 56)] {
+                    if places[0] != 0 {
                         let gain = self.row(long(gain), STREAM_WORDS);
-                        self.put_row(
-                            to,
-                            &read_streams(held, &words[mix..mix + 3], &gain).unwrap(),
-                        );
+                        let row = read_streams(held, &words[mix..mix + 3], &gain).unwrap();
+                        for to in places.into_iter().filter(|&to| to != 0) {
+                            self.put_row(to, &row);
+                        }
                     }
                 }
             }
@@ -960,6 +962,7 @@ pub(super) fn matrix(rank: usize, rows: usize, columns: usize, key: usize) -> Pr
         weights: 4 * key as u64,
         map: 0,
         storage: TileStorage::of(0).unwrap(),
+        skipped: 0,
     }
     .checked()
     .unwrap()
@@ -1677,6 +1680,7 @@ fn tiles_name_every_row_once() {
         weights: 4096 * weights as u64,
         map: 0,
         storage: TileStorage::of(30).unwrap(),
+        skipped: 0,
     };
     let picks = [
         (3, 5),
@@ -2156,6 +2160,7 @@ fn a_readout_without_a_tile_program_reads_only_the_final_hidden_row() {
         weights: 65536,
         map: 0,
         storage: TileStorage::of(13).unwrap(),
+        skipped: 0,
     };
     assert!(!head.storage.tiled());
     let (stage, used) = product_stage(1, buffers, &[head], &mut sheet).unwrap();

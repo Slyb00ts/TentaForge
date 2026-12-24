@@ -156,8 +156,11 @@
         global_load_dword v134, v2, s[28:29] offset:70
         s_lshr_b32 s40, s15, 3
         // what is ahead of the last turn is the row's start again, read and not used
+        // s44 the bytes of the columns walked, which are fewer than a stored row's where they are some of them
+        s_lshr_b32 s44, s15, 3
+        s_mul_i32 s44, s44, 74
         s_mul_i32 s43, s15, 576
-        s_sub_u32 s42, 74, s16
+        s_sub_u32 s42, 74, s44
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 74
         v_add_nc_u32 v2, s42, v2
@@ -2623,7 +2626,7 @@
         global_load_dwordx4 v[130:133], v2, s[28:29] offset:50
         global_load_dword v134, v2, s[28:29] offset:70
         s_sub_u32 s40, s40, 1
-        s_sub_u32 s42, 74, s16
+        s_sub_u32 s42, 74, s44
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 74
         v_add_nc_u32 v2, s42, v2

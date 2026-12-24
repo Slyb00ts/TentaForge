@@ -290,23 +290,24 @@ fn seat_charge(held: &NemochonkHolding) -> u64 {
         .sum()
 }
 
-/// The queue, the programs and the argument blocks a card's runner allocates, one by one.
-fn runner_allocations(card: &NativeContext) -> Vec<u64> {
+/// The programs, the queues and the argument blocks a card's two runners allocate, one by one.
+fn runner_allocations() -> Vec<u64> {
     let kind = DispatchRunner::kernarg_kind();
-    let mut held = DispatchRunner::device_allocations(card.profile().cwsr_size, kind);
-    held.extend(DispatchRunner::chain_lane_allocations(kind));
+    let mut held = DispatchRunner::device_allocations(kind);
+    held.extend(DispatchRunner::beside_allocations(kind));
+    held.extend(DispatchRunner::chain_lane_allocations(kind).repeat(2));
     held
 }
 
 /// [`runner_allocations`] in whole granules.
-fn runner_charge(card: &NativeContext) -> u64 {
-    runner_allocations(card)
+fn runner_charge() -> u64 {
+    runner_allocations()
         .iter()
         .map(|bytes| bytes.next_multiple_of(DEVICE_ALLOCATION_GRANULE_BYTES))
         .sum()
 }
 
-/// What is left of `free` card bytes once the driver, the other workspaces' promises and the runner have theirs.
+/// What is left of `free` card bytes once the driver, the other workspaces' promises and the runners have theirs.
 fn card_room(free: u64, promised: u64, runner: u64) -> u64 {
     free.saturating_sub(DRIVER_HEADROOM_BYTES)
         .saturating_sub(promised)
@@ -324,7 +325,7 @@ fn allowance(cards: &[NativeContext], policy: &Policy) -> AmdPluginResult<Nemoch
             .map_err(|error| device_refusal(&error))?
             .available();
         let promised = card.device_ledger().promised();
-        Ok(card_room(free, promised, runner_charge(card)))
+        Ok(card_room(free, promised, runner_charge()))
     });
     let host = super::tensor::host_memory_available().ok_or_else(|| {
         AmdPluginRefusal::LoadDoesNotFit(

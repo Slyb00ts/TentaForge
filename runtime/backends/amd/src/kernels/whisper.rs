@@ -693,7 +693,6 @@ pub(crate) fn whisper_weight_bytes(metadata: &ResidentMetadata) -> io::Result<u6
 pub(crate) fn whisper_working_set(
     metadata: &ResidentMetadata,
     seats: usize,
-    cwsr_size: u32,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let speech = metadata
         .speech
@@ -703,7 +702,7 @@ pub(crate) fn whisper_working_set(
     admit_seats(&shape, seats)?;
     let sizes = WhisperScratchBytes::of(&shape, seats);
     let mut runner = WhisperRunner::<WhisperKernel>::card_bytes().to_vec();
-    runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
+    runner.push(crate::queue::EOP_BYTES);
     let scratch: Vec<u64> = sizes
         .encoder
         .iter()

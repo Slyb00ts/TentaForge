@@ -12831,7 +12831,6 @@ impl PendingLoad {
             u64::from(self.policy.seats.max(1)),
             self.policy.selected_context,
             &self.precision,
-            card.profile().cwsr_size,
             card.memory_totals().device_total,
             Some((ranks, self.busiest_state_heads(ranks)?)),
         )?

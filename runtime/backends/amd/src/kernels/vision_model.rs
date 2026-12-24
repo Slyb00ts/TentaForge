@@ -117,7 +117,6 @@ fn shape_of(vision: &VisionMetadata) -> Result<AmdVisionShape, VisionTowerRefusa
 /// engine refuses ([`super::vision_tower::admit_window_bound`]).
 pub(crate) fn tower_pricing(
     metadata: &ResidentMetadata,
-    cwsr_size: u32,
 ) -> Result<(tenta_device::plugin::repr::WorkingSetRepr, u64), VisionTowerRefusal> {
     let vision = metadata
         .vision
@@ -128,7 +127,7 @@ pub(crate) fn tower_pricing(
         usize::try_from(vision.max_patches()).map_err(|_| refused("the image bound"))?;
     super::vision_tower::admit_window_bound(max_patches)?;
     Ok((
-        super::vision_tower::tower_working_set(&shape, max_patches, cwsr_size)
+        super::vision_tower::tower_working_set(&shape, max_patches)
             .map_err(|past| refused(past.to_string()))?,
         super::vision_tower::tower_weight_bytes(&shape),
     ))

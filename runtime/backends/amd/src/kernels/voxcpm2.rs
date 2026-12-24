@@ -1512,11 +1512,10 @@ pub(crate) fn vox_working_set(
     metadata: &tenta_execution_artifact::ResidentMetadata,
     seats: usize,
     window: usize,
-    cwsr_size: u32,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     use crate::kernels::qwen::DispatchRunner;
     let price = VoxPrice::of(metadata)?;
-    let runner = DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind());
+    let runner = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind());
     let table = tenta_pool_runtime::block_table_bytes(seats, 1, window, BLOCK_POSITIONS)?;
     // the read-back buffers lie in host memory: priced there, never as the card's scratch; no transfer banks, which are
     // made only when a seat's or a prefix's image moves (groups 30 and 43), and a speech seat's never does

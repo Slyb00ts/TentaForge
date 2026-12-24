@@ -697,7 +697,7 @@ impl Drop for Gemma4Drafter {
 impl Gemma4Drafter {
     /// **The bytes the drafter allocates on its card besides its image**, for the host's plan: every buffer
     /// [`Self::new`] cuts, each in whole allocation granules as the allocator takes them, its block table's granule,
-    /// and its own queue's (`DispatchRunner::device_allocations` on a card whose topology reports `cwsr_size`). **Its
+    /// and its own queue's (`DispatchRunner::device_allocations`). **Its
     /// context pool is no part of it** (the coordinator's design of 2026-12-08, as vLLM's drafter layers are cache groups
     /// of the target's one pool): every extent of it is a record of the card's `P`, mapped as a seat's context grows.
     ///
@@ -705,7 +705,6 @@ impl Gemma4Drafter {
     /// A geometry the block table refuses.
     pub(crate) fn device_bytes(
         shape: &DFlashShape,
-        cwsr_size: u32,
         (seats, window): (usize, usize),
         feed: Feed,
     ) -> io::Result<u64> {
@@ -713,11 +712,10 @@ impl Gemma4Drafter {
         let (shape, _) = draft_contexts::layered_shape(shape);
         let shape = &shape;
         let buffers = DeviceBuffers::of(shape, feed);
-        let runner: u64 =
-            DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind())
-                .into_iter()
-                .map(granule_bytes)
-                .sum();
+        let runner: u64 = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind())
+            .into_iter()
+            .map(granule_bytes)
+            .sum();
         let granules = |bytes: usize| granule_bytes(bytes as u64);
         // the shared plan's pass buffers and its block table (every seat's row over its served window and the rings'
         // rows, `draft_contexts::shared_drafter_bytes`), then this backend's rows: its split scratch, its head's
@@ -3423,7 +3421,6 @@ mod rank_share_tests {
                     assert_eq!(table, (seats + rings) * (window / 16 + 3) * 4);
                     let price = Gemma4Drafter::device_bytes(
                         original,
-                        0,
                         (seats, window),
                         Feed::of(original, 256),
                     )
@@ -3649,7 +3646,7 @@ mod rank_share_tests {
         );
         assert!(crate::plugin::capability::gemma4_dflash_splits(&shape, 2));
         let price = |shape: &DFlashShape| {
-            Gemma4Drafter::device_bytes(shape, 0, (128, 262_144), Feed::Waves).expect("priced")
+            Gemma4Drafter::device_bytes(shape, (128, 262_144), Feed::Waves).expect("priced")
         };
         assert_eq!(price(&shape), price(&plain));
         let plain_rank = tenta_execution_artifact::dflash_rank_shape(&plain, 2).expect("a pair");

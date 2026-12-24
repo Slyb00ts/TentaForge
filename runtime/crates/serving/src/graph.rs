@@ -4353,8 +4353,8 @@ mod tests {
 
     /// YuNet's pinned staging (one seat) plus its geometry blocks: the host part without a queue.
     const YUNET_HOST_PART: u64 = 5_476_800;
-    /// The AMD queue's host bytes: 8 MiB ring, 4 KiB descriptor, 4 KiB signal.
-    const AMD_QUEUE: u64 = (8 << 20) + 8192;
+    /// The AMD queue's host bytes: 8 MiB ring, 4 KiB descriptor, 4 KiB signal, the context-save area.
+    const AMD_QUEUE: u64 = (8 << 20) + 8192 + 30_765_056;
 
     fn yunet_program() -> tenta_schedule::graph::GraphProgram {
         let bytes = std::fs::read(concat!(
@@ -4520,7 +4520,7 @@ mod tests {
     }
 
     /// **The queue's host bytes join the two-tier host formula by backend kind** (S6-AMD-2 PM
-    /// decision): an AMD load holds 8 MiB + 8 KiB more than the CPU or Apple figure, which stay at
+    /// decision): an AMD load holds its queue's bytes more than the CPU or Apple figure, which stay at
     /// the pinned staging and geometry; the reservation refunds whole on release, and a host
     /// limit one byte under the AMD figure refuses by the host tier naming it. NVIDIA, which stages
     /// nothing on the host, is charged no host bytes.

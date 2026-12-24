@@ -812,10 +812,11 @@ fn tile_of(out: &mut Source, base: u32, width: u32) {
 }
 
 /// **The visit of the residual streams of a row**, with the arguments and the bits of `nano_rows::visit`, and a fault word
-/// a row. Behind them `0x50` and `0x58` are token tiles of the first read or zero, the second ones another card's, and `0x60`
-/// those of the second read. A workgroup is a row, 24 waves with four columns a lane. Mix, update and reads need a column's
-/// own values only. A wave a read then sums the squares of all columns in their order ([`strict_sum`]), and every wave
-/// scales and codes its own columns.
+/// a row. Behind them `0x50` and `0x58` are token tiles of the first read or zero, the second ones another card's, `0x60`
+/// those of the second read, `0x68` a third addend of the update or zero, and `0x70` the first read once more, on another
+/// card, or zero. A workgroup is a row, 24 waves with four columns a lane. Mix, update and reads need a column's own values
+/// only. A wave a read then sums the squares of all columns in their order ([`strict_sum`]), and every wave scales and codes
+/// its own columns.
 pub fn visit() -> String {
     let mut out = Source::new(
         "nano_step_visit_gfx1201_v1.s",
@@ -835,7 +836,8 @@ pub fn visit() -> String {
 s_load_dwordx8 s[12:19], s[0:1], 0x20
 s_load_dwordx4 s[20:23], s[0:1], 0x40
 s_load_dwordx4 s[48:51], s[0:1], 0x50
-s_load_dwordx2 s[52:53], s[0:1], 0x60
+s_load_dwordx4 s[52:55], s[0:1], 0x60
+s_load_dwordx2 s[56:57], s[0:1], 0x70
 v_and_b32 v0, 0x3ff, v0
 v_lshrrev_b32 v1, 5, v0
 v_readfirstlane_b32 s44, v1
@@ -851,7 +853,14 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
     );
     row_of(&mut out, 4, "ttmp9", 3 * WIDTH * 4, false);
     row_of(&mut out, 20, "ttmp9", 4, false);
-    for (base, kept) in [(6, false), (8, true), (10, false), (12, true)] {
+    for (base, kept) in [
+        (6, false),
+        (8, true),
+        (10, false),
+        (12, true),
+        (54, true),
+        (56, true),
+    ] {
         row_of(&mut out, base, "ttmp9", WIDTH * 4, kept);
     }
     for stream in 0..3 {
@@ -871,18 +880,20 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
     };
     loaded(&mut out, UPDATE, 6);
     loaded(&mut out, GAINS[0], 16);
-    out.line("s_cmp_eq_u64 s[8:9], 0");
-    out.line("s_cbranch_scc1 .Lone");
-    loaded(&mut out, SECOND, 8);
-    out.line("s_waitcnt vmcnt(0)");
-    for c in 0..4 {
-        out.line(&format!(
-            "v_add_f32 v{0}, v{0}, v{1}",
-            UPDATE + c,
-            SECOND + c
-        ));
+    for (addend, past) in [(8, ".Lone"), (54, ".Ltwo")] {
+        out.line(&format!("s_cmp_eq_u64 s[{addend}:{}], 0", addend + 1));
+        out.line(&format!("s_cbranch_scc1 {past}"));
+        loaded(&mut out, SECOND, addend);
+        out.line("s_waitcnt vmcnt(0)");
+        for c in 0..4 {
+            out.line(&format!(
+                "v_add_f32 v{0}, v{0}, v{1}",
+                UPDATE + c,
+                SECOND + c
+            ));
+        }
+        out.label(past);
     }
-    out.label(".Lone");
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("s_cmp_eq_u32 s23, 0");
@@ -958,6 +969,14 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
         scalars: [46, 47],
     };
     scaled(&mut out, READS[0], 14, GAINS[0], 10);
+    out.line("s_cmp_eq_u64 s[56:57], 0");
+    out.line("s_cbranch_scc1 .Lhere");
+    out.line(&format!(
+        "global_store_dwordx4 v2, v[{}:{}], s[56:57]",
+        READS[0],
+        READS[0] + 3
+    ));
+    out.label(".Lhere");
     out.comment("the codes of the first read, for this card and for another one");
     out.line("s_or_b64 s[54:55], s[48:49], s[50:51]");
     out.line("s_or_b64 s[54:55], s[54:55], s[52:53]");

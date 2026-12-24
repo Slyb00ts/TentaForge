@@ -19,7 +19,7 @@
 //! budget is charged for it: every allocation, each rounded up to the granule, as KFD charges them.
 //! The first is the figure `PlacementLedgerRepr::working` reports once the engine is open, and
 //! ADR-0039 requires the two to be equal on the card. The second charges the dispatch runner too
-//! (its code, argument arenas and queue buffers, most of it the context-save area) in every pool
+//! (its code, argument arenas and end-of-pipe buffer) in every pool
 //! kind since 2026-11-17: the runner is allocated at the load, after every reading the host plans
 //! by, on one card and on every card of a span or a group.
 
@@ -750,7 +750,6 @@ pub(crate) fn tensor_placement(
         &[tenta_device::plugin::repr::PrecisionRoleRepr],
         &crate::kernels::precision::ModelPrecision,
     ),
-    cwsr_size: u32,
     card_total: Option<u64>,
 ) -> AmdPluginResult<Vec<tenta_device::plugin::repr::TensorPlacementRepr>> {
     use tenta_device::plugin::repr::{KvBlockBytesRepr as Kv, TensorPlacementRepr as Rank};
@@ -820,14 +819,7 @@ pub(crate) fn tensor_placement(
     // the host never plans a group a rank's cut would refuse
     if facts.layer_kinds.is_some() {
         admit_gemma4_shares(&facts, ranks).map_err(|error| refused(error.to_string()))?;
-        return gemma4_tensor_placement(
-            repr,
-            &manifest,
-            &facts,
-            query,
-            (ranks, precision.w4a8()),
-            cwsr_size,
-        );
+        return gemma4_tensor_placement(repr, &manifest, &facts, query, (ranks, precision.w4a8()));
     }
     // **the engine the shape reads**, not the class's: a shape of layer kinds is the dense
     // engine's whatever its schedule class names (ADR-0049 amendment of 2026-12-06)
@@ -924,7 +916,6 @@ pub(crate) fn tensor_placement(
         query.seats,
         query.positions,
         precision,
-        cwsr_size,
         card_total,
         Some((ranks, model.busiest_state_heads(ranks))),
     )?;
@@ -1008,7 +999,6 @@ fn gemma4_tensor_placement(
     facts: &tenta_tensor_parallel::residency::ShapeFacts,
     query: &tenta_device::plugin::repr::TensorPlacementQueryRepr,
     (ranks, fp8_prompt): (usize, bool),
-    cwsr_size: u32,
 ) -> AmdPluginResult<Vec<tenta_device::plugin::repr::TensorPlacementRepr>> {
     use tenta_device::plugin::repr::TensorPlacementRepr as Rank;
     let refused = |why: String| AmdPluginRefusal::SpanRefused(why);
@@ -1124,7 +1114,7 @@ fn gemma4_tensor_placement(
             &pooled,
             constants,
             (figure(query.seats)?, figure(query.positions)?),
-            (cwsr_size, waves),
+            waves,
             &fp8,
             (
                 crate::kernels::gemma4::gemma4_rank_spread_bytes(&block, &shape, rank, ranks)
@@ -1203,8 +1193,8 @@ fn admit_gemma4_shares(
 
 /// **The working set the engine that runs `shape` opens, for `seats` seats over `positions`
 /// positions** — every device allocation its runner and its constructor make beside the weights and
-/// the cache, from the byte lists those allocations are cut from, on a card whose topology reports
-/// `cwsr_size` and whose memory totals `card_total` bytes.
+/// the cache, from the byte lists those allocations are cut from, on a card whose memory totals
+/// `card_total` bytes.
 ///
 /// **The mixed engine's pass is the one its cut reads** ([`pass_tokens`], over the same window and the
 /// same card total): one chunk for a causal model, and for a bidirectional encoder the window's
@@ -1225,7 +1215,6 @@ pub(crate) fn working_set(
     seats: u64,
     positions: u64,
     chunk_tokens: u64,
-    cwsr_size: u32,
     card_total: Option<u64>,
 ) -> AmdPluginResult<WorkingSetRepr> {
     // **ABI 14 names a pass and no plan**: the native path at the pass asked
@@ -1242,7 +1231,7 @@ pub(crate) fn working_set(
         )));
     }
     precision.pass = asked;
-    working_set_under(repr, seats, positions, &precision, cwsr_size, card_total)
+    working_set_under(repr, seats, positions, &precision, card_total)
 }
 
 /// **ABI 22's `plan_working_set_bytes`**: [`working_set`] for a model whose plan resolved to
@@ -1252,12 +1241,9 @@ pub(crate) fn working_set_under(
     seats: u64,
     positions: u64,
     precision: &crate::kernels::precision::ModelPrecision,
-    cwsr_size: u32,
     card_total: Option<u64>,
 ) -> AmdPluginResult<WorkingSetRepr> {
-    working_set_in_group(
-        repr, seats, positions, precision, cwsr_size, card_total, None,
-    )
+    working_set_in_group(repr, seats, positions, precision, card_total, None)
 }
 
 /// **[`working_set_under`] for a rank of a tensor group of `ranks` cards** (ADR-0049 S24-7): the
@@ -1273,7 +1259,6 @@ pub(crate) fn working_set_in_group(
     seats: u64,
     positions: u64,
     precision: &crate::kernels::precision::ModelPrecision,
-    cwsr_size: u32,
     card_total: Option<u64>,
     group: Option<(usize, Option<usize>)>,
 ) -> AmdPluginResult<WorkingSetRepr> {
@@ -1283,7 +1268,6 @@ pub(crate) fn working_set_in_group(
         seats,
         positions,
         precision,
-        cwsr_size,
         card_total,
         group,
     )
@@ -1297,12 +1281,11 @@ pub(crate) fn working_set_in_mode(
     seats: u64,
     positions: u64,
     precision: &crate::kernels::precision::ModelPrecision,
-    cwsr_size: u32,
     card_total: Option<u64>,
     group: Option<(usize, Option<usize>)>,
 ) -> AmdPluginResult<WorkingSetRepr> {
     card_working_set(
-        mode, repr, seats, positions, precision, cwsr_size, card_total, group, None, false,
+        mode, repr, seats, positions, precision, card_total, group, None, false,
     )
 }
 
@@ -1328,7 +1311,6 @@ pub(crate) fn card_working_set(
     seats: u64,
     positions: u64,
     precision: &crate::kernels::precision::ModelPrecision,
-    cwsr_size: u32,
     card_total: Option<u64>,
     group: Option<(usize, Option<usize>)>,
     stage: Option<&StageAsk>,
@@ -1342,7 +1324,6 @@ pub(crate) fn card_working_set(
             seats,
             positions,
             precision: *precision,
-            cwsr_size,
             card_total,
             group,
             stage: stage.cloned(),
@@ -1359,7 +1340,6 @@ fn card_working_parts(
     seats: u64,
     positions: u64,
     precision: &crate::kernels::precision::ModelPrecision,
-    cwsr_size: u32,
     card_total: Option<u64>,
     group: Option<(usize, Option<usize>)>,
     stage: Option<&StageAsk>,
@@ -1552,8 +1532,7 @@ fn card_working_parts(
             ));
             // the mixed engine's runner holds a second argument lane, for a chained greedy step
             // behind the one in flight (ABI 44 group 41)
-            let mut runner =
-                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind());
+            let mut runner = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind());
             runner.extend(DispatchRunner::chain_lane_allocations(
                 DispatchRunner::kernarg_kind(),
             ));
@@ -1595,8 +1574,7 @@ fn card_working_parts(
             );
             // the routed engine's runner holds a second argument lane too, for a chained greedy
             // step behind the one in flight (ABI 44 group 41), its decode records one area a lane
-            let mut runner =
-                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind());
+            let mut runner = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind());
             runner.extend(DispatchRunner::chain_lane_allocations(
                 DispatchRunner::kernarg_kind(),
             ));
@@ -1607,8 +1585,7 @@ fn card_working_parts(
                 dense_geometry(seats, positions).map_err(|error| unanswered(error.to_string()))?;
             // a model whole on its card holds a second argument lane, for a chained greedy step
             // behind the one in flight (ABI 44 group 41)
-            let mut runner =
-                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind());
+            let mut runner = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind());
             if stage.is_none() && ranks.is_none() {
                 runner.extend(DispatchRunner::chain_lane_allocations(
                     DispatchRunner::kernarg_kind(),
@@ -1938,7 +1915,6 @@ pub struct CardQuery {
     pub(crate) seats: u64,
     pub(crate) positions: u64,
     pub(crate) precision: crate::kernels::precision::ModelPrecision,
-    pub(crate) cwsr_size: u32,
     pub(crate) card_total: Option<u64>,
     pub(crate) group: Option<(usize, Option<usize>)>,
     pub(crate) stage: Option<StageAsk>,
@@ -1966,7 +1942,6 @@ impl tenta_pool_runtime::Pricing for AmdPricing {
             query.seats,
             query.positions,
             &query.precision,
-            query.cwsr_size,
             query.card_total,
             query.group,
             query.stage.as_ref(),
@@ -2013,7 +1988,6 @@ impl tenta_pool_runtime::Pricing for AmdPricing {
 /// A metadata whose weights or geometry its engine would refuse at the seal.
 pub(crate) fn weights_uploaded(
     metadata: &tenta_execution_artifact::ResidentMetadata,
-    cwsr_size: u32,
 ) -> AmdPluginResult<u64> {
     match metadata.schedule_class {
         tenta_execution_artifact::POST_NORM_SCHEDULE_CLASS if metadata.post_norm.is_some() => {
@@ -2033,7 +2007,7 @@ pub(crate) fn weights_uploaded(
         tenta_execution_artifact::ENCODER_DECODER_SCHEDULE_CLASS
             if priced_from_metadata(metadata) =>
         {
-            Ok(encoder_decoder_pricing(metadata, 1, cwsr_size)?.1)
+            Ok(encoder_decoder_pricing(metadata, 1)?.1)
         }
         _ => Ok(0),
     }
@@ -2054,7 +2028,7 @@ pub(crate) const fn priced_from_metadata(
 /// vision tower's ([`crate::kernels::vision_model::tower_pricing`]) where the metadata carries the
 /// vision block, a Whisper model's ([`crate::kernels::whisper::whisper_working_set`]) where it
 /// carries the speech block ([`priced_from_metadata`]),
-/// for `seats` seats on a card whose topology reports `cwsr_size`. The shape the pricing word is
+/// for `seats` seats. The shape the pricing word is
 /// asked with cannot tell either from a decoder; the metadata names the geometry the seal cuts.
 ///
 /// # Errors
@@ -2063,15 +2037,14 @@ pub(crate) const fn priced_from_metadata(
 pub(crate) fn encoder_decoder_pricing(
     metadata: &tenta_execution_artifact::ResidentMetadata,
     seats: u64,
-    cwsr_size: u32,
 ) -> AmdPluginResult<(WorkingSetRepr, u64)> {
     if metadata.vision.is_some() {
-        return crate::kernels::vision_model::tower_pricing(metadata, cwsr_size)
+        return crate::kernels::vision_model::tower_pricing(metadata)
             .map_err(|error| unanswered(error.to_string()));
     }
     let seats =
         usize::try_from(seats).map_err(|_| unanswered("seats past this platform's word"))?;
-    let working = crate::kernels::whisper::whisper_working_set(metadata, seats, cwsr_size)
+    let working = crate::kernels::whisper::whisper_working_set(metadata, seats)
         .map_err(|error| unanswered(error.to_string()))?;
     let weights = crate::kernels::whisper::whisper_weight_bytes(metadata)
         .map_err(|error| unanswered(error.to_string()))?;
@@ -2096,10 +2069,6 @@ pub(crate) mod tests {
     use crate::kernels::chunk::layer_kv_bytes;
     use crate::kernels::working::CHUNK_TOKENS;
     use tenta_cache::CacheGeometry;
-
-    /// The R9700's context-save size as its KFD topology reports it (`cwsr_size`), which the
-    /// queue's context-save area is cut from.
-    const R9700_CWSR_SIZE: u32 = 30_699_520;
 
     /// The R9700's memory as its sysfs reports it (`mem_info_vram_total`), which a bidirectional
     /// encoder's pass is held to an eighth of.
@@ -2157,7 +2126,7 @@ pub(crate) mod tests {
                 continue;
             };
             assert_eq!(
-                weights_uploaded(produced.resident_metadata(), R9700_CWSR_SIZE).expect("priced"),
+                weights_uploaded(produced.resident_metadata()).expect("priced"),
                 on_the_card,
                 "{file}"
             );
@@ -2179,7 +2148,7 @@ pub(crate) mod tests {
         };
         assert_eq!(produced.weight_arena_bytes(), 21_367_136_256);
         assert_eq!(
-            weights_uploaded(produced.resident_metadata(), R9700_CWSR_SIZE).expect("priced"),
+            weights_uploaded(produced.resident_metadata()).expect("priced"),
             21_423_587_328
         );
     }
@@ -2222,7 +2191,6 @@ pub(crate) mod tests {
                 metadata,
                 &query,
                 (&[], &crate::kernels::precision::ModelPrecision::EXACT),
-                0,
                 None,
             )
         };
@@ -2271,18 +2239,18 @@ pub(crate) mod tests {
         if whisper.exists() {
             let (speech, _) =
                 tenta_serving::whisper_artifact::artifact_from_path(whisper).expect("Whisper");
-            let (working, weights) =
-                encoder_decoder_pricing(&speech.metadata, 4, R9700_CWSR_SIZE).expect("priced");
+            let (working, weights) = encoder_decoder_pricing(&speech.metadata, 4).expect("priced");
             println!("whisper priced: {working:?} weights={weights}");
-            assert_eq!((working.bytes, weights), (60_088_320, 149_254_144));
+            // Of both files 30,765,056 bytes less than read there: the queue's context-save area is host memory since 2026-12-24.
+            assert_eq!((working.bytes, weights), (29_323_264, 149_254_144));
             assert_eq!(working.attributed_bytes(), working.budgeted);
             assert_eq!(working.admit(), Ok(()));
             // the seal's limit: base's cross region is 18,432,000 bytes a seat, so 233 seats are
             // addressed by 32-bit offsets and 234 are not, nor is no seat
-            assert!(encoder_decoder_pricing(&speech.metadata, 233, R9700_CWSR_SIZE).is_ok());
+            assert!(encoder_decoder_pricing(&speech.metadata, 233).is_ok());
             for seats in [0, 234] {
                 assert!(
-                    encoder_decoder_pricing(&speech.metadata, seats, R9700_CWSR_SIZE).is_err(),
+                    encoder_decoder_pricing(&speech.metadata, seats).is_err(),
                     "{seats} seats priced where the seal refuses them"
                 );
             }
@@ -2291,10 +2259,7 @@ pub(crate) mod tests {
             let mut neither = speech.metadata.clone();
             neither.speech = None;
             assert!(!priced_from_metadata(&neither));
-            assert_eq!(
-                weights_uploaded(&neither, R9700_CWSR_SIZE).expect("priced"),
-                0
-            );
+            assert_eq!(weights_uploaded(&neither).expect("priced"), 0);
         } else {
             println!("pricing skipped={} (absent)", whisper.display());
         }
@@ -2304,14 +2269,13 @@ pub(crate) mod tests {
         if mmproj.exists() {
             let (tower, _) =
                 tenta_serving::vision_artifact::vision_artifact_from_path(mmproj).expect("tower");
-            let (working, weights) =
-                encoder_decoder_pricing(&tower.metadata, 4, R9700_CWSR_SIZE).expect("priced");
+            let (working, weights) = encoder_decoder_pricing(&tower.metadata, 4).expect("priced");
             println!("tower priced: {working:?} weights={weights}");
-            assert_eq!((working.bytes, weights), (533_929_984, 947_101_696));
+            assert_eq!((working.bytes, weights), (503_164_928, 947_101_696));
             assert_eq!(working.attributed_bytes(), working.budgeted);
             // one seat or four: the tower's window buffers are the block's largest image's
             assert_eq!(
-                encoder_decoder_pricing(&tower.metadata, 1, R9700_CWSR_SIZE)
+                encoder_decoder_pricing(&tower.metadata, 1)
                     .expect("priced")
                     .0,
                 working
@@ -2408,7 +2372,6 @@ pub(crate) mod tests {
                 8,
                 65_536,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 // the state held whole: this test reads the partials alone
                 ranks.map(|ranks| (ranks, None)),
@@ -2488,7 +2451,6 @@ pub(crate) mod tests {
                 seats,
                 256,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 None,
             )
@@ -2521,7 +2483,6 @@ pub(crate) mod tests {
                 seats,
                 2_048,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 None,
             )
@@ -2583,7 +2544,6 @@ pub(crate) mod tests {
                 seats,
                 2_048,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 None,
             )
@@ -2596,7 +2556,6 @@ pub(crate) mod tests {
                 seats,
                 2_048,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 None,
             )
@@ -2633,7 +2592,6 @@ pub(crate) mod tests {
                 seats,
                 2_048,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 None,
             )
@@ -2660,7 +2618,6 @@ pub(crate) mod tests {
             1_024,
             2_048,
             &precision,
-            R9700_CWSR_SIZE,
             R9700_VRAM_TOTAL,
             None,
         )
@@ -2700,7 +2657,6 @@ pub(crate) mod tests {
                 seats,
                 4_096,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 None,
             )
@@ -2744,7 +2700,6 @@ pub(crate) mod tests {
                 8,
                 8_192,
                 precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 ranks.map(|ranks| (ranks, None)),
             )
@@ -2812,7 +2767,6 @@ pub(crate) mod tests {
                 seats,
                 2_048,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 Some((2, heads)),
             )
@@ -2909,24 +2863,10 @@ pub(crate) mod tests {
         let (planned, _) =
             crate::plugin::precision::resolve_plan(&plan, Some(&dense)).expect("plan");
         let precision = crate::kernels::precision::ModelPrecision::resolve(planned).expect("p");
-        let under = working_set_under(
-            &repr(&dense),
-            2,
-            4_096,
-            &precision,
-            R9700_CWSR_SIZE,
-            R9700_VRAM_TOTAL,
-        )
-        .expect("the dense working set");
-        let exact = working_set(
-            &repr(&dense),
-            2,
-            4_096,
-            256,
-            R9700_CWSR_SIZE,
-            R9700_VRAM_TOTAL,
-        )
-        .expect("the exact one");
+        let under = working_set_under(&repr(&dense), 2, 4_096, &precision, R9700_VRAM_TOTAL)
+            .expect("the dense working set");
+        let exact =
+            working_set(&repr(&dense), 2, 4_096, 256, R9700_VRAM_TOTAL).expect("the exact one");
         assert_eq!(under, exact);
     }
 
@@ -3090,7 +3030,6 @@ pub(crate) mod tests {
                 ids,
                 262_144,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
                 group,
             )
@@ -3138,13 +3077,14 @@ pub(crate) mod tests {
         // the visit of the streams and the experts' reduction, five programs, 2026-12-23)
         // (1,088 KiB more since a Nano step takes 32 rows over 16-bit codes: twenty-one products over the codes and fourteen
         // programs of a step in place of five, 2026-12-24)
+        // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
         assert_eq!(
             (card.bytes, card.allocations),
-            (1_886_625_792 + 2_949_120, 50)
+            (1_855_860_736 + 2_949_120, 49)
         );
         assert_eq!(
             (rank.bytes, rank.allocations),
-            (1_899_290_624 + 2_949_120, 54)
+            (1_868_525_568 + 2_949_120, 53)
         );
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
@@ -3152,11 +3092,11 @@ pub(crate) mod tests {
             assert!(answer.budgeted >= answer.bytes);
             assert!(answer.budgeted - answer.bytes < answer.allocations * CHARGE.granule());
         }
-        // the runner (code, two argument arenas, the queue's end-of-pipe and context save) and the
+        // the runner (code, two argument arenas, the queue's end-of-pipe) and the
         // tables, each in whole granules
         // (a granule more since the code buffer passed 10 MiB with the routed engine's share programs, and one more since
         // NemoChonk Nano's steps of 32 rows over 16-bit codes, 2026-12-24)
-        assert_eq!(card.code_bytes, 77_594_624);
+        assert_eq!(card.code_bytes, 46_137_344);
         assert_eq!(
             crate::kernels::schedule::exchange_device_bytes(
                 precision.pass,
@@ -3343,13 +3283,11 @@ pub(crate) mod tests {
                 seats as u64,
                 4_096,
                 &precision,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
             )
             .expect("a working set");
             // the runner's second argument lane, for a chained greedy step (ABI 44 group 41)
-            let mut runner =
-                DispatchRunner::device_allocations(R9700_CWSR_SIZE, DispatchRunner::kernarg_kind());
+            let mut runner = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind());
             runner.extend(DispatchRunner::chain_lane_allocations(
                 DispatchRunner::kernarg_kind(),
             ));
@@ -3586,7 +3524,6 @@ pub(crate) mod tests {
                 None,
                 &query,
                 (&[], &crate::kernels::precision::ModelPrecision::EXACT),
-                0,
                 None,
             );
             // a pair cut in sequence slices (E2B's, the 12B's) answers the grid of its slices
@@ -3611,7 +3548,6 @@ pub(crate) mod tests {
                     None,
                     &fp8,
                     (&[], &crate::kernels::precision::ModelPrecision::EXACT),
-                    0,
                     None,
                 )
                 .expect("the pair's placement under an FP8 cache");
@@ -3709,7 +3645,7 @@ pub(crate) mod tests {
                     (4, 4096),
                     // (a pair rank holds its widest wave whole: a wide one where the group is cut in no sequence
                     // slices, on every road its products take, 2026-12-16)
-                    (0, crate::kernels::gemma4::Gemma4Waves::of(shape, 2, false)),
+                    crate::kernels::gemma4::Gemma4Waves::of(shape, 2, false),
                     &[],
                     (
                         crate::kernels::gemma4::gemma4_rank_spread_bytes(block, shape, rank, 2)
@@ -3888,16 +3824,8 @@ pub(crate) mod tests {
         // a rank of a routed tensor group holds the whole engine's working set (ADR-0049
         // amendment of 2026-12-07: its buffers are cut for the whole expert width)
         let working = |group| {
-            working_set_in_group(
-                &repr(&shape),
-                1,
-                4_096,
-                &precision,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL,
-                group,
-            )
-            .expect("a routed working set")
+            working_set_in_group(&repr(&shape), 1, 4_096, &precision, R9700_VRAM_TOTAL, group)
+                .expect("a routed working set")
         };
         let (card, rank) = (working(None), working(Some((2, None))));
         assert_eq!(
@@ -4115,15 +4043,8 @@ pub(crate) mod tests {
         for (name, shape) in [("0.8B", qwen35_08b), ("4B", qwen35_4b)] {
             kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16)
                 .unwrap_or_else(|refusal| panic!("{name}: a pool block: {refusal}"));
-            working_set(
-                &repr(&shape),
-                1,
-                4_096,
-                CHUNK_TOKENS as u64,
-                R9700_CWSR_SIZE,
-                None,
-            )
-            .unwrap_or_else(|refusal| panic!("{name}: a working set: {refusal}"));
+            working_set(&repr(&shape), 1, 4_096, CHUNK_TOKENS as u64, None)
+                .unwrap_or_else(|refusal| panic!("{name}: a working set: {refusal}"));
             admit_shape(1, &shape).unwrap_or_else(|refusal| panic!("{name}: the load: {refusal}"));
         }
         // six query heads to a key head over two key heads, as a whole model, has no program
@@ -4140,17 +4061,7 @@ pub(crate) mod tests {
                 .contains("runs no hybrid of these widths"),
             "{refusal}"
         );
-        assert!(
-            working_set(
-                &repr(&unwritten),
-                1,
-                4_096,
-                CHUNK_TOKENS as u64,
-                R9700_CWSR_SIZE,
-                None
-            )
-            .is_err()
-        );
+        assert!(working_set(&repr(&unwritten), 1, 4_096, CHUNK_TOKENS as u64, None).is_err());
         match admit_shape(1, &unwritten) {
             Err(refusal @ AmdPluginRefusal::ModelManifest(_)) => {
                 assert_eq!(refusal.status(), tenta_device::plugin::Status::INVALID);
@@ -4238,7 +4149,6 @@ pub(crate) mod tests {
             4,
             4_096,
             CHUNK_TOKENS as u64,
-            R9700_CWSR_SIZE,
             R9700_VRAM_TOTAL,
         )
         .expect("the schedule's working set");
@@ -4267,7 +4177,6 @@ pub(crate) mod tests {
             4,
             4_096,
             CHUNK_TOKENS as u64,
-            R9700_CWSR_SIZE,
             R9700_VRAM_TOTAL,
         )
         .expect("the 4B's working set");
@@ -4340,15 +4249,8 @@ pub(crate) mod tests {
     /// rounding or a buffer, or count a host buffer: one of the two figures moves, and this fails.
     #[test]
     fn the_predicted_working_set_is_the_ledgers_for_both_engines() {
-        let qwen = working_set(
-            &repr(&qwen38_27b()),
-            2,
-            4_096,
-            256,
-            R9700_CWSR_SIZE,
-            R9700_VRAM_TOTAL,
-        )
-        .expect("the mixed engine is sized");
+        let qwen = working_set(&repr(&qwen38_27b()), 2, 4_096, 256, R9700_VRAM_TOTAL)
+            .expect("the mixed engine is sized");
         // **Speculation phase 2 grows the mixed engine's figure by its verify pass**: a shadow of
         // each seat's recurrent state and window (2 x 151 MiB here), the recurrence inputs the commit
         // replays (`verify_saved`: two passes' worth, 64 rows over 48 layers, so a seat waiting for
@@ -4427,19 +4329,13 @@ pub(crate) mod tests {
         // the visit of the streams and the experts' reduction, five programs, 2026-12-23)
         // (1,088 KiB more since a Nano step takes 32 rows over 16-bit codes: twenty-one products over the codes and fourteen
         // programs of a step in place of five, 2026-12-24)
-        assert_eq!(qwen.bytes, 995_074_048 + 2_949_120);
-        assert_eq!(qwen.allocations, 38);
+        // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
+        assert_eq!(qwen.bytes, 964_308_992 + 2_949_120);
+        assert_eq!(qwen.allocations, 37);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
-        let one = working_set(
-            &repr(&qwen38_27b()),
-            1,
-            4_096,
-            256,
-            R9700_CWSR_SIZE,
-            R9700_VRAM_TOTAL,
-        )
-        .expect("the mixed engine is sized at one seat");
+        let one = working_set(&repr(&qwen38_27b()), 1, 4_096, 256, R9700_VRAM_TOTAL)
+            .expect("the mixed engine is sized at one seat");
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products, and 64 KiB more for the qwen4exp prompt
         // attention's head-rows program, and 64 KiB more for the MLX affine column forms)
@@ -4455,7 +4351,8 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(one.bytes, 681_279_488 + 2_949_120);
+        // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
+        assert_eq!(one.bytes, 650_514_432 + 2_949_120);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4469,21 +4366,15 @@ pub(crate) mod tests {
         // programs: it is allocated at the load, after every reading the host plans by), so the engine's part is the
         // budget less it.
         // The Nano sparse attention programs took the code past 12 MiB, and its steps of 32 rows past the next granule.
-        let runner = 54_525_952;
+        // The queue's context-save area, fifteen granules, is host memory since 2026-12-24.
+        let runner = 23_068_672;
         assert_eq!(qwen.budgeted, 989_855_744 + runner);
         assert_eq!(
             qwen.budgeted - runner - 513_802_240 - (2 << 20),
             473_956_352
         );
-        let bielik = working_set(
-            &repr(&bielik_7b()),
-            2,
-            4_096,
-            256,
-            R9700_CWSR_SIZE,
-            R9700_VRAM_TOTAL,
-        )
-        .expect("the dense engine is sized");
+        let bielik = working_set(&repr(&bielik_7b()), 2, 4_096, 256, R9700_VRAM_TOTAL)
+            .expect("the dense engine is sized");
         // Speculation phase 2: the scalar single step's four buffers are gone, and the slicing
         // scratch and the host rows are cut for every row a pass carries (64 verify rows), so a
         // single step attends with its own slicing inside a batched pass. 144 379 904 before.
@@ -4518,49 +4409,29 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(bielik.bytes, 158_052_352 + 2_949_120);
-        assert_eq!(bielik.allocations, 25);
+        // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
+        assert_eq!(bielik.bytes, 127_287_296 + 2_949_120);
+        assert_eq!(bielik.allocations, 24);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
         // The dense working set does not move with the seats, and the mixed one does.
         assert_eq!(
-            working_set(
-                &repr(&bielik_7b()),
-                8,
-                4_096,
-                256,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL
-            )
-            .expect("sized")
-            .bytes,
+            working_set(&repr(&bielik_7b()), 8, 4_096, 256, R9700_VRAM_TOTAL)
+                .expect("sized")
+                .bytes,
             bielik.bytes
         );
         assert!(
-            working_set(
-                &repr(&qwen38_27b()),
-                1,
-                4_096,
-                256,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL
-            )
-            .expect("sized")
-            .bytes
+            working_set(&repr(&qwen38_27b()), 1, 4_096, 256, R9700_VRAM_TOTAL)
+                .expect("sized")
+                .bytes
                 < qwen.bytes
         );
         // And the rotary table follows the window: a longer one is a larger dense working set.
         assert!(
-            working_set(
-                &repr(&bielik_7b()),
-                2,
-                32_768,
-                256,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL
-            )
-            .expect("sized")
-            .bytes
+            working_set(&repr(&bielik_7b()), 2, 32_768, 256, R9700_VRAM_TOTAL)
+                .expect("sized")
+                .bytes
                 > bielik.bytes
         );
     }
@@ -4602,16 +4473,9 @@ pub(crate) mod tests {
             recurrence: None,
         };
         let at = |positions: u64, card: Option<u64>| {
-            working_set(
-                &repr(&encoder),
-                1,
-                positions,
-                CHUNK_TOKENS as u64,
-                R9700_CWSR_SIZE,
-                card,
-            )
-            .expect("the encoder's working set")
-            .bytes
+            working_set(&repr(&encoder), 1, positions, CHUNK_TOKENS as u64, card)
+                .expect("the encoder's working set")
+                .bytes
         };
         let one_chunk = at(256, R9700_VRAM_TOTAL);
         // One page more than before speculation phase 2: the verify inputs' buffer, cut at the
@@ -4683,7 +4547,8 @@ pub(crate) mod tests {
         // the visit of the streams and the experts' reduction, five programs, 2026-12-23)
         // (1,088 KiB more since a Nano step takes 32 rows over 16-bit codes: twenty-one products over the codes and fourteen
         // programs of a step in place of five, 2026-12-24)
-        assert_eq!(one_chunk, 88_330_240 + 2_949_120);
+        // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
+        assert_eq!(one_chunk, 57_565_184 + 2_949_120);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4725,8 +4590,7 @@ pub(crate) mod tests {
                 engine.last(),
                 Some(&crate::kernels::schedule::ZERO_SEED_ALLOCATION)
             );
-            let mut runner =
-                DispatchRunner::device_allocations(R9700_CWSR_SIZE, DispatchRunner::kernarg_kind());
+            let mut runner = DispatchRunner::device_allocations(DispatchRunner::kernarg_kind());
             runner.extend(DispatchRunner::chain_lane_allocations(
                 DispatchRunner::kernarg_kind(),
             ));
@@ -4752,7 +4616,8 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_121_280 + 2_949_120);
+        // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 562_356_224 + 2_949_120);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),
@@ -4769,7 +4634,6 @@ pub(crate) mod tests {
                         2,
                         positions,
                         CHUNK_TOKENS as u64,
-                        R9700_CWSR_SIZE,
                         R9700_VRAM_TOTAL,
                     )
                     .expect("sized")
@@ -4820,7 +4684,6 @@ pub(crate) mod tests {
                     seats,
                     window,
                     &precision,
-                    R9700_CWSR_SIZE,
                     R9700_VRAM_TOTAL,
                     None,
                 )
@@ -5019,32 +4882,24 @@ pub(crate) mod tests {
     }
 
     /// **A runner's device allocations are its code, its argument arena where that is on the card,
-    /// and its queue's two device buffers** — and the arena leaves the list when a probe moves it to
+    /// and its queue's end-of-pipe buffer** — and the arena leaves the list when a probe moves it to
     /// host memory, where the ledger counts it on the other side.
     ///
-    /// **Mutation.** Count the arena wherever it lives, or drop the queue's buffers: this fails.
+    /// **Mutation.** Count the arena wherever it lives, or drop the queue's buffer: this fails.
     #[test]
     fn a_runner_counts_its_argument_arena_only_where_the_card_holds_it() {
         use crate::memory::MemoryKind;
-        let on_card = DispatchRunner::device_allocations(R9700_CWSR_SIZE, MemoryKind::DeviceData);
-        let in_host = DispatchRunner::device_allocations(R9700_CWSR_SIZE, MemoryKind::HostData);
+        let on_card = DispatchRunner::device_allocations(MemoryKind::DeviceData);
+        let in_host = DispatchRunner::device_allocations(MemoryKind::HostData);
         assert_eq!(
             on_card,
             [
                 crate::kernels::program::CODE_BYTES,
                 crate::kernels::qwen::KERNARG_ARENA_BYTES,
                 4096,
-                u64::from(R9700_CWSR_SIZE) + 64 * 1024,
             ]
         );
-        assert_eq!(
-            in_host,
-            [
-                crate::kernels::program::CODE_BYTES,
-                4096,
-                u64::from(R9700_CWSR_SIZE) + 64 * 1024,
-            ]
-        );
+        assert_eq!(in_host, [crate::kernels::program::CODE_BYTES, 4096,]);
         assert_eq!(DispatchRunner::kernarg_kind(), MemoryKind::DeviceData);
     }
 
@@ -5105,31 +4960,10 @@ pub(crate) mod tests {
     #[test]
     fn a_working_set_is_refused_for_a_chunk_or_a_shape_this_backend_does_not_cut() {
         for refused in [
-            working_set(
-                &repr(&qwen38_27b()),
-                2,
-                4_096,
-                128,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL,
-            ),
-            working_set(
-                &repr(&qwen38_27b()),
-                2,
-                4_096,
-                384,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL,
-            ),
+            working_set(&repr(&qwen38_27b()), 2, 4_096, 128, R9700_VRAM_TOTAL),
+            working_set(&repr(&qwen38_27b()), 2, 4_096, 384, R9700_VRAM_TOTAL),
             // ABI 22: past the longest pass any plan may name
-            working_set(
-                &repr(&qwen38_27b()),
-                2,
-                4_096,
-                16_384,
-                R9700_CWSR_SIZE,
-                R9700_VRAM_TOTAL,
-            ),
+            working_set(&repr(&qwen38_27b()), 2, 4_096, 16_384, R9700_VRAM_TOTAL),
             // Forty query heads of 128: neither engine has an attention program for them (the
             // mixed engine's dense `qwen3` readers are sixteen and thirty-two heads over eight).
             working_set(
@@ -5141,7 +4975,6 @@ pub(crate) mod tests {
                 2,
                 4_096,
                 256,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
             ),
             working_set(
@@ -5152,7 +4985,6 @@ pub(crate) mod tests {
                 2,
                 4_096,
                 256,
-                R9700_CWSR_SIZE,
                 R9700_VRAM_TOTAL,
             ),
         ] {
@@ -5335,7 +5167,6 @@ pub(crate) mod tests {
                         seats,
                         positions,
                         &precision,
-                        R9700_CWSR_SIZE,
                         R9700_VRAM_TOTAL,
                         None,
                     )

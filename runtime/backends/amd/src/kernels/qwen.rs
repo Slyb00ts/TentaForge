@@ -5,7 +5,6 @@
 // =============================================================================
 
 use crate::aql::{BarrierAndPacket, FenceScope, KernelDispatchPacket};
-use crate::emitter::Emitter;
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::queue::{CompletionSignal, NativeQueue};
 use crate::submit::NativeContext;
@@ -1216,8 +1215,8 @@ pub struct DispatchRunner {
     orders: Vec<Order>,
     queue: NativeQueue,
     signal: CompletionSignal,
-    #[allow(dead_code)]
-    code: MemoryBuffer,
+    /// The code of every program, shared with the runners [`Self::open_beside`] opened: they are of one engine and move with it.
+    code: std::rc::Rc<MemoryBuffer>,
     kernargs: MemoryBuffer,
     /// What the argument arena holds, block for block, as far as the last submissions wrote it:
     /// the host copy [`Self::submit`] compares a plan's blocks against, so an unchanged block is
@@ -1434,16 +1433,15 @@ impl DispatchRunner {
 
     /// **What a runner puts in the card's own memory**, allocation by allocation, in the order
     /// [`Self::open`] makes them: the code of every program, the argument arena (unless the probe
-    /// moved it to host memory) and its queue's two device buffers — for a card whose topology
-    /// reports `cwsr_size`, and an argument arena of `kernarg_kind` ([`Self::kernarg_kind`] of the
-    /// runner's probes). What an engine's working-set prediction starts from (ADR-0039).
+    /// moved it to host memory) and its queue's end-of-pipe buffer, for an argument arena of
+    /// `kernarg_kind` ([`Self::kernarg_kind`] of the runner's probes). What an engine's working-set prediction starts from (ADR-0039).
     #[must_use]
-    pub(crate) fn device_allocations(cwsr_size: u32, kernarg_kind: MemoryKind) -> Vec<u64> {
+    pub(crate) fn device_allocations(kernarg_kind: MemoryKind) -> Vec<u64> {
         let mut allocations = vec![super::program::CODE_BYTES];
         if kernarg_kind.on_the_card() {
             allocations.push(KERNARG_ARENA_BYTES);
         }
-        allocations.extend(crate::queue::device_buffer_bytes(cwsr_size));
+        allocations.push(crate::queue::EOP_BYTES);
         allocations
     }
 
@@ -1653,9 +1651,29 @@ impl DispatchRunner {
         Self::open_reading(context)
     }
 
+    #[cfg(test)]
+    pub(crate) const fn queue_for_a_test(&self) -> &NativeQueue {
+        &self.queue
+    }
+
+    /// **A second runner on this one's card**, with a queue and argument blocks of its own and the same code. The caller orders
+    /// the two by signals.
+    pub(crate) fn open_beside(&self) -> io::Result<Self> {
+        Self::open_over(
+            self.context.clone(),
+            NativeQueue::create(&self.context)?,
+            std::rc::Rc::clone(&self.code),
+            self.descriptor_vas,
+        )
+    }
+
+    /// **What [`Self::open_beside`] adds to the card's memory**: [`Self::device_allocations`] but for the code.
+    #[must_use]
+    pub(crate) fn beside_allocations(kernarg_kind: MemoryKind) -> Vec<u64> {
+        Self::device_allocations(kernarg_kind).split_off(1)
+    }
+
     fn open_reading(context: NativeContext) -> io::Result<Self> {
-        let emitter = Emitter::gfx1201();
-        let _ = emitter;
         // **Driven from the one program list, not from a hand-written array.** The array that stood
         // here loaded modules by their position in it and wrote each descriptor at that position,
         // while a dispatch read its descriptor at `Program::index`. The two orders were the same
@@ -1666,6 +1684,16 @@ impl DispatchRunner {
         // and in the dense engine's constructor as two character-identical copies, which is the
         // same defect one floor up.
         let (code, descriptor_vas) = super::program::load_every_program(&context)?;
+        let queue = NativeQueue::create(&context)?;
+        Self::open_over(context, queue, std::rc::Rc::new(code), descriptor_vas)
+    }
+
+    fn open_over(
+        context: NativeContext,
+        queue: NativeQueue,
+        code: std::rc::Rc<MemoryBuffer>,
+        descriptor_vas: [u64; Program::COUNT],
+    ) -> io::Result<Self> {
         // The argument blocks live where the command processor reads them from, not where the host
         // writes them most cheaply: `HostData` is system memory marked uncached, so every dispatch
         // fetched its block across the bus before it could launch.
@@ -1678,7 +1706,6 @@ impl DispatchRunner {
             (super::phases::card_grid(&context), profile.gpu_id)
         };
         let kernarg_va = kernargs.va();
-        let queue = NativeQueue::create(&context)?;
         let signal = queue.create_signal()?;
         let behind_signal = queue.create_signal()?;
         let stamps = if super::stamp::requested() {

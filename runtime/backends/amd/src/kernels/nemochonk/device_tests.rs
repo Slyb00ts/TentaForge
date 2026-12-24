@@ -102,6 +102,7 @@ fn a_tile_has_the_bits_of_its_rows_alone() {
                     weights: 0,
                     map: map.as_ref().map_or(0, MemoryBuffer::va),
                     storage,
+                    skipped: 0,
                 };
                 ProductMatrix {
                     weights: weights.va() + (index * HEIGHT * one.stride()) as u64,
@@ -284,6 +285,7 @@ fn a_lone_row_holds_the_definition() {
                 weights: 0,
                 map: map.as_ref().map_or(0, MemoryBuffer::va),
                 storage,
+                skipped: 0,
             };
             // Three runs of the rows with two rows between them.
             let apart = (rows + 2) * one.stride();
@@ -368,6 +370,7 @@ fn lone_row_rates() {
             weights: 0,
             map: map.as_ref().map_or(0, MemoryBuffer::va),
             storage,
+            skipped: 0,
         };
         // Sixteen sets of matrices in turn, so none is in the card's caches.
         let sets = (16 / count).max(2);

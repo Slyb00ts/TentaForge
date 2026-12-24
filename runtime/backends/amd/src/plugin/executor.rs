@@ -1441,8 +1441,7 @@ impl AmdBackend {
     }
 
     /// **The working set the engine that runs `shape` opens on this card.** It reads the card's
-    /// context-save size off the retained context's profile — the size the engine's queue will ask
-    /// for — and the card's memory total, which a bidirectional encoder's pass is held to an
+    /// memory total off the retained context, which a bidirectional encoder's pass is held to an
     /// eighth of (`kernels::schedule::pass_tokens`), so it opens the context on first use.
     pub fn working_set_bytes(
         &mut self,
@@ -1455,16 +1454,8 @@ impl AmdBackend {
         self.admit_call(GroupFunction::WorkingSetBytes)?;
         let physical = self.device_physical(device)?;
         let context = &self.context_for(physical)?;
-        let cwsr_size = context.profile().cwsr_size;
         let card_total = context.memory_totals().device_total;
-        crate::plugin::placement::working_set(
-            shape,
-            seats,
-            positions,
-            chunk_tokens,
-            cwsr_size,
-            card_total,
-        )
+        crate::plugin::placement::working_set(shape, seats, positions, chunk_tokens, card_total)
     }
 
     /// **What a window of `slots` staging slots costs for `shape`, and what of `manifest`'s arena
@@ -3219,7 +3210,6 @@ impl AmdBackend {
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?
         };
         let context = &self.context_for(physical)?;
-        let cwsr_size = context.profile().cwsr_size;
         let card_total = context.memory_totals().device_total;
         crate::plugin::placement::tensor_placement(
             shape,
@@ -3227,7 +3217,6 @@ impl AmdBackend {
             metadata,
             query,
             (plan, &precision),
-            cwsr_size,
             card_total,
         )
         .map(Ok)
@@ -3319,7 +3308,6 @@ impl AmdBackend {
                 }
                 Err(why) => return Ok(Err(why)),
             };
-            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
             let window = usize::try_from(positions)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
             let seats_count = usize::try_from(seats)
@@ -3328,7 +3316,6 @@ impl AmdBackend {
                 metadata,
                 seats_count,
                 window,
-                cwsr_size,
                 fp8_prompt,
             )
             .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
@@ -3355,20 +3342,14 @@ impl AmdBackend {
             if let Some(why) = crate::plugin::precision::voxcpm2_plan_refusal(plan) {
                 return Ok(Err(why.to_owned()));
             }
-            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
             let unanswered = |error: &dyn std::fmt::Display| {
                 AmdPluginRefusal::PlacementUnanswered(error.to_string())
             };
             let window = usize::try_from(positions).map_err(|error| unanswered(&error))?;
             let seats_count = usize::try_from(seats).map_err(|error| unanswered(&error))?;
-            return crate::kernels::voxcpm2::vox_working_set(
-                metadata,
-                seats_count,
-                window,
-                cwsr_size,
-            )
-            .map(Ok)
-            .map_err(|error| unanswered(&error));
+            return crate::kernels::voxcpm2::vox_working_set(metadata, seats_count, window)
+                .map(Ok)
+                .map_err(|error| unanswered(&error));
         }
         if let Some(metadata) = metadata
             && metadata.post_norm.is_some()
@@ -3377,10 +3358,8 @@ impl AmdBackend {
             if let Err(why) = crate::plugin::precision::resolve_plan(plan, Some(&model_shape)) {
                 return Ok(Err(why));
             }
-            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
-            let mut working =
-                crate::kernels::post_norm::post_norm_working_set(metadata, positions, cwsr_size)
-                    .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            let mut working = crate::kernels::post_norm::post_norm_working_set(metadata, positions)
+                .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
             working.device_weight_bytes =
                 crate::kernels::post_norm::post_norm_weight_bytes(metadata)
                     .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
@@ -3395,9 +3374,8 @@ impl AmdBackend {
             if let Err(why) = crate::plugin::precision::resolve_plan(plan, Some(&model_shape)) {
                 return Ok(Err(why));
             }
-            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
             let (mut working, weights) =
-                crate::plugin::placement::encoder_decoder_pricing(metadata, seats, cwsr_size)?;
+                crate::plugin::placement::encoder_decoder_pricing(metadata, seats)?;
             working.device_weight_bytes = weights;
             return Ok(Ok(working));
         }
@@ -3409,7 +3387,6 @@ impl AmdBackend {
         let precision = crate::kernels::precision::ModelPrecision::resolve(planned)
             .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
         let context = &self.context_for(physical)?;
-        let cwsr_size = context.profile().cwsr_size;
         let card_total = context.memory_totals().device_total;
         // **The pool's accounting the plan names** (ABI 50 role `pool-accounting`): the one byte
         // budget's working set is the fixed part, constant in the id bound
@@ -3421,7 +3398,6 @@ impl AmdBackend {
             seats,
             positions,
             &precision,
-            cwsr_size,
             card_total,
             None,
             None,
@@ -3436,8 +3412,7 @@ impl AmdBackend {
                 .saturating_add(crate::plugin::precision::kv_host_store_of(plan));
         }
         if let Some(metadata) = metadata {
-            working.device_weight_bytes =
-                crate::plugin::placement::weights_uploaded(metadata, cwsr_size)?;
+            working.device_weight_bytes = crate::plugin::placement::weights_uploaded(metadata)?;
         }
         Ok(Ok(working))
     }
@@ -3495,7 +3470,6 @@ impl AmdBackend {
                 seats,
                 positions,
                 &precision,
-                context.profile().cwsr_size,
                 context.memory_totals().device_total,
                 None,
                 Some(&ask),

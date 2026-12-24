@@ -6951,17 +6951,20 @@ pub const AMD_QUEUE_RING_BYTES: u64 = 8 << 20;
 /// One AMD graph queue's descriptor (`QueueControl`, 4 KiB) and completion signal (`HostData`,
 /// 4 KiB).
 pub const AMD_QUEUE_CONTROL_BYTES: u64 = 4096 + 4096;
+/// Where the firmware saves the waves of one AMD queue it takes off the card (`ContextSave`, GTT: host memory): the
+/// R9700's `cwsr_size` as its KFD topology reports it, and 64 KiB.
+pub const AMD_QUEUE_SAVE_BYTES: u64 = 30_699_520 + 65_536;
 
 /// **The host memory one graph GPU queue takes, by backend kind** (TF-P02-080 S6-AMD-2 PM
 /// decision, owner question 1): no ABI field reports it, so the shared host formula carries it as
 /// a constant of the backend kind. AMD (`amd-gfx1201`): 8 MiB ring + 4 KiB descriptor + 4 KiB
-/// completion signal per queue, one queue per device and security envelope
+/// completion signal + the context-save area per queue, one queue per device and security envelope
 /// ([`backend_queue_shared_per_envelope`]). CPU: 0 (no queue). Apple GPU: 0 for now, **unmeasured**. Any other
 /// id: 0.
 #[must_use]
 pub fn backend_queue_host_bytes(backend_id: &str) -> u64 {
     if backend_id == AMD_QUEUE_BACKEND_ID {
-        AMD_QUEUE_RING_BYTES + AMD_QUEUE_CONTROL_BYTES
+        AMD_QUEUE_RING_BYTES + AMD_QUEUE_CONTROL_BYTES + AMD_QUEUE_SAVE_BYTES
     } else {
         0
     }
@@ -6991,7 +6994,7 @@ pub fn backend_stages_ports_on_the_host(backend_id: &str) -> bool {
 mod s6_tests {
     use super::*;
 
-    /// The per-backend queue constant: AMD 8 MiB + 8 KiB, every other kind 0, and the id matches
+    /// The per-backend queue constant: AMD 8 MiB + 8 KiB and the context-save area, every other kind 0, and the id matches
     /// the IR's registration id.
     #[test]
     fn the_queue_host_bytes_belong_to_the_backend_kind() {
@@ -7009,7 +7012,7 @@ mod s6_tests {
         );
         assert_eq!(
             backend_queue_host_bytes(tenta_ir::onnx_registry::AMD_BACKEND_ID),
-            8 * 1024 * 1024 + 8 * 1024
+            8 * 1024 * 1024 + 8 * 1024 + 30_765_056
         );
         for other in [
             tenta_ir::onnx_registry::CPU_BACKEND_ID,

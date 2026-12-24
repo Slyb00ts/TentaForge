@@ -72,6 +72,11 @@ impl PromptCall {
         self.runs.len() == runs.len() && self.runs.iter().zip(runs).all(same)
     }
 
+    /// Whether somebody asked for a vocabulary row behind the call.
+    fn answers(&self) -> bool {
+        self.runs.iter().any(|run| run.last)
+    }
+
     /// Where the call leaves a seat of its, once it ends.
     pub(super) fn end_of(&self, seat: usize) -> Option<usize> {
         let run = self.runs.iter().find(|run| run.seat == seat);
@@ -183,7 +188,13 @@ impl NemochonkTarget {
             self.stopped = Some(pass);
             return Ok(None);
         }
-        Ok(Some(self.landed(pass)?))
+        let ended = Instant::now();
+        let answers = pass.answers();
+        let rows = self.landed(pass)?;
+        if let Some(units) = self.units.as_mut().filter(|_| answers) {
+            units.answered(ended.elapsed());
+        }
+        Ok(Some(rows))
     }
 
     /// Drops the stopped call if a seat is one of its. Its seats are where they were before it.
@@ -264,6 +275,7 @@ impl NemochonkTarget {
     /// Runs the blocks of a call on the matrix units until its end or until the time is over, and answers whether it ended.
     fn walk(&mut self, pass: &mut PromptCall, end: Option<Instant>) -> io::Result<bool> {
         let team = Team::lease();
+        let answers = pass.answers();
         let PromptCall {
             runs,
             blocks,
@@ -306,7 +318,8 @@ impl NemochonkTarget {
                 let bound = (self.layers.as_slice(), &self.tables);
                 let left = end.map(|end| end.saturating_duration_since(Instant::now()));
                 let cards = self.grid.cards_mut();
-                if !units.go_on(cards, &team, bound, &mut self.seats, left)? {
+                let behind = answers && *next + 1 == blocks.len();
+                if !units.go_on(cards, &team, bound, &mut self.seats, (left, behind))? {
                     return Ok(false);
                 }
                 for ((of, part), hidden) in parts.iter().zip(units.ended()?) {

@@ -591,14 +591,14 @@ pub(super) enum ForwardMatrices {
     None,
     Dense(ProductPair),
     /// The router, the way into the experts' width and the way back, and the shared pair.
-    Routed([ProductMatrix; 3], ProductPair),
+    Routed(Box<[ProductMatrix; 3]>, ProductPair),
 }
 
 impl RowMatrices {
     /// The router and the way into the experts' width, where the layer has experts.
     const fn choosing(&self) -> Option<[ProductMatrix; 2]> {
-        match self.forward {
-            ForwardMatrices::Routed([router, narrow, _], _) => Some([router, narrow]),
+        match &self.forward {
+            ForwardMatrices::Routed(ways, _) => Some([ways[0], ways[1]]),
             _ => None,
         }
     }
@@ -821,8 +821,8 @@ impl Bench<'_> {
                     }
                     None
                 }
-                (Forward::Routed(layer), ForwardMatrices::Routed([.., widen], pair)) => {
-                    self.routed(&mut desk, id, layer, (widen, pair))?;
+                (Forward::Routed(layer), ForwardMatrices::Routed(ways, pair)) => {
+                    self.routed(&mut desk, id, layer, (&ways[2], pair))?;
                     Some(self.own[rank].wide)
                 }
                 _ => return Err(refused("the matrices of another layer")),

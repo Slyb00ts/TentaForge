@@ -14,18 +14,24 @@
 //!   ([`super::seats`]), so the packets follow from the [`StepForm`] alone, and one script serves every step of its kind.
 //! - An expert takes all the rows that picked it at once, so a card reads it once ([`StepGather`]). The attention is one
 //!   launch over all rows.
-//! - The router reads the streams from before the attention. So the experts run beside it.
+//! - The router reads the streams from before the attention. So a card has two queues: the attention, the shared pairs and the
+//!   streams run on one, and the experts on the other, each behind its own work alone. The router itself goes in front of the
+//!   attention: beside it, it would share the card's memory with products of many times its size, and the experts wait for it.
 //!
 //! **The products.** A coded step reads its rows as 16-bit codes on the integer matrix unit
 //! ([`super::matrix::CodeWidth::Int16`]). The products a prompt block keeps in FP32 stay so: the strengths, the exponents, the router, and
 //! the index's weights and its keys where a file has them in 16 bits. An exact step is one row, and every product of it is
 //! the lone row's own FP32 one ([`super::plan::lone_product`]).
 //!
-//! **The first card** holds the streams. It routes the rows, folds and reduces them, computes the strengths and the exponents
-//! of all heads, and runs the output products and its own experts. **The second one** steps its heads, attends to its
-//! positions, runs its own experts and the shared pair, and takes a half of the readout where it has room for one. What it
-//! computes goes to its place in the first card's memory. Alone, the first card does all of it. The cards wait for each
-//! other by the signals of [`StepEvent`].
+//! **The first card** holds the streams. It routes the rows, folds and reduces them, and widens the experts' sums. **Each
+//! card** steps its own heads, attends to its own positions and runs its own experts, and the second one takes a half of the
+//! readout where it has room for one. What it computes goes to its place in the first card's memory. Alone, the first card
+//! does all of it. The queues of both cards wait for each other by the signals of [`StepEvent`].
+//!
+//! **The parted products.** In a coded step each card multiplies its own heads by their columns of a recurrent layer's
+//! output matrix, and it has its part of the units between the two matrices of a shared or a dense pair. The next visit adds the
+//! first card's row and the second one's. In an exact step the first card has the output products and the dense pairs,
+//! and the second one the shared pairs.
 
 use super::block::POSITION_WORDS;
 use super::matrix::{
@@ -39,7 +45,7 @@ use super::plan::{
 };
 use super::price::index_room;
 use super::rows::{
-    Change, ExpertSums, POWERS, Read, ReadTiles, StepReduction, Visit, folded, stream_bytes,
+    Change, ExpertSums, POWERS, Read, ReadCopies, StepReduction, Visit, folded, stream_bytes,
 };
 use super::script::{Room, Script, Shelf, signal_at};
 use super::seats::{CacheBlock, ENTRY_BYTES};
@@ -68,9 +74,15 @@ use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 
 /// The codes of a coded step.
 const WIDTH: CodeWidth = CodeWidth::Int16;
-/// The most rows whose token tiles the first card writes into the second one's memory. Its waves store a few bytes at a
-/// time there, so for more rows the second card reads the FP32 rows and makes the tiles.
+/// The most rows the visits also leave in the second card's memory. Their waves store a few bytes at a time there, so more
+/// rows the second card reads from the first one's and makes the tiles itself.
 const SENT_ROWS: usize = 8;
+/// The first card's part of the units between the two matrices of a parted pair, in sixteenths. The second card starts later and
+/// answers over the link, so it has fewer.
+const FIRST_SIXTEENTHS: usize = 9;
+const fn first_units(units: usize) -> usize {
+    units / 16 * FIRST_SIXTEENTHS
+}
 /// Token tiles of a coded step's rows.
 const TILES: usize = MOST_STEP_ROWS.div_ceil(TILE_ROWS);
 /// FP32 activations of an exact step: ten experts and the shared pair. A dense pair uses the same words alone.
@@ -78,8 +90,8 @@ const HIDDEN: usize = (GATES + 1) * PAIR_WORDS;
 const _: () = assert!(NANO.feed_forward <= HIDDEN);
 /// The matrices of a lone row's list of experts: ten ups, then ten downs.
 const LISTED: usize = 2 * GATES;
-/// Words of a row's activated strengths' projection.
-const BETA_WORDS: usize = 128;
+/// Which of a recurrent layer's projections has the strengths.
+const STRENGTHS: usize = 3;
 /// The products of one script, and the bytes of its records: those, and the FP32 tiles behind them.
 const PARTS: usize = 1024;
 const PART_BYTES: usize = PARTS * PART_WORDS * 4;
@@ -88,7 +100,7 @@ const SCRIPT_BYTES: usize = PART_BYTES + TILE_LIMIT * TILE_RECORD * 4;
 pub(super) const SCRIPTS: usize = 16;
 
 /// The steps that may be on the cards at once, each with [`RoundPlanes`] and signals of its own. The other planes are shared:
-/// a card runs one step behind the other, and the first card ends one only behind all the second one does for it.
+/// a card runs one step behind the other, and the first card's streams end one only behind all that is done for it.
 pub(super) const BANKS: usize = 2;
 
 /// What the packets of a step follow from.
@@ -103,29 +115,36 @@ pub(super) struct StepForm {
     pub(super) coded: bool,
 }
 
-/// What a card waits for inside a step. Each layer has a signal for each, and so has the readout.
+/// The queues of a card in a step: the streams with the attention and the pairs, and the experts.
+pub(super) const QUEUES: usize = 2;
+
+/// What a queue waits for inside a step. Each layer has a signal for each, and so has the readout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StepEvent {
-    /// The second card may read the rows of its heads, or of its half of the readout.
+    /// The second card may read the rows of the heads. Behind the layers, those of its half of the readout.
     Read,
+    /// The queue of the experts has the scores of a layer's experts and what they read.
+    Scored,
     /// The second card may read the queries and the cache rows of a sparse layer.
     Queried,
     /// The first card has the lists of its chosen positions.
     Chosen,
-    /// The first card has the second one's heads, or its half of the readout.
+    /// The first card has what the second one leaves of an attention, or its half of the readout.
     Headed,
-    /// The second card has the experts of the rows and what they read, and in a recurrent layer its rates.
+    /// The second card has the experts of the rows and what they read.
     Routed,
     /// The first card has the rows of the second one's experts.
     Picked,
-    /// The second card may read the rows of the shared pair.
+    /// The streams may take the widened rows of the experts.
+    Widened,
+    /// The second card may read the rows of the shared pair, or of a parted dense one.
     Shared,
-    /// The first card has the rows the shared pair leaves.
+    /// The first card has the rows the second one leaves of that pair.
     Reduced,
 }
 
 impl StepEvent {
-    const COUNT: usize = 8;
+    const COUNT: usize = 10;
     /// The number of a layer's signal.
     pub(super) const fn slot(self, layer: usize) -> usize {
         layer * Self::COUNT + self as usize
@@ -138,7 +157,7 @@ pub(super) const SIGNALS: usize = (NANO.layers + 1) * StepEvent::COUNT;
 /// scratch: see [`Room`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OwnRows {
-    /// The rows a branch reads: on the first card where the visits leave them, on the second one the copy of an exact step.
+    /// The rows a branch reads: on the first card where the visits leave them, on the second one its copy.
     row: u64,
     /// The same as token tiles.
     tiles: u64,
@@ -151,8 +170,9 @@ pub(super) struct OwnRows {
     pair: u64,
     /// The matrices of the experts of an exact step, as the route names them.
     listed: u64,
-    /// The [`HeadPlanes`] of the card's heads.
+    /// The [`HeadPlanes`] of the card's heads, and the token tiles of their normed rows.
     heads: u64,
+    normed: u64,
     /// Turned queries of the attention.
     queries: u64,
     /// The card's positions each row attends to, and how many they are.
@@ -189,6 +209,8 @@ pub(super) struct NearRows {
     shortcut_tiles: u64,
     /// What a branch adds to the streams. A step starts with its embeddings there.
     pub(super) update: u64,
+    /// The second card's part of it.
+    second: u64,
     /// The widened rows of the experts, which are added beside the shared ones.
     wide: u64,
     scores: u64,
@@ -200,10 +222,8 @@ pub(super) struct NearRows {
     gates: u64,
     weights: u64,
     reduced: u64,
-    /// Token tiles of the sums, of normed heads or of attended ones.
-    small_tiles: u64,
-    /// The projections of each card's strengths.
-    betas: [u64; PAIR_CARDS],
+    /// Its token tiles.
+    reduced_tiles: u64,
     /// The first products of a sparse layer: the queries, and the keys, the values and the index rows of the positions.
     queries: u64,
     stored: [u64; 3],
@@ -214,6 +234,7 @@ pub(super) struct NearRows {
     /// What each card leaves of the attention, and the heads of both.
     sums: [ExpertSums; PAIR_CARDS],
     attended: u64,
+    attended_tiles: u64,
     /// The vocabulary rows, and what the workgroups that pick from one share.
     pub(super) logits: u64,
     pub(super) shares: u64,
@@ -280,15 +301,11 @@ impl StepPlanes {
         };
         let near = |bytes: usize| if rank == 0 { bytes } else { 0 };
         let (records, each) = gathered(MOST_STEP_ROWS, NEMOCHONK_EXPERTS / PAIR_CARDS);
-        let pair = if rank == 0 {
-            NANO.feed_forward
-        } else {
-            PAIR_WORDS
-        };
         let only = |bytes: usize| if coded { bytes } else { 0 };
         let own = OwnRows {
             // In front, where every user of the scratch has them.
             heads: bytes(HeadPlanes::over(heads, capacity).words() * 4),
+            normed: bytes(tiles(DELTA_WORDS, TILES)),
             row: bytes(rows(STREAM_WORDS)),
             tiles: bytes(tiles(STREAM_WORDS, TILES)),
             latent: bytes(rows(LATENT_WORDS)),
@@ -299,7 +316,8 @@ impl StepPlanes {
                 slots: bytes(only(SLOTS_BYTES)),
             },
             hidden: bytes(tiles(PAIR_WORDS, records * each).max(HIDDEN * 4)),
-            pair: bytes(tiles(pair, TILES)),
+            // The larger part of a pair's units, the widest of a dense one.
+            pair: bytes(tiles(first_units(NANO.feed_forward), TILES)),
             listed: keep(LISTED * LISTED_BYTES),
             queries: bytes(rows(QUERY_WORDS)),
             lists: keep(capacity * LIST_BYTES),
@@ -330,6 +348,7 @@ impl StepPlanes {
             shortcut: bytes(near(rows(STREAM_WORDS))),
             shortcut_tiles: bytes(near(tiles(STREAM_WORDS, TILES))),
             update: bytes(near(rows(STREAM_WORDS))),
+            second: bytes(near(rows(STREAM_WORDS))),
             wide: bytes(near(rows(STREAM_WORDS))),
             scores: bytes(near(rows(NEMOCHONK_EXPERTS))),
             picks: bytes(near(rows(GATES * LATENT_WORDS))),
@@ -338,8 +357,7 @@ impl StepPlanes {
             gates: keep(near(GATES * 4)),
             weights: bytes(near(rows(GATES))),
             reduced: bytes(near(rows(LATENT_WORDS))),
-            small_tiles: bytes(near(tiles(QUERY_WORDS, TILES))),
-            betas: [0; PAIR_CARDS].map(|_| bytes(near(rows(BETA_WORDS)))),
+            reduced_tiles: bytes(near(tiles(LATENT_WORDS, TILES))),
             queries: bytes(near(rows(QUERY_WORDS))),
             stored: POSITION_WORDS.map(|words| bytes(near(rows(words)))),
             asking: bytes(near(rows(STREAM_WORDS))),
@@ -347,6 +365,7 @@ impl StepPlanes {
             asked: bytes(near(rows(INDEX_WORDS))),
             sums,
             attended: bytes(near(rows(QUERY_WORDS))),
+            attended_tiles: bytes(near(tiles(QUERY_WORDS, TILES))),
             logits: bytes(near(rows(NANO.vocabulary))),
             shares: keep(near(capacity * PICK_SHARE_BYTES)),
         };
@@ -442,15 +461,17 @@ pub(super) struct StepBench<'a> {
     pub(super) kind: StepForm,
 }
 
-/// One card's script, and what its card has to hold before it runs, by address.
+/// One card's scripts, one a queue, and what its card has to hold before they run, by address.
 pub(super) struct WrittenStep {
-    pub(super) script: Script,
+    pub(super) scripts: [Script; QUEUES],
     pub(super) records: [(u64, Vec<u8>); 2],
 }
 
-/// A card's script under way.
+/// A card's scripts under way.
 struct Desk {
     script: Script,
+    /// The one of the experts.
+    aside: Script,
     parts: ProductParts,
     sheet: Sheet,
     at: [u64; 2],
@@ -462,30 +483,10 @@ impl Desk {
         let sheet = parts + PART_BYTES as u64;
         Self {
             script: Script::default(),
+            aside: Script::default(),
             parts: ProductParts::at(parts, PARTS, WIDTH),
             sheet: Sheet::at(sheet),
             at: [parts, sheet],
-        }
-    }
-    /// The experts' stages up to the last one, which runs beside the product behind them.
-    fn all_but_one(&mut self, experts: &mut VecDeque<Dispatch>) {
-        while experts.len() > 1 {
-            self.script.stage(experts.pop_front());
-        }
-    }
-    /// A stage with the next one of the experts beside it.
-    fn beside(
-        &mut self,
-        stage: impl IntoIterator<Item = Dispatch>,
-        experts: &mut VecDeque<Dispatch>,
-    ) {
-        self.script
-            .stage(stage.into_iter().chain(experts.pop_front()));
-    }
-    /// The rest of the experts, a stage each.
-    fn finish(&mut self, experts: &mut VecDeque<Dispatch>) {
-        for packet in experts.drain(..) {
-            self.script.stage([packet]);
         }
     }
     fn written(self) -> io::Result<WrittenStep> {
@@ -493,12 +494,16 @@ impl Desk {
         if parts.len() > PART_BYTES || parts.len() + sheet.len() > SCRIPT_BYTES {
             return Err(refused("a step of too many products"));
         }
-        if self.script.plan.len() > MAX_DISPATCHES {
+        let scripts = [self.script, self.aside];
+        if scripts
+            .iter()
+            .any(|script| script.plan.len() > MAX_DISPATCHES)
+        {
             return Err(refused("a launch of too many packets"));
         }
         let [first, second] = self.at;
         Ok(WrittenStep {
-            script: self.script,
+            scripts,
             records: [(first, parts), (second, sheet)],
         })
     }
@@ -512,6 +517,13 @@ enum Reader {
     Dense,
     /// The shared pair of a routed layer.
     Shared,
+}
+
+/// What of a step's branches the visit behind one adds to the first card's row: the second card's, and the widened experts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Beside {
+    second: Option<u64>,
+    third: Option<u64>,
 }
 
 /// What a product reads: FP32 rows, and the token tiles a coded step has made of them.
@@ -545,11 +557,15 @@ impl StepBench<'_> {
     const fn rows(&self) -> usize {
         self.kind.rows
     }
+    /// Whether the cards share the products over the rows of all heads and those of a pair. Such a step has two cards.
+    const fn parted(&self) -> bool {
+        self.kind.coded
+    }
     fn shape(&self, rank: usize) -> CacheBlock {
         CacheBlock::of(rank, self.planes.len())
     }
 
-    /// The script of each card.
+    /// The scripts of each card.
     pub(super) fn scripts(&self) -> io::Result<Vec<WrittenStep>> {
         let cards = self.planes.len();
         let layers = self.layers.len();
@@ -631,26 +647,29 @@ impl StepBench<'_> {
         let coded = || quantized(&rows, tiles);
         self.kind.coded.then(coded).transpose()
     }
-    /// An up and a down projection.
+    /// An up and a down projection, or the card's part of the units between them.
     fn pair(
         &self,
         desk: &mut Desk,
         rank: usize,
-        pair: &ProductPair,
-        to: u64,
+        pairs: &[ProductPair],
     ) -> io::Result<[Option<Dispatch>; 2]> {
+        let pair = pairs.get(rank);
+        let pair = *pair.ok_or_else(|| refused("a card without its pair"))?;
         if pair.up.rank != rank || pair.up.rows > NANO.feed_forward {
             return Err(refused("a pair on another card, or past its activations"));
         }
-        let (own, to) = (self.own(rank), close(to, pair.down.rows));
-        if self.kind.coded {
+        let (own, to) = (self.own(rank), close(self.part(rank), pair.down.rows));
+        if self.parted() {
+            let first = first_units(pair.up.rows);
+            let units = [0..first, first..pair.up.rows];
+            let ProductPair { up, down } = pair.of_units(units[rank].clone())?;
             return Ok([
-                desk.parts
-                    .activated(pair.up, own.tiles, self.rows(), own.pair)?,
-                desk.parts.over(&[pair.down], own.pair, self.rows(), to)?,
+                desk.parts.activated(up, own.tiles, self.rows(), own.pair)?,
+                desk.parts.over(&[down], own.pair, self.rows(), to)?,
             ]);
         }
-        // The experts of the row may still read theirs.
+        // The experts of the row may run beside them.
         let place = if pair.up.rows > PAIR_WORDS {
             0
         } else {
@@ -663,36 +682,65 @@ impl StepBench<'_> {
         ])
     }
 
-    /// The cards that read the rows a visit leaves, as token tiles that it leaves too.
-    fn tiled(&self, reader: Reader) -> [bool; 2] {
-        let paired = self.paired();
-        let [near, far] = match reader {
-            Reader::Attention(id) => match self.layers.get(id).map(|layer| &layer.attention) {
-                Some(TokenMixer::Recurrent(layer)) => [true, layer.homes.len() > 1],
-                Some(TokenMixer::Sparse(_)) => [true, false],
-                None => [true, self.readout.len() > 1],
-            },
-            Reader::Dense => [true, false],
-            Reader::Shared => [!paired, paired],
-        };
-        [near && self.kind.coded, far && self.sent()]
-    }
-    /// Whether the visits leave the second card its token tiles. Past so many rows it makes them itself.
-    const fn sent(&self) -> bool {
-        self.kind.coded && self.rows() <= SENT_ROWS
+    /// Where a card's part of an update goes.
+    fn part(&self, rank: usize) -> u64 {
+        let near = self.near();
+        if rank > 0 && self.parted() {
+            near.second
+        } else {
+            near.update
+        }
     }
 
-    fn visit(&self, place: VisitPlace, change: Change, reader: Reader) -> io::Result<Dispatch> {
+    /// What a visit leaves of the rows it read beside them, by who reads them: token tiles for each card in a coded step, and
+    /// the FP32 rows for the second card. Of a coded step only the heads read those.
+    fn copies(&self, reader: Reader) -> ReadCopies {
+        let (paired, coded) = (self.paired(), self.kind.coded);
+        let ([near, far], heads) = match reader {
+            Reader::Attention(id) => match self.layers.get(id).map(|layer| &layer.attention) {
+                Some(TokenMixer::Recurrent(layer)) => ([true, layer.homes.len() > 1], true),
+                Some(TokenMixer::Sparse(_)) => ([true, false], false),
+                None => ([true, self.readout.len() > 1], false),
+            },
+            Reader::Dense => ([true, self.parted()], false),
+            Reader::Shared => ([!paired || self.parted(), paired], false),
+        };
+        let far = far && self.sent();
+        let place = |asked: bool, rank: usize, of: fn(&OwnRows) -> u64| {
+            if asked { of(self.own(rank)) } else { 0 }
+        };
+        ReadCopies {
+            tiles: [
+                place(near && coded, 0, |own| own.tiles),
+                place(far && coded, 1, |own| own.tiles),
+            ],
+            row: place(far && (heads || !coded), 1, |own| own.row),
+            shortcut: if coded { self.near().shortcut_tiles } else { 0 },
+        }
+    }
+    /// Whether the visits leave the second card what it reads of the streams. Past so many rows it fetches them.
+    const fn sent(&self) -> bool {
+        self.rows() <= SENT_ROWS
+    }
+
+    /// The visit in front of the first branch.
+    fn start(&self, place: VisitPlace) -> io::Result<Dispatch> {
+        self.visit(place, Change::Start, 0, Reader::Attention(0))
+    }
+    /// The visit behind a branch.
+    fn behind(&self, place: VisitPlace, beside: Beside, reader: Reader) -> io::Result<Dispatch> {
+        let Beside { second, third } = beside;
+        let change = Change::Update { second };
+        self.visit(place, change, third.unwrap_or(0), reader)
+    }
+    fn visit(
+        &self,
+        place: VisitPlace,
+        change: Change,
+        third: u64,
+        reader: Reader,
+    ) -> io::Result<Dispatch> {
         let near = self.near();
-        let mut tiles = ReadTiles::default();
-        for (rank, reads) in self.tiled(reader).into_iter().enumerate() {
-            if reads {
-                tiles.read[rank] = self.own(rank).tiles;
-            }
-        }
-        if self.kind.coded {
-            tiles.shortcut = near.shortcut_tiles;
-        }
         Visit {
             streams: near.streams,
             update: near.update,
@@ -709,7 +757,7 @@ impl StepBench<'_> {
             fault: self.host.fault,
             rows: self.rows(),
         }
-        .stepped(tiles)
+        .stepped(self.copies(reader), third)
     }
 
     /// The packet that lists the positions of each row's seat on a card in their order, where no row's are chosen.
@@ -742,43 +790,51 @@ impl StepBench<'_> {
             desk.script
                 .stage([embedding].into_iter().chain(order.take()));
         }
-        let start = self.visit(next()?, Change::Start, Reader::Attention(0))?;
+        let start = self.start(next()?)?;
         desk.script.stage([start].into_iter().chain(order));
         for (id, layer) in self.layers.iter().enumerate() {
             let routed = match &layer.forward {
                 Forward::Routed(layer) => Some(layer.as_ref()),
                 _ => None,
             };
-            // What is left of the experts runs beside the end of the attention.
-            let mut experts = match &layer.attention {
-                TokenMixer::Recurrent(layer) => self.recurrent(&mut desk, id, layer, routed)?,
-                TokenMixer::Sparse(layer) => self.sparse(&mut desk, id, layer, routed)?,
+            let far = match &layer.attention {
+                TokenMixer::Recurrent(layer) => layer.homes.len() > 1,
+                TokenMixer::Sparse(_) => false,
             };
+            if far {
+                desk.script.post(self.signal(id, StepEvent::Read))?;
+            }
+            if let Some(layer) = routed {
+                let choosing = self.choosing(&mut desk, layer)?;
+                desk.script.stage(choosing);
+                desk.script.post(self.signal(id, StepEvent::Scored))?;
+                self.first_experts(&mut desk, id, layer)?;
+            }
+            match &layer.attention {
+                TokenMixer::Recurrent(layer) => self.recurrent(&mut desk, id, layer)?,
+                TokenMixer::Sparse(layer) => self.sparse(&mut desk, id, layer)?,
+            }
             let behind = Reader::Attention(id + 1);
             let reader = match &layer.forward {
                 Forward::None => behind,
                 Forward::Dense(_) => Reader::Dense,
                 Forward::Routed(_) => Reader::Shared,
             };
-            let update = self.visit(next()?, Change::Update { second: None }, reader)?;
-            desk.beside([update], &mut experts);
-            // Behind a layer without a second branch that visit has read the next layer's row.
-            let second = match &layer.forward {
-                Forward::None => continue,
-                Forward::Dense(pair) => {
-                    for packet in self.pair(&mut desk, 0, pair, near.update)? {
-                        desk.script.stage(packet);
-                    }
-                    None
-                }
-                Forward::Routed(layer) => {
-                    self.routed(&mut desk, id, layer, &mut experts)?;
-                    Some(near.wide)
-                }
+            let recurrent = matches!(&layer.attention, TokenMixer::Recurrent(_));
+            let beside = Beside {
+                second: (self.parted() && recurrent).then_some(near.second),
+                third: None,
             };
-            let update = self.visit(next()?, Change::Update { second }, behind)?;
-            desk.script.stage([update]);
+            desk.script.stage([self.behind(next()?, beside, reader)?]);
+            // Behind a layer without a second branch that visit has read the next layer's row.
+            let beside = match &layer.forward {
+                Forward::None => continue,
+                Forward::Dense(pairs) => self.dense(&mut desk, id, pairs)?,
+                Forward::Routed(layer) => self.routed(&mut desk, id, layer)?,
+            };
+            desk.script.stage([self.behind(next()?, beside, behind)?]);
         }
+        self.rested(&mut desk.aside, 0)?;
         let shared = self.readout.len() > 1;
         if shared {
             desk.script
@@ -807,7 +863,7 @@ impl StepBench<'_> {
         self.product(desk, &[matrix], fed, to)
     }
 
-    /// The rows a branch reads on a card. The second card of a coded step has them as token tiles alone.
+    /// The rows the matrix unit reads on a card, and where they lie in FP32 for a matrix that it does not take.
     fn fed(&self, rank: usize) -> Fed {
         let own = self.own(rank);
         let rows = if self.kind.coded { 0 } else { rank };
@@ -817,16 +873,27 @@ impl StepBench<'_> {
         }
     }
 
-    /// The rows a branch reads, brought to the second card from the first one's memory where the visit has not left them.
+    /// The rows a recurrent layer reads, brought to the second card from the first one's memory, and their token tiles, where the
+    /// visit has not left them.
+    fn received(&self, desk: &mut Desk) -> io::Result<()> {
+        if self.sent() {
+            return Ok(());
+        }
+        let (own, words) = (self.own(1), self.rows() * STREAM_WORDS);
+        desk.script
+            .stage([copied_quads(own.row, self.own(0).row, words / 4)?]);
+        desk.script
+            .stage(self.coded(own.row, STREAM_WORDS, own.tiles)?);
+        Ok(())
+    }
+
+    /// The token tiles a pair or the readout reads, made on the second card from the first one's rows where the visit has not left
+    /// them.
     fn sourced(&self) -> io::Result<Option<Dispatch>> {
-        let (near, own) = (self.own(0), self.own(1));
         if self.sent() {
             return Ok(None);
         }
-        match self.coded(near.row, STREAM_WORDS, own.tiles)? {
-            Some(packet) => Ok(Some(packet)),
-            None => copied_quads(own.row, near.row, self.rows() * STREAM_WORDS / 4).map(Some),
-        }
+        self.coded(self.own(0).row, STREAM_WORDS, self.own(1).tiles)
     }
 
     /// The router's scores, and the experts' input rows on the first card.
@@ -955,64 +1022,49 @@ impl StepBench<'_> {
         Ok((own, planes, to))
     }
 
-    /// The products of a card's heads over its rows, a packet a matrix. The first card projects the strengths of both.
+    /// The products of a card's heads over its rows, a packet a matrix, and the exponents of their decays.
     fn heads(
         &self,
         desk: &mut Desk,
+        id: usize,
         rank: usize,
         home: &RecurrentHome,
     ) -> io::Result<Vec<Dispatch>> {
+        let table = self.tables.layers[id].decays.get(rank);
+        let table = *table.ok_or_else(|| refused("a card without its decays"))?;
         let (home, planes, _) = self.home(rank, home)?;
-        let mut stage = Vec::with_capacity(8);
+        let from = close(self.own(rank).row, STREAM_WORDS);
+        let mut stage = Vec::with_capacity(9);
         let places = home.projections(&planes);
         for (which, (runs, to)) in home.inputs.iter().zip(places).enumerate() {
-            if which != 3 {
-                stage.extend(self.product(desk, runs, self.fed(rank), to)?);
-            }
+            stage.extend(if which == STRENGTHS {
+                self.exact(desk, runs, from, to)?
+            } else {
+                self.product(desk, runs, self.fed(rank), to)?
+            });
         }
+        let rates = StepRates {
+            from: from.first,
+            table,
+            to: past(home.planes, planes.rates.first),
+            stride: planes.rates.stride,
+            heads: home.heads.len(),
+            rows: self.rows(),
+        };
+        stage.push(rates.packet()?);
         Ok(stage)
     }
 
-    /// On the first card, the projections of the strengths of all heads and the exponents of their decays.
-    fn rated(
-        &self,
-        desk: &mut Desk,
-        id: usize,
-        layer: &RecurrentLayer,
-    ) -> io::Result<Vec<Dispatch>> {
-        let from = close(self.own(0).row, STREAM_WORDS);
-        let mut stage = Vec::with_capacity(4);
-        for (rank, home) in layer.homes.iter().enumerate() {
-            let (home, planes, _) = self.home(rank, home)?;
-            let absent = || refused("a card without its strengths or decays");
-            let betas = layer.betas.get(rank).ok_or_else(absent)?;
-            let table = self.tables.layers[id].decays.get(rank).ok_or_else(absent)?;
-            let to = close(self.near().betas[rank], BETA_WORDS);
-            stage.extend(self.exact(desk, betas, from, to)?);
-            let rates = StepRates {
-                from: from.first,
-                table: *table,
-                to: past(home.planes, planes.rates.first),
-                stride: planes.rates.stride,
-                heads: home.heads.len(),
-                rows: self.rows(),
-            };
-            stage.push(rates.packet()?);
-        }
-        Ok(stage)
-    }
-
-    /// The strengths of all heads, behind [`Self::rated`].
-    fn strengths(&self, layer: &RecurrentLayer) -> io::Result<Vec<Dispatch>> {
-        let ones = HeadPlanes::over(&self.heads[0], self.planes[0].capacity).ones;
-        let ones = past(self.own(0).heads, ones);
-        let homes = layer.homes.iter().enumerate();
-        let homes = homes.map(|(rank, home)| {
-            let (home, planes, _) = self.home(rank, home)?;
-            let betas = close(self.near().betas[rank], BETA_WORDS);
-            home.strengths(self.rows(), &planes, betas, ones)
-        });
-        homes.collect()
+    /// The convolution of a card's heads, and their strengths.
+    fn mixed(&self, rank: usize, home: &RecurrentHome) -> io::Result<[Dispatch; 2]> {
+        let mixing = self.mixing(rank, home)?;
+        let (home, planes, _) = self.home(rank, home)?;
+        let ones = past(home.planes, planes.ones);
+        let strengths = home.projections(&planes)[STRENGTHS];
+        Ok([
+            mixing,
+            home.strengths(self.rows(), &planes, strengths, ones)?,
+        ])
     }
 
     fn mixing(&self, rank: usize, home: &RecurrentHome) -> io::Result<Dispatch> {
@@ -1029,13 +1081,9 @@ impl StepBench<'_> {
         .packet()
     }
 
-    /// The delta rule of a card's heads, and its gate with the norm, which leaves the output product its token tiles.
-    fn stepping(
-        &self,
-        rank: usize,
-        home: &RecurrentHome,
-        output: ProductMatrix,
-    ) -> io::Result<[Dispatch; 2]> {
+    /// The delta rule of a card's heads, and its gate with the norm. A coded step has the normed rows as token tiles of the
+    /// card's own, and an exact one in FP32 on the first card.
+    fn stepping(&self, rank: usize, home: &RecurrentHome) -> io::Result<[Dispatch; 2]> {
         let (home, planes, to) = self.home(rank, home)?;
         let delta = StepDelta {
             mixed: past(home.planes, planes.convolved.first),
@@ -1046,84 +1094,68 @@ impl StepBench<'_> {
             state: home.state,
             rows: self.rows(),
         };
-        let tiled = self.codes(&output);
+        let own = home.heads.len();
+        let (first, tiles, heads) = if self.parted() {
+            (0, self.own(rank).normed, 0..own)
+        } else {
+            (to.first, 0, home.heads)
+        };
         let norm = StepNorm {
             answers: past(home.planes, planes.delta.first),
             gates: past(home.planes, planes.gate.first),
             gains: home.gain,
-            to: Lines {
-                first: if tiled { 0 } else { to.first },
-                ..to
-            },
-            tiles: (
-                if tiled { self.near().small_tiles } else { 0 },
-                WIDTH.tile_bytes(DELTA_WORDS),
-            ),
-            heads: home.heads,
+            to: Lines { first, ..to },
+            tiles: (tiles, WIDTH.tile_bytes(own * HEAD_WORDS)),
+            heads,
             rows: self.rows(),
         };
         Ok([delta.packet()?, norm.packet()?])
     }
 
-    /// The recurrent attention on the first card, up to its update. The answer is what is left of the experts.
-    fn recurrent(
+    /// A card's part of the output product of a recurrent layer: its own heads over their columns.
+    fn parted_output(
         &self,
         desk: &mut Desk,
-        id: usize,
+        rank: usize,
         layer: &RecurrentLayer,
-        routed: Option<&ExpertLayer>,
-    ) -> io::Result<VecDeque<Dispatch>> {
+    ) -> io::Result<Option<Dispatch>> {
+        let (output, home) = (layer.outputs.get(rank), layer.homes.get(rank));
+        let (output, home) = output
+            .zip(home)
+            .ok_or_else(|| refused("a card without its part of an output product"))?;
+        let Range { start, end } = home.heads;
+        let own = output.of_columns(start * HEAD_WORDS..end * HEAD_WORDS)?;
+        let to = close(self.part(rank), STREAM_WORDS);
+        desk.parts
+            .over(&[own], self.own(rank).normed, self.rows(), to)
+    }
+
+    /// The recurrent attention on the first card, up to its update.
+    fn recurrent(&self, desk: &mut Desk, id: usize, layer: &RecurrentLayer) -> io::Result<()> {
         let Some((home, others)) = layer.homes.split_first() else {
             return Err(refused("a recurrent layer on no card"));
         };
-        let paired = !others.is_empty();
-        if paired {
-            desk.script.post(self.signal(id, StepEvent::Read))?;
-        }
-        let mut stage = self.heads(desk, 0, home)?;
-        stage.extend(self.rated(desk, id, layer)?);
-        if let Some(layer) = routed {
-            stage.extend(self.choosing(desk, layer)?);
-        }
+        let stage = self.heads(desk, id, 0, home)?;
         desk.script.stage(stage);
-        let mut stage = vec![self.mixing(0, home)?];
-        stage.extend(self.strengths(layer)?);
-        let mut experts = VecDeque::new();
-        if let Some(layer) = routed {
-            stage.push(self.route(id)?);
-            experts = self.experts(id, 0, layer)?;
+        desk.script.stage(self.mixed(0, home)?);
+        for packet in self.stepping(0, home)? {
+            desk.script.stage([packet]);
         }
-        desk.script.stage(stage);
-        if self.paired() && (paired || routed.is_some()) {
-            desk.script.post(self.signal(id, StepEvent::Routed))?;
+        if self.parted() {
+            let own = self.parted_output(desk, 0, layer)?;
+            desk.script.stage(own);
+            return desk.script.wait(self.signal(id, StepEvent::Headed));
         }
-        for packet in self.stepping(0, home, layer.output)? {
-            desk.beside([packet], &mut experts);
-        }
-        desk.all_but_one(&mut experts);
-        if paired {
+        if !others.is_empty() {
             desk.script.wait(self.signal(id, StepEvent::Headed))?;
         }
+        let output = layer.outputs.first();
+        let output = *output.ok_or_else(|| refused("a layer without its output"))?;
         let normed = HeadPlanes::over(&self.heads[0], self.planes[0].capacity).normed;
-        let normed = Fed {
-            rows: past(self.own(0).heads, normed.first),
-            tiles: self.near().small_tiles,
-        };
-        self.put_out(desk, layer.output, normed, &mut experts)?;
-        Ok(experts)
-    }
-
-    /// The output product of an attention.
-    fn put_out(
-        &self,
-        desk: &mut Desk,
-        output: ProductMatrix,
-        fed: Fed,
-        experts: &mut VecDeque<Dispatch>,
-    ) -> io::Result<()> {
-        let to = close(self.near().update, STREAM_WORDS);
-        let output = self.product(desk, &[output], fed, to)?;
-        desk.beside(output, experts);
+        let normed = close(past(self.own(0).heads, normed.first), DELTA_WORDS);
+        let update = close(self.near().update, STREAM_WORDS);
+        let output = self.exact(desk, &[output], normed, update)?;
+        desk.script.stage(output);
         Ok(())
     }
 
@@ -1142,15 +1174,8 @@ impl StepBench<'_> {
         .packet()
     }
 
-    /// The sparse attention on the first card, as [`Self::recurrent`]. Where positions are chosen, its experts run while the
-    /// second card chooses.
-    fn sparse(
-        &self,
-        desk: &mut Desk,
-        id: usize,
-        layer: &SparseLayer,
-        routed: Option<&ExpertLayer>,
-    ) -> io::Result<VecDeque<Dispatch>> {
+    /// The sparse attention on the first card, as [`Self::recurrent`].
+    fn sparse(&self, desk: &mut Desk, id: usize, layer: &SparseLayer) -> io::Result<()> {
         let (own, near, rows) = (self.own(0), self.near(), self.rows());
         let choice = self.choice()?;
         if choice.is_some() {
@@ -1163,9 +1188,6 @@ impl StepBench<'_> {
         for (matrix, to) in layer.inputs.into_iter().zip(to) {
             let to = close(to, matrix.rows);
             stage.extend(self.product(desk, &[matrix], self.fed(0), to)?);
-        }
-        if let Some(layer) = routed {
-            stage.extend(self.choosing(desk, layer)?);
         }
         if let Some(choice) = choice {
             let from = close(own.row, STREAM_WORDS);
@@ -1187,32 +1209,22 @@ impl StepBench<'_> {
             let to = close(near.asked, INDEX_WORDS);
             stage.extend(self.product(desk, &[layer.asked], asking, to)?);
         }
-        let mut experts = VecDeque::new();
-        if let Some(layer) = routed {
-            stage.push(self.route(id)?);
-            experts = self.experts(id, 0, layer)?;
-        }
         desk.script.stage(stage);
         if self.paired() {
             desk.script.post(self.signal(id, StepEvent::Queried))?;
-            if routed.is_some() {
-                desk.script.post(self.signal(id, StepEvent::Routed))?;
-            }
         }
         if choice.is_some() {
-            desk.finish(&mut experts);
             desk.script.wait(self.signal(id, StepEvent::Chosen))?;
         }
         for packet in self.attention(0, layer)? {
-            desk.beside([packet], &mut experts);
+            desk.script.stage([packet]);
         }
-        desk.all_but_one(&mut experts);
         if self.paired() {
             desk.script.wait(self.signal(id, StepEvent::Headed))?;
         }
         let second = self.paired().then_some(near.sums[1]);
         let tiles = if self.codes(&layer.output) {
-            near.small_tiles
+            near.attended_tiles
         } else {
             0
         };
@@ -1221,10 +1233,12 @@ impl StepBench<'_> {
             .stage([folded(near.sums[0], second, heads, own.powers, rows)?]);
         let attended = Fed {
             rows: near.attended,
-            tiles: near.small_tiles,
+            tiles: near.attended_tiles,
         };
-        self.put_out(desk, layer.output, attended, &mut experts)?;
-        Ok(experts)
+        let update = close(near.update, STREAM_WORDS);
+        let output = self.product(desk, &[layer.output], attended, update)?;
+        desk.script.stage(output);
+        Ok(())
     }
 
     /// The planes of the choice where the rows take one, which is the second card's.
@@ -1271,26 +1285,39 @@ impl StepBench<'_> {
         .stages()
     }
 
-    /// The rest of a routed layer on the first card, behind the experts it has run: the reduction of all ten, and the way
-    /// back to the streams' width. Alone, the card runs the shared pair beside them.
-    fn routed(
-        &self,
-        desk: &mut Desk,
-        id: usize,
-        layer: &ExpertLayer,
-        experts: &mut VecDeque<Dispatch>,
-    ) -> io::Result<()> {
-        let near = self.near();
-        let mut shared = [None, None];
-        if self.paired() {
+    /// A dense pair on the first card, and what the next visit adds to its answer.
+    fn dense(&self, desk: &mut Desk, id: usize, pairs: &[ProductPair]) -> io::Result<Beside> {
+        if self.parted() {
             desk.script.post(self.signal(id, StepEvent::Shared))?;
-            desk.finish(experts);
-            desk.script.wait(self.signal(id, StepEvent::Picked))?;
-        } else {
-            desk.finish(experts);
-            shared = self.shared(desk, 0, layer)?;
         }
-        let [up, down] = shared;
+        for packet in self.pair(desk, 0, pairs)? {
+            desk.script.stage(packet);
+        }
+        if !self.parted() {
+            return Ok(Beside::default());
+        }
+        desk.script.wait(self.signal(id, StepEvent::Reduced))?;
+        Ok(Beside {
+            second: Some(self.near().second),
+            third: None,
+        })
+    }
+
+    /// The experts of a layer on the first card's queue for them: the choice, the card's own ones, the reduction of all ten,
+    /// and the way back to the streams' width.
+    fn first_experts(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<()> {
+        let near = self.near();
+        desk.aside.wait(self.signal(id, StepEvent::Scored))?;
+        desk.aside.stage([self.route(id)?]);
+        if self.paired() {
+            desk.aside.post(self.signal(id, StepEvent::Routed))?;
+        }
+        for packet in self.experts(id, 0, layer)? {
+            desk.aside.stage([packet]);
+        }
+        if self.paired() {
+            desk.aside.wait(self.signal(id, StepEvent::Picked))?;
+        }
         let reduction = StepReduction {
             picks: near.picks,
             places: if self.kind.coded {
@@ -1306,60 +1333,76 @@ impl StepBench<'_> {
         };
         let reduced = Fed {
             rows: near.reduced,
-            tiles: near.small_tiles,
+            tiles: near.reduced_tiles,
         };
         let tiles = if self.codes(&layer.widen) {
             reduced.tiles
         } else {
             0
         };
-        desk.script
-            .stage([reduction.packet(tiles)?].into_iter().chain(up));
+        desk.aside.stage([reduction.packet(tiles)?]);
         let to = close(near.wide, STREAM_WORDS);
         let widened = self.product(desk, &[layer.widen], reduced, to)?;
-        desk.script.stage(widened.into_iter().chain(down));
+        desk.aside.stage(widened);
+        desk.aside.post(self.signal(id, StepEvent::Widened))
+    }
+
+    /// The shared pair of a routed layer, of which the first card has its part in a coded step or alone. The answer is what the
+    /// next visit adds to it.
+    fn routed(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<Beside> {
+        let near = self.near();
+        if self.paired() {
+            desk.script.post(self.signal(id, StepEvent::Shared))?;
+        }
+        if self.parted() || !self.paired() {
+            for packet in self.pair(desk, 0, &layer.shared)? {
+                desk.script.stage(packet);
+            }
+        }
         if self.paired() {
             desk.script.wait(self.signal(id, StepEvent::Reduced))?;
         }
-        Ok(())
+        desk.script.wait(self.signal(id, StepEvent::Widened))?;
+        Ok(if self.parted() {
+            Beside {
+                second: Some(near.second),
+                third: Some(near.wide),
+            }
+        } else {
+            Beside {
+                second: Some(near.wide),
+                third: None,
+            }
+        })
     }
 
-    fn shared(
-        &self,
-        desk: &mut Desk,
-        rank: usize,
-        layer: &ExpertLayer,
-    ) -> io::Result<[Option<Dispatch>; 2]> {
-        let pair = layer.shared.get(rank);
-        let pair = pair.ok_or_else(|| refused("a card without the shared pair"))?;
-        self.pair(desk, rank, pair, self.near().update)
+    /// Ends a queue that has packets with one that does nothing, since it may not end with a turn: a quad of the card's own
+    /// table, copied onto itself.
+    fn rested(&self, script: &mut Script, rank: usize) -> io::Result<()> {
+        let powers = self.own(rank).powers;
+        script.stage([copied_quads(powers, powers, 1)?]);
+        Ok(())
     }
 
     fn second_card(&self) -> io::Result<WrittenStep> {
         let mut desk = Desk::at(&self.planes[1], self.slot);
-        let own = self.own(1);
         desk.script.stage(self.in_order(1)?);
         for (id, layer) in self.layers.iter().enumerate() {
-            let mut experts = VecDeque::new();
-            let mut latents = None;
-            if let Forward::Routed(layer) = &layer.forward {
-                experts = self.experts(id, 1, layer)?;
-                let words = self.rows() * LATENT_WORDS;
-                latents = Some(copied_quads(own.latent, self.own(0).latent, words / 4)?);
-            }
             match &layer.attention {
                 TokenMixer::Recurrent(layer) => {
-                    let output = layer.output;
                     if let Some(home) = layer.homes.get(1) {
                         desk.script.wait(self.signal(id, StepEvent::Read))?;
-                        desk.script.stage(self.sourced()?);
-                        let stage = self.heads(&mut desk, 1, home)?;
+                        self.received(&mut desk)?;
+                        let stage = self.heads(&mut desk, id, 1, home)?;
                         desk.script.stage(stage);
-                        desk.script.stage([self.mixing(1, home)?]);
-                        desk.script.wait(self.signal(id, StepEvent::Routed))?;
-                        let [delta, normed] = self.stepping(1, home, output)?;
-                        self.fetched(&mut desk, [delta], latents.take(), &mut experts);
-                        desk.beside([normed], &mut experts);
+                        desk.script.stage(self.mixed(1, home)?);
+                        for packet in self.stepping(1, home)? {
+                            desk.script.stage([packet]);
+                        }
+                        if self.parted() {
+                            let own = self.parted_output(&mut desk, 1, layer)?;
+                            desk.script.stage(own);
+                        }
                         desk.script.post(self.signal(id, StepEvent::Headed))?;
                     }
                 }
@@ -1369,20 +1412,20 @@ impl StepBench<'_> {
                     desk.script.post(self.signal(id, StepEvent::Headed))?;
                 }
             }
-            if let Forward::Routed(layer) = &layer.forward {
-                if latents.is_some() {
-                    desk.script.wait(self.signal(id, StepEvent::Routed))?;
-                    self.fetched(&mut desk, [], latents, &mut experts);
+            let pairs = match &layer.forward {
+                Forward::Routed(layer) => {
+                    self.second_experts(&mut desk, id, layer)?;
+                    &layer.shared
                 }
-                desk.finish(&mut experts);
-                desk.script.post(self.signal(id, StepEvent::Picked))?;
-                desk.script.wait(self.signal(id, StepEvent::Shared))?;
-                desk.script.stage(self.sourced()?);
-                for packet in self.shared(&mut desk, 1, layer)? {
-                    desk.script.stage(packet);
-                }
-                desk.script.post(self.signal(id, StepEvent::Reduced))?;
+                Forward::Dense(pairs) if self.parted() => pairs,
+                _ => continue,
+            };
+            desk.script.wait(self.signal(id, StepEvent::Shared))?;
+            desk.script.stage(self.sourced()?);
+            for packet in self.pair(&mut desk, 1, pairs)? {
+                desk.script.stage(packet);
             }
+            desk.script.post(self.signal(id, StepEvent::Reduced))?;
         }
         if self.readout.len() > 1 {
             desk.script
@@ -1393,28 +1436,28 @@ impl StepBench<'_> {
             desk.script
                 .post(self.signal(NANO.layers, StepEvent::Headed))?;
         }
-        // A quad of its own table, copied onto itself: a card may not end with a turn.
-        desk.script
-            .stage([copied_quads(own.powers, own.powers, 1)?]);
+        self.rested(&mut desk.script, 1)?;
+        self.rested(&mut desk.aside, 1)?;
         desk.written()
     }
 
-    /// A stage with the copy of the experts' rows beside it. The experts of a coded step are gathered beside that copy too.
-    /// Those of an exact one read it.
-    fn fetched<const N: usize>(
-        &self,
-        desk: &mut Desk,
-        stage: [Dispatch; N],
-        latents: Option<Dispatch>,
-        experts: &mut VecDeque<Dispatch>,
-    ) {
+    /// The experts of a layer on the second card's queue for them. Those of a coded step are gathered beside the copy of their
+    /// rows. Those of an exact one read it.
+    fn second_experts(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<()> {
+        desk.aside.wait(self.signal(id, StepEvent::Routed))?;
+        let words = self.rows() * LATENT_WORDS;
+        let latents = copied_quads(self.own(1).latent, self.own(0).latent, words / 4)?;
+        let mut experts = self.experts(id, 1, layer)?;
         let gather = if self.kind.coded {
             experts.pop_front()
         } else {
             None
         };
-        desk.script
-            .stage(stage.into_iter().chain(latents).chain(gather));
+        desk.aside.stage([latents].into_iter().chain(gather));
+        for packet in experts {
+            desk.aside.stage([packet]);
+        }
+        desk.aside.post(self.signal(id, StepEvent::Picked))
     }
 
     /// The second card's part of a sparse layer: the positions' codes, the choice for both cards, and its own positions.
@@ -1454,4 +1497,4 @@ impl StepBench<'_> {
     }
 }
 
-const _: () = assert!(DECAYS * HEAD_WORDS == DELTA_WORDS && 3 * DECAYS <= BETA_WORDS);
+const _: () = assert!(DECAYS * HEAD_WORDS == DELTA_WORDS);

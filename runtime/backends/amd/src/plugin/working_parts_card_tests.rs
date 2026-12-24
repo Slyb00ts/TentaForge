@@ -120,7 +120,6 @@ fn parts_are_the_allocations(pair: bool) {
             u64::from(IDS),
             WINDOW,
             &precision,
-            card.profile().cwsr_size,
             card.memory_totals().device_total,
             Some((2, None)),
         )
@@ -405,7 +404,6 @@ fn start_parts_are_the_fall(pair: bool) {
                 u64::from(IDS),
                 WINDOW,
                 &precision,
-                card.profile().cwsr_size,
                 card.memory_totals().device_total,
                 Some((2, None)),
             )

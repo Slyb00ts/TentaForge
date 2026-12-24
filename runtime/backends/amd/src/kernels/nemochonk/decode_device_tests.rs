@@ -376,6 +376,61 @@ fn a_seat_over_mixed_types_has_the_bits_it_gets_alone() {
     seats_do_not_see_each_other(FILE);
 }
 
+/// Rounds in which so many rows choose their positions and the others see all of theirs, the long ones spread over the round
+/// or behind the others: every row and every seat has the bits it gets alone.
+fn long_and_short_rows_share_a_round(file: &str) {
+    let mut target = coded(file, MOST_STEP_ROWS, 3072);
+    for (long, count) in [(1, 8), (3, 8), (7, 8), (1, 32), (20, 32)] {
+        // The states of 32 seats take minutes to read, and the second step's rows follow from them.
+        let few = count == 8;
+        for spread in [true, false].into_iter().take(1 + usize::from(few)) {
+            let lengths = (0..count).map(|row| {
+                let far = if spread {
+                    row * long % count < long
+                } else {
+                    row >= count - long
+                };
+                if far { 2048 + 31 * row } else { 40 + 61 * row }
+            });
+            let lengths = lengths.collect::<Vec<_>>();
+            assert_eq!(lengths.iter().filter(|&&n| n >= 2048).count(), long);
+            let mut told = |together: usize| {
+                for (seat, &length) in lengths.iter().enumerate() {
+                    target.reset(seat).unwrap();
+                    let ids = own(seat, length);
+                    target.prompt_block(seat, &ids, false).unwrap();
+                }
+                let mut all = Vec::new();
+                for step in 0..2 {
+                    let rows = (0..count).map(|seat| (seat, (900 + 53 * seat + step) as u32));
+                    for rows in rows.collect::<Vec<_>>().chunks(together) {
+                        let rows = target.decode(rows).unwrap();
+                        all.extend(rows.iter().map(|row| digest(row.as_ref().unwrap())));
+                    }
+                }
+                let state = (0..count).filter(|_| few);
+                let state = state.map(|seat| target.state_digests(seat).unwrap());
+                (all, state.collect::<Vec<_>>())
+            };
+            let alone = told(1);
+            assert_eq!(alone, told(count), "{long} of {count}, spread {spread}");
+            println!("{long} long rows of {count}, spread {spread}: the bits of each alone");
+        }
+    }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_row_beside_longer_ones_has_the_bits_it_gets_alone() {
+    long_and_short_rows_share_a_round(UNIT_FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
+fn a_row_of_mixed_types_beside_longer_ones_has_the_bits_it_gets_alone() {
+    long_and_short_rows_share_a_round(FILE);
+}
+
 /// A seat whose state holds a value that is no number ends alone, on either card. A step that is refused moves no seat.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
@@ -440,6 +495,85 @@ fn a_seat_with_no_number_ends_alone() {
         .map(|row| digest(row.as_ref().unwrap()))
         .collect::<Vec<_>>();
     assert_eq!(again, known, "behind the ended seats");
+}
+
+/// Queues that are taken off the cards while their waves run, as other processes' turns do, go on with the same bits. The
+/// waves lie in host memory in between.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn queues_that_take_turns_keep_their_bits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut target = coded(UNIT_FILE, 4, 4096);
+    let told = |target: &mut NemochonkTarget| {
+        let mut all = Vec::new();
+        for seat in 0..4 {
+            target.reset(seat).unwrap();
+            let ids = own(seat, 2500 + 300 * seat);
+            target.prompt_block(seat, &ids, false).unwrap();
+        }
+        for step in 0..48 {
+            let rows =
+                std::array::from_fn::<_, 4, _>(|seat| (seat, (700 + 31 * seat + step) as u32));
+            let rows = target.decode(&rows).unwrap();
+            all.extend(rows.iter().map(|row| digest(row.as_ref().unwrap())));
+        }
+        let state = (0..4).map(|seat| target.state_digests(seat).unwrap());
+        (all, state.collect::<Vec<_>>())
+    };
+    let known = told(&mut target);
+    let turns = target
+        .queues_for_a_test()
+        .map(|queue| queue.turns_for_a_test().unwrap());
+    let turns = turns.collect::<Vec<_>>();
+    let ended = AtomicBool::new(false);
+    let taken = std::thread::scope(|scope| {
+        let taker = scope.spawn(|| {
+            let mut taken = 0;
+            while !ended.load(Ordering::Relaxed) {
+                // Each queue is the first one taken in turn: the others run dry behind a queue that stands.
+                for at in 0..turns.len() {
+                    turns[(taken + at) % turns.len()].take().expect("a turn");
+                }
+                taken += 1;
+                std::thread::sleep(std::time::Duration::from_micros(1500));
+            }
+            taken
+        });
+        let shared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| told(&mut target)));
+        ended.store(true, Ordering::Relaxed);
+        let taken = taker.join().expect("the taker");
+        assert!(
+            shared.expect("the work between the turns") == known,
+            "bits of {taken} turns"
+        );
+        taken
+    });
+    let saved = target.saved_waves().unwrap();
+    println!("{taken} turns of every queue, waves saved: {saved:?}");
+    assert!(taken > 20 && saved.iter().all(|&saved| saved));
+}
+
+/// A queue whose wait fails ends the whole model: the other queues of both cards run dry instead of standing behind it, and
+/// no word goes to any of them again. A first card's second queue, then a second card's first one.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_queue_that_stops_ends_the_model() {
+    for stopped in [1, 2] {
+        let mut target = coded(UNIT_FILE, 2, 4096);
+        target.prompt_block(0, &own(0, 700), false).unwrap();
+        assert!(target.decode(&[(0, 700)]).unwrap()[0].is_some());
+        let queue = target.queues_for_a_test().nth(stopped);
+        queue.unwrap().read_next_signal_live_for_a_test();
+        let error = target.decode(&[(0, 701)]).unwrap_err();
+        println!("queue {stopped}: {error}");
+        assert!(target.failed());
+        let mut queues = target.queues_for_a_test();
+        assert!(queues.all(|queue| queue.ran_dry_for_a_test().unwrap()));
+        drop(queues);
+        assert!(target.decode(&[(0, 702)]).is_err());
+        assert!(target.prompt_block(1, &own(1, 700), false).is_err());
+        assert!(target.reset(0).is_err());
+    }
 }
 
 /// The time of a step by its rows, which starts when the last one's answer is there. A diagnostic, not a benchmark: no

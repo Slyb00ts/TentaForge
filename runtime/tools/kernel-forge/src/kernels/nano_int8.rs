@@ -656,6 +656,9 @@ impl BlockWalk {
         }
         out.line(&format!("s_lshr_b32 s40, s15, {}", turn.ilog2()));
         out.comment("what is ahead of the last turn is the row's start again, read and not used");
+        out.comment("s44 the bytes of the columns walked, which are fewer than a stored row's where they are some of them");
+        out.line(&format!("s_lshr_b32 s44, s15, {}", stored.ilog2()));
+        out.line(&format!("s_mul_i32 s44, s44, {bytes}"));
         let advance = |out: &mut Source, registers: &[u32], bytes: usize, row: &str| {
             out.line(&format!("s_sub_u32 s42, {bytes}, {row}"));
             out.line("s_cmp_eq_u32 s40, 1");
@@ -668,7 +671,7 @@ impl BlockWalk {
         let weights = turn / stored * bytes;
         let step = step_bytes(self.wide);
         out.line(&format!("s_mul_i32 s43, s15, {step}"));
-        advance(out, own, weights, "s16");
+        advance(out, own, weights, "s44");
         let found = self.queue.clone();
         out.label(&format!(".Lturn{tiles}"));
         // vcc says whether the record has more than two token tiles, and scc whether it has more than one
@@ -702,7 +705,7 @@ impl BlockWalk {
             }
         }
         out.line("s_sub_u32 s40, s40, 1");
-        advance(out, own, weights, "s16");
+        advance(out, own, weights, "s44");
         out.line("s_cmp_eq_u32 s40, 0");
         out.line(&format!("s_cbranch_scc0 .Lturn{tiles}"));
         assert!(
@@ -715,7 +718,7 @@ impl BlockWalk {
 /// **A product.** Arguments: `0x00` weights, `0x08` token tiles, `0x10` output, `0x18` records, `0x20` the count of the
 /// inner index, `0x24` `2^32` over it rounded up, `0x28` one where the inner index is the record and zero where it is
 /// the group of rows, `0x2c` blocks a matrix row (a multiple of four, or of eight for a type of 256 columns), `0x30`
-/// bytes a matrix row, `0x34` bytes from a token's row to the next one's (an activated product: bytes of a token tile of
+/// bytes from a stored row to the next one, which may be more than those blocks take, `0x34` bytes from a token's row to the next one's (an activated product: bytes of a token tile of
 /// its output), `0x38` the table of an indexed type ([`super::nano_int8_codes::NANO_INT8_TABLE_BYTES`]). A record of 32 bytes: the weights' distance, the
 /// output's distance (both 64 bits), the first token tile, the live token rows, two zeros. A record without live rows
 /// does nothing.

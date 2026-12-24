@@ -420,25 +420,27 @@ impl NativeModule {
             return Err(EmitterError::ArtifactInvalid);
         }
         validate_program_header(&self.image)?;
+        let wavefront_size32 = spec.wavefront_size32();
+        let mut expected_program = Vec::new();
+        for instruction in spec.program {
+            Emitter.encode(instruction, &mut expected_program)?;
+        }
         let expected_descriptor = kernel_descriptor(
             spec.kernarg_bytes,
             (CODE_OFFSET - DESCRIPTOR_OFFSET) as i64,
             spec.compute_pgm_rsrc1,
-            spec.wavefront_size32(),
+            expected_program.len(),
+            wavefront_size32,
         );
         if self.image[DESCRIPTOR_OFFSET..DESCRIPTOR_OFFSET + 64] != expected_descriptor.to_bytes() {
             return Err(EmitterError::DescriptorInvalid);
         }
-        if spec.wavefront_size32() {
+        if wavefront_size32 {
             expected_descriptor.validate_gfx1201(DESCRIPTOR_OFFSET as u64)
         } else {
             expected_descriptor.validate_gfx1201_wave64(DESCRIPTOR_OFFSET as u64)
         }
         .map_err(|_| EmitterError::DescriptorInvalid)?;
-        let mut expected_program = Vec::new();
-        for instruction in spec.program {
-            Emitter.encode(instruction, &mut expected_program)?;
-        }
         if self.image[CODE_OFFSET..CODE_OFFSET + expected_program.len()] != expected_program {
             return Err(EmitterError::ArtifactInvalid);
         }
@@ -3543,18 +3545,19 @@ fn build(emitter: Emitter, spec: ModuleSpec) -> Result<NativeModule, EmitterErro
     write_elf_header(&mut image);
     write_program_header(&mut image);
 
-    let descriptor = kernel_descriptor(
-        spec.kernarg_bytes,
-        0,
-        spec.compute_pgm_rsrc1,
-        spec.wavefront_size32(),
-    );
-    image[DESCRIPTOR_OFFSET..DESCRIPTOR_OFFSET + 64].copy_from_slice(&descriptor.to_bytes());
-
     let mut code = Vec::with_capacity(CODE_BYTES);
     for instruction in spec.program.iter().copied() {
         emitter.encode(instruction, &mut code)?;
     }
+    let descriptor = kernel_descriptor(
+        spec.kernarg_bytes,
+        0,
+        spec.compute_pgm_rsrc1,
+        code.len(),
+        spec.wavefront_size32(),
+    );
+    image[DESCRIPTOR_OFFSET..DESCRIPTOR_OFFSET + 64].copy_from_slice(&descriptor.to_bytes());
+
     if code.len() > CODE_BYTES {
         return Err(EmitterError::ProgramTooLong {
             bytes: code.len(),
@@ -10065,19 +10068,29 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
     }
 }
 
+/// The third resource word of a program of so many bytes: how much of its code a card has at hand before a wave starts, in
+/// steps of 128 bytes. A wave that has to fetch its code line by line stands still for longer than it computes where a pass
+/// has few waves. The eight bits hold nearly a whole module.
+fn compute_pgm_rsrc3(code_bytes: usize) -> u32 {
+    let steps = code_bytes.div_ceil(128).min(0xff);
+    (steps as u32) << 4
+}
+
 fn kernel_descriptor(
     kernarg_bytes: u16,
     entry_offset: i64,
     compute_pgm_rsrc1: u32,
+    code_bytes: usize,
     wavefront_size32: bool,
 ) -> KernelDescriptor {
+    let compute_pgm_rsrc3 = compute_pgm_rsrc3(code_bytes);
     if wavefront_size32 {
         KernelDescriptor::gfx1201(
             u32::from(kernarg_bytes),
             entry_offset,
             compute_pgm_rsrc1,
             0x0000_0084,
-            0,
+            compute_pgm_rsrc3,
         )
     } else {
         KernelDescriptor::gfx1201_wave64(
@@ -10085,7 +10098,7 @@ fn kernel_descriptor(
             entry_offset,
             compute_pgm_rsrc1,
             0x0000_0084,
-            0,
+            compute_pgm_rsrc3,
         )
     }
 }

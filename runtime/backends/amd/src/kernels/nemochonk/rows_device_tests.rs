@@ -15,7 +15,7 @@ use super::plan::{
 use super::plan_tests::Noise;
 use super::price::TAPS;
 use super::rows::{
-    Change, ExpertJoin, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, ReadTiles,
+    Change, ExpertJoin, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, ReadCopies,
     VISIT_WORDS, Visit, folded, stream_bytes,
 };
 use super::sparse::HEADS;
@@ -67,7 +67,7 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
     for (rows, stepped) in [(1, true), (32, true), (1, false), (37, false), (64, false)] {
         let packet = |visit: &Visit| {
             if stepped {
-                visit.stepped(ReadTiles::default())
+                visit.stepped(ReadCopies::default(), 0)
             } else {
                 visit.packet()
             }
@@ -585,6 +585,7 @@ fn rates_of_the_rows() {
             weights: weights.va(),
             map: 0,
             storage: TileStorage::of(0).unwrap(),
+            skipped: 0,
         };
         let mut sheet = Sheet::at(table.va());
         let line = |first: u64, stride: usize| Lines { first, stride };

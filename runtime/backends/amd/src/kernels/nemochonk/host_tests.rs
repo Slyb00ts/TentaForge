@@ -784,7 +784,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     assert!(coded.cards.iter().all(|card| card.units > 0));
     // Several seats at once take steps that read codes, and room for the rows of all in the scratch and beside it.
     let crowd = Price::of(&release, &arena, &seat(true), 2).unwrap();
-    let crowd = crowd.with_codes().unwrap();
+    let crowd = crowd.with_codes(&release).unwrap();
     assert!(crowd.coded() && !crowd.units() && !coded.coded());
     for (crowd, exact) in crowd.cards.iter().zip(&exact.cards) {
         assert!(crowd.step > exact.step && crowd.scratch > exact.scratch);

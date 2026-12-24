@@ -2980,7 +2980,7 @@ pub(crate) mod tests {
         let (owner, scripted) = (owner(), ScriptedNativeCalls::default());
         // Everything is built before anything is dropped, because every allocation drains what was
         // parked before it. The two sets of queue buffers are live until they are used below:
-        // each is 1 + 2 pages of host memory and 3 + 4 pages of the card.
+        // each is 1 + 2 + 4 pages of host memory and 3 pages of the card.
         let _live = buffer(&owner, &scripted, 4 * PAGE, MemoryKind::DeviceData);
         let parked = buffer(&owner, &scripted, PAGE, MemoryKind::HostData);
         scripted.alloc([Entered::Failed { errno: ENOMEM }]);
@@ -3000,8 +3000,8 @@ pub(crate) mod tests {
         drop(kernel);
 
         let expected = RetentionReport {
-            live_on_the_card: 4 * PAGE + 2 * 7 * PAGE,
-            live_in_host_memory: 2 * 3 * PAGE,
+            live_on_the_card: 4 * PAGE + 2 * 3 * PAGE,
+            live_in_host_memory: 2 * 7 * PAGE,
             parked_on_the_card: 0,
             parked_in_host_memory: PAGE,
             parked_units: 1,
@@ -3052,7 +3052,7 @@ pub(crate) mod tests {
             }
         );
 
-        // A failed create quarantines the second four: 3 pages of host memory, 7 of the card.
+        // A failed create quarantines the second four: 7 pages of host memory, 3 of the card.
         owner
             .register_queue()
             .created(Entered::Failed { errno: EBUSY }, second_buffers)
@@ -3060,10 +3060,10 @@ pub(crate) mod tests {
         assert_eq!(
             owner.report(),
             RetentionReport {
-                live_on_the_card: frozen.live_on_the_card - 7 * PAGE,
-                live_in_host_memory: frozen.live_in_host_memory - 3 * PAGE,
-                quarantined_on_the_card: frozen.quarantined_on_the_card + 7 * PAGE,
-                quarantined_in_host_memory: frozen.quarantined_in_host_memory + 3 * PAGE,
+                live_on_the_card: frozen.live_on_the_card - 3 * PAGE,
+                live_in_host_memory: frozen.live_in_host_memory - 7 * PAGE,
+                quarantined_on_the_card: frozen.quarantined_on_the_card + 3 * PAGE,
+                quarantined_in_host_memory: frozen.quarantined_in_host_memory + 7 * PAGE,
                 quarantined_units: 5,
                 queue_create_failures: 1,
                 unrung_destroy_failures: 0,

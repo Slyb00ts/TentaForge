@@ -17,11 +17,12 @@
 //! reads another row. **A step that breaks off** has moved its seats by different layers, so the caller fences the target.
 
 use super::decode::{
-    BANKS, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes, WrittenStep, constants,
+    BANKS, QUEUES, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes, WrittenStep,
+    constants,
 };
 use super::plan::{ProductMatrix, copied_quads, past};
 use super::price::mapped_bytes;
-use super::script::{Joint, Room, Script, Shelf, Signals, submitted};
+use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, submitted};
 use super::seats::SeatRoom;
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::MOST_STEP_ROWS;
@@ -42,8 +43,8 @@ use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParams
 use tenta_tensor_parallel::partition::slice_positions;
 
 /// A bound on the host memory of the scripts, for each card. The load refuses a step that takes more than its part.
-pub(super) const PLAN_BYTES: u64 = SCRIPTS as u64 * SCRIPT_BYTES;
-const SCRIPT_BYTES: u64 = 1 << 20;
+pub(super) const PLAN_BYTES: u64 = (SCRIPTS * QUEUES) as u64 * SCRIPT_BYTES;
+const SCRIPT_BYTES: u64 = 1 << 19;
 
 /// Where the token of a row comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +166,10 @@ pub(super) struct StepRoom {
 }
 
 impl StepRoom {
+    /// Whether the steps may read codes.
+    pub(super) const fn coded(&self) -> bool {
+        self.coded
+    }
     /// Allocates what [`round_bytes`] names beside the scratch of the cards.
     pub(super) fn open(
         pair: &[PairCard],
@@ -263,6 +268,7 @@ const fn another(bank: usize) -> usize {
 /// The scripts of one kind of step, and when they last ran.
 struct Kept {
     kind: StepForm,
+    /// Those of a card behind each other, one a queue.
     scripts: Vec<Script>,
     used: u64,
 }
@@ -273,7 +279,7 @@ struct Flight {
     /// The place of its scripts.
     slot: usize,
     asks: Vec<StepAsk>,
-    /// One a card, until the cards were waited for.
+    /// One a script, until the cards were waited for.
     tickets: Vec<SubmittedPlan>,
     outcome: io::Result<()>,
     began: Instant,
@@ -361,12 +367,16 @@ impl Rounds {
             kind,
         }
         .scripts()?;
-        let mut scripts = Vec::with_capacity(written.len());
-        for (rank, WrittenStep { script, records }) in written.into_iter().enumerate() {
+        let mut scripts = Vec::with_capacity(written.len() * QUEUES);
+        for (rank, written) in written.into_iter().enumerate() {
+            let WrittenStep {
+                scripts: queued,
+                records,
+            } = written;
             for (address, bytes) in records {
                 self.room.write(rank, address, &bytes)?;
             }
-            scripts.push(script);
+            scripts.extend(queued);
         }
         self.kept[slot] = Some(Kept {
             kind,
@@ -431,8 +441,11 @@ impl Rounds {
         }
         let began = Instant::now();
         let mut tickets = Vec::with_capacity(scripts.len());
-        let outcome = { cards.iter_mut().zip(scripts.iter()) }.try_for_each(|(card, script)| {
-            tickets.push(submitted(card, &script.whole(), Some(bank))?);
+        let queues = cards
+            .iter_mut()
+            .flat_map(|card| [&mut card.runner, &mut card.aside]);
+        let outcome = queues.zip(scripts.iter()).try_for_each(|(queue, script)| {
+            tickets.push(submitted(queue, &script.whole(), Some(bank))?);
             Ok(())
         });
         self.last = bank;
@@ -459,8 +472,9 @@ impl Rounds {
     /// Whether the oldest rounds, `count` of them, have all left the cards.
     pub(super) fn done(&self, cards: &[PairCard], count: usize) -> io::Result<bool> {
         for flight in self.flights.iter().take(count) {
-            for (card, ticket) in cards.iter().zip(&flight.tickets) {
-                if !card.plan_done(ticket, Some(flight.bank))? {
+            let queues = cards.iter().flat_map(|card| [&card.runner, &card.aside]);
+            for (queue, ticket) in queues.zip(&flight.tickets) {
+                if !ran(queue, ticket, Some(flight.bank))? {
                     return Ok(false);
                 }
             }
@@ -504,13 +518,19 @@ impl Rounds {
         let tickets = std::mem::take(&mut flight.tickets);
         let slot = flight.slot;
         let mut outcome = std::mem::replace(&mut flight.outcome, Ok(()));
-        for (rank, ticket) in tickets.iter().enumerate().rev() {
+        for (at, ticket) in tickets.iter().enumerate().rev() {
             let scripts = self.kept[slot].as_ref().map(|kept| kept.scripts.as_slice());
-            let plan = scripts.and_then(|scripts| scripts.get(rank));
+            let plan = scripts.and_then(|scripts| scripts.get(at));
             let plan = plan.map_or(&[][..], |script| &script.plan);
-            let waited = cards[rank].finish_plan(ticket, plan, Some(bank));
+            let card = &mut cards[at / QUEUES];
+            let queue = if at.is_multiple_of(QUEUES) {
+                &mut card.runner
+            } else {
+                &mut card.aside
+            };
+            let waited = finished(queue, ticket, plan, Some(bank));
             if waited.is_err() {
-                // The other card may wait for this one.
+                // The other queues may wait for this one.
                 outcome = outcome.and(self.release(bank));
             }
             outcome = outcome.and(waited);

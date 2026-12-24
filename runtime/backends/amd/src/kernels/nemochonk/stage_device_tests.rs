@@ -136,6 +136,7 @@ fn count(
                 columns: COLUMNS,
                 weights,
                 map: 0,
+                skipped: 0,
                 storage: storage(code)?,
             })
         };

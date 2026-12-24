@@ -1160,7 +1160,6 @@ pub(crate) fn gemma4_working_set(
     metadata: &ResidentMetadata,
     seats: usize,
     window: usize,
-    cwsr_size: u32,
     fp8_prompt: bool,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let block = metadata
@@ -1233,13 +1232,10 @@ pub(crate) fn gemma4_working_set(
         &metadata.shape,
         constants,
         (seats, window),
-        (
-            cwsr_size,
-            Gemma4Waves::of(
-                &metadata.shape,
-                1,
-                muse::resident_block(metadata, block).is_some(),
-            ),
+        Gemma4Waves::of(
+            &metadata.shape,
+            1,
+            muse::resident_block(metadata, block).is_some(),
         ),
         &fp8,
         (
@@ -1375,7 +1371,7 @@ pub(crate) fn gemma4_working_set_of(
     shape: &ModelShape,
     constants: u64,
     (seats, window): (usize, usize),
-    (cwsr_size, waves): (u32, Gemma4Waves),
+    waves: Gemma4Waves,
     fp8_prompt: &[usize],
     (spread, (table_block, mirror_tiles)): (u64, (usize, usize)),
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
@@ -1386,12 +1382,11 @@ pub(crate) fn gemma4_working_set_of(
     let lanes = gemma4_lanes(&rows).lanes().len();
     let allocated = |bytes: u64| bytes.max(4).next_multiple_of(4096);
     let mut runner = WhisperRunner::<Gemma4Kernel>::card_bytes().to_vec();
-    runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
+    runner.push(crate::queue::EOP_BYTES);
     // **the dense engine's own runner** the program is a part of (its code, argument arena and queues, as the Bielik
     // program's road prices it): the pool's moves and the transfer images dispatch on it
     use crate::kernels::qwen::DispatchRunner;
     runner.extend(DispatchRunner::device_allocations(
-        cwsr_size,
         DispatchRunner::kernarg_kind(),
     ));
     let wave_rows = waves.permanent;
@@ -8998,7 +8993,7 @@ mod wave_tests {
                     &shape,
                     4096,
                     (1, 65536),
-                    (0, waves),
+                    waves,
                     &[],
                     (4096, (16, 1)),
                 )

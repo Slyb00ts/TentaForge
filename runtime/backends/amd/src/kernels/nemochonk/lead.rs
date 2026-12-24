@@ -1,7 +1,7 @@
 // =============================================================================
 // File: lead.rs
 // Description: The buffers of the prompt blocks that stay on a pair of cards, and the host's part of a block while both cards run it.
-// Example: units.begin(&mut cards, &team, bound, &seats, &runs, (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, &mut seats, left)? {} let hidden = units.ended()?;
+// Example: units.begin(&mut cards, &team, bound, &seats, &runs, (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, &mut seats, (left, true))? {} let hidden = units.ended()?;
 // =============================================================================
 
 //! The host submits a card's block once and then follows the cards through the layers: it reads what each says is there by
@@ -23,7 +23,7 @@ use super::host::{self, Team};
 use super::matrix::CodeWidth;
 use super::plan::{DECAYS, HeadPlanes};
 use super::rows::POWERS;
-use super::script::{Joint, Room, Script, Signals, submitted};
+use super::script::{Joint, Room, Script, Signals, finished, submitted};
 use super::seats::SeatRoom;
 use super::sparse::{LIST_BYTES, NANO_CHOSEN_POSITIONS};
 use super::tables::CardTables;
@@ -144,6 +144,12 @@ impl Walk {
     fn rows(&self) -> usize {
         self.runs.iter().map(|run| run.rows).sum()
     }
+    fn load(&self) -> Load {
+        let rows = self.rows();
+        let seen = self.places().map(|(_, place)| place + 1).sum::<usize>();
+        let seen = seen / rows.max(1);
+        Load { rows, seen }
+    }
     /// The run of each row, and the row's position.
     fn places(&self) -> impl Iterator<Item = (usize, usize)> {
         let runs = self.runs.iter().enumerate();
@@ -151,50 +157,87 @@ impl Walk {
     }
 }
 
-/// How long each layer took last, by the rows of its block, and how long a part took to the middle of its first layer.
-#[derive(Default)]
-struct Clock([ClassTimes; Clock::CLASSES]);
+/// What the time of a layer follows from: the rows of a block, and how many positions one of them sees on average.
+#[derive(Clone, Copy)]
+struct Load {
+    rows: usize,
+    seen: usize,
+}
+
+/// How long each layer took, by the load of its block, and what a call takes in front of the layers and behind them. What the
+/// rows say moves a layer's time by a tenth, so a slower time counts at once and a faster one by a quarter.
+struct Clock {
+    classes: Vec<ClassTimes>,
+    /// What came behind the last layer of the last call that answered rows.
+    answer: Duration,
+}
 
 /// The times of a class of blocks. Zero is one that is not known.
+#[derive(Clone)]
 struct ClassTimes {
+    /// How long a part took to the middle of its first layer.
     lead: Duration,
     layers: [Duration; NANO.layers],
 }
 
-impl Default for ClassTimes {
+impl Default for Clock {
     fn default() -> Self {
-        Self {
+        let unknown = ClassTimes {
             lead: Duration::ZERO,
             layers: [Duration::ZERO; NANO.layers],
+        };
+        Self {
+            classes: vec![unknown; Self::SIZES * Self::DEPTHS],
+            answer: Duration::ZERO,
         }
     }
 }
 
 impl Clock {
-    const CLASSES: usize = 8;
+    /// The classes of rows, and of the positions these see. Past the last depth a row reads a choice of its positions.
+    const SIZES: usize = 8;
+    const DEPTHS: usize = 9;
     /// What a layer takes that has not run yet: more than any does.
     const UNKNOWN: Duration = Duration::from_millis(15);
     /// What the host does behind a call before the next round, which the call leaves free.
     const SPARE: Duration = Duration::from_millis(2);
-    /// The rows of a class are close enough to each other for one figure.
-    const fn class(rows: usize) -> usize {
-        (rows * Self::CLASSES).div_ceil(UNIT_ROWS) - 1
+    /// The loads of a class are close enough to each other for one figure.
+    fn class(load: Load) -> (usize, usize) {
+        let size = (load.rows * Self::SIZES).div_ceil(UNIT_ROWS) - 1;
+        let depth = load.seen * (Self::DEPTHS - 1) / NANO_CHOSEN_POSITIONS;
+        (size, depth.min(Self::DEPTHS - 1))
     }
-    /// The layers from `layer` on that a block of `rows` runs in the time that is left, one at the least.
-    fn reach(&self, rows: usize, layer: usize, left: Option<Duration>) -> usize {
+    /// The figure of a load, or where it is not known the one of the next depth that is, deeper ones first, and then of the
+    /// next size: fewer rows take no longer. A borrowed figure counts a sixteenth more, for other words and a shallower depth.
+    fn known(&self, load: Load, time: impl Fn(&ClassTimes) -> Duration) -> Option<Duration> {
+        let (size, depth) = Self::class(load);
+        let sizes = self.classes.chunks(Self::DEPTHS).skip(size);
+        let mut near = sizes.flat_map(|depths| {
+            let (shallower, deeper) = depths.split_at(depth);
+            deeper.iter().chain(shallower.iter().rev())
+        });
+        let own = near.next().map(&time).filter(|took| !took.is_zero());
+        own.or_else(|| {
+            let mut near = near.map(time);
+            near.find(|took| !took.is_zero())
+                .map(|took| took + took / 16)
+        })
+    }
+    /// The layers from `layer` on that a block runs in the time that is left, one at the least. `answers` says that the rows
+    /// of the call follow its last layer.
+    fn reach(&self, load: Load, layer: usize, left: Option<Duration>, answers: bool) -> usize {
         let Some(left) = left else {
             return NANO.layers;
         };
-        // Fewer rows take no longer, so an unknown class has the figure of the next one that is known.
-        let known = |time: fn(&ClassTimes, usize) -> Duration, at: usize| {
-            let mut classes = self.0[Self::class(rows)..].iter();
-            classes.find_map(|class| Some(time(class, at)).filter(|took| !took.is_zero()))
-        };
-        let lead = known(|class, _| class.lead, 0).unwrap_or_default();
+        let lead = self.known(load, |class| class.lead).unwrap_or_default();
         let mut left = left.saturating_sub(lead + Self::SPARE);
         let mut end = layer;
         while end < NANO.layers {
-            let took = known(|class, layer| class.layers[layer], end).unwrap_or(Self::UNKNOWN);
+            let took = self.known(load, |class| class.layers[end]);
+            let mut took = took.unwrap_or(Self::UNKNOWN);
+            if answers && end + 1 == NANO.layers {
+                took += self.answer;
+            }
             left = match left.checked_sub(took) {
                 Some(left) => left,
                 None => break,
@@ -203,21 +246,25 @@ impl Clock {
         }
         end.max(layer + 1)
     }
+    fn timed(known: &mut Duration, took: Duration) {
+        *known = took.max(known.saturating_sub(known.saturating_sub(took) / 4));
+    }
     /// Notes when a part began, when each of its layers from `first` on came to its middle, and when the last one ended.
     fn note(
         &mut self,
-        rows: usize,
+        load: Load,
         first: usize,
         [began, ended]: [Instant; 2],
         middles: &[Instant],
     ) {
-        let class = &mut self.0[Self::class(rows)];
+        let (size, depth) = Self::class(load);
+        let class = &mut self.classes[size * Self::DEPTHS + depth];
         if let Some(middle) = middles.first() {
-            class.lead = middle.duration_since(began);
+            Self::timed(&mut class.lead, middle.duration_since(began));
         }
         let ends = middles.iter().skip(1).chain([&ended]);
         for (layer, (from, to)) in middles.iter().zip(ends).enumerate() {
-            class.layers[first + layer] = to.duration_since(*from);
+            Self::timed(&mut class.layers[first + layer], to.duration_since(*from));
         }
     }
 }
@@ -392,8 +439,9 @@ impl Units {
         Ok(())
     }
 
-    /// Runs the next layers of the block under way: as many as end within `left`, one at the least, or all of them. The
-    /// answer is whether the last one has run. The cards are idle before and behind it.
+    /// Runs the next layers of the block under way: as many as end within `left`, one at the least, or all of them.
+    /// `answers` says that the rows of the call follow this block and have to end in that time too. The answer is whether the
+    /// last layer has run. The cards are idle before and behind it.
     ///
     /// # Errors
     ///
@@ -404,7 +452,7 @@ impl Units {
         team: &Team,
         (layers, _): BoundLayers<'_>,
         seats: &mut SeatRoom,
-        left: Option<Duration>,
+        (left, answers): (Option<Duration>, bool),
     ) -> io::Result<bool> {
         let began = Instant::now();
         let walk = self.walk.take();
@@ -414,8 +462,8 @@ impl Units {
         if cards.len() != PAIR_CARDS {
             return Err(refused("a block on no pair"));
         }
-        let rows = walk.rows();
-        let part = walk.layer..self.clock.reach(rows, walk.layer, left);
+        let load = walk.load();
+        let part = walk.layer..self.clock.reach(load, walk.layer, left, answers);
         let parts = [
             scripts[0].part(part.clone())?,
             scripts[1].part(part.clone())?,
@@ -423,7 +471,7 @@ impl Units {
         let mut tickets = Vec::with_capacity(PAIR_CARDS);
         let mut middles = Vec::with_capacity(part.len());
         let mut outcome = cards.iter_mut().zip(&parts).try_for_each(|(card, part)| {
-            tickets.push(submitted(card, part, None)?);
+            tickets.push(submitted(&mut card.runner, part, None)?);
             Ok(())
         });
         if outcome.is_ok() {
@@ -448,7 +496,7 @@ impl Units {
             self.lower_all(&BlockEvent::ALL)?;
         }
         for (rank, ticket) in tickets.iter().enumerate().rev() {
-            let waited = cards[rank].finish_plan(ticket, parts[rank].plan, None);
+            let waited = finished(&mut cards[rank].runner, ticket, parts[rank].plan, None);
             if waited.is_err() {
                 self.lower_all(&BlockEvent::ALL)?;
             }
@@ -457,7 +505,7 @@ impl Units {
         self.scripts = Some((kind, scripts));
         outcome?;
         let took = [began, Instant::now()];
-        self.clock.note(rows, part.start, took, &middles);
+        self.clock.note(load, part.start, took, &middles);
         walk.layer = part.end;
         self.walk = Some(walk);
         Ok(part.end == layers.len())
@@ -484,6 +532,11 @@ impl Units {
             (!dead).then(row).transpose()
         });
         rows.collect()
+    }
+
+    /// Notes how long the rows of a call took behind its last layer.
+    pub(super) fn answered(&mut self, took: Duration) {
+        Clock::timed(&mut self.clock.answer, took);
     }
 
     /// Drops the block under way. The records its programs stepped are worth nothing.
@@ -673,22 +726,63 @@ mod tests {
     #[test]
     fn a_part_ends_where_its_time_does() {
         let ms = Duration::from_millis;
+        let of = |rows, seen| Load { rows, seen };
+        let whole = of(UNIT_ROWS, 1024);
         let mut clock = Clock::default();
-        assert_eq!(clock.reach(UNIT_ROWS, 0, None), NANO.layers);
-        assert_eq!(clock.reach(UNIT_ROWS, 0, Some(ms(47))), 3);
+        assert_eq!(clock.reach(whole, 0, None, true), NANO.layers);
+        assert_eq!(clock.reach(whole, 0, Some(ms(47)), false), 3);
         // Every layer of 2,048 rows takes 5 ms, and the first of a part has its middle after 3.
         let began = Instant::now();
         let middles = (0..NANO.layers as u64).map(|layer| began + ms(3 + 5 * layer));
         let middles = middles.collect::<Vec<_>>();
         let ended = began + ms(3 + 5 * NANO.layers as u64);
-        clock.note(UNIT_ROWS, 0, [began, ended], &middles);
-        assert_eq!(clock.reach(UNIT_ROWS, 0, Some(ms(100))), 19);
-        assert_eq!(clock.reach(UNIT_ROWS, 0, Some(ms(99))), 18);
-        assert_eq!(clock.reach(UNIT_ROWS, 7, Some(ms(0))), 8);
-        assert_eq!(clock.reach(UNIT_ROWS, 38, Some(ms(100))), NANO.layers);
+        clock.note(whole, 0, [began, ended], &middles);
+        assert_eq!(clock.reach(whole, 0, Some(ms(100)), false), 19);
+        assert_eq!(clock.reach(whole, 0, Some(ms(99)), false), 18);
+        assert_eq!(clock.reach(whole, 7, Some(ms(0)), false), 8);
+        let last = NANO.layers - 1;
+        assert_eq!(clock.reach(whole, 38, Some(ms(100)), false), NANO.layers);
+        // The rows of a call have to end in its time too, and a part that has only the last layer left runs it.
+        clock.answer = ms(4);
+        let left = ms(3 + 2 + 5 * 2 + 4);
+        assert_eq!(clock.reach(whole, last - 1, Some(left), true), NANO.layers);
+        assert_eq!(clock.reach(whole, last - 1, Some(left - ms(1)), true), last);
+        assert_eq!(
+            clock.reach(whole, last - 1, Some(left - ms(4)), false),
+            NANO.layers
+        );
+        assert_eq!(clock.reach(whole, last, Some(ms(0)), true), NANO.layers);
         // Fewer rows have the figures of the next class that is known, until they have their own.
-        assert_eq!(clock.reach(1, 0, Some(ms(100))), 19);
-        clock.note(1, 4, [began, began + ms(2)], &[began + ms(1)]);
-        assert_eq!(clock.reach(1, 4, Some(ms(9))), 6);
+        assert_eq!(clock.reach(of(1, 1), 0, Some(ms(100)), false), 17);
+        clock.note(of(1, 1), 4, [began, began + ms(2)], &[began + ms(1)]);
+        assert_eq!(clock.reach(of(1, 1), 4, Some(ms(10)), false), 6);
+    }
+
+    /// The parts of a prompt keep their own figures, so the next prompt's first part is not foretold by this one's last.
+    #[test]
+    fn a_depth_keeps_its_own_time() {
+        let ms = Duration::from_millis;
+        let began = Instant::now();
+        let mut clock = Clock::default();
+        let at = |part: usize| Load {
+            rows: 1024,
+            seen: 256 * part + 128,
+        };
+        let known = |clock: &Clock, part| clock.known(at(part), |class| class.layers[0]);
+        for (part, took) in [(1, 16), (3, 32)] {
+            clock.note(at(part), 0, [began, began + ms(took)], &[began]);
+        }
+        assert_eq!(
+            [0, 1, 2, 3, 6].map(|part| known(&clock, part)),
+            [17, 16, 34, 32, 34].map(|took| Some(ms(took)))
+        );
+        // A slower time counts at once, a faster one by a quarter.
+        for (took, stands) in [(18, 18), (10, 16), (16, 16)] {
+            clock.note(at(1), 0, [began, began + ms(took)], &[began]);
+            assert_eq!(known(&clock, 1), Some(ms(stands)));
+        }
+        // Behind the positions a row reads whole there is one class.
+        let far = [NANO_CHOSEN_POSITIONS, 200_000].map(|seen| Clock::class(Load { rows: 1, seen }));
+        assert_eq!(far, [(0, Clock::DEPTHS - 1); 2]);
     }
 }

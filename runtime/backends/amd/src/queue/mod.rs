@@ -28,21 +28,14 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 const RING_BYTES: u64 = 8 * 1024 * 1024;
-const EOP_BYTES: u64 = 4096;
+/// **A queue's one buffer in the card's own memory**, the end-of-pipe buffer. The ring, the descriptor, the signal and the
+/// context-save area are host memory the card reads over the bus.
+///
+/// One figure the queue is created from and a working-set prediction reads (ADR-0039).
+pub(crate) const EOP_BYTES: u64 = 4096;
 const SIGNAL_BYTES: u64 = 64;
 const CWSR_DEBUG_BYTES: u64 = 64 * 1024;
 const DOORBELL_WINDOW_BYTES: usize = 0x2000;
-
-/// **A queue's two buffers in the card's own memory, in the order [`NativeQueue::create`] allocates
-/// them**: the end-of-pipe buffer and the context-save area, for a card whose topology reports
-/// `cwsr_size`. The ring, the descriptor and the signal are host memory the card reads over the bus.
-///
-/// One function the queue is created from and a working-set prediction reads (ADR-0039), so the
-/// figure a host is told before any load and the allocation the engine makes are one number.
-#[must_use]
-pub(crate) const fn device_buffer_bytes(cwsr_size: u32) -> [u64; 2] {
-    [EOP_BYTES, cwsr_size as u64 + CWSR_DEBUG_BYTES]
-}
 
 const QUEUE_TYPE_OFFSET: usize = 0;
 const FEATURES_OFFSET: usize = 4;
@@ -522,8 +515,8 @@ impl NativeQueue {
         let mut descriptor = MemoryBuffer::allocate(context, 4096, MemoryKind::QueueControl)
             .map_err(|error| contextual("queue descriptor allocation", error))?;
         initialize_descriptor(context, &ring, &mut descriptor)?;
-        let [eop_bytes, cwsr_bytes] = device_buffer_bytes(context.profile().cwsr_size);
-        let eop = MemoryBuffer::allocate(context, eop_bytes, MemoryKind::QueueEop)
+        let cwsr_bytes = u64::from(context.profile().cwsr_size) + CWSR_DEBUG_BYTES;
+        let eop = MemoryBuffer::allocate(context, EOP_BYTES, MemoryKind::QueueEop)
             .map_err(|error| contextual("EOP allocation", error))?;
         let cwsr = MemoryBuffer::allocate(context, cwsr_bytes, MemoryKind::ContextSave)
             .map_err(|error| contextual("CWSR allocation", error))?;
@@ -613,17 +606,28 @@ impl NativeQueue {
         })
     }
 
+    /// What takes this queue off its card and puts it back, for a test ([`turns_for_a_test`]).
+    #[cfg(test)]
+    pub(crate) fn turns_for_a_test(&self) -> io::Result<turns_for_a_test::Turns> {
+        turns_for_a_test::Turns::of(self)
+    }
+
+    /// Where the firmware saves this queue's waves, and the bytes there. The host has no mapping of it.
+    #[cfg(test)]
+    pub(crate) fn saves_for_a_test(&self) -> (u64, usize) {
+        (self._cwsr.va(), self.context.profile().cwsr_size as usize)
+    }
+
     /// The id `CREATE_QUEUE` returned, for H5's printed id witness. No assertion depends on it.
     #[cfg(test)]
     pub(crate) const fn queue_id(&self) -> u32 {
         self.queue_id
     }
 
-    /// **Names what the queue's card areas (its EOP and context-save areas) are held as on the
-    /// card's ledger** (ADR-0069 step 2a); its ring and descriptor are host memory.
+    /// **Names what the queue's end-of-pipe buffer is held as on the card's ledger** (ADR-0069 step 2a); the rest of the
+    /// queue is host memory.
     pub(crate) fn hold_as(&mut self, holding: crate::memory::ChargedAs) {
         self._eop.hold_as(holding);
-        self._cwsr.hold_as(holding);
     }
 
     pub fn create_signal(&self) -> io::Result<CompletionSignal> {
@@ -732,6 +736,12 @@ impl NativeQueue {
     #[cfg(test)]
     pub(crate) fn read_next_signal_live_for_a_test(&self) {
         self.next_signal_live.set(true);
+    }
+
+    /// Whether the card has taken every packet of this queue.
+    #[cfg(test)]
+    pub(crate) fn ran_dry_for_a_test(&self) -> io::Result<bool> {
+        Ok(self.read_index()? >= self.write_index)
     }
 
     /// [`Self::wait_completion`], counting the wake slices a card check asks for.
@@ -1942,6 +1952,40 @@ mod tests {
         assert!(RING_BYTES >= u64::from(uapi::KFD_MIN_QUEUE_RING_SIZE));
         assert_eq!(RING_BYTES / 64, 131_072);
         assert_eq!(CWSR_DEBUG_BYTES, 65_536);
+    }
+}
+
+/// **A queue's turns**, as the driver takes them when the queues of several processes share the card: `UPDATE_QUEUE` takes a
+/// queue off the card, saving the waves that run, and puts it back.
+#[cfg(test)]
+pub(crate) mod turns_for_a_test {
+    use super::{NativeQueue, RING_BYTES};
+    use crate::uapi::{self, KfdIoctlUpdateQueueArgs};
+    use std::fs::File;
+    use std::io;
+
+    pub(crate) struct Turns {
+        kfd: File,
+        queue: KfdIoctlUpdateQueueArgs,
+    }
+
+    impl Turns {
+        pub(super) fn of(queue: &NativeQueue) -> io::Result<Self> {
+            Ok(Self {
+                kfd: queue.context.kfd().try_clone()?,
+                queue: KfdIoctlUpdateQueueArgs {
+                    ring_base_address: queue.ring.va(),
+                    queue_id: queue.queue_id,
+                    ring_size: RING_BYTES as u32,
+                    queue_percentage: 100,
+                    queue_priority: 7,
+                },
+            })
+        }
+
+        pub(crate) fn take(&self) -> io::Result<()> {
+            uapi::update_queue(&self.kfd, self.queue)
+        }
     }
 }
 

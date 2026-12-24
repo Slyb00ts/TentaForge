@@ -440,7 +440,7 @@ fn token_tiles_hold_the_definition() {
 }
 
 /// Every result has the bits of its matrix row and its token row alone, whatever tile and wave it is in, as FP32 rows
-/// and as activated token tiles.
+/// and as activated token tiles, over whole stored rows and over some of their columns.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn products_hold_the_definition() {
@@ -450,30 +450,37 @@ fn products_hold_the_definition() {
     for (width, code) in WIDTHS.iter().flat_map(|&w| types.map(|code| (w, code))) {
         let tile_bytes = |columns| width.tile_bytes(columns);
         let map = lane_table_on(&mut runner, code);
-        for (height, columns, counts) in [
-            (32, 256, [1, 16, 17]),
-            (64, 768, [33, 5, 64]),
-            (96, 3072, [70, 48, 3]),
+        // the rows, the columns the products take, and those the file stores
+        for (height, part, whole, counts) in [
+            (32, 0..256, 256, [1, 16, 17]),
+            (64, 0..768, 768, [33, 5, 64]),
+            (96, 0..3072, 3072, [70, 48, 3]),
+            (64, 768..1536, 1536, [1, 33, 17]),
+            (32, 0..2048, 4096, [32, 1, 5]),
             // half a turn of the types of 256 columns
-            (
-                64,
-                if storage(code).elements == 256 {
-                    512
-                } else {
-                    128
-                },
-                [9, 2, 30],
-            ),
+            match storage(code).elements {
+                256 => (64, 0..512, 512, [9, 2, 30]),
+                _ => (64, 0..128, 128, [9, 2, 30]),
+            },
         ] {
+            let columns = part.len();
             let shape = ProductMatrix {
                 rank: 0,
                 rows: height,
-                columns,
+                columns: whole,
                 weights: 0,
                 map: map.as_ref().map_or(0, MemoryBuffer::va),
                 storage: storage(code),
+                skipped: 0,
             };
             let bytes = height * shape.stride();
+            // A matrix of whole rows may have half a turn, which `of_columns` refuses.
+            let taken = |matrix: ProductMatrix| match columns == whole {
+                true => matrix,
+                false => matrix.of_columns(part.clone()).unwrap(),
+            };
+            let place = |column: usize| column / shape.storage.elements * shape.storage.bytes;
+            let taken_bytes = place(part.start)..place(part.end);
             // each matrix ends its own buffer's data: a read past a row's end would find another matrix
             let made = made_matrix(&mut noise, code, counts.len() * bytes);
             let mut weights = runner.allocate_device(made.len() as u64).unwrap();
@@ -512,10 +519,10 @@ fn products_hold_the_definition() {
                         Leaves::Activated => slot / TILE_ROWS * tile_bytes(height),
                     };
                     list.push(ProductPart {
-                        matrix: ProductMatrix {
+                        matrix: taken(ProductMatrix {
                             weights: weights.va() + (index * bytes) as u64,
                             ..shape
-                        },
+                        }),
                         tile: slot / TILE_ROWS,
                         rows,
                         output: out.va() + place as u64,
@@ -549,10 +556,8 @@ fn products_hold_the_definition() {
                 for (index, &rows) in counts.iter().enumerate() {
                     let of = (0..height)
                         .map(|row| {
-                            stored(
-                                &made[index * bytes + row * shape.stride()..][..shape.stride()],
-                                code,
-                            )
+                            let row = &made[index * bytes + row * shape.stride()..];
+                            stored(&row[taken_bytes.clone()], code)
                         })
                         .collect::<Vec<_>>();
                     let sums = (slot..slot + rows)
@@ -564,7 +569,7 @@ fn products_hold_the_definition() {
                         .collect::<Vec<_>>();
                     let place = |token: usize, row: usize| {
                         format!(
-                            "{width:?}, type {code}, {height} by {columns}, {leaves:?}, matrix {index}, token {token}, row {row}"
+                            "{width:?}, type {code}, {height} by {part:?} of {whole}, {leaves:?}, matrix {index}, token {token}, row {row}"
                         )
                     };
                     match leaves {
@@ -594,7 +599,7 @@ fn products_hold_the_definition() {
                 }
             }
             println!(
-                "{width:?}, type {code}, {height} rows by {columns} columns, {counts:?} token rows: exact"
+                "{width:?}, type {code}, {height} rows by columns {part:?} of {whole}, {counts:?} token rows: exact"
             );
         }
     }
@@ -624,6 +629,7 @@ fn activations(runner: &mut DispatchRunner, sums: &[f32]) -> Vec<f32> {
             weights: weights.va(),
             map: 0,
             storage: storage(0),
+            skipped: 0,
         },
         input: one.va(),
         output: out.va(),
@@ -687,6 +693,7 @@ fn product_rates() {
             weights: 0,
             map: map.as_ref().map_or(0, MemoryBuffer::va),
             storage: storage(code),
+            skipped: 0,
         };
         let bytes = height * shape.stride();
         let mut weights = runner.allocate_device((matrices * bytes) as u64).unwrap();

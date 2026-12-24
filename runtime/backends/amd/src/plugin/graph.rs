@@ -32,8 +32,8 @@
 //! - *Device memory, in this backend's graph class* (packet §8 rule 1): the weights span, the
 //!   per-load geometry buffer ([`program_geometry_bytes`], page-rounded) and one buffer a seat —
 //!   its fused arena, its device copy of the request inputs and those copies' argument page — and,
-//!   **once a card and security context**, one graph executor: its AQL queue (EOP and context-save
-//!   areas) and the code buffer of the graph programs ([`GRAPH_CODE_BYTES`], decision S6-4), shared
+//!   **once a card and security context**, one graph executor: its AQL queue's EOP buffer
+//!   and the code buffer of the graph programs ([`GRAPH_CODE_BYTES`], decision S6-4), shared
 //!   by every graph load of that card, envelope and incarnation (the ADR-0039 amendment of
 //!   2026-11-02, [`crate::plugin::graph_queue`]). Each is charged at the card's 2 MiB granule, as KFD
 //!   charges it, to the card's graph account (no cap of its own since the ADR-0047 amendment of
@@ -5055,13 +5055,10 @@ fn device_parts(plan: &CardPlan, span: u64) -> Option<(u64, u64, u64)> {
 }
 
 /// **The device bytes of a card's graph executor**, each allocation at the card's granule: the
-/// code buffer and the queue's EOP and context-save areas (the card reports `cwsr_size`). Charged
-/// once a card, by the load that finds the card without a live executor.
-fn executor_bytes(cwsr_size: u32) -> Option<u64> {
-    let [eop, cwsr] = crate::queue::device_buffer_bytes(cwsr_size);
-    granule(GRAPH_CODE_BYTES)?
-        .checked_add(granule(eop)?)?
-        .checked_add(granule(cwsr)?)
+/// code buffer and the queue's EOP buffer. Charged once a card, by the load that finds the card
+/// without a live executor.
+fn executor_bytes() -> Option<u64> {
+    granule(GRAPH_CODE_BYTES)?.checked_add(granule(crate::queue::EOP_BYTES)?)
 }
 
 /// **The answered `arena_bytes_per_seat`**: one seat's granule-charged arena plus its share of the
@@ -5072,21 +5069,15 @@ fn answered_arena(per_load: u64, arena: u64, seats: u32) -> Option<u64> {
 }
 
 /// [`answered_arena`] for a plan whose seat buffer is `seat` bytes and whose geometry is `geometry`
-/// bytes, the card reporting `cwsr_size`; `pays_executor` for the load that finds the card without
-/// a graph executor.
+/// bytes; `pays_executor` for the load that finds the card without a graph executor.
 #[cfg(test)]
 pub(crate) fn answered_arena_for_a_test(
     seat: u64,
     geometry: u64,
-    cwsr_size: u32,
     seats: u32,
     pays_executor: bool,
 ) -> Option<u64> {
-    let executor = if pays_executor {
-        executor_bytes(cwsr_size)?
-    } else {
-        0
-    };
+    let executor = if pays_executor { executor_bytes()? } else { 0 };
     let per_load = granule(page(geometry)?)?.checked_add(executor)?;
     answered_arena(per_load, granule(seat)?, seats)
 }
@@ -5189,7 +5180,7 @@ pub(crate) fn begin(
         .map_err(|refusal| CardGraphError::backend(&refusal))?;
     let never = CardGraphError::Unsupported("the graph class can never hold this load");
     let (span_charge, per_load, arena_charge) = device_parts(&plan, span).ok_or(never.clone())?;
-    let executor_charge = executor_bytes(card.profile().cwsr_size).ok_or(never.clone())?;
+    let executor_charge = executor_bytes().ok_or(never.clone())?;
     // **The executor is charged once a card and security context** (the ADR-0039 amendment of
     // 2026-11-02, review finding A): by this load when its key has no live one, and by nobody when
     // it joins one. Another context's loads on this card run on, and are charged for, their own.
@@ -7064,15 +7055,10 @@ pub(crate) fn claimed_step_labels(
 }
 
 /// **What one claimed load's run state is made of** (a diagnostic of the TF-P02-082 performance
-/// slice), each figure as `begin` charges it, at the card's granule: `(code, geometry, EOP, context
-/// save, one seat's buffer, the seat's fused arena as planned, the seat's buffer as planned)`.
+/// slice), each figure as `begin` charges it, at the card's granule: `(code, geometry, EOP, one seat's
+/// buffer, the seat's fused arena as planned, the seat's buffer as planned)`.
 #[cfg(test)]
-pub(crate) fn run_state_parts_for_a_test(
-    backend: &mut AmdBackend,
-    claim: &CardClaim,
-) -> Option<[u64; 7]> {
-    let cwsr_size = backend.graph_context().ok()?.profile().cwsr_size;
-    let [eop, cwsr] = crate::queue::device_buffer_bytes(cwsr_size);
+pub(crate) fn run_state_parts_for_a_test(claim: &CardClaim) -> Option<[u64; 6]> {
     let plan = &claim.plan;
     let geometry = if plan.geometry_bytes == 0 {
         0
@@ -7082,8 +7068,7 @@ pub(crate) fn run_state_parts_for_a_test(
     Some([
         granule(GRAPH_CODE_BYTES)?,
         geometry,
-        granule(eop)?,
-        granule(cwsr)?,
+        granule(crate::queue::EOP_BYTES)?,
         granule(plan.seat_device_bytes)?,
         plan.arena,
         plan.seat_device_bytes,
@@ -7149,11 +7134,11 @@ pub(crate) fn sealed_seats_for_a_test(backend: &AmdBackend, slot: u32) -> Vec<Se
         .collect()
 }
 
-/// **The graph-class bytes of one executor on the backend's card** (code buffer, EOP and
-/// context-save areas, granule-charged): what the load that creates an executor pays.
+/// **The graph-class bytes of one executor on the backend's card** (code and EOP
+/// buffers, granule-charged): what the load that creates an executor pays.
 #[cfg(test)]
-pub(crate) fn executor_charge_for_a_test(backend: &mut AmdBackend) -> Option<u64> {
-    executor_bytes(backend.graph_context().ok()?.profile().cwsr_size)
+pub(crate) fn executor_charge_for_a_test() -> Option<u64> {
+    executor_bytes()
 }
 
 /// **Begins a load of `head_bytes` beside seat `seat`'s load** (same device, security envelope and

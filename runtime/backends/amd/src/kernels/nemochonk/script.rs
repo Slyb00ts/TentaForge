@@ -13,10 +13,9 @@ use super::plan::{HIDDEN_WORDS, HeadPlanes};
 use super::refused;
 use super::rows::READ_BEHIND;
 use super::sparse::Choice;
-use super::target::PairCard;
 use crate::kernels::group::{SIGNAL_KIND_USER, SIGNAL_STRIDE};
 use crate::kernels::program::Dispatch;
-use crate::kernels::qwen::SubmittedPlan;
+use crate::kernels::qwen::{DispatchRunner, SubmittedPlan};
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use std::io;
@@ -222,27 +221,64 @@ impl Script {
 }
 
 /// Submits packets without waiting for them: behind everything the card was given, or on one of its lanes behind what the other
-/// one still runs. The caller waits with [`PairCard::finish_plan`] for the same lane.
+/// one still runs. The caller waits with [`finished`] for the same lane.
 pub(super) fn submitted(
-    card: &mut PairCard,
+    runner: &mut DispatchRunner,
     part: &ScriptPart<'_>,
     lane: Option<usize>,
 ) -> io::Result<SubmittedPlan> {
     if let Some(gate) = part.gate {
-        card.runner.gate_next(gate);
+        runner.gate_next(gate);
     }
     let turns = part.turns.iter();
     let submitted = turns
         .copied()
-        .try_for_each(|(after, posted, done)| card.runner.turn_to_host_after(after, posted, done))
+        .try_for_each(|(after, posted, done)| runner.turn_to_host_after(after, posted, done))
         .and_then(|()| match lane {
-            Some(lane) => card.runner.submit_chained(part.plan, lane),
-            None => card.runner.submit_deferred(part.plan),
+            Some(lane) => runner.submit_chained(part.plan, lane),
+            None => runner.submit_deferred(part.plan),
         });
     if submitted.is_err() {
-        card.runner.unlink();
+        runner.unlink();
     }
     submitted
+}
+
+/// Waits for a plan, on the lane it was submitted to if it has one. The prompts and the steps share a queue, so this looks for
+/// the end of both by itself first: a prompt does not sleep on an event that a step before it left. The wait behind that still
+/// checks that the plan has retired, handles a fault and drains the queue on every way out, also behind a failed look.
+pub(super) fn finished(
+    runner: &mut DispatchRunner,
+    ticket: &SubmittedPlan,
+    plan: &[Dispatch],
+    lane: Option<usize>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let observed = loop {
+        match ran(runner, ticket, lane) {
+            Ok(true) => break Ok(()),
+            Err(error) => break Err(error),
+            Ok(false) if start.elapsed() >= Duration::from_millis(50) => break Ok(()),
+            Ok(false) => std::hint::spin_loop(),
+        }
+    };
+    let waited = match lane {
+        Some(lane) => runner.wait_chained(ticket, plan, lane).map(|_| ()),
+        None => runner.wait_deferred(ticket, plan).map(|_| ()),
+    };
+    waited.and(observed)
+}
+
+/// Whether a plan has run, without waiting for it.
+pub(super) fn ran(
+    runner: &DispatchRunner,
+    ticket: &SubmittedPlan,
+    lane: Option<usize>,
+) -> io::Result<bool> {
+    match lane {
+        Some(lane) => runner.chained_done(ticket, lane),
+        None => runner.deferred_done(ticket),
+    }
 }
 
 /// A buffer the first card's peer reaches too, where there is one. It is given back only once the peer has let it go.

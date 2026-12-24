@@ -1503,6 +1503,30 @@ pub(crate) enum Entered {
     Failed { errno: i32 },
 }
 
+/// `struct kfd_ioctl_update_queue_args`.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KfdIoctlUpdateQueueArgs {
+    pub(crate) ring_base_address: u64,
+    pub(crate) queue_id: u32,
+    pub(crate) ring_size: u32,
+    pub(crate) queue_percentage: u32,
+    pub(crate) queue_priority: u32,
+}
+
+/// `AMDKFD_IOC_UPDATE_QUEUE`, which only tests send, so it is none of the runtime's fourteen: the driver takes a queue off
+/// its card and puts it back.
+#[cfg(test)]
+pub(crate) fn update_queue(file: &File, mut queue: KfdIoctlUpdateQueueArgs) -> io::Result<()> {
+    let request = ioctl_request(1, 0x07, size_of::<KfdIoctlUpdateQueueArgs>());
+    // The buffer is `repr(C)` and outlives the call, which only reads it.
+    match unsafe { ioctl(file.as_raw_fd(), request, &raw mut queue) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// **One entry, never retried.** `EINTR` is `Failed` like every other errno.
 ///
 /// Used for the six ioctls whose nonzero return leaves ownership uncertain: `ALLOC_MEMORY_OF_GPU`,

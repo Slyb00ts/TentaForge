@@ -260,8 +260,8 @@ pub(super) struct Piece {
 
 /// The copies of the card `rank`, which steps `heads` of every recurrent layer, in the order they lie there. The
 /// first card reads its matrices in its arena, and packs the taps where it has some of the heads. Another card has
-/// the shared pairs too, and all that its heads read. Where it has `rows` of the blocks on the matrix units, it has every
-/// matrix of the layers but the other card's experts and heads.
+/// the shared pairs too, and all that its heads read. Where it takes its part of the first card's products (`rows`), it has
+/// every matrix of the layers but the other card's experts and heads.
 pub(super) fn pieces(rank: usize, heads: &Range<usize>, rows: bool) -> io::Result<Vec<Piece>> {
     let whole = |(_, rows, _): MatrixShape| std::iter::once(0..rows).collect::<Vec<_>>();
     let mut all = Vec::new();
@@ -392,6 +392,9 @@ pub(super) struct CardPrice {
     pub(super) arena: u64,
     /// The [`Self::pieces`] of the first card's tensors.
     pub(super) copies: u64,
+    /// Whether they are all that a row reads: a block on the matrix units has some of its rows on the second card, and a step
+    /// that reads codes has some of the columns of each product there.
+    pub(super) rows: bool,
     /// The tables of each indexed type.
     pub(super) maps: BTreeMap<u32, u64>,
     pub(super) input: u64,
@@ -434,7 +437,7 @@ pub(super) const READOUT: MatrixShape = ("output.weight", NANO.vocabulary, STREA
 impl CardPrice {
     /// The [`pieces`] of the card `rank`, and its rows of the readout behind them.
     pub(super) fn pieces(&self, rank: usize) -> io::Result<Vec<Piece>> {
-        let mut all = pieces(rank, &self.heads, self.units > 0)?;
+        let mut all = pieces(rank, &self.heads, self.rows)?;
         if !self.readout.is_empty() {
             let (name, rows, columns) = READOUT;
             all.push(Piece {
@@ -553,15 +556,21 @@ impl Price {
             card.units = units.kept;
             card.scratch = card.scratch.max(units.scratch);
         }
+        self.host += host + UNIT_SCRIPT_BYTES;
+        self.with_rows(directory)
+    }
+
+    /// The price with a copy of every matrix that a row reads on the second card.
+    fn with_rows(mut self, directory: &Directory) -> io::Result<Self> {
         for (rank, card) in self.cards.iter_mut().enumerate() {
+            card.rows = true;
             card.copies = copied(directory, &card.pieces(rank)?)?;
         }
-        self.host += host + UNIT_SCRIPT_BYTES;
         Ok(self)
     }
 
     /// The price with steps that read codes, for several seats at once.
-    pub(super) fn with_codes(mut self) -> io::Result<Self> {
+    pub(super) fn with_codes(mut self, directory: &Directory) -> io::Result<Self> {
         let heads = self.paired()?;
         let (_, exact) = round_bytes(&heads, self.positions, false)?;
         let (steps, host) = round_bytes(&heads, self.positions, true)?;
@@ -571,7 +580,7 @@ impl Price {
         }
         self.host += host - exact;
         self.coded = true;
-        Ok(self)
+        self.with_rows(directory)
     }
 
     /// The price with the recurrent heads on as many cards as have room for their part, `most` at the most. A start
@@ -600,7 +609,7 @@ impl Price {
                 price = price.with_units(directory)?;
             }
             if seat.coded {
-                price = price.with_codes()?;
+                price = price.with_codes(directory)?;
             }
             if price.admit(allowance).is_ok() {
                 return price.widened(directory, allowance);
@@ -708,6 +717,7 @@ impl Price {
                 readout: 0..0,
                 arena: weights + QUAD_BYTES as u64,
                 copies,
+                rows: false,
                 maps: maps.clone(),
                 input: INPUT_BYTES as u64,
                 staged: single(RESULT_WORDS),

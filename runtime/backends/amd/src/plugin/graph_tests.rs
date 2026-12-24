@@ -284,37 +284,32 @@ fn a_batch_over_seats_keeps_each_seats_order() {
 /// **The answered arena is the backend's whole per-seat cost** (PM decision (3), the ADR-0045 note
 /// of 2026-10-13): one seat's granule-charged fused arena plus its share of what the begin charged
 /// beside the arenas — the geometry buffer, and the card's graph executor (code buffer, the queue's
-/// EOP and context-save areas) only for the load that finds the card without one (the ADR-0039
+/// EOP buffer) only for the load that finds the card without one (the ADR-0039
 /// amendment of 2026-11-02) — a seat's buffer being its arena, its device copy of the request input
 /// and that copy's argument page, so the host's `seats × answer` covers every device byte the begin
 /// charged. At one seat it is the sum exactly; at two the share is rounded up to the granule.
 #[test]
 fn the_answered_arena_carries_the_per_load_device_bytes() {
     const G: u64 = 2 * 1024 * 1024;
-    // A context-save area of 30 MiB (the R9700 reports its own; this is arithmetic).
-    let cwsr = 30 * 1024 * 1024;
-    let executor = G /* code, 1,069,056 B */ + G /* EOP */ + (30 * G / 2 + G);
+    let executor = G /* code, 1,069,056 B */ + G /* EOP */;
     let geometry = G;
     assert_eq!(GRAPH_CODE_BYTES, 1_069_056);
     // YuNet's seat buffer: the arena, the input copy and one copy's tail page — 21,303,296 bytes,
     // 23,068,672 granule-charged (eleven granules).
     let seat = 16_384_000 + 4_915_200 + 4_096;
     assert_eq!(
-        graph::answered_arena_for_a_test(seat, 4_544, cwsr, 1, true),
+        graph::answered_arena_for_a_test(seat, 4_544, 1, true),
         Some(23_068_672 + geometry + executor)
     );
     assert_eq!(
-        graph::answered_arena_for_a_test(seat, 4_544, cwsr, 2, true),
+        graph::answered_arena_for_a_test(seat, 4_544, 2, true),
         Some(23_068_672 + ((geometry + executor) / 2).div_ceil(G) * G)
     );
     // A load that joins the card's executor answers its geometry and arena only.
     assert_eq!(
-        graph::answered_arena_for_a_test(seat, 4_544, cwsr, 1, false),
+        graph::answered_arena_for_a_test(seat, 4_544, 1, false),
         Some(23_068_672 + geometry)
     );
-    // 36 MiB for this arithmetic's 30 MiB context save (32 MiB with its extra pages, granule-charged);
-    // the R9700's own report charges 34 MiB.
-    assert_eq!(executor, 36 * 1024 * 1024);
 }
 
 /// **The capability row** (packet §7): the `onnx-graph` v1 profile answers fixed code 0 (`f32`)

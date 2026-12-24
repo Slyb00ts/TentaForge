@@ -5,8 +5,8 @@
 // =============================================================================
 
 //! The load writes them once. The prompt blocks ([`super::block`]) and the steps ([`super::decode`]) read the same ones.
-//! In a step the first card has the residual streams, and it computes the exponents of all heads, so the decays of all of
-//! them lie there. In a block each card has some of the rows.
+//! In a step the first card has the residual streams, and each card computes the exponents of its own heads. In a block each
+//! card has some of the rows.
 
 use super::plan::{DECAYS, ProductPair};
 use super::rows::VISIT_WORDS;
@@ -39,13 +39,14 @@ pub(super) const fn table_bytes(rank: usize, cards: usize) -> usize {
     let own = align(NEMOCHONK_EXPERTS / cards * OWN_EXPERT_BYTES);
     let reads = VISITS * (VISIT_BYTES + 2 * align(STREAM_WORDS * 4));
     let rows = 2 * align(STREAM_WORDS * 4) + align(LATENT_WORDS * 4);
+    // Of all heads, for a card that steps them alone.
+    let decays = align(DECAYS * STREAM_WORDS * 4) + 2 * align(DECAYS * 4);
     let first = if rank == 0 {
-        let routed = align(NEMOCHONK_EXPERTS * (4 + PLACE_BYTES));
-        routed + align(DECAYS * STREAM_WORDS * 4) + 2 * cards * align(DECAYS * 4)
+        align(NEMOCHONK_EXPERTS * (4 + PLACE_BYTES))
     } else {
         0
     };
-    reads + NANO.layers * (norm + own + rows + first)
+    reads + NANO.layers * (norm + own + rows + decays + first)
 }
 
 /// A visit's constants and the gains of its reads.
@@ -64,7 +65,7 @@ pub(super) struct LayerTables {
     pub(super) asking: Vec<[u64; 2]>,
     /// The gain and the bias of the norm of an index row, on every card.
     pub(super) stored: Vec<[u64; 2]>,
-    /// The weights, the biases and the decays of the heads of each card that steps some, on the first card.
+    /// The weights, the biases and the decays of the heads of each card that steps some, on that card.
     pub(super) decays: Vec<[u64; 3]>,
     /// How far behind the lowest one the two projections of each own expert lie, on each card of a pair.
     pub(super) experts: Vec<u64>,
@@ -140,7 +141,7 @@ impl CardTables {
 }
 
 fn decays(layer: &RecurrentLayer, put: Put<'_>) -> io::Result<Vec<[u64; 3]>> {
-    let homes = layer.homes.iter().map(|home| {
+    let homes = layer.homes.iter().enumerate().map(|(rank, home)| {
         let Range { start, end } = home.heads;
         let whole = &layer.decays;
         if start >= end || end > DECAYS {
@@ -149,11 +150,11 @@ fn decays(layer: &RecurrentLayer, put: Put<'_>) -> io::Result<Vec<[u64; 3]>> {
         Ok([
             words(
                 put,
-                0,
+                rank,
                 &whole.alpha[start * STREAM_WORDS..end * STREAM_WORDS],
             )?,
-            words(put, 0, &whole.bias[start..end])?,
-            words(put, 0, &whole.decay[start..end])?,
+            words(put, rank, &whole.bias[start..end])?,
+            words(put, rank, &whole.decay[start..end])?,
         ])
     });
     homes.collect()

@@ -522,13 +522,8 @@ fn voxcpm2_engine_holds_what_its_working_set_prices() {
     let host = card.resident().in_host_memory() - host_before;
     let free_after = card.device_memory().expect("a reading").card_free;
     let pool = engine.kv_extent_bytes();
-    let working = crate::kernels::voxcpm2::vox_working_set(
-        &metadata,
-        SEATS,
-        shape.max_length,
-        card.profile().cwsr_size,
-    )
-    .expect("priced");
+    let working = crate::kernels::voxcpm2::vox_working_set(&metadata, SEATS, shape.max_length)
+        .expect("priced");
     let priced = working.bytes + working.device_weight_bytes;
     let fixed = held - pool;
     println!(

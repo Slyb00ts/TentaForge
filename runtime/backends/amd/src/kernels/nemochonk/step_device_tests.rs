@@ -14,7 +14,7 @@ use super::plan::{
 };
 use super::plan_tests::Noise;
 use super::rows::{
-    Change, POWERS, Read, ReadTiles, StepReduction, VISIT_WORDS, Visit, stream_bytes,
+    Change, POWERS, Read, ReadCopies, StepReduction, VISIT_WORDS, Visit, stream_bytes,
 };
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::step::{
@@ -108,6 +108,7 @@ fn embeddings_have_the_bits_of_the_host() {
             weights: 0,
             map: 0,
             storage,
+            skipped: 0,
         };
         let stride = matrix.stride();
         let stored = made_blocks(&mut noise, storage, TOKENS * stride, false);
@@ -580,6 +581,7 @@ fn a_list_has_the_bits_of_its_products() {
                 weights: 0,
                 map: map.as_ref().map_or(0, MemoryBuffer::va),
                 storage,
+                skipped: 0,
             };
             let bytes = rows * one.stride();
             let stored = made_blocks(&mut noise, storage, GATES * bytes, false);
@@ -669,6 +671,22 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
         if let Some(ill) = ill {
             updates[ill][case * 40] = f32::NAN;
         }
+        // What other products left of the update: none, a second row, a third, or both, added in that order.
+        let more = [1, 2].map(|bit| {
+            let asked = (case / 4) & bit != 0;
+            asked.then(|| {
+                { 0..count }
+                    .map(|row| uneven(&mut noise, STREAM_WORDS, case + row + bit))
+                    .collect::<Vec<_>>()
+            })
+        });
+        let more_at = { more.each_ref() }.map(|rows| {
+            rows.as_ref()
+                .map(|rows| row_on_card(&runner, &rows.concat()))
+        });
+        let [second, third] = more_at
+            .each_ref()
+            .map(|rows| rows.as_ref().map(MemoryBuffer::va));
         let laid = old.iter().flat_map(|old| {
             (0..STREAM_WORDS / 16).flat_map(move |turn| {
                 { old.iter() }.flat_map(move |row| row[turn * 16..][..16].iter().copied())
@@ -687,7 +705,7 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
         let visit = Visit {
             streams: streams.va(),
             update: update_at.va(),
-            change: Change::Update { second: None },
+            change: Change::Update { second },
             read: read_at,
             shortcut: Some(shortcut),
             constants: words_at.va(),
@@ -697,11 +715,17 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
         let tile_bytes = count.div_ceil(TILE_ROWS) * CodeWidth::Int16.tile_bytes(STREAM_WORDS);
         let tiles = [(); 3].map(|()| on_card(&runner, &vec![0; tile_bytes]));
         let [one, two, shortcut] = tiles.each_ref().map(MemoryBuffer::va);
-        let to = ReadTiles {
-            read: [one, two],
+        // Every other time the first read goes to a second card too.
+        let twin = row_on_card(&runner, &vec![f32::NAN; count * STREAM_WORDS + 4]);
+        let twice = case / 16 % 2 == 1;
+        let to = ReadCopies {
+            tiles: [one, two],
+            row: if twice { twin.va() } else { 0 },
             shortcut,
         };
-        runner.submit(&[visit.stepped(to).unwrap()]).unwrap();
+        runner
+            .submit(&[visit.stepped(to, third.unwrap_or(0)).unwrap()])
+            .unwrap();
         for (tiles, plane) in tiles.iter().zip([0, 0, 1]) {
             let rows = floats(&read(&mut runner, &reads[plane], count * STREAM_WORDS * 4));
             let tiles = read(&mut runner, tiles, tile_bytes);
@@ -712,7 +736,21 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
                 STREAM_WORDS,
             );
         }
+        let bytes = (count * STREAM_WORDS + 4) * 4;
+        let [first, twin] = [&reads[0], &twin].map(|plane| read(&mut runner, plane, bytes));
+        if twice {
+            assert!(first == twin, "case {case}: the first read's copy");
+        } else {
+            assert!(floats(&twin).iter().all(|value| value.is_nan()), "{case}");
+        }
         let faults = rows_words(&read(&mut runner, &fault, 4 * (count + 1)));
+        for rows in more.iter().flatten() {
+            for (update, more) in updates.iter_mut().zip(rows) {
+                for (sum, more) in update.iter_mut().zip(more) {
+                    *sum += more;
+                }
+            }
+        }
         for (row, (old, update)) in old.iter().zip(&updates).enumerate() {
             assert_eq!(
                 faults[row],

@@ -1104,12 +1104,11 @@ pub(crate) fn tower_weight_bytes(shape: &AmdVisionShape) -> u64 {
 pub(crate) fn tower_working_set(
     shape: &AmdVisionShape,
     max_patches: usize,
-    cwsr_size: u32,
 ) -> Result<tenta_device::plugin::repr::WorkingSetRepr, tenta_pool_runtime::PricedPastSixtyFourBits>
 {
     let sizes = VisionScratchBytes::of(shape, max_patches);
     let mut runner = WhisperRunner::<WhisperKernel>::card_bytes().to_vec();
-    runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
+    runner.push(crate::queue::EOP_BYTES);
     let scratch: Vec<u64> = sizes.device.iter().map(|bytes| allocated(*bytes)).collect();
     let host = sizes
         .host
