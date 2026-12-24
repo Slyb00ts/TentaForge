@@ -842,6 +842,98 @@ fn the_rows_do_not_depend_on_the_threads_and_the_fused_levels_agree() {
     host::reset();
 }
 
+/// **A window stopped at its blocks' ends leaves the bits of a whole one** (ABI 91), over the word: every call but the last
+/// answers the ordinary `BUSY` with the whole sentence and leaves the seat without a row; a window of another seat between
+/// two segments, and a seat given back, make the first begin again; and the rows are bit for bit those of one call.
+///
+/// **Mutation caught:** a segment that begins a block too late or runs one twice, a residual stream taken from the other
+/// seat's window, a stop that leaves its rows in the pool, a seat given back whose window goes on.
+#[test]
+fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
+    let _lock = host::plugin_lock();
+    host::reset();
+    let path = std::env::temp_dir().join(format!(
+        "tenta-cpu-vision-{}-stops.gguf",
+        std::process::id()
+    ));
+    write_tiny_mmproj(&path);
+    let artifact = tenta_serving::vision_artifact::vision_artifact_from_path(&path);
+    let _ = std::fs::remove_file(&path);
+    let (artifact, file) = artifact.expect("the tiny artifact");
+    let mut host = Host::open();
+    let tower = host.load(
+        &artifact.manifest,
+        &artifact.load_snapshot().expect("the snapshot"),
+        1024,
+        2,
+        |write| artifact.for_each_chunk(&file, write),
+    );
+    let blocks = tower_model(&tower).shape().blocks;
+    assert!(blocks >= 2, "a tower that can stop");
+    let patch = TINY.4 as usize;
+    let values = (3 * patch * patch) as u32;
+    let (own, other) = (
+        synthetic_patches(32, 32, patch),
+        synthetic_patches(16, 8, patch),
+    );
+    let window = FeatureWindowInput::image(32, 32, values, &own);
+    let beside = FeatureWindowInput::image(16, 8, values, &other);
+    assert_eq!(host.encode(&tower, 0, &window), Ok(256));
+    let whole = seat_rows(&tower, 0);
+    assert_eq!(host.encode(&tower, 1, &beside), Ok(32));
+    let whole_beside = seat_rows(&tower, 1);
+    for slot in [0, 1] {
+        host.adapter
+            .drop_cross(&host.seat(&tower, slot))
+            .expect("the rows given back");
+    }
+
+    // the first segment of a tower that timed a block of its own: the budget of nothing it can hold is one block
+    let least = window.within(1);
+    let seat = host.seat(&tower, 0);
+    let stopped = crate::vision_resident::encode_features(tower.executable, &seat, &least)
+        .expect_err("a segment");
+    assert_eq!(
+        (stopped.status(), stopped.reason.as_str()),
+        (Status::BUSY, tenta_device::plugin::repr::TOWER_PASS_CUT)
+    );
+    assert!(
+        seat_rows(&tower, 0).is_empty(),
+        "a pass that stopped left rows"
+    );
+    // another seat's window takes the working window, whole; then the first is given back and begun again
+    assert_eq!(host.encode(&tower, 1, &beside), Ok(32));
+    assert!(same_bits(&seat_rows(&tower, 1), &whole_beside));
+    let segments = |host: &mut Host| {
+        let mut calls = 1;
+        while let Err(status) = host.encode(&tower, 0, &least) {
+            assert_eq!(status, Status::BUSY);
+            assert!(seat_rows(&tower, 0).is_empty());
+            calls += 1;
+            assert!(calls <= blocks + 1, "the pass does not go on");
+        }
+        calls
+    };
+    let calls = segments(&mut host);
+    assert!(same_bits(&seat_rows(&tower, 0), &whole), "{calls} segments");
+    host.adapter.drop_cross(&seat).expect("the rows given back");
+    let stopped = crate::vision_resident::encode_features(tower.executable, &seat, &least);
+    let given_back = stopped.is_err();
+    host.adapter.drop_cross(&seat).expect("the window given up");
+    let again = segments(&mut host);
+    assert!(same_bits(&seat_rows(&tower, 0), &whole), "{again} segments");
+    println!(
+        "tiny tower of {blocks} blocks: {calls} segments, then {again} (given back: {given_back})"
+    );
+    // a budget no segment passes is one call
+    host.adapter.drop_cross(&seat).expect("the rows given back");
+    assert_eq!(host.encode(&tower, 0, &window.within(u16::MAX)), Ok(256));
+    assert!(same_bits(&seat_rows(&tower, 0), &whole));
+    host.release(&tower);
+    drop(host);
+    host::reset();
+}
+
 /// The range of the pool a seat of the tower holds, read inside the backend.
 fn seat_range(resident: &Resident, slot: usize) -> Option<crate::vision_engine::RowRange> {
     let backend = executor::backend();

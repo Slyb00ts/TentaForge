@@ -307,6 +307,11 @@ fn literal_roads() -> Vec<(&'static str, CpuResidentError)> {
                 "image-rows-past-the-region: 4 rows held and 8 more exceed the 8 a seat holds".to_owned(),
             )),
         ),
+        // a tower stopped at a block's end: the whole sentence the host matches
+        (
+            "busy:vision-stopped",
+            crate::vision_resident::refused(crate::vision_engine::VisionRefusal::Stopped),
+        ),
         // every other `Invalid` of the tower keeps the code its words name (a manifest mismatch at the seal: encoding)
         (
             "invalid:vision-tensor-encoding",
@@ -697,6 +702,7 @@ unsupported:seat-record-past-p	unsupported	memory	"amd-qwen35-hybrid on the CPU:
 unsupported:account-cap	unsupported	memory	"the model's @budget caps its account of the CPU device's one byte budget at 5000 bytes (4096 in whole pages), and it holds 2048 bytes of records from its begin and one seat's record is 4096 bytes, so no request could be served under it; nothing was changed"	"the model's @budget caps its account of the CPU device's one byte budget at 5000 bytes (4096 in whole pages), and it holds 2048 bytes of records from its begin and one seat's record is 4096 bytes, so no request could be served under it; nothing was changed"
 busy:reserve-past-begin	busy	memory	"the encoder's program allocates 4096 bytes past what its begin reserved, and the budget does not hold them: OutOfDeviceMemory"	"the encoder's program allocates 4096 bytes past what its begin reserved, and the budget does not hold them: OutOfDeviceMemory"
 invalid:vision-rows-past-the-region	invalid	other	"image-rows-past-the-region: 4 rows held and 8 more exceed the 8 a seat holds"	"image-rows-past-the-region: 4 rows held and 8 more exceed the 8 a seat holds"
+busy:vision-stopped	busy	other	"a step is in flight: a-tower-pass-cut"	"a step is in flight: a-tower-pass-cut"
 invalid:vision-tensor-encoding	invalid	unsupported-encoding	"`v.patch_embd.weight` is not 4 values of encoding 0 in span 0"	"`v.patch_embd.weight` is not 4 values of encoding 0 in span 0"
 busy:fit-pool-no-block	busy	memory	"CPU full workspace fits no KV block in the memory it is given"	"CPU full workspace fits no KV block in the memory it is given"
 busy:fit-pool-resident	busy	memory	"CPU complete resident exceeds available budget"	"CPU complete resident exceeds available budget"

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: vision_engine.rs
 // Description: The CPU's Qwen3-VL vision tower (ADR-0065, profile kind 10): patch vectors in merge-group order through the patch convolution, the interpolated learned position table, the blocks of full attention with the two-section vision rotary and a GELU MLP, the post LayerNorm and the 2 x 2 merger, into image rows kept as `f32` (the CPU text engines' activation type) in one pool shared by every seat (a seat's region a first-fit range of it, several windows appended), computed in one shared working window.
-// Example: let mut store = model.store(patches)?; let plan = store.plan(model.shape(), &mut seat, &window)?; model.run(store.shared(), plan, &window); store.settle(&mut seat, plan, grid, true);
+// Example: let mut store = model.store(patches)?; let plan = store.plan(model.shape(), &mut seat, &window)?; let written = model.run(store.shared(), slot, plan, &window); store.settle(&mut seat, plan, grid, written);
 // =============================================================================
 
 //! **The graph** is the oracle's (`tenta_vision_tower::VisionTower::forward`, llama.cpp's
@@ -65,10 +65,13 @@
 
 use crate::dense_kernels::{LANES, reduce};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 use tenta_cpu_simd::{Isa, Lease, SimdKernel, WorkerPool};
-use tenta_device::plugin::repr::{FEATURE_WINDOW_FLAG_IMAGE_PATCHES, FeatureWindowInput};
+use tenta_device::plugin::repr::FeatureWindowInput;
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING, VisionMetadata};
+use tenta_schedule::tower_walk::TowerWalk;
 
 #[cfg(target_arch = "aarch64")]
 use tenta_cpu_simd::Neon;
@@ -105,6 +108,9 @@ const PARTICIPANTS: usize = 32;
 pub(crate) enum VisionRefusal {
     Busy(String),
     Invalid(String),
+    /// **The pass stopped at a block's end within the window's cut budget** (ABI 91): the seat as it was, and the same
+    /// window goes on.
+    Stopped,
     /// **An image whose rows the seat's region cannot hold**: the caller's input, `INVALID`, and never a shortage of
     /// room, whatever its sentence says ("exceed"); its record's code is `OTHER` by rule.
     RowsPastTheRegion(String),
@@ -613,6 +619,9 @@ struct Window {
 pub(crate) struct VisionShared {
     pool: RwLock<Vec<f32>>,
     window: Mutex<Window>,
+    /// **The window the working window stopped in at a block's end** (ABI 91), and what a block takes. Moved on only by
+    /// the window's holder; its own lock is never held while a block runs, so a seat given back waits for none.
+    walk: Mutex<TowerWalk>,
     scrub: Mutex<Vec<RowRange>>,
     width: usize,
     patches: usize,
@@ -631,6 +640,15 @@ impl VisionShared {
     /// **The pool's values, read**: held for a text pass's length; a window's copy waits for it.
     pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<f32>> {
         self.pool.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn walk(&self) -> std::sync::MutexGuard<'_, TowerWalk> {
+        self.walk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The window seat `slot` stopped in, if any, given up: its rows are not wanted.
+    pub(crate) fn give_up(&self, slot: u32) {
+        self.walk().give_up(slot);
     }
 
     /// `range`'s values zeroed now when no reader holds the pool, else by the next writer.
@@ -691,6 +709,7 @@ impl VisionStore {
                     work: Working::new(shape, patches)?,
                     staged: zeroed(patches / (MERGE * MERGE) * shape.output)?,
                 }),
+                walk: Mutex::new(TowerWalk::of(shape.blocks)),
                 scrub: Mutex::new(Vec::new()),
                 width: shape.output,
                 patches,
@@ -827,7 +846,7 @@ impl VisionStore {
 
     /// **The window's end, under the backend's lock**: written, the seat stands in its destination
     /// with the rows and the window added and a range it moved out of is given back; not written
-    /// (a refusal or a panic), every range is as it was before the plan.
+    /// (a pass that stopped, or a panic), every range is as it was before the plan.
     pub(crate) fn settle(
         &mut self,
         seat: &mut CpuVisionSeat,
@@ -877,7 +896,7 @@ pub(crate) fn admit_window(
     patches_bound: usize,
     rows: usize,
 ) -> Result<usize, VisionRefusal> {
-    if window.flags != FEATURE_WINDOW_FLAG_IMAGE_PATCHES {
+    if !window.is_image() {
         return Err(invalid(
             "a vision tower takes image windows only (FLAG_IMAGE_PATCHES): a mel window is refused",
         ));
@@ -1026,8 +1045,8 @@ impl VisionModel {
     }
 
     /// **`encode_features`** on a seat of `store` (the plan, the run and the settlement in one call;
-    /// a refusal leaves the seat as it was), leasing at most `participants` participants (the caller
-    /// included) and dispatching at `isa`'s level: the rows are the same bits at every participant
+    /// a refusal leaves the seat as it was, and so does a pass that stopped), leasing at most `participants` participants
+    /// (the caller included) and dispatching at `isa`'s level: the rows are the same bits at every participant
     /// count. Answers the rows added.
     #[cfg(test)]
     pub(crate) fn encode_with(
@@ -1040,44 +1059,62 @@ impl VisionModel {
     ) -> Result<usize, VisionRefusal> {
         let plan = store.plan(&self.shape, seat, window)?;
         let shared = Arc::clone(store.shared());
-        self.run_with(&shared, plan, window, participants, isa);
-        store.settle(seat, plan, (window.grid_width, window.grid_height), true);
-        Ok(plan.added)
+        let written = self.run_with(&shared, 0, plan, window, participants, isa);
+        store.settle(seat, plan, (window.grid_width, window.grid_height), written);
+        written.then_some(plan.added).ok_or(VisionRefusal::Stopped)
     }
 
     /// **Runs one planned window** (without the backend's lock): the tower in the one working
     /// window (a second window waits for it), then, under the pool's write side, ranges given back
     /// meanwhile zeroed, the held rows moved when the plan moves them, and the staged rows copied
-    /// into the destination after them.
+    /// into the destination after them. **A window with a cut budget** (ABI 91) may stop at a block's end: it answers
+    /// `false` with nothing in the pool, and the same window of the same seat (`slot`) goes on from there.
     pub(crate) fn run(
         &self,
         shared: &VisionShared,
+        slot: u32,
         plan: WindowPlan,
         window: &FeatureWindowInput<'_>,
-    ) {
-        self.run_with(shared, plan, window, PARTICIPANTS, self.isa);
+    ) -> bool {
+        self.run_with(shared, slot, plan, window, PARTICIPANTS, self.isa)
     }
 
     fn run_with(
         &self,
         shared: &VisionShared,
+        slot: u32,
         plan: WindowPlan,
         window: &FeatureWindowInput<'_>,
         participants: usize,
         isa: Isa,
-    ) {
+    ) -> bool {
         let width = self.shape.output;
         let mut held = shared.window.lock().unwrap_or_else(PoisonError::into_inner);
         let Window { work, staged } = &mut *held;
         let staged = &mut staged[..plan.added * width];
-        self.forward(
-            Run { isa, participants },
+        let grid = [
             usize::from(window.grid_width),
             usize::from(window.grid_height),
+        ];
+        let walked = (slot, grid);
+        let budget =
+            (window.cut_ms() > 0).then(|| Duration::from_millis(u64::from(window.cut_ms())));
+        let segment = {
+            let mut walk = shared.walk();
+            let stood = walk.stands(walked, window.values);
+            walk.segment(stood, grid[0] * grid[1], budget)
+        };
+        self.forward(
+            Run { isa, participants },
+            grid,
             window.values,
+            segment.from..segment.to,
             work,
             staged,
         );
+        if !shared.walk().ran(segment, walked, window.values) {
+            return false;
+        }
         let mut pool = shared.pool.write().unwrap_or_else(PoisonError::into_inner);
         for range in shared
             .scrub
@@ -1096,6 +1133,7 @@ impl VisionModel {
         }
         let at = destination + plan.first * width;
         pool[at..at + plan.added * width].copy_from_slice(staged);
+        true
     }
 
     fn plane_bytes(&self, plane: &Plane) -> &[u8] {
@@ -1103,14 +1141,15 @@ impl VisionModel {
         self.weights.get(plane.start..end).unwrap_or_default()
     }
 
-    /// **The tower over one window of `grid_w x grid_h` patches** (in merge-group order) into
-    /// `out`: `grid_w * grid_h / 4` rows of the projection width.
+    /// **`parts` of the tower over one window of `grid_w x grid_h` patches** (in merge-group order): the patches' way in,
+    /// the blocks, and the rows' way out into `out`, `grid_w * grid_h / 4` rows of the projection width. What a part reads
+    /// of the ones before it is the working window's residual stream.
     fn forward(
         &self,
         run: Run,
-        grid_w: usize,
-        grid_h: usize,
+        [grid_w, grid_h]: [usize; 2],
         patches: &[f32],
+        parts: Range<usize>,
         work: &mut Working,
         out: &mut [f32],
     ) {
@@ -1134,51 +1173,54 @@ impl VisionModel {
         let values = &mut values[..n * s.heads * s.head_padded()];
 
         // 1. the patch embedding: both taps, the bias and the interpolated position row
-        let mut lease = run.lease();
-        let (first, second) = out_banded.split_at_mut(n * banded(hid));
-        let mut band = BAND_ROWS;
-        for (tap, into) in self.patch_taps.iter().zip([&mut *first, &mut *second]) {
-            band = product(
-                &mut lease,
-                isa,
-                Product {
-                    stored: Stored::F32,
-                    plane: tap,
-                    rows: hid,
-                    columns: s.patch_values,
-                    bias: &[],
-                    gelu: false,
-                },
-                patches,
-                n,
-                into,
-                None,
-            );
-        }
-        let (first, second): (&[f32], &[f32]) = (first, second);
-        let positions = PositionGrid::new(s.position_side, grid_w, grid_h);
-        rows_mut(&mut lease, x, hid, &|row, chunk| {
-            for (offset, to) in chunk.chunks_exact_mut(hid).enumerate() {
-                let t = row + offset;
-                let (gy, gx) = coords[t];
-                positions.row(&self.position_table, hid, gx, gy, to);
-                for (b, to) in to.chunks_mut(band).enumerate() {
-                    let at = (b * n + t) * band;
-                    let (a, c) = (&first[at..at + to.len()], &second[at..at + to.len()]);
-                    let bias = &self.patch_bias[b * band..b * band + to.len()];
-                    for (((value, a), c), bias) in to.iter_mut().zip(a).zip(c).zip(bias) {
-                        *value += (a + c) + bias;
+        if parts.start == 0 {
+            let mut lease = run.lease();
+            let (first, second) = out_banded.split_at_mut(n * banded(hid));
+            let mut band = BAND_ROWS;
+            for (tap, into) in self.patch_taps.iter().zip([&mut *first, &mut *second]) {
+                band = product(
+                    &mut lease,
+                    isa,
+                    Product {
+                        stored: Stored::F32,
+                        plane: tap,
+                        rows: hid,
+                        columns: s.patch_values,
+                        bias: &[],
+                        gelu: false,
+                    },
+                    patches,
+                    n,
+                    into,
+                    None,
+                );
+            }
+            let (first, second): (&[f32], &[f32]) = (first, second);
+            let positions = PositionGrid::new(s.position_side, grid_w, grid_h);
+            rows_mut(&mut lease, x, hid, &|row, chunk| {
+                for (offset, to) in chunk.chunks_exact_mut(hid).enumerate() {
+                    let t = row + offset;
+                    let (gy, gx) = coords[t];
+                    positions.row(&self.position_table, hid, gx, gy, to);
+                    for (b, to) in to.chunks_mut(band).enumerate() {
+                        let at = (b * n + t) * band;
+                        let (a, c) = (&first[at..at + to.len()], &second[at..at + to.len()]);
+                        let bias = &self.patch_bias[b * band..b * band + to.len()];
+                        for (((value, a), c), bias) in to.iter_mut().zip(a).zip(c).zip(bias) {
+                            *value += (a + c) + bias;
+                        }
                     }
                 }
-            }
-        });
-        drop(lease);
+            });
+        }
 
         // 2. the blocks, each under a lease of its own
         let rotary = Rotary::new(s, grid_w, grid_h);
         let (hd, hdp) = (s.head_dim(), s.head_padded());
         let query_blocks = n.div_ceil(QUERY_BLOCK);
-        for block in &self.blocks {
+        let last = self.blocks.len() + 1;
+        let blocks = parts.start.max(1) - 1..parts.end.min(last) - 1;
+        for block in self.blocks.get(blocks).unwrap_or_default() {
             let mut lease = run.lease();
             layer_norm(
                 &mut lease,
@@ -1311,6 +1353,10 @@ impl VisionModel {
                 out_banded,
                 x,
             );
+        }
+
+        if parts.end <= last {
+            return;
         }
 
         // 3. the post LayerNorm and the merger: a merge group's four patches are consecutive, so

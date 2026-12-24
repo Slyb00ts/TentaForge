@@ -820,6 +820,7 @@ fn vision_word_refusals() -> Vec<(
     use tenta_device::plugin::repr::FEATURE_WINDOW_FLAG_IMAGE_PATCHES;
     let window = |w: u16, h: u16| ImageWindow {
         flags: FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
+        cut_ms: 0,
         bins: 768,
         frames: u32::from(w) * u32::from(h),
         grid_width: w,
@@ -843,6 +844,10 @@ fn vision_word_refusals() -> Vec<(
     vec![
         ("rows-past-region", refused(window(8, 6), 4085)),
         ("odd-grid", refused(window(7, 6), 0)),
+        (
+            "stopped",
+            crate::kernels::vision_model::VisionWordRefusal::Stopped,
+        ),
     ]
 }
 
@@ -1474,6 +1479,7 @@ synthesis_refusal:invalid-input:SpeechRefused	invalid	other	"the speech word ref
 synthesis_refusal:einval:Device	device-lost	other	"device refused: Invalid argument (os error 22)"	"device refused: Invalid argument (os error 22)"
 vision_word_refusal:rows-past-region:SpeechInputRefused	invalid	other	"the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"	"the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"
 vision_word_refusal:odd-grid:SpeechRefused	invalid	other	"the speech word refused: a 7 x 6 grid of 42 patches: the sides are even, at most 128, and their product is the patches"	"the speech word refused: a 7 x 6 grid of 42 patches: the sides are even, at most 128, and their product is the patches"
+vision_word_refusal:stopped:StepInFlight	busy	other	"a step is in flight: a-tower-pass-cut"	"a step is in flight: a-tower-pass-cut"
 acquire_record:record-dry	3	RecordsShort	busy	memory	"records-short bytes=83886080 need=state"	"records-short bytes=83886080 need=state"
 acquire_record:no-slot	3	StateSlotsHeld	busy	other	"state-pages: every slot of the pool is held by an acquired seat"	"state-pages: every slot of the pool is held by an acquired seat"
 acquire_record:seat-ids	1	SeatIdsFull	busy	other	"seat-ids: every id of the range is acquired"	"seat-ids: every id of the range is acquired"

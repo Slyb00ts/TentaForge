@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::*;
+use tenta_device::plugin::repr::FEATURE_WINDOW_FLAG_IMAGE_PATCHES;
 
 /// **The tower's `zeroed` writes every byte it makes** (the invariant the CPU's placement report rests on: what the ledger backs
 /// is resident at once, so the report never falls below the live room through the backend's own holdings): 64 MiB

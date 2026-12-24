@@ -3,7 +3,7 @@
 // Description: NemoChonk Nano's vision tower on Metal (ADR-0016 amendment of 2026-12-23): an image window's patch rows to
 //              its image rows, break rows included, every matrix read from the sealed arena in the file's own codes and
 //              multiplied on the matrix units.
-// Example: let seconds = tower.encode(device, arena, (46, 36), &patches)?; let rows = tower.rows();
+// Example: let seconds = tower.encode(device, arena, (46, 36), &patches, 0..tower.parts())?; let rows = tower.rows();
 // =============================================================================
 
 //! **The graph is the CPU oracle's** (`tenta_vision_tower::nemochonk_rows`). The matrix units take FP16 and make `f32`
@@ -22,6 +22,8 @@
 //!
 //! A row's bits follow from its window alone: the units' sums are the same in every tile, and an attention reads every
 //! row of the window.
+
+use std::ops::Range;
 
 use tenta_execution_artifact::{ResidentMetadata, VisionMetadata, nemochonk_vision_encoding};
 use tenta_quant::f32_to_fp16;
@@ -760,8 +762,8 @@ impl<'s> Window<'s> {
         self.carry(batch, [STREAM, ROWS], [cells, output], lines)
     }
 
-    /// The whole window.
-    fn walk(self, batch: &mut MetalBatch<'s>) -> Result<(), MetalError> {
+    /// The patches' way in: their rows through the embedding and the first norm to STREAM.
+    fn begin(self, batch: &mut MetalBatch<'s>) -> Result<(), MetalError> {
         let Self { own, patches, .. } = self;
         let Shape {
             hidden, epsilon, ..
@@ -806,8 +808,17 @@ impl<'s> Window<'s> {
             let (groups, threads) = a_row_each(patches);
             let kernel = &own.kernels.start;
             Ok(MetalDispatch::checked(kernel, bindings, groups, threads))
-        })?;
-        for at in 0..=own.plan.blocks.len() {
+        })
+    }
+
+    /// **The window's `parts`** ([`NanoTower::parts`]). A part ends behind an attention: what the next one reads is STREAM
+    /// and CONTEXT, which nothing between two segments writes.
+    fn walk(self, batch: &mut MetalBatch<'s>, parts: &Range<usize>) -> Result<(), MetalError> {
+        let Self { own, patches, .. } = self;
+        if parts.start == 0 {
+            self.begin(batch)?;
+        }
+        for at in parts.start.max(1) - 1..parts.end - 1 {
             let before = at.checked_sub(1).and_then(|at| own.plan.blocks.get(at));
             let next = own.plan.blocks.get(at);
             for first in (0..patches).step_by(SLICE) {
@@ -830,11 +841,14 @@ impl<'s> Window<'s> {
             if next.is_some() {
                 self.attend(batch)?;
             }
-            if at % COMMITTED == 0 {
+            if at % COMMITTED == 0 && at + 2 < parts.end {
                 batch.flush()?;
             }
         }
-        self.rows(batch)
+        if parts.end == own.parts() {
+            self.rows(batch)?;
+        }
+        Ok(())
     }
 }
 
@@ -951,9 +965,16 @@ impl NanoTower {
         self.shape.side * self.shape.side
     }
 
-    /// **Runs one window** of `across` x `down` patches in raster order, both even, and answers the device's time in
-    /// seconds. Its image rows are at the beginning of [`Self::rows`], a break row behind each line of merged rows but the
-    /// last.
+    /// The parts of a window's pass: the way in, one behind each block's attention, and the rows' way out, the last
+    /// block's branch before it.
+    pub(crate) const fn parts(&self) -> usize {
+        self.plan.blocks.len() + 2
+    }
+
+    /// **Runs `parts` of one window** of `across` x `down` patches in raster order, both even, and answers the device's time
+    /// in seconds. Behind the last part ([`Self::parts`]) its image rows are at the beginning of [`Self::rows`], a break row
+    /// behind each line of merged rows but the last. Parts that begin past the first go on with the window whose parts
+    /// before them ran last: the caller holds that it is the same one.
     ///
     /// # Errors
     ///
@@ -964,6 +985,7 @@ impl NanoTower {
         arena: &MetalBuffer,
         (across, down): (usize, usize),
         values: &[f32],
+        parts: Range<usize>,
     ) -> Result<f64, MetalError> {
         let Shape { patch, side, .. } = self.shape;
         let fits = |own: usize| own > 0 && own <= side && own.is_multiple_of(MERGE);
@@ -974,14 +996,15 @@ impl NanoTower {
             )));
         }
         // without a way out of the loop, so that it runs over vectors
-        if !values
-            .iter()
-            .fold(true, |all, value| all & value.is_finite())
+        if parts.start == 0
+            && !values
+                .iter()
+                .fold(true, |all, value| all & value.is_finite())
         {
             return Err(invalid("a patch value is not finite".to_owned()));
         }
         let mut window = std::mem::take(&mut self.window);
-        let seconds = self.run(device, arena, (across, down), values, &mut window);
+        let seconds = self.run(device, arena, (across, down), values, &parts, &mut window);
         self.window = window;
         seconds
     }
@@ -997,11 +1020,14 @@ impl NanoTower {
         arena: &MetalBuffer,
         (across, down): (usize, usize),
         values: &[f32],
+        parts: &Range<usize>,
         set: &mut [MetalBuffer],
     ) -> Result<f64, MetalError> {
-        let words = set[VALUES].as_bytes_mut().as_chunks_mut::<4>().0;
-        for (word, value) in words.iter_mut().zip(values) {
-            *word = value.to_le_bytes();
+        if parts.start == 0 {
+            let words = set[VALUES].as_bytes_mut().as_chunks_mut::<4>().0;
+            for (word, value) in words.iter_mut().zip(values) {
+                *word = value.to_le_bytes();
+            }
         }
         let window = Window {
             own: self,
@@ -1010,8 +1036,11 @@ impl NanoTower {
             patches: across * down,
         };
         let mut batch = device.batch_with(set, true)?;
-        window.walk(&mut batch)?;
+        window.walk(&mut batch, parts)?;
         let (_, spans) = batch.finish_spans()?;
+        if parts.end < self.parts() {
+            return Ok(spans.iter().sum());
+        }
         let line = across / MERGE;
         let rows = set[ROWS].as_bytes_mut();
         let rows = rows.chunks_exact_mut(self.shape.output * 2);

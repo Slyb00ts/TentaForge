@@ -58,6 +58,13 @@ fn invalid(reason: impl Into<String>) -> CpuResidentError {
 pub(crate) fn refused(error: VisionRefusal) -> CpuResidentError {
     match error {
         VisionRefusal::Busy(reason) => CpuResidentError::busy(reason),
+        // the host matches the whole sentence and sends the same window again
+        VisionRefusal::Stopped => CpuResidentError {
+            rule: tenta_device::plugin::refusal::ReasonRule::Fixed(
+                tenta_device::plugin::repr::RefusalReasonRepr::OTHER,
+            ),
+            ..CpuResidentError::busy(tenta_device::plugin::repr::TOWER_PASS_CUT)
+        },
         VisionRefusal::Invalid(reason) => CpuResidentError::invalid(reason),
         VisionRefusal::RowsPastTheRegion(reason) => CpuResidentError {
             rule: tenta_device::plugin::refusal::ReasonRule::Fixed(
@@ -443,8 +450,9 @@ pub(crate) fn reserve(
 /// **`encode_features`** (ABI 31, function 480, with an image window since ABI 37): the seat is
 /// claimed and the window's destination planned under the lock (every refusal there, nothing
 /// moved), the tower runs without it in the load's one working window, and the seat is settled
-/// and put back. Answers the rows the window added. A tower whose work panicked leaves the seat
-/// holding nothing (`PANIC`).
+/// and put back. Answers the rows the window added. **A window with a cut budget** (ABI 91) may stop at a block's end: the
+/// ordinary `BUSY` recorded [`tenta_device::plugin::repr::TOWER_PASS_CUT`], the seat as it was, and the same window goes on.
+/// A tower whose work panicked leaves the seat holding nothing (`PANIC`).
 pub(crate) fn encode_features(
     executable: ExecutableHandle,
     seat: &SeatContextRepr,
@@ -481,28 +489,28 @@ pub(crate) fn encode_features(
     };
     let (model, shared) = (Arc::clone(&claim.model), Arc::clone(&claim.shared));
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        model.run(&shared, plan, window);
+        model.run(&shared, seat.slot, plan, window)
     }))
-    .is_ok();
+    .ok();
     let mut backend = crate::executor::backend();
     if let Ok(store) = store_mut(&mut backend, claim.load) {
         store.settle(
             &mut claim.seat,
             plan,
             (window.grid_width, window.grid_height),
-            ran,
+            ran == Some(true),
         );
-        if !ran {
-            store.release(&mut claim.seat);
+        if ran.is_none() {
+            empty(store, &mut claim.seat, seat.slot);
         }
     }
     restore(&mut backend, claim);
-    if ran {
-        Ok(plan.added as u64)
-    } else {
-        Err(CpuResidentError::panicked(
+    match ran {
+        Some(true) => Ok(plan.added as u64),
+        Some(false) => Err(refused(VisionRefusal::Stopped)),
+        None => Err(CpuResidentError::panicked(
             "the vision tower panicked; the seat holds nothing",
-        ))
+        )),
     }
 }
 
@@ -533,14 +541,22 @@ pub(crate) fn get_cross_region(
     })
 }
 
+/// The seat's rows, windows and range given back, and a window of the seat's the tower stopped in given up.
+fn empty(store: &mut VisionStore, held: &mut CpuVisionSeat, slot: u32) {
+    store.release(held);
+    store.shared().give_up(slot);
+}
+
 /// **`drop_cross`** (ABI 31, function 482): the seat's rows and windows released and its range
-/// given back to the pool.
+/// given back to the pool ([`empty`]).
 pub(crate) fn drop_cross(
     backend: &mut CpuBackend,
     seat: &SeatContextRepr,
 ) -> Result<(), CpuResidentError> {
     let load = vision_load(backend, None, seat, GroupFunction::DropCross)?;
-    with_seat(backend, load, seat.slot, VisionStore::release)
+    with_seat(backend, load, seat.slot, |store, held| {
+        empty(store, held, seat.slot)
+    })
 }
 
 /// **The seat words on a tower seat**: a tower seat holds no positions, so a truncation to zero
@@ -557,7 +573,7 @@ pub(crate) fn clear(
     }
     with_seat(backend, load, seat.slot, |store, held| {
         if function == GroupFunction::ReleaseSeat {
-            store.release(held);
+            empty(store, held, seat.slot);
         }
     })?;
     if let Some(row) = backend.residents_mut().loads.get_mut(&load)

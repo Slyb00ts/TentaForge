@@ -194,7 +194,7 @@ fn a_tower_load_is_admitted_written_sealed_and_its_arena_encodes_the_oracle_rows
     ] {
         let values = f32s(&evidence.join(patches));
         let written = served
-            .encode_image(0, (768, grid.0 * grid.1), (grid.0, grid.1), &values)
+            .encode_image(0, (768, grid.0 * grid.1), (grid.0, grid.1), (&values, None))
             .expect("encoded");
         assert_eq!(written, u64::from(grid.0 * grid.1 / 4));
         let NvidiaResidentEngine::Vision(engine) = served.engine() else {
@@ -220,13 +220,13 @@ fn a_tower_load_is_admitted_written_sealed_and_its_arena_encodes_the_oracle_rows
     let second = f32s(&evidence.join("patches-150x110.f32"));
     assert_eq!(
         served
-            .encode_image(1, (768, 48), (8, 6), &first)
+            .encode_image(1, (768, 48), (8, 6), (&first, None))
             .expect("first"),
         12
     );
     assert_eq!(
         served
-            .encode_image(1, (768, 60), (10, 6), &second)
+            .encode_image(1, (768, 60), (10, 6), (&second, None))
             .expect("second"),
         15
     );
@@ -245,29 +245,33 @@ fn a_tower_load_is_admitted_written_sealed_and_its_arena_encodes_the_oracle_rows
         "a mel window"
     );
     assert!(
-        served.encode_image(0, (768, 48), (7, 6), &first).is_err(),
+        served
+            .encode_image(0, (768, 48), (7, 6), (&first, None))
+            .is_err(),
         "a grid that does not multiply"
     );
     assert!(
         served
-            .encode_image(0, (767, 48), (8, 6), &first[..767 * 48])
+            .encode_image(0, (767, 48), (8, 6), (&first[..767 * 48], None))
             .is_err(),
         "a patch vector of another width"
     );
     assert!(
         served
-            .encode_image(0, (768, 48), (6, 8), &first[..768 * 47])
+            .encode_image(0, (768, 48), (6, 8), (&first[..768 * 47], None))
             .is_err(),
         "a buffer of another length"
     );
     assert!(
         served
-            .encode_image(0, (768, 49), (7, 7), &vec![0.0; 768 * 49])
+            .encode_image(0, (768, 49), (7, 7), (&vec![0.0; 768 * 49], None))
             .is_err(),
         "an odd grid"
     );
     assert!(
-        served.encode_image(9, (768, 48), (8, 6), &first).is_err(),
+        served
+            .encode_image(9, (768, 48), (8, 6), (&first, None))
+            .is_err(),
         "a seat outside"
     );
     {
@@ -496,7 +500,7 @@ fn a_text_model_describes_the_retained_image() {
         };
         assert_eq!(
             tower
-                .encode_image(0, (768, grid.0 * grid.1), *grid, &values)
+                .encode_image(0, (768, grid.0 * grid.1), *grid, (&values, None))
                 .expect("encoded"),
             u64::from(grid.0 * grid.1 / 4)
         );
@@ -750,7 +754,7 @@ fn a_q8_tower_encodes_the_retained_images_as_the_bf16_tower_does() {
             for run in 0..12 {
                 let started = Instant::now();
                 served
-                    .encode_image(0, (768, grid.0 * grid.1), (grid.0, grid.1), &values)
+                    .encode_image(0, (768, grid.0 * grid.1), (grid.0, grid.1), (&values, None))
                     .expect("encoded");
                 milliseconds.push(started.elapsed().as_secs_f64() * 1e3);
                 if run < 11 {
@@ -790,5 +794,82 @@ fn a_q8_tower_encodes_the_retained_images_as_the_bf16_tower_does() {
             "image {index}: Q8_0 against BF16 tower, worst cosine {worst:.7}, worst rel L2 {largest:.3e}"
         );
         assert!(worst >= 0.99, "image {index}: cosine {worst}");
+    }
+}
+
+/// **A window stopped at its blocks' ends leaves the bits of a whole one** (ABI 91). Every call but the
+/// last is refused by the tower's own sentence; another seat's window between two segments, and a seat given back, make
+/// the first begin again; and the rows are bit for bit those of one call.
+///
+/// **Mutation.** Begin a segment a block late, run one twice, or go on with a window whose seat was given back: the rows
+/// are another picture's, or none.
+#[test]
+#[ignore = "reads Qwen 3.8's mmproj and opens a card (hardware)"]
+fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
+    let card = Driver::load()
+        .and_then(|driver| driver.open(0))
+        .expect("a card");
+    let qwen = "mmproj-dl/mmproj-Qwen3.8-27B-BF16.gguf";
+    stops_leave_the_bits(&card, qwen, 768);
+}
+
+/// The tower of the test model `path`, whose patch is `values` numbers, stopped and gone on with as the test above says.
+fn stops_leave_the_bits(card: &std::sync::Arc<crate::driver::Card>, path: &str, values: u32) {
+    let mut served = load_tower(card, tenta_test_models::path(path).as_ref(), 2);
+    let waves = |patches: u32, step: f32| -> Vec<f32> {
+        (0..patches * values)
+            .map(|value| (value as f32 * step).sin())
+            .collect()
+    };
+    let (own, other) = (waves(64 * 48, 0.037), waves(16 * 8, 0.053));
+    let own = ((64, 48), own.as_slice());
+    let other = ((16, 8), other.as_slice());
+    // a window of `slot` under `budget` until it ends: the calls it took and the seat's rows
+    let run = |served: &mut ServedModel<NvidiaResidentEngine>,
+               slot: u32,
+               (grid, patches): ((u32, u32), &[f32]),
+               budget: Option<std::time::Duration>| {
+        let mut calls = 1;
+        while let Err(refusal) =
+            served.encode_image(slot, (values, grid.0 * grid.1), grid, (patches, budget))
+        {
+            assert_eq!(
+                refusal.to_string(),
+                tenta_device::plugin::repr::TOWER_PASS_CUT
+            );
+            calls += 1;
+            assert!(calls <= 40, "the pass does not go on");
+        }
+        let NvidiaResidentEngine::Vision(engine) = served.engine() else {
+            panic!("a vision tower");
+        };
+        (calls, engine.read_rows(slot as usize).expect("rows"))
+    };
+    let least = Some(std::time::Duration::from_millis(1));
+    let (_, whole) = run(&mut served, 0, own, None);
+    let (_, beside) = run(&mut served, 1, other, None);
+    served.drop_cross(0).expect("given back");
+    let (calls, rows) = run(&mut served, 0, own, least);
+    assert!(calls > 2 && rows == whole, "{path}: {calls} segments");
+    for given_back in [false, true] {
+        served.drop_cross(0).expect("given back");
+        for _ in 0..3 {
+            let ((across, down), patches) = own;
+            served
+                .encode_image(0, (values, across * down), own.0, (patches, least))
+                .expect_err("a segment");
+        }
+        if given_back {
+            served.drop_cross(0).expect("given back");
+        } else {
+            served.drop_cross(1).expect("given back");
+            assert!(run(&mut served, 1, other, None).1 == beside, "{path}");
+        }
+        let (again, rows) = run(&mut served, 0, own, least);
+        assert!(
+            again > calls - 3 && rows == whole,
+            "{path}: {again} segments"
+        );
+        println!("{path}: {calls} segments, {again} again (given back: {given_back})");
     }
 }

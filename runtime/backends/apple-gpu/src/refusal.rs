@@ -168,6 +168,10 @@ pub enum AppleRefusal {
     /// layers): the ordinary `BUSY` of a `prefill_rows` carrying a cut budget, nothing committed, recorded `OTHER` by the
     /// whole sentence [`tenta_device::plugin::repr::PROMPT_PASS_CUT`]; the same call goes on with the pass.
     PromptPassCut,
+    /// **An image window a tower stopped in at a block's end** (ABI 91, ADR-0013 amendment of 2026-12-23 on a tower pass
+    /// cut): the ordinary `BUSY` of an `encode_features` carrying a cut budget, nothing committed, recorded `OTHER` by the
+    /// whole sentence [`tenta_device::plugin::repr::TOWER_PASS_CUT`]; the same window goes on with the pass.
+    TowerPassCut,
     /// This backend imports no external memory.
     NoExternalMemory,
     /// A figure this backend does not have.
@@ -286,6 +290,7 @@ impl AppleRefusal {
             | Self::TransferPending(_)
             | Self::ChainWaits(_)
             | Self::PromptPassCut
+            | Self::TowerPassCut
             | Self::OutOfDeviceMemory { .. }
             | Self::PastReportedFree { .. }
             | Self::PoolShrunk { .. }
@@ -375,6 +380,7 @@ impl AppleRefusal {
             | Self::TransferPending(_)
             | Self::ChainWaits(_)
             | Self::PromptPassCut
+            | Self::TowerPassCut
             | Self::InputRefused(_)
             | Self::VoiceRefused(_)
             | Self::StreamedEngine(_)
@@ -504,6 +510,7 @@ impl AppleRefusal {
         shapes.push(Self::TransferPending("probe".to_owned()));
         shapes.push(Self::ChainWaits("probe"));
         shapes.push(Self::PromptPassCut);
+        shapes.push(Self::TowerPassCut);
         shapes.push(Self::DiskDirectory("probe".to_owned()));
         shapes
     }
@@ -570,6 +577,7 @@ impl fmt::Display for AppleRefusal {
             Self::TransferPending(why) => write!(formatter, "a transfer in flight: {why}"),
             Self::ChainWaits(why) => write!(formatter, "a step is in flight: {why}"),
             Self::PromptPassCut => formatter.write_str(tenta_device::plugin::repr::PROMPT_PASS_CUT),
+            Self::TowerPassCut => formatter.write_str(tenta_device::plugin::repr::TOWER_PASS_CUT),
             Self::NoExternalMemory => {
                 formatter.write_str("this backend imports no external memory")
             }

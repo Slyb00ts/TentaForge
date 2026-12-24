@@ -56,6 +56,8 @@
 //! take a `RequestSlotLease` instead of a registry would collapse the two into one, and it is the
 //! next thing to do rather than something this file has done.
 
+mod tower_windows;
+
 use crate::auth::AuthenticationGate;
 use crate::entry::{InFlightGeneration, ServingAnswer, ServingEntry, StepProgress};
 use crate::error::{ServingRefusal, ServingResult};
@@ -714,6 +716,9 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// the cut up on the word that moved the seat (a release, a park, a spill), or on the first segment of the next call
     /// it cuts, and runs that call from its first layer ([`Self::held_call`]).
     held_cut: Option<Vec<(RequestSlotId, RequestId, u64)>>,
+    /// **The request whose picture the tower stopped in** (ABI 91): its window goes before any other window, which would
+    /// give up what it has run. A request that has left names no seat, so the record lapses by itself.
+    stopped_window: Option<RequestId>,
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
     /// form the round that follows, so the next round boundary — where a seat may be swapped out —
     /// comes only once each has taken the row its device already computed.
@@ -839,6 +844,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             round_passes: 0,
             gap_counts: (0, 0, 0),
             held_cut: None,
+            stopped_window: None,
             finished: Vec::new(),
             failures: Vec::new(),
             isolation: declarations.isolation.mode,
@@ -1716,7 +1722,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **The tier moves in flight are collected and the watermark's demotions enqueued** (ABI 54, H1): nothing
             // waits for a move, so this is every boundary's; the demotions nothing waits for start none while a prompt
             // is being written
-            runtime.note_prompts_writing(self.prefill_choice().is_some());
+            runtime.note_prompts_writing(self.a_prompt_is_being_written());
             runtime.move_tiers()?;
             // **Swapped requests come back first, oldest first**, before any prompt takes a slice:
             // they were admitted before every seat still prefilling.
@@ -1725,14 +1731,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // slice chooses its seats
             self.release_held_chunks(runtime);
             let slice = tenta_device::hot_trace::Span::start();
-            // **A mixed round where the backend is declared for one** (TF-P02-128); declined, the
+            // **A picture's window where one is due** (ABI 91): the first part of its seat's prompt, it takes the
+            // boundary's slice. Else **a mixed round where the backend is declared for one** (TF-P02-128); declined, the
             // round is today's prefill slice.
-            let turn = match self.mixed_turn(runtime)? {
-                Some(turn) => {
-                    rode = true;
-                    turn
-                }
-                None => self.prefill_turn(runtime)?,
+            let turn = if let Some(turn) = self.window_turn(runtime)? {
+                turn
+            } else if let Some(turn) = self.mixed_turn(runtime)? {
+                rode = true;
+                turn
+            } else {
+                self.prefill_turn(runtime)?
             };
             if turn.is_some() {
                 slice.stop(tenta_device::hot_trace::Point::DriverPrefill);
@@ -1740,7 +1748,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             match turn {
                 Some(failed @ Turn::Failed { .. }) => {
                     // the failed seat is gone: what was said before its slice no longer stands
-                    runtime.note_prompts_writing(self.prefill_choice().is_some());
+                    runtime.note_prompts_writing(self.a_prompt_is_being_written());
                     return Ok(failed);
                 }
                 other => prefilled = other,
@@ -1793,7 +1801,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // neither: when nothing was closed, the turn is the slice it took.
             let closed = self.close_completed(runtime, clock, audit)?;
             // an idle loop still collects the moves in flight (ABI 54, H1)
-            runtime.note_prompts_writing(self.prefill_choice().is_some());
+            runtime.note_prompts_writing(self.a_prompt_is_being_written());
             runtime.move_tiers()?;
             if self.seated.is_empty() {
                 runtime.note_live_order(&self.live_by_last_use());
@@ -2491,7 +2499,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         round: &[(&Seat<R>, tenta_request_runtime::stub::PendingDecode)],
     ) -> tenta_schedule::planner::NextCall {
         use tenta_schedule::planner::NextCall;
-        if self.prefill_choice().is_none() {
+        if !self.a_prompt_is_being_written() {
             return NextCall::Decode;
         }
         if !self.mixes_beside_a_prompt(runtime) {
@@ -2829,11 +2837,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// waits to decode (its prompt written and its next step pending). **A prompt with no decoder beside it never
     /// pauses for a decode round** (a packed call with none hands the turn back, `after_call`).
     fn gap_clock(&self, segment: Instant) -> Option<GapClock> {
-        let gap = self.rules.decode_gap?;
         // a led burst's prompts run whole: the lead decodes between their calls
-        if self.a_led_member_rides() {
-            return None;
-        }
+        self.rules
+            .decode_gap
+            .filter(|_| !self.a_led_member_rides())
+            .and_then(|_| self.decoders_gap(segment))
+    }
+
+    /// [`Self::gap_clock`] whatever prompt is written beside the decoders.
+    fn decoders_gap(&self, segment: Instant) -> Option<GapClock> {
+        let gap = self.rules.decode_gap?;
         let offer = self.last_offer?;
         self.a_decoder_waits().then_some(GapClock {
             gap,
@@ -4011,8 +4024,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// rule, whole): the most passed-over seat first when one has been passed over
     /// [`PREFILL_STARVATION_SLICES`] times, then the fewest prompt tokens left, ties to the seat
     /// seated first. A seat whose chunk the card's room holds keeps its place here and is held out by the planner
-    /// ([`Self::held_seats`]); a seat waiting after a refused chunk ([`Seat::waits_busy`]) is not in the order.
+    /// ([`Self::held_seats`]); a seat waiting after a refused chunk ([`Seat::waits_busy`]) is not in the order, nor is one
+    /// a picture of whose prompt the tower has not read ([`Self::window_turn`]).
     fn prefill_order(&self) -> Vec<usize> {
+        self.slice_order(|seat| !seat.waits_for_a_picture())
+    }
+
+    /// [`Self::prefill_order`]'s rule over the seats still prefilling that `takes` names.
+    fn slice_order(&self, takes: impl Fn(&Seat<R>) -> bool) -> Vec<usize> {
         let mut prefilling: Vec<(usize, usize, usize)> = self
             .seated
             .iter()
@@ -4021,6 +4040,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 seat.flight.is_generating()
                     && seat.flight.prefill_remaining() > 0
                     && !seat.waits_busy()
+                    && takes(seat)
             })
             .map(|(index, seat)| {
                 (
@@ -4089,7 +4109,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// **Which seat still prefilling takes the next slice**: the one with the fewest prompt tokens
     /// left, so a short newcomer is not queued behind a long prompt, unless a seat has been passed
     /// over [`PREFILL_STARVATION_SLICES`] times, in which case the most passed over goes first.
-    /// Ties go to the seat seated first. `None` when no seat is prefilling.
+    /// Ties go to the seat seated first. `None` when no seat is prefilling; a seat with a picture left takes no chunk.
     fn prefill_choice(&self) -> Option<usize> {
         let prefilling = || {
             self.seated.iter().enumerate().filter(|(_, seat)| {
@@ -4097,6 +4117,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     && seat.flight.prefill_remaining() > 0
                     && !seat.waits_busy()
                     && seat.room_wait.is_none()
+                    && !seat.waits_for_a_picture()
             })
         };
         let starved = prefilling()

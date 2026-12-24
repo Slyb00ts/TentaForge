@@ -1,7 +1,7 @@
 // =============================================================================
 // File: vision_step.rs
 // Description: The serving step logic's engine calls (`plugin::StepEngine`) on the vision tower
-//              (`vision::NvidiaVisionEngine`): it has no decoder, no key/value pool, no snapshot page and no drafter, so a
+//              (`vision_region::NvidiaVisionEngine`): it has no decoder, no key/value pool, no snapshot page and no drafter, so a
 //              step, a logits read, an export and a verification are refused by name; the image words are `encode_image`
 //              (rows appended to a seat's region), `get_cross_region`'s description of the region and `drop_cross`.
 // Example: let served = ServedModel::new(NvidiaResidentEngine::Vision(Box::new(engine)), &shape, &limits)?;
@@ -9,7 +9,7 @@
 
 use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::{NvidiaSpeechRegion, StepEngine};
-use crate::vision::{NvidiaVisionEngine, NvidiaVisionError};
+use crate::vision_region::{NvidiaVisionEngine, NvidiaVisionError};
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
     CROSS_REGION_FLAG_MULTI_WINDOW, FEATURE_WINDOW_IMAGE_MAX_FRAMES,
@@ -36,7 +36,7 @@ impl StepEngine for NvidiaVisionEngine {
     }
 
     fn pool_block_bytes(&self) -> Option<u64> {
-        Some(self.shape().region_block_bytes())
+        Some(self.frame().region_block_bytes())
     }
 
     /// A cut to nothing is `ServedModel::truncate_seat`'s, which gives the seat's blocks back and drops its windows.
@@ -90,29 +90,29 @@ impl StepEngine for NvidiaVisionEngine {
     }
 
     fn speech_region(&self) -> Option<NvidiaSpeechRegion> {
-        let shape = self.shape();
+        let frame = self.frame();
         Some(NvidiaSpeechRegion {
-            bins: u32::try_from(shape.patch_values).ok()?,
+            bins: u32::try_from(frame.patch_values).ok()?,
             frames: u32::try_from(self.max_patches())
                 .ok()?
                 .min(FEATURE_WINDOW_IMAGE_MAX_FRAMES),
-            positions: u32::try_from(shape.max_rows).ok()?,
-            bytes: shape.region_bytes(),
+            positions: u32::try_from(frame.seat_rows).ok()?,
+            bytes: frame.region_bytes(),
             flags: CROSS_REGION_FLAG_EMBEDDING_ROWS
                 | CROSS_REGION_FLAG_MULTI_WINDOW
                 | CROSS_REGION_FLAG_IMAGE_WINDOWS,
-            row_width: u32::try_from(shape.projection).ok()?,
+            row_width: u32::try_from(frame.projection).ok()?,
         })
     }
 
     fn encode_image(
         &mut self,
         slot: usize,
-        grid_w: usize,
-        grid_h: usize,
+        grid: [usize; 2],
         values: &[f32],
-    ) -> Result<usize, EngineError> {
-        self.encode_window(slot, grid_w, grid_h, values)
+        budget: Option<std::time::Duration>,
+    ) -> Result<Option<usize>, EngineError> {
+        self.encode_window(slot, grid, values, budget)
             .map_err(refusal)
     }
 
@@ -127,6 +127,10 @@ impl StepEngine for NvidiaVisionEngine {
         count: usize,
     ) -> Result<Vec<u16>, EngineError> {
         self.read_rows_range(slot, first, count).map_err(refusal)
+    }
+
+    fn window_rows(&self, grid: [usize; 2]) -> usize {
+        self.frame().rows_of(grid)
     }
 
     fn region_rows(&self, slot: usize) -> usize {

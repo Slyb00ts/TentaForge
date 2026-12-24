@@ -30,14 +30,15 @@ use crate::whisper::{
     EXTERNAL, EncoderKernels, Part, Pass, WHISPER_NAX_SOURCE, WHISPER_SOURCE,
     attention_known_answer, half_product_known_answer, invalid, narrow, run, whole,
 };
+use std::ops::Range;
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
-    CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr, FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
-    FeatureWindowInput, WorkingSetRepr,
+    CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr, FeatureWindowInput, WorkingSetRepr,
 };
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING};
 use tenta_quant::f32_to_fp16;
 use tenta_schedule::image_rows::WindowGrid;
+use tenta_schedule::tower_walk::TowerWalk;
 use tenta_vision_tower::{BlockWeights, MERGE, StoredMatrix, TowerParts, TowerShape, position};
 
 /// The Metal source of the tower's own kernels.
@@ -537,8 +538,38 @@ impl VisionEngine {
         )
     }
 
-    /// Encodes the whole window.
-    fn passes<'s>(&'s self, pass: &mut Pass<'s>, tokens: usize) -> Result<(), MetalError> {
+    /// The patch projection with the positions added in the epilogue.
+    fn begin<'s>(&'s self, pass: &mut Pass<'s>, tokens: usize) -> Result<(), MetalError> {
+        self.product(
+            pass,
+            Product {
+                input: whole(PATCHES),
+                weight: self.layout.patch,
+                bias: self.layout.patch_bias,
+                residual: Some(whole(POSITIONS)),
+                output: whole(X),
+                half_output: false,
+                rows: tokens,
+                columns: self.shape.hidden,
+                depth: self.shape.patch_values(),
+                gelu: false,
+            },
+        )
+    }
+
+    /// The parts of a window's pass: the way in, its blocks, and the rows' way out.
+    pub(crate) const fn parts(&self) -> usize {
+        self.shape.blocks + 2
+    }
+
+    /// **Encodes the window's `parts`** ([`Self::parts`]). What a block reads of what stands before it is X and TABLE, which
+    /// nothing between two segments writes.
+    fn passes<'s>(
+        &'s self,
+        pass: &mut Pass<'s>,
+        tokens: usize,
+        parts: &Range<usize>,
+    ) -> Result<(), MetalError> {
         let shape = &self.shape;
         let (hidden, heads) = (shape.hidden, shape.heads);
         let head_dim = shape.head_dim();
@@ -547,28 +578,16 @@ impl VisionEngine {
         let merged_width = shape.merged_width();
         let merged_rows = tokens / (MERGE * MERGE);
         let layout = &self.layout;
-        // The patch projection with the positions added in the epilogue.
-        self.product(
-            pass,
-            Product {
-                input: whole(PATCHES),
-                weight: layout.patch,
-                bias: layout.patch_bias,
-                residual: Some(whole(POSITIONS)),
-                output: whole(X),
-                half_output: false,
-                rows: tokens,
-                columns: hidden,
-                depth: shape.patch_values(),
-                gelu: false,
-            },
-        )?;
+        if parts.start == 0 {
+            self.begin(pass, tokens)?;
+        }
         let (current, other) = (X, X_NEXT);
         let qkv_half_bytes = tokens * qkv_width * 2;
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         let (attention_groups, attention_threads) =
             self.pipelines.kernels.attention_grid(heads, tokens);
-        for block in &layout.blocks {
+        let blocks = parts.start.max(1) - 1..parts.end.min(self.parts() - 1) - 1;
+        for block in layout.blocks.get(blocks).unwrap_or_default() {
             self.layer_norm(
                 pass,
                 current,
@@ -690,6 +709,9 @@ impl VisionEngine {
                 },
             )?;
         }
+        if parts.end < self.parts() {
+            return Ok(());
+        }
         self.layer_norm(
             pass,
             current,
@@ -731,18 +753,19 @@ impl VisionEngine {
         )
     }
 
-    /// **Runs one window**: `grid_w x grid_h` patches (both even, at most 128) in merge-group
-    /// order, `patch_values` each. Answers the device's span in seconds; the merged rows, `grid_w / 2 * grid_h / 2` of
-    /// `output_width` half values, are at the beginning of [`Self::rows`].
+    /// **Runs `parts` of one window**: `grid_w x grid_h` patches (both even, at most 128) in merge-group
+    /// order, `patch_values` each. Answers the device's span in seconds; behind the last part ([`Self::parts`]) the merged
+    /// rows, `grid_w / 2 * grid_h / 2` of `output_width` half values, are at the beginning of [`Self::rows`]. Parts that
+    /// begin past the first go on with the window whose parts before them ran last: the caller holds that it is the same.
     ///
     /// # Errors
     /// A grid or patch buffer that does not fit, a value that is not finite, or a device refusal.
     pub(crate) fn encode(
         &mut self,
         device: &MetalDevice,
-        grid_w: usize,
-        grid_h: usize,
+        (grid_w, grid_h): (usize, usize),
         patches: &[f32],
+        parts: Range<usize>,
     ) -> Result<f64, MetalError> {
         let shape = &self.shape;
         if grid_w == 0
@@ -762,14 +785,29 @@ impl VisionEngine {
                 "the patch buffer does not hold the window's patches",
             ));
         }
+        if parts.start == 0 {
+            self.lay_inputs((grid_w, grid_h), patches)?;
+        }
+        let mut set = std::mem::take(&mut self.window);
+        let seconds = self.run(device, tokens, &parts, &mut set);
+        self.window = set;
+        seconds
+    }
+
+    /// The host's inputs of a window into its buffers: half patches, the interpolated positions in merge-group order, and
+    /// the rotary angles' cosines and sines.
+    fn lay_inputs(
+        &mut self,
+        (grid_w, grid_h): (usize, usize),
+        patches: &[f32],
+    ) -> Result<(), MetalError> {
         if !patches.iter().all(|value| value.is_finite()) {
             return Err(invalid("a patch value is not finite"));
         }
+        let shape = &self.shape;
+        let tokens = grid_w * grid_h;
         let (hidden, head_dim) = (shape.hidden, shape.head_dim());
         let coords = position::merge_group_coordinates(grid_w, grid_h);
-
-        // The host's inputs: half patches, the interpolated positions in merge-group order, and the
-        // rotary angles' cosines and sines.
         let patch_bytes: Vec<u8> = patches
             .iter()
             .flat_map(|value| f32_to_fp16(*value).to_le_bytes())
@@ -815,24 +853,21 @@ impl VisionEngine {
             }
         }
 
-        let mut set = std::mem::take(&mut self.window);
         for (slot, bytes) in [
             (PATCHES, &patch_bytes),
             (POSITIONS, &position_bytes),
             (TABLE, &table),
         ] {
-            set[slot].as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+            self.window[slot].as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
         }
-        drop((patch_bytes, position_bytes, table));
-        let seconds = self.run(device, tokens, &mut set);
-        self.window = set;
-        seconds
+        Ok(())
     }
 
     fn run(
         &self,
         device: &MetalDevice,
         tokens: usize,
+        parts: &Range<usize>,
         set: &mut [MetalBuffer],
     ) -> Result<f64, MetalError> {
         let mut pass = Pass {
@@ -840,7 +875,7 @@ impl VisionEngine {
             arena: Some(&self.arena),
             bases: Vec::new(),
         };
-        self.passes(&mut pass, tokens)?;
+        self.passes(&mut pass, tokens, parts)?;
         Ok(pass.batch.finish()?.gpu_seconds)
     }
 
@@ -1079,17 +1114,26 @@ impl TowerEngine {
         }
     }
 
-    /// One window; its rows are at the beginning of [`Self::rows`].
+    /// The blocks of the tower.
+    const fn blocks(&self) -> usize {
+        match self {
+            Self::Qwen(engine) => engine.parts() - 2,
+            Self::Nano(engine) => engine.parts() - 2,
+        }
+    }
+
+    /// `parts` of one window; behind its last its rows are at the beginning of [`Self::rows`].
     fn encode(
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        (width, height): (usize, usize),
+        grid: (usize, usize),
         values: &[f32],
+        parts: Range<usize>,
     ) -> Result<(), MetalError> {
         match self {
-            Self::Qwen(engine) => engine.encode(device, width, height, values),
-            Self::Nano(engine) => engine.encode(device, arena, (width, height), values),
+            Self::Qwen(engine) => engine.encode(device, grid, values, parts),
+            Self::Nano(engine) => engine.encode(device, arena, grid, values, parts),
         }
         .map(drop)
     }
@@ -1119,6 +1163,8 @@ struct VisionSeat {
 /// **A sealed vision tower and its seats** (ABI 31 group 32 with image windows).
 pub(crate) struct VisionTowerModel {
     engine: TowerEngine,
+    /// The window the engine stopped in at a block's end (ABI 91), and what a block takes.
+    walk: TowerWalk,
     /// The most rows of a window.
     max_rows: usize,
     /// The most rows a seat holds over its windows.
@@ -1181,6 +1227,7 @@ impl VisionTowerModel {
             pool.hold_records_under(device.budget_ledger(), bytes, page)?;
         }
         Ok(Self {
+            walk: TowerWalk::of(engine.blocks()),
             engine,
             max_rows,
             seat_rows,
@@ -1245,8 +1292,10 @@ impl VisionTowerModel {
         Ok(seat)
     }
 
-    /// **Gives a seat's record back** to the budget (`drop_cross`, and `retire_seat` after it).
+    /// **Gives a seat's record back** to the budget (`drop_cross`, and `retire_seat` after it), and gives up a window of the
+    /// seat's the engine stopped in.
     pub(crate) fn release_record(&mut self, seat: usize) -> AppleResult<()> {
+        self.walk.give_up(seat as u32);
         self.release_to(seat, 0)
     }
 
@@ -1361,8 +1410,38 @@ impl VisionTowerModel {
         held.region.as_ref().map(|region| (region, held.rows))
     }
 
+    /// The window's next segment within its budget, the rest of it where it carries none. A failed device leaves nothing
+    /// to go on from.
+    fn encode_segment(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        (seat, grid): (usize, [usize; 2]),
+        window: &FeatureWindowInput<'_>,
+    ) -> AppleResult<()> {
+        let (walked, patches) = ((seat as u32, grid), grid[0] * grid[1]);
+        let budget = (window.cut_ms() > 0)
+            .then(|| std::time::Duration::from_millis(u64::from(window.cut_ms())));
+        let stood = self.walk.stands(walked, window.values);
+        let segment = self.walk.segment(stood, patches, budget);
+        let parts = segment.from..segment.to;
+        let ran = self
+            .engine
+            .encode(device, arena, grid.into(), window.values, parts);
+        if let Err(error) = ran {
+            self.walk.forget();
+            return Err(error.into());
+        }
+        if self.walk.ran(segment, walked, window.values) {
+            Ok(())
+        } else {
+            Err(AppleRefusal::TowerPassCut)
+        }
+    }
+
     /// **`encode_features`**: one image window appended to the seat's region, after the rows it
-    /// holds. Answers the rows added. Every rule is checked before any work.
+    /// holds. Answers the rows added. Every rule is checked before any work. **A window with a cut budget** (ABI 91) may
+    /// stop at a block's end ([`AppleRefusal::TowerPassCut`]), the seat as it was; the same window goes on from there.
     pub(crate) fn encode_features(
         &mut self,
         device: &MetalDevice,
@@ -1372,7 +1451,7 @@ impl VisionTowerModel {
     ) -> AppleResult<usize> {
         self.pool.admit(seat)?;
         let patch_values = self.engine.patch_values();
-        if window.flags != FEATURE_WINDOW_FLAG_IMAGE_PATCHES {
+        if !window.is_image() {
             return Err(AppleRefusal::NotComputed(
                 "a vision tower takes image windows only (FLAG_IMAGE_PATCHES): a mel window is \
                  refused"
@@ -1433,10 +1512,7 @@ impl VisionTowerModel {
             });
         }
         self.pool.mark_live(seat);
-        let encoded = self
-            .engine
-            .encode(device, arena, (grid_w, grid_h), window.values)
-            .map_err(AppleRefusal::from);
+        let encoded = self.encode_segment(device, arena, (seat, [grid_w, grid_h]), window);
         // a window that made no region keeps no record: a seat is charged while it holds its region
         if encoded.is_err() && fresh {
             self.release_to(seat, before)?;

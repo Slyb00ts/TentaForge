@@ -83,7 +83,7 @@ fn the_metal_tower_matches_the_reference_and_libmtmd() {
             .forward(grid_w, grid_h, &patches)
             .expect("the reference runs");
         let seconds = engine
-            .encode(&device, grid_w, grid_h, &patches)
+            .encode(&device, (grid_w, grid_h), &patches, 0..engine.parts())
             .expect("the Metal tower runs");
         let got = half_rows(&engine.rows()[..2 * want.len()]);
         let (cosine, l2) = compare(&got, &want, width);
@@ -135,13 +135,13 @@ fn the_metal_tower_on_larger_windows() {
         let patches = synthetic_patches(grid_w * grid_h, values);
         // One warm run, then the median of five.
         engine
-            .encode(&device, grid_w, grid_h, &patches)
+            .encode(&device, (grid_w, grid_h), &patches, 0..engine.parts())
             .expect("the Metal tower runs");
         let mut spans = Vec::new();
         for _ in 0..5 {
             let started = std::time::Instant::now();
             let seconds = engine
-                .encode(&device, grid_w, grid_h, &patches)
+                .encode(&device, (grid_w, grid_h), &patches, 0..engine.parts())
                 .expect("the Metal tower runs");
             spans.push((started.elapsed().as_secs_f64() * 1e3, seconds * 1e3));
         }

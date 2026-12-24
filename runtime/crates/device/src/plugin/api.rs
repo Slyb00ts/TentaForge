@@ -1507,7 +1507,9 @@ api_table! {
     ///   no cross region and no positions (`BUSY` otherwise: the host calls `drop_cross` between
     ///   windows). On `OK` the out parameter is the cross positions written. Complete on return, as
     ///   group 17 is: no event is minted. A failure inside the encoder leaves the seat with no
-    ///   region. A window's product is a function of that window's frames alone.
+    ///   region. A window's product is a function of that window's frames alone. An image window may
+    ///   carry a cut budget (ABI 91, [`FeatureWindowRepr`]): it then may answer `BUSY` recorded
+    ///   `a step is in flight: a-tower-pass-cut`, nothing committed, and the same window goes on.
     /// * `get_cross_region` answers [`CrossRegionRepr`]: whether the model needs a region, how
     ///   many cross positions, the bytes a seat holds for it (what placement charges) and the
     ///   feature shape the encoder takes. A model that needs none answers zeros.

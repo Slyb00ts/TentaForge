@@ -3382,7 +3382,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(90),
+        supported: AbiVersion(91),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3573,7 +3573,9 @@ fn abi33_refuses_other_versions() {
         ("v88, 2512 bytes", with(88, 2512), mismatch(88)),
         ("v89, 2464 bytes", with(89, 2464), mismatch(89)),
         ("v89, 2512 bytes", with(89, 2512), mismatch(89)),
-        ("v90, 2464 bytes", with(90, 2464), size_mismatch(2464)),
+        ("v90, 2464 bytes", with(90, 2464), mismatch(90)),
+        ("v90, 2512 bytes", with(90, 2512), mismatch(90)),
+        ("v91, 2464 bytes", with(91, 2464), size_mismatch(2464)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3609,7 +3611,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(90, 2512).admit(), Ok(()));
+    assert_eq!(with(91, 2512).admit(), Ok(()));
 }
 
 #[test]
@@ -5015,8 +5017,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 90);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(90));
+    assert_eq!(PLUGIN_ABI_VERSION, 91);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(91));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),

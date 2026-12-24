@@ -26,31 +26,26 @@
 //! **Head width.** The tower's heads are 72 wide; the attention kernel is cut for 80, so the query, key and value
 //! planes carry a head at a stride of 80 with zero padding (the padding adds nothing to a score or an output).
 //!
-//! **The region** is a pool of blocks of 16 rows (`projection` half-precision values a row) shared by every seat; a seat's
-//! windows' rows are laid end to end in the blocks its table names (the seat pool maps them as the windows arrive and
-//! takes them back at `drop_cross`), so a seat holds what its images need and nothing is allocated while a window is encoded.
+//! The seats, their region of image rows and a window's admission are [`crate::vision_region`]'s.
 
 use std::sync::Arc;
 
-use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
+use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, Function, LoadedModule, Stream};
 use crate::emitter::kernels::{
     encoder_attention::NO_RADIUS, encoder_flash, f16_gemm, vision_kernels, whisper_kernels,
 };
-use crate::engine::held::{self, HeldKind};
+use crate::engine::held;
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
+use crate::vision_region::{NvidiaVisionEngine, PATCH_MERGE, RegionRows, TowerFrame, TowerGraph};
 use crate::weight_fill::{EngineCut, Pull, Pulled, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
 /// The padded width of an attention head in the query, key and value planes.
 const HEAD_PADDED: usize = 80;
-/// The spatial merge: a merged row is a `PATCH_MERGE x PATCH_MERGE` group of patches.
-const PATCH_MERGE: usize = 2;
 /// The most rows a seat's region may hold (ABI 37: an image region has at most this many positions).
 pub const VISION_MAX_ROWS: usize = 4096;
-/// The rows one block of the region pool holds (the pool block of the seat pool: 16 positions).
-pub const REGION_BLOCK_ROWS: usize = 16;
 
 /// **The geometry of a tower.**
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,23 +178,17 @@ impl NvidiaVisionShape {
         self.ffn.div_ceil(32) * 32
     }
 
-    /// The bytes one block of the region pool takes: `REGION_BLOCK_ROWS` rows of `projection` half-precision values.
+    /// What the tower takes in windows of up to `max_patches` patches, and leaves.
     #[must_use]
-    pub const fn region_block_bytes(&self) -> u64 {
-        (REGION_BLOCK_ROWS * self.projection * 2) as u64
-    }
-
-    /// The blocks one seat may hold at the most: `max_rows` rows.
-    #[must_use]
-    pub const fn region_blocks_per_seat(&self) -> usize {
-        self.max_rows.div_ceil(REGION_BLOCK_ROWS)
-    }
-
-    /// The most bytes one seat may hold of the region pool: `max_rows` rows of `projection` half-precision values (what
-    /// `get_cross_region` answers; the seats draw their blocks from one pool).
-    #[must_use]
-    pub const fn region_bytes(&self) -> u64 {
-        (self.max_rows * self.projection * 2) as u64
+    pub(crate) const fn frame(&self, max_patches: usize) -> TowerFrame {
+        TowerFrame {
+            patch_values: self.patch_values,
+            projection: self.projection,
+            max_patches,
+            max_side: max_patches,
+            seat_rows: self.max_rows,
+            breaks: false,
+        }
     }
 
     /// The device bytes the window buffers take for windows of up to `max_patches` patches.
@@ -222,13 +211,8 @@ impl NvidiaVisionShape {
     pub(crate) fn step_sizes(&self, max_patches: usize) -> Vec<u64> {
         self.window_sizes(max_patches)
             .into_iter()
-            .chain([self.table_bytes()])
+            .chain([self.frame(max_patches).table_bytes()])
             .collect()
-    }
-
-    /// The bytes of one window's block table.
-    const fn table_bytes(&self) -> u64 {
-        4 * (self.region_blocks_per_seat() as u64 + 2)
     }
 }
 
@@ -392,10 +376,72 @@ struct Block {
     down: ProductMat,
 }
 
-struct Kernels {
-    _modules: Vec<Arc<LoadedModule>>,
+/// **The products of half-precision weights** with half-precision rows, a small batch by the program of its size.
+pub(crate) struct HalfProducts {
     product: Function,
     matvec: [Function; 3],
+}
+
+impl HalfProducts {
+    pub(crate) fn load(card: &Arc<Card>, keep: &mut Vec<Arc<LoadedModule>>) -> R<Self> {
+        let t: Target = crate::engine::target_of(card)?;
+        let (stages, blocks_per_sm) = f16_gemm::f16_gemm_stages_for(card.info().compute_capability);
+        Ok(Self {
+            product: load_kernel(
+                card,
+                e(f16_gemm::f16_gemm_variant(t, stages, blocks_per_sm))?,
+                keep,
+            )?,
+            matvec: [
+                load_kernel(card, e(f16_gemm::f16_matvec_tiled(t, 1))?, keep)?,
+                load_kernel(card, e(f16_gemm::f16_matvec_tiled(t, 2))?, keep)?,
+                load_kernel(card, e(f16_gemm::f16_matvec_tiled(t, 4))?, keep)?,
+            ],
+        })
+    }
+
+    /// The product of `rows` rows of `x` with `w`'s `[columns, outputs]` tiles into `out` as `flags` say; `bias` is read
+    /// under [`f16_gemm::FLAG_BIAS`] alone.
+    pub(crate) fn launch(
+        &self,
+        stream: &Stream,
+        [x, w, bias, out]: [Arg<'_>; 4],
+        [columns, outputs, rows]: [u32; 3],
+        flags: u32,
+    ) -> R<()> {
+        let args = [
+            w,
+            x,
+            bias,
+            out,
+            Arg::U32(columns),
+            Arg::U32(outputs),
+            Arg::U32(rows),
+            Arg::U32(flags),
+            Arg::U32(outputs),
+            Arg::U32(0),
+        ];
+        if let Some((groups, g)) = f16_gemm::f16_matvec_launch_config(columns, outputs, rows) {
+            self.matvec[groups.trailing_zeros() as usize].launch(
+                g.grid,
+                g.block,
+                0,
+                &args,
+                Some(stream),
+            )?;
+        } else {
+            let g =
+                f16_gemm::f16_gemm_launch_config(columns, outputs, rows).ok_or("product launch")?;
+            self.product
+                .launch(g.grid, g.block, 0, &args, Some(stream))?;
+        }
+        Ok(())
+    }
+}
+
+struct Kernels {
+    _modules: Vec<Arc<LoadedModule>>,
+    products: HalfProducts,
     to_half: Function,
     layer_norm_half: Function,
     pos_add: Function,
@@ -429,13 +475,9 @@ struct Scratch {
     cs: DeviceBuffer,
 }
 
-/// **The vision tower of one model on one card.**
-pub struct NvidiaVisionEngine {
-    card: Arc<Card>,
-    stream: Stream,
+/// **The Qwen3-VL tower's graph on one card.**
+struct QwenGraph {
     shape: NvidiaVisionShape,
-    seats: usize,
-    max_patches: usize,
     kernels: Kernels,
     patch: ProductMat,
     positions: DeviceBuffer,
@@ -444,57 +486,6 @@ pub struct NvidiaVisionEngine {
     merger_up: ProductMat,
     merger_down: ProductMat,
     scratch: Scratch,
-    /// The region pool: `[block][row of the block][projection]`, half precision, the blocks every seat's windows are laid
-    /// in (a seat's table names them in row order).
-    region: DeviceBuffer,
-    pool_blocks: usize,
-    /// The pool blocks each seat's rows lie in, in row order (the seat pool's table row, set before a window is encoded).
-    tables: Vec<Vec<u32>>,
-    /// The block table of the window being written, on the card.
-    table_d: DeviceBuffer,
-    /// The windows each seat holds: the merged grid `(columns, rows)` of each, in call order.
-    windows: Vec<Vec<(u32, u32)>>,
-    /// What the build's weights and step buffers take on the card ([`Self::held_on_card_bytes`]).
-    weights_held: u64,
-    steps_held: u64,
-    /// Of `steps_held`, the seats' region of merged rows ([`Self::seat_caches_bytes`]).
-    seat_caches_held: u64,
-    /// The reservations the small weights and the small step buffers lie in: kept while the tower lives, and
-    /// dropped after every buffer above that is a range of them.
-    _small_weights: Option<crate::driver::GrowableBuffer>,
-    _small_steps: Option<crate::driver::GrowableBuffer>,
-    /// The weights and the step buffers as accounts of the card's ledger (ADR-0069 step 2a), given back with the
-    /// tower.
-    _class_accounts: Vec<tenta_cache::device_ledger::Account>,
-}
-
-/// Why a word was refused; every rule is checked before any work.
-#[derive(Debug, PartialEq, Eq)]
-pub enum NvidiaVisionError {
-    /// The seat is not in the state the word needs: the ADR's `BUSY`.
-    Busy(&'static str),
-    /// The call names something the model or the seat cannot hold: the ADR's `INVALID`.
-    Invalid(&'static str),
-    /// A driver or kernel failure.
-    Engine(EngineError),
-}
-
-impl std::fmt::Display for NvidiaVisionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy(why) => write!(formatter, "busy: {why}"),
-            Self::Invalid(why) => write!(formatter, "invalid: {why}"),
-            Self::Engine(error) => write!(formatter, "{error:?}"),
-        }
-    }
-}
-
-impl std::error::Error for NvidiaVisionError {}
-
-impl From<EngineError> for NvidiaVisionError {
-    fn from(error: EngineError) -> Self {
-        Self::Engine(error)
-    }
 }
 
 /// **`bytes` of zeros written at the cut** into `buffer` from `at`: a padding the fill never names.
@@ -757,35 +748,32 @@ impl NvidiaVisionEngine {
         max_patches: usize,
         pool_blocks: usize,
     ) -> R<EngineCut<Self>> {
-        // every buffer the build allocates is counted at what its allocation takes (the memory contract's C6): the
-        // weights, and as step buffers the window's scratch (one window's table among it) and the seats' region of merged rows
-        let weights_held = held::Held::open(card, HeldKind::Weights);
-        let steps_held = held::Held::open(card, HeldKind::Steps);
         shape.admit()?;
-        if seats == 0
-            || pool_blocks == 0
-            || max_patches == 0
-            || max_patches > shape.max_rows * PATCH_MERGE * PATCH_MERGE
-            || (pool_blocks * REGION_BLOCK_ROWS * shape.projection) as u64 >= 1 << 40
-        {
-            return Err(EngineError(
-                "no seat, or windows or seats the tower does not hold".into(),
-            ));
+        if max_patches == 0 || max_patches > shape.max_rows * PATCH_MERGE * PATCH_MERGE {
+            return Err(EngineError("windows the tower does not hold".into()));
         }
+        Self::cut_of(
+            card,
+            shape.frame(max_patches),
+            (seats, pool_blocks),
+            |fill| QwenGraph::cut(card, fill, shape, max_patches),
+        )
+    }
+}
+
+impl QwenGraph {
+    /// The weights allocated and named in `fill`, then the buffers of windows of up to `max_patches` patches.
+    #[allow(clippy::too_many_lines)]
+    fn cut(
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        shape: NvidiaVisionShape,
+        max_patches: usize,
+    ) -> R<Self> {
         let t: Target = crate::engine::target_of(card)?;
         let mut keep = Vec::new();
-        let (stages, blocks_per_sm) = f16_gemm::f16_gemm_stages_for(card.info().compute_capability);
         let kernels = Kernels {
-            product: load_kernel(
-                card,
-                e(f16_gemm::f16_gemm_variant(t, stages, blocks_per_sm))?,
-                &mut keep,
-            )?,
-            matvec: [
-                load_kernel(card, e(f16_gemm::f16_matvec_tiled(t, 1))?, &mut keep)?,
-                load_kernel(card, e(f16_gemm::f16_matvec_tiled(t, 2))?, &mut keep)?,
-                load_kernel(card, e(f16_gemm::f16_matvec_tiled(t, 4))?, &mut keep)?,
-            ],
+            products: HalfProducts::load(card, &mut keep)?,
             to_half: load_kernel(card, e(encoder_flash::f32_to_f16_rows(t))?, &mut keep)?,
             layer_norm_half: load_kernel(
                 card,
@@ -811,17 +799,16 @@ impl NvidiaVisionEngine {
         let merged = PATCH_MERGE * PATCH_MERGE * hidden;
 
         // the patch projection: the two temporal taps share one input, so the weight is their sum (taken in the pull)
-        let mut fill = WeightFill::default();
         let patch = product_cut(
             card,
-            &mut fill,
+            fill,
             &[(PATCH_TAPS[0], Some("v.patch_embd.bias"))],
             (hidden, shape.patch_values),
             (hidden, shape.patch_values),
         )?;
         let positions = table_cut(
             card,
-            &mut fill,
+            fill,
             "v.position_embd.weight",
             shape.position_side * shape.position_side,
             hidden,
@@ -831,10 +818,10 @@ impl NvidiaVisionEngine {
         for l in 0..shape.blocks {
             let p = format!("v.blk.{l}");
             blocks.push(Block {
-                ln1: norm_cut(card, &mut fill, &format!("{p}.ln1"), hidden)?,
+                ln1: norm_cut(card, fill, &format!("{p}.ln1"), hidden)?,
                 qkv: matrix_of(
                     card,
-                    &mut fill,
+                    fill,
                     &format!("{p}.attn_qkv"),
                     hidden,
                     3 * hidden,
@@ -843,17 +830,17 @@ impl NvidiaVisionEngine {
                 )?,
                 out: matrix_of(
                     card,
-                    &mut fill,
+                    fill,
                     &format!("{p}.attn_out"),
                     hidden,
                     hidden,
                     hidden,
                     hidden,
                 )?,
-                ln2: norm_cut(card, &mut fill, &format!("{p}.ln2"), hidden)?,
+                ln2: norm_cut(card, fill, &format!("{p}.ln2"), hidden)?,
                 up: matrix_of(
                     card,
-                    &mut fill,
+                    fill,
                     &format!("{p}.ffn_up"),
                     hidden,
                     ffn,
@@ -862,7 +849,7 @@ impl NvidiaVisionEngine {
                 )?,
                 down: matrix_of(
                     card,
-                    &mut fill,
+                    fill,
                     &format!("{p}.ffn_down"),
                     ffn,
                     hidden,
@@ -871,11 +858,11 @@ impl NvidiaVisionEngine {
                 )?,
             });
         }
-        let post_ln = norm_cut(card, &mut fill, "v.post_ln", hidden)?;
-        let merger_up = matrix_of(card, &mut fill, "mm.0", merged, merged, merged, merged)?;
+        let post_ln = norm_cut(card, fill, "v.post_ln", hidden)?;
+        let merger_up = matrix_of(card, fill, "mm.0", merged, merged, merged, merged)?;
         let merger_down = matrix_of(
             card,
-            &mut fill,
+            fill,
             "mm.2",
             merged,
             shape.projection,
@@ -911,25 +898,8 @@ impl NvidiaVisionEngine {
             grid_coords: zeros(grid_coords)?,
             cs: zeros(cs)?,
         };
-        let before_seat_caches = steps_held.taken();
-        let region = held::step_zeros(
-            card,
-            pool_blocks * usize::try_from(shape.region_block_bytes()).map_err(fail)?,
-        )?;
-        let seat_caches_held = steps_held.taken() - before_seat_caches;
-        // one window's block table, rewritten a window: scratch, not a seat's
-        let table_d = zeros(shape.table_bytes())?;
-        let (weights_held, small_weights) = weights_held.close();
-        let (steps_held, small_steps) = steps_held.close();
-        let class_accounts = held::class_accounts(card, weights_held, steps_held);
-        let engine = Self {
-            card: Arc::clone(card),
-            stream: card
-                .create_stream(crate::driver::StreamKind::blocking())
-                .map_err(fail)?,
+        Ok(Self {
             shape,
-            seats,
-            max_patches,
             kernels,
             patch,
             positions,
@@ -938,281 +908,47 @@ impl NvidiaVisionEngine {
             merger_up,
             merger_down,
             scratch,
-            region,
-            pool_blocks,
-            tables: vec![Vec::new(); seats],
-            table_d,
-            windows: vec![Vec::new(); seats],
-            weights_held,
-            steps_held,
-            seat_caches_held,
-            _small_weights: small_weights,
-            _small_steps: small_steps,
-            _class_accounts: class_accounts,
-        };
-        Ok(EngineCut::of(engine, fill))
+        })
     }
 
-    /// **The bytes the tower's weights and its step buffers hold on the card**, as the build counted them
-    /// (`engine::held`): what its `Weights` and `Fixed` accounts of the card's ledger hold.
-    #[must_use]
-    pub const fn held_on_card_bytes(&self) -> (u64, u64) {
-        (self.weights_held, self.steps_held)
-    }
-
-    /// **The part of the step buffers' count that is the seats' region of merged rows** (charged to `Fixed` with the scratch: this
-    /// engine cuts them whole for its seats at the build, seats-mode; the host prices them outside the working set).
-    /// The pass scratch is the step buffers' count less this.
-    #[must_use]
-    pub const fn seat_caches_bytes(&self) -> u64 {
-        self.seat_caches_held
-    }
-
-    /// The seats the engine holds regions for.
-    #[must_use]
-    pub const fn seats(&self) -> usize {
-        self.seats
-    }
-
-    /// The tower's geometry.
-    #[must_use]
-    pub const fn shape(&self) -> &NvidiaVisionShape {
-        &self.shape
-    }
-
-    /// The most patches one window may hold.
-    #[must_use]
-    pub const fn max_patches(&self) -> usize {
-        self.max_patches
-    }
-
-    /// The rows the seat's region holds.
-    #[must_use]
-    pub fn rows(&self, slot: usize) -> usize {
-        self.windows
-            .get(slot)
-            .map_or(0, |w| w.iter().map(|(x, y)| (*x * *y) as usize).sum())
-    }
-
-    /// The merged grids `(columns, rows)` of the windows the seat holds, in call order.
-    #[must_use]
-    pub fn window_grids(&self, slot: usize) -> &[(u32, u32)] {
-        self.windows.get(slot).map_or(&[], Vec::as_slice)
-    }
-
-    /// The device buffer of the region pool, `[block][row of the block][projection]` half precision.
-    #[must_use]
-    pub const fn region(&self) -> &DeviceBuffer {
-        &self.region
-    }
-
-    /// The blocks the region pool holds.
-    #[must_use]
-    pub const fn pool_blocks(&self) -> usize {
-        self.pool_blocks
-    }
-
-    /// **Names the pool blocks the seat's rows lie in**, in row order: the block ids of the seat pool's table row for the seat.
-    /// A window is written only into blocks named here.
-    ///
-    /// # Errors
-    /// A seat outside the engine's or a block outside the pool.
-    pub fn set_table(&mut self, slot: usize, row: &[u32]) -> Result<(), NvidiaVisionError> {
-        let table = self
-            .tables
-            .get_mut(slot)
-            .ok_or(NvidiaVisionError::Invalid("a seat outside the engine's"))?;
-        if row.iter().any(|block| *block as usize >= self.pool_blocks) {
-            return Err(NvidiaVisionError::Invalid(
-                "a block outside the region pool",
-            ));
-        }
-        row.clone_into(table);
-        Ok(())
-    }
-
-    /// **Releases the seat's region**: its windows are forgotten and its blocks are the seat pool's to hand out again.
-    ///
-    /// # Errors
-    /// A seat outside the engine's.
-    pub fn drop_region(&mut self, slot: usize) -> Result<(), NvidiaVisionError> {
-        self.windows
-            .get_mut(slot)
-            .ok_or(NvidiaVisionError::Invalid("a seat outside the engine's"))?
-            .clear();
-        if let Some(table) = self.tables.get_mut(slot) {
-            table.clear();
-        }
-        Ok(())
-    }
-
-    /// **Reads the seat's rows back** as half-precision bits, `rows * projection` of them.
-    ///
-    /// # Errors
-    /// A seat outside the engine's or a driver failure.
-    pub fn read_rows(&self, slot: usize) -> Result<Vec<u16>, NvidiaVisionError> {
-        self.read_rows_range(slot, 0, self.rows(slot))
-    }
-
-    /// **Reads `count` rows of the seat's region from row `first`** as half-precision bits, gathered from the blocks the rows
-    /// lie in (adjacent blocks in one read).
-    ///
-    /// # Errors
-    /// A seat outside the engine's, a range past the rows held or blocks not named, or a driver failure.
-    pub fn read_rows_range(
-        &self,
-        slot: usize,
-        first: usize,
-        count: usize,
-    ) -> Result<Vec<u16>, NvidiaVisionError> {
-        if slot >= self.seats {
-            return Err(NvidiaVisionError::Invalid("a seat outside the engine's"));
-        }
-        if first
-            .checked_add(count)
-            .is_none_or(|end| end > self.rows(slot))
-        {
-            return Err(NvidiaVisionError::Invalid(
-                "rows past the ones the region holds",
-            ));
-        }
-        let width = self.shape.projection * 2;
-        let table = &self.tables[slot];
-        let mut bytes = vec![0u8; count * width];
-        let mut done = 0;
-        while done < count {
-            let row = first + done;
-            let (block, within) = (row / REGION_BLOCK_ROWS, row % REGION_BLOCK_ROWS);
-            let start = *table.get(block).ok_or(NvidiaVisionError::Invalid(
-                "a row in a block the seat was not given",
-            ))? as usize;
-            // rows of this block and of the blocks after it that follow it in the pool
-            let mut run = (REGION_BLOCK_ROWS - within).min(count - done);
-            let mut next = block + 1;
-            while done + run < count
-                && table
-                    .get(next)
-                    .is_some_and(|b| *b as usize == start + (next - block))
-            {
-                run = (run + REGION_BLOCK_ROWS).min(count - done);
-                next += 1;
-            }
-            let at = (start * REGION_BLOCK_ROWS + within) * width;
-            self.region
-                .view(at, run * width)
-                .map_err(fail)?
-                .read(&mut bytes[done * width..(done + run) * width])
-                .map_err(fail)?;
-            done += run;
-        }
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect())
-    }
-
-    /// **Runs the tower on one window** and appends its rows to the seat's region. `grid_w` and `grid_h` are the patch grid
-    /// before the merge (both even); `patches` are `grid_w * grid_h` patch vectors of `patch_values` values in merge-group
-    /// order. Answers the rows appended.
-    ///
-    /// # Errors
-    /// [`NvidiaVisionError::Invalid`] for a seat or a window the tower does not take (an odd or empty grid, a buffer of another
-    /// length, a value that is not finite, a window past the engine's, a region that would hold more than
-    /// `max_rows` rows), or a driver failure (which leaves the seat as it was).
-    pub fn encode_window(
-        &mut self,
-        slot: usize,
-        grid_w: usize,
-        grid_h: usize,
-        patches: &[f32],
-    ) -> Result<usize, NvidiaVisionError> {
-        if slot >= self.seats {
-            return Err(NvidiaVisionError::Invalid("a seat outside the engine's"));
-        }
-        let n = grid_w
-            .checked_mul(grid_h)
-            .ok_or(NvidiaVisionError::Invalid("a grid past the engine's"))?;
-        if grid_w == 0
-            || grid_h == 0
-            || !grid_w.is_multiple_of(PATCH_MERGE)
-            || !grid_h.is_multiple_of(PATCH_MERGE)
-            || n > self.max_patches
-        {
-            return Err(NvidiaVisionError::Invalid("a grid the tower does not take"));
-        }
-        if patches.len() != n * self.shape.patch_values || !patches.iter().all(|v| v.is_finite()) {
-            return Err(NvidiaVisionError::Invalid(
-                "patch values that are not the grid's, or not finite",
-            ));
-        }
-        let rows = n / (PATCH_MERGE * PATCH_MERGE);
-        let held = self.rows(slot);
-        if held + rows > self.shape.max_rows {
-            return Err(NvidiaVisionError::Invalid(
-                "a region past the rows a seat holds",
-            ));
-        }
-        let blocks = (held + rows).div_ceil(REGION_BLOCK_ROWS);
-        if self.tables[slot].len() < blocks {
-            return Err(NvidiaVisionError::Invalid(
-                "the seat's rows are not mapped to region blocks",
-            ));
-        }
-        if let Err(error) = self.run_window(slot, held, grid_w, grid_h, patches) {
-            // launches already queued still read the window buffers
-            let _ = self.card.synchronize();
-            return Err(error.into());
-        }
-        self.windows[slot].push(((grid_w / PATCH_MERGE) as u32, (grid_h / PATCH_MERGE) as u32));
-        Ok(rows)
-    }
-
-    fn convert(&self, input: Arg<'_>, output: Arg<'_>, count: u32) -> R<()> {
+    fn convert(&self, stream: &Stream, input: Arg<'_>, output: Arg<'_>, count: u32) -> R<()> {
         let c = encoder_flash::convert_launch_config(count).ok_or("convert launch")?;
         self.kernels.to_half.launch(
             c.grid,
             c.block,
             0,
             &[input, output, Arg::U32(count)],
-            Some(&self.stream),
+            Some(stream),
         )?;
         Ok(())
     }
 
     /// The product of `rows` rows of `x` (half precision, `w.k` columns) with `w` and its bias, into `out` as the flags say.
-    fn gemm(&self, x: Arg<'_>, w: &ProductMat, out: Arg<'_>, rows: u32, flags: u32) -> R<()> {
-        let args = [
-            Arg::Ptr(&w.w),
-            x,
-            Arg::Ptr(&w.bias),
-            out,
-            Arg::U32(w.k),
-            Arg::U32(w.n),
-            Arg::U32(rows),
-            Arg::U32(flags | f16_gemm::FLAG_BIAS),
-            Arg::U32(w.n),
-            Arg::U32(0),
-        ];
-        if let Some((groups, g)) = f16_gemm::f16_matvec_launch_config(w.k, w.n, rows) {
-            self.kernels.matvec[groups.trailing_zeros() as usize].launch(
-                g.grid,
-                g.block,
-                0,
-                &args,
-                Some(&self.stream),
-            )?;
-        } else {
-            let g = f16_gemm::f16_gemm_launch_config(w.k, w.n, rows).ok_or("product launch")?;
-            self.kernels
-                .product
-                .launch(g.grid, g.block, 0, &args, Some(&self.stream))?;
-        }
-        Ok(())
+    fn gemm(
+        &self,
+        stream: &Stream,
+        x: Arg<'_>,
+        w: &ProductMat,
+        out: Arg<'_>,
+        rows: u32,
+        flags: u32,
+    ) -> R<()> {
+        self.kernels.products.launch(
+            stream,
+            [x, Arg::Ptr(&w.w), Arg::Ptr(&w.bias), out],
+            [w.k, w.n, rows],
+            flags | f16_gemm::FLAG_BIAS,
+        )
     }
 
-    fn layer_norm_half(&self, x: Arg<'_>, n: &Norm, y: Arg<'_>, rows: u32) -> R<()> {
+    fn layer_norm_half(
+        &self,
+        stream: &Stream,
+        x: Arg<'_>,
+        n: &Norm,
+        y: Arg<'_>,
+        rows: u32,
+    ) -> R<()> {
         let c = whisper_kernels::layer_norm_launch_config(rows).ok_or("layer norm launch")?;
         self.kernels.layer_norm_half.launch(
             c.grid,
@@ -1226,7 +962,7 @@ impl NvidiaVisionEngine {
                 Arg::U32(u32::try_from(self.shape.hidden).map_err(fail)?),
                 f(self.shape.epsilon),
             ],
-            Some(&self.stream),
+            Some(stream),
         )?;
         Ok(())
     }
@@ -1270,44 +1006,63 @@ impl NvidiaVisionEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn run_window(
-        &self,
-        slot: usize,
-        held: usize,
-        grid_w: usize,
-        grid_h: usize,
-        patches: &[f32],
-    ) -> R<()> {
-        let s = &self.scratch;
-        let shape = &self.shape;
-        let n = u32::try_from(grid_w * grid_h).map_err(fail)?;
-        let (hidden, heads) = (shape.hidden as u32, shape.heads as u32);
-        let (head_dim, padded) = (shape.head_dim() as u32, HEAD_PADDED as u32);
-        self.upload_window_tables(grid_w, grid_h)?;
+    /// The rows of the stream from patch `first` to `end`.
+    fn stream_rows(&self, first: usize, end: usize) -> R<DeviceView<'_>> {
+        let bytes = self.shape.hidden * 4;
+        self.scratch
+            .x
+            .view(first * bytes, (end - first) * bytes)
+            .map_err(fail)
+    }
 
-        let patch_count = n as usize;
-        let tile_rows = tiles(patch_count, WINDOW_TILE_ROWS);
-        let hidden_bytes = shape.hidden * 4;
-        let plane_bytes = shape.heads * HEAD_PADDED * 2;
-        let attended_bytes = shape.heads * HEAD_PADDED * 4;
-        let row_bytes = shape.projection * 2;
-        if row_bytes > PATCH_MERGE * PATCH_MERGE * hidden_bytes {
+    fn gelu_to_half(&self, stream: &Stream, input: Arg<'_>, output: Arg<'_>, count: u32) -> R<()> {
+        let c = vision_kernels::elements_launch_config(count).ok_or("gelu launch")?;
+        self.kernels.gelu.launch(
+            c.grid,
+            c.block,
+            0,
+            &[input, output, Arg::U32(count)],
+            Some(stream),
+        )?;
+        Ok(())
+    }
+}
+
+impl TowerGraph for QwenGraph {
+    fn blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// The patch projection and the interpolated position table.
+    fn start(&self, stream: &Stream, [grid_w, grid_h]: [usize; 2], patches: &[f32]) -> R<()> {
+        let (s, shape) = (&self.scratch, &self.shape);
+        let n = u32::try_from(grid_w * grid_h).map_err(fail)?;
+        let hidden = shape.hidden as u32;
+        if shape.projection * 2 > PATCH_MERGE * PATCH_MERGE * shape.hidden * 4 {
             return Err("merged rows outgrow the stream".into());
         }
-
-        // the patch projection and the interpolated position table
-        for &(first, end) in &tile_rows {
+        self.upload_window_tables(grid_w, grid_h)?;
+        for (first, end) in tiles(n as usize, WINDOW_TILE_ROWS) {
             let rows = (end - first) as u32;
             let values = shape.patch_values;
             s.big
                 .write(&f32_bytes(&patches[first * values..end * values]))
                 .map_err(fail)?;
-            self.convert(Arg::Ptr(&s.big), Arg::Ptr(&s.half), rows * values as u32)?;
-            let out =
-                s.x.view(first * hidden_bytes, rows as usize * hidden_bytes)
-                    .map_err(fail)?;
-            self.gemm(Arg::Ptr(&s.half), &self.patch, Arg::View(&out), rows, 0)?;
+            self.convert(
+                stream,
+                Arg::Ptr(&s.big),
+                Arg::Ptr(&s.half),
+                rows * values as u32,
+            )?;
+            let out = self.stream_rows(first, end)?;
+            self.gemm(
+                stream,
+                Arg::Ptr(&s.half),
+                &self.patch,
+                Arg::View(&out),
+                rows,
+                0,
+            )?;
         }
         let c = vision_kernels::pos_add_launch_config(n, hidden).ok_or("position launch")?;
         self.kernels.pos_add.launch(
@@ -1321,145 +1076,181 @@ impl NvidiaVisionEngine {
                 Arg::U32(hidden),
                 Arg::U32(shape.position_side as u32),
             ],
-            Some(&self.stream),
+            Some(stream),
         )?;
+        Ok(())
+    }
 
-        for block in &self.blocks {
-            for &(first, end) in &tile_rows {
-                let rows = (end - first) as u32;
-                let stream_rows =
-                    s.x.view(first * hidden_bytes, rows as usize * hidden_bytes)
-                        .map_err(fail)?;
-                self.layer_norm_half(Arg::View(&stream_rows), &block.ln1, Arg::Ptr(&s.half), rows)?;
-                self.gemm(Arg::Ptr(&s.half), &block.qkv, Arg::Ptr(&s.big), rows, 0)?;
-                let split_total = rows * heads * padded;
-                let coords = s
-                    .grid_coords
-                    .view(first * 8, rows as usize * 8)
-                    .map_err(fail)?;
-                let span = rows as usize * plane_bytes;
-                let q = s.q.view(first * plane_bytes, span).map_err(fail)?;
-                let k = s.k.view(first * plane_bytes, span).map_err(fail)?;
-                let v = s.v.view(first * plane_bytes, span).map_err(fail)?;
-                let c =
-                    vision_kernels::elements_launch_config(split_total).ok_or("split launch")?;
-                self.kernels.rotary_split.launch(
-                    c.grid,
-                    c.block,
-                    0,
-                    &[
-                        Arg::Ptr(&s.big),
-                        Arg::Ptr(&s.cs),
-                        Arg::View(&coords),
-                        Arg::View(&q),
-                        Arg::View(&k),
-                        Arg::View(&v),
-                        Arg::U32(split_total),
-                        Arg::U32(heads),
-                        Arg::U32(head_dim),
-                        Arg::U32(padded),
-                    ],
-                    Some(&self.stream),
-                )?;
-            }
-            let a = encoder_flash::flash_launch_config(n, heads).ok_or("flash launch")?;
-            self.kernels.flash.launch(
-                a.grid,
-                a.block,
+    #[allow(clippy::too_many_lines)]
+    fn block(&self, stream: &Stream, [grid_w, grid_h]: [usize; 2], at: usize) -> R<()> {
+        let (s, shape) = (&self.scratch, &self.shape);
+        let block = &self.blocks[at];
+        let n = u32::try_from(grid_w * grid_h).map_err(fail)?;
+        let heads = shape.heads as u32;
+        let (head_dim, padded) = (shape.head_dim() as u32, HEAD_PADDED as u32);
+        let tile_rows = tiles(n as usize, WINDOW_TILE_ROWS);
+        let plane_bytes = shape.heads * HEAD_PADDED * 2;
+        let attended_bytes = shape.heads * HEAD_PADDED * 4;
+        for &(first, end) in &tile_rows {
+            let rows = (end - first) as u32;
+            let stream_rows = self.stream_rows(first, end)?;
+            self.layer_norm_half(
+                stream,
+                Arg::View(&stream_rows),
+                &block.ln1,
+                Arg::Ptr(&s.half),
+                rows,
+            )?;
+            self.gemm(
+                stream,
+                Arg::Ptr(&s.half),
+                &block.qkv,
+                Arg::Ptr(&s.big),
+                rows,
+                0,
+            )?;
+            let split_total = rows * heads * padded;
+            let coords = s
+                .grid_coords
+                .view(first * 8, rows as usize * 8)
+                .map_err(fail)?;
+            let span = rows as usize * plane_bytes;
+            let q = s.q.view(first * plane_bytes, span).map_err(fail)?;
+            let k = s.k.view(first * plane_bytes, span).map_err(fail)?;
+            let v = s.v.view(first * plane_bytes, span).map_err(fail)?;
+            let c = vision_kernels::elements_launch_config(split_total).ok_or("split launch")?;
+            self.kernels.rotary_split.launch(
+                c.grid,
+                c.block,
                 0,
                 &[
-                    Arg::Ptr(&s.q),
-                    Arg::Ptr(&s.k),
-                    Arg::Ptr(&s.v),
-                    Arg::Ptr(&s.attended),
-                    Arg::U32(n),
-                    Arg::U32(heads),
-                    Arg::U32(heads),
-                    Arg::U32(0),
-                    Arg::U32(NO_RADIUS),
-                    f(1.0 / (head_dim as f32).sqrt()),
-                    Arg::U32(0),
-                ],
-                Some(&self.stream),
-            )?;
-            for &(first, end) in &tile_rows {
-                let rows = (end - first) as u32;
-                let compact_total = rows * heads * head_dim;
-                let attended = s
-                    .attended
-                    .view(first * attended_bytes, rows as usize * attended_bytes)
-                    .map_err(fail)?;
-                let c = vision_kernels::elements_launch_config(compact_total)
-                    .ok_or("compact launch")?;
-                self.kernels.compact.launch(
-                    c.grid,
-                    c.block,
-                    0,
-                    &[
-                        Arg::View(&attended),
-                        Arg::Ptr(&s.half),
-                        Arg::U32(compact_total),
-                        Arg::U32(heads),
-                        Arg::U32(head_dim),
-                        Arg::U32(padded),
-                    ],
-                    Some(&self.stream),
-                )?;
-                let stream_rows =
-                    s.x.view(first * hidden_bytes, rows as usize * hidden_bytes)
-                        .map_err(fail)?;
-                self.gemm(
-                    Arg::Ptr(&s.half),
-                    &block.out,
-                    Arg::View(&stream_rows),
-                    rows,
-                    f16_gemm::FLAG_ACCUMULATE,
-                )?;
-            }
-            for &(first, end) in &tile_rows {
-                let rows = (end - first) as u32;
-                let stream_rows =
-                    s.x.view(first * hidden_bytes, rows as usize * hidden_bytes)
-                        .map_err(fail)?;
-                self.layer_norm_half(Arg::View(&stream_rows), &block.ln2, Arg::Ptr(&s.half), rows)?;
-                self.gemm(Arg::Ptr(&s.half), &block.up, Arg::Ptr(&s.big), rows, 0)?;
-                self.gelu_to_half(
                     Arg::Ptr(&s.big),
-                    Arg::Ptr(&s.activated),
-                    rows * shape.ffn_padded() as u32,
-                )?;
-                self.gemm(
-                    Arg::Ptr(&s.activated),
-                    &block.down,
-                    Arg::View(&stream_rows),
-                    rows,
-                    f16_gemm::FLAG_ACCUMULATE,
-                )?;
-            }
+                    Arg::Ptr(&s.cs),
+                    Arg::View(&coords),
+                    Arg::View(&q),
+                    Arg::View(&k),
+                    Arg::View(&v),
+                    Arg::U32(split_total),
+                    Arg::U32(heads),
+                    Arg::U32(head_dim),
+                    Arg::U32(padded),
+                ],
+                Some(stream),
+            )?;
         }
-
-        // the post LayerNorm, then four consecutive patches read as one row; the merged rows are produced at the front of
-        // the residual stream, below the rows still to be read, and laid into the seat's blocks by one scatter
-        let merged_rows = n / (PATCH_MERGE * PATCH_MERGE) as u32;
-        for &(first, end) in &tiles(
-            merged_rows as usize,
-            WINDOW_TILE_ROWS / PATCH_MERGE / PATCH_MERGE,
-        ) {
+        let a = encoder_flash::flash_launch_config(n, heads).ok_or("flash launch")?;
+        self.kernels.flash.launch(
+            a.grid,
+            a.block,
+            0,
+            &[
+                Arg::Ptr(&s.q),
+                Arg::Ptr(&s.k),
+                Arg::Ptr(&s.v),
+                Arg::Ptr(&s.attended),
+                Arg::U32(n),
+                Arg::U32(heads),
+                Arg::U32(heads),
+                Arg::U32(0),
+                Arg::U32(NO_RADIUS),
+                f(1.0 / (head_dim as f32).sqrt()),
+                Arg::U32(0),
+            ],
+            Some(stream),
+        )?;
+        for &(first, end) in &tile_rows {
             let rows = (end - first) as u32;
-            let group = PATCH_MERGE * PATCH_MERGE;
-            let stream_rows =
-                s.x.view(
-                    first * group * hidden_bytes,
-                    rows as usize * group * hidden_bytes,
-                )
+            let compact_total = rows * heads * head_dim;
+            let attended = s
+                .attended
+                .view(first * attended_bytes, rows as usize * attended_bytes)
                 .map_err(fail)?;
+            let c =
+                vision_kernels::elements_launch_config(compact_total).ok_or("compact launch")?;
+            self.kernels.compact.launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    Arg::View(&attended),
+                    Arg::Ptr(&s.half),
+                    Arg::U32(compact_total),
+                    Arg::U32(heads),
+                    Arg::U32(head_dim),
+                    Arg::U32(padded),
+                ],
+                Some(stream),
+            )?;
+            let stream_rows = self.stream_rows(first, end)?;
+            self.gemm(
+                stream,
+                Arg::Ptr(&s.half),
+                &block.out,
+                Arg::View(&stream_rows),
+                rows,
+                f16_gemm::FLAG_ACCUMULATE,
+            )?;
+        }
+        for &(first, end) in &tile_rows {
+            let rows = (end - first) as u32;
+            let stream_rows = self.stream_rows(first, end)?;
             self.layer_norm_half(
+                stream,
+                Arg::View(&stream_rows),
+                &block.ln2,
+                Arg::Ptr(&s.half),
+                rows,
+            )?;
+            self.gemm(
+                stream,
+                Arg::Ptr(&s.half),
+                &block.up,
+                Arg::Ptr(&s.big),
+                rows,
+                0,
+            )?;
+            self.gelu_to_half(
+                stream,
+                Arg::Ptr(&s.big),
+                Arg::Ptr(&s.activated),
+                rows * shape.ffn_padded() as u32,
+            )?;
+            self.gemm(
+                stream,
+                Arg::Ptr(&s.activated),
+                &block.down,
+                Arg::View(&stream_rows),
+                rows,
+                f16_gemm::FLAG_ACCUMULATE,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The post LayerNorm, then four consecutive patches read as one row; the merged rows are produced at the front of
+    /// the residual stream, below the rows still to be read, and laid into the seat's blocks by one scatter.
+    fn land(
+        &self,
+        stream: &Stream,
+        [grid_w, grid_h]: [usize; 2],
+        region: &RegionRows<'_>,
+    ) -> R<()> {
+        let (s, shape) = (&self.scratch, &self.shape);
+        let group = PATCH_MERGE * PATCH_MERGE;
+        let merged_rows = grid_w * grid_h / group;
+        let row_bytes = shape.projection * 2;
+        for (first, end) in tiles(merged_rows, WINDOW_TILE_ROWS / group) {
+            let rows = (end - first) as u32;
+            let stream_rows = self.stream_rows(first * group, end * group)?;
+            self.layer_norm_half(
+                stream,
                 Arg::View(&stream_rows),
                 &self.post_ln,
                 Arg::Ptr(&s.half),
                 rows * group as u32,
             )?;
             self.gemm(
+                stream,
                 Arg::Ptr(&s.half),
                 &self.merger_up,
                 Arg::Ptr(&s.big),
@@ -1467,6 +1258,7 @@ impl NvidiaVisionEngine {
                 0,
             )?;
             self.gelu_to_half(
+                stream,
                 Arg::Ptr(&s.big),
                 Arg::Ptr(&s.activated),
                 rows * self.merger_up.n,
@@ -1475,6 +1267,7 @@ impl NvidiaVisionEngine {
                 s.x.view(first * row_bytes, rows as usize * row_bytes)
                     .map_err(fail)?;
             self.gemm(
+                stream,
                 Arg::Ptr(&s.activated),
                 &self.merger_down,
                 Arg::View(&produced),
@@ -1482,15 +1275,8 @@ impl NvidiaVisionEngine {
                 f16_gemm::FLAG_HALF_OUT,
             )?;
         }
-        let first_block = held / REGION_BLOCK_ROWS;
-        let last_block = (held + merged_rows as usize).div_ceil(REGION_BLOCK_ROWS);
-        let table: Vec<u8> = self.tables[slot][first_block..last_block]
-            .iter()
-            .flat_map(|b| b.to_le_bytes())
-            .collect();
-        self.table_d.write(&table).map_err(fail)?;
         let width = shape.projection as u32;
-        let total = merged_rows * width;
+        let total = u32::try_from(merged_rows).map_err(fail)? * width;
         let c = vision_kernels::elements_launch_config(total).ok_or("scatter launch")?;
         self.kernels.scatter.launch(
             c.grid,
@@ -1498,26 +1284,13 @@ impl NvidiaVisionEngine {
             0,
             &[
                 Arg::Ptr(&s.x),
-                Arg::Ptr(&self.region),
-                Arg::Ptr(&self.table_d),
-                Arg::U32((held % REGION_BLOCK_ROWS) as u32),
+                Arg::Ptr(region.pool),
+                Arg::Ptr(region.table),
+                Arg::U32(region.first),
                 Arg::U32(total),
                 Arg::U32(width),
             ],
-            Some(&self.stream),
-        )?;
-        self.card.synchronize().map_err(fail)?;
-        Ok(())
-    }
-
-    fn gelu_to_half(&self, input: Arg<'_>, output: Arg<'_>, count: u32) -> R<()> {
-        let c = vision_kernels::elements_launch_config(count).ok_or("gelu launch")?;
-        self.kernels.gelu.launch(
-            c.grid,
-            c.block,
-            0,
-            &[input, output, Arg::U32(count)],
-            Some(&self.stream),
+            Some(stream),
         )?;
         Ok(())
     }

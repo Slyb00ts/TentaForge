@@ -14,8 +14,7 @@ use tenta_device::plugin::api::SpeechWindowApi;
 use tenta_device::plugin::ffi as core_ffi;
 use tenta_device::plugin::groups::GroupFunction;
 use tenta_device::plugin::repr::{
-    CrossRegionRepr, ExecutableHandle, FEATURE_WINDOW_FLAG_IMAGE_PATCHES, FeatureWindowRepr,
-    SeatContextRepr,
+    CrossRegionRepr, ExecutableHandle, FeatureWindowRepr, SeatContextRepr,
 };
 use tenta_device::plugin::status::Status;
 
@@ -34,20 +33,15 @@ extern "C" fn encode_features(
         if window.admit().is_err() || !ffi::can_write(out) {
             return Status::INVALID;
         }
-        let Ok(values) = core_ffi::read_slice(GroupFunction::EncodeFeatures, window.frames_data)
-        else {
-            return Status::INVALID;
-        };
-        match run_encode(
-            GroupFunction::EncodeFeatures,
-            executable,
-            &seat,
-            &window,
-            &values,
-        ) {
-            Ok(written) if ffi::write_out(out, written) => Status::OK,
-            Ok(_) => Status::INVALID,
-            Err(refusal) => refusal.cross(),
+        let word = GroupFunction::EncodeFeatures;
+        // the values are borrowed for the call: a picture's segments each name all of them
+        let ran = core_ffi::with_slice_bounded(word, window.frames_data, usize::MAX, |values| {
+            Ok(run_encode(word, executable, &seat, &window, values))
+        });
+        match ran {
+            Ok(Ok(written)) if ffi::write_out(out, written) => Status::OK,
+            Ok(Err(refusal)) => refusal.cross(),
+            Ok(Ok(_)) | Err(_) => Status::INVALID,
         }
     })
 }
@@ -62,7 +56,10 @@ pub(crate) fn run_encode(
     window: &FeatureWindowRepr,
     values: &[f32],
 ) -> NvidiaResult<u64> {
-    let grid = (window.flags == FEATURE_WINDOW_FLAG_IMAGE_PATCHES)
+    let budget =
+        (window.cut_ms() > 0).then(|| std::time::Duration::from_millis(u64::from(window.cut_ms())));
+    let grid = window
+        .is_image()
         .then(|| (u32::from(window.grid_width), u32::from(window.grid_height)));
     admitted(function).and_then(|()| {
         on_served(
@@ -73,9 +70,12 @@ pub(crate) fn run_encode(
                 Ok((state.served(&dev, seat, function)?, ()))
             },
             |served, ()| match grid {
-                Some(grid) => {
-                    served.encode_image(seat.slot, (window.bins, window.frames), grid, values)
-                }
+                Some(grid) => served.encode_image(
+                    seat.slot,
+                    (window.bins, window.frames),
+                    grid,
+                    (values, budget),
+                ),
                 None => served.encode_features(seat.slot, window.bins, window.frames, values),
             },
         )

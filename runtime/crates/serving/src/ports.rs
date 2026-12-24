@@ -693,12 +693,12 @@ pub trait FlowRuntime {
         false
     }
 
-    /// **Encodes a request's images on the vision tower seat of `slot`** (ADR-0065 §5), in prompt
-    /// order, before the text prompt's first chunk: the text seat then reads the rows the tower seat
-    /// holds. Called once, with at least one image, after the seat is chosen and before the request
-    /// is opened. The default refuses: a runtime with no tower cannot read an image, and the
-    /// request is answered by name rather than served as if it had none.
-    fn encode_images(
+    /// **Takes the room of a request's images on the vision tower seat of `slot`** (ADR-0065 §5): called once, with at
+    /// least one image, after the seat is chosen and before the request is opened. Nothing is encoded: the seated
+    /// request's windows run at its turns ([`Self::encode_window`]). A tower pool without the room answers the wait a pool
+    /// of blocks does. The default refuses: a runtime with no tower cannot read an image, and the request is answered by
+    /// name rather than served as if it had none.
+    fn take_images(
         &mut self,
         _slot: RequestSlotId,
         _images: &[crate::image_input::PreparedImage],
@@ -709,7 +709,25 @@ pub trait FlowRuntime {
         })
     }
 
-    /// Gives back what [`Self::encode_images`] left on the tower seat of `slot` (its cross region).
+    /// **Runs one image's window on the tower seat of `slot`** (ABI 91), the seat's images in prompt order and all of them
+    /// before the prompt's first chunk: the text seat then reads the rows the tower seat holds. After about `budget_ms`
+    /// milliseconds the tower may stop at a block's end; the same image offered again goes on from there. Zero runs the
+    /// window whole. Answers whether the window is over: `false` where the tower stopped in it, nothing committed. The default
+    /// refuses, as [`Self::take_images`] does.
+    fn encode_window(
+        &self,
+        _slot: RequestSlotId,
+        _image: &crate::image_input::PreparedImage,
+        _budget_ms: u16,
+    ) -> ServingResult<bool> {
+        Err(ServingRefusal::ExecutorRefused {
+            subject: "an image window",
+            reason: "this server loaded no vision tower for the model".to_owned(),
+        })
+    }
+
+    /// Gives back what [`Self::take_images`] and [`Self::encode_window`] left on the tower seat of `slot` (its cross region),
+    /// a window it stopped in included.
     /// A seat holding none is untouched; the default has nothing to give back.
     fn release_images(&self, _slot: RequestSlotId) -> ServingResult<()> {
         Ok(())

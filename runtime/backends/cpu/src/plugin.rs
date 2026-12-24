@@ -2070,7 +2070,8 @@ extern "C" fn enqueue_encode_features(
             return Status::INVALID;
         }
         let vision = crate::vision_resident::is_vision_seat(&executor::backend(), &seat);
-        if !vision && window.flags != 0 {
+        // a queued window carries no cut budget (ABI 91)
+        if (!vision && window.flags != 0) || window.cut_ms() != 0 {
             return Status::INVALID;
         }
         let Ok(values) = core_ffi::read_slice(function, window.frames_data) else {

@@ -15,6 +15,18 @@ use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_IMAGE_WINDOWS, CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr,
 };
 
+/// Whether every value is one a half can hold: a thousand read at a time, because each segment of a picture asks.
+fn a_half_holds(values: &[f32]) -> bool {
+    let within = |own: &[f32]| own.iter().fold(true, |ok, v| ok & (v.abs() <= 65_504.0));
+    values.chunks(1024).all(within)
+}
+
+/// **The name a tower's pass that stopped at a block's end answers** (ABI 91): the shared sentence
+/// ([`tenta_device::plugin::repr::TOWER_PASS_CUT`]) behind the step refusal's prefix.
+pub(crate) const TOWER_PASS_CUT: &str = tenta_device::plugin::repr::TOWER_PASS_CUT
+    .split_at("a step is in flight: ".len())
+    .1;
+
 /// What a seat of a speech model holds for the encoder's product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NvidiaSpeechRegion {
@@ -110,13 +122,15 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// **`encode_features`** of an image window (ABI 37, ADR-0065): the rows appended to the seat's region. The window
     /// is `frames` patches of `bins` values on a `grid_width x grid_height` grid; a region of several windows takes
-    /// another while the seat holds no positions, any other region only an empty seat.
+    /// another while the seat holds no positions, any other region only an empty seat. **A window that stopped at a
+    /// block's end within `budget`** answers the tower's own step in flight: its rows' blocks stay mapped, the seat holds
+    /// what it held, and the same window goes on.
     pub(crate) fn encode_image(
         &mut self,
         slot: u32,
         (bins, frames): (u32, u32),
         (grid_width, grid_height): (u32, u32),
-        values: &[f32],
+        (values, budget): (&[f32], Option<std::time::Duration>),
     ) -> NvidiaResult<u64> {
         let seat = self.seat_admitted(slot)?;
         self.not_pending(seat)?;
@@ -148,18 +162,20 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // merged groups of 2 x 2 patches, values a half can hold, rows that fit what the seat's region has left: a
         // refusal of the engine's own would cross as a lost device
-        let rows = u64::from(frames) / 4;
+        let rows = self
+            .engine
+            .window_rows([grid_width as usize, grid_height as usize]);
         let held_rows = self.engine.region_rows(seat);
         if grid_width % 2 != 0
             || grid_height % 2 != 0
-            || !values.iter().all(|v| v.abs() <= 65_504.0)
-            || held_rows as u64 + rows > u64::from(region.positions)
+            || !a_half_holds(values)
+            || (held_rows + rows) as u64 > u64::from(region.positions)
         {
             return Err(malformed(
                 "an image window with an odd grid, a value outside half precision, or past the region's rows",
             ));
         }
-        let reach = held_rows + rows as usize;
+        let reach = held_rows + rows;
         if pooled {
             // the rows' blocks come from the workspace's pool, mapped now: nothing is allocated while the window runs
             let blocks_needed = reach.div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize);
@@ -194,19 +210,17 @@ impl<E: StepEngine> ServedModel<E> {
                 return Err(engine_failed("engine-set-table-row")(error));
             }
         }
-        let written =
-            match self
-                .engine
-                .encode_image(seat, grid_width as usize, grid_height as usize, values)
-            {
-                Ok(written) => written,
-                Err(error) => {
-                    if pooled {
-                        self.give_back_image_blocks(seat, held_rows);
-                    }
-                    return Err(engine_failed("engine-encode-features")(error));
+        let grid = [grid_width as usize, grid_height as usize];
+        let written = match self.engine.encode_image(seat, grid, values, budget) {
+            Ok(Some(written)) => written,
+            Ok(None) => return Err(NvidiaRefusal::StepInFlight(TOWER_PASS_CUT)),
+            Err(error) => {
+                if pooled {
+                    self.give_back_image_blocks(seat, held_rows);
                 }
-            };
+                return Err(engine_failed("engine-encode-features")(error));
+            }
+        };
         if pooled {
             self.seats.set_held(seat, reach);
         }

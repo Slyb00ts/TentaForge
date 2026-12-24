@@ -180,7 +180,8 @@ extern "C" fn enqueue_encode_features(
         let (Some(seat), Some(window)) = (ffi::read_in(seat), ffi::read_in(window)) else {
             return Status::INVALID;
         };
-        if window.admit().is_err() {
+        // a queued window carries no cut budget (ABI 91)
+        if window.admit().is_err() || window.cut_ms() != 0 {
             return Status::INVALID;
         }
         let Ok(values) =

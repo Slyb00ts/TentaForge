@@ -27,6 +27,7 @@
 //! nothing; `max_rows` (4,096 rows, 40 MiB for Qwen 3.8) stays the most one seat may hold.
 
 use std::io;
+use std::time::Duration;
 
 use super::vision_tower::{
     AmdVisionShape, AmdVisionTowerEngine, HalfConversion, HalfMatrix, VISION_MAX_PATCHES,
@@ -39,6 +40,7 @@ use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr, FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
 };
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING, VisionMetadata};
+use tenta_schedule::tower_walk::TowerWalk;
 
 /// The widest grid side an image window may have (the oracle's bound: 128 patches, 4096 pixels).
 pub(crate) const VISION_MAX_GRID_SIDE: usize = 128;
@@ -53,13 +55,19 @@ pub(crate) enum VisionWordRefusal {
     /// ...`): the call's own input, `INVALID` as [`Self::Invalid`] is, typed apart so the plugin
     /// records it by a fixed rule and not by its words, which say "exceed".
     RowsPastRegion(String),
+    /// **The pass stopped at a block's end within the window's cut budget** (ABI 91): the seat as it was, and the same
+    /// window goes on.
+    Stopped,
     Device(io::Error),
 }
 
-/// **One image window as the word carries it**: its flag word, values a patch, patches and grid.
+/// **One image window as the word carries it**: its flag word's kind and cut budget, values a patch, patches and grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ImageWindow {
+    /// The flag word without its cut budget.
     pub flags: u32,
+    /// The milliseconds after which the pass may stop at a block's end (ABI 91), zero for one run whole.
+    pub cut_ms: u16,
     pub bins: u32,
     pub frames: u32,
     pub grid_width: u16,
@@ -409,6 +417,7 @@ impl VisionCut {
         Ok(AmdVisionModel {
             opened_with: self.context.opened_with(),
             context: self.context,
+            walk: TowerWalk::of(engine.parts() - 2),
             engine,
             max_rows,
             width,
@@ -795,6 +804,8 @@ pub struct AmdVisionModel {
     context: NativeContext,
     opened_with: u64,
     engine: AmdVisionTowerEngine,
+    /// The window the engine stopped in at a block's end (ABI 91), and what a block takes.
+    walk: TowerWalk,
     max_rows: usize,
     width: usize,
     patch_values: usize,
@@ -900,9 +911,11 @@ impl AmdVisionModel {
 
     /// **Runs one image window into `seat`'s region**, after the rows it holds, and answers the
     /// rows this call added. The region moves to a range of exactly the rows held after the call
-    /// once the window is admitted ([`RowPool::grow`]).
+    /// once the window is admitted ([`RowPool::grow`]). **A window with a cut budget** (ABI 91) may stop at a block's end,
+    /// the seat and its range as they were; the same window goes on from there.
     ///
     /// # Errors
+    /// [`VisionWordRefusal::Stopped`] for a pass that stopped;
     /// [`VisionWordRefusal::Busy`] or [`VisionWordRefusal::Invalid`] before any work (see
     /// [`admit_window`]); `Busy` naming `tower-region-exhausted` when no contiguous range of the
     /// pool holds the grown region, the seat unchanged; or the card's failure, which leaves the seat
@@ -923,9 +936,18 @@ impl AmdVisionModel {
             usize::from(window.grid_width),
             usize::from(window.grid_height),
         );
-        let engine = &mut self.engine;
+        let walked = (seat as u32, [w, h]);
+        let budget = (window.cut_ms > 0).then(|| Duration::from_millis(u64::from(window.cut_ms)));
+        let (engine, walk) = (&mut self.engine, &mut self.walk);
+        let stood = walk.stands(walked, values);
+        let segment = walk.segment(stood, w * h, budget);
         let grown = self.regions.grow(seat, first, added, |rows| {
-            engine.encode_image_into(w, h, values, rows)
+            engine.encode_image_into((w, h), values, segment.from..segment.to, rows)?;
+            if walk.ran(segment, walked, values) {
+                Ok(())
+            } else {
+                Err(VisionTowerRefusal::Stopped)
+            }
         });
         let state = &mut self.seats[seat];
         match grown {
@@ -940,7 +962,9 @@ impl AmdVisionModel {
             Err(GrowRefusal::Carry(error)) => Err(VisionWordRefusal::Invalid(format!(
                 "the tower seat's rows could not be carried into its grown range: {error}"
             ))),
+            Err(GrowRefusal::Write(VisionTowerRefusal::Stopped)) => Err(VisionWordRefusal::Stopped),
             Err(GrowRefusal::Write(VisionTowerRefusal::Device(error))) => {
+                self.walk.forget();
                 *state = VisionSeat::default();
                 self.regions.release(seat);
                 Err(VisionWordRefusal::Device(error))
@@ -981,7 +1005,7 @@ impl AmdVisionModel {
     }
 
     /// **`drop_cross`**: the seat's region given back (its range of the pool, rows, windows and
-    /// consumed count).
+    /// consumed count), and a window of the seat's the engine stopped in given up.
     ///
     /// # Errors
     /// A seat outside the model's.
@@ -991,6 +1015,7 @@ impl AmdVisionModel {
             .get_mut(seat)
             .ok_or_else(|| VisionWordRefusal::Invalid("a seat outside the tower's".to_owned()))? =
             VisionSeat::default();
+        self.walk.give_up(seat as u32);
         self.regions.release(seat);
         Ok(())
     }
@@ -1147,6 +1172,7 @@ mod tests {
     fn window(flags: u32, bins: u32, w: u16, h: u16) -> ImageWindow {
         ImageWindow {
             flags,
+            cut_ms: 0,
             bins,
             frames: u32::from(w) * u32::from(h),
             grid_width: w,
@@ -1199,6 +1225,7 @@ mod tests {
         };
         let mel = ImageWindow {
             flags: 0,
+            cut_ms: 0,
             bins: 80,
             frames: 3000,
             grid_width: 0,

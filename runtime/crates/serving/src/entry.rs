@@ -2391,6 +2391,12 @@ impl ServingEntry {
     ) -> ServingResult<InFlightGeneration<R>> {
         let mut flight =
             self.open_generation(request, prepared, runtime, trace, identifier, slot)?;
+        // nobody waits beside a lone request, so each of its windows runs whole
+        while let Some(image) = flight.picture() {
+            if runtime.encode_window(slot, image, 0)? {
+                flight.picture_written();
+            }
+        }
         flight.prefill_slice(usize::MAX)?;
         Ok(flight)
     }
@@ -2477,11 +2483,12 @@ impl ServingEntry {
         // server keeps such a request waiting and admits it again once blocks are free, so the
         // refused attempt must not count against the tenant's window a second time.
         //
-        // **The images go through the tower first** (ADR-0065 §5), into the tower's one shared row
-        // pool; a pool without the room answers the same wait, and gives the grant back the same
-        // way. A refusal has taken nothing but rows the caller's `release_images` gives back.
+        // **The images' room in the tower's one shared row pool is taken first** (ADR-0065 §5); a pool without the room
+        // answers the same wait, and gives the grant back the same way. A refusal has taken nothing but what the
+        // caller's `release_images` gives back. The windows themselves are the first part of the prompt
+        // ([`InFlightGeneration::picture`]), so a request the key/value pool turns away below has run none.
         if !images.is_empty()
-            && let Err(refusal) = runtime.encode_images(slot, &images)
+            && let Err(refusal) = runtime.take_images(slot, &images)
         {
             if matches!(refusal, ServingRefusal::KvPoolExhausted { .. }) {
                 self.governor.refund(hold);
@@ -2517,6 +2524,7 @@ impl ServingEntry {
             flow,
             overhead,
             tokenize_wall,
+            pictures: images.into(),
             prefill_started: None,
             prefill_wall: Duration::ZERO,
             prefilled_tokens: 0,
@@ -3933,7 +3941,11 @@ pub struct InFlightGeneration<R: FlowRuntime> {
     /// The whole of it is spent before admission, so a request in flight carries a closed span and
     /// nothing here reads a clock for it.
     tokenize_wall: Duration,
-    /// When the first prompt chunk was handed to the flow, or `None` before any was.
+    /// **The pictures the tower has not read yet**, in prompt order: the first part of the prompt, so no chunk of it is
+    /// named or written while one is left ([`Self::picture`]).
+    pictures: std::collections::VecDeque<crate::image_input::PreparedImage>,
+    /// When the first prompt chunk was handed to the flow, or `None` before any was. The tower's time is before it: the
+    /// prompt's rate leaves it out, the first token's time does not.
     prefill_started: Option<Instant>,
     /// Steps 11 and 12's span: from the first prompt chunk to the commit of the last, which is
     /// where `ADR-0003` puts the boundary between the two phases of a trial. A prompt prefilled in
@@ -4058,6 +4070,17 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
         self.flow.prefill_remaining()
     }
 
+    /// **The picture the tower reads next for this request**, `None` once it has read them all.
+    #[must_use]
+    pub fn picture(&self) -> Option<&crate::image_input::PreparedImage> {
+        self.pictures.front()
+    }
+
+    /// The tower holds the rows of [`Self::picture`]: the next one is due, or the prompt's first chunk.
+    pub fn picture_written(&mut self) {
+        self.pictures.pop_front();
+    }
+
     /// **Whether this request's prefill has written a prompt chunk**: a prompt started, so no burst it is part of is led
     /// ([`tenta_schedule::planner::burst_lead`]).
     #[must_use]
@@ -4078,12 +4101,14 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
     }
 
     /// **What this request's next prefill chunk would ask the device for** (TF-P02-100): its own
-    /// next pinned chunk, as the backend spells it, or `None` once the prompt is written. A driver
+    /// next pinned chunk, as the backend spells it, or `None` once the prompt is written and while a
+    /// picture of it is not. A driver
     /// gathers these from several seats and offers them in one batched call before any of them
     /// takes its chunk ([`crate::ports::FlowRuntime::prepare_batched_prefill`]).
     #[must_use]
     pub fn pending_prefill(&self) -> Option<tenta_request_runtime::stub::PendingPrefill> {
-        self.flow.pending_prefill()
+        self.picture()
+            .map_or_else(|| self.flow.pending_prefill(), |_| None)
     }
 
     /// **What this request's next `most` prefill chunks would ask the device for** (ABI 72, group 48): its own next
@@ -4094,6 +4119,9 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
         &self,
         most: usize,
     ) -> Vec<tenta_request_runtime::stub::PendingPrefill> {
+        if self.picture().is_some() {
+            return Vec::new();
+        }
         self.flow.pending_prefill_run(most)
     }
 
@@ -4103,6 +4131,12 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
     /// the slices are; a driver chooses only where to pause. Answers the prompt tokens still to
     /// be prefilled after this slice.
     pub fn prefill_slice(&mut self, most: usize) -> ServingResult<usize> {
+        if self.picture().is_some() {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "a prompt chunk",
+                reason: "a picture of the prompt is not read by the tower yet".to_owned(),
+            });
+        }
         let started = *self.prefill_started.get_or_insert_with(Instant::now);
         let before = self.flow.prefill_remaining();
         self.flow.prefill_chunks(most)?;

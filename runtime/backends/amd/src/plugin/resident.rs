@@ -390,7 +390,8 @@ pub(super) fn post_norm_refused(what: &str) -> AmdPluginRefusal {
 /// with the fixed code `OTHER` ([`AmdPluginRefusal::SpeechInputRefused`]: its sentence says
 /// "exceed", which the word rules read as memory) and every other refusal of the call (a window
 /// the tower does not take, rows not carried, a writer's shape or window refusal) with the code
-/// its words name ([`AmdPluginRefusal::SpeechRefused`]); the card's failure as the card's.
+/// its words name ([`AmdPluginRefusal::SpeechRefused`]); a pass stopped at a block's end the ordinary `BUSY` recorded by
+/// the whole sentence [`tenta_device::plugin::repr::TOWER_PASS_CUT`]; the card's failure as the card's.
 pub(crate) fn vision_word_refusal(
     refusal: crate::kernels::vision_model::VisionWordRefusal,
 ) -> AmdPluginRefusal {
@@ -399,6 +400,12 @@ pub(crate) fn vision_word_refusal(
         VisionWordRefusal::Busy(why) => AmdPluginRefusal::SpeechSeatHeld(why),
         VisionWordRefusal::Invalid(why) => AmdPluginRefusal::SpeechRefused(why),
         VisionWordRefusal::RowsPastRegion(why) => AmdPluginRefusal::SpeechInputRefused(why),
+        VisionWordRefusal::Stopped => {
+            const WHY: &str = tenta_device::plugin::repr::TOWER_PASS_CUT
+                .split_at("a step is in flight: ".len())
+                .1;
+            AmdPluginRefusal::StepInFlight(WHY)
+        }
         VisionWordRefusal::Device(error) => device_refusal(&error),
     }
 }
@@ -17986,6 +17993,7 @@ mod vision_word_refusal_tests {
     fn window(w: u16, h: u16) -> ImageWindow {
         ImageWindow {
             flags: FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
+            cut_ms: 0,
             bins: 768,
             frames: u32::from(w) * u32::from(h),
             grid_width: w,

@@ -2816,6 +2816,10 @@ struct TowerLog {
     dropped: Vec<u32>,
     /// The towers a text model was attached to.
     attached: Vec<crate::execute::ModelBinding>,
+    /// The cut budget of every window call, in order.
+    offered: Vec<u16>,
+    /// The windows begun, stopped in and given up for another.
+    given_up: usize,
 }
 
 /// An executor that runs nothing and answers rows a test can predict.
@@ -2853,6 +2857,13 @@ struct ScriptedSteps {
     /// The text executor this tower is paired with, when set: `encode_image` is refused while the text seat of the
     /// slot holds blocks, as a backend refuses a window on a region whose rows a text seat began to read (ABI 38).
     tower_paired_text: Option<std::rc::Rc<std::cell::RefCell<ScriptedSteps>>>,
+    /// The parts one window of this tower runs in and what each takes: it stops before the part that would end past the
+    /// window's budget, never before one ran.
+    tower_parts: Option<(usize, Duration)>,
+    /// The text executor whose clock a part is spent on, and whose order of steps each call stands in.
+    tower_beside: Option<std::rc::Rc<std::cell::RefCell<ScriptedSteps>>>,
+    /// The seat whose window this tower stopped in, and the parts it ran.
+    tower_walk: Option<(u32, usize)>,
     /// How far each sequence has read its own script. **Per sequence, not shared** — a single
     /// cursor is precisely the defect the slot argument exists to make impossible.
     answered: Vec<usize>,
@@ -3393,11 +3404,13 @@ struct ScriptedSteps {
 /// position, tokens, decides)` and its riding steps as `(slot, token, position)`.
 type MixedCall = (Vec<(u32, u64, usize, bool)>, Vec<(u32, u32, u64)>);
 
-/// Which of the two step kinds an entry of [`ScriptedSteps::order`] records.
+/// Which step kind an entry of [`ScriptedSteps::order`] records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StepKind {
     Prefill,
     Decode,
+    /// A window of a picture, or a segment of one, on the tower beside this executor.
+    Window,
 }
 
 /// The vocabulary the scripted executor spells.
@@ -3477,6 +3490,9 @@ impl ScriptedSteps {
             tower_named: None,
             tower_rows: None,
             tower_paired_text: None,
+            tower_parts: None,
+            tower_beside: None,
+            tower_walk: None,
             answered: vec![0],
             decoded: Vec::new(),
             offered: Vec::new(),
@@ -4408,6 +4424,38 @@ impl ScriptedSteps {
         self
     }
 
+    /// Runs `slot`'s window on within `budget` milliseconds (zero without a bound); answers whether it ended.
+    fn runs_the_window_out(&mut self, slot: u32, budget: u16) -> bool {
+        let Some((parts, part)) = self.tower_parts else {
+            return true;
+        };
+        let stood = match self.tower_walk.take() {
+            Some((seat, ran)) if seat == slot => ran,
+            Some(_) => {
+                self.tower_log.borrow_mut().given_up += 1;
+                0
+            }
+            None => 0,
+        };
+        let fit = Duration::from_millis(u64::from(budget)).as_micros() / part.as_micros().max(1);
+        let most = if budget == 0 {
+            parts
+        } else {
+            usize::try_from(fit).unwrap_or(parts).max(1)
+        };
+        let ran = most.min(parts - stood);
+        if let Some(text) = &self.tower_beside {
+            let mut text = text.borrow_mut();
+            text.spend(part * ran as u32);
+            text.order.push((slot, StepKind::Window));
+            let ended = text.virtual_elapsed();
+            text.order_times.push(ended);
+        }
+        let ended = stood + ran == parts;
+        self.tower_walk = (!ended).then_some((slot, stood + ran));
+        ended
+    }
+
     /// Spends `pause`: on the virtual clock where there is one, else asleep.
     fn spend(&self, pause: Duration) {
         match &self.virtual_time {
@@ -4690,17 +4738,18 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     fn encode_image(
         &mut self,
         slot: tenta_executor::slot::RequestSlotId,
-        grid_width: u16,
-        grid_height: u16,
-        bins: u32,
-        values: &[f32],
-    ) -> ServingResult<u64> {
+        window: &tenta_device::plugin::repr::FeatureWindowInput<'_>,
+    ) -> ServingResult<Option<u64>> {
+        self.tower_log.borrow_mut().offered.push(window.cut_ms());
+        if !self.runs_the_window_out(slot.get(), window.cut_ms()) {
+            return Ok(None);
+        }
         self.tower_log.borrow_mut().windows.push((
             slot.get(),
-            grid_width,
-            grid_height,
-            bins,
-            values.len(),
+            window.grid_width,
+            window.grid_height,
+            window.bins,
+            window.values.len(),
         ));
         let consumed = self.tower_paired_text.as_ref().is_some_and(|text| {
             text.try_borrow().is_ok_and(|text| {
@@ -4715,14 +4764,17 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 reason: "encode_features answered busy".to_owned(),
             });
         }
-        self.tower_rows.ok_or(ServingRefusal::ExecutorRefused {
-            subject: "an image window",
-            reason: "this scripted executor is not a tower".to_owned(),
-        })
+        self.tower_rows
+            .ok_or(ServingRefusal::ExecutorRefused {
+                subject: "an image window",
+                reason: "this scripted executor is not a tower".to_owned(),
+            })
+            .map(Some)
     }
 
     fn drop_cross(&mut self, slot: tenta_executor::slot::RequestSlotId) -> ServingResult<()> {
         self.tower_log.borrow_mut().dropped.push(slot.get());
+        self.tower_walk = self.tower_walk.filter(|walk| walk.0 != slot.get());
         Ok(())
     }
 
@@ -19243,6 +19295,7 @@ mod round_host_cost;
 mod speculation_gate;
 mod speculation_lanes;
 mod speculation_policy;
+mod tower_windows;
 
 // ---- TF-P02-079: cross-encoder reranking, Matryoshka truncation, the encoder wire shapes ------
 
@@ -33398,15 +33451,30 @@ fn a_prepared_image(grid_w: u32, grid_h: u32) -> crate::image_input::PreparedIma
     }
 }
 
+/// Takes the room of `images` on `slot`'s tower seat and runs each window whole, as an admitted lone request does.
+fn read_images(
+    runtime: &mut crate::execute::ExecutorFlowRuntime,
+    slot: tenta_executor::slot::RequestSlotId,
+    images: &[crate::image_input::PreparedImage],
+) -> ServingResult<()> {
+    use crate::ports::FlowRuntime;
+    runtime.take_images(slot, images)?;
+    for image in images {
+        assert!(
+            runtime.encode_window(slot, image, 0)?,
+            "with no budget a window runs whole"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_runtime_with_no_tower_refuses_images_by_name() {
     use crate::ports::FlowRuntime;
     let steps = std::rc::Rc::new(std::cell::RefCell::new(ScriptedSteps::new(vec![1])));
     let mut runtime = scripted_runtime(&steps, None, false, false);
     let slot = tenta_executor::slot::RequestSlotId::new(0);
-    let refusal = runtime
-        .encode_images(slot, &[a_prepared_image(4, 4)])
-        .expect_err("no tower");
+    let refusal = read_images(&mut runtime, slot, &[a_prepared_image(4, 4)]).expect_err("no tower");
     assert!(matches!(
         refusal,
         ServingRefusal::ChatTemplateLacks { ref field, .. } if field == "image_url"
@@ -33436,9 +33504,12 @@ fn a_tower_is_attached_once_and_receives_each_image_in_prompt_order() {
     assert_eq!(text_log.borrow().attached, vec![binding]);
 
     let slot = tenta_executor::slot::RequestSlotId::new(0);
-    runtime
-        .encode_images(slot, &[a_prepared_image(4, 4), a_prepared_image(4, 4)])
-        .expect("two images of four rows each");
+    read_images(
+        &mut runtime,
+        slot,
+        &[a_prepared_image(4, 4), a_prepared_image(4, 4)],
+    )
+    .expect("two images of four rows each");
     {
         let seen = log.borrow();
         assert_eq!(
@@ -33457,10 +33528,10 @@ fn a_tower_is_attached_once_and_receives_each_image_in_prompt_order() {
 /// ABI 38: a tower seat whose rows a paired text seat began to read answers `BUSY` to a window until that seat is
 /// cut; the GB10's finding of 2026-11-25, a second image request to one CPU server answered 500): a text seat still
 /// holding the last request's blocks and described by no residency, as a seat that read image rows is, is cut to
-/// zero by `encode_images` before the tower is asked a window, over a tower that refuses a window while the text
+/// zero by `take_images` before the tower is asked a window, over a tower that refuses a window while the text
 /// seat holds blocks. A seat a residency describes read no image row and is left to the open, blocks and residency.
 ///
-/// **Mutation.** Take the cut out of `encode_images`, or make it after the windows: the tower answers busy. Make
+/// **Mutation.** Take the cut out of `take_images`, or make it after the windows: the tower answers busy. Make
 /// the cut whatever the seat's residency: the described seat loses its blocks before any open asked.
 #[test]
 fn a_text_seat_that_read_image_rows_is_cut_before_its_tower_seat_takes_a_window() {
@@ -33488,17 +33559,14 @@ fn a_text_seat_that_read_image_rows_is_cut_before_its_tower_seat_takes_a_window(
         (text, runtime)
     };
     let (text, mut runtime) = world(true);
-    runtime
-        .encode_images(slot, &[a_prepared_image(4, 4)])
+    read_images(&mut runtime, slot, &[a_prepared_image(4, 4)])
         .expect("the window is taken once the text seat is cut");
     assert_eq!(text.borrow().held[0], 0);
     // a seat a residency describes is the open's
     let (text, mut runtime) = world(false);
     let context = tenta_core_types::SecurityContextId::new(SECOND_CONTEXT).expect("a context");
     runtime.note_seat_residency(slot, crate::fixture::tenant(), context, vec![1, 2, 3]);
-    runtime
-        .encode_images(slot, &[a_prepared_image(4, 4)])
-        .expect("one image");
+    read_images(&mut runtime, slot, &[a_prepared_image(4, 4)]).expect("one image");
     assert_eq!(
         text.borrow().held[0],
         39,
@@ -33508,7 +33576,6 @@ fn a_text_seat_that_read_image_rows_is_cut_before_its_tower_seat_takes_a_window(
 
 #[test]
 fn a_tower_that_answers_the_wrong_row_count_is_refused() {
-    use crate::ports::FlowRuntime;
     let text = std::rc::Rc::new(std::cell::RefCell::new(ScriptedSteps::new(vec![1])));
     let mut tower_steps = ScriptedSteps::new(vec![1]);
     tower_steps.tower_named = Some(crate::execute::ModelBinding {
@@ -33522,11 +33589,7 @@ fn a_tower_that_answers_the_wrong_row_count_is_refused() {
         .with_tower(tower as crate::execute::SharedExecutor)
         .expect("attached");
     let slot = tenta_executor::slot::RequestSlotId::new(0);
-    assert!(
-        runtime
-            .encode_images(slot, &[a_prepared_image(4, 4)])
-            .is_err()
-    );
+    assert!(read_images(&mut runtime, slot, &[a_prepared_image(4, 4)]).is_err());
 }
 
 #[test]
@@ -33580,9 +33643,7 @@ fn a_seat_that_read_image_rows_is_never_found_by_another_prompt() {
     let mut runtime = scripted_runtime(&tower_text, None, false, false)
         .with_tower(tower as crate::execute::SharedExecutor)
         .expect("attached");
-    runtime
-        .encode_images(slot, &[a_prepared_image(4, 4)])
-        .expect("one image");
+    read_images(&mut runtime, slot, &[a_prepared_image(4, 4)]).expect("one image");
     runtime.note_seat_residency(slot, crate::fixture::tenant(), context, held.clone());
     assert_eq!(
         runtime.reusable_prefix(

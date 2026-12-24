@@ -71,6 +71,8 @@ pub mod asr_tower;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vision;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod vision_region;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod post_norm;

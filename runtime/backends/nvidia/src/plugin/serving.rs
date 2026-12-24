@@ -861,18 +861,19 @@ pub(crate) trait StepEngine {
             "a speech encoder is not built for this engine".into(),
         ))
     }
-    /// Runs the image encoder on one window (`grid_w x grid_h` patches of the model's patch vector, patch-major, in
-    /// merge-group order) and appends its rows to the seat's region; answers the rows appended.
+    /// Runs the image encoder on one window (`grid` patches across and down of the model's patch vector, patch-major, in
+    /// merge-group order) and appends its rows to the seat's region; answers the rows appended, or `None` where the window
+    /// stopped at a block's end within `budget` with nothing appended, and the same call goes on with it.
     ///
     /// # Errors
     /// An engine with no image encoder, a window of another shape, or a driver refusal (which leaves the seat as it was).
     fn encode_image(
         &mut self,
         _slot: usize,
-        _grid_w: usize,
-        _grid_h: usize,
+        _grid: [usize; 2],
         _values: &[f32],
-    ) -> Result<usize, EngineError> {
+        _budget: Option<std::time::Duration>,
+    ) -> Result<Option<usize>, EngineError> {
         Err(EngineError(
             "an image encoder is not built for this engine".into(),
         ))
@@ -928,6 +929,11 @@ pub(crate) trait StepEngine {
     /// `None` for the engines whose pool is the shape's key/value pool.
     fn pool_block_bytes(&self) -> Option<u64> {
         None
+    }
+    /// The rows a window of `grid` patches (across, down) leaves in a seat's region: its merged cells, and whatever rows
+    /// the tower writes between them.
+    fn window_rows(&self, [across, down]: [usize; 2]) -> usize {
+        across * down / 4
     }
     /// The rows the seat's region of image rows holds; zero for an engine with none.
     fn region_rows(&self, _slot: usize) -> usize {
@@ -8053,17 +8059,21 @@ mod tests {
         fn encode_image(
             &mut self,
             slot: usize,
-            grid_w: usize,
-            grid_h: usize,
+            [across, down]: [usize; 2],
             _values: &[f32],
-        ) -> Result<usize, EngineError> {
+            budget: Option<std::time::Duration>,
+        ) -> Result<Option<usize>, EngineError> {
             if std::mem::take(&mut self.fail_image) {
                 return Err(EngineError("an image window the engine refused".into()));
             }
+            // a budget of nothing stops the window
+            if budget.is_some_and(|budget| budget.is_zero()) {
+                return Ok(None);
+            }
             *self.cross.get_mut(slot).ok_or("slot")? = true;
-            let rows = grid_w * grid_h / 4;
+            let rows = across * down / 4;
             self.image_rows[slot] += rows;
-            Ok(rows)
+            Ok(Some(rows))
         }
 
         fn region_rows(&self, slot: usize) -> usize {
@@ -13352,42 +13362,58 @@ mod tests {
         );
         assert!(
             served
-                .encode_image(0, (767, 48), (8, 6), &window[..767 * 48])
-                .is_err()
-        );
-        assert!(served.encode_image(0, (768, 48), (7, 6), &window).is_err());
-        assert!(
-            served
-                .encode_image(0, (768, 48), (8, 6), &window[1..])
+                .encode_image(0, (767, 48), (8, 6), (&window[..767 * 48], None))
                 .is_err()
         );
         assert!(
             served
-                .encode_image(0, (768, 16_385), (16_385, 1), &window)
+                .encode_image(0, (768, 48), (7, 6), (&window, None))
                 .is_err()
         );
-        assert!(served.encode_image(9, (768, 48), (8, 6), &window).is_err());
+        assert!(
+            served
+                .encode_image(0, (768, 48), (8, 6), (&window[1..], None))
+                .is_err()
+        );
+        assert!(
+            served
+                .encode_image(0, (768, 16_385), (16_385, 1), (&window, None))
+                .is_err()
+        );
+        assert!(
+            served
+                .encode_image(9, (768, 48), (8, 6), (&window, None))
+                .is_err()
+        );
         // refused before the engine runs: an odd grid, a value half precision cannot hold, a region past its rows
         assert!(
             served
-                .encode_image(0, (768, 49), (7, 7), &vec![0.0; 768 * 49])
+                .encode_image(0, (768, 49), (7, 7), (&vec![0.0; 768 * 49], None))
                 .is_err()
         );
         let mut huge = window.clone();
         huge[5] = 70_000.0;
-        assert!(served.encode_image(0, (768, 48), (8, 6), &huge).is_err());
+        assert!(
+            served
+                .encode_image(0, (768, 48), (8, 6), (&huge, None))
+                .is_err()
+        );
         huge[5] = f32::NAN;
-        assert!(served.encode_image(0, (768, 48), (8, 6), &huge).is_err());
+        assert!(
+            served
+                .encode_image(0, (768, 48), (8, 6), (&huge, None))
+                .is_err()
+        );
         assert!(!served.engine().has_cross(0));
         assert_eq!(
             served
-                .encode_image(0, (768, 48), (8, 6), &window)
+                .encode_image(0, (768, 48), (8, 6), (&window, None))
                 .expect("first"),
             12
         );
         assert_eq!(
             served
-                .encode_image(0, (768, 48), (6, 8), &window)
+                .encode_image(0, (768, 48), (6, 8), (&window, None))
                 .expect("second"),
             12
         );
@@ -13395,7 +13421,7 @@ mod tests {
         let big = vec![0.0_f32; 768 * 16_384];
         assert!(
             served
-                .encode_image(0, (768, 16_384), (128, 128), &big)
+                .encode_image(0, (768, 16_384), (128, 128), (&big, None))
                 .is_err(),
             "24 rows are held, the region has room for 4,072"
         );
@@ -13403,18 +13429,22 @@ mod tests {
         assert!(!served.engine().has_cross(0));
         assert_eq!(
             served
-                .encode_image(0, (768, 16_384), (128, 128), &big)
+                .encode_image(0, (768, 16_384), (128, 128), (&big, None))
                 .expect("the whole region"),
             4096
         );
         assert!(
             served
-                .encode_image(0, (768, 4), (2, 2), &window[..768 * 4])
+                .encode_image(0, (768, 4), (2, 2), (&window[..768 * 4], None))
                 .is_err()
         );
         served.drop_cross(0).expect("dropped");
         // a speech model refuses an image window
-        assert!(speech.encode_image(0, (768, 48), (8, 6), &window).is_err());
+        assert!(
+            speech
+                .encode_image(0, (768, 48), (8, 6), (&window, None))
+                .is_err()
+        );
     }
 
     /// **Dropping a tower seat's region frees it for the next request even while the text seat it was paired with still
@@ -13434,20 +13464,20 @@ mod tests {
         let window = vec![0.0_f32; 768 * 48];
         assert_eq!(
             tower
-                .encode_image(0, (768, 48), (8, 6), &window)
+                .encode_image(0, (768, 48), (8, 6), (&window, None))
                 .expect("first"),
             12
         );
         counts[0].store(12, Ordering::Release);
         assert!(matches!(
-            tower.encode_image(0, (768, 48), (8, 6), &window),
+            tower.encode_image(0, (768, 48), (8, 6), (&window, None)),
             Err(NvidiaRefusal::StillHeld(_))
         ));
         tower.drop_cross(0).expect("dropped");
         assert_eq!(counts[0].load(Ordering::Acquire), 0);
         assert_eq!(
             tower
-                .encode_image(0, (768, 48), (8, 6), &window)
+                .encode_image(0, (768, 48), (8, 6), (&window, None))
                 .expect("again"),
             12
         );
@@ -13484,12 +13514,12 @@ mod tests {
         let window = |rows_w: u32, rows_h: u32| vec![0.0_f32; 768 * (rows_w * rows_h) as usize];
         // seat 0 holds 16 rows (one block), then an appended window of 32 rows (two blocks more) is refused by the engine
         tower
-            .encode_image(0, (768, 64), (8, 8), &window(8, 8))
+            .encode_image(0, (768, 64), (8, 8), (&window(8, 8), None))
             .expect("seat 0");
         assert_eq!(tower.seats.free_blocks(), 5);
         tower.engine.fail_image = true;
         tower
-            .encode_image(0, (768, 128), (16, 8), &window(16, 8))
+            .encode_image(0, (768, 128), (16, 8), (&window(16, 8), None))
             .expect_err("the engine refused");
         assert_eq!(
             tower.seats.free_blocks(),
@@ -13500,7 +13530,7 @@ mod tests {
         // seat 1 holds nothing and its table row is refused: released whole, nothing held
         tower.engine.fail_table_row = true;
         tower
-            .encode_image(1, (768, 64), (8, 8), &window(8, 8))
+            .encode_image(1, (768, 64), (8, 8), (&window(8, 8), None))
             .expect_err("the table row was refused");
         assert_eq!(
             tower.seats.free_blocks(),
@@ -13511,7 +13541,7 @@ mod tests {
         // and both are served afterwards
         assert_eq!(
             tower
-                .encode_image(1, (768, 64), (8, 8), &window(8, 8))
+                .encode_image(1, (768, 64), (8, 8), (&window(8, 8), None))
                 .expect("seat 1"),
             16
         );
@@ -13532,21 +13562,21 @@ mod tests {
         // 16 x 12 patches = 48 rows = 3 blocks
         assert_eq!(
             tower
-                .encode_image(0, (768, 192), (16, 12), &window(16, 12))
+                .encode_image(0, (768, 192), (16, 12), (&window(16, 12), None))
                 .expect("seat 0"),
             48
         );
         assert_eq!(tower.seats.free_blocks(), 3);
         assert_eq!(
             tower
-                .encode_image(1, (768, 192), (16, 12), &window(16, 12))
+                .encode_image(1, (768, 192), (16, 12), (&window(16, 12), None))
                 .expect("seat 1"),
             48
         );
         assert_eq!(tower.seats.free_blocks(), 0);
         // a third seat finds no room: BUSY, named, with nothing mapped
         let dry = tower
-            .encode_image(2, (768, 48), (8, 6), &window(8, 6))
+            .encode_image(2, (768, 48), (8, 6), (&window(8, 6), None))
             .expect_err("dry pool");
         assert!(
             matches!(
@@ -13564,7 +13594,7 @@ mod tests {
         assert_eq!(tower.seats.free_blocks(), 3);
         assert_eq!(
             tower
-                .encode_image(2, (768, 48), (8, 6), &window(8, 6))
+                .encode_image(2, (768, 48), (8, 6), (&window(8, 6), None))
                 .expect("seat 2"),
             12
         );
@@ -13572,20 +13602,20 @@ mod tests {
         assert_eq!(tower.seats.held_blocks(2), 1);
         assert_eq!(
             tower
-                .encode_image(2, (768, 48), (8, 6), &window(8, 6))
+                .encode_image(2, (768, 48), (8, 6), (&window(8, 6), None))
                 .expect("appended"),
             12
         );
         assert_eq!(tower.seats.held_blocks(2), 2);
         // an image past the rows a seat may hold, or past the whole pool, is invalid and takes nothing
         let wide = tower
-            .encode_image(3, (768, 320), (20, 16), &window(20, 16))
+            .encode_image(3, (768, 320), (20, 16), (&window(20, 16), None))
             .expect_err("80 rows against 64");
         assert_eq!(wide.status(), Status::INVALID, "{wide}");
         assert_eq!(tower.seats.held_blocks(3), 0);
         let mut small = served_tower(2, 2, 4);
         let beyond = small
-            .encode_image(0, (768, 192), (16, 12), &window(16, 12))
+            .encode_image(0, (768, 192), (16, 12), (&window(16, 12), None))
             .expect_err("3 blocks against a pool of 2");
         assert_eq!(beyond.status(), Status::INVALID, "{beyond}");
         assert!(

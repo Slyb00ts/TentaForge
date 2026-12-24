@@ -12,7 +12,7 @@
 use super::*;
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
-    CROSS_REGION_FLAG_MULTI_WINDOW, FeatureWindowInput, precision_role,
+    CROSS_REGION_FLAG_MULTI_WINDOW, FeatureWindowInput, TOWER_PASS_CUT, precision_role,
 };
 use tenta_serving::vision_artifact::{VisionArtifact, vision_artifact_from_path};
 use tenta_vision_tower::VisionTower;
@@ -244,6 +244,39 @@ impl Stepping {
         )
     }
 
+    /// **A window of `values` wide patches offered with a budget of `cut_ms` until it is over**, `between` run behind every
+    /// stop: each one the ordinary `BUSY` of a stopped tower, the seat's rows what they were. Answers the rows and the
+    /// segments.
+    fn encode_in_segments(
+        &mut self,
+        (slot, grid): (u32, (u16, u16)),
+        (values, patches): (u32, &[f32]),
+        cut_ms: u16,
+        mut between: impl FnMut(&mut Self),
+    ) -> (u64, usize) {
+        let window = FeatureWindowInput::image(grid.0, grid.1, values, patches).within(cut_ms);
+        for segment in 1.. {
+            let seat = self.seat(slot);
+            match self
+                .adapter
+                .encode_features(self.executable, &seat, &window)
+            {
+                Ok(rows) => return (rows, segment),
+                Err(tenta_device::plugin::PluginRefusal::PluginRefused { status, .. }) => {
+                    assert_eq!(
+                        (status, last_reason().as_str()),
+                        (Status::BUSY, TOWER_PASS_CUT)
+                    );
+                }
+                Err(refusal) => panic!("{refusal:?}"),
+            }
+            let held = executor::backend().tower_rows_for_test(&self.seat(slot));
+            assert!(held.is_none(), "a stopped window left rows");
+            between(self);
+        }
+        unreachable!("a window ends")
+    }
+
     /// The half rows `slot` holds, widened.
     fn held_rows(&self, slot: u32) -> Vec<f32> {
         executor::backend()
@@ -464,6 +497,92 @@ fn the_vision_towers_seats_are_records_of_one_budget() {
         .expect("seat 1 retired");
     assert_eq!(budget_within(model, "everything given back").records, 0);
     assert_eq!(allocated(), 0);
+}
+
+/// **A window stopped at its blocks' ends leaves the bits of one run whole** (ABI 91), for both towers through the sealed
+/// words: stopped behind every block and behind several, another seat's region dropped between two segments. A window
+/// another one came before, or whose seat was dropped, begins again and leaves the same bits.
+///
+/// **Mutation.** Write a segment's inputs over the buffers of its walk, begin a segment one block late, or keep the walk
+/// of a dropped seat: the bits or the count of segments differ.
+#[test]
+#[ignore = "reads the BF16 mmproj of Qwen3.8 and the Q8_0 mmproj of NemoChonk Nano"]
+fn a_window_stopped_at_a_blocks_end_leaves_the_bits_of_a_whole_one() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
+    let nano = PathBuf::from(tenta_test_models::path(
+        "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    ));
+    let bits = |rows: &[f32]| rows.iter().map(|row| row.to_bits()).collect::<Vec<_>>();
+    for (path, side, grids) in [
+        (mmproj(), 16_u32, [(64, 48), (12, 20)]),
+        (nano, 14, [(50, 42), (12, 20)]),
+    ] {
+        executor::reset();
+        let (artifact, file) = vision_artifact_from_path(&path).expect("the mmproj artifact");
+        let mut stepping = Stepping::open_vision(&artifact, &file, 2, None, false);
+        drop(file);
+        let values = 3 * side * side;
+        let made = |(across, down): (u16, u16)| {
+            let count = usize::from(across) * usize::from(down) * values as usize;
+            let wave = |at: usize| ((at % 977) as f32 * 0.013).sin() + (at as f32 * 7e-5).cos();
+            (0..count).map(wave).collect::<Vec<f32>>()
+        };
+        let pictures = grids.map(made);
+        let drop_of = |own: &mut Stepping, slot: u32| {
+            let seat = own.seat(slot);
+            own.adapter
+                .drop_cross(&seat)
+                .expect("the region given back");
+        };
+        let whole = [0, 1].map(|at| {
+            let answer = stepping.encode_patches(0, grids[at], values, &pictures[at]);
+            let rows = bits(&stepping.held_rows(0));
+            drop_of(&mut stepping, 0);
+            (answer.expect("a window run whole"), rows)
+        });
+        // the segments of the first window at `cut_ms`, `once` run behind the first stop and `each` behind every one
+        let mut run = |cut_ms: u16, once: &dyn Fn(&mut Stepping), each: &dyn Fn(&mut Stepping)| {
+            let own = (values, pictures[0].as_slice());
+            let mut stops = 0;
+            let (rows, segments) = stepping.encode_in_segments((0, grids[0]), own, cut_ms, |own| {
+                if stops == 0 {
+                    once(own);
+                }
+                each(own);
+                stops += 1;
+            });
+            eprintln!("{side} pixels a patch, {cut_ms} ms: {segments} segments");
+            assert!(
+                (rows, bits(&stepping.held_rows(0))) == whole[0],
+                "a stop moved a bit at {cut_ms} ms"
+            );
+            drop_of(&mut stepping, 0);
+            segments
+        };
+        let nothing = |_: &mut Stepping| ();
+        let every = run(1, &nothing, &|own| drop_of(own, 1));
+        assert!(every >= 20, "{every} segments of a millisecond");
+        run(30, &nothing, &nothing);
+        run(u16::MAX, &nothing, &nothing);
+        let other = |own: &mut Stepping| {
+            let answer = own.encode_patches(1, grids[1], values, &pictures[1]);
+            let rows = bits(&own.held_rows(1));
+            assert!(
+                (answer.expect("the other window"), rows) == whole[1],
+                "a window run over a stopped one lost its bits"
+            );
+        };
+        assert_eq!(
+            run(1, &other, &nothing),
+            every + 1,
+            "a given up window went on"
+        );
+        let again = run(1, &|own| drop_of(own, 0), &nothing);
+        assert_eq!(again, every + 1, "a dropped seat's window went on");
+        drop(stepping);
+        executor::reset();
+    }
 }
 
 /// The patches of a made-up picture of `across` x `down` patches of 14 pixels: slow waves of colour with a dark frame

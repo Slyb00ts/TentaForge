@@ -2147,18 +2147,15 @@ pub trait ModelStepExecutor: fmt::Debug {
         })
     }
 
-    /// **Encodes one image's patch rows on a vision tower's `slot`** (ABI 31 `encode_features` with
-    /// `FLAG_IMAGE_PATCHES`, ADR-0065 §5), answering the merged rows written into the seat's cross
-    /// region. `values` is `grid_width * grid_height` patches of `bins` values, patch-major. The
-    /// default refuses: a model that is not a vision tower has no image rows to give.
+    /// **Encodes one image's window on a vision tower's `slot`** (ABI 31 `encode_features` with `FLAG_IMAGE_PATCHES`,
+    /// ADR-0065 §5), answering the merged rows written into the seat's cross region, or `None` where the tower stopped at a
+    /// block's end within the window's cut budget (ABI 91): nothing was committed and the same window goes on. The default
+    /// refuses: a model that is not a vision tower has no image rows to give.
     fn encode_image(
         &mut self,
         _slot: RequestSlotId,
-        _grid_width: u16,
-        _grid_height: u16,
-        _bins: u32,
-        _values: &[f32],
-    ) -> ServingResult<u64> {
+        _window: &tenta_device::plugin::repr::FeatureWindowInput<'_>,
+    ) -> ServingResult<Option<u64>> {
         Err(ServingRefusal::ExecutorRefused {
             subject: "an image window",
             reason: "this executor is not a vision tower (ADR-0065)".to_owned(),
@@ -4743,6 +4740,19 @@ impl AdapterModelStepExecutor {
     /// same refusal for the same condition; see [`ExecutorEvent::KvPoolRanDry`].
     fn step_refusal(&self, subject: &'static str, reason: String) -> ServingRefusal {
         self.step_refusal_of(subject, reason, false)
+    }
+
+    /// **Whether the word just refused is recorded `OTHER` with this whole sentence** (group 39): how a pass its backend
+    /// stopped part-way is told from every other ordinary `BUSY`.
+    fn refused_as(&self, sentence: &str) -> bool {
+        let record = self
+            .resources
+            .execution()
+            .refusal_reason(self.resources.device());
+        record.is_ok_and(|record| {
+            record.code == tenta_device::plugin::repr::RefusalReasonRepr::OTHER
+                && record.text().unwrap_or_default() == sentence
+        })
     }
 
     /// [`Self::step_refusal`] for a refusal the plugin boundary raised: a lost or fenced device
@@ -12615,31 +12625,32 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     fn encode_image(
         &mut self,
         slot: RequestSlotId,
-        grid_width: u16,
-        grid_height: u16,
-        bins: u32,
-        values: &[f32],
-    ) -> ServingResult<u64> {
+        window: &tenta_device::plugin::repr::FeatureWindowInput<'_>,
+    ) -> ServingResult<Option<u64>> {
         self.flush_commits();
         self.validate_slot(slot)?;
         let seat = self.seat_context(slot)?;
         self.capacity.replace(None);
-        self.resources
-            .execution()
-            .encode_features(
-                self.resources.executable(),
-                &seat,
-                &tenta_device::plugin::repr::FeatureWindowInput::image(
-                    grid_width,
-                    grid_height,
-                    bins,
-                    values,
-                ),
-            )
-            .map_err(|refusal| ServingRefusal::ExecutorRefused {
+        let encoded =
+            self.resources
+                .execution()
+                .encode_features(self.resources.executable(), &seat, window);
+        match encoded {
+            Ok(rows) => Ok(Some(rows)),
+            // **a window the tower stopped in** (ABI 91): nothing committed, and the same window goes on
+            Err(tenta_device::plugin::PluginRefusal::PluginRefused {
+                function: tenta_device::plugin::groups::GroupFunction::EncodeFeatures,
+                status: tenta_device::plugin::Status::BUSY,
+            }) if window.cut_ms() > 0
+                && self.refused_as(tenta_device::plugin::repr::TOWER_PASS_CUT) =>
+            {
+                Ok(None)
+            }
+            Err(refusal) => Err(ServingRefusal::ExecutorRefused {
                 subject: "an image window",
                 reason: refusal.to_string(),
-            })
+            }),
+        }
     }
 
     fn tower_binding(&self) -> Option<ModelBinding> {
@@ -13875,16 +13886,7 @@ impl AdapterModelStepExecutor {
                 function: tenta_device::plugin::groups::GroupFunction::PrefillRows,
                 status: tenta_device::plugin::Status::BUSY,
             }) if self.prompt_cut.0 > 0
-                && self
-                    .resources
-                    .execution()
-                    .refusal_reason(self.resources.device())
-                    .ok()
-                    .is_some_and(|record| {
-                        record.code == tenta_device::plugin::repr::RefusalReasonRepr::OTHER
-                            && record.text().unwrap_or_default()
-                                == tenta_device::plugin::repr::PROMPT_PASS_CUT
-                    }) =>
+                && self.refused_as(tenta_device::plugin::repr::PROMPT_PASS_CUT) =>
             {
                 for row in buffers {
                     self.prepared.give_back(row);
@@ -21064,7 +21066,7 @@ pub struct ExecutorFlowRuntime {
     attached: RefCell<Vec<Option<u64>>>,
     /// **The slots whose tower seat holds image rows** (ADR-0065 §5): every image has the same pad
     /// id, so a seat that read one image's rows must never be reused, attached to or published for
-    /// another prompt that spells the same tokens. Set by `encode_images`, cleared by
+    /// another prompt that spells the same tokens. Set by `take_images`, cleared by
     /// `release_images` once the request is over.
     imaged: RefCell<std::collections::BTreeSet<u32>>,
     /// **The slots whose open request is staged from the disk tier** (decision 8 of ADR-0069's amendment of
@@ -31453,7 +31455,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
             .is_ok_and(|residency| matches!(residency.get(slot.get() as usize), Some(Some(_))))
     }
 
-    fn encode_images(
+    fn take_images(
         &mut self,
         slot: RequestSlotId,
         images: &[crate::image_input::PreparedImage],
@@ -31485,9 +31487,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 subject: "an image window",
                 reason: "the tower executor is borrowed".to_owned(),
             })?;
-        // The windows go in prompt order into the one cross region of the tower seat; the text
-        // seat reads them in that order (ADR-0065 §5). A tower that left rows from an earlier
-        // request is emptied first.
+        // A tower that left rows from an earlier request is emptied first.
         tower.drop_cross(slot)?;
         // The rows this request needs are promised from the tower's one pool before any is
         // written; a pool without the room answers the wait a pool of blocks does, and nothing
@@ -31499,40 +31499,52 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 room_blocks,
             });
         }
-        for image in images {
-            let grid_width =
-                u16::try_from(image.grid_w).map_err(|_| ServingRefusal::ExecutorRefused {
-                    subject: "an image window",
-                    reason: "the grid is wider than the window word names".to_owned(),
-                })?;
-            let grid_height =
-                u16::try_from(image.grid_h).map_err(|_| ServingRefusal::ExecutorRefused {
-                    subject: "an image window",
-                    reason: "the grid is taller than the window word names".to_owned(),
-                })?;
-            let patches = u64::from(image.grid_w) * u64::from(image.grid_h);
-            let bins = u32::try_from(
-                (image.patches.len() as u64)
-                    .checked_div(patches)
-                    .unwrap_or(0),
-            )
-            .map_err(|_| ServingRefusal::ExecutorRefused {
-                subject: "an image window",
-                reason: "a patch row is wider than the window word names".to_owned(),
-            })?;
-            let written =
-                tower.encode_image(slot, grid_width, grid_height, bins, &image.patches)?;
-            if usize::try_from(written).ok() != Some(image.rows) {
-                return Err(ServingRefusal::ExecutorRefused {
-                    subject: "an image window",
-                    reason: format!(
-                        "the tower wrote {written} rows for an image of {} rows",
-                        image.rows
-                    ),
-                });
-            }
-        }
         Ok(())
+    }
+
+    fn encode_window(
+        &self,
+        slot: RequestSlotId,
+        image: &crate::image_input::PreparedImage,
+        budget_ms: u16,
+    ) -> ServingResult<bool> {
+        let refused = |reason: String| ServingRefusal::ExecutorRefused {
+            subject: "an image window",
+            reason,
+        };
+        let tower = self
+            .tower
+            .as_ref()
+            .ok_or_else(|| refused("this server loaded no vision tower".to_owned()))?;
+        let side = |patches: u32| {
+            u16::try_from(patches)
+                .map_err(|_| refused("the grid is wider than the window word names".to_owned()))
+        };
+        let (across, down) = (side(image.grid_w)?, side(image.grid_h)?);
+        let patches = usize::from(across) * usize::from(down);
+        let bins = image.patches.len().checked_div(patches).unwrap_or(0);
+        let bins = u32::try_from(bins)
+            .map_err(|_| refused("a patch row is wider than the window word names".to_owned()))?;
+        // The windows go in prompt order into the one cross region of the tower seat; the text seat reads them in that
+        // order (ADR-0065 §5).
+        let window = tenta_device::plugin::repr::FeatureWindowInput::image(
+            across,
+            down,
+            bins,
+            &image.patches,
+        );
+        let written = tower
+            .try_borrow_mut()
+            .map_err(|_| refused("the tower executor is borrowed".to_owned()))?
+            .encode_image(slot, &window.within(budget_ms))?;
+        match written {
+            None => Ok(false),
+            Some(rows) if usize::try_from(rows).ok() == Some(image.rows) => Ok(true),
+            Some(rows) => Err(refused(format!(
+                "the tower wrote {rows} rows for an image of {} rows",
+                image.rows
+            ))),
+        }
     }
 
     fn images_consumed(&self, slot: RequestSlotId) -> ServingResult<()> {

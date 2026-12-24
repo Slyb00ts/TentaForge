@@ -1009,6 +1009,109 @@ fn the_vision_tower_answers_image_windows_through_group_32() {
     executor::reset();
 }
 
+/// **A window stopped at its blocks' ends leaves the bits of a whole one** (ABI 91), over the word and on the card: every
+/// call but the last answers the ordinary `BUSY` with the whole sentence and leaves the seat without a row; another seat's
+/// window between two segments, and a seat given back, make the first begin again; and the rows are bit for bit those of
+/// one call.
+///
+/// **Mutation caught:** a segment that begins a block too late or runs one twice, a residual stream taken from the other
+/// seat's window, a stop that leaves its range with the seat, a seat given back whose window goes on.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 931 MB Qwen 3.8 mmproj"]
+fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mmproj = tenta_test_models::path("mmproj-qwen38/mmproj-Qwen3.8-27B-BF16.gguf");
+    let (artifact, file) =
+        tenta_serving::vision_artifact::vision_artifact_from_path(&PathBuf::from(mmproj))
+            .expect("the mmproj artifact");
+    let vision = artifact.vision().expect("the block").clone();
+    let (width, blocks) = (vision.projection as usize, vision.blocks as usize);
+    let mut host = Host::open();
+    let tower = host.load(
+        &artifact.manifest,
+        &artifact.load_snapshot().expect("the snapshot"),
+        artifact.metadata.shape.context as u64,
+        width as u64 * 4,
+        2,
+        64,
+        |write| artifact.for_each_chunk(&file, write),
+    );
+    let (own, other) = (synthetic_patches(64, 48), synthetic_patches(16, 8));
+    let window = FeatureWindowInput::image(64, 48, 768, &own);
+    let beside = FeatureWindowInput::image(16, 8, 768, &other);
+    let bits = |rows: Vec<f32>| rows.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    assert_eq!(host.encode(&tower, 0, &window), Ok(768));
+    let whole = bits(seat_rows(&tower, 0));
+    assert_eq!(host.encode(&tower, 1, &beside), Ok(32));
+    let whole_beside = bits(seat_rows(&tower, 1));
+    let give_back = |host: &mut Host, slot: u32| {
+        let seat = host.seat(&tower, slot);
+        host.adapter.drop_cross(&seat).expect("the rows given back");
+    };
+    // the segments a window of this budget takes, the seat empty until the last
+    let segments = |host: &mut Host, cut_ms: u16| {
+        let mut calls = 1;
+        while let Err(status) = host.encode(&tower, 0, &window.within(cut_ms)) {
+            assert_eq!(status, Status::BUSY);
+            assert_eq!(
+                host.refusal_detail(),
+                tenta_device::plugin::repr::TOWER_PASS_CUT
+            );
+            assert_eq!(
+                range_of(&tower, 0),
+                None,
+                "a pass that stopped left a range"
+            );
+            calls += 1;
+            assert!(calls <= blocks + 1, "the pass does not go on");
+        }
+        calls
+    };
+    let mut taken = Vec::new();
+    for cut_ms in [1, 10, u16::MAX] {
+        give_back(&mut host, 0);
+        taken.push(segments(&mut host, cut_ms));
+        assert!(
+            bits(seat_rows(&tower, 0)) == whole,
+            "{cut_ms} ms: {taken:?} segments"
+        );
+    }
+    assert!(
+        taken[0] > taken[1] && taken[1] > 1 && taken[2] == 1,
+        "{taken:?}"
+    );
+    // another seat's window takes the tower, then the seat is given back: the first begins again each time
+    for given_back in [false, true] {
+        give_back(&mut host, 0);
+        for _ in 0..3 {
+            assert_eq!(host.encode(&tower, 0, &window.within(1)), Err(Status::BUSY));
+        }
+        if given_back {
+            give_back(&mut host, 0);
+        } else {
+            give_back(&mut host, 1);
+            assert_eq!(host.encode(&tower, 1, &beside), Ok(32));
+            assert!(
+                bits(seat_rows(&tower, 1)) == whole_beside,
+                "the window between"
+            );
+        }
+        let again = segments(&mut host, 1);
+        assert!(
+            again >= taken[0],
+            "{again} segments of a window begun again"
+        );
+        assert!(bits(seat_rows(&tower, 0)) == whole, "{again} segments");
+        taken.push(again);
+    }
+    println!(
+        "vision-stop grid=64x48 segments at 1 ms, 10 ms, whole, after a window between, after a drop: {taken:?}"
+    );
+    drop(host);
+    executor::reset();
+}
+
 // ---- ABI 38: the tower attached to the Qwen 3.8 text model (ADR-0065 Amendment A, slice S5) ----
 
 /// The lowest index of the largest value of a logits row: the greedy pick.

@@ -4596,7 +4596,8 @@ fn image_window(
     window: &tenta_device::plugin::repr::FeatureWindowRepr,
 ) -> crate::kernels::vision_model::ImageWindow {
     crate::kernels::vision_model::ImageWindow {
-        flags: window.flags,
+        flags: window.flags & ((1 << tenta_device::plugin::repr::FEATURE_WINDOW_CUT_SHIFT) - 1),
+        cut_ms: window.cut_ms(),
         bins: window.bins,
         frames: window.frames,
         grid_width: window.grid_width,
@@ -4763,8 +4764,9 @@ extern "C" fn enqueue_encode_features(
             (Ok(seat), Ok(window)) => (seat, window),
             _ => return Status::INVALID,
         };
-        // Which kind of window the model takes is the model's to answer (ABI 37).
-        if window.admit().is_err() {
+        // Which kind of window the model takes is the model's to answer (ABI 37); a queued one carries no cut budget
+        // (ABI 91).
+        if window.admit().is_err() || window.cut_ms() != 0 {
             return Status::INVALID;
         }
         let Ok(values) = core_ffi::read_slice(GroupFunction::EncodeFeatures, window.frames_data)

@@ -10444,7 +10444,8 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         let mut encoder = Encoder::with_opcode(Opcode::EncodeFeatures);
         executable.encode(&mut encoder);
         seat.encode(&mut encoder);
-        encode_feature_window(&mut encoder, window);
+        // a worker's tower runs every window whole (ABI 91): each segment would carry the patches over the pipe again
+        encode_feature_window(&mut encoder, &window.within(0));
         let answer: u64 = self.call(Opcode::EncodeFeatures, encoder)?;
         // The positions of one window are bounded by the largest region any model declares; the
         // worker's adapter held the answer to the model's own region, and a worker answering
@@ -10566,7 +10567,7 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
     ) -> PluginResult<()> {
         let function = GroupFunction::EnqueueEncodeFeatures;
         self.admit_seat(seat, function)?;
-        crate::plugin::hosting::admit_encode_features_request(window)?;
+        crate::plugin::hosting::admit_enqueue_encode_features_request(window)?;
         let mut encoder = Encoder::with_opcode(Opcode::EnqueueEncodeFeatures);
         executable.encode(&mut encoder);
         seat.encode(&mut encoder);

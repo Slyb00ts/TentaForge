@@ -424,7 +424,7 @@ pub(crate) enum NvidiaResidentEngine {
     /// its attention and recurrence by heads, two all-reduces a layer (`crate::tp::stream_group`).
     StreamGroup(Box<NvidiaTensorGroup<crate::stream::NvidiaStreamEngine>>),
     /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
-    Vision(Box<crate::vision::NvidiaVisionEngine>),
+    Vision(Box<crate::vision_region::NvidiaVisionEngine>),
     Group(Box<NvidiaTensorGroup>),
     /// A tensor group of the dense engine: Gemma 4's drafter split over its ranks, no image, its pools whole at the cut; its decode steps left on the
     /// cards and its greedy steps chained.
@@ -1122,7 +1122,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
         let max_patches = usize::try_from(vision.max_patches()).map_err(|_| {
             NvidiaRefusal::NotComputed("the tower's window is past the host".into())
         })?;
-        return crate::vision::NvidiaVisionEngine::cut(
+        return crate::vision_region::NvidiaVisionEngine::cut(
             card,
             shape,
             limits.seats,
@@ -3949,13 +3949,13 @@ impl StepEngine for NvidiaResidentEngine {
     fn encode_image(
         &mut self,
         slot: usize,
-        grid_w: usize,
-        grid_h: usize,
+        grid: [usize; 2],
         values: &[f32],
-    ) -> Result<usize, EngineError> {
+        budget: Option<std::time::Duration>,
+    ) -> Result<Option<usize>, EngineError> {
         match self {
             Self::Vision(engine) => {
-                StepEngine::encode_image(&mut **engine, slot, grid_w, grid_h, values)
+                StepEngine::encode_image(&mut **engine, slot, grid, values, budget)
             }
             _ => Err(EngineError(
                 "an image encoder is not built for this engine".into(),
@@ -3980,6 +3980,13 @@ impl StepEngine for NvidiaResidentEngine {
             _ => Err(EngineError(
                 "a speech encoder is not built for this engine".into(),
             )),
+        }
+    }
+
+    fn window_rows(&self, grid: [usize; 2]) -> usize {
+        match self {
+            Self::Vision(engine) => StepEngine::window_rows(&**engine, grid),
+            _ => 0,
         }
     }
 

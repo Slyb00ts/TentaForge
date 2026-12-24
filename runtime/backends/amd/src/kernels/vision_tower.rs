@@ -37,6 +37,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;
+use std::ops::Range;
 
 use super::fences::{Extents, Reach};
 use super::whisper_runner::{
@@ -77,6 +78,8 @@ pub(crate) enum VisionTowerRefusal {
     /// The window does not fit the engine: an odd or empty grid, more patches than the engine was
     /// built for, a buffer of another length, a value that is not finite or past half's range.
     Window(&'static str),
+    /// **The pass stopped at a block's end within its budget** (ABI 91): nothing was answered, and the same window goes on.
+    Stopped,
     /// The card refused or faulted.
     Device(io::Error),
 }
@@ -96,6 +99,7 @@ impl std::fmt::Display for VisionTowerRefusal {
             ),
             Self::Shape(why) => write!(formatter, "vision tower shape: {why}"),
             Self::Window(why) => write!(formatter, "vision window: {why}"),
+            Self::Stopped => formatter.write_str("the pass stopped at a block's end"),
             Self::Device(error) => write!(formatter, "device: {error}"),
         }
     }
@@ -758,7 +762,9 @@ fn layer_norm(x: u64, gain: Gain, y: u64, rows: u32, width: u32, eps: f32) -> io
     })
 }
 
-/// **The chain of one window** of `tokens` patches: every dispatch with its arguments, in order.
+/// **The chain of `parts` of one window** of `tokens` patches: every dispatch with its arguments, in order. The parts are
+/// the patches' way in, the blocks, and the rows' way out; what one reads of those before it is `x` (and the rotary table),
+/// which nothing between two segments writes.
 ///
 /// # Errors
 /// A shape a program refuses (an extent past its 32-bit offsets, a stride below its row).
@@ -768,6 +774,7 @@ fn chain(
     planes: &TowerPlanes,
     s: &ScratchAddresses,
     tokens: usize,
+    parts: &Range<usize>,
 ) -> io::Result<Vec<Dispatch>> {
     if tokens == 0 || !tokens.is_multiple_of(VISION_GROUP) {
         return Err(invalid("a window that is not whole merge groups"));
@@ -784,20 +791,24 @@ fn chain(
     let eps = shape.layer_norm_eps;
     let scale = 1.0 / (shape.head_dim() as f32).sqrt();
     let mut out = Vec::with_capacity(4 + 11 * planes.blocks.len());
-    // the patch product, the position rows its residual
-    let mut patch = linear(
-        planes.patch,
-        s.patches,
-        s.x,
-        t,
-        GemmStore::Single,
-        hidden,
-        false,
-        s.positions,
-    );
-    patch.ldx = u32_of(shape.patch_values)?;
-    out.push(product(&patch, false)?);
-    for block in &planes.blocks {
+    if parts.start == 0 {
+        // the patch product, the position rows its residual
+        let mut patch = linear(
+            planes.patch,
+            s.patches,
+            s.x,
+            t,
+            GemmStore::Single,
+            hidden,
+            false,
+            s.positions,
+        );
+        patch.ldx = u32_of(shape.patch_values)?;
+        out.push(product(&patch, false)?);
+    }
+    let last = planes.blocks.len() + 1;
+    let blocks = parts.start.max(1) - 1..parts.end.min(last) - 1;
+    for block in planes.blocks.get(blocks).unwrap_or_default() {
         out.push(layer_norm(s.x, block.ln1, s.h, t, hidden, eps)?);
         // the three projections read `h` alone and write three buffers
         out.push(product(
@@ -881,6 +892,9 @@ fn chain(
             ),
             false,
         )?);
+    }
+    if parts.end <= last {
+        return Ok(out);
     }
     out.push(layer_norm(s.x, planes.post_ln, s.h, t, hidden, eps)?);
     // a merge group's four tokens are consecutive rows of `h`: one `merged`-wide row at stride
@@ -1268,7 +1282,13 @@ impl AmdVisionTowerEngine {
             out: host(out)?,
         };
         // every window the engine takes must form its chain: refused here, not at the first call
-        chain(&shape, &planes, &scratch.addresses(), tokens)?;
+        chain(
+            &shape,
+            &planes,
+            &scratch.addresses(),
+            tokens,
+            &(0..shape.blocks + 2),
+        )?;
         let runner = WhisperRunner::open(context)?;
         let [code, arguments] = WhisperRunner::<WhisperKernel>::card_bytes();
         let size = |buffer: &MemoryBuffer| buffer.size() as u64;
@@ -1373,7 +1393,7 @@ impl AmdVisionTowerEngine {
     ) -> Result<Vec<f32>, VisionTowerRefusal> {
         let rows = (grid_w / 2) * (grid_h / 2);
         let mut out = vec![0_u8; rows * self.shape.output_width * 2];
-        self.encode_image_into(grid_w, grid_h, patches, &mut out)?;
+        self.encode_image_into((grid_w, grid_h), patches, 0..self.parts(), &mut out)?;
         Ok(out
             .as_chunks::<2>()
             .0
@@ -1382,16 +1402,23 @@ impl AmdVisionTowerEngine {
             .collect())
     }
 
-    /// [`Self::encode_image`] into `out` as the half rows themselves, little-endian bits,
-    /// `(grid_w / 2) · (grid_h / 2) · output_width · 2` bytes.
+    /// The parts of a window's pass: the patches' way in, the blocks, and the rows' way out.
+    #[must_use]
+    pub(crate) const fn parts(&self) -> usize {
+        self.shape.blocks + 2
+    }
+
+    /// `parts` of [`Self::encode_image`]; behind the last ([`Self::parts`]) `out` holds the half rows themselves,
+    /// little-endian bits, `(grid_w / 2) · (grid_h / 2) · output_width · 2` bytes. Parts that begin past the first go on
+    /// with the window whose parts before them ran last: the caller holds that it is the same one.
     ///
     /// # Errors
     /// As [`Self::encode_image`], and an `out` of another length.
     pub(crate) fn encode_image_into(
         &mut self,
-        grid_w: usize,
-        grid_h: usize,
+        (grid_w, grid_h): (usize, usize),
         patches: &[f32],
+        parts: Range<usize>,
         out: &mut [u8],
     ) -> Result<(), VisionTowerRefusal> {
         if grid_w == 0 || grid_h == 0 || !grid_w.is_multiple_of(2) || !grid_h.is_multiple_of(2) {
@@ -1415,15 +1442,16 @@ impl AmdVisionTowerEngine {
                 "an answer buffer of another length than the grid's rows",
             ));
         }
-        if patches
-            .iter()
-            .any(|v| !v.is_finite() || v.abs() > HALF_LARGEST)
+        if parts.start == 0
+            && patches
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > HALF_LARGEST)
         {
             return Err(VisionTowerRefusal::Window(
                 "a patch value that is not finite or past half precision",
             ));
         }
-        if let Err(error) = self.run(grid_w, grid_h, tokens, patches, out) {
+        if let Err(error) = self.run((grid_w, grid_h), patches, &parts, out) {
             self.runner.discard();
             return Err(VisionTowerRefusal::Device(error));
         }
@@ -1432,12 +1460,37 @@ impl AmdVisionTowerEngine {
 
     fn run(
         &mut self,
-        grid_w: usize,
-        grid_h: usize,
-        tokens: usize,
+        (grid_w, grid_h): (usize, usize),
         patches: &[f32],
+        parts: &Range<usize>,
         out: &mut [u8],
     ) -> io::Result<()> {
+        if parts.start == 0 {
+            self.lay_inputs((grid_w, grid_h), patches)?;
+        }
+        let tokens = grid_w * grid_h;
+        let addresses = self.scratch.addresses();
+        for dispatch in chain(&self.shape, &self.planes, &addresses, tokens, parts)? {
+            self.runner
+                .state_next(&self.extents, &dispatch.reads, &dispatch.writes);
+            if dispatch.beside {
+                self.runner
+                    .push_beside(dispatch.kernel, dispatch.groups, &dispatch.args)?;
+            } else {
+                self.runner
+                    .push(dispatch.kernel, dispatch.groups, &dispatch.args)?;
+            }
+        }
+        self.runner.flush()?;
+        if parts.end < self.parts() {
+            return Ok(());
+        }
+        self.scratch.out.read(0, out)
+    }
+
+    /// A window's patches in half, and its grid's position rows and rotary table, where the card reads them.
+    fn lay_inputs(&mut self, (grid_w, grid_h): (usize, usize), patches: &[f32]) -> io::Result<()> {
+        let tokens = grid_w * grid_h;
         let shape = self.shape;
         if self.grid != Some((grid_w, grid_h)) {
             self.grid = None;
@@ -1468,19 +1521,7 @@ impl AmdVisionTowerEngine {
                     .zero_range((row * keys + tokens) * 2, (keys - tokens) * 2)?;
             }
         }
-        for dispatch in chain(&shape, &self.planes, &self.scratch.addresses(), tokens)? {
-            self.runner
-                .state_next(&self.extents, &dispatch.reads, &dispatch.writes);
-            if dispatch.beside {
-                self.runner
-                    .push_beside(dispatch.kernel, dispatch.groups, &dispatch.args)?;
-            } else {
-                self.runner
-                    .push(dispatch.kernel, dispatch.groups, &dispatch.args)?;
-            }
-        }
-        self.runner.flush()?;
-        self.scratch.out.read(0, out)
+        Ok(())
     }
 }
 
@@ -1752,9 +1793,29 @@ mod tests {
         let shape = tiny_shape();
         shape.admit().expect("the Qwen 3.8 tower's shape");
         let planes = fake_planes(&shape);
+        let whole = 0..shape.blocks + 2;
         for tokens in [4_usize, 12, 36, 48, 1024, 4096, 16_384] {
-            let dispatches = chain(&shape, &planes, &fake_scratch(), tokens).expect("forms");
+            let dispatches =
+                chain(&shape, &planes, &fake_scratch(), tokens, &whole).expect("forms");
             assert_eq!(dispatches.len(), 1 + 27 * 11 + 1 + 2, "tokens {tokens}");
+            // its parts, one after another, are the same dispatches in the same order
+            for cuts in [vec![0, 1, 29], vec![0, 7, 8, 28, 29], (0..=29).collect()] {
+                let mut parts = Vec::new();
+                for cut in cuts.windows(2) {
+                    parts.extend(
+                        chain(&shape, &planes, &fake_scratch(), tokens, &(cut[0]..cut[1]))
+                            .expect("forms"),
+                    );
+                }
+                assert!(
+                    parts.len() == dispatches.len()
+                        && parts.iter().zip(&dispatches).all(|(a, b)| a.args == b.args
+                            && a.kernel == b.kernel
+                            && a.groups == b.groups
+                            && a.beside == b.beside),
+                    "{cuts:?}"
+                );
+            }
             let beside = dispatches.iter().filter(|d| d.beside).count();
             assert_eq!(beside, 27 * 3);
             let rotaries = dispatches
@@ -1780,8 +1841,8 @@ mod tests {
             let up = &dispatches[dispatches.len() - 2];
             assert_eq!((word(up, 0x38), word(up, 0x3c)), (4608, 4608));
         }
-        assert!(chain(&shape, &planes, &fake_scratch(), 6).is_err());
-        assert!(chain(&shape, &planes, &fake_scratch(), 0).is_err());
+        assert!(chain(&shape, &planes, &fake_scratch(), 6, &whole).is_err());
+        assert!(chain(&shape, &planes, &fake_scratch(), 0, &whole).is_err());
     }
 
     #[test]

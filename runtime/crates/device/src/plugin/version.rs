@@ -768,7 +768,14 @@ use std::fmt;
 /// host admits stop 2 only with `samples = 0`. No layout moves (`PluginTables` 2512 bytes) and no opcode is added (143);
 /// conformance check 72 `speech-no-number-admitted` (72 checks); ABI 88 is refused by exact equality.
 /// Version 90 appends four GDP schedule words to the model shape (ADR-0013, 2026-12-21).
-pub const PLUGIN_ABI_VERSION: u32 = 90;
+///
+/// Version 91 (ADR-0013 amendment of 2026-12-23 on a tower pass cut at a block's end) lets an image window stop between two
+/// blocks of its tower: bits 16 to 31 of `FeatureWindowRepr::flags` beside `FLAG_IMAGE_PATCHES` carry a budget in
+/// milliseconds, a window that stopped answers the ordinary `BUSY` recorded `a step is in flight: a-tower-pass-cut` with
+/// nothing committed, and the same window goes on, bit for bit. A mel window and `enqueue_encode_features` carry none, and
+/// the bridge sends none. No layout moves (`PluginTables` 2512 bytes) and no opcode is added (143); conformance check 73
+/// `tower-window-cut-admitted` (73 checks); ABI 90 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 91;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

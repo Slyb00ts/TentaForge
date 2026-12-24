@@ -415,11 +415,16 @@ pub enum ConformanceCheck {
     /// fixture, which answers a row whose noise is not finite as no number ([`speech_no_number_answered`]), in both
     /// hosting modes.
     SpeechNoNumberAdmitted,
+    /// **Check 73 (ABI 91): an image window's cut budget is admitted as such and only so.** The host's admission
+    /// ([`tower_window_cut_rules_hold`]) reads a budget back beside the image flag, holds the window to the rules of one
+    /// without a budget, and refuses a budget on a mel window and on a queued one; the record of a window that stopped is a
+    /// step in flight.
+    TowerWindowCutAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 73] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -544,6 +549,8 @@ impl ConformanceCheck {
         Self::SpeechPrefillPackedEqualsAlone,
         // Check 72, appended in its turn (ABI 89).
         Self::SpeechNoNumberAdmitted,
+        // Check 73, appended in its turn (ABI 91).
+        Self::TowerWindowCutAdmitted,
     ];
 
     #[must_use]
@@ -637,6 +644,7 @@ impl ConformanceCheck {
             Self::SpeechRowAloneEqualsBatch => "speech-row-alone-equals-batch",
             Self::SpeechPrefillPackedEqualsAlone => "speech-prefill-packed-equals-alone",
             Self::SpeechNoNumberAdmitted => "speech-no-number-admitted",
+            Self::TowerWindowCutAdmitted => "tower-window-cut-admitted",
         }
     }
 
@@ -1045,6 +1053,12 @@ impl ConformanceCheck {
                  which answers a row whose noise is not finite as no number, in both hosting modes, and each backend that \
                  declares the predicate holds its own answer by its tests (ADR-0013 amendment of 2026-12-18 on a speech \
                  row with no number).",
+            ),
+            Self::TowerWindowCutAdmitted => Some(
+                "that a tower stops at a block's end and goes on with the rows of a window run whole. The suite loads no \
+                 vision tower; what IS checked is the host's admission of the budget. The walk between two segments is \
+                 `tenta_schedule::tower_walk`, held by its own tests, and each backend whose tower stops keeps a permanent \
+                 cut-versus-whole card test (ADR-0013 amendment of 2026-12-23 on a tower pass cut).",
             ),
             Self::LetGoDraftingIsAdmitted => Some(
                 "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
@@ -8529,6 +8543,40 @@ pub fn speech_no_number_rules_hold() -> bool {
     answers.iter().all(|held| *held)
 }
 
+/// **The host's rules for an image window's cut budget (check 73, ABI 91)**: a budget beside the image flag is admitted and
+/// read back, and taken off again it leaves the window; the window's other rules stand beside it; a mel window with a
+/// budget, a budget beside an unknown flag and a queued window with one are refused; and the record of a window that
+/// stopped begins as every step in flight's does. Answers whether every one held.
+#[must_use]
+pub fn tower_window_cut_rules_hold() -> bool {
+    use crate::plugin::hosting::admit_enqueue_encode_features_request;
+    use crate::plugin::repr::{FeatureWindowInput, TOWER_PASS_CUT};
+    let values = [0.0_f32; 12];
+    let image = FeatureWindowInput::image(2, 2, 3, &values);
+    let mel = FeatureWindowInput::mel(3, 4, &values);
+    let budgeted = |cut_ms: u16| {
+        let window = image.within(cut_ms);
+        window.admit().is_ok() && window.is_image() && window.cut_ms() == cut_ms
+    };
+    let wide = FeatureWindowInput {
+        grid_width: 3,
+        ..image
+    };
+    let unknown = FeatureWindowInput {
+        flags: image.flags | 2,
+        ..image
+    };
+    [0, 1, 95, u16::MAX].into_iter().all(budgeted)
+        && image.within(95).within(0) == image
+        && [mel, wide, unknown]
+            .iter()
+            .all(|window| window.within(95).admit().is_err())
+        && mel.admit().is_ok()
+        && admit_enqueue_encode_features_request(&image).is_ok()
+        && admit_enqueue_encode_features_request(&image.within(95)).is_err()
+        && TOWER_PASS_CUT.starts_with("a step is in flight: ")
+}
+
 /// **Check 72 driven on a loaded speech model** (ABI 89): `slot` prefilled with its own prompt, then stepped once with
 /// noise that holds a NaN, answers [`crate::plugin::repr::SpeechStepAnswerRepr::NO_NUMBER`] and writes nothing, and its
 /// seat steps no more (its next row `INVALID`); the seat is released. A backend's noise is its input, so only a model
@@ -10944,6 +10992,16 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::SpeechNoNumberAdmitted,
         outcome: if speech_no_number_rules_hold() {
+            CheckOutcome::Held
+        } else {
+            CheckOutcome::Unrefused
+        },
+        not_applicable: None,
+    });
+    // **Check 73 (ABI 91)**: the host's admission of an image window's cut budget, asked of windows it builds.
+    results.push(CheckResult {
+        check: ConformanceCheck::TowerWindowCutAdmitted,
+        outcome: if tower_window_cut_rules_hold() {
             CheckOutcome::Held
         } else {
             CheckOutcome::Unrefused

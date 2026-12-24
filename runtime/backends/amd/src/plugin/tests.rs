@@ -6136,6 +6136,7 @@ fn the_speech_window_is_declared_and_refuses_a_seat_with_no_workspace() {
         &seat,
         &crate::kernels::vision_model::ImageWindow {
             flags: 0,
+            cut_ms: 0,
             bins: 80,
             frames: 3000,
             grid_width: 0,

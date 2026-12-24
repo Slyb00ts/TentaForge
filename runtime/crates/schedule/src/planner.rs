@@ -157,6 +157,11 @@ pub const CUT_FLOOR: Duration = Duration::from_millis(24);
 /// layer (`evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`).
 pub const HELD_CUT_BUDGET_MS: u16 = u16::MAX;
 
+/// **The budget a picture's window carries with no decoder waiting** (ABI 91): long enough that a stop costs under a
+/// hundredth of it, and a request that arrives while a large picture is read is seated within it, where it waited out the
+/// whole window (3.2 s for NemoChonk Nano's largest on an M5 Max).
+pub const LONE_WINDOW_BUDGET_MS: u16 = 500;
+
 /// **The longest prompt whose passes are never cut for the decoders beside it** (ABI 80), in tokens: such a prompt is
 /// written in a few seconds and its passes run whole under the decode gap as before. Cutting it too moved the decoders'
 /// rounds between its segments, many rounds of a few rows each: Gemma 4 31B, eight 2K prompts at once on one R9700,

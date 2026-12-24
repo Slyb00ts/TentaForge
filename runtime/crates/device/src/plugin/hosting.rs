@@ -1772,7 +1772,8 @@ pub trait TrustedModelTransport {
     /// answering the cross positions written. The seat holds no cross region and no positions
     /// (`BUSY` otherwise). Everything [`admit_encode_features_request`] refuses is `MalformedBuffer`
     /// before the plugin is reached; an answer of zero, or above the region the model declares,
-    /// fences.
+    /// fences. **An image window with a cut budget** (ABI 91) may answer the ordinary `BUSY` recorded
+    /// [`crate::plugin::repr::TOWER_PASS_CUT`] with nothing committed; the same window goes on.
     fn encode_features(
         &mut self,
         executable: ExecutableHandle,
@@ -10787,7 +10788,7 @@ impl TrustedModelTransport for InProcessAdapter {
             });
         }
         self.admit_seat_call(seat, function, false)?;
-        admit_encode_features_request(window)?;
+        admit_enqueue_encode_features_request(window)?;
         // **A model without group 32 semantics is refused by name** (ADR-0064): the group is not
         // offered, or the model's seats hold no cross region.
         let needs_cross = match self.speech_window_table() {
@@ -13261,6 +13262,21 @@ pub fn admit_encode_features_request(
     window: &crate::plugin::repr::FeatureWindowInput<'_>,
 ) -> PluginResult<()> {
     window.admit()
+}
+
+/// **What a caller may ask an `enqueue_encode_features` for, checked before the call** in both hosting modes by this one
+/// function: a window [`admit_encode_features_request`] admits, with no cut budget (ABI 91): a queued window has nobody to
+/// ask it again.
+pub fn admit_enqueue_encode_features_request(
+    window: &crate::plugin::repr::FeatureWindowInput<'_>,
+) -> PluginResult<()> {
+    admit_encode_features_request(window)?;
+    if window.cut_ms() != 0 {
+        return Err(PluginRefusal::MalformedBuffer {
+            function: GroupFunction::EnqueueEncodeFeatures,
+        });
+    }
+    Ok(())
 }
 
 /// **The pair an `attach_tower` names, checked before the call (ABI 38)**, in both hosting modes

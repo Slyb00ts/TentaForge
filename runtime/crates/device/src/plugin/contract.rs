@@ -220,6 +220,12 @@ fn contract_section(out: &mut String) {
     );
     emit!(
         out,
+        "| `FeatureWindowRepr` | 0xffff << {} | cut budget | milliseconds after which the tower may stop at a block's end, beside `FLAG_IMAGE_PATCHES` only and never in `enqueue_encode_features`; a window that stopped answers `BUSY` recorded `{}` with nothing committed, and the same window goes on |",
+        crate::plugin::repr::FEATURE_WINDOW_CUT_SHIFT,
+        crate::plugin::repr::TOWER_PASS_CUT
+    );
+    emit!(
+        out,
         "| `CrossRegionRepr` | {} | `FLAG_EMBEDDING_ROWS` | the region holds embedding rows of `row_width` (offset 36, 1..={}) elements that substitute the pad tokens' embedding, not cross keys and values; `cross_positions` is the most rows (1..={} for mel windows) |",
         crate::plugin::repr::CROSS_REGION_FLAG_EMBEDDING_ROWS,
         crate::plugin::repr::CROSS_REGION_MAX_ROW_WIDTH,

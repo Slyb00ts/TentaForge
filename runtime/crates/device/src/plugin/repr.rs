@@ -4329,6 +4329,16 @@ const _: () =
 /// `frames` patches of `bins` values each, patch-major, on a `grid_width x grid_height` grid.
 pub const FEATURE_WINDOW_FLAG_IMAGE_PATCHES: u32 = 1;
 
+/// **Where [`FeatureWindowRepr::flags`] carries an image window's cut budget** (ABI 91, ADR-0013 amendment of 2026-12-23
+/// on a tower pass cut at a block's end): bits 16 to 31, milliseconds, zero for a window run whole
+/// ([`FeatureWindowRepr::cut_ms`]).
+pub const FEATURE_WINDOW_CUT_SHIFT: u32 = 16;
+
+/// **The record of an image window a tower stopped in** (ABI 91): the whole sentence an ordinary `BUSY` of an
+/// `encode_features` carrying a cut budget is recorded with (`OTHER`), where the tower ran part of its blocks and
+/// committed nothing; the same window goes on from there.
+pub const TOWER_PASS_CUT: &str = "a step is in flight: a-tower-pass-cut";
+
 /// The most values one image patch carries (ABI 37, ADR-0065): one patch's flattened
 /// `channels x temporal x patch x patch` values.
 pub const FEATURE_WINDOW_IMAGE_MAX_BINS: u32 = 1_024;
@@ -4365,13 +4375,21 @@ pub const FEATURE_WINDOW_ANY_MAX_VALUES: usize =
 /// vectors of `bins` values each (patch-major rows), `frames = grid_width x grid_height` (the patch
 /// grid before any spatial merge), in the model's merge order.
 ///
+/// **Bits 16 to 31 beside that flag are the window's cut budget in milliseconds** (ABI 91,
+/// [`FEATURE_WINDOW_CUT_SHIFT`]): zero runs the window whole. Any other figure *permits* the tower to stop after about
+/// that long, at a block's end, with nothing committed: it answers the ordinary `BUSY` recorded `OTHER` with the whole
+/// sentence [`TOWER_PASS_CUT`], the seat holding the rows it held, and the same window on the same seat goes on from that
+/// block. Its rows are bit for bit the rows of a window run whole. Another window on the tower, `drop_cross`, a
+/// reservation of zero, a release and `attach_tower` give the part it ran up; words of text seats do not. A tower may
+/// run the window whole. `enqueue_encode_features` carries no budget.
+///
 /// ```text
 /// offset  width  field
 /// 0       8      struct_size
 /// 8       4      bins
 /// 12      4      frames
 /// 16      16     frames_data: SliceRepr<f32>
-/// 32      4      flags (bit 0 FLAG_IMAGE_PATCHES; every other bit zero)
+/// 32      4      flags (bit 0 FLAG_IMAGE_PATCHES; bits 16..32 beside it cut budget, ms; every other bit zero)
 /// 36      2      grid_width (zero without FLAG_IMAGE_PATCHES)
 /// 38      2      grid_height (zero without FLAG_IMAGE_PATCHES)
 /// ```
@@ -4385,7 +4403,7 @@ pub struct FeatureWindowRepr {
     /// [`FEATURE_WINDOW_IMAGE_MAX_FRAMES`].
     pub frames: u32,
     pub frames_data: SliceRepr<f32>,
-    /// Zero, or [`FEATURE_WINDOW_FLAG_IMAGE_PATCHES`].
+    /// Zero, or [`FEATURE_WINDOW_FLAG_IMAGE_PATCHES`] with the window's cut budget.
     pub flags: u32,
     /// Patches across the image's grid; zero for a mel window.
     pub grid_width: u16,
@@ -4394,6 +4412,18 @@ pub struct FeatureWindowRepr {
 }
 
 impl FeatureWindowRepr {
+    /// Whether the window is one image's patches, whatever its cut budget.
+    #[must_use]
+    pub const fn is_image(&self) -> bool {
+        self.flags & !(0xFFFF << FEATURE_WINDOW_CUT_SHIFT) == FEATURE_WINDOW_FLAG_IMAGE_PATCHES
+    }
+
+    /// The window's cut budget in milliseconds (ABI 91), zero for a window run whole.
+    #[must_use]
+    pub const fn cut_ms(&self) -> u16 {
+        (self.flags >> FEATURE_WINDOW_CUT_SHIFT) as u16
+    }
+
     /// Admits what can be read without following a pointer: the size, a known flag word, and
     /// exactly `bins x frames` values behind a non-null pointer. A mel window (`flags = 0`) has one
     /// to [`FEATURE_WINDOW_MAX_BINS`] bins, one to [`FEATURE_WINDOW_MAX_FRAMES`] frames and zero
@@ -4412,14 +4442,14 @@ impl FeatureWindowRepr {
         )
         .map_err(|_| malformed())?;
         let values = (self.bins as usize).checked_mul(self.frames as usize);
-        let shaped = match self.flags {
-            0 => {
+        let shaped = match (self.flags, self.is_image()) {
+            (0, _) => {
                 (1..=FEATURE_WINDOW_MAX_BINS).contains(&self.bins)
                     && (1..=FEATURE_WINDOW_MAX_FRAMES).contains(&self.frames)
                     && self.grid_width == 0
                     && self.grid_height == 0
             }
-            FEATURE_WINDOW_FLAG_IMAGE_PATCHES => {
+            (_, true) => {
                 (1..=FEATURE_WINDOW_IMAGE_MAX_BINS).contains(&self.bins)
                     && (1..=FEATURE_WINDOW_IMAGE_MAX_FRAMES).contains(&self.frames)
                     && self.grid_width >= 1
@@ -4427,7 +4457,7 @@ impl FeatureWindowRepr {
                     && u32::from(self.grid_width) * u32::from(self.grid_height) == self.frames
                     && values.is_some_and(|values| values <= FEATURE_WINDOW_IMAGE_MAX_VALUES)
             }
-            _ => false,
+            (_, false) => false,
         };
         if !shaped || self.frames_data.ptr.is_null() || values != Some(self.frames_data.len) {
             return Err(malformed());
@@ -4443,7 +4473,7 @@ pub struct FeatureWindowInput<'a> {
     pub frames: u32,
     /// `bins x frames` values: bin-major for a mel window, patch-major for an image window.
     pub values: &'a [f32],
-    /// Zero, or [`FEATURE_WINDOW_FLAG_IMAGE_PATCHES`].
+    /// Zero, or [`FEATURE_WINDOW_FLAG_IMAGE_PATCHES`] with the window's cut budget ([`Self::within`]).
     pub flags: u32,
     /// Patches across an image's grid; zero for a mel window.
     pub grid_width: u16,
@@ -4478,9 +4508,31 @@ impl<'a> FeatureWindowInput<'a> {
             grid_height,
         }
     }
+
+    /// **This window with a cut budget of `cut_ms` milliseconds** (ABI 91), zero for a window run whole.
+    #[must_use]
+    pub const fn within(self, cut_ms: u16) -> Self {
+        let kind = self.flags & !(0xFFFF << FEATURE_WINDOW_CUT_SHIFT);
+        Self {
+            flags: kind | ((cut_ms as u32) << FEATURE_WINDOW_CUT_SHIFT),
+            ..self
+        }
+    }
 }
 
 impl FeatureWindowInput<'_> {
+    /// [`FeatureWindowRepr::is_image`] of this window.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        self.repr().is_image()
+    }
+
+    /// [`FeatureWindowRepr::cut_ms`] of this window.
+    #[must_use]
+    pub fn cut_ms(&self) -> u16 {
+        self.repr().cut_ms()
+    }
+
     /// The representation of this window, pointing into the storage it borrows.
     #[must_use]
     pub fn repr(&self) -> FeatureWindowRepr {
