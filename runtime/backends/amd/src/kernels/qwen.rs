@@ -12,7 +12,7 @@ use crate::submit::NativeContext;
 use std::io;
 use std::time::Duration;
 
-use super::fences::{Access, Fences};
+use super::fences::{Access, Fences, Order};
 use super::fresh_reads;
 use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 
@@ -1128,6 +1128,43 @@ pub fn sampling_plan(
     Ok(plan)
 }
 
+/// **What every packet of `plan` asks for** ([`DispatchRunner::synchronisation`]) under a runner's probes and its
+/// list of unordered operations.
+fn ask_orders(
+    orders: &mut Vec<Order>,
+    plan: &[Dispatch],
+    (probes, free): (SubmitProbes, Option<&[String]>),
+    behind_turns: &[usize],
+) {
+    orders.clear();
+    orders.extend(plan.iter().enumerate().map(|(index, dispatch)| {
+        // A diagnostic only: what the plan would cost if nothing waited for anything, which
+        // is what separates the cost of the work from the cost of ordering it. `free` names
+        // the operations to unorder, so the same question can be asked of one family at a
+        // time; both produce wrong answers and are never a result.
+        let freed =
+            free.is_some_and(|names| names.iter().any(|name| *name == dispatch.program.name()));
+        DispatchRunner::synchronisation(
+            probes,
+            index,
+            index + 1 == plan.len(),
+            dispatch.barrier,
+            freed,
+            behind_turns.contains(&index),
+        )
+    }));
+}
+
+/// **How a runner publishes `plan`** whose dispatches state `stated`, with no card (a host test's view of
+/// [`DispatchRunner::take_orders`]).
+#[cfg(test)]
+pub(crate) fn orders_of(plan: &[Dispatch], stated: &[Option<Access>]) -> Vec<Order> {
+    let mut orders = Vec::new();
+    ask_orders(&mut orders, plan, (SubmitProbes::default(), None), &[]);
+    Fences::default().orders(&mut orders, |index| stated[index].as_ref());
+    orders
+}
+
 /// The four deliberately-wrong-answer switches the submission decision reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SubmitProbes {
@@ -1172,10 +1209,11 @@ pub struct DispatchRunner {
     relaxed_acquire: bool,
     relaxed_release: bool,
     widened_acquire: bool,
-    /// **The acquire walk's buffers** (TF-P02-140 lever B): every dispatch's derived ranges and the proof's account,
-    /// kept from one plan to the next.
+    /// **The acquire walk's buffers** (TF-P02-140 lever B): every dispatch's derived ranges, the proof's account and
+    /// the packets' orders, kept from one plan to the next.
     stated: Vec<Option<Access>>,
     fences: Fences,
+    orders: Vec<Order>,
     queue: NativeQueue,
     signal: CompletionSignal,
     #[allow(dead_code)]
@@ -1656,6 +1694,7 @@ impl DispatchRunner {
             widened_acquire: false,
             stated: Vec::new(),
             fences: Fences::default(),
+            orders: Vec::new(),
             queue,
             signal,
             code,
@@ -1806,12 +1845,14 @@ impl DispatchRunner {
         Ok(())
     }
 
-    /// **The synchronisation of one packet, as a value.**
+    /// **What one packet asks for, as a value**: whether it waits, the least acquire it needs and its release.
+    /// [`Fences::orders`] raises the acquire where the plan's ranges, or their absence, need it.
     ///
-    /// Acquire scope, release scope, and whether the packet keeps its barrier. Pulled out of
-    /// [`Self::submit`] on 2026-09-05 because the merge of the two engines' submission loops
+    /// Pulled out of [`Self::submit`] on 2026-09-05 because the merge of the two engines' submission loops
     /// changed this rule for both of them and **nothing tested it** — its only guard was three
-    /// frozen prompts, which exercise the cases they exercise and say nothing about the rest.
+    /// frozen prompts, which exercise the cases they exercise and say nothing about the rest. That merge gave a
+    /// packet beside others the dense engine's agent-scope acquire, where the mixed engine's rule gave it none, and
+    /// the mixed engine's was right ([`super::fences`], 2026-12-24).
     ///
     /// A pure function of the position in the plan, the dispatch's own declaration and the probes,
     /// so `the_merged_synchronisation_is_the_stronger_of_what_it_replaced` can walk every case of
@@ -1823,13 +1864,16 @@ impl DispatchRunner {
         last: bool,
         barrier: bool,
         freed: bool,
-    ) -> (FenceScope, FenceScope, bool) {
-        let acquire = if index == 0 || probes.widened_acquire {
+        behind_a_turn: bool,
+    ) -> Order {
+        let waits = last || index == 0 || behind_a_turn || !(probes.unordered || freed || !barrier);
+        let acquire = if index == 0 || (waits && probes.widened_acquire) {
             FenceScope::System
-        } else if probes.relaxed_acquire {
-            FenceScope::None
-        } else {
+        } else if behind_a_turn {
+            // (the host wrote while the plan waited, which no range states)
             FenceScope::Agent
+        } else {
+            FenceScope::None
         };
         let release = if last {
             FenceScope::System
@@ -1838,8 +1882,48 @@ impl DispatchRunner {
         } else {
             FenceScope::Agent
         };
-        let keeps_barrier = !(!last && index > 0 && (probes.unordered || freed || !barrier));
-        (acquire, release, keeps_barrier)
+        Order {
+            waits,
+            acquire,
+            release,
+        }
+    }
+
+    /// **How every packet of `plan` is published**: [`Self::synchronisation`], then the acquires of [`Fences`] over
+    /// the ranges every dispatch reads and writes ([`fresh_reads`], TF-P02-140 lever B). Under a probe, an unordering
+    /// diagnostic, or where not `proved`, nothing is stated, so every packet that waits acquires. `behind_turns` names the
+    /// packets behind a turn to the host. The buffer is the runner's, lent for one plan
+    /// ([`Self::give_back_orders`]).
+    fn take_orders(
+        &mut self,
+        plan: &[Dispatch],
+        behind_turns: &[usize],
+        proved: bool,
+    ) -> Vec<Order> {
+        let probes = self.probes();
+        let mut orders = std::mem::take(&mut self.orders);
+        ask_orders(
+            &mut orders,
+            plan,
+            (probes, self.free.as_deref()),
+            behind_turns,
+        );
+        if probes.relaxed_acquire {
+            return orders;
+        }
+        self.stated.clear();
+        if proved && probes == SubmitProbes::default() && self.free.is_none() {
+            fresh_reads::derive_accesses(plan, &mut self.stated);
+        }
+        let stated = &self.stated;
+        self.fences
+            .orders(&mut orders, |index| stated.get(index)?.as_ref());
+        orders
+    }
+
+    /// Keeps the orders' buffer for the next plan, so a warm runner allocates nothing for it.
+    fn give_back_orders(&mut self, orders: Vec<Order>) {
+        self.orders = orders;
     }
 
     /// **Drops every acquire but the plan's first** (a card test's probe: the hazard [`fresh_reads`] guards
@@ -1847,53 +1931,6 @@ impl DispatchRunner {
     #[cfg(test)]
     pub(crate) fn set_relaxed_acquire(&mut self, relaxed: bool) {
         self.relaxed_acquire = relaxed;
-    }
-
-    /// **The ranges every dispatch of `plan` reads and writes** ([`fresh_reads`], TF-P02-140 lever B), which
-    /// [`Fences`] proves acquires unnecessary from, and the walk's account: no ranges under a probe or an unordering
-    /// diagnostic, whose fences are the diagnostic's own. The buffers are the runner's, lent for one plan.
-    fn take_proof(&mut self, plan: &[Dispatch]) -> (Option<Vec<Option<Access>>>, Fences) {
-        let fences = std::mem::take(&mut self.fences);
-        if self.probes() != SubmitProbes::default() || self.free.is_some() {
-            return (None, fences);
-        }
-        let mut stated = std::mem::take(&mut self.stated);
-        fresh_reads::derive_accesses(plan, &mut stated);
-        (Some(stated), fences)
-    }
-
-    /// Keeps the walk's buffers for the next plan, so a warm runner allocates nothing for them.
-    fn give_back_proof(&mut self, stated: Option<Vec<Option<Access>>>, fences: Fences) {
-        if let Some(stated) = stated {
-            self.stated = stated;
-        }
-        self.fences = fences;
-    }
-
-    /// **The acquire of the packet at `index`**: the rule's `acquire` where it is not agent scope or nothing is
-    /// stated, and none where the walk over the stated ranges proves the dispatch's reads fresh. The first packet
-    /// behind a turn to the host states nothing, since the host wrote while the plan waited.
-    fn proved_acquire(
-        &self,
-        fences: &mut Fences,
-        stated: Option<&[Option<Access>]>,
-        (index, waits, behind_a_turn): (usize, bool, bool),
-        acquire: FenceScope,
-    ) -> FenceScope {
-        let Some(stated) = stated else {
-            return acquire;
-        };
-        let access = if behind_a_turn {
-            None
-        } else {
-            stated[index].as_ref()
-        };
-        let proved = fences.decide(index == 0, waits, access);
-        if acquire == FenceScope::Agent && proved == FenceScope::None {
-            FenceScope::None
-        } else {
-            acquire
-        }
     }
 
     /// The probes this runner was opened or configured with, as a value the decision reads.
@@ -2020,8 +2057,7 @@ impl DispatchRunner {
             self.queue.publish_barrier_deferred(barrier)?;
         }
         let mut submitted = 0u64;
-        let (stated, mut fences) = self.take_proof(plan);
-        let fresh_after: [usize; 0] = [];
+        let orders = self.take_orders(plan, &[], true);
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
             let threads = dispatch.program.threads();
@@ -2037,22 +2073,11 @@ impl DispatchRunner {
                 },
             )
             .map_err(|error| io::Error::other(format!("invalid dispatch packet: {error:?}")))?;
-            let (acquire, release, keeps_barrier) =
-                Self::synchronisation(self.probes(), index, last, dispatch.barrier, false);
-            let acquire = self.proved_acquire(
-                &mut fences,
-                stated.as_deref(),
-                (index, keeps_barrier, fresh_after.contains(&index)),
-                acquire,
-            );
-            let mut packet = packet.with_fence_scopes(acquire, release);
-            if !keeps_barrier {
-                packet = packet.without_barrier();
-            }
+            let mut packet = orders[index].on(packet);
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
         }
-        self.give_back_proof(stated, fences);
+        self.give_back_orders(orders);
         if let Some(written) = handing {
             let signal = self.handoff.as_ref().map_or(0, |handoff| handoff.signal);
             let barrier = BarrierAndPacket::new(&[], signal, FenceScope::None, FenceScope::System)
@@ -2217,8 +2242,8 @@ impl DispatchRunner {
             self.publish_stamp(0)?;
         }
         let mut submitted = 0u64;
-        let (stated, mut fences) = self.take_proof(plan);
-        let fresh_after: Vec<usize> = turns.iter().map(|turn| turn.after + 1).collect();
+        let behind_turns: Vec<usize> = turns.iter().map(|turn| turn.after + 1).collect();
+        let orders = self.take_orders(plan, &behind_turns, true);
         let mut next_turn = 0usize;
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
@@ -2235,21 +2260,10 @@ impl DispatchRunner {
                 },
             )
             .map_err(|error| io::Error::other(format!("invalid dispatch packet: {error:?}")))?;
-            let (acquire, release, keeps_barrier) =
-                Self::synchronisation(self.probes(), index, last, dispatch.barrier, false);
-            if stamping && index > 0 && keeps_barrier {
+            if stamping && index > 0 && orders[index].waits {
                 self.publish_stamp(0)?;
             }
-            let acquire = self.proved_acquire(
-                &mut fences,
-                stated.as_deref(),
-                (index, keeps_barrier, fresh_after.contains(&index)),
-                acquire,
-            );
-            let mut packet = packet.with_fence_scopes(acquire, release);
-            if !keeps_barrier {
-                packet = packet.without_barrier();
-            }
+            let mut packet = orders[index].on(packet);
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
             if stamping {
@@ -2269,7 +2283,7 @@ impl DispatchRunner {
                 next_turn += 1;
             }
         }
-        self.give_back_proof(stated, fences);
+        self.give_back_orders(orders);
         if stamping {
             let signal = if completion { self.signal.va() } else { 0 };
             if let Some(index) = self.publish_stamp(signal)? {
@@ -2592,6 +2606,9 @@ impl DispatchRunner {
         self.written.clear();
         self.behind_signal.arm()?;
         let mut submitted = 0u64;
+        // the first waits for the work before it and acquires at system scope; every one
+        // releases at agent scope and the last at system scope, as in any plan
+        let orders = self.take_orders(plan, &[], false);
         for (index, dispatch) in plan.iter().enumerate() {
             let threads = dispatch.program.threads();
             let packet = KernelDispatchPacket::new(
@@ -2606,22 +2623,11 @@ impl DispatchRunner {
                 },
             )
             .map_err(|error| io::Error::other(format!("invalid dispatch packet: {error:?}")))?;
-            // the first waits for the work before it and acquires at system scope; every one
-            // releases at agent scope and the last at system scope, as in any plan
-            let (acquire, release, keeps_barrier) = Self::synchronisation(
-                self.probes(),
-                index,
-                index + 1 == plan.len(),
-                dispatch.barrier,
-                false,
-            );
-            let mut packet = packet.with_fence_scopes(acquire, release);
-            if !keeps_barrier {
-                packet = packet.without_barrier();
-            }
+            let mut packet = orders[index].on(packet);
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
         }
+        self.give_back_orders(orders);
         self.queue.commit_deferred(submitted)?;
         super::round_clock::mark("behind.go", self.clock);
         self.behind = Some(submitted);
@@ -2795,8 +2801,8 @@ impl DispatchRunner {
         if stamping {
             self.publish_stamp(0)?;
         }
-        let (stated, mut fences) = self.take_proof(plan);
-        let fresh_after: Vec<usize> = turns.iter().map(|turn| turn.after + 1).collect();
+        let behind_turns: Vec<usize> = turns.iter().map(|turn| turn.after + 1).collect();
+        let orders = self.take_orders(plan, &behind_turns, true);
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
             let threads = dispatch.program.threads();
@@ -2812,29 +2818,10 @@ impl DispatchRunner {
                 },
             )
             .map_err(|error| io::Error::other(format!("invalid dispatch packet: {error:?}")))?;
-            // A diagnostic only: what the plan would cost if nothing waited for anything, which
-            // is what separates the cost of the work from the cost of ordering it. `free` names
-            // the operations to unorder, so the same question can be asked of one family at a
-            // time; both produce wrong answers and are never a result.
-            let freed = self
-                .free
-                .as_ref()
-                .is_some_and(|names| names.iter().any(|name| *name == dispatch.program.name()));
-            let (acquire, release, keeps_barrier) =
-                Self::synchronisation(self.probes(), index, last, dispatch.barrier, freed);
-            if stamping && index > 0 && keeps_barrier {
+            if stamping && index > 0 && orders[index].waits {
                 self.publish_stamp(0)?;
             }
-            let acquire = self.proved_acquire(
-                &mut fences,
-                stated.as_deref(),
-                (index, keeps_barrier, fresh_after.contains(&index)),
-                acquire,
-            );
-            let mut packet = packet.with_fence_scopes(acquire, release);
-            if !keeps_barrier {
-                packet = packet.without_barrier();
-            }
+            let mut packet = orders[index].on(packet);
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
             if stamping {
@@ -2855,7 +2842,7 @@ impl DispatchRunner {
                 next_turn += 1;
             }
         }
-        self.give_back_proof(stated, fences);
+        self.give_back_orders(orders);
         if stamping {
             let signal = self.signal.va();
             if let Some(index) = self.publish_stamp(signal)? {
@@ -3962,8 +3949,10 @@ mod tests {
     /// **weaker** — the dense engine's first packet kept its barrier under the unordering probe and
     /// the merged rule dropped it.
     ///
-    /// So the claim is a test now. `stronger_or_equal` orders the scopes by how much they
-    /// synchronise, and every case of both pre-merge rules is walked against the merged one.
+    /// So the claim is a test now. `strength` orders the scopes by how much they
+    /// synchronise, and every case of both pre-merge rules is walked against the merged one: a packet that
+    /// waits is the stronger of the two, and one beside others acquires nothing, the mixed engine's rule (the dense
+    /// engine's agent-scope acquire there broke a running neighbour's lines, [`super::super::fences`]).
     #[test]
     fn the_merged_synchronisation_is_the_stronger_of_what_it_replaced() {
         const fn strength(scope: FenceScope) -> u8 {
@@ -4034,24 +4023,31 @@ mod tests {
                             unordered,
                             ..SubmitProbes::default()
                         };
-                        let merged =
-                            DispatchRunner::synchronisation(probes, index, last, barrier, false);
+                        let mut merged = [DispatchRunner::synchronisation(
+                            probes, index, last, barrier, false, false,
+                        )];
+                        let beside = !merged[0].waits;
+                        if !beside {
+                            Fences::default().orders(&mut merged, |_| None);
+                        }
+                        let [merged] = merged;
                         for before in [
                             dense_before(index, last, barrier, (false, unordered, false)),
                             mixed_before(index, last, barrier, unordered),
                         ] {
                             assert!(
-                                strength(merged.0) >= strength(before.0),
+                                beside || strength(merged.acquire) >= strength(before.0),
                                 "acquire weaker at index {index} last={last} barrier={barrier} unordered={unordered}"
                             );
                             assert!(
-                                strength(merged.1) >= strength(before.1),
+                                strength(merged.release) >= strength(before.1),
                                 "release weaker at index {index} last={last} barrier={barrier} unordered={unordered}"
                             );
                             assert!(
-                                merged.2 || !before.2,
+                                merged.waits || !before.2,
                                 "the barrier is dropped where it was kept, at index {index} last={last} barrier={barrier} unordered={unordered}"
                             );
+                            assert!(!beside || merged.acquire == FenceScope::None);
                             checked += 1;
                         }
                     }

@@ -99,6 +99,7 @@ use crate::emitter::graph_program::{
     row_major_strides, slice_axis, swaps_last_two,
 };
 use crate::kernels::chunk::{DEVICE_ALLOCATION_GRANULE_BYTES, DRIVER_HEADROOM_BYTES};
+use crate::kernels::fences::{Fences, Order};
 use crate::memory::{ChargedAs, MemoryBuffer, MemoryKind};
 use crate::plugin::error::AmdPluginRefusal;
 use crate::plugin::executor::AmdBackend;
@@ -6550,6 +6551,24 @@ fn batch_packets(
         .collect()
 }
 
+/// **How a batch's packets are published**, from the barrier bits of its order ([`batch_order`]): the first acquires
+/// and the last releases at system scope and both wait; every other that waits acquires at agent scope, for itself and
+/// for the packets beside it ([`Fences::orders`]: a graph's dispatches state no ranges).
+pub(crate) fn packet_orders(barriers: impl ExactSizeIterator<Item = bool>) -> Vec<Order> {
+    let last = barriers.len().saturating_sub(1);
+    let scope = |system: bool, other| if system { FenceScope::System } else { other };
+    let mut orders: Vec<Order> = barriers
+        .enumerate()
+        .map(|(position, barrier)| Order {
+            waits: barrier || position == last,
+            acquire: scope(position == 0, FenceScope::None),
+            release: scope(position == last, FenceScope::Agent),
+        })
+        .collect();
+    Fences::default().orders(&mut orders, |_| None);
+    orders
+}
+
 /// **Publishes dispatches `range` of the prepared seats `slots` as one batch and waits for it**
 /// ([`batch_packets`]), after the seats' input copies when `with_copies`: the barrier bit where the
 /// plan carries one, on the first node after the copies, and on the batch's last packet, which
@@ -6569,8 +6588,9 @@ fn submit(
     repeat_for_a_test(&mut packets);
     executor.signal.arm().map_err(|error| device(&error))?;
     let last = packets.len().saturating_sub(1);
+    let orders = packet_orders(packets.iter().map(|(.., barrier)| *barrier));
     let mut submitted = None;
-    for (position, (kernel, workgroups, kernarg, barrier)) in packets.into_iter().enumerate() {
+    for (position, (kernel, workgroups, kernarg, _)) in packets.into_iter().enumerate() {
         let threads = kernel.threads();
         let packet = KernelDispatchPacket::new(
             [threads, 1, 1],
@@ -6584,20 +6604,7 @@ fn submit(
             },
         )
         .map_err(|_| CardGraphError::Invalid("dispatch packet"))?;
-        let acquire = if position == 0 {
-            FenceScope::System
-        } else {
-            FenceScope::Agent
-        };
-        let release = if position == last {
-            FenceScope::System
-        } else {
-            FenceScope::Agent
-        };
-        let mut packet = packet.with_fence_scopes(acquire, release);
-        if !(barrier || position == last) {
-            packet = packet.without_barrier();
-        }
+        let mut packet = orders[position].on(packet);
         packet.group_segment_size = kernel.group_segment();
         submitted = Some(
             executor

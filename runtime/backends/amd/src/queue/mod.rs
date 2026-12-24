@@ -660,7 +660,16 @@ impl NativeQueue {
         Ok(index)
     }
 
+    /// Writes a dispatch packet and publishes it, its header last, without ringing the doorbell. A packet that would
+    /// acquire beside a running dispatch is refused and nothing is written.
     pub fn publish_deferred(&mut self, packet: KernelDispatchPacket) -> io::Result<u64> {
+        if crate::aql::acquires_beside_running_work(packet.header_word()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a packet without the barrier bit asks for an acquire, which would drop the caches of the dispatches \
+                 still running",
+            ));
+        }
         self.stage_unpublished(packet)?;
         let index = self.write_index;
         let slot = ((index * 64) & (RING_BYTES - 1)) as usize;

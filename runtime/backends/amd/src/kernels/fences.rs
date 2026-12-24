@@ -1,7 +1,7 @@
 // =============================================================================
 // File: fences.rs
-// Description: Which packets of a chain acquire at agent scope: the dispatches' stated read and write ranges, and the proof that a dispatch reads no byte a unit's cache can hold stale since the last acquire.
-// Example: let mut fences = Fences::default(); let scope = fences.decide(false, true, Some(&access));
+// Description: Which packets of a chain acquire: only one that waits, for itself and every packet beside it, and only where the dispatches' stated read and write ranges leave a byte a unit's cache can hold stale since the last acquire.
+// Example: fences.orders(&mut orders, |index| stated[index].as_ref()); let packet = orders[index].on(packet);
 // =============================================================================
 
 //! **An acquire only where a cache can hold a stale line** (2026-12-08). A packet's agent-scope acquire drops every
@@ -15,18 +15,21 @@
 //! - the ranges written while they overlapped a range already read (the *stale* ranges). A dispatch's own reads count
 //!   before its writes, so an in-place write is stale.
 //!
-//! A dispatch acquires nothing only where it states its ranges and reads no stale range. Every other dispatch acquires:
-//! one that states nothing, the chain's first and a gated one (at system scope). After a dispatch that states nothing,
-//! every range is stale until the next acquire.
+//! **One acquire a group, never beside a running dispatch** (2026-12-24,
+//! `evidence/TF-P02-142/amd-acquire-beside-20261224.md`). A packet without the barrier runs beside the ones since the
+//! last packet that waited: the two are one *group*. The acquire of a packet beside a running dispatch drops the caches
+//! that dispatch reads and writes through, and on the R9700 a 64-byte line of it then reached a wrong address about once
+//! in 30,000 stages. So only the packet that waits acquires, with nothing running, and it does so for its whole group:
+//! - it acquires nothing only where every packet of the group states its ranges and none reads a stale range;
+//! - a packet that asks for an acquire of its own (the chain's first, a gated one, one behind a turn to the host) waits;
+//! - beside one another, dispatches read nothing the others write (the beside contract), so what the group reads was
+//!   written before the acquire, and no order is assumed within it: its reads count before its writes.
 //!
-//! **Dispatches still running at an acquire.** A packet without the barrier runs beside the ones since the last packet
-//! that waited, and those may read and write after its acquire. An acquire therefore starts the account from them, not
-//! from nothing. Beside one another, dispatches read nothing the others write (the beside contract), so no order is
-//! assumed between them.
+//! After a group that states nothing somewhere, every range is stale until the next acquire.
 
 use std::ops::Range;
 
-use crate::aql::FenceScope;
+use crate::aql::{FenceScope, KernelDispatchPacket};
 
 /// **What one dispatch reads and writes**, as byte ranges of the card's address space. A range need not be exact:
 /// it must cover every byte the dispatch reads, or writes, through any argument, record or table. A memory the
@@ -105,10 +108,35 @@ impl Extents {
     }
 }
 
+/// **How one packet of a chain is published**: whether it waits for every packet before it, and its scopes. What a
+/// runner asks goes through [`Fences::orders`], which leaves a packet beside others no acquire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Order {
+    pub(crate) waits: bool,
+    pub(crate) acquire: FenceScope,
+    pub(crate) release: FenceScope,
+}
+
+impl Order {
+    /// `packet` with this order's barrier bit and scopes.
+    pub(crate) const fn on(self, packet: KernelDispatchPacket) -> KernelDispatchPacket {
+        if self.waits {
+            packet.with_fence_scopes(self.acquire, self.release)
+        } else {
+            packet.beside(self.release)
+        }
+    }
+}
+
+/// The bytes a cache holds as one line, at most: a read of one byte of it caches the rest.
+const LINE: u64 = 128;
+
+/// Whether `range` shares a line with one of `ranges`.
 fn overlaps(ranges: &[Range<u64>], range: &Range<u64>) -> bool {
+    let first = |at: u64| at / LINE;
     ranges
         .iter()
-        .any(|held| held.start < range.end && range.start < held.end)
+        .any(|held| first(held.start) * LINE < range.end && first(range.start) * LINE < held.end)
 }
 
 /// **One chain's account since its last acquire** (the module's proof).
@@ -118,87 +146,88 @@ pub(crate) struct Fences {
     stale: Vec<Range<u64>>,
     /// A dispatch since the last acquire stated nothing: every range is stale.
     unknown: bool,
-    /// The dispatches since the last packet that waited for every one before it, in order: what may still run. The
-    /// first `beside` entries are live; the rest keep their allocations for the next packets.
-    running: Vec<Option<Access>>,
-    beside: usize,
-    /// The packets that acquired nothing.
+    /// The packets that waited and acquired nothing.
     skipped: u64,
 }
 
 impl Fences {
-    /// **The acquire of the next packet**: `system` for the chain's first and a gated one, `waits` where it carries
-    /// the barrier bit, `access` its stated ranges.
-    pub(crate) fn decide(
+    /// **The acquires of a chain**, `orders` as its runner asks for them: in, each packet's least acquire (system for
+    /// the chain's first and a gated one, none where the proof decides); out, the scope its packet carries. `stated`
+    /// answers a packet's ranges, `None` where it states nothing.
+    pub(crate) fn orders<'a>(
         &mut self,
-        system: bool,
-        waits: bool,
-        access: Option<&Access>,
-    ) -> FenceScope {
-        if waits {
-            self.beside = 0;
+        orders: &mut [Order],
+        stated: impl Fn(usize) -> Option<&'a Access>,
+    ) {
+        for order in orders.iter_mut() {
+            order.waits |= order.acquire != FenceScope::None;
         }
-        let fresh = !system
+        let mut head = 0;
+        while head < orders.len() {
+            let beside = orders[head + 1..]
+                .iter()
+                .take_while(|order| !order.waits)
+                .count();
+            let end = head + 1 + beside;
+            // (a chain whose first packet does not wait has none in front that could acquire for it)
+            orders[head].waits = true;
+            orders[head].acquire = self.group(orders[head].acquire, (head..end).map(&stated));
+            head = end;
+        }
+    }
+
+    /// The acquire of one group's waiting packet, at least `least`, for the packets that state `group`.
+    fn group<'a>(
+        &mut self,
+        least: FenceScope,
+        group: impl Iterator<Item = Option<&'a Access>> + Clone,
+    ) -> FenceScope {
+        let fresh = least == FenceScope::None
             && !self.unknown
-            && access.is_some_and(|access| {
-                !access
-                    .reads
-                    .iter()
-                    .any(|range| overlaps(&self.stale, range))
+            && group.clone().all(|access| {
+                access.is_some_and(|access| {
+                    !access
+                        .reads
+                        .iter()
+                        .any(|range| overlaps(&self.stale, range))
+                })
             });
+        if !fresh {
+            self.read.clear();
+            self.stale.clear();
+            self.unknown = false;
+        }
+        self.note(group);
         if fresh {
-            self.note(access);
-            self.remember(access);
             self.skipped += 1;
             return FenceScope::None;
         }
-        self.read.clear();
-        self.stale.clear();
-        self.unknown = false;
-        let running = std::mem::take(&mut self.running);
-        for earlier in &running[..self.beside] {
-            self.note(earlier.as_ref());
-        }
-        self.running = running;
-        self.note(access);
-        self.remember(access);
-        if system {
-            FenceScope::System
-        } else {
-            FenceScope::Agent
+        match least {
+            FenceScope::None => FenceScope::Agent,
+            asked => asked,
         }
     }
 
-    /// Keeps `access` among the running dispatches, in a slot an earlier packet left where one is free.
-    fn remember(&mut self, access: Option<&Access>) {
-        match (self.running.get_mut(self.beside), access) {
-            (Some(Some(slot)), Some(access)) => {
-                slot.reads.clone_from(&access.reads);
-                slot.writes.clone_from(&access.writes);
-            }
-            (Some(slot), access) => *slot = access.cloned(),
-            (None, access) => self.running.push(access.cloned()),
-        }
-        self.beside += 1;
-    }
-
-    /// The packets that acquired nothing so far.
+    /// The packets that waited and acquired nothing so far.
     pub(crate) const fn skipped(&self) -> u64 {
         self.skipped
     }
 
-    fn note(&mut self, access: Option<&Access>) {
-        let Some(access) = access else {
-            self.unknown = true;
-            return;
-        };
-        // (an engine names the same few buffers again and again: each range is held once)
-        for range in &access.reads {
-            if !self.read.contains(range) {
-                self.read.push(range.clone());
+    /// Notes a group's reads, then its writes (an engine names the same few buffers again and again: each range is
+    /// held once).
+    fn note<'a>(&mut self, group: impl Iterator<Item = Option<&'a Access>> + Clone) {
+        for access in group.clone() {
+            let Some(access) = access else {
+                self.unknown = true;
+                return;
+            };
+            for range in &access.reads {
+                if !self.read.contains(range) {
+                    self.read.push(range.clone());
+                }
             }
         }
-        for range in &access.writes {
+        for range in group.flatten().flat_map(|access| &access.writes) {
             if overlaps(&self.read, range) && !self.stale.contains(range) {
                 self.stale.push(range.clone());
             }
@@ -208,14 +237,40 @@ impl Fences {
 
 #[cfg(test)]
 mod tests {
-    use super::{Access, Fences};
-    use crate::aql::FenceScope;
+    use super::{Access, Fences, LINE, Order};
+    use crate::aql::FenceScope::{self, Agent, None as Nothing, System};
 
     fn access(reads: &[(u64, u64)], writes: &[(u64, u64)]) -> Access {
         Access::new(
             reads.iter().map(|(a, b)| *a..*b).collect(),
             writes.iter().map(|(a, b)| *a..*b).collect(),
         )
+    }
+
+    /// A packet that waits, asking for no acquire of its own.
+    const WAITS: (bool, FenceScope) = (true, Nothing);
+    /// A chain's first packet, or a gated one.
+    const FIRST: (bool, FenceScope) = (true, System);
+    /// A packet beside the one in front of it.
+    const BESIDE: (bool, FenceScope) = (false, Nothing);
+
+    /// The orders of a chain, and how many of its packets waited without an acquire.
+    fn orders(chain: &[((bool, FenceScope), Option<&Access>)]) -> (Vec<Order>, u64) {
+        let mut orders: Vec<Order> = chain
+            .iter()
+            .map(|((waits, acquire), _)| Order {
+                waits: *waits,
+                acquire: *acquire,
+                release: Agent,
+            })
+            .collect();
+        let mut fences = Fences::default();
+        fences.orders(&mut orders, |index| chain[index].1);
+        (orders, fences.skipped())
+    }
+
+    fn acquires(chain: &[((bool, FenceScope), Option<&Access>)]) -> Vec<FenceScope> {
+        orders(chain).0.iter().map(|order| order.acquire).collect()
     }
 
     /// **A Gemma 4 layer's chain**: the tile `T`, a product's output `O`, the stream `S`. A product after a norm that
@@ -229,26 +284,21 @@ mod tests {
         const O: (u64, u64) = (0x2000, 0x3000);
         const S: (u64, u64) = (0x3000, 0x4000);
         const W: (u64, u64) = (0x10_0000, 0x20_0000);
-        let mut fences = Fences::default();
-        // the chain's first, a norm of the stream into the tile: system
-        let norm = access(&[S], &[T]);
-        assert_eq!(fences.decide(true, true, Some(&norm)), FenceScope::System);
-        // the product reads the tile the norm wrote (unread before it): fresh
+        let first = access(&[S], &[T]);
         let product = access(&[T, W], &[O]);
-        assert_eq!(fences.decide(false, true, Some(&product)), FenceScope::None);
-        // a norm adding the product's output into the stream in place, writing the tile the product read: fresh, and
-        // the tile and the stream turn stale
+        // adds the product's output into the stream in place and writes the tile the product read: both turn stale
         let norm = access(&[O, S], &[S, T]);
-        assert_eq!(fences.decide(false, true, Some(&norm)), FenceScope::None);
-        // the next product reads the tile: stale, so it acquires
-        assert_eq!(
-            fences.decide(false, true, Some(&product)),
-            FenceScope::Agent
-        );
-        // after the acquire, the stream the norm wrote in place is fresh again
+        // after the second product's acquire, the stream the norm wrote in place is fresh again
         let reader = access(&[S], &[(0x5000, 0x6000)]);
-        assert_eq!(fences.decide(false, true, Some(&reader)), FenceScope::None);
-        assert_eq!(fences.skipped(), 3);
+        let chain = [
+            (FIRST, Some(&first)),
+            (WAITS, Some(&product)),
+            (WAITS, Some(&norm)),
+            (WAITS, Some(&product)),
+            (WAITS, Some(&reader)),
+        ];
+        assert_eq!(acquires(&chain), [System, Nothing, Nothing, Agent, Nothing]);
+        assert_eq!(orders(&chain).1, 3);
     }
 
     /// **Arguments become ranges by the engine's buffers**: an address the whole buffer holding it, a span itself, an
@@ -275,83 +325,188 @@ mod tests {
     }
 
     /// **Two spans of one buffer are apart**: a reader of one span is fresh after a write of the other in place, as
-    /// the post-norm encoder's attention reads its rows and writes its context in one work buffer.
+    /// the post-norm encoder's attention reads its rows and writes its context in one work buffer. Two spans that
+    /// share a line are not: a unit that read the first holds the second's old bytes.
     #[test]
     fn a_write_of_one_span_leaves_another_span_of_the_buffer_fresh() {
         use super::{Extents, Reach};
         let extents = Extents::new([0x1000..0x2000, 0x10_0000..0x20_0000]);
-        let state = |reads: &[Reach], writes: &[Reach]| extents.access(reads, writes);
+        let state =
+            |reads: &[Reach], writes: &[Reach]| extents.access(reads, writes).expect("stated");
         let (rows, context, weights) = (
             Reach::Bytes(0x1000, 0x800),
             Reach::Bytes(0x1800, 0x800),
             Reach::Buffer(0x10_0000),
         );
-        let mut fences = Fences::default();
-        let product = state(&[weights], &[rows]).expect("stated");
-        assert_eq!(
-            fences.decide(true, true, Some(&product)),
-            FenceScope::System
-        );
-        let attention = state(&[rows], &[context]).expect("stated");
-        assert_eq!(
-            fences.decide(false, true, Some(&attention)),
-            FenceScope::None
-        );
-        let output = state(&[context, weights], &[rows]).expect("stated");
-        assert_eq!(fences.decide(false, true, Some(&output)), FenceScope::None);
+        let product = state(&[weights], &[rows]);
+        let attention = state(&[rows], &[context]);
+        let output = state(&[context, weights], &[rows]);
         // the rows were read by the attention and written since: a reader of them acquires
-        let reader = state(&[rows], &[context]).expect("stated");
-        assert_eq!(fences.decide(false, true, Some(&reader)), FenceScope::Agent);
+        assert_eq!(
+            acquires(&[
+                (FIRST, Some(&product)),
+                (WAITS, Some(&attention)),
+                (WAITS, Some(&output)),
+                (WAITS, Some(&attention)),
+            ]),
+            [System, Nothing, Nothing, Agent]
+        );
+        let (near, line) = (access(&[(0, 100)], &[(512, 576)]), (100, 200));
+        let (writer, reader) = (
+            access(&[(1024, 1088)], &[line]),
+            access(&[line], &[(2048, 2112)]),
+        );
+        assert_eq!(
+            acquires(&[
+                (FIRST, Some(&near)),
+                (WAITS, Some(&writer)),
+                (WAITS, Some(&reader)),
+            ]),
+            [System, Nothing, Agent]
+        );
     }
 
     /// **A dispatch that states nothing acquires, and so does the next one**: its writes are unknown.
     #[test]
     fn a_dispatch_without_ranges_acquires_and_spoils_the_account_until_the_next_acquire() {
-        let mut fences = Fences::default();
-        let reader = access(&[(0, 16)], &[(16, 32)]);
-        assert_eq!(fences.decide(true, true, Some(&reader)), FenceScope::System);
-        assert_eq!(fences.decide(false, true, None), FenceScope::Agent);
-        assert_eq!(fences.decide(false, true, Some(&reader)), FenceScope::Agent);
-        assert_eq!(fences.decide(false, true, Some(&reader)), FenceScope::None);
-        // a gated packet acquires at system scope whatever it states
-        assert_eq!(fences.decide(true, true, Some(&reader)), FenceScope::System);
+        let reader = access(&[(0, 16)], &[(1024, 1040)]);
+        let chain = [
+            (FIRST, Some(&reader)),
+            (WAITS, None),
+            (WAITS, Some(&reader)),
+            (WAITS, Some(&reader)),
+            // a gated packet acquires at system scope whatever it states
+            (FIRST, Some(&reader)),
+        ];
+        assert_eq!(acquires(&chain), [System, Agent, Agent, Nothing, System]);
     }
 
-    /// **An acquire beside running dispatches starts the account from them**: one that reads a range and writes it in
-    /// place while a later packet acquires beside it leaves that range stale for the packets beside them both.
+    /// **The packet that waits acquires for the whole group**: for a neighbour that reads a stale range or states
+    /// nothing, and none of the neighbours acquires.
     ///
-    /// **Mutation caught.** The account at an acquire started from nothing (the running dispatches dropped) lets the
-    /// fourth packet skip.
+    /// **Mutation caught.** The head decided by its own ranges alone leaves the neighbour's stale read uncovered.
     #[test]
-    fn an_acquire_beside_a_running_dispatch_keeps_its_ranges() {
-        const A: (u64, u64) = (0, 64);
-        const B: (u64, u64) = (64, 128);
-        const C: (u64, u64) = (128, 192);
-        const D: (u64, u64) = (192, 256);
-        let mut fences = Fences::default();
-        // B read and written in place: stale
-        let first = access(&[B], &[B]);
-        assert_eq!(fences.decide(true, true, Some(&first)), FenceScope::System);
-        // A read and written in place, behind it: fresh, and A turns stale
-        let in_place = access(&[C, A], &[A]);
+    fn the_packet_that_waits_acquires_for_the_packets_beside_it() {
+        const A: (u64, u64) = (0, 256);
+        const B: (u64, u64) = (256, 512);
+        const C: (u64, u64) = (512, 768);
+        let in_place = access(&[A], &[A]);
+        let (fresh, stale) = (access(&[B], &[C]), access(&[A], &[(1024, 1280)]));
+        for beside in [Some(&stale), None] {
+            let chain = [
+                (FIRST, Some(&in_place)),
+                (WAITS, Some(&fresh)),
+                (BESIDE, beside),
+                (BESIDE, Some(&fresh)),
+            ];
+            assert_eq!(acquires(&chain), [System, Agent, Nothing, Nothing]);
+        }
+        // nothing stale in the group: no acquire at all
         assert_eq!(
-            fences.decide(false, true, Some(&in_place)),
-            FenceScope::None
+            acquires(&[
+                (FIRST, Some(&in_place)),
+                (WAITS, Some(&fresh)),
+                (BESIDE, Some(&fresh)),
+            ]),
+            [System, Nothing, Nothing]
         );
-        // beside it, a reader of B: stale, so it acquires while the in-place dispatch still runs
-        let beside = access(&[B], &[D]);
-        assert_eq!(
-            fences.decide(false, false, Some(&beside)),
-            FenceScope::Agent
-        );
-        // beside both, a reader of A: the running dispatch may have cached A after that acquire and written it since
-        let reader = access(&[A], &[(512, 576)]);
-        assert_eq!(
-            fences.decide(false, false, Some(&reader)),
-            FenceScope::Agent
-        );
-        // a packet that waited for them all, reading what none of them wrote since the last acquire: fresh
-        let other = access(&[(256, 320)], &[(576, 640)]);
-        assert_eq!(fences.decide(false, true, Some(&other)), FenceScope::None);
+    }
+
+    /// **A packet that asks for an acquire of its own waits**, and so does a chain's first whatever it asks: what it
+    /// reads was written behind the acquire in front of it.
+    #[test]
+    fn a_packet_that_asks_for_an_acquire_waits() {
+        let reader = access(&[(0, 256)], &[(1024, 1280)]);
+        let (orders, _) = orders(&[
+            (BESIDE, Some(&reader)),
+            (BESIDE, Some(&reader)),
+            ((false, Agent), Some(&reader)),
+            ((false, System), Some(&reader)),
+        ]);
+        let waits: Vec<bool> = orders.iter().map(|order| order.waits).collect();
+        assert_eq!(waits, [true, false, true, true]);
+        assert_eq!(orders[1].acquire, Nothing);
+        assert_eq!((orders[2].acquire, orders[3].acquire), (Agent, System));
+    }
+
+    /// **Over random chains no packet reads a stale line and none acquires beside a running dispatch.** The caches are
+    /// the worst a card can hold: every range read stays cached at its oldest version until the next acquire, and a
+    /// group's reads all come before its writes. A tenth of the packets state nothing.
+    #[test]
+    fn no_chain_reads_a_stale_line_or_acquires_beside_a_running_dispatch() {
+        const CELLS: usize = 6;
+        let cell = |at: usize| (at as u64 * 4 * LINE, (at as u64 * 4 + 1) * LINE);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % below
+        };
+        let (mut skipped, mut beside) = (0, 0);
+        for _ in 0..20_000 {
+            // each packet reads up to two cells and writes one; one that breaks the beside contract waits
+            let mut packets: Vec<(bool, Vec<usize>, usize, bool)> = Vec::new();
+            let mut group = 0;
+            for index in 0..12 {
+                let reads: Vec<usize> = (0..draw(3)).map(|_| draw(CELLS)).collect();
+                let write = draw(CELLS);
+                let running = &packets[group..];
+                let apart = running
+                    .iter()
+                    .all(|(_, r, w, _)| !reads.contains(w) && !r.contains(&write) && *w != write);
+                let waits = index == 0 || !apart || draw(3) == 0;
+                if waits {
+                    group = index;
+                }
+                packets.push((waits, reads, write, draw(10) != 0));
+            }
+            let stated: Vec<Option<Access>> = packets
+                .iter()
+                .map(|(_, reads, write, states)| {
+                    let reads: Vec<_> = reads.iter().map(|at| cell(*at)).collect();
+                    states.then(|| access(&reads, &[cell(*write)]))
+                })
+                .collect();
+            let chain: Vec<_> = packets
+                .iter()
+                .zip(&stated)
+                .enumerate()
+                .map(|(index, (packet, access))| {
+                    let asked = match (index, packet.0) {
+                        (0, _) => FIRST,
+                        (_, true) => WAITS,
+                        (_, false) => BESIDE,
+                    };
+                    (asked, access.as_ref())
+                })
+                .collect();
+            let (orders, free) = orders(&chain);
+            skipped += free;
+            let (mut version, mut cached) = ([0_u32; CELLS], [None; CELLS]);
+            let mut head = 0;
+            while head < packets.len() {
+                let end = (head + 1..packets.len())
+                    .find(|index| orders[*index].waits)
+                    .unwrap_or(packets.len());
+                assert!(orders[head].waits);
+                if orders[head].acquire != Nothing {
+                    cached = [None; CELLS];
+                }
+                for (index, (_, reads, _, _)) in packets.iter().enumerate().take(end).skip(head) {
+                    assert!(index == head || orders[index].acquire == Nothing);
+                    for read in reads {
+                        let held = *cached[*read].get_or_insert(version[*read]);
+                        assert_eq!(held, version[*read], "packet {index} of {chain:?}");
+                    }
+                }
+                for (_, _, write, _) in &packets[head..end] {
+                    version[*write] += 1;
+                }
+                beside += end - head - 1;
+                head = end;
+            }
+        }
+        assert!(skipped > 10_000 && beside > 10_000, "{skipped} {beside}");
     }
 }

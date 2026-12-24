@@ -274,7 +274,6 @@ mod tests {
     //! **Mutation caught.** An atomic counted as a write alone: `an_atomic_then_a_read` skips. Address words looked for at even
     //! dwords only: `a_word_at_an_odd_dword` skips. A program without a table, or with an untracked
     //! address, stating ranges: `a_program_without_a_table_or_with_an_untracked_address` skips.
-    use super::super::fences::Fences;
     use super::*;
     use crate::aql::FenceScope;
 
@@ -383,15 +382,9 @@ mod tests {
 
     /// Which packets skip, as the runner walks them: the first at system scope, each with its own barrier.
     fn walk(plan: &[Dispatch]) -> Vec<bool> {
-        let accesses = derived(plan);
-        let mut fences = Fences::default();
-        plan.iter()
-            .zip(&accesses)
-            .enumerate()
-            .map(|(index, (dispatch, access))| {
-                fences.decide(index == 0, index == 0 || dispatch.barrier, access.as_ref())
-                    == FenceScope::None
-            })
+        super::super::qwen::orders_of(plan, &derived(plan))
+            .iter()
+            .map(|order| order.acquire == FenceScope::None)
             .collect()
     }
 

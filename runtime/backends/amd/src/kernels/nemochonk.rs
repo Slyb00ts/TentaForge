@@ -88,6 +88,8 @@ mod sparse_device_tests;
 #[cfg(test)]
 mod sparse_tests;
 #[cfg(test)]
+mod stage_device_tests;
+#[cfg(test)]
 mod step_device_tests;
 
 use std::io;

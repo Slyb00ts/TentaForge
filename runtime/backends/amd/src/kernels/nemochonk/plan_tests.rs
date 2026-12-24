@@ -14,7 +14,9 @@ use super::sparse::{
 };
 use super::sparse_tests::{self, COLUMNS};
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS};
+use crate::aql::FenceScope;
 use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::qwen::orders_of;
 use crate::kernels::schedule::CHAIN_SOURCE_NONE;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS};
@@ -300,8 +302,13 @@ impl Memory {
         );
         self.play(plan);
     }
-    /// Packets behind all that ran before them: a launch, or a part of one between two turns.
+    /// Packets behind all that ran before them: a launch, or a part of one between two turns. As the runner publishes
+    /// them, one that waits acquires for those beside it, which acquire nothing (this account holds that they read
+    /// nothing the others write).
     pub(super) fn play(&mut self, plan: &[Dispatch]) {
+        for order in orders_of(plan, &vec![None; plan.len()]) {
+            assert_eq!(order.waits, order.acquire != FenceScope::None);
+        }
         self.alone();
         for packet in plan {
             self.packet += 1;

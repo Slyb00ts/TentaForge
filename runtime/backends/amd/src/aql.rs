@@ -41,7 +41,7 @@ pub enum AqlContractError {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelDispatchPacket {
-    pub header: u16,
+    header: u16,
     pub setup: u16,
     pub workgroup_size_x: u16,
     pub workgroup_size_y: u16,
@@ -100,16 +100,27 @@ impl KernelDispatchPacket {
         })
     }
 
-    /// Clears the barrier bit so the packet processor may launch this dispatch while earlier
-    /// packets are still running. Only valid when this packet reads no buffer an unfinished
-    /// predecessor writes; a later barrier packet still orders every consumer behind it.
-    pub const fn without_barrier(mut self) -> Self {
-        self.header &= !HEADER_BARRIER;
+    /// **The packet runs beside the ones in front of it**: no barrier bit, so the packet processor may launch it while
+    /// they still run, and therefore no acquire. An acquire drops the caches every unit of the card reads and writes
+    /// through, the running dispatches' too: on the R9700, one beside a running stage sent a 64-byte line of it to a
+    /// wrong address about once in 30,000 stages (`evidence/TF-P02-142/amd-acquire-beside-20261224.md`).
+    ///
+    /// What covers its reads is the acquire of the packet in front that waited: it ran with nothing running, and
+    /// dispatches beside one another read nothing the others write. [`crate::kernels::fences`] asks that acquire for
+    /// every packet of the group.
+    #[must_use]
+    pub const fn beside(mut self, release: FenceScope) -> Self {
+        self.header &= !(HEADER_BARRIER | HEADER_ACQUIRE_MASK | HEADER_RELEASE_MASK);
+        self.header |= (release as u16) << 11;
         self
     }
 
+    /// **The packet waits for every one in front of it**, then acquires at `acquire`, and releases at `release` once
+    /// it has completed.
+    #[must_use]
     pub const fn with_fence_scopes(mut self, acquire: FenceScope, release: FenceScope) -> Self {
         self.header = (self.header & !(HEADER_ACQUIRE_MASK | HEADER_RELEASE_MASK))
+            | HEADER_BARRIER
             | ((acquire as u16) << 9)
             | ((release as u16) << 11);
         self
@@ -134,6 +145,13 @@ impl KernelDispatchPacket {
     pub const fn header_word(self) -> u32 {
         (self.header as u32) | ((self.setup as u32) << 16)
     }
+}
+
+/// **Whether a packet's header asks for an acquire without the barrier bit**, which the queue refuses to publish
+/// ([`KernelDispatchPacket::beside`] says why).
+#[must_use]
+pub const fn acquires_beside_running_work(header_word: u32) -> bool {
+    header_word & HEADER_BARRIER as u32 == 0 && header_word & HEADER_ACQUIRE_MASK as u32 != 0
 }
 
 /// **An AQL barrier-AND packet** (multi-GPU slice E2): the packet processor holds the queue on it
@@ -341,6 +359,28 @@ mod tests {
                 .header,
             0x1302
         );
+    }
+
+    /// **No dispatch packet carries an acquire without the barrier bit**, whatever was asked of it and in which order.
+    #[test]
+    fn a_packet_beside_the_ones_before_it_carries_no_acquire() {
+        const SCOPES: [FenceScope; 3] = [FenceScope::None, FenceScope::Agent, FenceScope::System];
+        let packet = KernelDispatchPacket::new([32, 1, 1], [32, 1, 1], 0x1000, 0x2000, 0).unwrap();
+        for release in SCOPES {
+            for acquire in SCOPES {
+                let waits = packet.with_fence_scopes(acquire, release);
+                assert_eq!(waits.header & HEADER_BARRIER, HEADER_BARRIER);
+                let beside = waits.beside(release);
+                assert_eq!(beside.header, 2 | (release as u16) << 11);
+                assert_eq!(beside.with_fence_scopes(acquire, release), waits);
+                for packet in [waits, beside] {
+                    assert!(!acquires_beside_running_work(packet.header_word()));
+                }
+            }
+        }
+        for scope in [1_u32, 2, 3] {
+            assert!(acquires_beside_running_work(0x0003_0802 | scope << 9));
+        }
     }
 
     /// **A barrier-AND packet is the HSA layout**: type 3, five dependencies from byte 8, the

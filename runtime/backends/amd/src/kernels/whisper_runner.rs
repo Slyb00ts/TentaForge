@@ -26,7 +26,7 @@
 use std::io;
 use std::time::Duration;
 
-use super::fences::{Access, Extents, Fences, Reach};
+use super::fences::{Access, Extents, Fences, Order, Reach};
 use crate::aql::{BarrierAndPacket, FenceScope, KernelDispatchPacket};
 use crate::emitter::gemma4_program::Gemma4Kernel;
 use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GRAPH_MODULE_BYTES, GraphKernel};
@@ -820,11 +820,9 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.signal.arm()?;
         let last = pending.len() - 1;
         let mut submitted = None;
-        let mut fences = Fences::default();
-        for (position, (kernel, workgroups, slot, barrier, _, access)) in pending.iter().enumerate()
-        {
-            let (kernel, workgroups, slot, barrier) = (*kernel, *workgroups, *slot, *barrier);
-            let gated = gates.iter().any(|(at, _)| *at == position);
+        let orders = self.orders(&pending, gates, !stamping);
+        for (position, (kernel, workgroups, slot, ..)) in pending.iter().enumerate() {
+            let (kernel, workgroups, slot) = (*kernel, *workgroups, *slot);
             for (_, signal) in gates.iter().filter(|(at, _)| *at == position) {
                 let gate =
                     BarrierAndPacket::new(&[*signal], 0, FenceScope::System, FenceScope::None)
@@ -849,31 +847,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 if ends { self.signal.va() } else { 0 },
             )
             .map_err(|error| io::Error::other(format!("a Whisper packet: {error:?}")))?;
-            // (what the tier read behind a gate is fresh to the dispatch after it)
-            let handoff = |at: Option<usize>| {
-                at.and_then(|at| pending.get(at))
-                    .is_some_and(|entry| entry.0.handoff())
-            };
-            let around = (
-                handoff(position.checked_sub(1)),
-                handoff(Some(position)),
-                handoff(Some(position + 1)),
-            );
-            let waits = barrier || gated || ends || around.0 || around.1;
-            let acquire = fences.decide(position == 0 || gated || around.0, waits, access.as_ref());
-            let release = if ends {
-                FenceScope::System
-            } else {
-                FenceScope::Agent
-            };
-            let (acquire, release, _) =
-                crate::kernels::group::handoff_fences(around, (acquire, release, waits));
-            let mut packet = packet.with_fence_scopes(acquire, release);
-            // the last packet signals the chain's end, so it always waits for every one before it;
-            // a dispatch behind a gate waits for the gate
-            if !waits {
-                packet = packet.without_barrier();
-            }
+            let mut packet = orders[position].on(packet);
             packet.group_segment_size = kernel.group_segment();
             submitted = Some(self.queue.publish_deferred(packet)?);
             for (_, signal) in handoffs.iter().filter(|(at, _)| *at == position) {
@@ -891,7 +865,6 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let Some(submitted) = submitted else {
             return Ok(());
         };
-        self.skipped_acquires += fences.skipped();
         self.unconfirmed = true;
         self.queue.commit_deferred(submitted)?;
         let committed = std::time::Instant::now();
@@ -984,6 +957,48 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         Ok(())
     }
 
+    /// **How every packet of a chain is published**: the first waits for the pass before it and acquires at system
+    /// scope, and so do a dispatch behind a gate and one behind an in-kernel handoff, since a peer wrote what they
+    /// read; the last, where it signals the chain's end (`ends`), waits for every one before it and releases at
+    /// system scope; every other acquire is [`Fences`]' over the stated ranges.
+    fn orders(&mut self, pending: &[Pending<K>], gates: &[Mark], ends: bool) -> Vec<Order> {
+        let handoff = |at: Option<usize>| {
+            at.and_then(|at| pending.get(at))
+                .is_some_and(|entry| entry.0.handoff())
+        };
+        let mut orders: Vec<Order> = pending
+            .iter()
+            .enumerate()
+            .map(|(position, (_, _, _, barrier, ..))| {
+                let ends = ends && position + 1 == pending.len();
+                let fresh = position == 0 || gates.iter().any(|(at, _)| *at == position);
+                let around = (
+                    handoff(position.checked_sub(1)),
+                    handoff(Some(position)),
+                    handoff(Some(position + 1)),
+                );
+                let scope = |system: bool, other| if system { FenceScope::System } else { other };
+                let (acquire, release, waits) = crate::kernels::group::handoff_fences(
+                    around,
+                    (
+                        scope(fresh, FenceScope::None),
+                        scope(ends, FenceScope::Agent),
+                        *barrier || ends,
+                    ),
+                );
+                Order {
+                    waits,
+                    acquire,
+                    release,
+                }
+            })
+            .collect();
+        let mut fences = Fences::default();
+        fences.orders(&mut orders, |position| pending[position].5.as_ref());
+        self.skipped_acquires += fences.skipped();
+        orders
+    }
+
     /// **Publishes `pending` on lane `lane`'s signal**: [`Self::flush_marked`]'s packets with its gates and handoffs
     /// (`marks`, a group wave's) and no stamps, committed and not waited; the queue's index of the last packet.
     fn publish(
@@ -996,11 +1011,9 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let signal = self.lanes[lane].signal.va();
         let last = pending.len() - 1;
         let mut submitted = 0;
-        let mut fences = Fences::default();
-        for (position, (kernel, workgroups, slot, barrier, _, access)) in pending.iter().enumerate()
-        {
-            let (kernel, workgroups, slot, barrier) = (*kernel, *workgroups, *slot, *barrier);
-            let gated = gates.iter().any(|(at, _)| *at == position);
+        let orders = self.orders(pending, gates, true);
+        for (position, (kernel, workgroups, slot, ..)) in pending.iter().enumerate() {
+            let (kernel, workgroups, slot) = (*kernel, *workgroups, *slot);
             for (_, gate) in gates.iter().filter(|(at, _)| *at == position) {
                 let gate = BarrierAndPacket::new(&[*gate], 0, FenceScope::System, FenceScope::None)
                     .map_err(|error| io::Error::other(format!("a lane's gate: {error:?}")))?;
@@ -1016,31 +1029,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 if ends { signal } else { 0 },
             )
             .map_err(|error| io::Error::other(format!("a chained packet: {error:?}")))?;
-            // (what a peer wrote behind a gate or an in-kernel handoff is fresh to the dispatch after it)
-            let handoff = |at: Option<usize>| {
-                at.and_then(|at| pending.get(at))
-                    .is_some_and(|entry| entry.0.handoff())
-            };
-            let around = (
-                handoff(position.checked_sub(1)),
-                handoff(Some(position)),
-                handoff(Some(position + 1)),
-            );
-            let waits = barrier || position == 0 || ends || gated || around.0 || around.1;
-            let acquire = fences.decide(position == 0 || gated || around.0, waits, access.as_ref());
-            let release = if ends {
-                FenceScope::System
-            } else {
-                FenceScope::Agent
-            };
-            let (acquire, release, _) =
-                crate::kernels::group::handoff_fences(around, (acquire, release, waits));
-            let mut packet = packet.with_fence_scopes(acquire, release);
-            // the first packet waits for the pass before it, the last for every one before it, a gated one for its
-            // gate, a handoff and the dispatch after it for what is before them
-            if !waits {
-                packet = packet.without_barrier();
-            }
+            let mut packet = orders[position].on(packet);
             packet.group_segment_size = kernel.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
             for (_, handoff) in handoffs.iter().filter(|(at, _)| *at == position) {
@@ -1052,7 +1041,6 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 submitted = self.queue.publish_barrier_deferred(handoff)?;
             }
         }
-        self.skipped_acquires += fences.skipped();
         self.queue.commit_deferred(submitted)?;
         Ok(submitted)
     }

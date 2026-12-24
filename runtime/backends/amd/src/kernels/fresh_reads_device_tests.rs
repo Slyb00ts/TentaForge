@@ -4,10 +4,11 @@
 // Example: cargo test --release -p tenta-backend-amd --lib fresh_reads_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-use super::fences::Fences;
 use super::fresh_reads::derive_accesses;
 use super::program::{Dispatch, Program};
-use super::qwen::{DispatchRunner, ElementwiseOp, elementwise_arguments, elementwise_flat};
+use super::qwen::{
+    DispatchRunner, ElementwiseOp, elementwise_arguments, elementwise_flat, orders_of,
+};
 use crate::aql::FenceScope;
 use crate::submit::NativeContext;
 
@@ -21,17 +22,11 @@ const REPETITIONS: usize = 64;
 
 /// Which packets of `plan` the runner's walk lets skip their acquire.
 fn skipped_acquires(plan: &[Dispatch]) -> Vec<bool> {
-    let mut fences = Fences::default();
     let mut stated = Vec::new();
     derive_accesses(plan, &mut stated);
-    stated
+    orders_of(plan, &stated)
         .iter()
-        .zip(plan)
-        .enumerate()
-        .map(|(index, (access, dispatch))| {
-            fences.decide(index == 0, index == 0 || dispatch.barrier, access.as_ref())
-                == FenceScope::None
-        })
+        .map(|order| order.acquire == FenceScope::None)
         .collect()
 }
 

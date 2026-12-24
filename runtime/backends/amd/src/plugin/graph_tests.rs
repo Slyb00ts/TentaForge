@@ -15,6 +15,7 @@
 //! per figure it checks, which is what the S6-AMD-2 evidence quotes.
 
 use super::graph::{self, CardGraphError};
+use crate::aql::FenceScope;
 use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GraphKernel};
 use std::path::PathBuf;
 use tenta_core_types::{ContentHash, SchemaId};
@@ -243,6 +244,24 @@ fn a_batch_over_seats_keeps_each_seats_order() {
             }
         }
     }
+    // as published, a packet that waits acquires for the packets beside it, which acquire nothing
+    let order = graph::batch_order(&plan, 0..steps, 4, 1, true);
+    let barrier = |place: &BatchPlace| matches!(place, BatchPlace::Dispatch { barrier: true, .. });
+    let orders = graph::packet_orders(order.iter().map(barrier));
+    let last = orders.len() - 1;
+    for (position, (order, place)) in orders.iter().zip(&order).enumerate() {
+        assert_eq!(
+            order.waits,
+            position == 0 || position == last || barrier(place)
+        );
+        let scope = match (position, order.waits) {
+            (0, _) => FenceScope::System,
+            (_, true) => FenceScope::Agent,
+            (_, false) => FenceScope::None,
+        };
+        assert_eq!(order.acquire, scope, "packet {position}");
+    }
+    assert_eq!(orders[last].release, FenceScope::System);
     // a call is one batch only within half the queue's ring
     assert!(graph::call_fits_one_batch(4, steps + 1));
     assert!(graph::call_fits_one_batch(2, 32_768));
