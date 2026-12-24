@@ -336,6 +336,8 @@ pub(crate) trait PassRoad<P> {
     /// Whether pass `number` may begin: the stage before has handed it on, and the next stage has room for it. It waits for
     /// both where `waits`.
     fn ready(&mut self, number: usize, waits: bool) -> Result<bool, EngineError>;
+    /// Whether a pass that begins now has a step behind it before `until`.
+    fn fits(&mut self, pass: &P, until: Instant) -> bool;
     fn begin(&mut self, number: usize, pass: &P) -> Result<(), EngineError>;
     /// Go on in the pass that began last. `false` where it stopped at `until` before its end.
     fn go_on(&mut self, pass: &P, until: Option<Instant>) -> Result<bool, EngineError>;
@@ -396,8 +398,8 @@ impl<P> Passes<P> {
     }
 
     /// Run the passes in their order, up to `until` where it is given and else to the last. A walk takes one step at least
-    /// where a pass is ready, however late it is, and answers whether it did. One with an end does not wait for another
-    /// stage.
+    /// where a pass is ready, however late it is, and answers whether it did. It begins no further pass that has no time for
+    /// a step. One with an end does not wait for another stage.
     pub(crate) fn walk(
         &mut self,
         road: &mut impl PassRoad<P>,
@@ -410,7 +412,7 @@ impl<P> Passes<P> {
                 None => road.skip(number),
                 Some(pass) => {
                     if !self.begun {
-                        let late = until.is_some_and(|until| Instant::now() >= until);
+                        let late = until.is_some_and(|until| !road.fits(pass, until));
                         if (moved && late) || !road.ready(number, until.is_none())? {
                             return Ok(moved);
                         }
@@ -432,21 +434,88 @@ impl<P> Passes<P> {
     }
 }
 
-/// What a decode pass costs beside its rows, in rows that take as long: on RTX 3090s a pass of one row takes some 10 ms and
-/// one of 32 rows some 41 (`evidence/TF-P02-142/nvidia-layouts-20261223.md`).
-const DECODE_PASS_ROWS: usize = 9;
+/// **What a decode pass of each row count takes on each stage**, in milliseconds, timed once when the span was loaded. No
+/// row's bits depend on the cut of a round, so the cut follows the times.
+#[derive(Default)]
+pub(crate) struct PassTimes {
+    /// For each stage, by the rows less one. Empty where nothing was timed.
+    stages: Vec<Vec<f32>>,
+}
 
-/// The groups of a round of `rows` rows over `stages` stages, none wider than `widest`. When the next round is queued behind
-/// this one, as many groups as stages keep every card at work. A round that stands alone also waits for its last group, so it
-/// may take fewer.
-pub(crate) fn group_count((rows, widest): (usize, usize), stages: usize, chained: bool) -> usize {
-    let fewest = rows.div_ceil(widest).max(1);
-    let most = stages.min(rows).max(fewest);
-    if chained {
-        return most;
+impl PassTimes {
+    /// From the times of the row counts `rows` on each stage, in ascending order from one row on. What lies between two of
+    /// them is taken for a straight line.
+    pub(crate) fn of(rows: &[usize], stages: &[Vec<f32>]) -> Self {
+        let line = |times: &Vec<f32>| {
+            let mut line = times.first().copied().into_iter().collect::<Vec<_>>();
+            for (rows, times) in rows.windows(2).zip(times.windows(2)) {
+                let step = (times[1] - times[0]) / (rows[1] - rows[0]) as f32;
+                line.extend((1..=rows[1] - rows[0]).map(|row| times[0] + step * row as f32));
+            }
+            line
+        };
+        Self {
+            stages: stages.iter().map(line).collect(),
+        }
     }
-    let time = |groups: &usize| (groups + stages - 1) * (DECODE_PASS_ROWS + rows.div_ceil(*groups));
-    (fewest..=most).min_by_key(time).unwrap_or(fewest)
+
+    /// How long a group of `rows` rows takes to cross the stages before `stage`. Nothing, where nothing was timed.
+    pub(crate) fn ahead(&self, stage: usize, rows: usize) -> Duration {
+        let before = self.stages.iter().take(stage);
+        let times = before.filter_map(|times| times.get(rows.checked_sub(1)?));
+        Duration::from_secs_f32(times.sum::<f32>() / 1e3)
+    }
+
+    /// How long a round of `rows` rows in `count` groups takes. One that stands alone has crossed every stage with its last
+    /// group. With the next round queued behind it, it takes as long as its slowest stage works, or as a group needs to
+    /// come round, whichever is longer.
+    fn round(&self, rows: usize, count: usize, chained: bool) -> Option<f32> {
+        let (size, larger) = (rows / count, rows % count);
+        let widest = size + usize::from(larger > 0);
+        let (mut across, mut slowest, mut behind) = (0.0, 0.0_f32, 0.0_f32);
+        for times in &self.stages {
+            let of = |rows: usize| {
+                rows.checked_sub(1)
+                    .map_or(Some(0.0), |at| times.get(at).copied())
+            };
+            let (few, wide) = (of(size)?, of(widest)?);
+            let work = few * (count - larger) as f32 + wide * larger as f32;
+            across += wide;
+            slowest = slowest.max(work);
+            behind = behind.max(work - wide);
+        }
+        Some(if chained {
+            slowest.max(across)
+        } else {
+            across + behind
+        })
+    }
+
+    /// The groups of a round of `rows` rows over `stages` stages: from as few as a pass of `widest` rows allows to `most`.
+    /// One stage runs its groups one after another, so it takes the fewest. Where nothing was timed, a round with another
+    /// behind it keeps every stage at work, and one that stands alone takes the fewest.
+    pub(crate) fn groups(
+        &self,
+        (rows, widest): (usize, usize),
+        (stages, most): (usize, usize),
+        chained: bool,
+    ) -> usize {
+        let fewest = rows.div_ceil(widest).max(1);
+        if stages == 1 {
+            return fewest;
+        }
+        let counts = fewest..=most.min(rows).max(fewest);
+        let timed = counts.filter_map(|count| Some((count, self.round(rows, count, chained)?)));
+        let best = (!self.stages.is_empty())
+            .then(|| timed.min_by(|a, b| a.1.total_cmp(&b.1)))
+            .flatten();
+        let untimed = if chained {
+            stages.min(rows).max(fewest)
+        } else {
+            fewest
+        };
+        best.map_or(untimed, |(count, _)| count)
+    }
 }
 
 /// Deal a round's rows into `count` groups whose sizes differ by one at most. A row whose seat ran in a group of the round
@@ -624,6 +693,10 @@ mod tests {
             Ok(handed && free)
         }
 
+        fn fits(&mut self, _: &&'static str, _: Instant) -> bool {
+            self.steps > 0
+        }
+
         fn begin(&mut self, number: usize, _: &&'static str) -> Result<(), EngineError> {
             self.marks.lock().unwrap().taken[self.stage] = number + 1;
             self.left = 2;
@@ -701,6 +774,26 @@ mod tests {
         }
     }
 
+    /// A walk that has moved leaves a pass alone that it has no time for, or a round would wait for the first step of it. The
+    /// next walk takes that step, however late it is.
+    #[test]
+    fn only_a_walks_first_step_may_be_late() {
+        let mut road = Road {
+            stage: 0,
+            marks: Arc::default(),
+            left: 0,
+            steps: 2,
+        };
+        road.marks.lock().unwrap().taken[1] = 1;
+        let mut passes = Passes::default();
+        passes.add(["a", "b"]);
+        let until = Some(Instant::now());
+        assert!(passes.walk(&mut road, until).unwrap());
+        assert!(passes.began(0) && !passes.began(1));
+        assert!(passes.walk(&mut road, until).unwrap());
+        assert!(passes.began(1) && !passes.is_empty());
+    }
+
     /// Every row is dealt once, the groups differ by one row at most, and rows stay where they were when nothing changed.
     #[test]
     fn groups_are_even_and_keep_their_rows() {
@@ -731,18 +824,57 @@ mod tests {
         }
     }
 
-    /// A chained round always fills the stages. One that stands alone takes fewer groups when it has few rows.
+    /// The stages of three RTX 3090s by the rows of a pass, in milliseconds. The last one also has the head.
+    fn measured() -> PassTimes {
+        let rows = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32];
+        let stages = [
+            [
+                3.1, 4.5, 6.0, 6.2, 8.0, 8.5, 9.1, 10.8, 12.0, 12.7, 13.2, 37.0,
+            ],
+            [
+                2.7, 3.8, 5.0, 5.3, 6.5, 6.9, 7.4, 9.0, 9.8, 10.3, 10.7, 30.0,
+            ],
+            [
+                4.9, 5.9, 8.3, 7.7, 10.7, 11.2, 11.6, 13.6, 14.9, 15.7, 16.2, 41.0,
+            ],
+        ];
+        PassTimes::of(&rows, &stages.map(Vec::from))
+    }
+
     #[test]
-    fn a_round_that_stands_alone_takes_fewer_groups() {
-        let count = |rows, stages, chained| group_count((rows, 32), stages, chained);
-        assert_eq!([1, 3, 32].map(|rows| count(rows, 4, true)), [1, 3, 4]);
-        assert_eq!([1, 2, 4].map(|rows| count(rows, 4, false)), [1; 3]);
-        assert!(count(32, 4, false) >= 3);
-        // a pass holds no more than its widest, whatever the stages
+    fn a_round_is_cut_by_what_the_cards_take() {
+        let times = measured();
+        let groups = |rows, chained| times.groups((rows, 32), (3, 4), chained);
+        // two groups of four come round sooner than the last stage runs three and three and two
         assert_eq!(
-            [32, 33, 64, 65, 128].map(|rows| count(rows, 1, false)),
-            [1, 2, 2, 3, 4]
+            [1, 2, 4, 8, 16, 32].map(|n| groups(n, true)),
+            [1, 2, 2, 2, 4, 3]
         );
-        assert_eq!([33, 128].map(|rows| count(rows, 1, true)), [2, 4]);
+        assert_eq!([1, 2, 4].map(|n| groups(n, false)), [1; 3]);
+        for chained in [false, true] {
+            assert!((33..=128).all(|rows| groups(rows, chained) >= rows.div_ceil(32)));
+            // one card has nothing to win
+            let alone = |rows| times.groups((rows, 32), (1, 4), chained);
+            assert_eq!([1, 32, 33, 128].map(alone), [1, 1, 2, 4]);
+        }
+    }
+
+    #[test]
+    fn the_times_between_two_timed_row_counts_lie_on_a_line() {
+        let times = PassTimes::of(&[1, 2, 6], &[vec![3.0, 4.0, 6.0]]);
+        assert_eq!(times.stages, [[3.0, 4.0, 4.5, 5.0, 5.5, 6.0]]);
+        // a group crosses the stages before its own first
+        let times = PassTimes::of(&[1, 2], &[vec![3.0, 4.0], vec![2.0, 2.5], vec![5.0, 6.0]]);
+        let ahead = [(0, 2), (1, 2), (2, 2), (2, 9)].map(|(stage, rows)| times.ahead(stage, rows));
+        assert_eq!(ahead, [0, 4_000, 6_500, 0].map(Duration::from_micros));
+        let nothing = PassTimes::default();
+        assert_eq!(
+            [1, 2, 8].map(|n| nothing.groups((n, 32), (3, 4), true)),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            [1, 8, 40].map(|n| nothing.groups((n, 32), (3, 4), false)),
+            [1, 1, 2]
+        );
     }
 }

@@ -18,12 +18,13 @@
 use crate::driver::{
     CLASS_GRANULE, Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, Stream, StreamKind,
 };
+use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
 use crate::engine::pages::PageTake;
 use crate::engine::pool_device::{NvidiaPoolDevice, PoolEngine, StoreSpots, pool_extents_for};
 use crate::engine::transfer::TransferJobs;
 use crate::engine::{
-    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, EngineShape, MixedRun, NO_STATE_PAGE,
-    NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
+    CUDA_POOL_BLOCK_POSITIONS, CardStepFlight, ChainPlan, EngineError, EngineLimits, EngineShape,
+    MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
 };
 use crate::nano_arena::{
     NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanToken,
@@ -54,8 +55,19 @@ const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
 
-/// The records that prompts which may stop walk: the seats of the host's packed call that is cut by its layers.
-const COPIES: usize = 4;
+/// **The seats and the rows of a packed prompt call** over `stages` cards. A call that may stop walks a copy of each seat's
+/// record, so as many copies are kept. The host sends the next call once every stage is through with this one, so a stage
+/// has work only while the call has a pass for it. With 32 clients on three RTX 3090s the last one had its first token
+/// after 11.5 s with calls of 4,096 rows, 8.0 with 8,192 and 6.7 with 16,384
+/// (`evidence/TF-P02-142/nvidia-span-seats-20261224.md`).
+#[must_use]
+pub const fn nano_prompt_call(stages: usize) -> (usize, usize) {
+    if stages > 1 {
+        (16, 8 * NANO_BLOCK_ROWS)
+    } else {
+        (4, NANO_BLOCK_ROWS)
+    }
+}
 
 /// Whether a placement word names the model.
 pub(crate) fn is_nano(shape: &ModelShapeRepr) -> bool {
@@ -281,7 +293,11 @@ fn seat_plan(places: NanoSeatPlaces, answers: &[Role], ends: Option<&[usize]>) -
 }
 
 /// The seats of a question about the working set. The pool is not its part, so a window a seat stands for it.
-fn asked_places(query: &placement::NvidiaCardQuery, grows: bool) -> NvidiaResult<NanoSeatPlaces> {
+fn asked_places(
+    query: &placement::NvidiaCardQuery,
+    stages: usize,
+    grows: bool,
+) -> NvidiaResult<NanoSeatPlaces> {
     admit_window(query.seats, query.positions)?;
     let whole = |value: u64| usize::try_from(value).map_err(refused);
     let (seats, window) = (whole(query.seats)?, whole(query.positions)?.div_ceil(BLOCK));
@@ -289,7 +305,7 @@ fn asked_places(query: &placement::NvidiaCardQuery, grows: bool) -> NvidiaResult
         seats,
         window,
         blocks: seats * window,
-        copies: COPIES,
+        copies: nano_prompt_call(stages).0,
         grows,
     })
 }
@@ -432,7 +448,7 @@ impl NanoHolding {
 /// # Errors
 /// A question without the manifest, which alone prices the model, or as [`limits`] and [`NanoHolding::of`].
 pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<WorkingParts> {
-    let places = asked_places(query, query.mode == PoolMode::OneBudget)?;
+    let places = asked_places(query, 1, query.mode == PoolMode::OneBudget)?;
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
@@ -470,8 +486,10 @@ fn one_cards_weights(weights: u64, total: Option<u64>) -> u64 {
 /// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it, and it
 /// comes behind the load, whose check of the ceiling does not see it. On the GB10 prompt passes and decode passes of one row
 /// take nothing, decode passes of 2 to 32 rows 106 MiB, and with prompts written between them it is 118 to 136
-/// (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5). A target that is not measured answers zero.
-const FIRST_PASSES: &[((u32, u32), u64)] = &[((12, 1), 136 << 20)];
+/// (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5). On an RTX 3090 the
+/// decode passes of 1 to 32 rows take 36 MiB, and the prompt passes and the rounds behind them 6 more
+/// (`evidence/TF-P02-142/nvidia-span-seats-20261224.md`, section 5). A target that is not measured answers zero.
+const FIRST_PASSES: &[((u32, u32), u64)] = &[((8, 6), 42 << 20), ((12, 1), 136 << 20)];
 
 /// What the driver keeps on a card of the target beside every allocation.
 fn code_bytes(target: Option<(u32, u32)>) -> Vec<u64> {
@@ -522,7 +540,7 @@ pub(crate) fn stage_working_parts(
     query: &placement::NvidiaCardQuery,
     ends: &[usize],
 ) -> NvidiaResult<Vec<WorkingParts>> {
-    let places = asked_places(query, false)?;
+    let places = asked_places(query, ends.len(), false)?;
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
@@ -712,7 +730,7 @@ impl CudaNanoLoad {
             seats: limits.seats,
             window: limits.max_blocks.min(limits.pool_blocks),
             blocks: limits.pool_blocks,
-            copies: COPIES,
+            copies: nano_prompt_call(cards.len()).0,
             grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
         };
         let seat = seat_plan(places, answers, ends.as_deref());
@@ -749,6 +767,8 @@ impl CudaNanoLoad {
             .finish(manifest)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         span.suppress(suppressed)
+            .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
+        span.time_passes()
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         CudaNanoEngine::over(span, held, *limits)
     }
@@ -897,19 +917,29 @@ impl CudaNanoEngine {
         )))
     }
 
-    /// Run a decode round, a row a seat.
-    fn round(&mut self, rows: &[StepRow]) -> Result<(), EngineError> {
-        self.answered = Answered::Nothing;
+    /// The rows of a decode round, a row a seat. `picked` names the row of the round before whose pick a row reads.
+    fn take_round(
+        &mut self,
+        rows: &[StepRow],
+        picked: impl Fn(usize) -> Option<u32>,
+    ) -> Result<Vec<SpanRow>, EngineError> {
         let mut round = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             let (seat, position) = (row.slot as usize, row.position as usize);
             self.stand(seat, position)?;
             round.push(SpanRow {
                 seat,
                 position,
-                token: SpanToken::Id(row.token),
+                token: picked(index).map_or(SpanToken::Id(row.token), SpanToken::Picked),
             });
         }
+        Ok(round)
+    }
+
+    /// Run a decode round, a row a seat.
+    fn round(&mut self, rows: &[StepRow]) -> Result<(), EngineError> {
+        self.answered = Answered::Nothing;
+        let round = self.take_round(rows, |_| None)?;
         self.picks = self.span.step(&round)?;
         self.answered = Answered::Rows(rows.len());
         Ok(())
@@ -1218,6 +1248,50 @@ impl StepEngine for CudaNanoEngine {
         };
         let kept: Option<Vec<_>> = picks.iter().map(kept).collect();
         kept.map(|picks| self.span.sampled(&picks)).transpose()
+    }
+
+    /// The picks of a round stay on the first card, where the round behind it reads them.
+    fn chain_supported(&self) -> bool {
+        true
+    }
+
+    /// The stages' own threads queue a round, so the driver's thread waits for no card.
+    fn chain_would_drain(&self, _rows: &[StepRow]) -> bool {
+        false
+    }
+
+    fn submit_greedy(
+        &mut self,
+        rows: &[StepRow],
+        chain: Option<ChainPlan>,
+        slot: usize,
+    ) -> Result<CardStepFlight, EngineError> {
+        self.answered = Answered::Nothing;
+        let sources = chain.map(|chain| chain.sources).unwrap_or_default();
+        let round = self.take_round(rows, |index| {
+            sources
+                .get(index)
+                .copied()
+                .filter(|source| *source != CHAIN_SOURCE_NONE)
+        })?;
+        // the span knows its rounds by their slot, so the flight's own events are never recorded
+        let card = self.span.card(0).ok_or("a round on no card")?;
+        let flight = CardStepFlight::new(card.create_event()?, card.create_event()?, rows.len());
+        self.span.submit(&round, slot)?;
+        Ok(flight)
+    }
+
+    fn collect_greedy(
+        &self,
+        _flight: &CardStepFlight,
+        slot: usize,
+    ) -> Result<Vec<[u32; 4]>, EngineError> {
+        self.span.collect(slot)
+    }
+
+    /// The flight does not name its slot, so a round counts as done once every round that was submitted is.
+    fn step_done(&self, _flight: &CardStepFlight) -> Result<bool, EngineError> {
+        self.span.all_done()
     }
 
     fn kv_e4m3(&self) -> bool {

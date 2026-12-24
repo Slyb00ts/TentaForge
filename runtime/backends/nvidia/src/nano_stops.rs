@@ -38,16 +38,22 @@ impl Pace {
         self.0[kind(layer)] = Some(spent / Self::work(rows));
     }
 
-    /// How many of `layers` a pass of `rows` ends within `left`. A kind that was never timed counts as the dearest that
-    /// was, and before any was timed nothing is known to end.
+    /// How many of `layers` a pass of `rows` ends within `left`. A kind that was never timed runs alone, so that it is, and
+    /// only where the dearest one would end. Before any was timed nothing is known to end.
     fn layers(&self, left: Duration, rows: usize, layers: Range<usize>) -> usize {
         let Some(dearest) = self.0.iter().flatten().max().copied() else {
             return 0;
         };
-        let ends = layers.scan(Duration::ZERO, |sum, layer| {
-            *sum += self.0[kind(layer)].unwrap_or(dearest) * Self::work(rows);
-            Some(*sum)
-        });
+        let mut times = layers.map(|layer| self.0[kind(layer)]).peekable();
+        if times.next_if(Option::is_none).is_some() {
+            return usize::from(dearest * Self::work(rows) <= left);
+        }
+        let ends = times
+            .map_while(|time| time)
+            .scan(Duration::ZERO, |sum, time| {
+                *sum += time * Self::work(rows);
+                Some(*sum)
+            });
         ends.take_while(|end| *end <= left).count()
     }
 }
@@ -67,6 +73,8 @@ struct Stopped {
 pub(super) struct Stops {
     stopped: Option<Stopped>,
     pace: Pace,
+    /// What opening a pass that may stop took last, a row.
+    opening: Duration,
     /// The ends of the layers of a turn, and its start first.
     ends: Vec<Event>,
 }
@@ -76,6 +84,13 @@ impl NanoSession {
     pub(super) fn leave_pass(&mut self, seat: usize) {
         let named = |pass: &mut Stopped| pass.runs.iter().any(|run| run[0] == seat);
         self.stops.stopped.take_if(named);
+    }
+
+    /// Whether a pass of `rows` that opens now ends its first layer within `left`.
+    pub(in super::super) fn opens_within(&self, rows: usize, left: Duration) -> bool {
+        let opening = self.stops.opening * u32::try_from(rows).unwrap_or(u32::MAX);
+        let left = left.saturating_sub(opening);
+        self.stops.pace.layers(left, rows, self.layers()) > 0
     }
 
     /// Run the prompt rows of one pass, a run a seat: to the end without `until`, else one layer at least and then as many
@@ -146,7 +161,12 @@ impl NanoSession {
             None => {
                 let tokens: Vec<RowToken> =
                     runs.iter().flat_map(|run| run.tokens).copied().collect();
+                let from = Instant::now();
                 self.ops.open_rows(&tokens, &mut self.uploads)?;
+                if until.is_some() {
+                    self.card().synchronize()?;
+                    self.stops.opening = from.elapsed() / u32::try_from(rows).unwrap_or(u32::MAX);
+                }
                 start
             }
         };
@@ -159,7 +179,11 @@ impl NanoSession {
         };
         let mut least = 1;
         while next < end {
-            let left = until.saturating_duration_since(Instant::now());
+            let mut left = until.saturating_duration_since(Instant::now());
+            if next == start {
+                // these rows, and as many runs of them, may take longer than those that were timed
+                left /= 2;
+            }
             let turn = self.stops.pace.layers(left, rows, next..end).max(least);
             if turn == 0 {
                 return self.stop(runs, next);
@@ -219,15 +243,20 @@ mod tests {
         let ms = Duration::from_millis;
         let kinds: Vec<_> = (0..MODEL.layers).map(kind).collect();
         assert_eq!(pace.layers(ms(1000), 1024, 0..40), 0);
-        // One kind is known, so each layer counts as it.
+        // One kind is known: a turn ends before the next one, and that one runs alone.
         pace.timed(0, 1024, ms(10));
+        let run = kinds.iter().take_while(|&&k| k == kinds[0]).count();
+        assert_eq!(pace.layers(ms(1000), 1024, 0..40), run);
+        assert_eq!(pace.layers(ms(1000), 1024, run..40), 1);
+        assert_eq!(pace.layers(ms(9), 1024, run..40), 0);
+        (0..40).for_each(|layer| pace.timed(layer, 1024, ms(10)));
         assert_eq!(pace.layers(ms(24), 1024, 0..40), 2);
         assert_eq!(pace.layers(ms(75), 1024, 10..14), 4);
         assert_eq!(pace.layers(ms(9), 1024, 0..40), 0);
         assert_eq!(pace.layers(ms(24), 1024, 40..40), 0);
         // 64 rows of a pass that costs 256 of its own take a quarter of the time of 1,024.
         assert_eq!(pace.layers(ms(24), 64, 0..40), 9);
-        // Every kind has its own time, and an unknown one the dearest.
+        // Every kind has its own time.
         let other = kinds.iter().position(|&k| k != kinds[0]).unwrap();
         pace.timed(other, 1024, ms(30));
         assert_eq!(pace.layers(ms(29), 1024, other..40), 0);

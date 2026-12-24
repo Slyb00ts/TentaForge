@@ -422,12 +422,12 @@ impl NanoSession {
     }
 
     /// Tell the card which seats the next pass has and where they stand, and lower the words that the last one may have
-    /// raised.
+    /// raised. The default stream lowers them: it waits for the stream that copies them to the host, and that of the uploads
+    /// does not.
     fn open(&mut self, runs: &[SeatRows<'_>]) -> Result<(), EngineError> {
         self.scored = 0;
         self.uploads.begin()?;
-        let words = self.sparse.faults(self.rows.max(1))?;
-        self.uploads.clear(&words.view(0, words.len())?)?;
+        self.sparse.faults(self.rows.max(1))?.fill(0)?;
         self.rows = rows_of(runs);
         let seats = runs.iter().map(|run| SeatRun {
             seat: run.seat,

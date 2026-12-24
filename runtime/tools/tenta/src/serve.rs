@@ -2803,7 +2803,7 @@ impl ResidentServing {
         // **The pass rules, built in one place** (ADR-0069 step 6 S6-1a): the driver reads its batched prefill call
         // and mixed rounds from them ([`seat_pool`]), the executor its drafter's verify widths and whether a mixed pass
         // feeds the drafter, here, before any request.
-        let (mut rules, mixed_line) = crate::backend::pass_rules(
+        let (mut rules, mut mixed_line) = crate::backend::pass_rules(
             chosen,
             crate::backend::PassFacts {
                 seats_rewind,
@@ -2816,10 +2816,7 @@ impl ResidentServing {
                 chunk_run,
             },
         );
-        rules.run_word =
-            rules
-                .run_word
-                .max(crate::backend::span_run_word(chosen, stages, &model_shape));
+        mixed_line += &crate::backend::span_rules(chosen, stages, &model_shape, &mut rules);
         if let Ok(mut executor) = executor.try_borrow_mut() {
             executor.set_pass_rules(&rules);
             // `W` of a pool of rings: the rows of one seat's prompt word, the chunk the configuration cuts and the

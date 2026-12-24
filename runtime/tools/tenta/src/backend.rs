@@ -3023,6 +3023,41 @@ pub(crate) const fn span_run_word(
     }
 }
 
+/// **What a span by layers of `stages` cards changes in the rules of one card**, and the words that say so in the start
+/// line: the chunk run of a lone prompt ([`span_run_word`]) and, for NemoChonk Nano on NVIDIA, larger packed calls
+/// (`plugin::nano_prompt_call`) and a shorter decode gap ([`NVIDIA_NANO_SPAN_GAP`]).
+pub(crate) fn span_rules(
+    backend: Backend,
+    stages: usize,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    rules: &mut tenta_serving::concurrent::BackendRules,
+) -> String {
+    rules.run_word = rules.run_word.max(span_run_word(backend, stages, shape));
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() && stages >= 2 && shape.gdp != [0; 4] {
+        let (seats, rows) = tenta_backend_nvidia::plugin::nano_prompt_call(stages);
+        rules.prefill_call_rows = rows;
+        rules.packed_cut = Some(tenta_serving::concurrent::PackedCut {
+            runs: seats,
+            seats,
+            ..NVIDIA_NANO_CUT
+        });
+        rules.decode_gap = Some(NVIDIA_NANO_SPAN_GAP);
+        let gap = NVIDIA_NANO_SPAN_GAP.as_millis();
+        return format!(
+            " span_stages={stages} span_call_rows={rows} span_call_seats={seats} span_gap_ms={gap}"
+        );
+    }
+    String::new()
+}
+
+/// **The decode gap of NemoChonk Nano over several NVIDIA cards**, in place of [`decode_gap`]'s. The gap runs from offer to
+/// offer, so a reader waits longer by what the round behind a prompt call takes past the round before it: up to 20 ms,
+/// where rows join or a stage is still inside a layer. The owner's bar of 2026-12-23 is 125 ms as the client sees it
+/// (`evidence/TF-P02-142/nvidia-span-seats-20261224.md`).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+const NVIDIA_NANO_SPAN_GAP: std::time::Duration = std::time::Duration::from_millis(105);
+
 /// The rows of NemoChonk Nano's chunk run on an NVIDIA span by layers. Cut at 24,576 rows on three RTX 3090s, a 32K
 /// prompt drained the stages once more, 0.4 of its 5.1 s (`evidence/TF-P02-142/nvidia-span-20261223.md`). A request that
 /// arrives behind a lone prompt waits for the end of a run, so the run holds that prompt and no more, about five seconds
@@ -3310,7 +3345,7 @@ pub(crate) const NVIDIA_MUSE_GLIMMER_CUT: tenta_serving::concurrent::PackedCut =
         led_whole: 0,
     };
 
-/// **NVIDIA's row for NemoChonk Nano**, on one card and on a span by layers: a pass takes rows of any seats and lengths,
+/// **NVIDIA's row for NemoChonk Nano** on one card ([`span_rules`] has a span's calls): a pass takes rows of any seats and lengths,
 /// and a call beside decoders stops at a layer's end. Every seat of a call that may stop walks a copy of its recurrent
 /// state, and four copies are kept, 32 MB each. A burst is led by its shortest prompt, and its calls are cut beside the
 /// lead, so no reader waits for one (the owner's bar of 2026-12-23; the served cells:
@@ -9721,6 +9756,43 @@ mod pass_rules_tests {
                 assert_eq!(span_run_word(Backend::Cpu, stages, shape), 0);
             }
         }
+    }
+
+    /// A span of NemoChonk Nano takes larger packed calls and a shorter decode gap than one card, and says so. One card's
+    /// rules, and those of a stream model's span but for its run, stay as they were.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn a_nano_span_has_its_own_calls_and_gap() {
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        let one = BackendRules {
+            prefill_call_rows: 2_048,
+            packed_cut: Some(NVIDIA_NANO_CUT),
+            decode_gap: decode_gap(Backend::Nvidia),
+            ..BackendRules::UNBATCHED
+        };
+        let of = |stages, shape| {
+            let mut rules = one;
+            let words = span_rules(Backend::Nvidia, stages, shape, &mut rules);
+            (rules, words)
+        };
+        assert_eq!(of(1, &nano), (one, String::new()));
+        let (rules, words) = of(3, &nano);
+        let seats = rules.packed_cut.map(|cut| (cut.runs, cut.seats));
+        assert_eq!((rules.prefill_call_rows, seats), (16_384, Some((16, 16))));
+        assert_eq!(
+            (rules.decode_gap, rules.run_word),
+            (Some(NVIDIA_NANO_SPAN_GAP), 32_768)
+        );
+        assert_eq!(
+            words,
+            " span_stages=3 span_call_rows=16384 span_call_seats=16 span_gap_ms=105"
+        );
+        let (rules, words) = of(2, &qwen38_27b());
+        let run_word = 16_384;
+        assert_eq!(
+            (rules, words),
+            (BackendRules { run_word, ..one }, String::new())
+        );
     }
 
     /// **A lone request probes late only where its drafter parks a held seat's rows**: AMD's routed-stream model, no

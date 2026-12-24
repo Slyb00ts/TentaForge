@@ -39,7 +39,7 @@ mod models;
 mod nano;
 pub(crate) use models::kernel_block_indices;
 pub use models::workspace_pool_blocks;
-pub use nano::NANO_BLOCK_ROWS;
+pub use nano::{NANO_BLOCK_ROWS, nano_prompt_call};
 mod pass_cost;
 mod pinned_pool;
 pub use pass_cost::{

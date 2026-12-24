@@ -75,18 +75,6 @@ impl Uploads {
             .unwrap_or_else(PoisonError::into_inner);
         self.staging.put(view, bytes, stream)
     }
-
-    /// Queue zeros into `view`, in order with the uploads.
-    ///
-    /// # Errors
-    /// A driver refusal.
-    pub(crate) fn clear(&mut self, view: &DeviceView<'_>) -> Result<(), DriverError> {
-        let stream = self
-            .stream
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        view.fill_async(0, stream)
-    }
 }
 
 /// Two pinned regions, each with the event that ends its last use.

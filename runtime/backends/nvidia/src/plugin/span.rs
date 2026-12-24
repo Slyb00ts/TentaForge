@@ -2777,6 +2777,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::chain_supported(&**engine),
             Self::StreamSpan(engine) => StepEngine::chain_supported(&**engine),
             Self::StreamGroup(engine) => StepEngine::chain_supported(&engine.engine),
+            Self::Nano(engine) => StepEngine::chain_supported(&**engine),
             _ => false,
         }
     }
@@ -2789,6 +2790,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::chain_would_drain(&**engine, rows),
             Self::StreamSpan(engine) => StepEngine::chain_would_drain(&**engine, rows),
             Self::StreamGroup(engine) => StepEngine::chain_would_drain(&engine.engine, rows),
+            Self::Nano(engine) => StepEngine::chain_would_drain(&**engine, rows),
             _ => true,
         }
     }
@@ -2814,6 +2816,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => {
                 StepEngine::submit_greedy(&mut engine.engine, rows, chain, slot)
             }
+            Self::Nano(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }
@@ -2829,6 +2832,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::DenseGroup(group) => group.engine.collect_greedy(flight, slot),
             Self::Stream(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
             Self::StreamSpan(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
+            Self::Nano(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
             Self::StreamGroup(engine) => StepEngine::collect_greedy(&engine.engine, flight, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
@@ -2841,6 +2845,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::DenseGroup(group) => group.engine.step_done(flight),
             Self::Stream(engine) => StepEngine::step_done(&**engine, flight),
             Self::StreamSpan(engine) => StepEngine::step_done(&**engine, flight),
+            Self::Nano(engine) => StepEngine::step_done(&**engine, flight),
             Self::StreamGroup(engine) => StepEngine::step_done(&engine.engine, flight),
             _ => Err(EngineError("this engine steps synchronously".into())),
         }

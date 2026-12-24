@@ -33,7 +33,7 @@ use crate::nano_attention::POSITIONS;
 use crate::nano_seats::{NanoSeatPlaces, SeatMaps};
 use crate::nano_seats::{SeatMemory, record_bytes};
 use crate::sampled_picker::SampledPicker;
-use crate::span_queue::{Idle, PassRoad, Passes, Queued, StageQueues, deal, group_count};
+use crate::span_queue::{Idle, PassRoad, PassTimes, Passes, Queued, StageQueues, deal};
 use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLane};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -241,6 +241,11 @@ impl Shared {
     }
 }
 
+/// The row counts of the decode passes that are timed at the load, as many as a block has positions.
+const TIMED_ROWS: [usize; POSITIONS] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 20, 26, GROUP_ROWS,
+];
+
 /// The most groups of a round over so many stages.
 const fn most_groups(stages: usize) -> usize {
     if stages > GROUP_SLOTS {
@@ -261,6 +266,10 @@ struct Group {
     after: Vec<(usize, usize)>,
     /// Whether the driver may ask for the scores.
     keep: bool,
+    /// Whether the stages time their passes.
+    timed: bool,
+    /// When its first rows come to each stage, if nothing stands before them.
+    due: Vec<Instant>,
 }
 
 /// Consecutive rows of one prompt chunk in a pass.
@@ -294,6 +303,10 @@ struct Stage {
     spent: Duration,
     /// How long its last step between two rows took.
     step: Duration,
+    /// Whether its last job but for its own steps was such a walk: no group came behind it.
+    walked: bool,
+    /// How long the last round took to come here from the first stage.
+    ahead: Duration,
     /// Whether the first stage has a gap: its groups are behind it and the driver has not asked for the walk yet.
     gap: bool,
     /// The card has run what the stage queued on it.
@@ -305,6 +318,8 @@ struct StageCard {
     session: NanoSession,
     /// The copies of the card. It takes turns with the default stream, which every operator runs on.
     link: Stream,
+    /// What the timed decode passes took, in milliseconds.
+    times: Vec<f32>,
     shared: Arc<Shared>,
 }
 
@@ -316,24 +331,38 @@ impl Stage {
             budget: Duration::ZERO,
             spent: Duration::ZERO,
             step: Duration::ZERO,
+            walked: false,
+            ahead: Duration::ZERO,
             gap: false,
             stands: false,
         }
     }
 
-    /// Walk the prompt passes: to their end without a `budget`, else for what the steps since the walk before left of it.
-    fn walk(&mut self, budget: Option<Duration>) -> Result<(), EngineError> {
-        let Some(budget) = budget else {
+    /// Walk the prompt passes: to their end without a `budget`, else for what the steps since the walk before left of it. The
+    /// time of a walk behind another one with no group between them runs from when the driver asked for it: both lie in one
+    /// gap between two rounds, and each stage would run past it by the walk before.
+    fn walk(&mut self, budget: Option<(Duration, Instant)>) -> Result<(), EngineError> {
+        let Some((budget, asked)) = budget else {
             self.stands = false;
             return self.passes.walk(&mut self.card, None).map(|_| ());
         };
         let spent = std::mem::take(&mut self.spent);
         (self.budget, self.gap) = (budget, false);
-        if !spent.is_zero() && spent + self.step > budget {
+        let again = std::mem::replace(&mut self.walked, true);
+        let late = if again {
+            !budget.is_zero() && asked.elapsed() >= budget
+        } else {
+            !spent.is_zero() && spent + self.step > budget
+        };
+        if late {
             return Ok(());
         }
         self.stand()?;
-        let until = Instant::now() + budget.saturating_sub(spent);
+        let until = if again {
+            asked + budget
+        } else {
+            Instant::now() + budget.saturating_sub(spent)
+        };
         self.passes.walk(&mut self.card, Some(until)).map(|_| ())
     }
 
@@ -366,6 +395,10 @@ impl Stage {
         if self.passes.is_empty() || self.card.index == 0 && !self.gap {
             return Ok(Idle::Rests);
         }
+        // behind a walk comes a round, and it would wait for a step that is longer than its way here
+        if self.walked && self.step > self.ahead {
+            return Ok(Idle::Rests);
+        }
         if !self.stands {
             // a group that came meanwhile goes first
             self.stand()?;
@@ -379,13 +412,16 @@ impl Stage {
         if group.group == 0 {
             // a round that stands alone has its first rows still on their way
             let (shared, stage) = (Arc::clone(&self.card.shared), self.card.index);
+            let due = group.due[stage];
+            self.ahead = due - group.due[0];
             while !self.passes.is_empty()
+                && Instant::now() + self.step <= due
                 && !shared.groups.arrived(stage, number)?
                 && self.step()? == Idle::Moved
             {}
         }
         self.gap = !self.card.is_last();
-        self.stands = false;
+        (self.stands, self.walked) = (false, false);
         self.card.group(group, number)
     }
 
@@ -438,7 +474,19 @@ impl StageCard {
                 tokens: std::slice::from_ref(token),
             })
             .collect();
+        let mark = || {
+            let mark = self.session.card().create_event()?;
+            mark.record(Some(&self.link))?;
+            Ok::<_, EngineError>(mark)
+        };
+        let from = group.timed.then(mark).transpose()?;
         self.session.step_pass(&rows, true)?;
+        if let Some(from) = from {
+            let to = self.session.card().create_event()?;
+            to.record(Some(&self.link))?;
+            to.synchronize()?;
+            self.times.push(to.elapsed_ms_since(&from)?);
+        }
         let end = self.session.pass_end()?;
         self.send_faults(&end, group.rows.iter().map(|(life, _)| *life))?;
         if !self.is_last() {
@@ -485,6 +533,11 @@ impl PassRoad<Pass> for StageCard {
     fn ready(&mut self, number: usize, waits: bool) -> Result<bool, EngineError> {
         let until = (!waits).then(Instant::now);
         self.shared.prompts.ready(self.index, number, until)
+    }
+
+    fn fits(&mut self, pass: &Pass, until: Instant) -> bool {
+        let left = until.saturating_duration_since(Instant::now());
+        self.session.opens_within(rows_of(pass), left)
     }
 
     fn begin(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {
@@ -599,6 +652,7 @@ pub struct NanoSpan {
     block_rows: usize,
     window: usize,
     rounds: [Option<Round>; ROUNDS],
+    times: PassTimes,
     /// The decode groups and the prompt passes so far.
     groups: usize,
     passes: usize,
@@ -684,6 +738,7 @@ impl NanoSpan {
                     index,
                     session,
                     link,
+                    times: Vec::new(),
                     shared,
                 };
                 Ok(Stage::new(card))
@@ -701,6 +756,7 @@ impl NanoSpan {
             block_rows,
             window: places.window * POSITIONS,
             rounds: [None, None],
+            times: PassTimes::default(),
             groups: 0,
             passes: 0,
             walks: (Vec::new(), 0),
@@ -723,6 +779,7 @@ impl NanoSpan {
             block_rows,
             window: 0,
             rounds: [None, None],
+            times: PassTimes::default(),
             groups: 0,
             passes: 0,
             walks: (Vec::new(), 0),
@@ -943,6 +1000,62 @@ impl NanoSpan {
 
 /// Decode rounds.
 impl NanoSpan {
+    /// Time the decode passes of every stage once, before any seat is taken, so that a round is cut into groups by what its
+    /// cards take. The seats that ran are given back. A target on one card, whose rounds are not cut, times nothing.
+    ///
+    /// # Errors
+    /// The failure of a stage.
+    pub(crate) fn time_passes(&mut self) -> Result<(), EngineError> {
+        let seats = self.seats()?.len().min(GROUP_ROWS);
+        let counts = TIMED_ROWS.partition_point(|&rows| rows <= seats);
+        let counts = &TIMED_ROWS[..counts];
+        if self.queues.len() == 1 || counts.is_empty() {
+            return Ok(());
+        }
+        let mut best: Vec<Vec<f32>> = Vec::new();
+        // the first turn also wakes the cards, so the shorter time of the two counts
+        for _ in 0..2 {
+            for seat in 0..seats {
+                let taken = self.take(seat)?;
+                if !matches!(taken, PageTake::Taken(_)) {
+                    return Err("a Nano span without the records of its seats".into());
+                }
+                self.place_seat(seat, &[u32::try_from(seat).map_err(|_| invalid())?])?;
+            }
+            for &rows in counts {
+                let row = |seat: usize| {
+                    let position = self.position(seat);
+                    // tokens far from each other, whose rows pick experts of their own
+                    let token = (1 + position + seat * POSITIONS) * 509 % MODEL.vocabulary;
+                    SpanRow {
+                        seat,
+                        position,
+                        token: SpanToken::Id(token as u32),
+                    }
+                };
+                let rows: Vec<_> = (0..rows).map(row).collect();
+                self.queue_round(&rows, 0, (false, false, true))?;
+                self.collect(0)?;
+            }
+            for seat in 0..seats {
+                self.place_seat(seat, &[])?;
+                self.give_back(seat)?;
+            }
+            let times = self
+                .queues
+                .ask(|stage| Ok(std::mem::take(&mut stage.card.times)))?;
+            best = match best.is_empty() {
+                true => times,
+                false => std::iter::zip(best, times)
+                    .map(|(a, b)| std::iter::zip(a, b).map(|(a, b)| a.min(b)).collect())
+                    .collect(),
+            };
+        }
+        self.rounds = [None, None];
+        self.times = PassTimes::of(counts, &best);
+        Ok(())
+    }
+
     /// The seats and tokens of a round, before any work.
     fn admit(&self, rows: &[SpanRow], round: usize) -> Result<Vec<Life>, EngineError> {
         self.queues.standing()?;
@@ -983,7 +1096,7 @@ impl NanoSpan {
         &mut self,
         rows: &[SpanRow],
         round: usize,
-        (chained, keep): (bool, bool),
+        (chained, keep, timed): (bool, bool, bool),
     ) -> Result<(), EngineError> {
         let lives = self.admit(rows, round)?;
         let shared = Arc::clone(self.shared()?);
@@ -998,13 +1111,13 @@ impl NanoSpan {
             .iter()
             .map(|row| source(row).map(|(before, row)| before.group_of[row]))
             .collect();
-        let groups = deal(
-            &kept,
-            group_count((rows.len(), GROUP_ROWS), self.queues.len(), chained),
-        );
+        let stages = self.queues.len();
+        let over = (stages, most_groups(stages));
+        let count = self.times.groups((rows.len(), GROUP_ROWS), over, chained);
+        let groups = deal(&kept, count);
         let (mut places, mut group_of) = (vec![0; rows.len()], vec![0; rows.len()]);
         let (mut numbers, mut queue) = (Vec::new(), Vec::new());
-        let mut place = 0;
+        let (now, mut place) = (Instant::now(), 0);
         for (index, members) in groups.iter().enumerate() {
             let mut group = Group {
                 rows: Vec::with_capacity(members.len()),
@@ -1013,6 +1126,10 @@ impl NanoSpan {
                 group: index,
                 after: Vec::new(),
                 keep,
+                timed,
+                due: (0..stages)
+                    .map(|stage| now + self.times.ahead(stage, members.len()))
+                    .collect(),
             };
             for &row in members {
                 (places[row], group_of[row]) = (place, index);
@@ -1063,7 +1180,7 @@ impl NanoSpan {
     /// # Errors
     /// Rows that their seats do not take next, before any work. A later failure ends the span.
     pub fn submit(&mut self, rows: &[SpanRow], round: usize) -> Result<(), EngineError> {
-        self.queue_round(rows, round, (true, false))
+        self.queue_round(rows, round, (true, false, false))
     }
 
     /// Whether every card is done with a round.
@@ -1079,6 +1196,19 @@ impl NanoSpan {
         let shared = self.shared()?;
         for group in 0..rows.numbers.len() {
             if !shared.picked(round, group).wait_within(Duration::ZERO)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether every card is done with every round.
+    ///
+    /// # Errors
+    /// The failure of a stage.
+    pub(crate) fn all_done(&self) -> Result<bool, EngineError> {
+        for round in (0..ROUNDS).filter(|&round| self.rounds[round].is_some()) {
+            if !self.done(round)? {
                 return Ok(false);
             }
         }
@@ -1132,7 +1262,7 @@ impl NanoSpan {
     /// # Errors
     /// As [`Self::submit`] and [`Self::collect`].
     pub fn step(&mut self, rows: &[SpanRow]) -> Result<Vec<[u32; 4]>, EngineError> {
-        self.queue_round(rows, 0, (false, true))?;
+        self.queue_round(rows, 0, (false, true, false))?;
         if let Some(round) = &self.rounds[0] {
             self.kept = Kept {
                 rows: round.rows.clone(),
@@ -1204,6 +1334,7 @@ impl NanoSpan {
         budget: Option<Duration>,
     ) -> Result<bool, EngineError> {
         self.queues.standing()?;
+        let asked = Instant::now();
         let budget = budget.filter(|budget| *budget < NOBODY_WAITS && chunks.len() <= self.copies);
         if !self.goes_on(chunks, scored) {
             self.give_up()?;
@@ -1218,12 +1349,12 @@ impl NanoSpan {
             };
             self.queues.wait(&self.walks.0[stage..=stage])?;
         } else if !self.is_through()? {
-            // one walk between two rounds, and none ahead of the round that the driver has still to submit
-            if self.walks.1 == self.groups {
+            // a call that the first stage has handed on waits for the others, and no walk piles up behind theirs
+            if self.walks.1 == self.groups && self.is_handed_on()? {
                 self.queues.wait(&self.walks.0)?;
             }
             if !self.is_through()? {
-                self.walk(budget)?;
+                self.walk(budget.map(|budget| (budget, asked)))?;
                 // the driver's next round would stand behind the first stage's walk
                 self.queues.wait(&self.walks.0[..1])?;
             }
@@ -1290,8 +1421,15 @@ impl NanoSpan {
         Ok(chunks.all(|chunk| chunk.passes[1] < if chunk.scores { last } else { first }))
     }
 
+    /// Whether the first stage ended every pass of the open call.
+    fn is_handed_on(&self) -> Result<bool, EngineError> {
+        let first = self.shared()?.prompts.ended(0);
+        let mut chunks = self.call.iter().flat_map(|call| &call.chunks);
+        Ok(chunks.all(|chunk| chunk.passes[1] < first))
+    }
+
     /// Let every stage walk its prompt passes behind what it has queued.
-    fn walk(&mut self, budget: Option<Duration>) -> Result<(), EngineError> {
+    fn walk(&mut self, budget: Option<(Duration, Instant)>) -> Result<(), EngineError> {
         let walks = self.queues.push_all(move |stage| stage.walk(budget))?;
         self.walks = (walks, self.groups);
         Ok(())
@@ -1452,7 +1590,8 @@ mod tests {
     const PROMPTS: [&[usize]; SEATS] = [&[39], &[700], &[1], &[1700, 900]];
     const ROWS: usize = 6;
 
-    /// The first layers of the target on the cards of the stages that end at `ends`, each target from one reading.
+    /// The first layers of the target on the cards of the stages that end at `ends`, each target from one reading. A machine
+    /// with fewer cards runs the spans that it has cards for.
     fn targets(ends: &[&[usize]]) -> Vec<NanoSpan> {
         use crate::nano_arena::tests::retained_target;
         use crate::nano_arena::{NanoSeatPlan, NanoTargetUpload};
@@ -1480,10 +1619,12 @@ mod tests {
             },
         };
         let driver = crate::driver::Driver::load().unwrap();
-        let most = ends.iter().map(|ends| ends.len()).max().unwrap();
+        let present = driver.device_count().unwrap() as usize;
+        let ends = ends.iter().filter(|ends| ends.len() <= present);
+        let most = ends.clone().map(|ends| ends.len()).max().unwrap();
+        eprintln!("spans of up to {most} stages on {present} cards");
         let cards: Vec<_> = (0..most).map(|n| driver.open(n as u32).unwrap()).collect();
         let mut uploads: Vec<_> = ends
-            .iter()
             .map(|ends| {
                 let cards = &cards[..ends.len()];
                 let free: Vec<_> = cards.iter().map(|c| c.free_memory().unwrap()).collect();
@@ -1555,10 +1696,10 @@ mod tests {
         }
     }
 
-    /// The streams behind two more rows of every seat, each alone. They read every state and every cached row of the seat.
-    fn ends(span: &mut NanoSpan) -> Vec<Vec<u8>> {
+    /// The streams behind two more rows of the seats, each alone. They read every state and every cached row of the seat.
+    fn ends(span: &mut NanoSpan, seats: impl Iterator<Item = usize> + Clone) -> Vec<Vec<u8>> {
         let mut ends = Vec::new();
-        for seat in (0..SEATS).chain(0..SEATS) {
+        for seat in seats.clone().chain(seats) {
             span.step(&[row(span, seat)]).unwrap();
             assert!(!span.is_sick(span.life(seat).unwrap()).unwrap());
             let streams = span.ask(|session| {
@@ -1585,7 +1726,7 @@ mod tests {
                 span.step(&[row(span, seat)]).unwrap();
             }
         }
-        ends(span)
+        ends(span, 0..SEATS)
     }
 
     /// Write the next token of each row of a round where its pick goes. These layers have no head, so no card writes there.
@@ -1613,8 +1754,12 @@ mod tests {
         before: Vec<usize>,
     }
 
+    /// What passes of one, two and three rows would take where one, two and three groups are the best cut of three rows.
+    const CUTS: [[f32; 3]; 3] = [[1.0, 1.0, 1.0], [1.0, 1.0, 9.0], [1.0, 8.0, 27.0]];
+
     impl Rounds {
-        /// Submit a round where one is left, its rows in another order than those of the round before, and collect that one.
+        /// Submit a round where one is left, its rows in another order and other groups than those of the round before, and
+        /// collect that one.
         fn go_on(&mut self, span: &mut NanoSpan) {
             if self.submitted < ROWS {
                 let round = self.submitted % ROUNDS;
@@ -1631,7 +1776,11 @@ mod tests {
                     }
                 };
                 let rows: Vec<_> = seats.iter().map(row).collect();
+                let (stages, cut) = (span.queues.len(), self.submitted % CUTS.len());
+                span.times = PassTimes::of(&[1, 2, 3], &vec![CUTS[cut].to_vec(); stages]);
                 span.submit(&rows, round).unwrap();
+                let groups = span.rounds[round].as_ref().unwrap().numbers.len();
+                assert_eq!(groups, if stages > 1 { cut + 1 } else { 1 });
                 pick(span, round, &seats);
                 (self.submitted, self.before) = (self.submitted + 1, seats);
             }
@@ -1685,23 +1834,26 @@ mod tests {
             "{} stages, {budget:?} a walk: {turns:?} walks",
             span.queues.len()
         );
-        assert!(turns.iter().all(|&turns| (turns > 0) == budget.is_some()));
+        // three stages may be through before a long walk ends
+        let stops = budget.is_some_and(|budget| budget <= Duration::from_millis(5));
+        assert!(turns.iter().all(|&turns| turns > 0) || !stops);
+        assert!(turns == [0; 2] || budget.is_some());
         while rounds.collected < ROWS {
             rounds.go_on(span);
         }
         for _ in 0..ROWS {
             span.step(&[row(span, long)]).unwrap();
         }
-        ends(span)
+        ends(span, 0..SEATS)
     }
 
-    /// Two cards that share eight layers leave the bits of one card that runs every seat alone, whatever runs beside a seat:
+    /// Cards that share eight layers leave the bits of one card that runs every seat alone, whatever runs beside a seat:
     /// chunks of other seats in its call, rounds of other seats between the walks of its prompt, each of any length, and a
-    /// prompt that was given up. So does one card. Cards are lent from the first two that the driver names.
+    /// prompt that was given up. So does one card. Cards are lent from the first three that the driver names.
     #[test]
-    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
     fn a_span_leaves_one_cards_bits() {
-        let mut targets = targets(&[&[8], &[4, 8]]);
+        let mut targets = targets(&[&[8], &[4, 8], &[2, 5, 8]]);
         let whole = alone(&mut targets[0]);
         let finite = |row: &Vec<u8>| {
             let mut values = row.as_chunks::<4>().0.iter();
@@ -1711,6 +1863,8 @@ mod tests {
         assert!((1..whole.len()).all(|n| !whole[..n].contains(&whole[n])));
         for span in &mut targets {
             let stages = span.queues.len();
+            span.time_passes().unwrap();
+            assert_eq!(span.times.groups((1, 32), (stages, 4), true), 1);
             assert!(alone(span) == whole, "seats alone over {stages} stages");
             for ms in [None, Some(0), Some(5), Some(20)] {
                 let budget = ms.map(Duration::from_millis);
@@ -1723,5 +1877,110 @@ mod tests {
             }
         }
         assert!(1700 / pass_rows(1700, 2, targets[0].block_rows()) > 1);
+    }
+
+    /// The rows that each seat has in a call of all seats, each behind fifty rows of its own.
+    const SHARED: [usize; SEATS] = [40, 300, 1, 700];
+
+    /// All seats share a prompt call and two rounds, the second queued behind the first and reading its picks. Before them
+    /// one seat may lose the numbers of its record on one stage. The streams behind the seats that still have theirs.
+    fn shared(
+        span: &mut NanoSpan,
+        lost: Option<(usize, usize)>,
+        budget: Option<Duration>,
+    ) -> Vec<Vec<u8>> {
+        start(span);
+        for seat in 0..SEATS {
+            let tokens = &tokens(span, seat, 50);
+            let chunk = SeatRows { seat, tokens };
+            assert!(!span.prompt(&[chunk], &[], None).unwrap());
+        }
+        span.settle().unwrap();
+        if let Some((seat, stage)) = lost {
+            let spoil = move |stage: &mut Stage| stage.card.session.seats().spoil(seat);
+            let job = span.queues.push(stage, spoil).unwrap();
+            span.queues.wait(&[job]).unwrap();
+        }
+        let is_lost = |seat: usize| lost.is_some_and(|(lost, _)| lost == seat);
+        let none = GreedyPickRepr::of_row(&[f32::NAN]);
+        let none = [none.token, none.candidates, none.value, none.reserved];
+        let check = |picks: &[[u32; 4]], seats: &[usize], pass: &str| {
+            assert_eq!(picks.len(), seats.len());
+            for (pick, &seat) in picks.iter().zip(seats) {
+                assert_eq!(
+                    *pick == none,
+                    is_lost(seat),
+                    "seat {seat}, {pass}, {lost:?}"
+                );
+            }
+        };
+        let own: Vec<_> = (0..SEATS)
+            .map(|seat| tokens(span, seat, SHARED[seat]))
+            .collect();
+        let chunks: Vec<_> = own
+            .iter()
+            .enumerate()
+            .map(|(seat, tokens)| SeatRows { seat, tokens })
+            .collect();
+        let mut order: Vec<_> = (0..SEATS).collect();
+        while span.prompt(&chunks, &order, budget).unwrap() {}
+        // these layers have no head, whose picks a call waits for and which stand behind the words about lost seats
+        span.settle().unwrap();
+        check(&span.prompt_picks().unwrap(), &order, "the prompt call");
+        let stages = span.queues.len();
+        // a group a row, so a lost seat stands alone in its group and before, between or behind the others
+        span.times = PassTimes::of(&[1, 2, 4], &vec![vec![1.0, 9.0, 81.0]; stages]);
+        for round in 0..ROUNDS {
+            let before = order.clone();
+            order.rotate_left(round);
+            let rows: Vec<_> = order
+                .iter()
+                .map(|&seat| {
+                    let given = row(span, seat);
+                    let source = before.iter().position(|&other| other == seat).unwrap();
+                    let token = if round == 0 {
+                        given.token
+                    } else {
+                        SpanToken::Picked(source as u32)
+                    };
+                    SpanRow { token, ..given }
+                })
+                .collect();
+            span.submit(&rows, round).unwrap();
+            pick(span, round, &order);
+        }
+        order = (0..SEATS).collect();
+        for round in 0..ROUNDS {
+            order.rotate_left(round);
+            check(&span.collect(round).unwrap(), &order, "a round");
+        }
+        ends(span, (0..SEATS).filter(|&seat| !is_lost(seat)))
+    }
+
+    /// A seat that met no number is lost alone. It stands first, between the others or last in a prompt call of all seats and
+    /// in the rounds behind it, its numbers go on any stage, and the call stops at every layer or runs whole. The others
+    /// keep their picks and leave the bits that they leave beside a healthy seat.
+    #[test]
+    #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
+    fn a_span_loses_a_seat_without_numbers_alone() {
+        let mut targets = targets(&[&[8], &[2, 5, 8]]);
+        let healthy = shared(&mut targets[0], None, None);
+        for span in &mut targets {
+            for budget in [None, Some(Duration::ZERO)] {
+                assert!(shared(span, None, budget) == healthy);
+                for seat in 0..SEATS {
+                    for stage in 0..span.queues.len() {
+                        let left = shared(span, Some((seat, stage)), budget);
+                        let others = healthy.iter().enumerate();
+                        let others = others.filter(|(n, _)| n % SEATS != seat);
+                        assert!(
+                            left.iter().eq(others.map(|(_, end)| end)),
+                            "beside seat {seat} lost on stage {stage} of {}, {budget:?}",
+                            span.queues.len()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
