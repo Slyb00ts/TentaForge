@@ -4770,6 +4770,14 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         window: &tenta_device::plugin::repr::FeatureWindowInput<'_>,
     ) -> ServingResult<Option<u64>> {
         self.tower_log.borrow_mut().offered.push(window.cut_ms());
+        // a tower under a budget writes no row its seat was not promised
+        let promised = self.promised.get(slot.get() as usize).copied();
+        if self.budget.is_some() && promised.unwrap_or(0) == 0 {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "an image window",
+                reason: "the seat holds no room in the tower's pool".to_owned(),
+            });
+        }
         if !self.runs_the_window_out(slot.get(), window.cut_ms()) {
             return Ok(None);
         }

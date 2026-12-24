@@ -2386,7 +2386,7 @@ impl ServingEntry {
     ) -> ServingResult<InFlightGeneration<R>> {
         let mut flight =
             self.open_generation(request, prepared, runtime, trace, identifier, slot)?;
-        // nobody waits beside a lone request, so each of its windows runs whole
+        // nobody waits beside a lone request: its pictures' room was taken as it opened, and each window runs whole
         while let Some(image) = flight.picture() {
             if runtime.encode_window(slot, image, 0)? {
                 flight.picture_written();
@@ -2478,17 +2478,12 @@ impl ServingEntry {
         // server keeps such a request waiting and admits it again once blocks are free, so the
         // refused attempt must not count against the tenant's window a second time.
         //
-        // **The images' room in the tower's one shared row pool is taken first** (ADR-0065 §5); a pool without the room
-        // answers the same wait, and gives the grant back the same way. A refusal has taken nothing but what the
-        // caller's `release_images` gives back. The windows themselves are the first part of the prompt
-        // ([`InFlightGeneration::picture`]), so a request the key/value pool turns away below has run none.
-        if let Some(own) = &pictures
-            && let Err(refusal) = runtime.take_images(slot, &own.images)
-        {
-            if matches!(refusal, ServingRefusal::KvPoolExhausted { .. }) {
-                self.governor.refund(hold);
-            }
-            return Err(refusal);
+        // **The tower's seat is readied first** (ADR-0065 §5): images the tower could never hold are refused here where
+        // nobody else's stand in its pool, and beside others' they take their room at their first window. A refusal has
+        // taken nothing but what the caller's `release_images` gives back. The windows themselves are the first part of
+        // the prompt ([`InFlightGeneration::picture`]), so a request the key/value pool turns away below has run none.
+        if let Some(own) = &pictures {
+            runtime.take_images(slot, &own.images)?;
         }
         let mut flow = match runtime.open(plan) {
             Ok(flow) => flow,

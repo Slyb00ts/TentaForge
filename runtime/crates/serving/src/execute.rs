@@ -252,6 +252,14 @@ pub enum ExecutorEvent {
         wanted_blocks: usize,
         room_blocks: usize,
     },
+    /// [`Self::PoolShort`] as a vision tower's executor means it: the pictures of the request on `slot` wait in its seat
+    /// for the `rows` of the tower's pool that other requests' hold.
+    TowerRowsWait {
+        slot: u32,
+        rows: usize,
+        wanted_blocks: usize,
+        room_blocks: usize,
+    },
     /// A batched decode was dispatched. `slots` are the requests' [`RequestSlotId`]s and `regions`
     /// are the seats the backend was handed for them, in submitted order — two lists, because a
     /// dispatch that collapsed every stream onto one region still has distinct slots.
@@ -21251,6 +21259,11 @@ pub struct ExecutorFlowRuntime {
     /// The imaged slots whose tower rows are already back in the tower's pool
     /// ([`FlowRuntime::images_consumed`]): cleared with the mark by `release_images`.
     images_returned: RefCell<std::collections::BTreeSet<u32>>,
+    /// The imaged slots whose rows have no room in the tower's pool yet ([`FlowRuntime::images_have_room`]).
+    images_waiting: RefCell<std::collections::BTreeMap<u32, ImagesWaiting>>,
+    /// Whether the tower's pool answered a waiting slot short and no rows have come back since: it is not asked again
+    /// before they do.
+    tower_full: Cell<bool>,
     /// Per seat, how many leading positions of the open request's prompt the prompt kernels write on
     /// the chunk grid from position zero ([`crate::prefix_cache::GridFrontier`]), noted into the
     /// residency when it closes.
@@ -21912,6 +21925,23 @@ impl fmt::Debug for ExecutorFlowRuntime {
     }
 }
 
+/// A request's images without room in the tower's pool.
+#[derive(Clone, Copy, Debug)]
+struct ImagesWaiting {
+    /// The rows of all of them.
+    rows: usize,
+    /// The pool was short of them when it was asked, and no rows have come back since.
+    short: bool,
+}
+
+/// The refusal of images that the tower's pool cannot hold with nobody else's in it.
+const fn images_never_fit((wanted_blocks, pool_blocks): (usize, usize)) -> ServingRefusal {
+    ServingRefusal::PicturesNeverFit {
+        wanted_blocks,
+        pool_blocks,
+    }
+}
+
 impl ExecutorFlowRuntime {
     /// How many bytes one request slot covers.
     const SLOT_BYTES: usize = 4096;
@@ -22028,6 +22058,8 @@ impl ExecutorFlowRuntime {
             imaged: RefCell::new(std::collections::BTreeSet::new()),
             staged: RefCell::new(std::collections::BTreeSet::new()),
             images_returned: RefCell::new(std::collections::BTreeSet::new()),
+            images_waiting: RefCell::new(std::collections::BTreeMap::new()),
+            tower_full: Cell::new(false),
             clock,
             transforms,
         })
@@ -22061,6 +22093,31 @@ impl ExecutorFlowRuntime {
             .attach_tower(binding)?;
         self.tower = Some(tower);
         Ok(self)
+    }
+
+    /// Whether a request other than `slot`'s has images whose rows are not back yet: rows in the tower's pool, or a wait for
+    /// room there.
+    fn other_images_stand(&self, slot: RequestSlotId) -> bool {
+        let returned = self.images_returned.borrow();
+        let stands = |other: &u32| *other != slot.get() && !returned.contains(other);
+        self.imaged.borrow().iter().any(stands)
+    }
+
+    /// Whether a request other than `slot`'s holds room in the tower's pool.
+    fn tower_rows_stand(&self, slot: RequestSlotId) -> bool {
+        let (returned, waiting) = (self.images_returned.borrow(), self.images_waiting.borrow());
+        let stands = |other: &u32| {
+            *other != slot.get() && !returned.contains(other) && !waiting.contains_key(other)
+        };
+        self.imaged.borrow().iter().any(stands)
+    }
+
+    /// Rows of the tower's pool came back: whoever waits for room is asked again.
+    fn tower_rows_came_back(&self) {
+        self.tower_full.set(false);
+        for waiting in self.images_waiting.borrow_mut().values_mut() {
+            waiting.short = false;
+        }
     }
 
     /// Shrinks the top-up quantum and the margin a seat keeps promised ahead of its next write.
@@ -31663,6 +31720,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         if !self.seat_holds_residency(slot) {
             let _cut = self.take_idle_seat_back(slot, RingPark::Room)?;
         }
+        let beside = self.other_images_stand(slot);
         // Marked before anything is written: from here to `release_images` this seat is not
         // reused, attached to or published (ADR-0065 §5).
         if let Ok(mut imaged) = self.imaged.try_borrow_mut() {
@@ -31676,17 +31734,57 @@ impl FlowRuntime for ExecutorFlowRuntime {
             })?;
         // A tower that left rows from an earlier request is emptied first.
         tower.drop_cross(slot)?;
-        // The rows this request needs are promised from the tower's one pool before any is
-        // written; a pool without the room answers the wait a pool of blocks does, and nothing
-        // was written (the encoder cache of vLLM: no room, no schedule this step).
-        let wanted_rows: usize = images.iter().map(|image| image.rows).sum();
-        if let Some((wanted_blocks, room_blocks)) = tower.reserve_seat(slot, wanted_rows)? {
-            return Err(ServingRefusal::KvPoolExhausted {
-                wanted_blocks,
-                room_blocks,
-            });
+        // The rows of all the request's images are promised from the tower's one pool before any is written. Beside other
+        // requests' images they wait for their first window (`images_have_room`): the tower reads one image at a time, and
+        // 32 requests with one each held the pool's 963 blocks with 15 of them seated, so the last waited outside for up
+        // to 26 s (the GB10, 2026-12-24).
+        let rows: usize = images.iter().map(|image| image.rows).sum();
+        if beside {
+            // asked once now, and nothing kept: a seat known to be short is no prompt anyone waits for (`images_wait`)
+            let short = self.tower_full.get() || tower.reserve_seat(slot, rows)?.is_some();
+            if !short {
+                tower.reserve_seat(slot, 0)?;
+            }
+            let waiting = ImagesWaiting { rows, short };
+            self.images_waiting.borrow_mut().insert(slot.get(), waiting);
+            return Ok(());
         }
-        Ok(())
+        match tower.reserve_seat(slot, rows)? {
+            None => Ok(()),
+            Some(short) => Err(images_never_fit(short)),
+        }
+    }
+
+    fn images_have_room(&self, slot: RequestSlotId) -> ServingResult<bool> {
+        let waiting = self.images_waiting.borrow().get(&slot.get()).copied();
+        let (Some(ImagesWaiting { rows, .. }), Some(tower)) = (waiting, self.tower.as_ref()) else {
+            return Ok(true);
+        };
+        if self.tower_full.get() {
+            return Ok(false);
+        }
+        let short = tower
+            .try_borrow_mut()
+            .map_err(|_| ServingRefusal::ExecutorRefused {
+                subject: "an image window",
+                reason: "the tower executor is borrowed".to_owned(),
+            })?
+            .reserve_seat(slot, rows)?;
+        if let Some(short) = short {
+            // nobody's rows are left to come back
+            if !self.tower_rows_stand(slot) {
+                return Err(images_never_fit(short));
+            }
+            self.tower_full.set(true);
+            return Ok(false);
+        }
+        self.images_waiting.borrow_mut().remove(&slot.get());
+        Ok(true)
+    }
+
+    fn images_wait(&self, slot: RequestSlotId) -> bool {
+        let waiting = self.images_waiting.borrow();
+        (waiting.get(&slot.get())).is_some_and(|images| images.short || self.tower_full.get())
     }
 
     fn encode_window(
@@ -31756,6 +31854,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
             })?;
         tower.drop_cross(slot)?;
         tower.reserve_seat(slot, 0)?;
+        self.tower_rows_came_back();
         returned.insert(slot.get());
         Ok(())
     }
@@ -31767,6 +31866,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
         if let Ok(mut returned) = self.images_returned.try_borrow_mut() {
             returned.remove(&slot.get());
         }
+        self.images_waiting.borrow_mut().remove(&slot.get());
+        self.tower_rows_came_back();
         let Some(tower) = self.tower.as_ref() else {
             return Ok(());
         };

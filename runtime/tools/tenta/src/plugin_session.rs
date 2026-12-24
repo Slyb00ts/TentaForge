@@ -1565,7 +1565,7 @@ impl HeldTower {
             name: _,
             reader: _,
         } = self;
-        crate::serve::diagnostic_executor(*session, seats, versions)
+        crate::serve::tower_executor(*session, seats, versions)
     }
 
     /// The tower file's name, as its lines say it.

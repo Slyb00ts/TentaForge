@@ -693,11 +693,12 @@ pub trait FlowRuntime {
         false
     }
 
-    /// **Takes the room of a request's images on the vision tower seat of `slot`** (ADR-0065 §5): called once, with at
-    /// least one image, after the seat is chosen and before the request is opened. Nothing is encoded: the seated
-    /// request's windows run at its turns ([`Self::encode_window`]). A tower pool without the room answers the wait a pool
-    /// of blocks does. The default refuses: a runtime with no tower cannot read an image, and the request is answered by
-    /// name rather than served as if it had none.
+    /// **Readies the vision tower seat of `slot` for a request's images** (ADR-0065 §5): called once, with at least one
+    /// image, after the seat is chosen and before the request is opened. Nothing is encoded: the seated request's windows
+    /// run at its turns ([`Self::encode_window`]). The room of all its rows is taken here where no other request's images
+    /// hold or wait for any, and at its first window otherwise ([`Self::images_have_room`]): the tower reads one image at
+    /// a time, so a request is seated whatever the tower's pool holds. The default refuses: a runtime with no tower cannot
+    /// read an image, and the request is answered by name rather than served as if it had none.
     fn take_images(
         &mut self,
         _slot: RequestSlotId,
@@ -707,6 +708,24 @@ pub trait FlowRuntime {
             field: "image_url".to_owned(),
             reason: "this server loaded no vision tower for the model".to_owned(),
         })
+    }
+
+    /// **Whether the images of the request seated on `slot` have their room in the tower's pool**, taken now where they
+    /// waited for it: the rows of all of them or none, so no two requests each hold a part and wait for the other's.
+    /// `false` while other requests' images hold the room, which comes back as their prompts are read. The default has
+    /// nothing to wait for.
+    ///
+    /// # Errors
+    /// Images that the whole pool cannot hold, or a tower that refuses.
+    fn images_have_room(&self, _slot: RequestSlotId) -> ServingResult<bool> {
+        Ok(true)
+    }
+
+    /// **Whether the images of the request seated on `slot` wait for room that other requests' images hold**
+    /// ([`Self::images_have_room`]), as last answered: no turn of this seat writes anything before some of it comes back.
+    /// Asks the tower nothing.
+    fn images_wait(&self, _slot: RequestSlotId) -> bool {
+        false
     }
 
     /// **Runs one image's window on the tower seat of `slot`** (ABI 91), the seat's images in prompt order and all of them

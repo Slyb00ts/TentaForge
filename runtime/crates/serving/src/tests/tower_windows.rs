@@ -19,13 +19,13 @@ use crate::concurrent::{BackendRules, ConcurrentServing, PREFILL_STARVATION_SLIC
 use crate::config::ConfigKey;
 use crate::entry::ServingEntry;
 use crate::error::{ServingRefusal, ServingResult};
-use crate::fixture::{MODEL, clock, configuration, quota, tenant};
+use crate::fixture::{AUTHORIZATION_HORIZON_SECONDS, MODEL, clock, configuration, tenant};
 use crate::image_input::ImageReader;
 use crate::pictures::PictureReader;
 use crate::ports::{
     ChatTemplateRenderer, InstalledPorts, PromptEncoder, PromptText, PromptTurn, TurnImage,
 };
-use crate::quota::TenantGovernor;
+use crate::quota::{TenantGovernor, TenantQuota};
 use crate::request::ServingRequest;
 use crate::transport::CollectingTransport;
 use std::cell::RefCell;
@@ -119,7 +119,12 @@ struct Pictures {
 impl Pictures {
     /// `steps` on virtual time with `tower` attached, a slice of one chunk, decoders held no longer than `gap`.
     fn over(steps: ScriptedSteps, tower: Tower, gap: Option<Duration>) -> Self {
-        let mut world = ConcurrentWorld::over(steps.on_virtual_time()).expect("a world");
+        let world = ConcurrentWorld::over(steps.on_virtual_time()).expect("a world");
+        Self::beside(world, tower, gap)
+    }
+
+    /// [`Self::over`] on a `world` of the caller's, its driver replaced by one that reads pictures.
+    fn beside(mut world: ConcurrentWorld, tower: Tower, gap: Option<Duration>) -> Self {
         let rows = ImageReader::QwenVl
             .prepare(&picture())
             .expect("the picture is read")
@@ -142,10 +147,13 @@ impl Pictures {
             .runtime
             .with_tower(Rc::clone(&tower) as crate::execute::SharedExecutor)
             .expect("a tower that names its workspace");
+        // 32 requests at once
+        let quota = TenantQuota::of(64, 60, 32, 1 << 20, AUTHORIZATION_HORIZON_SECONDS);
+        let quota = quota.expect("a quota");
         let entry = ServingEntry::new(
             AuthenticationGate::new().expect("a gate"),
             configuration().expect("a configuration"),
-            TenantGovernor::new().with(tenant(), quota().expect("a quota")),
+            TenantGovernor::new().with(tenant(), quota),
         )
         .reading_images(PictureReader::of(ImageReader::QwenVl));
         world.serving = ConcurrentServing::over(entry, &world.runtime).expect("a driver");
@@ -155,6 +163,16 @@ impl Pictures {
             ..BackendRules::UNBATCHED
         });
         Self { world, tower, log }
+    }
+
+    /// The tower's pool cut to the rows of `pictures` pictures.
+    fn holding(self, pictures: usize) -> Self {
+        {
+            let mut tower = self.tower.borrow_mut();
+            let rows = tower.tower_rows.expect("a tower") as usize;
+            tower.budget = Some(rows * pictures);
+        }
+        self
     }
 
     fn seat(&mut self, request: &ServingRequest) -> ServingResult<RequestId> {
@@ -534,4 +552,336 @@ fn a_refused_window_ends_its_request_alone() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].0, refused);
     assert_eq!(pictures.promised(), 0);
+}
+
+/// Steps for up to 32 requests of five tokens, each its own.
+fn short_answers(seats: usize) -> ScriptedSteps {
+    let script = |seat: usize| {
+        let bits = (0..5).map(|bit| u32::from(seat >> bit & 1 == 1));
+        bits.chain([SCRIPT_END_OF_SEQUENCE]).collect()
+    };
+    ScriptedSteps::new(Vec::new())
+        .holding((0..seats).map(script).collect())
+        .pausing_prefill(Duration::from_millis(5))
+        .pausing_decode(Duration::from_millis(2))
+}
+
+/// **More requests with pictures than the tower's pool holds are all seated at once**, the pool never past its room, every
+/// picture read once, and the answers those of a pool that holds them all: 32 requests on the GB10 had 15 seated and the
+/// last waited outside for up to 26 s, `pool_short` in the log of the text model (2026-12-24).
+///
+/// **Mutation caught.** Promising the rows at the seating refuses the third request `KvPoolExhausted`; a window run without
+/// asking for the room is refused by the tower.
+#[test]
+fn requests_with_more_pictures_than_the_tower_holds_are_all_seated() {
+    const SEATS: usize = 32;
+    let run = |holds: usize| {
+        let gap = Some(Duration::from_millis(50));
+        let mut pictures = Pictures::over(short_answers(SEATS), TOWER, gap).holding(holds);
+        let room = pictures.tower.borrow().budget.expect("a budget");
+        for seat in 0..SEATS {
+            let seated = pictures.seat(&asking(1, 10 + seat));
+            assert!(seated.is_ok(), "request {seat} of {SEATS}: {seated:?}");
+        }
+        while pictures.world.serving.in_flight() > 0 {
+            pictures.world.advance().expect("a turn");
+            assert!(pictures.promised() <= room);
+        }
+        let log = pictures.log.borrow();
+        assert_eq!((log.windows.len(), log.given_up), (SEATS, 0));
+        drop(log);
+        assert_eq!(pictures.world.serving.take_failures().len(), 0);
+        assert_eq!(pictures.promised(), 0, "the tower keeps rows for nobody");
+        pictures.drain()
+    };
+    let roomy = run(SEATS);
+    assert_eq!(roomy.len(), SEATS);
+    for holds in [1, 2, 15] {
+        assert_eq!(run(holds), roomy, "room for {holds} changed an answer");
+    }
+}
+
+/// **A request of several pictures is not starved by a stream of small ones**: passed over [`PREFILL_STARVATION_SLICES`]
+/// slices it stands first, and while it waits nobody behind it takes the rows that come back. Each arrival's prompt is
+/// shorter than the one before it, so each would go first and find the one picture's room the last but one gave back.
+///
+/// **Mutation caught.** Asking for the next waiting seat's room after the first was answered short (no `tower_full`) reads
+/// its pictures after every arrival's.
+#[test]
+fn a_request_of_several_pictures_is_not_starved_by_small_ones() {
+    const SEATS: usize = 24;
+    let mut pictures = Pictures::over(short_answers(SEATS), TOWER, None).holding(2);
+    pictures.seat(&asking(1, 500)).expect("one picture");
+    pictures.world.advance().expect("it is read");
+    pictures
+        .seat(&asking(2, 600))
+        .expect("the large one, seat 1");
+    for arrival in 2..SEATS {
+        let words = 20 * (SEATS - arrival);
+        pictures.seat(&asking(1, words)).expect("a small one");
+        for _ in 0..2 {
+            pictures.world.advance().expect("a turn");
+        }
+    }
+    pictures.drain();
+    let order: Vec<u32> = (pictures.log.borrow().windows.iter())
+        .map(|window| window.0)
+        .collect();
+    assert_eq!(order.len(), SEATS + 1);
+    let last = order.iter().rposition(|seat| *seat == 1).expect("seat 1");
+    assert!(last <= PREFILL_STARVATION_SLICES + 3, "{order:?}");
+}
+
+/// **Pictures the tower's whole pool could never hold are refused by name**, at the seating where nobody else's stand in it
+/// and at their turn beside others', whose answers they change nothing in.
+///
+/// **Mutation caught.** Waiting for room nobody holds never ends (`drain` runs out of turns).
+#[test]
+fn pictures_the_tower_never_holds_are_refused_by_name() {
+    let mut pictures = Pictures::over(short_answers(2), TOWER, None).holding(2);
+    let never = |refusal: &ServingRefusal| {
+        let named = matches!(refusal, ServingRefusal::PicturesNeverFit { .. });
+        assert!(named && refusal.http_status() == 400, "{refusal:?}");
+    };
+    never(&pictures.seat(&asking(3, 5)).expect_err("alone"));
+    assert_eq!(pictures.promised(), 0);
+    pictures.seat(&asking(1, 5)).expect("a picture");
+    let beside = pictures.seat(&asking(3, 5)).expect("it waits its turn");
+    assert_eq!(pictures.drain().len(), 1);
+    let failures = pictures.world.serving.take_failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, beside);
+    never(&failures[0].1);
+    assert_eq!(pictures.promised(), 0);
+    assert_eq!(pictures.log.borrow().windows.len(), 1);
+}
+
+/// **A request that leaves while it waits for the tower's room leaves nothing behind**: the seat's next request, a text
+/// one or one with a picture, is answered as on a fresh server, and the others go on.
+///
+/// **Mutation caught.** Leaving its wait in `images_waiting` takes the tower's rows for the seat's next request.
+#[test]
+fn a_request_that_leaves_while_it_waits_for_room_leaves_nothing() {
+    for next in [asking(0, 20), asking(1, 20)] {
+        let mut pictures = Pictures::over(short_answers(3), TOWER, None).holding(1);
+        pictures.seat(&asking(1, 5)).expect("seat 0 has the room");
+        let leaving = pictures.seat(&asking(1, 20)).expect("seat 1 waits");
+        pictures.seat(&asking(1, 30)).expect("seat 2 waits");
+        pictures.world.advance().expect("seat 0's picture");
+        let gone = ServingRefusal::ExecutorRefused {
+            subject: "a request",
+            reason: "its client left".to_owned(),
+        };
+        let serving = &mut pictures.world.serving;
+        assert!(
+            serving
+                .abandon(leaving, gone, &pictures.world.runtime)
+                .expect("abandoned")
+        );
+        pictures.seat(&next).expect("the seat's next request");
+        let answers = pictures.drain();
+        let mut alone = Pictures::over(short_answers(3), TOWER, None);
+        for request in [asking(1, 5), next, asking(1, 30)] {
+            alone.seat(&request).expect("a seat for each");
+        }
+        let mut fresh = alone.drain();
+        // the answers stand in the order of the requests, and seat 1's second one came after seat 2's
+        fresh.swap(1, 2);
+        assert_eq!(answers, fresh);
+        assert_eq!(pictures.promised(), 0);
+    }
+}
+
+/// **A wait for room ends with its request**: a lone request after it in the same seat holds the room of its own pictures.
+///
+/// **Mutation caught.** Leaving the wait behind promises the seat's next request the old one's rows, one picture's where it
+/// has two.
+#[test]
+fn a_wait_for_room_ends_with_its_request() {
+    let mut pictures = Pictures::over(short_answers(2), TOWER, None).holding(2);
+    let rows = pictures.tower.borrow().tower_rows.expect("a tower") as usize;
+    let first = pictures.seat(&asking(1, 5)).expect("seat 0");
+    pictures.seat(&asking(1, 200)).expect("seat 1 waits");
+    let gone = || ServingRefusal::ExecutorRefused {
+        subject: "a request",
+        reason: "its client left".to_owned(),
+    };
+    let leaves = |pictures: &mut Pictures, request| {
+        let world = &mut pictures.world;
+        let left = world.serving.abandon(request, gone(), &world.runtime);
+        assert!(left.expect("abandoned"));
+    };
+    leaves(&mut pictures, first);
+    let second = pictures.seat(&asking(1, 5)).expect("seat 0 again, waiting");
+    leaves(&mut pictures, second);
+    pictures.drain();
+    pictures.seat(&asking(2, 5)).expect("two pictures, alone");
+    pictures.world.advance().expect("its first window");
+    assert_eq!(pictures.promised(), 2 * rows);
+    assert_eq!(pictures.drain().len(), 1);
+}
+
+/// **A text request behind one that waits for the tower's room is seated and served at once**, though its prompt is the
+/// longer: the next prompt step is its own, and it is answered before the waiting one's picture is read.
+///
+/// **Mutation caught.** Keeping the boundary for the seat that waits (`window_turn` answering a turn where no window is due)
+/// writes no prompt beside it.
+#[test]
+fn a_text_request_behind_one_that_waits_for_room_is_served_at_once() {
+    let mut pictures = Pictures::over(short_answers(3), TOWER, None).holding(1);
+    pictures.seat(&asking(1, 300)).expect("seat 0 has the room");
+    pictures.world.advance().expect("its picture");
+    pictures.seat(&asking(1, 10)).expect("seat 1 waits");
+    for _ in 0..PREFILL_STARVATION_SLICES + 1 {
+        pictures.world.advance().expect("seat 0's prompt");
+    }
+    let from = pictures.ran();
+    pictures.seat(&asking(0, 40)).expect("the text, seat 2");
+    let answers = pictures.drain();
+    assert_eq!(answers.len(), 3);
+    let order = pictures.order(from);
+    let first = order.iter().find(|step| step.1 != StepKind::Decode);
+    assert_eq!(
+        first.map(|step| (step.0, step.1)),
+        Some((2, StepKind::Prefill))
+    );
+    let answered = places(&order, 2, StepKind::Decode);
+    let windows = places(&order, 1, StepKind::Window);
+    assert!(
+        !windows.is_empty() && answered.last() < windows.first(),
+        "{order:?}"
+    );
+}
+
+/// **A request that leaves between its pictures gives the room of all of them back**, the one read and the one not: the
+/// request that waited for it goes on, and both it and the seat's next one are answered as on a fresh server.
+///
+/// **Mutation caught.** Leaving the seat's promise in `release_images` keeps both pictures' rows for nobody.
+#[test]
+fn a_request_that_leaves_between_its_pictures_gives_all_their_room_back() {
+    let mut pictures = Pictures::over(short_answers(2), TOWER, None).holding(2);
+    let leaving = pictures.seat(&asking(2, 5)).expect("two pictures, seat 0");
+    pictures.world.advance().expect("the first of them");
+    pictures.seat(&asking(1, 20)).expect("seat 1 waits");
+    assert_eq!(pictures.log.borrow().windows.len(), 1);
+    let gone = ServingRefusal::ExecutorRefused {
+        subject: "a request",
+        reason: "its client left".to_owned(),
+    };
+    let world = &mut pictures.world;
+    let left = world.serving.abandon(leaving, gone, &world.runtime);
+    assert!(left.expect("abandoned"));
+    assert_eq!(pictures.promised(), 0, "the tower keeps rows for nobody");
+    pictures.world.advance().expect("seat 1's picture");
+    let read: Vec<u32> = (pictures.log.borrow().windows.iter())
+        .map(|window| window.0)
+        .collect();
+    assert_eq!(read, [0, 1], "the room that came back went to who waited");
+    pictures.seat(&asking(2, 7)).expect("seat 0's next request");
+    let answers = pictures.drain();
+    let mut fresh = Pictures::over(short_answers(2), TOWER, None);
+    fresh.seat(&asking(2, 7)).expect("seat 0");
+    fresh.seat(&asking(1, 20)).expect("seat 1");
+    let mut alone = fresh.drain();
+    alone.swap(0, 1);
+    assert_eq!(answers, alone);
+    assert_eq!(pictures.promised(), 0);
+}
+
+/// **A lone prompt crosses as one chunk run beside a request that waits for the tower's room**, as it does alone: the one
+/// that waits can do nothing before that prompt's end. Beside one whose picture has its room the chunks go one a word.
+///
+/// **Mutation caught.** Counting every seat seated beside the prompt runs none; not asking the tower at the seating
+/// (`take_images`) runs none beside the longer of the two, whose turn to ask comes after the prompt.
+#[test]
+fn a_prompt_runs_its_chunks_beside_one_that_waits_for_room() {
+    let run = |holds: usize, beside: Option<usize>| {
+        let steps = short_answers(2).packing_prefill().running_chunks(None);
+        let mut pictures = Pictures::over(steps, TOWER, None).holding(holds);
+        pictures
+            .world
+            .serving
+            .set_prefill_slice(Duration::from_secs(3600));
+        pictures.world.serving.set_rules(&BackendRules {
+            chunk_run: true,
+            ..BackendRules::UNBATCHED
+        });
+        pictures.seat(&asking(1, 60)).expect("the prompt, seat 0");
+        if let Some(words) = beside {
+            pictures.seat(&asking(1, words)).expect("seat 1");
+        }
+        let answers = pictures.drain();
+        let steps = pictures.world.steps.borrow();
+        let own = |run: &&Vec<(u32, u64, usize, bool)>| run[0].0 == 0;
+        let runs: Vec<_> = steps.chunk_run_calls.iter().filter(own).cloned().collect();
+        (runs, answers[0].clone())
+    };
+    let alone = run(1, None);
+    assert_eq!(alone.0.len(), 1, "{:?}", alone.0);
+    assert!(alone.0[0].len() > 1, "{:?}", alone.0);
+    // the one that waits is the longer, then the shorter
+    for words in [80, 40] {
+        assert_eq!(run(1, Some(words)), alone, "beside {words} words");
+    }
+    let (runs, answer) = run(2, Some(80));
+    assert_eq!((runs.len(), &answer), (0, &alone.1), "{runs:?}");
+}
+
+/// **The decoders draft beside a picture being read whatever waits behind it for the tower's room**: a request with a long
+/// prompt keeps every round beside it plain on a backend that cuts prompts by their layers, and one that waits for room
+/// is not being written.
+///
+/// **Mutation caught.** Counting the waiting request's prompt among those being written leaves no round that drafts.
+#[test]
+fn the_decoders_draft_beside_a_long_prompt_that_waits_for_room() {
+    use super::speculation_policy::{script, speculating_world};
+    let drafted_beside_the_picture = |waiting: bool| {
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding((0..4).map(|seat| script(seat, 60)).collect())
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![99; 4])
+            .pricing_rows(0.015)
+            .pricing_rounds(0.2)
+            .cutting_rounds(1)
+            .pausing_prefill(Duration::from_millis(20))
+            .pausing_decode(Duration::from_millis(2))
+            .on_virtual_time()
+            .packing_prefill()
+            .cutting_passes(4);
+        let gap = Some(Duration::from_millis(50));
+        let world = speculating_world(steps, 4, 32, true);
+        let mut pictures = Pictures::beside(world, TOWER, gap).holding(1);
+        pictures.world.serving.set_rules(&BackendRules {
+            decode_gap: gap,
+            prompt_cut: Some(100),
+            ..BackendRules::UNBATCHED
+        });
+        for _ in 0..2 {
+            let request = generation().overriding(ConfigKey::MaxTokens, 32);
+            pictures.seat(&request).expect("a decoding request");
+        }
+        for _ in 0..4 {
+            pictures.world.advance().expect("the decoders step");
+        }
+        pictures.seat(&asking(1, 5)).expect("the picture, seat 2");
+        if waiting {
+            pictures.seat(&asking(1, 60)).expect("seat 3 waits");
+        }
+        let drafted = |pictures: &Pictures| {
+            let steps = pictures.world.steps.borrow();
+            let drafts = |pass: &&Vec<(u32, u64, Vec<u32>)>| pass.iter().any(|run| run.2.len() > 1);
+            steps.verify_passes.iter().filter(drafts).count()
+        };
+        let before = drafted(&pictures);
+        while pictures.log.borrow().windows.is_empty() {
+            pictures.world.advance().expect("a segment or a round");
+        }
+        let beside = drafted(&pictures) - before;
+        pictures.drain();
+        beside
+    };
+    let alone = drafted_beside_the_picture(false);
+    assert!(alone > 0, "the decoders draft beside the picture");
+    assert_eq!(drafted_beside_the_picture(true), alone);
 }

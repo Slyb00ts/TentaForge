@@ -509,11 +509,11 @@ fn one_cards_weights(weights: u64, total: Option<u64>) -> u64 {
     }
 }
 
-/// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it. A span
-/// runs its decode passes at the load, whose check of the ceiling sees them; one card's come behind that check, and so do
-/// all prompt passes. On the GB10 prompt passes and decode passes of one row
-/// take nothing, decode passes of 2 to 32 rows 106 MiB, and with prompts written between them it is 118 to 136
-/// (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5). On an RTX 3090 the
+/// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it. The
+/// decode passes run at the load, whose check of the ceiling sees what they take; all prompt passes come behind it. On the
+/// GB10 decode passes of 2 to 32 rows take 88 to 106 MiB, prompt passes and decode passes of one row nothing, and with
+/// prompts written between them it is 118 to 136 (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5, and
+/// `evidence/TF-P02-142/tower-room-20261224.md`, section 3). On an RTX 3090 the
 /// decode passes of 1 to 32 rows over the 16-bit codes take up to 48 MiB, and the prompt passes and the rounds behind them
 /// 6 more (`evidence/TF-P02-142/nvidia-vision-20261224.md`, section 5). A target that is not measured answers zero.
 const FIRST_PASSES: &[((u32, u32), u64)] = &[((8, 6), 56 << 20), ((12, 1), 136 << 20)];
@@ -796,9 +796,11 @@ impl CudaNanoLoad {
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         span.suppress(suppressed)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
-        span.time_passes()
+        let mut engine = CudaNanoEngine::over(span, held, *limits)?;
+        engine
+            .first_passes()
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
-        CudaNanoEngine::over(span, held, *limits)
+        Ok(engine)
     }
 }
 
@@ -880,6 +882,22 @@ impl CudaNanoEngine {
             picks: Vec::new(),
             placed: Vec::new(),
         })
+    }
+
+    /// Run the first decode passes of every stage ([`NanoSpan::first_passes`]). One card's cache has no memory before a
+    /// seat is promised some, so its first extent, a block for each of their seats and more, is mapped for them alone.
+    fn first_passes(&mut self) -> Result<(), EngineError> {
+        let extent = |map: &GrowableBuffer| map.extent_bytes().min(map.reserved());
+        for map in self.pool_maps_mut() {
+            map.map(0, extent(map))?;
+        }
+        self.span.first_passes()?;
+        self.span.trim()?;
+        self.span.idle()?;
+        for map in self.pool_maps_mut() {
+            map.unmap(0, extent(map))?;
+        }
+        Ok(())
     }
 
     /// An engine that stands on no card and holds nothing, for what the serving words ask before a step.

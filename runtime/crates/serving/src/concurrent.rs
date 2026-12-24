@@ -214,6 +214,9 @@ struct Seat<R: FlowRuntime> {
     /// prompt): no further hold is made in that phase (the review of 686098155, its M1: a hold renewed by every give had
     /// no bound), and the live give is made as before. A top-up that succeeds clears it.
     room_wait_spent: Option<bool>,
+    /// **Its pictures wait for room that other requests' hold in the vision tower's pool** ([`FlowRuntime::images_wait`],
+    /// asked at every boundary): its prompt is not one in progress, so no draft, chunk run or chained round rests for it.
+    tower_wait: bool,
 }
 
 /// **The least and the most a decoding seat whose step the backend refused with no effect waits before it is asked
@@ -298,6 +301,7 @@ impl<R: FlowRuntime> Seat<R> {
             && self.swapped_at.is_none()
             && !self.waits_busy()
             && self.room_wait.is_none()
+            && !self.tower_wait
             && self.flight.committed_tokens() < FIRST_TEXT_TOKENS
             && self
                 .split
@@ -1490,6 +1494,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     step_busy: None,
                     room_wait: None,
                     room_wait_spent: None,
+                    tower_wait: false,
                     progressed: Instant::now(),
                 });
                 Ok(identifier)
@@ -2303,7 +2308,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                                 < self.lone_busy_patience
                     }),
                     writing_prompt: seat.flight.prefill_remaining() > 0,
-                    waiting: seat.step_busy.is_some(),
+                    waiting: seat.step_busy.is_some() || seat.tower_wait,
                 })
         });
         let youngest_waiting = !self
@@ -2537,6 +2542,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 seat.flight.is_generating()
                     && seat.flight.prefill_remaining() > 0
                     && seat.swapped_at.is_none()
+                    && !seat.tower_wait
             })
             .count()
     }
@@ -2554,6 +2560,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 seat.flight.is_generating()
                     && seat.flight.prefill_remaining() > 0
                     && seat.swapped_at.is_none()
+                    && !seat.tower_wait
                     && tenta_schedule::planner::prompt_is_cut(&self.rules, seat.prompt.len())
             })
     }
@@ -3433,7 +3440,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // head written ahead of it with no decoder waiting** ([`Self::leads_the_burst`]): the burst waits for the head's
         // prompt whatever crosses, and no decode step waits, so its prompt crosses as one run where it would cross as a
         // pass a chunk
-        let beside = (self.seated.len() > 1 || self.queued > 0)
+        let beside = self.others_beside(*slot)
             && !(self.leads_the_burst(&[*slot]).is_some() && !self.a_decoder_waits());
         let most = tenta_schedule::planner::plan_chunk_run(
             &self.rules,
@@ -3603,7 +3610,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     tenta_schedule::planner::run_ends_the_slice(
                         &self.rules,
                         prompt_left(seat),
-                        self.seated.len() > 1 || self.queued > 0,
+                        self.others_beside(seat.flight.slot()),
                         self.rules.pass_cost.as_ref(),
                         &slice.price,
                         slice.hold.left(now),
@@ -4027,7 +4034,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let prompts = self
             .seated
             .iter()
-            .filter(|seat| seat.flight.prefill_remaining() > 0)
+            .filter(|seat| seat.flight.prefill_remaining() > 0 && !seat.tower_wait)
             .count();
         tenta_schedule::planner::burst_lead(
             self.rules.packed_cut,

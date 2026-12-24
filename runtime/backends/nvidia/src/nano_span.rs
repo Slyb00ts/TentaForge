@@ -1074,23 +1074,25 @@ impl NanoSpan {
 
 /// Decode rounds.
 impl NanoSpan {
-    /// Time the decode passes of every stage before any seat is taken, so that a round is cut into groups by what its cards
-    /// take. A pass counts with its shortest time, and one is timed again while its two shortest are not alike: of 672 times
+    /// Run the decode passes of every stage before any seat is taken: the driver takes memory of its own behind the first
+    /// ones, which the check of the ceiling then sees. A span times them, so that a round is cut into groups by what its
+    /// cards take. A pass counts with its shortest time, and one is timed again while its two shortest are not alike: of 672 times
     /// that the shorter of two gave over 14 starts, 16 were more than a tenth too long. The seats that ran are given back. A
-    /// target on one card, whose rounds are not cut, times nothing.
+    /// target on one card, whose rounds are not cut, runs each pass once and keeps no time.
     ///
     /// # Errors
     /// The failure of a stage.
-    pub(crate) fn time_passes(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn first_passes(&mut self) -> Result<(), EngineError> {
         let seats = self.seats()?.len().min(GROUP_ROWS);
         let counts = TIMED_ROWS.partition_point(|&rows| rows <= seats);
         let counts = &TIMED_ROWS[..counts];
-        if self.queues.len() == 1 || counts.is_empty() {
+        if counts.is_empty() {
             return Ok(());
         }
+        let alone = self.queues.len() == 1;
         // the two shortest times of every row count on each stage
         let mut best = vec![vec![[f32::INFINITY; 2]; counts.len()]; self.queues.len()];
-        for _ in 0..TIMED_TURNS {
+        for _ in 0..if alone { 1 } else { TIMED_TURNS } {
             let alike = |[first, second]: [f32; 2]| second - first <= first / 20.0;
             let open = |&count: &usize| !best.iter().all(|stage| alike(stage[count]));
             let turn: Vec<_> = (0..counts.len()).filter(open).collect();
@@ -1134,6 +1136,9 @@ impl NanoSpan {
             }
         }
         self.rounds = [None, None];
+        if alone {
+            return Ok(());
+        }
         let shortest = |stage: Vec<[f32; 2]>| stage.into_iter().map(|[first, _]| first).collect();
         let times: Vec<Vec<f32>> = best.into_iter().map(shortest).collect();
         self.times = PassTimes::of(counts, &times);
@@ -1954,7 +1959,7 @@ mod tests {
         assert!((1..whole.len()).all(|n| !whole[..n].contains(&whole[n])));
         for span in &mut targets {
             let stages = span.queues.len();
-            span.time_passes().unwrap();
+            span.first_passes().unwrap();
             let nothing = RoundTimes::default();
             assert_eq!(span.times.groups((1, 32), (stages, 4), Some(&nothing)), 1);
             assert!(alone(span) == whole, "seats alone over {stages} stages");

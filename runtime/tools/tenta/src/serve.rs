@@ -863,6 +863,26 @@ pub fn take_decode_steps() -> Vec<(u32, u32, u32)> {
     DECODE_STEPS.with(|steps| steps.borrow_mut().drain(..).collect())
 }
 
+/// **[`print_executor_event`] for a vision tower's executor.** Its pool holds the rows of pictures, and a seat that finds it
+/// full waits its turn there, so a short answer of it is [`ExecutorEvent::TowerRowsWait`]: read as the text model's
+/// `pool_short`, it sent two people looking for blocks the text model had (the GB10, 2026-12-24).
+fn tell_tower_event(event: &ExecutorEvent) {
+    match *event {
+        ExecutorEvent::PoolShort {
+            slot,
+            positions: rows,
+            wanted_blocks,
+            room_blocks,
+        } => print_executor_event(&ExecutorEvent::TowerRowsWait {
+            slot,
+            rows,
+            wanted_blocks,
+            room_blocks,
+        }),
+        _ => print_executor_event(event),
+    }
+}
+
 /// **The lines an executor puts on standard error, written once.**
 ///
 /// The adapter executor is a library type and prints nothing: it is built with an
@@ -930,6 +950,17 @@ pub fn print_executor_event(event: &ExecutorEvent) {
             eprintln!(
                 "tenta serve pool_short slot={slot} positions={positions} \
                  wanted_blocks={wanted_blocks} room_blocks={room_blocks}"
+            );
+        }
+        ExecutorEvent::TowerRowsWait {
+            slot,
+            rows,
+            wanted_blocks,
+            room_blocks,
+        } => {
+            eprintln!(
+                "tenta serve tower_rows_wait slot={slot} rows={rows} wanted_blocks={wanted_blocks} \
+                 room_blocks={room_blocks}"
             );
         }
         // Said because the serving core takes a refused offer as "nothing prepared" and says
@@ -2646,10 +2677,36 @@ pub(crate) fn diagnostic_executor(
     tenta_serving::execute::AdapterModelStepExecutor,
     Box<dyn std::any::Any>,
 )> {
+    attested_executor(
+        session.telling(Rc::new(print_executor_event)),
+        seats,
+        versions,
+    )
+}
+
+/// **A vision tower's executor**: [`diagnostic_executor`]'s, its events said as a tower's ([`tell_tower_event`]).
+pub(crate) fn tower_executor(
+    session: crate::plugin_session::PluginSession,
+    seats: u32,
+    versions: PinnedVersions,
+) -> io::Result<(
+    tenta_serving::execute::AdapterModelStepExecutor,
+    Box<dyn std::any::Any>,
+)> {
+    attested_executor(session.telling(Rc::new(tell_tower_event)), seats, versions)
+}
+
+/// The executor of `session` with this binary's one attestation provider.
+fn attested_executor(
+    session: crate::plugin_session::PluginSession,
+    seats: u32,
+    versions: PinnedVersions,
+) -> io::Result<(
+    tenta_serving::execute::AdapterModelStepExecutor,
+    Box<dyn std::any::Any>,
+)> {
     let attestation = abi_attestation(session.chosen_backend())?;
-    session
-        .telling(Rc::new(print_executor_event))
-        .into_executor(declarations_for(seats)?, versions, Some(attestation))
+    session.into_executor(declarations_for(seats)?, versions, Some(attestation))
 }
 
 impl ResidentServing {
@@ -17954,6 +18011,7 @@ mod stage3_s4_tests {
             "tenta executor recycles_blocks={recycles}",
             "tenta serve blocks_returned seat={seat} kept_positions={kept_positions} \\\n                 blocks={blocks}",
             "tenta serve pool_short slot={slot} positions={positions} \\\n                 wanted_blocks={wanted_blocks} room_blocks={room_blocks}",
+            "tenta serve tower_rows_wait slot={slot} rows={rows} wanted_blocks={wanted_blocks} \\\n                 room_blocks={room_blocks}",
             "tenta serve batched_decode_dispatched width={width} slots={slots:?} \\\n                 regions={regions:?}",
             "tenta serve batched_offer_refused width={width} error=\\\"{error}\\\"",
             "tenta serve kv_pool_exhausted subject=\\\"{subject}\\\" wanted_blocks={wanted_blocks} \\\n                 room_blocks={room_blocks}",
@@ -18001,7 +18059,7 @@ mod stage3_s4_tests {
             }
             at = here + 1;
         }
-        assert_eq!(written, 11, "the writer no longer writes every event");
+        assert_eq!(written, 12, "the writer no longer writes every event");
         // **And it is installed, rather than being a function nothing reaches.** It was called
         // from inside `DeviceExecutor`; since ADR-0034 Stage 3 S8 there is no executor in this
         // file, and the adapter — a library type that prints nothing — is handed this function as
@@ -18026,6 +18084,12 @@ mod stage3_s4_tests {
             ExecutorEvent::PoolShort {
                 slot: 1,
                 positions: 32,
+                wanted_blocks: 2,
+                room_blocks: 1,
+            },
+            ExecutorEvent::TowerRowsWait {
+                slot: 1,
+                rows: 32,
                 wanted_blocks: 2,
                 room_blocks: 1,
             },

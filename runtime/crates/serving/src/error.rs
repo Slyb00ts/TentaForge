@@ -219,6 +219,13 @@ pub enum ServingRefusal {
         ring_blocks: usize,
     },
 
+    /// **A request's pictures need more rows than the vision tower's whole pool holds**: refused by name where no other
+    /// request's pictures hold any of it, so waiting changes nothing. A `400`, as [`Self::KvPoolNeverFits`].
+    PicturesNeverFit {
+        wanted_blocks: usize,
+        pool_blocks: usize,
+    },
+
     /// **The device's memory this request needs is held outside this server** (ADR-0013 amendment of 2026-12-05):
     /// the backend's short reservation named the device's live room (`records-short bytes=<N> need=room`), the
     /// request waited at the head of its model's queue up to the drain's bound with nothing of this server left to
@@ -794,6 +801,14 @@ impl fmt::Display for ServingRefusal {
                  it at most {pool_blocks}; a shorter prompt or a smaller max_tokens lowers only the \
                  request's own blocks and a larger pool holds the rings; this one never will"
             ),
+            Self::PicturesNeverFit {
+                wanted_blocks,
+                pool_blocks,
+            } => write!(
+                formatter,
+                "the pictures of this request need {wanted_blocks} blocks of the vision tower's rows and the tower has \
+                 {pool_blocks}; fewer or smaller pictures fit, these never will"
+            ),
             Self::ConfigurationValueMissing { key } => write!(
                 formatter,
                 "no level of the hierarchy declares `{key}`, and a key nobody declared has no value"
@@ -1352,6 +1367,7 @@ impl ServingRefusal {
             // A request larger than the whole pool is changed and it works, and waiting does
             // nothing — the one pool refusal that is the request's, not the moment's.
             | Self::KvPoolNeverFits { .. }
+            | Self::PicturesNeverFit { .. }
             | Self::UnknownServiceClass { .. }
             | Self::TextModelRequired
             | Self::GraphModelRequired
@@ -1479,7 +1495,8 @@ impl ServingRefusal {
             | Self::SeatPoolExhausted { .. }
             | Self::KvPoolDrainBound { .. }
             | Self::KvPoolRoomHeldOutside { .. }
-            | Self::KvPoolNeverFits { .. } => Some(self.to_string()),
+            | Self::KvPoolNeverFits { .. }
+            | Self::PicturesNeverFit { .. } => Some(self.to_string()),
             // the backend's own record stays in the log: the client is told the fact and what to do
             Self::StepCutForRoom { .. }
             | Self::Flow(StepCommitRefusal::ExecutorCutForRoom { .. }) => Some(
