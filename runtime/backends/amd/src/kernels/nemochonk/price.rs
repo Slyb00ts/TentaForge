@@ -245,6 +245,10 @@ pub(super) fn matrices() -> io::Result<Vec<(String, usize, usize)>> {
 pub(super) const TAPS: MatrixShape = ("ssm_conv1d", MIXED_WORDS, NANO_TAPS);
 pub(super) const GAIN: MatrixShape = ("ssm_norm", 1, DELTA_WORDS);
 
+/// The projection of a recurrent layer's decays, and the product behind its heads.
+pub(super) const DECAY: MatrixShape = ("ssm_alpha", DECAYS, STREAM_WORDS);
+pub(super) const OUTPUT: MatrixShape = RECURRENT_MATRICES[5];
+
 /// Whole stored rows of a tensor of the first card that a card keeps a copy of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Piece {
@@ -256,8 +260,9 @@ pub(super) struct Piece {
 
 /// The copies of the card `rank`, which steps `heads` of every recurrent layer, in the order they lie there. The
 /// first card reads its matrices in its arena, and packs the taps where it has some of the heads. Another card has
-/// the shared pairs too, and all that its heads read.
-pub(super) fn pieces(rank: usize, heads: &Range<usize>) -> io::Result<Vec<Piece>> {
+/// the shared pairs too, and all that its heads read. Where it has `rows` of the blocks on the matrix units, it has every
+/// matrix of the layers but the other card's experts and heads.
+pub(super) fn pieces(rank: usize, heads: &Range<usize>, rows: bool) -> io::Result<Vec<Piece>> {
     let whole = |(_, rows, _): MatrixShape| std::iter::once(0..rows).collect::<Vec<_>>();
     let mut all = Vec::new();
     for layer in 0..NANO.layers {
@@ -275,6 +280,21 @@ pub(super) fn pieces(rank: usize, heads: &Range<usize>) -> io::Result<Vec<Piece>
                 keep(shape, whole(shape));
             }
         }
+        if rank > 0 && rows {
+            let forward: &[MatrixShape] = match forward {
+                0 => &[],
+                1 => &DENSE_PAIR,
+                _ => &ROUTED_MATRICES,
+            };
+            let attention: &[MatrixShape] = if sparse {
+                &SPARSE_MATRICES
+            } else {
+                &[DECAY, OUTPUT]
+            };
+            for &shape in forward.iter().chain(attention) {
+                keep(shape, whole(shape));
+            }
+        }
         if sparse || heads.is_empty() {
             continue;
         }
@@ -284,6 +304,14 @@ pub(super) fn pieces(rank: usize, heads: &Range<usize>) -> io::Result<Vec<Piece>
         if rank > 0 {
             for (shape, (bands, width)) in RECURRENT_MATRICES.into_iter().zip(HEAD_BANDS) {
                 keep(shape, head_runs(bands, width, heads));
+            }
+            if rows {
+                // The strengths of the other card's heads.
+                let (bands, width) = HEAD_BANDS[3];
+                keep(
+                    RECURRENT_MATRICES[3],
+                    head_runs(bands, width, &(0..heads.start)),
+                );
             }
             keep(GAIN, whole(GAIN));
         }
@@ -406,7 +434,7 @@ pub(super) const READOUT: MatrixShape = ("output.weight", NANO.vocabulary, STREA
 impl CardPrice {
     /// The [`pieces`] of the card `rank`, and its rows of the readout behind them.
     pub(super) fn pieces(&self, rank: usize) -> io::Result<Vec<Piece>> {
-        let mut all = pieces(rank, &self.heads)?;
+        let mut all = pieces(rank, &self.heads, self.units > 0)?;
         if !self.readout.is_empty() {
             let (name, rows, columns) = READOUT;
             all.push(Piece {
@@ -517,13 +545,16 @@ impl Price {
         both.ok_or_else(|| refused("the matrix units off a pair of cards that both step heads"))
     }
 
-    /// The price with the planes of the blocks on the matrix units.
-    pub(super) fn with_units(mut self) -> io::Result<Self> {
+    /// The price with the planes of the blocks on the matrix units, and the copies the second card multiplies its rows by.
+    pub(super) fn with_units(mut self, directory: &Directory) -> io::Result<Self> {
         let heads = self.paired()?;
         let (cards, host) = unit_bytes(heads.each_ref(), self.positions);
         for (card, units) in self.cards.iter_mut().zip(cards) {
             card.units = units.kept;
             card.scratch = card.scratch.max(units.scratch);
+        }
+        for (rank, card) in self.cards.iter_mut().enumerate() {
+            card.copies = copied(directory, &card.pieces(rank)?)?;
         }
         self.host += host + UNIT_SCRIPT_BYTES;
         Ok(self)
@@ -566,7 +597,7 @@ impl Price {
         {
             let mut price = Self::of(directory, arena, seat, PAIR_CARDS)?;
             if seat.units {
-                price = price.with_units()?;
+                price = price.with_units(directory)?;
             }
             if seat.coded {
                 price = price.with_codes()?;
@@ -670,12 +701,7 @@ impl Price {
                 .get(rank)
                 .map_or(0, |layout| RecordShape::of(layout).bytes as u64);
             let extent = SeatRoomShape::extent_bytes(CacheBlock::of(rank, arena.len()));
-            let mut copies = 0;
-            for piece in pieces(rank, &heads)? {
-                let (rows, columns) = piece.shape;
-                let stored = directory.shaped(&piece.name, rows, columns)?;
-                copies = copy_end(copies, stored, piece.rows.len())?;
-            }
+            let copies = copied(directory, &pieces(rank, &heads, false)?)?;
             cards.push(CardPrice {
                 scratch: steps[rank].scratch.max(LedPlaces::over(0, &heads).bytes),
                 heads,
@@ -849,6 +875,15 @@ impl NemochonkQuote {
     pub(crate) fn host(&self) -> u64 {
         self.price.host
     }
+}
+
+/// The bytes of a card's copies of `pieces`, in their order.
+fn copied(directory: &Directory, pieces: &[Piece]) -> io::Result<u64> {
+    pieces.iter().try_fold(0, |end, piece| {
+        let (rows, columns) = piece.shape;
+        let stored = directory.shaped(&piece.name, rows, columns)?;
+        copy_end(end, stored, piece.rows.len())
+    })
 }
 
 /// Where `rows` copied rows of a tensor end in their card's copies, once `from` bytes of them are taken. A copy

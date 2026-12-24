@@ -95,7 +95,7 @@ fn prompts_do_not_see_each_other(file: &str) {
             left.remove(0)
         });
         let alone = alone.collect::<Vec<_>>();
-        for left in [None, Some(Duration::ZERO), Some(Duration::from_millis(60))] {
+        for left in [None, Some(Duration::ZERO), Some(Duration::from_millis(20))] {
             let (beside, stops) = called(&mut target, &parts, left);
             eprintln!("prompts: {pack:?} in {left:?}: {stops} stops");
             assert_eq!(stops > 0, left.is_some(), "{pack:?} in {left:?}");

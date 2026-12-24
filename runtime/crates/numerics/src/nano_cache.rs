@@ -8,7 +8,7 @@
 //! happens on private arrays so a rejected component never exposes a prefix.
 //! These are the logical bytes before any device allocation padding.
 
-use crate::nvfp4::{e4m3_byte, e4m3_value, shift_to_even};
+use crate::nvfp4::{e4m3_value, shift_to_even};
 
 fn narrow(value: f32) -> Option<u16> {
     let magnitude = value.abs().to_bits();
@@ -43,14 +43,34 @@ fn widen(half: u16) -> Option<f32> {
     })
 }
 
+/// [`e4m3_byte`](crate::nvfp4::e4m3_byte) of a finite value's magnitude, with its sign: no branch, so a loop of it runs on
+/// several values at once.
+#[inline(always)]
+fn finite_byte(value: f32) -> u8 {
+    /// The least normal, and the number whose last binary place is the step below it, `2^-9`.
+    const NORMAL: f32 = 1. / 64.;
+    const STEPS: f32 = 16_384.;
+    let magnitude = value.abs().min(448.);
+    let bits = magnitude.to_bits();
+    // To the nearest of the values with three bits behind the point, a tie to the even one.
+    let normal = (bits + 0x7_ffff + ((bits >> 20) & 1)) >> 20;
+    let steps = (magnitude + STEPS).to_bits() - STEPS.to_bits();
+    let code = if magnitude < NORMAL {
+        steps
+    } else {
+        normal.wrapping_sub(120 << 3)
+    };
+    code as u8 | ((value.to_bits() >> 24) & 0x80) as u8
+}
+
 fn pack(values: &[f32], bytes: &mut [u8]) -> Option<()> {
     for (&value, byte) in values.iter().zip(bytes) {
-        if !value.is_finite() {
-            return None;
-        }
-        *byte = e4m3_byte(value.abs()) | u8::from(value.is_sign_negative()) << 7;
+        *byte = finite_byte(value);
     }
-    Some(())
+    let finite = values
+        .iter()
+        .fold(true, |all, value| all & value.is_finite());
+    finite.then_some(())
 }
 
 fn unpack(bytes: &[u8], values: &mut [f32]) -> Option<()> {
@@ -132,6 +152,31 @@ mod tests {
                 assert_eq!(narrow(-x), (expected < 0x7c00).then_some(expected | 0x8000));
             }
         }
+    }
+
+    /// The codes of a row are the shared definition's at every rounding boundary of E4M3 and its neighbours, and over a walk
+    /// through all exponents.
+    #[test]
+    fn a_rows_bytes_are_the_definitions() {
+        let check = |value: f32| {
+            for value in [value, -value] {
+                let sign = u8::from(value.is_sign_negative()) << 7;
+                let byte = crate::nvfp4::e4m3_byte(value.abs()) | sign;
+                assert_eq!(finite_byte(value), byte, "{value:e}");
+            }
+        };
+        for code in 0..0x7e {
+            let (low, high) = (e4m3_value(code), e4m3_value(code + 1));
+            let middle = (low + high) / 2.;
+            for value in [low, middle, high] {
+                for near in [value.next_down().max(0.), value, value.next_up()] {
+                    check(near);
+                }
+            }
+        }
+        (0..f32::INFINITY.to_bits())
+            .step_by(4_099)
+            .for_each(|bits| check(f32::from_bits(bits)));
     }
 
     #[test]

@@ -710,8 +710,10 @@ impl SeatRoom {
             let next = end.min((position / GRID_BLOCK_POSITIONS + 1) * GRID_BLOCK_POSITIONS);
             let run = &codes[position - first..next - first];
             let part = |columns: Range<usize>| {
-                let rows = run.iter().flat_map(|row| &row[columns.clone()]);
-                rows.copied().collect::<Vec<_>>()
+                let mut part = Vec::with_capacity(run.len() * columns.len());
+                run.iter()
+                    .for_each(|row| part.extend_from_slice(&row[columns.clone()]));
+                part
             };
             let own = &mut held[block_slice(position / GRID_BLOCK_POSITIONS, cards)];
             let place = slice_compact_row(within, cards) * CODES;

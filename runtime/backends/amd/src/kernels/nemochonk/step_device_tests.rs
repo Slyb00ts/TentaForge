@@ -14,7 +14,7 @@ use super::plan::{
 };
 use super::plan_tests::Noise;
 use super::rows::{
-    Change, ExpertReduction, POWERS, Read, ReadTiles, VISIT_WORDS, Visit, stream_bytes,
+    Change, POWERS, Read, ReadTiles, StepReduction, VISIT_WORDS, Visit, stream_bytes,
 };
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::step::{
@@ -774,7 +774,7 @@ fn a_reduction_of_a_step_has_the_bits_of_the_host() {
             [&picks, &weights, &gain].map(|row| row_on_card(&runner, row));
         let output = row_on_card(&runner, &vec![f32::NAN; count * LATENT_WORDS + 4]);
         let fault = on_card(&runner, &[0; 4 * (MOST_STEP_ROWS + 1)]);
-        let reduction = ExpertReduction {
+        let reduction = StepReduction {
             picks: picks_at.va(),
             places: named.va(),
             weights: weights_at.va(),
@@ -786,7 +786,7 @@ fn a_reduction_of_a_step_has_the_bits_of_the_host() {
         let tile_bytes = count.div_ceil(TILE_ROWS) * CodeWidth::Int16.tile_bytes(LATENT_WORDS);
         let tiles = on_card(&runner, &vec![0; tile_bytes]);
         runner
-            .submit(&[reduction.stepped(tiles.va()).unwrap()])
+            .submit(&[reduction.packet(tiles.va()).unwrap()])
             .unwrap();
         let rows = floats(&read(&mut runner, &output, count * LATENT_WORDS * 4));
         let tiles = read(&mut runner, &tiles, tile_bytes);

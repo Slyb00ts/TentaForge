@@ -4,8 +4,8 @@
 // Example: units.begin(&mut cards, &team, bound, &seats, &runs, (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, &mut seats, left)? {} let hidden = units.ended()?;
 // =============================================================================
 
-//! The host submits a card's block once and then follows the first card through the layers: it reads what
-//! [`BlockEvent::Landed`] says is there, writes what the cards wait for, and lowers their signal. The rows of a block are
+//! The host submits a card's block once and then follows the cards through the layers: it reads what each says is there by
+//! [`BlockEvent::Landed`], writes what the cards wait for, and lowers their signal. The rows of a block are
 //! shared out over the threads of the prompt call.
 //!
 //! **A block may stop** behind any layer and go on in a later call. Its planes are its own, so the cards may step other
@@ -16,12 +16,12 @@
 //! after any broken pass.
 
 use super::block::{
-    BLOCK_RUNS, Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, FirstPlanes, HostPlanes,
-    POSITION_WORDS, PromptPlanes, RoutedTable, UNIT_ROWS, WIDE_ROWS,
+    BLOCK_RUNS, Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, HostPlanes, OwnPlanes,
+    POSITION_WORDS, PromptPlanes, RoutedTable, RowMatrices, UNIT_ROWS, WIDE_ROWS, shares,
 };
 use super::host::{self, Team};
 use super::matrix::CodeWidth;
-use super::plan::{DECAYS, HeadPlanes, ProductMatrix};
+use super::plan::{DECAYS, HeadPlanes};
 use super::rows::POWERS;
 use super::script::{Joint, Room, Script, Signals, submitted};
 use super::seats::SeatRoom;
@@ -56,7 +56,7 @@ pub(super) struct UnitRoom {
     signals: Signals,
     host: Joint,
     planes: [PromptPlanes; PAIR_CARDS],
-    first: FirstPlanes,
+    own: [OwnPlanes; PAIR_CARDS],
     choice: Option<ChoicePlanes>,
     heads: [Range<usize>; PAIR_CARDS],
 }
@@ -87,10 +87,9 @@ impl UnitRoom {
         let (near, far) = (at(0), at(1));
         let mut room = Self {
             signals: Signals::open(contexts[0], peer, EVENTS)?,
-            // The second card names the scores there that are no number.
             host: Joint::of(runners[0].allocate(HostPlanes::of().1)?, peer)?,
-            planes: [near.own, far.own],
-            first: near.first,
+            planes: [near.all, far.all],
+            own: [near.own, far.own],
             choice: far.choice,
             heads,
             cards,
@@ -152,29 +151,51 @@ impl Walk {
     }
 }
 
-/// How long each layer took last, by the rows of its block.
-struct Clock([[Duration; NANO.layers]; Self::CLASSES]);
+/// How long each layer took last, by the rows of its block, and how long a part took to the middle of its first layer.
+#[derive(Default)]
+struct Clock([ClassTimes; Clock::CLASSES]);
+
+/// The times of a class of blocks. Zero is one that is not known.
+struct ClassTimes {
+    lead: Duration,
+    layers: [Duration; NANO.layers],
+}
+
+impl Default for ClassTimes {
+    fn default() -> Self {
+        Self {
+            lead: Duration::ZERO,
+            layers: [Duration::ZERO; NANO.layers],
+        }
+    }
+}
 
 impl Clock {
     const CLASSES: usize = 8;
     /// What a layer takes that has not run yet: more than any does.
     const UNKNOWN: Duration = Duration::from_millis(15);
+    /// What the host does behind a call before the next round, which the call leaves free.
+    const SPARE: Duration = Duration::from_millis(2);
     /// The rows of a class are close enough to each other for one figure.
     const fn class(rows: usize) -> usize {
         (rows * Self::CLASSES).div_ceil(UNIT_ROWS) - 1
     }
     /// The layers from `layer` on that a block of `rows` runs in the time that is left, one at the least.
     fn reach(&self, rows: usize, layer: usize, left: Option<Duration>) -> usize {
-        let Some(mut left) = left else {
+        let Some(left) = left else {
             return NANO.layers;
         };
-        let class = Self::class(rows);
+        // Fewer rows take no longer, so an unknown class has the figure of the next one that is known.
+        let known = |time: fn(&ClassTimes, usize) -> Duration, at: usize| {
+            let mut classes = self.0[Self::class(rows)..].iter();
+            classes.find_map(|class| Some(time(class, at)).filter(|took| !took.is_zero()))
+        };
+        let lead = known(|class, _| class.lead, 0).unwrap_or_default();
+        let mut left = left.saturating_sub(lead + Self::SPARE);
         let mut end = layer;
         while end < NANO.layers {
-            // Fewer rows take no longer, so an unknown class has the figure of the next one that is known.
-            let known = self.0[class..].iter().map(|layers| layers[end]);
-            let took = known.into_iter().find(|took| !took.is_zero());
-            left = match left.checked_sub(took.unwrap_or(Self::UNKNOWN)) {
+            let took = known(|class, layer| class.layers[layer], end).unwrap_or(Self::UNKNOWN);
+            left = match left.checked_sub(took) {
                 Some(left) => left,
                 None => break,
             };
@@ -182,11 +203,21 @@ impl Clock {
         }
         end.max(layer + 1)
     }
-    /// Notes when each of the layers from `first` on came to its middle, and when the last one ended.
-    fn note(&mut self, rows: usize, first: usize, middles: &[Instant], ended: Instant) {
+    /// Notes when a part began, when each of its layers from `first` on came to its middle, and when the last one ended.
+    fn note(
+        &mut self,
+        rows: usize,
+        first: usize,
+        [began, ended]: [Instant; 2],
+        middles: &[Instant],
+    ) {
+        let class = &mut self.0[Self::class(rows)];
+        if let Some(middle) = middles.first() {
+            class.lead = middle.duration_since(began);
+        }
         let ends = middles.iter().skip(1).chain([&ended]);
         for (layer, (from, to)) in middles.iter().zip(ends).enumerate() {
-            self.0[Self::class(rows)][first + layer] = to.duration_since(*from);
+            class.layers[first + layer] = to.duration_since(*from);
         }
     }
 }
@@ -194,8 +225,8 @@ impl Clock {
 /// The blocks of a pair, ready to run.
 pub(super) struct Units {
     room: UnitRoom,
-    /// The projection of the decays of each recurrent layer.
-    decays: Vec<Option<ProductMatrix>>,
+    /// What each card multiplies its own rows by.
+    matrices: [Vec<RowMatrices>; PAIR_CARDS],
     /// The scripts of the last block, and the table of its experts.
     scripts: Option<(BlockKind, [Script; PAIR_CARDS])>,
     table: RoutedTable,
@@ -212,16 +243,16 @@ pub(super) type BoundLayers<'a> = (&'a [TargetLayer], &'a CardTables);
 impl Units {
     pub(super) fn of(
         room: UnitRoom,
-        decays: Vec<Option<ProductMatrix>>,
+        matrices: [Vec<RowMatrices>; PAIR_CARDS],
         bound: BoundLayers<'_>,
     ) -> io::Result<Self> {
         let mut units = Self {
             room,
-            decays,
+            matrices,
             scripts: None,
             table: RoutedTable::idle(UNIT_ROWS, CodeWidth::Int8),
             walk: None,
-            clock: Clock([[Duration::ZERO; NANO.layers]; Clock::CLASSES]),
+            clock: Clock::default(),
             #[cfg(test)]
             wide_dots: false,
         };
@@ -254,12 +285,11 @@ impl Units {
         self.scripts = None;
         let bench = Bench {
             layers: bound.0,
-            decays: &self.decays,
+            matrices: &self.matrices,
             tables: bound.1,
             cards: self.room.planes,
-            first: self.room.first,
+            own: self.room.own,
             choice: self.room.choice.filter(|_| chooses),
-            heads: self.room.heads[0].clone(),
             host: (HostPlanes::of().0, self.room.host.buffer.va()),
             signals: self.room.signals.va(),
             runs,
@@ -296,10 +326,19 @@ impl Units {
         Ok(())
     }
 
-    fn landed(&self, layer: usize) -> io::Result<()> {
-        let slot = BlockEvent::Landed.slot(layer);
-        let what = || format!("layer {layer} of a block");
-        self.room.signals.await_lowered(slot, what)
+    /// Waits until each card that has rows of the block has told the host so of a layer.
+    fn told(
+        &self,
+        layer: usize,
+        event: fn(usize) -> BlockEvent,
+        shares: &[Range<usize>; PAIR_CARDS],
+    ) -> io::Result<()> {
+        for rank in (0..PAIR_CARDS).filter(|&rank| !shares[rank].is_empty()) {
+            let slot = event(rank).slot(layer);
+            let what = || format!("layer {layer} of a block");
+            self.room.signals.await_lowered(slot, rank, what)?;
+        }
+        Ok(())
     }
 
     /// Puts a block in place, one row of `embeddings` for each of its positions, which wait in the scratch: nothing but
@@ -343,7 +382,7 @@ impl Units {
         let seen = { walk.places() }
             .map(|(_, place)| place + 1)
             .collect::<Vec<_>>();
-        self.ready(cards, team, &seen, kind.chooses, embeddings)?;
+        self.ready(cards, team, &seen, &kind, embeddings)?;
         let (_, scripts) =
             { self.scripts.as_mut() }.ok_or_else(|| refused("a block without its scripts"))?;
         scripts
@@ -367,6 +406,7 @@ impl Units {
         seats: &mut SeatRoom,
         left: Option<Duration>,
     ) -> io::Result<bool> {
+        let began = Instant::now();
         let walk = self.walk.take();
         let mut walk = walk.ok_or_else(|| refused("no block is under way"))?;
         let scripts = self.scripts.take();
@@ -392,12 +432,12 @@ impl Units {
                 team,
                 part,
                 (&mut *cards, &mut *seats),
-                &mut walk,
+                (&mut walk, kind.width),
                 &mut middles,
             );
             match &outcome {
                 Ok(()) => {}
-                // The first card stands still, so nobody else lowers what it owes the second one.
+                // A card stands still, so nobody else lowers what it owes the other one.
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                     self.lower_all(&BlockEvent::ALL)?;
                 }
@@ -407,7 +447,6 @@ impl Units {
             // At most the first card runs, alone.
             self.lower_all(&BlockEvent::ALL)?;
         }
-        // The second card ends first: the first one waits for it.
         for (rank, ticket) in tickets.iter().enumerate().rev() {
             let waited = cards[rank].finish_plan(ticket, parts[rank].plan, None);
             if waited.is_err() {
@@ -417,7 +456,8 @@ impl Units {
         }
         self.scripts = Some((kind, scripts));
         outcome?;
-        self.clock.note(rows, part.start, &middles, Instant::now());
+        let took = [began, Instant::now()];
+        self.clock.note(rows, part.start, took, &middles);
         walk.layer = part.end;
         self.walk = Some(walk);
         Ok(part.end == layers.len())
@@ -457,7 +497,7 @@ impl Units {
         cards: &mut [PairCard],
         team: &Team,
         seen: &[usize],
-        chooses: bool,
+        kind: &BlockKind,
         embeddings: &[f32],
     ) -> io::Result<()> {
         let rows = seen.len();
@@ -465,7 +505,7 @@ impl Units {
             let counts = seen.iter().map(|&visible| count(visible) as u32);
             counts.flat_map(u32::to_le_bytes).collect::<Vec<_>>()
         };
-        if let Some(choice) = self.room.choice.filter(|_| chooses) {
+        if let Some(choice) = self.room.choice.filter(|_| kind.chooses) {
             self.room
                 .write(1, choice.visible, &counted(&|visible| visible))?;
         } else {
@@ -476,12 +516,19 @@ impl Units {
             }
         }
         let chunk = SENT_ROWS * STREAM_WORDS;
-        let card = cards.first_mut();
-        let card = card.ok_or_else(|| refused("a block on no card"))?;
-        let parts = card.scratch_parts(self.room.first.update, embeddings.len(), chunk)?;
-        let parts = parts.into_iter().zip(embeddings.chunks(chunk));
-        hand_out(team, parts, |_, (mut part, rows)| part.write(0, rows).ok())
-            .ok_or_else(|| refused("a block's embeddings did not reach their card"))?;
+        let mut parts = Vec::with_capacity(rows.div_ceil(SENT_ROWS) + 1);
+        let shares = shares(rows, kind.width);
+        for ((card, own), rows) in cards.iter_mut().zip(&self.room.own).zip(shares) {
+            let words = &embeddings[rows.start * STREAM_WORDS..rows.end * STREAM_WORDS];
+            if !words.is_empty() {
+                let places = card.scratch_parts(own.update, words.len(), chunk)?;
+                parts.extend(places.into_iter().zip(words.chunks(chunk)));
+            }
+        }
+        hand_out(team, parts.into_iter(), |_, (mut part, rows)| {
+            part.write(0, rows).ok()
+        })
+        .ok_or_else(|| refused("a block's embeddings did not reach their card"))?;
         let fault = HostPlanes::of().0.fault;
         self.room.host.buffer.write(fault, &vec![0; rows * 4])?;
         self.room.signals.raise()
@@ -493,18 +540,19 @@ impl Units {
         team: &Team,
         (layers, first): (&[TargetLayer], usize),
         (cards, seats): (&mut [PairCard], &mut SeatRoom),
-        walk: &mut Walk,
+        (walk, width): (&mut Walk, CodeWidth),
         middles: &mut Vec<Instant>,
     ) -> io::Result<()> {
         let planes = HostPlanes::of().0;
         let rows = walk.rows();
+        let shares = shares(rows, width);
         for (id, layer) in (first..).zip(layers) {
-            self.landed(id)?;
+            self.told(id, BlockEvent::Landed, &shares)?;
             middles.push(Instant::now());
             match &layer.attention {
                 TokenMixer::Recurrent(layer) => {
                     #[cfg(test)]
-                    let read = self.wide_dots.then(|| self.normed(rows)).transpose()?;
+                    let read = self.wide_dots.then(|| self.normed(&shares)).transpose()?;
                     let dots = self
                         .room
                         .host
@@ -523,7 +571,7 @@ impl Units {
                         .ok_or_else(|| refused("a row without its exponents"))?;
                     for (rank, card) in cards.iter_mut().enumerate() {
                         let heads = self.room.heads[rank].clone();
-                        let rates = HeadPlanes::over(&heads, UNIT_ROWS).rates;
+                        let rates = HeadPlanes::stepped(&heads, UNIT_ROWS).rates;
                         // The strengths behind a row's exponents are the card's to write, later.
                         let mut words = vec![0.; rows * rates.stride];
                         let rows = words.chunks_exact_mut(rates.stride);
@@ -565,6 +613,7 @@ impl Units {
             }
             self.lower(id, BlockEvent::Stored)?;
             if let Forward::Routed(layer) = &layer.forward {
+                self.told(id, BlockEvent::Scored, &shares)?;
                 let scores = self
                     .room
                     .host
@@ -606,8 +655,40 @@ impl Units {
 #[cfg(test)]
 impl Units {
     /// The normalized rows the recurrent layer reads that stands now.
-    fn normed(&self, rows: usize) -> io::Result<Vec<f32>> {
-        let at = self.room.cards[0].offset(self.room.first.read)?;
-        self.room.cards[0].buffer.read_f32(at, rows * STREAM_WORDS)
+    fn normed(&self, shares: &[Range<usize>; PAIR_CARDS]) -> io::Result<Vec<f32>> {
+        let mut all = Vec::new();
+        for ((card, own), rows) in self.room.cards.iter().zip(&self.room.own).zip(shares) {
+            let at = card.offset(own.read)?;
+            all.extend(card.buffer.read_f32(at, rows.len() * STREAM_WORDS)?);
+        }
+        Ok(all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A part ends behind the last layer that fits beside what comes before its first middle, and one layer runs at least.
+    #[test]
+    fn a_part_ends_where_its_time_does() {
+        let ms = Duration::from_millis;
+        let mut clock = Clock::default();
+        assert_eq!(clock.reach(UNIT_ROWS, 0, None), NANO.layers);
+        assert_eq!(clock.reach(UNIT_ROWS, 0, Some(ms(47))), 3);
+        // Every layer of 2,048 rows takes 5 ms, and the first of a part has its middle after 3.
+        let began = Instant::now();
+        let middles = (0..NANO.layers as u64).map(|layer| began + ms(3 + 5 * layer));
+        let middles = middles.collect::<Vec<_>>();
+        let ended = began + ms(3 + 5 * NANO.layers as u64);
+        clock.note(UNIT_ROWS, 0, [began, ended], &middles);
+        assert_eq!(clock.reach(UNIT_ROWS, 0, Some(ms(100))), 19);
+        assert_eq!(clock.reach(UNIT_ROWS, 0, Some(ms(99))), 18);
+        assert_eq!(clock.reach(UNIT_ROWS, 7, Some(ms(0))), 8);
+        assert_eq!(clock.reach(UNIT_ROWS, 38, Some(ms(100))), NANO.layers);
+        // Fewer rows have the figures of the next class that is known, until they have their own.
+        assert_eq!(clock.reach(1, 0, Some(ms(100))), 19);
+        clock.note(1, 4, [began, began + ms(2)], &[began + ms(1)]);
+        assert_eq!(clock.reach(1, 4, Some(ms(9))), 6);
     }
 }

@@ -4,7 +4,7 @@
 // Example: let rows = loop { if let Some(rows) = target.prompt(&[SeatPrompt { seat, tokens, last }], left)? { break rows } };
 // =============================================================================
 
-//! **One call** takes the next tokens of several seats. On the matrix units they share blocks of up to 1,024 rows and [`BLOCK_RUNS`]
+//! **One call** takes the next tokens of several seats. On the matrix units they share blocks of up to 2,048 rows and [`BLOCK_RUNS`]
 //! seats. A lone prompt is cut at the block's multiples, so that a long one runs in whole blocks. No row's bits
 //! follow from what it shares a block with.
 //!

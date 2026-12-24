@@ -82,11 +82,12 @@ fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usiz
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_on_the_units_does_not_depend_on_its_cut() {
     let mut target = on_units(UNIT_FILE, SEAT);
+    // The second card has rows of its own from the 33rd one on.
     for length in [39, 1024, 1792] {
         let cuts = [
             (100, &[][..]),
             (UNIT_ROWS, &[17, length - 1]),
-            (UNIT_ROWS, &[length / 2]),
+            (1024, &[length / 2]),
         ];
         cut_alike(&mut target, length, &cuts);
     }
@@ -97,11 +98,16 @@ fn a_block_on_the_units_does_not_depend_on_its_cut() {
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_that_chooses_does_not_depend_on_its_cut() {
     let mut target = on_units(UNIT_FILE, 6000);
-    cut_alike(&mut target, 2049, &[(UNIT_ROWS, &[2048]), (300, &[1])]);
+    cut_alike(&mut target, 2049, &[(1024, &[2048]), (300, &[1])]);
     cut_alike(
         &mut target,
         5003,
-        &[(100, &[]), (UNIT_ROWS, &[2047, 2050, 5002]), (777, &[3000])],
+        &[
+            (100, &[]),
+            (1024, &[]),
+            (UNIT_ROWS, &[2047, 2050, 5002]),
+            (777, &[3000]),
+        ],
     );
 }
 
@@ -134,8 +140,8 @@ fn a_block_of_two_bit_types_does_not_depend_on_its_cut() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_diagnostic_rate_of_the_units() {
-    let mut target = on_units(UNIT_FILE, 8192);
-    for length in [39, 256, 1024, 1792, 8192] {
+    let mut target = on_units(UNIT_FILE, 8192 + 256);
+    for length in [39, 256, 1024, 2048, 8192] {
         let ids = story(length);
         let mut taken = Vec::new();
         for round in 0..9 {
@@ -155,7 +161,7 @@ fn the_diagnostic_rate_of_the_units() {
     }
 }
 
-/// The cards' own time of every stage of a block of 1,024 rows, and of every wait in it (`--diagnostics gpu-stamps` and
+/// The cards' own time of every stage of a block of 2,048 rows, and of every wait in it (`--diagnostics gpu-stamps` and
 /// `gpu-timeline`; a diagnostic, never a gate).
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
@@ -163,7 +169,7 @@ fn the_stages_of_a_block() {
     crate::diagnostics::gpu_stamps();
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
-    let mut target = on_units(UNIT_FILE, SEAT);
+    let mut target = on_units(UNIT_FILE, 8192);
     let ids = story(UNIT_ROWS);
     for round in 0..8 {
         if round == 6 {

@@ -7,9 +7,11 @@
 //! Each program walks a row in the order of the host's own steps (`tenta_schedule::nemochonk`, [`super::host`]) with the
 //! same rounding, so a row has the bits it has there. No row reads another one.
 
+#[cfg(doc)]
+use super::matrix::NO_ROW;
 use super::matrix::low_high;
 use super::sparse::HEADS;
-use super::{LATENT_WORDS, QUERY_WORDS, STREAM_WORDS, refused};
+use super::{LATENT_WORDS, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, Program};
 use std::io;
 
@@ -155,9 +157,65 @@ impl Visit {
     }
 }
 
-/// The reduction of each row's experts to one normalized latent row.
+/// One card's part of the weighted sum of each row's experts.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ExpertReduction {
+    /// Expert rows of 768 words.
+    pub(super) picks: u64,
+    /// Ten row numbers of `picks` for each token row, or [`NO_ROW`] for an expert of the other card, and as many weights, in
+    /// the order they are summed.
+    pub(super) places: u64,
+    pub(super) weights: u64,
+    pub(super) output: u64,
+    pub(super) rows: usize,
+}
+
+impl ExpertReduction {
+    pub(super) fn packet(&self) -> io::Result<Dispatch> {
+        let arguments = vec![
+            (0x00, self.picks),
+            (0x08, self.places),
+            (0x10, self.weights),
+            (0x18, self.output),
+            (0x20, self.rows as u64),
+        ];
+        let groups = self.rows.div_ceil(WAVE_ROWS);
+        packet(Program::NanoRowsCombine, groups, arguments)
+    }
+}
+
+/// The sum of both cards' parts of each row's experts, normalized once.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExpertJoin {
+    pub(super) parts: [u64; PAIR_CARDS],
+    pub(super) output: u64,
+    pub(super) gain: u64,
+    /// A word a row, which one that is no number sets.
+    pub(super) fault: u64,
+    pub(super) rows: usize,
+}
+
+impl ExpertJoin {
+    pub(super) fn packet(&self) -> io::Result<Dispatch> {
+        let arguments = vec![
+            (0x00, self.parts[0]),
+            (0x08, self.parts[1]),
+            (0x10, self.output),
+            (0x18, self.gain),
+            (0x20, self.fault),
+            (0x28, self.rows as u64),
+        ];
+        packet(
+            Program::NanoRowsJoin,
+            self.rows.div_ceil(WAVE_ROWS),
+            arguments,
+        )
+    }
+}
+
+/// The reduction of a step's rows to one normalized latent row each, with many waves a row.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StepReduction {
     /// Expert rows of 768 words.
     pub(super) picks: u64,
     /// Ten row numbers of `picks` for each token row, and as many weights, in the order they are summed.
@@ -170,21 +228,10 @@ pub(super) struct ExpertReduction {
     pub(super) rows: usize,
 }
 
-impl ExpertReduction {
-    pub(super) fn packet(&self) -> io::Result<Dispatch> {
-        let groups = self.rows.div_ceil(WAVE_ROWS);
-        packet(Program::NanoRowsCombine, groups, self.arguments())
-    }
-
-    /// The reduction with many waves a row. It has the bits of [`Self::packet`]. It also leaves the rows as token tiles of 16-bit codes, where their address is not zero.
-    pub(super) fn stepped(&self, tiles: u64) -> io::Result<Dispatch> {
-        let mut arguments = self.arguments();
-        arguments.push((0x38, tiles));
-        packet(Program::NanoStepCombine, self.rows, arguments)
-    }
-
-    fn arguments(&self) -> Vec<(usize, u64)> {
-        vec![
+impl StepReduction {
+    /// The reduction, which also leaves the rows as token tiles of 16-bit codes, where their address is not zero.
+    pub(super) fn packet(&self, tiles: u64) -> io::Result<Dispatch> {
+        let arguments = vec![
             (0x00, self.picks),
             (0x08, self.places),
             (0x10, self.weights),
@@ -192,7 +239,9 @@ impl ExpertReduction {
             (0x20, self.gain),
             (0x28, self.fault),
             (0x30, self.rows as u64),
-        ]
+            (0x38, tiles),
+        ];
+        packet(Program::NanoStepCombine, self.rows, arguments)
     }
 }
 

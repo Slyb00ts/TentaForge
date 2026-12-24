@@ -9,7 +9,7 @@ use super::host::{
     blend, blend_plain, finite_block, route_block,
 };
 use super::matrix::lane_table;
-use super::plan::{DECAYS, Picks, STORAGES, TILE_TOKENS, TileStorage};
+use super::plan::{DECAYS, HEAD_BANDS, Picks, STORAGES, TILE_TOKENS, TileStorage, head_runs};
 use super::plan_tests::{Noise, same};
 use super::price::{
     Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeats, Piece, PlacedTensor,
@@ -791,7 +791,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     }
     // They start at their price, and a byte below it on either card the exact products do.
     let least = Price::of(&release, &arena, &seat(true), 2).unwrap();
-    let least = least.with_units().unwrap();
+    let least = least.with_units(&release).unwrap();
     let least = [0, 1].map(|rank| least.cards[rank].total().unwrap());
     assert!(admitted(&release, true, &least, 2).units());
     for rank in 0..2 {
@@ -947,17 +947,31 @@ fn a_shared_readout_moves_no_other_copy() {
 /// A card copies what its heads read and nothing else, and the taps follow each other in its copies.
 #[test]
 fn a_card_copies_what_its_heads_read() {
-    let count = |rank: usize, heads: Range<usize>| pieces(rank, &heads).unwrap().len();
+    let count = |rank: usize, heads: Range<usize>| pieces(rank, &heads, false).unwrap().len();
     // 28 routed layers have a shared pair. A recurrent one has seven runs of taps, eleven of matrices and a gain.
     assert_eq!((count(0, 0..24), count(0, 0..12)), (0, 32 * 7));
     assert_eq!(
         (count(1, 0..0), count(1, 12..24)),
         (28 * 2, 28 * 2 + 32 * 19)
     );
+    // With rows of its own a card also has the other matrices of each layer and the strengths of the other card's heads.
+    let whole = |rank: usize, heads: Range<usize>| pieces(rank, &heads, true).unwrap().len();
+    assert_eq!(whole(0, 0..12), count(0, 0..12));
+    let strengths = head_runs(HEAD_BANDS[3].0, HEAD_BANDS[3].1, &(0..12)).len();
+    assert_eq!(
+        whole(1, 12..24),
+        count(1, 12..24) + 28 * 3 + 4 * 2 + 8 * 7 + 32 * (2 + strengths)
+    );
     let directory = made_directory();
-    for (rank, heads) in [(0, 0..12), (1, 12..24), (1, 8..16), (5, 20..24)] {
+    for (rank, heads, rows) in [
+        (0, 0..12, false),
+        (1, 12..24, false),
+        (1, 12..24, true),
+        (1, 8..16, false),
+        (5, 20..24, false),
+    ] {
         let (mut end, mut taps) = (0, 0);
-        for piece in pieces(rank, &heads).unwrap() {
+        for piece in pieces(rank, &heads, rows).unwrap() {
             let (rows, columns) = piece.shape;
             let stored = directory.shaped(&piece.name, rows, columns).unwrap();
             assert!(!piece.rows.is_empty() && piece.rows.end <= rows);

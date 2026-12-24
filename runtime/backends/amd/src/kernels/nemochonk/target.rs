@@ -4,7 +4,7 @@
 // Example: let mut target = upload.finish()?; let logits = target.prompt_block(seat, &tokens, true)?;
 // =============================================================================
 
-use super::block::{ExpertBank, UNIT_ROWS};
+use super::block::{ExpertBank, ForwardMatrices, MixerMatrices, RowMatrices, UNIT_ROWS};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
 use super::matrix::{CodeWidth, lane_table};
@@ -13,8 +13,8 @@ use super::plan::{
     ProductPair, RECURRENT_MATRICES, RecurrentHome, Sheet, SparseHome, Stages, TILE_TOKENS,
 };
 use super::price::{
-    CardPrice, DENSE_PAIR, Directory, EXPERT_BANKS, GAIN, MatrixShape, NemochonkQuote,
-    PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, copy_end,
+    CardPrice, DECAY, DENSE_PAIR, Directory, EXPERT_BANKS, GAIN, MatrixShape, NemochonkQuote,
+    OUTPUT, PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, copy_end,
     mapped_bytes, named, residual_vectors,
 };
 use super::prompt::{PromptCall, VocabularyRows};
@@ -779,36 +779,29 @@ impl Binder<'_> {
     fn matrix(&self, name: &str, rows: usize, columns: usize) -> io::Result<ProductMatrix> {
         self.matrix_on(0, name, (rows, columns), 0..rows)
     }
+    /// A layer's whole matrices where the card `rank` reads them.
     fn of_layer<const N: usize>(
         &self,
+        rank: usize,
         id: usize,
         shapes: &[MatrixShape; N],
     ) -> io::Result<[ProductMatrix; N]> {
         let mut all = Vec::with_capacity(N);
         for &(key, rows, columns) in shapes {
-            all.push(self.matrix(&named(id, &format!("{key}.weight")), rows, columns)?);
+            let name = named(id, &format!("{key}.weight"));
+            all.push(self.matrix_on(rank, &name, (rows, columns), 0..rows)?);
         }
         all.try_into()
             .map_err(|_| refused("a layer without a matrix"))
     }
-    fn pair(&self, id: usize, shapes: &[MatrixShape; 2]) -> io::Result<ProductPair> {
-        let [up, down] = self.of_layer(id, shapes)?;
+    fn pair(&self, rank: usize, id: usize, shapes: &[MatrixShape; 2]) -> io::Result<ProductPair> {
+        let [up, down] = self.of_layer(rank, id, shapes)?;
         ProductPair { up, down }.checked()
     }
     /// The first card's shared pair, then every other card's copy of it.
     fn shared(&self, id: usize) -> io::Result<Vec<ProductPair>> {
         (0..self.cards.len())
-            .map(|rank| {
-                let [up, down] = SHARED_PAIR.map(|(key, rows, columns)| {
-                    let name = named(id, &format!("{key}.weight"));
-                    self.matrix_on(rank, &name, (rows, columns), 0..rows)
-                });
-                ProductPair {
-                    up: up?,
-                    down: down?,
-                }
-                .checked()
-            })
+            .map(|rank| self.pair(rank, id, &SHARED_PAIR))
             .collect()
     }
     fn experts(&self, id: usize) -> io::Result<Vec<ProductPair>> {
@@ -911,26 +904,35 @@ impl Binder<'_> {
         let homes = gdp.iter().enumerate();
         let homes = homes.map(|(rank, gdp)| self.home(id, rank, gdp));
         let homes = homes.collect::<io::Result<Vec<_>>>()?;
+        let betas = self.betas(0, id, &homes)?;
+        let [output] = self.of_layer(0, id, &[OUTPUT])?;
+        Ok(RecurrentLayer {
+            homes,
+            betas,
+            output,
+            decays,
+        })
+    }
+    /// The projections of the strengths of each home's heads where the card `rank` reads them.
+    fn betas(
+        &self,
+        rank: usize,
+        id: usize,
+        homes: &[RecurrentHome],
+    ) -> io::Result<Vec<Vec<ProductMatrix>>> {
         let (key, rows, columns) = RECURRENT_MATRICES[3];
         let name = named(id, &format!("{key}.weight"));
         let (bands, width) = HEAD_BANDS[3];
         let betas = homes.iter().map(|home| {
             let runs = plan::head_runs(bands, width, &home.heads).into_iter();
-            let runs = runs.map(|run| self.matrix_on(0, &name, (rows, columns), run));
-            runs.collect::<io::Result<Vec<_>>>()
+            let runs = runs.map(|run| self.matrix_on(rank, &name, (rows, columns), run));
+            runs.collect()
         });
-        let betas = betas.collect::<io::Result<_>>()?;
-        let [.., (key, rows, columns)] = RECURRENT_MATRICES;
-        Ok(RecurrentLayer {
-            homes,
-            betas,
-            output: self.matrix(&named(id, &format!("{key}.weight")), rows, columns)?,
-            decays,
-        })
+        betas.collect()
     }
     fn sparse(&self, id: usize) -> io::Result<SparseLayer> {
         let [query, key, value, index, output, asked, weights] =
-            self.of_layer(id, &SPARSE_MATRICES)?;
+            self.of_layer(0, id, &SPARSE_MATRICES)?;
         let asking = QueryNorm::checked(
             vector(self.vectors, id, "indexer.q_norm.weight", STREAM_WORDS)?.to_vec(),
             vector(self.vectors, id, "indexer.q_norm.bias", STREAM_WORDS)?.to_vec(),
@@ -965,7 +967,7 @@ impl Binder<'_> {
         })
     }
     fn routed(&self, id: usize) -> io::Result<ExpertLayer> {
-        let [router, narrow, widen] = self.of_layer(id, &ROUTED_MATRICES)?;
+        let [router, narrow, widen] = self.of_layer(0, id, &ROUTED_MATRICES)?;
         let experts = self.experts(id)?;
         let pair = (0..self.cards.len()).filter(|_| self.cards.len() == PAIR_CARDS);
         let banks = pair.map(|rank| ExpertBank::of(rank, &experts));
@@ -1008,7 +1010,7 @@ impl Binder<'_> {
             };
             let forward = match forward {
                 0 => Forward::None,
-                1 => Forward::Dense(Box::new(self.pair(id, &DENSE_PAIR)?)),
+                1 => Forward::Dense(Box::new(self.pair(0, id, &DENSE_PAIR)?)),
                 _ => Forward::Routed(Box::new(self.routed(id)?)),
             };
             layers.push(TargetLayer { attention, forward });
@@ -1038,17 +1040,39 @@ impl Binder<'_> {
         layers: &[TargetLayer],
         tables: &CardTables,
     ) -> io::Result<Units> {
-        let decays = layers.iter().enumerate().map(|(id, layer)| {
-            let decays = || {
-                let name = named(id, "ssm_alpha.weight");
-                self.matrix_on(0, &name, (DECAYS, STREAM_WORDS), 0..DECAYS)
+        Units::of(
+            room,
+            [self.rows(0, layers)?, self.rows(1, layers)?],
+            (layers, tables),
+        )
+    }
+    /// What the card `rank` multiplies its own rows of a block by.
+    fn rows(&self, rank: usize, layers: &[TargetLayer]) -> io::Result<Vec<RowMatrices>> {
+        let layers = layers.iter().enumerate().map(|(id, layer)| {
+            let mixer = match &layer.attention {
+                TokenMixer::Recurrent(layer) => {
+                    let [decays, output] = self.of_layer(rank, id, &[DECAY, OUTPUT])?;
+                    MixerMatrices::Recurrent {
+                        decays,
+                        betas: self.betas(rank, id, &layer.homes)?,
+                        output,
+                    }
+                }
+                TokenMixer::Sparse(_) => {
+                    MixerMatrices::Sparse(Box::new(self.of_layer(rank, id, &SPARSE_MATRICES)?))
+                }
             };
-            matches!(layer.attention, TokenMixer::Recurrent(_))
-                .then(decays)
-                .transpose()
+            let forward = match &layer.forward {
+                Forward::None => ForwardMatrices::None,
+                Forward::Dense(_) => ForwardMatrices::Dense(self.pair(rank, id, &DENSE_PAIR)?),
+                Forward::Routed(_) => ForwardMatrices::Routed(
+                    self.of_layer(rank, id, &ROUTED_MATRICES)?,
+                    self.pair(rank, id, &SHARED_PAIR)?,
+                ),
+            };
+            Ok(RowMatrices { mixer, forward })
         });
-        let decays = decays.collect::<io::Result<Vec<_>>>()?;
-        Units::of(room, decays, (layers, tables))
+        layers.collect()
     }
     fn embedding(&self) -> io::Result<EmbeddingRows> {
         let name = "token_embd.weight";

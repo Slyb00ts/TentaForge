@@ -39,7 +39,7 @@ use super::plan::{
 };
 use super::price::index_room;
 use super::rows::{
-    Change, ExpertReduction, ExpertSums, POWERS, Read, ReadTiles, Visit, folded, stream_bytes,
+    Change, ExpertSums, POWERS, Read, ReadTiles, StepReduction, Visit, folded, stream_bytes,
 };
 use super::script::{Room, Script, Shelf, signal_at};
 use super::seats::{CacheBlock, ENTRY_BYTES};
@@ -722,7 +722,7 @@ impl StepBench<'_> {
     fn first_card(&self) -> io::Result<WrittenStep> {
         let mut desk = Desk::at(&self.planes[0], self.slot);
         let near = self.near();
-        let mut visits = self.tables.visits.iter().copied();
+        let mut visits = self.tables.visits.iter().take(1).flatten().copied();
         let mut next = || visits.next().ok_or_else(|| refused("a branch of no visit"));
         let mut order = self.in_order(0)?;
         let (round, rows) = (self.round(0), self.rows());
@@ -1154,7 +1154,7 @@ impl StepBench<'_> {
         let (own, near, rows) = (self.own(0), self.near(), self.rows());
         let choice = self.choice()?;
         if choice.is_some() {
-            let asking = self.tables.layers[id].asking;
+            let asking = self.tables.layers[id].asking[0];
             desk.script
                 .stage([normed(own.row, asking, near.asking, rows)?]);
         }
@@ -1291,7 +1291,7 @@ impl StepBench<'_> {
             shared = self.shared(desk, 0, layer)?;
         }
         let [up, down] = shared;
-        let reduction = ExpertReduction {
+        let reduction = StepReduction {
             picks: near.picks,
             places: if self.kind.coded {
                 near.places
@@ -1300,7 +1300,7 @@ impl StepBench<'_> {
             },
             weights: near.weights,
             output: near.reduced,
-            gain: self.tables.layers[id].gain,
+            gain: self.tables.layers[id].gain[0],
             fault: self.host.fault,
             rows: self.rows(),
         };
@@ -1314,7 +1314,7 @@ impl StepBench<'_> {
             0
         };
         desk.script
-            .stage([reduction.stepped(tiles)?].into_iter().chain(up));
+            .stage([reduction.packet(tiles)?].into_iter().chain(up));
         let to = close(near.wide, STREAM_WORDS);
         let widened = self.product(desk, &[layer.widen], reduced, to)?;
         desk.script.stage(widened.into_iter().chain(down));

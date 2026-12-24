@@ -6,14 +6,17 @@
 
 use super::block::UNIT_ROWS;
 use super::host::{Attended, fold_row};
-use super::matrix::{CodeWidth, TILE_ROWS};
+use super::matrix::{CodeWidth, NO_ROW, TILE_ROWS};
 use super::matrix_device_tests::{assert_tiled, floats, read, runner};
-use super::plan::{HeadPlanes, RecurrentHome};
+use super::plan::{
+    HEAD_WORDS, HeadPlanes, KEY_WORDS, Lines, ProductMatrix, RecurrentHome, Sheet, TileStorage,
+    over_rows,
+};
 use super::plan_tests::Noise;
 use super::price::TAPS;
 use super::rows::{
-    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, ReadTiles, VISIT_WORDS, Visit,
-    folded, stream_bytes,
+    Change, ExpertJoin, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, ReadTiles,
+    VISIT_WORDS, Visit, folded, stream_bytes,
 };
 use super::sparse::HEADS;
 use super::{GATES, LATENT_WORDS, QUERY_WORDS, STREAM_WORDS};
@@ -160,9 +163,11 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
     }
 }
 
+/// Each card sums the experts it has in the order the row lists them, and the join adds the two parts and normalizes them as
+/// the host does. A row may have all of its experts on one card, and a sum that is no number sets the fault of its row alone.
 #[test]
 #[ignore = "runs on a card"]
-fn a_reduction_has_the_bits_of_the_hosts_rows() {
+fn a_reduction_over_two_cards_has_the_bits_of_the_hosts_rows() {
     let mut runner = runner();
     let mut noise = Noise(0x77);
     let rows = 45;
@@ -177,38 +182,74 @@ fn a_reduction_has_the_bits_of_the_hosts_rows() {
     for i in (1..slots).rev() {
         places.swap(i, noise.next() as usize % (i + 1));
     }
-    let named = places
-        .iter()
-        .map(|&place| f32::from_bits(place))
-        .collect::<Vec<_>>();
-    let buffers = [&picks, &named, &weights, &gain].map(|words| on_card(&runner, words));
+    // The first row has all its experts on the first card, the next one on the second, and the others by chance.
+    let owner = (0..slots).map(|slot| match slot / GATES {
+        row @ 0..2 => row,
+        _ => noise.next() as usize % 2,
+    });
+    let owner = owner.collect::<Vec<_>>();
+    let expert = |slot: usize| &picks[places[slot] as usize * LATENT_WORDS..][..LATENT_WORDS];
+    let mut parts = Vec::new();
+    for rank in 0..2 {
+        let named = places.iter().zip(&owner);
+        let named = named
+            .map(|(&place, &owner)| f32::from_bits(if owner == rank { place } else { NO_ROW }));
+        let named = named.collect::<Vec<_>>();
+        let buffers = [&picks, &named, &weights].map(|words| on_card(&runner, words));
+        let output = plane(&runner, rows * LATENT_WORDS * 4);
+        let packet = ExpertReduction {
+            picks: buffers[0].va(),
+            places: buffers[1].va(),
+            weights: buffers[2].va(),
+            output: output.va(),
+            rows,
+        };
+        runner.submit(&[packet.packet().unwrap()]).unwrap();
+        let card = floats(&read(&mut runner, &output, rows * LATENT_WORDS * 4));
+        let mut host = vec![0_f32; rows * LATENT_WORDS];
+        for slot in (0..slots).filter(|&slot| owner[slot] == rank) {
+            let sums = host[slot / GATES * LATENT_WORDS..][..LATENT_WORDS].iter_mut();
+            sums.zip(expert(slot))
+                .for_each(|(sum, value)| *sum += value * weights[slot]);
+        }
+        same(&format!("the part of card {rank}"), &card, &host);
+        parts.push((output, host));
+    }
+    let norm = on_card(&runner, &gain);
     let output = plane(&runner, rows * LATENT_WORDS * 4);
     let mut fault = runner.allocate_device(4096).unwrap();
-    fault.write(0, &[0; 64]).unwrap();
-    let packet = ExpertReduction {
-        picks: buffers[0].va(),
-        places: buffers[1].va(),
-        weights: buffers[2].va(),
+    fault.write(0, &[0; 256]).unwrap();
+    let join = |parts: [u64; 2]| ExpertJoin {
+        parts,
         output: output.va(),
-        gain: buffers[3].va(),
+        gain: norm.va(),
         fault: fault.va(),
         rows,
     };
-    runner.submit(&[packet.packet().unwrap()]).unwrap();
+    let [one, two] = [0, 1].map(|rank| parts[rank].0.va());
+    let packet = join([one, two]).packet().unwrap();
+    runner.submit(&[packet]).unwrap();
     let card = floats(&read(&mut runner, &output, rows * LATENT_WORDS * 4));
+    let ones = [1., 1., 0., 0., 0., 0., 0., 0., 0., 0.];
+    let nothing = [0.; LATENT_WORDS];
     for row in 0..rows {
-        let slots = row * GATES..(row + 1) * GATES;
-        let ordered: [&[f32]; GATES] = std::array::from_fn(|gate| {
-            &picks[places[slots.start + gate] as usize * LATENT_WORDS..][..LATENT_WORDS]
-        });
-        let host = normalized_latent(weights[slots].try_into().unwrap(), &ordered, &gain).unwrap();
-        same(
-            &format!("row {row}"),
-            &card[row * LATENT_WORDS..][..LATENT_WORDS],
-            &host,
-        );
+        let own = row * LATENT_WORDS..(row + 1) * LATENT_WORDS;
+        let [one, two] = [0, 1].map(|rank| &parts[rank].1[own.clone()]);
+        let mut sums = [&nothing[..]; GATES];
+        (sums[0], sums[1]) = (one, two);
+        let host = normalized_latent(&ones, &sums, &gain).unwrap();
+        same(&format!("row {row}"), &card[own], &host);
     }
-    assert_eq!(read(&mut runner, &fault, 4), [0; 4]);
+    assert_eq!(read(&mut runner, &fault, 256), [0; 256]);
+    // a word that is no number in the last row of the second part
+    let mut poisoned = parts[1].1.clone();
+    poisoned[rows * LATENT_WORDS - 1] = f32::INFINITY;
+    let poisoned = on_card(&runner, &poisoned);
+    let packet = join([one, poisoned.va()]).packet().unwrap();
+    runner.submit(&[packet]).unwrap();
+    let ill = (0..64).flat_map(|at| u32::from(at + 1 == rows).to_le_bytes());
+    let faults = read(&mut runner, &fault, 256);
+    assert_eq!(faults, ill.collect::<Vec<_>>());
 }
 
 /// The convolution and its norm in one program leave what the two programs of the other engines leave, and the same past
@@ -352,6 +393,91 @@ fn a_folded_row_has_the_bits_of_the_hosts_fold() {
     }
 }
 
+/// One row of the delta rule for the state of one value, in the order of the lanes: each adds its four products, then five
+/// additions pair the lanes.
+fn lanes_dot(state: &[f32], key: &[f32]) -> f32 {
+    let mut sums: [f32; 32] = std::array::from_fn(|lane| {
+        let (s, k) = (&state[4 * lane..][..4], &key[4 * lane..][..4]);
+        (1..4).fold(s[0] * k[0], |sum, i| s[i].mul_add(k[i], sum))
+    });
+    for distance in [8, 4, 2, 1, 16] {
+        sums = std::array::from_fn(|lane| sums[lane] + sums[lane ^ distance]);
+    }
+    sums[0]
+}
+
+/// The delta rule over the rows of a block: the answers and the state of the seat have the bits of the host's rows. The
+/// decays are ones, whose exponent is exact on the card too.
+#[test]
+#[ignore = "runs on a card"]
+fn a_delta_rule_has_the_bits_of_the_hosts_rows() {
+    let mut runner = runner();
+    let mut noise = Noise(29);
+    for (heads, rows) in [(12, 1), (4, 3), (12, 4), (8, 5), (12, 70), (24, 9)] {
+        let (keys, values) = (heads * KEY_WORDS, heads * HEAD_WORDS);
+        let row_words = 4 * keys + 3 * values;
+        let mixed = noise.row(rows * row_words, 0.2);
+        let rates = (0..rows * 4 * heads).map(|i| {
+            if i % (4 * heads) < heads {
+                0.
+            } else {
+                f32::from((noise.next() % 1000) as i16) / 1000.
+            }
+        });
+        let rates = rates.collect::<Vec<_>>();
+        let mut held = noise.row(values * KEY_WORDS, 0.5);
+        // The state lies behind another part of the record.
+        let front = 64;
+        let mut stored = noise.row(front, 1.);
+        stored.extend(&held);
+        let record = on_card(&runner, &stored);
+        let mut entry = plane(&runner, 64);
+        entry.write(0, &record.va().to_le_bytes()).unwrap();
+        let (mixed_on, rates_on) = (on_card(&runner, &mixed), on_card(&runner, &rates));
+        let out = plane(&runner, rows * values * 4);
+        let packet = Dispatch {
+            program: Program::NanoDelta,
+            barrier: true,
+            workgroups: (values / 16) as u32,
+            arguments: vec![
+                (0, mixed_on.va()),
+                (8, rates_on.va()),
+                (16, entry.va()),
+                (24, out.va()),
+                (32, heads as u64 | ((rows as u64) << 32)),
+                (40, (front * 4) as u64),
+            ],
+        };
+        runner.submit(&[packet]).unwrap();
+        let mut answers = Vec::with_capacity(rows * values);
+        for (mixed, rates) in mixed.chunks(row_words).zip(rates.chunks(4 * heads)) {
+            for (i, state) in held.chunks_mut(KEY_WORDS).enumerate() {
+                let head = i / HEAD_WORDS;
+                let key = |c: usize| &mixed[c * keys + head * KEY_WORDS..][..KEY_WORDS];
+                for c in 0..3 {
+                    let value = mixed[4 * keys + c * values + i];
+                    let error =
+                        rates[(c + 1) * heads + head] * (value - lanes_dot(state, key(c + 1)));
+                    for (s, k) in state.iter_mut().zip(key(c + 1)) {
+                        *s = error.mul_add(*k, *s);
+                    }
+                }
+                answers.push(f32::from_bits(0x3db5_04f3) * lanes_dot(state, key(0)));
+            }
+        }
+        let what = format!("{rows} rows of {heads} heads");
+        let card = floats(&read(&mut runner, &out, rows * values * 4));
+        same(&format!("the answers of {what}"), &card, &answers);
+        let card = floats(&read(&mut runner, &record, (front + held.len()) * 4));
+        same(
+            &format!("the record of {what}"),
+            &card[..front],
+            &stored[..front],
+        );
+        same(&format!("the state of {what}"), &card[front..], &held);
+    }
+}
+
 fn time(runner: &mut DispatchRunner, name: &str, plan: Vec<Dispatch>) {
     let best = (0..8).map(|_| runner.submit(&plan).unwrap()).min();
     println!("{name}: {:.3} ms", best.unwrap().as_secs_f64() * 1e3);
@@ -373,7 +499,7 @@ fn rates_of_the_rows() {
     let planes = [(); 4].map(|()| zeros(&runner, rows * QUERY_WORDS * 4));
     let streams = zeros(&runner, stream_bytes(rows));
     let words = on_card(&runner, &small(&mut noise, STREAM_WORDS));
-    let fault = zeros(&runner, 64);
+    let fault = zeros(&runner, rows * 4);
     let to = |i: usize| Read {
         to: planes[i].va(),
         gain: words.va(),
@@ -407,15 +533,21 @@ fn rates_of_the_rows() {
         places: places.va(),
         weights: picks.va(),
         output: planes[0].va(),
+        rows,
+    };
+    let join = ExpertJoin {
+        parts: [planes[0].va(), planes[1].va()],
+        output: planes[2].va(),
         gain: words.va(),
         fault: fault.va(),
         rows,
     };
-    time(
-        &mut runner,
-        "a reduction",
-        vec![reduction.packet().unwrap()],
-    );
+    for (name, packet) in [
+        ("a card's part of a reduction", reduction.packet()),
+        ("the join of two parts", join.packet()),
+    ] {
+        time(&mut runner, name, vec![packet.unwrap()]);
+    }
     let powers = zeros(&runner, 256);
     let left = [(); 2].map(|()| zeros(&runner, rows * QUERY_WORDS * 4));
     let sums = ExpertSums {
@@ -424,4 +556,42 @@ fn rates_of_the_rows() {
     };
     let fold = folded(sums, Some(sums), (planes[1].va(), 0), powers.va(), rows);
     time(&mut runner, "the fold", vec![fold.unwrap()]);
+    let heads = 12;
+    let record = zeros(&runner, heads * HEAD_WORDS * KEY_WORDS * 4);
+    let mut entry = plane(&runner, 64);
+    entry.write(0, &record.va().to_le_bytes()).unwrap();
+    let mixed = zeros(&runner, rows * heads * 704 * 4);
+    let delta = Dispatch {
+        program: Program::NanoDelta,
+        barrier: true,
+        workgroups: (heads * HEAD_WORDS / 16) as u32,
+        arguments: vec![
+            (0, mixed.va()),
+            (8, planes[1].va()),
+            (16, entry.va()),
+            (24, planes[2].va()),
+            (32, heads as u64 | ((rows as u64) << 32)),
+            (40, 0),
+        ],
+    };
+    time(&mut runner, "the delta rule of twelve heads", vec![delta]);
+    let mut table = plane(&runner, 1 << 16);
+    for (name, count) in [("a router", 512), ("the decays", 24)] {
+        let weights = zeros(&runner, count * STREAM_WORDS * 4);
+        let matrix = ProductMatrix {
+            rank: 0,
+            rows: count,
+            columns: STREAM_WORDS,
+            weights: weights.va(),
+            map: 0,
+            storage: TileStorage::of(0).unwrap(),
+        };
+        let mut sheet = Sheet::at(table.va());
+        let line = |first: u64, stride: usize| Lines { first, stride };
+        let from = line(wide.va(), STREAM_WORDS);
+        let to = line(planes[0].va(), count);
+        let packet = over_rows(&mut sheet, &[matrix], rows, from, to, false).unwrap();
+        table.write(0, &sheet.bytes()).unwrap();
+        time(&mut runner, name, packet.into_iter().collect());
+    }
 }

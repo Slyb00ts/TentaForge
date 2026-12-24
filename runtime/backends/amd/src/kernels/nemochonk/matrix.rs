@@ -25,6 +25,7 @@ use super::plan::{Lines, ProductMatrix, past, tile_magic};
 use super::refused;
 use crate::kernels::program::{Dispatch, NANO_INT8_TABLE_BYTES, Program};
 use std::io;
+use std::ops::Range;
 
 /// Columns of one block.
 const BLOCK_COLUMNS: usize = 32;
@@ -234,15 +235,29 @@ pub(super) fn low_high(low: usize, high: usize) -> io::Result<u64> {
 
 /// The rows as token tiles. The slots behind the last one in its tile hold zeros.
 pub(super) fn quantized(rows: &SourceRows, to: TokenTiles) -> io::Result<Dispatch> {
+    quantized_columns(rows, to, 0..to.columns)
+}
+
+/// The same for rows that are only some of the columns of the tiles.
+pub(super) fn quantized_columns(
+    rows: &SourceRows,
+    to: TokenTiles,
+    columns: Range<usize>,
+) -> io::Result<Dispatch> {
+    const GROUP: usize = BLOCK_COLUMNS * QUANTIZED_BLOCKS;
     let blocks = to.columns / BLOCK_COLUMNS;
     if rows.slots == 0
-        || to.columns == 0
-        || !to.columns.is_multiple_of(BLOCK_COLUMNS * QUANTIZED_BLOCKS)
-        || rows.stride < to.columns
+        || columns.is_empty()
+        || columns.end > to.columns
+        || [to.columns, columns.start, columns.end]
+            .iter()
+            .any(|n| !n.is_multiple_of(GROUP))
+        || rows.stride < columns.len()
     {
         return Err(refused("rows no token tile can hold"));
     }
-    let groups = blocks / QUANTIZED_BLOCKS;
+    let groups = columns.len() / GROUP;
+    let first = to.address + to.width.tile_bytes(columns.start) as u64;
     let workgroups = rows.slots.div_ceil(TILE_ROWS) * groups;
     Ok(Dispatch {
         program: to.width.quantizer(),
@@ -250,7 +265,7 @@ pub(super) fn quantized(rows: &SourceRows, to: TokenTiles) -> io::Result<Dispatc
         workgroups: u32::try_from(workgroups).map_err(super::other)?,
         arguments: vec![
             (0x00, rows.address),
-            (0x08, to.address),
+            (0x08, first),
             (0x10, rows.list.unwrap_or(0)),
             (0x18, low_high(blocks, rows.slots)?),
             (0x20, groups as u64 | (tile_magic(groups) << 32)),

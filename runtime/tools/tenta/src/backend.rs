@@ -2956,9 +2956,9 @@ pub(crate) const fn late_probes(
 /// **The rows a lone prompt's chunk run fills before the hold may stop it**
 /// ([`tenta_serving::concurrent::BackendRules::run_word`]): the Apple GPU's offered wide word (the Stream program runs a
 /// joined run in passes of it, [`apple_wide_pass_word`]); AMD's joined prompt pass for a routed-stream model
-/// ([`AMD_ROUTED_STREAM_RUN_WORD`]); the block of NVIDIA's NemoChonk Nano, which reads each picked expert once whatever its
-/// rows (an 8K prompt on the GB10 in blocks of 2,048 rows 2,608 tokens a second, of 1,024 2,335); zero on every other
-/// backend and model and where no word was offered. A run cut by
+/// ([`AMD_ROUTED_STREAM_RUN_WORD`]); the block of NemoChonk Nano on NVIDIA and AMD, which reads each picked expert once
+/// whatever its rows (an 8K prompt on the GB10 in blocks of 2,048 rows 2,608 tokens a second, of 1,024 2,335); zero on every
+/// other backend and model and where no word was offered. A run cut by
 /// the hold at 2,048 rows ran an 8K prompt of Qwen4-35B-A3B as four passes of 2,048 where the word is 4,096: in runs of
 /// the word it answers its first token 1.384 to 1.397 s against 1.400 to 1.414 s (HTTP, rested, alternated; series 1 of
 /// 2026-12-14, `evidence/TF-P02-140/apple-qwen4-prompt-series1-20261214.md`), each routed expert's tile fuller.
@@ -2977,6 +2977,7 @@ pub(crate) const fn run_word(
             let _ = offered;
             AMD_ROUTED_STREAM_RUN_WORD
         }
+        Backend::Amd if shape.gdp[0] != 0 => tenta_backend_amd::plugin::NANO_BLOCK_ROWS,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia if shape.gdp[0] != 0 => {
             let _ = offered;
@@ -9760,16 +9761,19 @@ mod pass_rules_tests {
         assert_eq!(AMD_ROUTED_STREAM_RUN_WORD, 8 * 256);
     }
 
-    /// **NVIDIA's lone Nano prompt runs in whole blocks** and no other shape there has a word.
+    /// **A lone Nano prompt runs in whole blocks** on AMD and NVIDIA, and a dense shape there has no word.
     ///
-    /// **Mutation caught:** the word stated for the hybrid shape, or left to the hold for Nano.
-    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    /// **Mutation caught:** the word stated for the dense shape, or left to the hold for Nano.
     #[test]
-    fn nvidias_nano_runs_fill_its_block() {
+    fn a_lone_nano_prompt_fills_its_blocks() {
         let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
-        assert_eq!(run_word(Backend::Nvidia, 0, &nano), 2_048);
-        assert_eq!(run_word(Backend::Nvidia, 0, &qwen38_27b()), 0);
-        assert_eq!(run_word(Backend::Amd, 0, &nano), 0);
+        assert_eq!(run_word(Backend::Amd, 0, &nano), 2_048);
+        assert_eq!(run_word(Backend::Amd, 0, &qwen38_27b()), 0);
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            assert_eq!(run_word(Backend::Nvidia, 0, &nano), 2_048);
+            assert_eq!(run_word(Backend::Nvidia, 0, &qwen38_27b()), 0);
+        }
     }
 
     /// **An NVIDIA span by layers runs four wide passes a stage in one chunk run** (2026-12-16): the wavefront's fill and
@@ -9923,7 +9927,7 @@ mod pass_rules_tests {
             let cut = packed_cut(Backend::Amd, &nano, (1_024, offered), 2);
             assert_eq!(cut, Some(AMD_NANO_CUT));
         }
-        assert_eq!(packed_prefill_rows(Backend::Amd, false, &nano, 2), 1_024);
+        assert_eq!(packed_prefill_rows(Backend::Amd, false, &nano, 2), 2_048);
         assert!(a_long_prompt_takes_the_gap(Backend::Amd, &nano, 0));
         assert!(!a_long_prompt_takes_the_gap(Backend::Amd, &stream, 1_024));
         // NemoChonk Nano's calls on NVIDIA are cut on one card and on a span, beside a burst's lead too

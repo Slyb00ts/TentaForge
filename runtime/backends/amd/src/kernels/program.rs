@@ -1135,10 +1135,10 @@ pub enum Program {
     /// `NanoProduct` over `IQ3_S` and `IQ3_XXS`, whose grid each wave keeps in local memory.
     NanoGridProduct,
     NanoBookProduct,
-    /// `NanoProduct` for four matrix rows and eight token rows a wave, over a table of tiles. A
-    /// result has the bits `NanoProduct` gives for its row alone.
+    /// `NanoProduct` over `F32` and `BF16` for eight matrix rows and up to sixteen token rows a wave, four waves a group,
+    /// over a table of tiles. A result has the bits `NanoProduct` gives for its row alone.
     NanoProductTiles,
-    /// `NanoProductTiles` for the types the experts are stored in, up to sixteen token rows a wave.
+    /// `NanoProductTiles` for the types the experts are stored in, four matrix rows a wave and one wave a group.
     NanoExpertTiles,
     /// `NanoExpertTiles` over `Q6_K` and `Q8_0`, the types of the large matrices beside the experts.
     NanoWideTiles,
@@ -1197,8 +1197,10 @@ pub enum Program {
     NanoInt16Iq1s,
     /// The update of Nano's three residual streams and one or two normalized reads of them, a lane a row.
     NanoRowsVisit,
-    /// The weighted and normalized sum of a row's ten expert rows.
+    /// The weighted sum of the expert rows of a token that one card has.
     NanoRowsCombine,
+    /// The normalized sum of two cards' parts of a token's experts.
+    NanoRowsJoin,
     /// The causal convolution of a recurrent layer's projected rows, and the unit norm of its queries and keys.
     NanoRowsMix,
     /// One head of an attention row folded over the cards.
@@ -1251,7 +1253,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 413;
+    pub const COUNT: usize = 414;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1648,6 +1650,7 @@ impl Program {
         Self::NanoInt16Iq1s,
         Self::NanoRowsVisit,
         Self::NanoRowsCombine,
+        Self::NanoRowsJoin,
         Self::NanoRowsMix,
         Self::NanoRowsFold,
         Self::NanoStepRoute,
@@ -1889,6 +1892,7 @@ impl Program {
             Self::NanoInt16Iq1s => "emit_nano_int16_iq1s",
             Self::NanoRowsVisit => "emit_nano_rows_visit",
             Self::NanoRowsCombine => "emit_nano_rows_combine",
+            Self::NanoRowsJoin => "emit_nano_rows_join",
             Self::NanoRowsMix => "emit_nano_rows_mix",
             Self::NanoRowsFold => "emit_nano_rows_fold",
             Self::NanoStepRoute => "emit_nano_step_route",
@@ -2356,6 +2360,7 @@ impl Program {
             Self::NanoInt16Iq1s => emitter.emit_nano_int16_iq1s(),
             Self::NanoRowsVisit => emitter.emit_nano_rows_visit(),
             Self::NanoRowsCombine => emitter.emit_nano_rows_combine(),
+            Self::NanoRowsJoin => emitter.emit_nano_rows_join(),
             Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
             Self::NanoRowsFold => emitter.emit_nano_rows_fold(),
             Self::NanoStepRoute => emitter.emit_nano_step_route(),
@@ -2833,6 +2838,7 @@ impl Program {
             Self::NanoInt16Iq1s => Some("nano_int16_iq1s_gfx1201_v1.s"),
             Self::NanoRowsVisit => Some("nano_rows_visit_gfx1201_v1.s"),
             Self::NanoRowsCombine => Some("nano_rows_combine_gfx1201_v1.s"),
+            Self::NanoRowsJoin => Some("nano_rows_join_gfx1201_v1.s"),
             Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
             Self::NanoRowsFold => Some("nano_rows_fold_gfx1201_v1.s"),
             Self::NanoStepRoute => Some("nano_step_route_gfx1201_v1.s"),
@@ -3258,12 +3264,13 @@ impl Program {
             Self::RotaryPartial => 256,
             Self::RotaryImrope => 256,
             Self::ConvCausal => 128,
-            // Eight values of one head.
-            Self::NanoDelta => 256,
+            // Four waves of four values of one head.
+            Self::NanoDelta => 128,
             Self::NanoProduct => 32,
             Self::NanoGridProduct => 32,
             Self::NanoBookProduct => 32,
-            Self::NanoProductTiles => 32,
+            // Four waves of eight matrix rows.
+            Self::NanoProductTiles => 128,
             Self::NanoExpertTiles => 32,
             Self::NanoWideTiles => 32,
             Self::NanoInt8Quantize => 32,
@@ -3310,6 +3317,7 @@ impl Program {
             Self::NanoInt16Iq1s => 32,
             Self::NanoRowsVisit => 32,
             Self::NanoRowsCombine => 32,
+            Self::NanoRowsJoin => 32,
             Self::NanoRowsMix => 32,
             Self::NanoRowsFold => 32,
             Self::NanoStepRoute => 32,
@@ -3740,6 +3748,7 @@ impl Program {
             Self::NanoInt16Iq1s => NANO_INT8_TABLE_BYTES,
             Self::NanoRowsVisit => 0,
             Self::NanoRowsCombine => 0,
+            Self::NanoRowsJoin => 0,
             Self::NanoRowsMix => 0,
             Self::NanoRowsFold => 0,
             Self::NanoStepRoute => 0,

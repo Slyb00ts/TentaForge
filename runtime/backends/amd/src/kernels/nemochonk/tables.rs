@@ -5,7 +5,8 @@
 // =============================================================================
 
 //! The load writes them once. The prompt blocks ([`super::block`]) and the steps ([`super::decode`]) read the same ones.
-//! The first card computes the exponents of all heads, so the decays of all of them lie there.
+//! In a step the first card has the residual streams, and it computes the exponents of all heads, so the decays of all of
+//! them lie there. In a block each card has some of the rows.
 
 use super::plan::{DECAYS, ProductPair};
 use super::rows::VISIT_WORDS;
@@ -36,16 +37,15 @@ pub(super) const fn align(bytes: usize) -> usize {
 pub(super) const fn table_bytes(rank: usize, cards: usize) -> usize {
     let norm = 2 * align(INDEX_CODES * 4);
     let own = align(NEMOCHONK_EXPERTS / cards * OWN_EXPERT_BYTES);
+    let reads = VISITS * (VISIT_BYTES + 2 * align(STREAM_WORDS * 4));
+    let rows = 2 * align(STREAM_WORDS * 4) + align(LATENT_WORDS * 4);
     let first = if rank == 0 {
-        let reads = VISITS * (VISIT_BYTES + 2 * align(STREAM_WORDS * 4));
-        let asking = 2 * align(STREAM_WORDS * 4);
-        let routed = align(LATENT_WORDS * 4) + align(NEMOCHONK_EXPERTS * (4 + PLACE_BYTES));
-        let decays = align(DECAYS * STREAM_WORDS * 4) + 2 * cards * align(DECAYS * 4);
-        reads + NANO.layers * (asking + routed + decays)
+        let routed = align(NEMOCHONK_EXPERTS * (4 + PLACE_BYTES));
+        routed + align(DECAYS * STREAM_WORDS * 4) + 2 * cards * align(DECAYS * 4)
     } else {
         0
     };
-    first + NANO.layers * (norm + own)
+    reads + NANO.layers * (norm + own + rows + first)
 }
 
 /// A visit's constants and the gains of its reads.
@@ -60,23 +60,24 @@ pub(super) struct VisitPlace {
 /// The tables of one layer, by address. Those it has no use for are zero, or missing.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LayerTables {
-    /// The gain and the bias of the norm in front of the index's query matrix, on the first card.
-    pub(super) asking: [u64; 2],
+    /// The gain and the bias of the norm in front of the index's query matrix, on every card.
+    pub(super) asking: Vec<[u64; 2]>,
     /// The gain and the bias of the norm of an index row, on every card.
     pub(super) stored: Vec<[u64; 2]>,
     /// The weights, the biases and the decays of the heads of each card that steps some, on the first card.
     pub(super) decays: Vec<[u64; 3]>,
     /// How far behind the lowest one the two projections of each own expert lie, on each card of a pair.
     pub(super) experts: Vec<u64>,
-    /// The gain of the experts' sum, the corrections of their scores, and where each expert lies, on the first card.
-    pub(super) gain: u64,
+    /// The gain of the experts' sum, on every card.
+    pub(super) gain: Vec<u64>,
+    /// The corrections of their scores, and where each expert lies, on the first card.
     pub(super) corrections: u64,
     pub(super) places: u64,
 }
 
 pub(super) struct CardTables {
-    /// The visits in their order: the start, then one behind each branch.
-    pub(super) visits: Vec<VisitPlace>,
+    /// The visits in their order, on every card: the start, then one behind each branch.
+    pub(super) visits: Vec<Vec<VisitPlace>>,
     pub(super) layers: Vec<LayerTables>,
 }
 
@@ -100,7 +101,8 @@ impl CardTables {
         heads: &[Range<usize>],
         put: Put<'_>,
     ) -> io::Result<Self> {
-        let visits = visits(layers, vectors, put)?;
+        let visits = (0..heads.len()).map(|rank| visits(rank, layers, vectors, put));
+        let visits = visits.collect::<io::Result<_>>()?;
         let layers = layers.iter().map(|layer| {
             let mut tables = LayerTables::default();
             match &layer.attention {
@@ -109,15 +111,17 @@ impl CardTables {
                         let norm = &layer.norm;
                         let gain = words(put, rank, &norm.gain)?;
                         tables.stored.push([gain, words(put, rank, &norm.bias)?]);
+                        let asking = &layer.asking;
+                        let gain = words(put, rank, &asking.gain)?;
+                        tables.asking.push([gain, words(put, rank, &asking.bias)?]);
                     }
-                    let asking = &layer.asking;
-                    let gain = words(put, 0, &asking.gain)?;
-                    tables.asking = [gain, words(put, 0, &asking.bias)?];
                 }
                 TokenMixer::Recurrent(layer) => tables.decays = decays(layer, put)?,
             }
             if let Forward::Routed(layer) = &layer.forward {
-                tables.gain = words(put, 0, &layer.gain)?;
+                for rank in 0..heads.len() {
+                    tables.gain.push(words(put, rank, &layer.gain)?);
+                }
                 tables.corrections = words(put, 0, &layer.bias)?;
                 tables.places = put(0, &places(layer)?)?;
                 for (rank, bank) in layer.banks.iter().enumerate() {
@@ -168,8 +172,9 @@ fn places(layer: &ExpertLayer) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The visits of the streams, whose tables lie on the first card.
+/// The visits of the streams, whose tables lie on the card `rank`.
 fn visits(
+    rank: usize,
     layers: &[TargetLayer],
     vectors: &[Vectors],
     put: Put<'_>,
@@ -220,9 +225,11 @@ fn visits(
         row.extend_from_slice(read);
         row.extend_from_slice(shortcut.map_or(&[0.; 3], |(read, _)| read));
         visits.push(VisitPlace {
-            constants: words(put, 0, &row)?,
-            gain: words(put, 0, gain)?,
-            shortcut: shortcut.map(|(_, gain)| words(put, 0, gain)).transpose()?,
+            constants: words(put, rank, &row)?,
+            gain: words(put, rank, gain)?,
+            shortcut: { shortcut }
+                .map(|(_, gain)| words(put, rank, gain))
+                .transpose()?,
         });
     }
     Ok(visits)

@@ -363,25 +363,30 @@ impl Memory {
         let groups = packet.workgroups as usize;
         match packet.program {
             Program::NanoProductTiles | Program::NanoExpertTiles | Program::NanoWideTiles => {
-                let wide = packet.program != Program::NanoProductTiles;
+                let grouped = packet.program == Program::NanoProductTiles;
                 let (weights, x, out, table) = (long(0), long(8), long(16), long(40));
                 let (turns, tiles, magic) = (word(24), word(48), word(52));
                 let activated = word(28) >> 31 == 1;
                 let storage = TileStorage::of(word(28) as u32 & 0x7fff_ffff).unwrap();
-                assert!(turns > 0 && !storage.indexed() && long(32) == 0);
-                let reader = storage.wide().map(|(program, _)| program);
-                assert!(!wide || reader == Some(packet.program));
+                assert!(turns > 0 && !storage.indexed());
+                assert_eq!(
+                    storage.tiles().map(|(program, _)| program),
+                    Some(packet.program)
+                );
+                let rows = if grouped {
+                    long(32) as usize
+                } else {
+                    assert_eq!(long(32), 0);
+                    groups / tiles * 4
+                };
+                assert!(!grouped || groups / tiles == rows.div_ceil(32));
                 assert!(groups.is_multiple_of(tiles));
                 assert!((0..groups).all(|g| divided(g, tiles, magic) == g / tiles));
                 for tile in 0..tiles {
                     let record: [u64; TILE_RECORD] = std::array::from_fn(|i| {
                         u64::from(self.bits(past(table, tile * TILE_RECORD + i)))
                     });
-                    let inputs = if wide {
-                        wide_inputs(&record)
-                    } else {
-                        record[4..12].to_vec()
-                    };
+                    let inputs = wide_inputs(&record);
                     assert!((1..=inputs.len() as u64).contains(&record[2]));
                     assert!(record[3] == 0 && record[12..] == [0; 4]);
                     let key = ((weights + record[0]) / 4) as usize;
@@ -392,7 +397,7 @@ impl Memory {
                             continue;
                         }
                         let to = out + record[1] + slot as u64 * long(56);
-                        for r in 0..groups / tiles * 4 {
+                        for r in 0..rows {
                             self.put(past(to, r), made_word(key, r, &row, activated));
                         }
                     }
@@ -480,7 +485,7 @@ impl Memory {
             }
             Program::NanoDelta => {
                 let heads = word(32);
-                assert!(groups == heads * HEAD_WORDS / 8);
+                assert!(groups == heads * HEAD_WORDS / 16);
                 let state = self.long(long(16)) + long(40);
                 self.delta([long(0), long(8), state, long(24)], heads, word(36));
             }
@@ -1696,9 +1701,9 @@ fn tiles_name_every_row_once() {
     let packet = products(&mut sheet, &list, true).unwrap().unwrap();
     assert_eq!(
         (packet.program, packet.workgroups),
-        (Program::NanoProductTiles, 4 * 192)
+        (Program::NanoProductTiles, 3 * 24)
     );
-    let quarter = (1u64 << 30) << 32;
+    let third = (1u64 << 32).div_ceil(3) << 32;
     assert_eq!(
         packet.arguments,
         [
@@ -1706,9 +1711,9 @@ fn tiles_name_every_row_once() {
             (8, 1 << 20),
             (16, 2 << 20),
             (24, 16 | (30 << 32) | (1 << 63)),
-            (32, 0),
+            (32, 768),
             (40, (1 << 30) + 64),
-            (48, 4 | quarter),
+            (48, 3 | third),
             (56, 3072),
         ]
     );
@@ -1717,23 +1722,23 @@ fn tiles_name_every_row_once() {
         .0
         .iter()
         .map(|r| {
-            let inputs = r[4..12].iter().map(|x| x >> 12).collect::<Vec<_>>();
+            let inputs = wide_inputs(&r.map(u64::from));
+            let inputs = inputs.iter().map(|x| x >> 12).collect::<Vec<_>>();
             (r[0] >> 12, r[1] / 3072, r[2], inputs)
         })
         .collect::<Vec<_>>();
     let expected = [
-        (0, 0, 3, vec![5, 1, 5, 5, 5, 5, 5, 5]),
-        (1, 3, 1, vec![0; 8]),
-        (6, 4, 8, vec![2, 3, 4, 6, 7, 8, 9, 10]),
-        (6, 12, 1, vec![11; 8]),
+        (0, 0, 3, [&[5, 1][..], &[5; 14]].concat()),
+        (1, 3, 1, vec![0; 16]),
+        (6, 4, 9, [&[2, 3, 4, 6, 7, 8, 9, 10][..], &[11; 8]].concat()),
     ];
     assert_eq!(records, expected);
 }
 
-/// A wide record names sixteen inputs in 1,024 bytes, and one no record can name is refused. A type no wide program
-/// reads keeps tiles of eight rows.
+/// A record names sixteen inputs in 1,024 bytes, and one no record can name is refused. A group of the F32 and BF16
+/// program takes 32 matrix rows, or the last ones.
 #[test]
-fn a_wide_tile_takes_sixteen_rows() {
+fn a_tile_takes_sixteen_rows() {
     let list = |code: u32, inputs: &[u64]| {
         let one = |(i, input): (usize, &u64)| Product {
             matrix: ProductMatrix {
@@ -1753,14 +1758,18 @@ fn a_wide_tile_takes_sixteen_rows() {
         (18, Program::NanoExpertTiles),
         (14, Program::NanoWideTiles),
         (8, Program::NanoWideTiles),
+        (0, Program::NanoProductTiles),
+        (30, Program::NanoProductTiles),
     ] {
         let turn = u64::from(code) << 32;
         let mut sheet = Sheet::at(1 << 30);
         let packet = products(&mut sheet, &list(code, &rows), true);
         let packet = packet.unwrap().unwrap();
         assert_eq!(packet.program, program);
-        assert_eq!(packet.workgroups, 2 * 2);
+        let grouped = program == Program::NanoProductTiles;
+        assert_eq!(packet.workgroups, if grouped { 2 } else { 2 * 2 });
         assert_eq!(packet.arguments[3], (24, 3 | turn | (1 << 63)));
+        assert_eq!(packet.arguments[4], (32, if grouped { 8 } else { 0 }));
         let records = sheet.words().as_chunks::<TILE_RECORD>().0;
         let records = records.iter().map(|r| r.map(u64::from));
         let records = records
@@ -1776,18 +1785,14 @@ fn a_wide_tile_takes_sixteen_rows() {
         ([0, 1024 * 0x1_0000], false),
         ([0, 512], false),
     ] {
-        assert!(taken(30, &inputs) && taken(39, &inputs) == wide);
+        assert!([30, 39].iter().all(|&code| taken(code, &inputs) == wide));
     }
-    let mut sheet = Sheet::at(0);
-    let packet = products(&mut sheet, &list(30, &rows), true);
-    assert_eq!(packet.unwrap().unwrap().program, Program::NanoProductTiles);
-    assert_eq!(sheet.words().len(), 3 * TILE_RECORD);
 }
 
 /// The cost of a matrix steps where its tiles do, and a wide tile costs less than two of the others.
 #[test]
 fn a_cost_follows_its_tiles() {
-    for code in [39, 21, 18, 14, 8] {
+    for code in [0, 30, 39, 21, 18, 14, 8] {
         let storage = TileStorage::of(code).unwrap();
         let of = ProductMatrix {
             storage,
@@ -1802,11 +1807,6 @@ fn a_cost_follows_its_tiles() {
         );
         assert!(one < wide && wide < 2 * one);
     }
-    let of = matrix(0, 768, 4096, 1);
-    assert_eq!(
-        [0, 1, 8, 9, 16].map(|n| of.cost(n)),
-        [0, 1, 1, 2, 2].map(|n| n * of.cost(8))
-    );
 }
 
 /// Runs of one matrix share a packet, and their answers lie side by side in a row. Uneven rows are refused.
@@ -1836,7 +1836,10 @@ fn runs_of_a_matrix_share_a_packet() {
 /// The program divides by a multiplication. Every launch `products` accepts lies where that is exact.
 #[test]
 fn a_launch_past_the_exact_division_is_refused() {
-    let wide = matrix(0, 12_288, 256, 1);
+    let wide = ProductMatrix {
+        storage: TileStorage::of(8).unwrap(),
+        ..matrix(0, 12_288, 256, 1)
+    };
     let many = |count: usize| {
         (0..count)
             .map(|i| Product {
@@ -1960,7 +1963,6 @@ fn the_worst_block_fills_its_buffers() {
     let experts = (0..NEMOCHONK_EXPERTS)
         .map(|expert| expert_pair(0, expert))
         .collect::<Vec<_>>();
-    // No type here has wide tiles, which would name the same rows in fewer records.
     let narrow = ProductPair {
         up: matrix(0, PAIR_WORDS, STREAM_WORDS, 5),
         down: matrix(0, STREAM_WORDS, PAIR_WORDS, 6),
@@ -1982,18 +1984,20 @@ fn the_worst_block_fills_its_buffers() {
     assert!(landed(stages, 1 << 41, 1 << 40, picks[0].used).is_ok());
 }
 
-/// Every row takes one expert no other row takes and nine that nine rows share: no order has more tiles.
+/// 128 experts have 17 rows each and the other 384 have one: no order has more tiles of sixteen rows.
 fn worst() -> RoutedOrder {
+    let (mut shared, mut lone) = (0..17 * 128_u32, 128..NEMOCHONK_EXPERTS as u32);
     let ids = (0..BLOCK_ROWS)
         .flat_map(|row| {
-            let mut ids = (0..9)
-                .map(|k| ((row + 28 * k) % 256) as u32)
-                .chain([256 + row as u32])
-                .collect::<Vec<_>>();
+            let own = 1 + usize::from(row < 128);
+            let ids = lone.by_ref().take(own).collect::<Vec<_>>();
+            let shared = shared.by_ref().take(GATES - own).map(|at| at % 128);
+            let mut ids = shared.chain(ids).collect::<Vec<_>>();
             ids.sort_unstable();
             ids
         })
         .collect::<Vec<_>>();
+    assert!(shared.next().is_none() && lone.next().is_none());
     routed_order(&ids, GATES, NEMOCHONK_EXPERTS, TILE_TOKENS).unwrap()
 }
 

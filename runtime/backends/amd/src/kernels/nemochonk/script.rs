@@ -333,13 +333,18 @@ impl Signals {
             .buffer
             .write_u64_volatile(slot * SIGNAL_STRIDE + 8, 0)
     }
-    /// Waits until a card has lowered a signal. `what` names it in the refusal of a card that does not come.
-    pub(super) fn await_lowered(&self, slot: usize, what: impl Fn() -> String) -> io::Result<()> {
+    /// Waits until the card `rank` has lowered a signal. `what` names it in the refusal of a card that does not come.
+    pub(super) fn await_lowered(
+        &self,
+        slot: usize,
+        rank: usize,
+        what: impl Fn() -> String,
+    ) -> io::Result<()> {
         let at = slot * SIGNAL_STRIDE + 8;
         let start = Instant::now();
         while self.joint.buffer.read_u64_volatile(at)? != 0 {
             if start.elapsed() > PATIENCE {
-                let text = format!("NemoChonk: the first card did not reach {}", what());
+                let text = format!("NemoChonk: card {rank} did not reach {}", what());
                 return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
             std::hint::spin_loop();

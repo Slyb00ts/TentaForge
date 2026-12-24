@@ -190,6 +190,21 @@ fn free_again(before: &[u64]) -> Vec<u64> {
     }
 }
 
+/// What KFD counts as free once an earlier process has given back all it held: two counts a second apart that agree, or the
+/// last one of ten.
+fn settled() -> Vec<u64> {
+    let mut before = free();
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let now = free();
+        if now == before {
+            break;
+        }
+        before = now;
+    }
+    before
+}
+
 /// The bytes of both cards that KFD counts as free.
 fn free() -> Vec<u64> {
     crate::discovery::Device::present()
@@ -236,7 +251,7 @@ fn the_pair_answers_through_the_plugins_words() {
         Role::NATIVE,
         [1, 0, 0, 0],
     );
-    let before = free();
+    let before = settled();
 
     // A host that asks what the pair would hold takes nothing for it.
     let (block, cards, ranks) = placements(&host, &original, &plan_with(&[budget]));

@@ -20,13 +20,15 @@ use tenta_schedule::routed::RoutedOrder;
 
 pub(super) type Stages = Vec<Vec<Dispatch>>;
 
-/// Matrix rows and token rows of one tile, and the words of its record, as `nano_product_tiles` has them.
+/// The matrix rows every count is a multiple of, which are those of a wave of `nano_expert_tiles` and `nano_wide_tiles`, and
+/// the ones of a group of `nano_product_tiles`.
 const TILE_ROWS: usize = 4;
+const GROUP_ROWS: usize = 32;
+/// The most token rows of a tile, and those its narrow loop takes. A record has this many words and counts its inputs in
+/// units of this many bytes.
+const WIDE_TOKENS: usize = 16;
 pub(super) const TILE_TOKENS: usize = 8;
 pub(super) const TILE_RECORD: usize = 16;
-/// The most token rows of one tile of `nano_expert_tiles` and `nano_wide_tiles`, whose record counts its inputs in units
-/// of this many bytes.
-const WIDE_TOKENS: usize = 16;
 const INPUT_UNIT: usize = 1024;
 const _: () = assert!(HIDDEN_WORDS * 4 / INPUT_UNIT <= u16::MAX as usize);
 const _: () = assert!(INPUT_WORDS * 4 / INPUT_UNIT <= u16::MAX as usize);
@@ -35,9 +37,9 @@ const TURN_COLUMNS: usize = 256;
 /// The most tiles of one launch, up and down: the experts' and the shared pair's. The last tile of each of the
 /// 512 experts may hold one row.
 pub(super) const TILE_LIMIT: usize = 2
-    * ((GATES * BLOCK_ROWS + (TILE_TOKENS - 1) * tenta_execution_artifact::NEMOCHONK_EXPERTS)
-        / TILE_TOKENS
-        + BLOCK_ROWS.div_ceil(TILE_TOKENS));
+    * ((GATES * BLOCK_ROWS + (WIDE_TOKENS - 1) * tenta_execution_artifact::NEMOCHONK_EXPERTS)
+        / WIDE_TOKENS
+        + BLOCK_ROWS.div_ceil(WIDE_TOKENS));
 /// Bit 31 of the product's type word: store the activation of the row sum.
 const ACTIVATED: u64 = 1 << 63;
 
@@ -67,7 +69,7 @@ pub(super) const KEY_WORDS: usize = 128;
 pub(super) const HEAD_WORDS: usize = 64;
 /// Rows of one wave of the convolution (`SLICE_ROWS` of its generator), and value words of one group of the delta rule.
 const MIX_ROWS: usize = 32;
-const DELTA_VALUES: usize = 8;
+const DELTA_VALUES: usize = 16;
 /// Bands of all heads in q, k, v, beta and gate, and the words of a head in each band.
 pub(super) const HEAD_BANDS: [(usize, usize); 5] = [
     (1, KEY_WORDS),
@@ -171,7 +173,8 @@ pub(super) struct HeadPlanes {
     pub(super) rates: RowPlane,
     pub(super) delta: RowPlane,
     pub(super) gated: RowPlane,
-    /// The normed rows of all heads. Only the first card has them: the output product runs there.
+    /// The normed rows of all heads, on the first card where the output product runs there. A card of a block on the matrix
+    /// units has those of its own heads.
     pub(super) normed: RowPlane,
     /// The first of [`ONES`] ones the sigmoid gate multiplies, written once at the load. They lie in front, so that planes of
     /// any rows over one buffer find the same ones.
@@ -208,6 +211,14 @@ impl HeadPlanes {
             gated,
             normed,
             ones: 0,
+        }
+    }
+    /// The planes of a block of up to `rows` whose normed rows are those of the card's heads.
+    pub(super) const fn stepped(heads: &Range<usize>, rows: usize) -> Self {
+        let all = Self::over(heads, rows);
+        Self {
+            normed: all.gated.behind(all.gated.stride),
+            ..all
         }
     }
     pub(super) const fn words(&self) -> usize {
@@ -267,10 +278,8 @@ pub(super) const STORAGES: [TileStorage; 14] = [
     storage(22, 256, 82),
     storage(23, 256, 136),
 ];
-/// Instructions of a tile's wave outside its turns.
-const AROUND_TURNS: u64 = 270;
-/// The same for the two programs whose wave takes eight or sixteen token rows.
-const AROUND_WIDE_TURNS: [u64; 2] = [260, 440];
+/// Instructions of a tile's wave outside its turns, over eight and over sixteen token rows.
+const AROUND_TURNS: [u64; 2] = [260, 440];
 
 impl TileStorage {
     pub(super) fn of(code: u32) -> Option<Self> {
@@ -288,23 +297,17 @@ impl TileStorage {
             _ => Program::NanoProduct,
         }
     }
-    /// Whether a program takes several token rows of the type and answers each with its lone row's bits.
+    /// Whether a program takes several token rows of the type.
     pub(super) const fn tiled(self) -> bool {
-        self.wide().is_some() || self.narrow().is_some()
+        self.tiles().is_some()
     }
-    /// The instructions of a turn of `nano_product_tiles`, whose tiles take up to eight token rows. The counts of a wave
-    /// only choose which card runs a shared row, and no bit follows from them.
-    const fn narrow(self) -> Option<u64> {
+    /// The program that takes several token rows of the type, up to sixteen a tile, and answers each with its lone row's
+    /// bits. Behind it the instructions of its turn over eight and over sixteen rows, for every four rows of the matrix.
+    /// They only choose which card runs a shared row, and no bit follows from them.
+    pub(super) const fn tiles(self) -> Option<(Program, [u64; 2])> {
         match self.code {
-            0 => Some(242),
-            30 => Some(274),
-            _ => None,
-        }
-    }
-    /// The program whose tiles take up to sixteen token rows of the type, and the instructions of its turn over eight
-    /// and over sixteen of them.
-    pub(super) const fn wide(self) -> Option<(Program, [u64; 2])> {
-        match self.code {
+            0 => Some((Program::NanoProductTiles, [203, 363])),
+            30 => Some((Program::NanoProductTiles, [235, 395])),
             39 => Some((Program::NanoExpertTiles, [371, 563])),
             21 => Some((Program::NanoExpertTiles, [440, 632])),
             18 => Some((Program::NanoExpertTiles, [450, 642])),
@@ -348,28 +351,17 @@ impl ProductMatrix {
     pub(super) const fn stride(&self) -> usize {
         self.columns / self.storage.elements * self.storage.bytes
     }
-    /// The most token rows one tile of [`products`] takes.
-    pub(super) fn tile_tokens(&self) -> usize {
-        match self.storage.wide() {
-            Some(_) => WIDE_TOKENS,
-            None => TILE_TOKENS,
-        }
-    }
     /// Instructions the waves of [`products`] issue for the matrix over `count` token rows.
     pub(super) fn cost(&self, count: usize) -> u64 {
         let turns = (self.columns / TURN_COLUMNS) as u64;
         let quads = (self.rows / TILE_ROWS) as u64;
-        let Some((_, turn)) = self.storage.wide() else {
-            let tiles = count.div_ceil(TILE_TOKENS) as u64;
-            let turn = self.storage.narrow().unwrap_or(0);
-            return quads * tiles * (turns * turn + AROUND_TURNS);
-        };
+        let turn = self.storage.tiles().map_or([0; 2], |(_, turn)| turn);
         // A tile of up to eight rows runs the narrow loop. Only the last one of a matrix can.
         let rest = count % WIDE_TOKENS;
         let narrow = (1..=TILE_TOKENS).contains(&rest);
         let tiles = [narrow, rest > TILE_TOKENS].map(u64::from);
         let full = (count / WIDE_TOKENS) as u64;
-        let wave = |of: usize| turns * turn[of] + AROUND_WIDE_TURNS[of];
+        let wave = |of: usize| turns * turn[of] + AROUND_TURNS[of];
         quads * (tiles[0] * wave(0) + (full + tiles[1]) * wave(1))
     }
 }
@@ -387,10 +379,6 @@ impl ProductPair {
             return Err(refused("an up and a down projection that do not meet"));
         }
         Ok(self)
-    }
-    /// Rows that fill the tiles of both products.
-    fn tile_tokens(&self) -> usize {
-        self.up.tile_tokens().max(self.down.tile_tokens())
     }
     fn cost(&self, count: usize) -> u64 {
         self.up.cost(count) + self.down.cost(count)
@@ -456,8 +444,7 @@ fn counted(bytes: u32) -> io::Result<u32> {
 }
 
 /// The products of one tensor in one stage as one packet. Neighbours with equal weights share tiles of up to
-/// sixteen rows in the types [`TileStorage::wide`] names a program for, and of up to eight in F32 and BF16.
-/// Their results lie a fixed pitch apart, the same for all weights. Other weights may leave theirs anywhere behind
+/// sixteen rows. Their results lie a fixed pitch apart, the same for all weights. Other weights may leave theirs anywhere behind
 /// the first result.
 pub(super) fn products(
     sheet: &mut Sheet,
@@ -468,11 +455,8 @@ pub(super) fn products(
         return Ok(None);
     };
     let kind = first.matrix.storage;
-    let program = match (kind.wide(), kind.narrow()) {
-        (Some((program, _)), _) => program,
-        (None, Some(_)) => Program::NanoProductTiles,
-        (None, None) => return Err(refused("a type only a lone row is multiplied by")),
-    };
+    let program = kind.tiles().map(|(program, _)| program);
+    let program = program.ok_or_else(|| refused("a type only a lone row is multiplied by"))?;
     let ProductMatrix {
         rows,
         columns,
@@ -502,12 +486,10 @@ pub(super) fn products(
         weights = weights.min(product.matrix.weights);
         input = input.min(product.input);
     }
-    let wide = program != Program::NanoProductTiles;
-    let most = if wide { WIDE_TOKENS } else { TILE_TOKENS };
     let before = sheet.words.len();
     let table = past(sheet.address, before);
     for same in list.chunk_by(|a, b| a.matrix.weights == b.matrix.weights) {
-        for tile in same.chunks(most) {
+        for tile in same.chunks(WIDE_TOKENS) {
             let last = tile.len() - 1;
             sheet.words.extend([
                 near(tile[0].matrix.weights, weights)?,
@@ -517,18 +499,20 @@ pub(super) fn products(
             ]);
             // A slot past the live rows repeats the last one. The wave reads it and stores nothing.
             let place = |slot: usize| near(tile[slot.min(last)].input, input);
-            for slot in 0..TILE_TOKENS {
-                sheet.words.push(if wide {
-                    counted(place(2 * slot)?)? | (counted(place(2 * slot + 1)?)? << 16)
-                } else {
-                    place(slot)?
-                });
+            for slot in (0..WIDE_TOKENS).step_by(2) {
+                let two = [counted(place(slot)?)?, counted(place(slot + 1)?)?];
+                sheet.words.push(two[0] | (two[1] << 16));
             }
             sheet.words.extend([0; 4]);
         }
     }
     let tiles = (sheet.words.len() - before) / TILE_RECORD;
-    let workgroups = tiles * (rows / TILE_ROWS);
+    // `nano_product_tiles` reads how many rows its matrix has, where the others name a table.
+    let (group, map) = match program {
+        Program::NanoProductTiles => (GROUP_ROWS, rows as u64),
+        _ => (TILE_ROWS, map),
+    };
+    let workgroups = tiles * rows.div_ceil(group);
     // The program divides a workgroup by the tiles with one multiplication, which is exact below this bound.
     if sheet.words.len() > TILE_LIMIT * TILE_RECORD
         || workgroups as u64 * tiles as u64 > u64::from(u32::MAX)
@@ -1035,8 +1019,7 @@ pub(super) fn level_shares(
             .ok_or_else(|| refused("an expert on no card"))? +=
             pair.cost((span[1] - span[0]) as usize);
     }
-    let most = own.tile_tokens();
-    Ok(level(rows, &loads, own.cost(most), most)
+    Ok(level(rows, &loads, own.cost(WIDE_TOKENS), WIDE_TOKENS)
         .into_iter()
         .zip(shared)
         .map(|(rows, &pair)| Share { rows, pair })

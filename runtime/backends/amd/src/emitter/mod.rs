@@ -383,6 +383,7 @@ mod nano_product;
 mod nano_product_tiles;
 mod nano_rows_combine;
 mod nano_rows_fold;
+mod nano_rows_join;
 mod nano_rows_mix;
 mod nano_rows_visit;
 mod nano_sparse_dots;
@@ -938,6 +939,7 @@ pub enum Instruction {
     NanoInt16Iq1sProgram,
     NanoRowsVisitProgram,
     NanoRowsCombineProgram,
+    NanoRowsJoinProgram,
     NanoRowsMixProgram,
     NanoRowsFoldProgram,
     NanoStepRouteProgram,
@@ -9648,6 +9650,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_rows_combine::program());
                 return Ok(());
             }
+            Instruction::NanoRowsJoinProgram => {
+                output.extend_from_slice(&nano_rows_join::program());
+                return Ok(());
+            }
             Instruction::NanoRowsMixProgram => {
                 output.extend_from_slice(&nano_rows_mix::program());
                 return Ok(());
@@ -12126,6 +12132,9 @@ impl Emitter {
     pub fn emit_nano_rows_combine(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_combine(self)
     }
+    pub fn emit_nano_rows_join(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_rows_join(self)
+    }
     pub fn emit_nano_rows_mix(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_mix(self)
     }
@@ -14217,6 +14226,9 @@ fn nano_rows_visit_program() -> [Instruction; 1] {
 }
 fn nano_rows_combine_program() -> [Instruction; 1] {
     [Instruction::NanoRowsCombineProgram]
+}
+fn nano_rows_join_program() -> [Instruction; 1] {
+    [Instruction::NanoRowsJoinProgram]
 }
 fn nano_rows_mix_program() -> [Instruction; 1] {
     [Instruction::NanoRowsMixProgram]

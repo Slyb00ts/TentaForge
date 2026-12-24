@@ -35,7 +35,7 @@ fn runner(card: Device) -> DispatchRunner {
 }
 
 /// Rows of one made-up matrix, how many of them there are, and the token rows they are multiplied with.
-const HEIGHT: usize = 8;
+const HEIGHT: usize = 36;
 const MATRICES: usize = 3;
 const SOURCES: usize = 16;
 
@@ -81,7 +81,7 @@ fn a_tile_has_the_bits_of_its_rows_alone() {
     let mut runner = runner(Device::First);
     let mut noise = Noise(0x9e37_79b9);
     let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
-    let mut weights = runner.allocate_device(1 << 20).unwrap();
+    let mut weights = runner.allocate_device(1 << 21).unwrap();
     let mut input = runner.allocate_device(1 << 20).unwrap();
     let mut staged = runner.allocate_device(1 << 16).unwrap();
     let mut table = runner.allocate_device(1 << 16).unwrap();
@@ -123,11 +123,11 @@ fn a_tile_has_the_bits_of_its_rows_alone() {
             // The matrices leave their rows one behind the other, or side by side as the runs of a card's heads do.
             for (counts, apart, beside) in [
                 ([1, 8, 11], HEIGHT, false),
-                ([5, 2, 7], 24, false),
+                ([5, 2, 7], HEIGHT + 8, false),
                 ([3, 12, 6], HEIGHT, false),
                 ([11, 9, 3], MATRICES * HEIGHT, true),
                 ([16, 33, 24], HEIGHT, false),
-                ([10, 13, 15], 24, false),
+                ([10, 13, 15], HEIGHT + 8, false),
             ] {
                 let picks = (0..MATRICES)
                     .flat_map(|index| std::iter::repeat_n(index, counts[index]))

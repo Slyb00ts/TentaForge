@@ -395,49 +395,57 @@ s_cbranch_scc1 .Lwalk_{name}"
     );
 }
 
-/// **The weighted sum of a row's experts.** Arguments: `0x00` expert rows of 768, `0x08` ten places a row, `0x10` ten
-/// weights a row, `0x18` the sums, `0x20` the gains of their norm, `0x28` a fault word a row, `0x30` the rows. The sum takes
-/// the ten in the order they are listed, and is normalized once. A wave takes eight rows, four lanes a row.
+/// **One card's part of the weighted sum of a row's experts.** Arguments: `0x00` expert rows of 768, `0x08` ten places a
+/// row, `0x10` ten weights a row, `0x18` the sums, `0x20` the rows. The sum starts at `+0.0` and takes the experts in the order
+/// they are listed. A place of `-1` belongs to the other card: nothing is read for it, and nothing added. A wave takes
+/// eight rows, four lanes a row.
 pub fn combine() -> String {
     let mut out = Source::new(
         "nano_rows_combine_gfx1201_v1.s",
-        "The weighted and normalized sum of the ten expert rows of a token, eight rows a wave.",
+        "The weighted sum of the expert rows of a token that one card has, eight rows a wave.",
     );
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
-s_load_dwordx4 s[12:15], s[0:1], 0x20
-s_load_dword s16, s[0:1], 0x30
+s_load_dword s16, s[0:1], 0x20
 v_and_b32 v0, 31, v0
 s_lshl_b32 s43, ttmp9, 3
 v_lshrrev_b32 v5, 2, v0
 s_waitcnt lgkmcnt(0)
 v_or_b32 v5, s43, v5
 v_cmpx_gt_u32 s16, v5
+s_mov_b32 s46, exec_lo
 v_and_b32 v3, 3, v0
 v_lshlrev_b32 v3, 4, v3
 v_mul_u32_u24 v1, 40, v5
 v_mul_u32_u24 v2, 3072, v5
 v_add_nc_u32 v2, v2, v3
-v_lshlrev_b32 v4, 2, v5
-v_mov_b32 v14, 0
 global_load_dwordx4 v[16:19], v1, s[6:7]
 global_load_dwordx4 v[20:23], v1, s[6:7] offset:16
 global_load_dwordx2 v[24:25], v1, s[6:7] offset:32
 global_load_dwordx4 v[32:35], v1, s[8:9]
 global_load_dwordx4 v[36:39], v1, s[8:9] offset:16
 global_load_dwordx2 v[40:41], v1, s[8:9] offset:32
-s_mov_b64 s[48:49], s[10:11]
 s_waitcnt vmcnt(0)",
     );
+    // the lanes whose row finds the expert here, and a weight of zero for the others
+    let own = |pick: u32| 50 + pick;
     for pick in 0..PICKS {
-        out.line(&format!("v_mul_u32_u24 v{0}, 3072, v{0}", 16 + pick));
-        out.line(&format!("v_add_nc_u32 v{0}, v{0}, v3", 16 + pick));
+        let place = 16 + pick;
+        out.line(&format!("v_cmp_ne_u32 s{}, -1, v{place}", own(pick)));
+        out.line(&format!("v_mul_u32_u24 v{place}, 3072, v{place}"));
+        out.line(&format!("v_add_nc_u32 v{place}, v{place}, v3"));
+        out.line(&format!(
+            "v_cndmask_b32 v{0}, 0, v{0}, s{1}",
+            32 + pick,
+            own(pick)
+        ));
     }
     let set = |of: usize| 64 + 4 * PICKS * of as u32;
     let issue = |out: &mut Source, of: usize, group: usize| {
         for pick in 0..PICKS {
             let v = set(of) + 4 * pick;
+            out.line(&format!("s_mov_b32 exec_lo, s{}", own(pick)));
             out.line(&format!(
                 "global_load_dwordx4 v[{v}:{}], v{}, s[4:5] offset:{}",
                 v + 3,
@@ -445,6 +453,7 @@ s_waitcnt vmcnt(0)",
                 group * GROUP_BYTES
             ));
         }
+        out.line("s_mov_b32 exec_lo, s46");
     };
     for of in 0..4 {
         issue(&mut out, of, of);
@@ -456,10 +465,11 @@ s_waitcnt vmcnt(0)",
         for c in 0..4 {
             out.line(&format!("v_mov_b32 v{}, 0", 48 + c));
         }
+        // zero times whatever an unread register holds is zero
         for pick in 0..PICKS {
             for c in 0..4 {
                 out.line(&format!(
-                    "v_mul_f32 v{0}, v{0}, v{1}",
+                    "v_mul_dx9_zero_f32 v{0}, v{0}, v{1}",
                     set(of) + 4 * pick + c,
                     32 + pick
                 ));
@@ -478,10 +488,6 @@ s_waitcnt vmcnt(0)",
             "global_store_dwordx4 v2, v[48:51], s[10:11] offset:{}",
             of * GROUP_BYTES
         ));
-        for c in 0..4 {
-            out.line(&format!("v_mul_f32 v{0}, v{0}, v{0}", 48 + c));
-        }
-        chain(&mut out, 14, 48);
         issue(&mut out, of, of + 4);
     }
     ops(
@@ -491,6 +497,89 @@ s_addc_u32 s5, s5, 0
 s_add_u32 s10, s10, 256
 s_addc_u32 s11, s11, 0
 s_sub_u32 s47, s47, 1
+s_cmp_lg_u32 s47, 0
+s_cbranch_scc1 .Lwalk
+s_waitcnt vmcnt(0)
+s_endpgm",
+    );
+    out.finish()
+}
+
+/// **The sum of both cards' parts of a row's experts, normalized once.** Arguments: `0x00` and `0x08` the parts of the first
+/// and of the second card, rows of 768, `0x10` the sums, `0x18` the gains of their norm, `0x20` a fault word a row, `0x28` the
+/// rows. A wave takes eight rows, four lanes a row.
+pub fn join() -> String {
+    let mut out = Source::new(
+        "nano_rows_join_gfx1201_v1.s",
+        "The normalized sum of two cards' parts of a token's experts, eight rows a wave.",
+    );
+    ops(
+        &mut out,
+        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+s_load_dwordx2 s[14:15], s[0:1], 0x20
+s_load_dword s16, s[0:1], 0x28
+v_and_b32 v0, 31, v0
+s_lshl_b32 s43, ttmp9, 3
+v_lshrrev_b32 v5, 2, v0
+s_waitcnt lgkmcnt(0)
+v_or_b32 v5, s43, v5
+v_cmpx_gt_u32 s16, v5
+v_and_b32 v3, 3, v0
+v_lshlrev_b32 v3, 4, v3
+v_mul_u32_u24 v2, 3072, v5
+v_add_nc_u32 v2, v2, v3
+v_lshlrev_b32 v4, 2, v5
+v_mov_b32 v14, 0
+s_mov_b64 s[12:13], s[10:11]
+s_mov_b64 s[48:49], s[8:9]",
+    );
+    const PARTS: usize = 8;
+    let set = |of: usize| 80 + 8 * of as u32;
+    let issue = |out: &mut Source, of: usize, group: usize| {
+        for part in 0..2 {
+            let v = set(of) + 4 * part;
+            let plane = 4 + 2 * part;
+            out.line(&format!(
+                "global_load_dwordx4 v[{v}:{}], v2, s[{plane}:{}] offset:{}",
+                v + 3,
+                plane + 1,
+                group * GROUP_BYTES
+            ));
+        }
+    };
+    for of in 0..PARTS {
+        issue(&mut out, of, of);
+    }
+    out.line(&format!("s_mov_b32 s47, {}", LATENT / GROUP / PARTS));
+    out.label(".Lwalk");
+    for of in 0..PARTS {
+        out.line(&format!("s_waitcnt vmcnt({})", 2 * (PARTS - 1)));
+        for c in 0..4 {
+            out.line(&format!(
+                "v_add_f32 v{}, v{}, v{}",
+                48 + c,
+                set(of) + c,
+                set(of) + 4 + c
+            ));
+        }
+        out.line(&format!(
+            "global_store_dwordx4 v2, v[48:51], s[8:9] offset:{}",
+            of * GROUP_BYTES
+        ));
+        for c in 0..4 {
+            out.line(&format!("v_mul_f32 v{0}, v{0}, v{0}", 48 + c));
+        }
+        chain(&mut out, 14, 48);
+        issue(&mut out, of, of + PARTS);
+    }
+    let bytes = PARTS * GROUP_BYTES;
+    for pair in [4, 6, 8] {
+        out.line(&format!("s_add_u32 s{pair}, s{pair}, {bytes}"));
+        out.line(&format!("s_addc_u32 s{0}, s{0}, 0", pair + 1));
+    }
+    ops(
+        &mut out,
+        "s_sub_u32 s47, s47, 1
 s_cmp_lg_u32 s47, 0
 s_cbranch_scc1 .Lwalk
 s_waitcnt vmcnt(0)",

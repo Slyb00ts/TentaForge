@@ -227,20 +227,58 @@ v_rcp_f32 v11, v11",
 }
 
 /// Rows of the delta rule in flight.
-const SETS: u32 = 4;
-/// Registers of a row: three keys and the query, four words a lane each, three values and four rates.
-const SET: u32 = 4 * 4 + 3 + 4;
+const SETS: usize = 4;
+/// Registers of a row: three keys and the query, four words a lane each, then three values and four rates, and one that
+/// keeps every row's keys in the same banks.
+const SET: usize = 4 * 4 + 3 + 4 + 1;
+/// Values of one head that a wave steps, and waves of a group. `plan.rs` counts the groups by both.
+const VALUES: usize = 4;
+const WAVES: usize = 4;
 
-/// Eight waves of a group step eight values of one head: they read the same keys at nearly the same time.
+/// The states of a wave's values, four words a lane each. A word lies in the bank of its number, and a key's word in the
+/// bank behind it, so the halves of an instruction that share a key read four banks.
+const STATE: usize = 8;
+const KEYS: usize = 49;
+const DOT: usize = 32;
+const ERROR: usize = 40;
+
+/// Every value's sum over the lanes in one register: lane `l` ends with the sum of value `(l / 8 % 2) + 2 * (l / 4 % 2)`.
+/// The five additions pair the lanes at the distances 8, 4, 2, 1 and 16. Behind the one at a distance both lanes of a pair
+/// hold the same sum, so one of them can carry another value's.
+fn gathered(out: &mut Source) {
+    let add = |out: &mut Source, sum: usize, mask: usize| {
+        out.line(&format!(
+            "v_add_f32_dpp v{sum}, v{sum}, v{sum} row_xmask:{mask} row_mask:0xf bank_mask:0xf"
+        ));
+    };
+    for value in 0..VALUES {
+        add(out, DOT + value, 8);
+    }
+    for pair in 0..2 {
+        let sum = DOT + 2 * pair;
+        out.line(&format!("v_cndmask_b32 v{sum}, v{sum}, v{}, s34", sum + 1));
+    }
+    for pair in 0..2 {
+        add(out, DOT + 2 * pair, 4);
+    }
+    out.line(&format!("v_cndmask_b32 v{DOT}, v{DOT}, v{}, s35", DOT + 2));
+    add(out, DOT, 2);
+    add(out, DOT, 1);
+    out.line(&format!("v_permlanex16_b32 v{}, v{DOT}, s24, s25", DOT + 1));
+    out.line(&format!("v_add_f32 v{DOT}, v{}, v{DOT}", DOT + 1));
+}
+
+/// Four waves of a group step sixteen values of one head, four each: a wave loads a key once for all its values.
 pub fn delta() -> String {
     let mut out = Source::new(
         "nano_delta_gfx1201_v1.s",
-        "Nano GDP. One wave per local head and value, eight neighbours a group. The state row stays in registers across the entire pass, and the rows ahead load while one is stepped.",
+        "Nano GDP. One wave for four values of a local head, four neighbours a group. The state rows stay in registers across the entire pass, and the rows ahead load while one is stepped.",
     );
     out.comment("mixed, rates, the seat's entry, output, local heads, tokens, where the state begins in the record");
     ops(
         &mut out,
-        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+        &format!(
+            "s_load_dwordx8 s[4:11], s[0:1], 0x0
 s_load_dwordx4 s[12:15], s[0:1], 0x20
 v_lshrrev_b32 v1, 5, v0
 v_and_b32 v0, 31, v0
@@ -248,8 +286,9 @@ s_waitcnt lgkmcnt(0)
 s_load_dwordx2 s[30:31], s[8:9], 0x0
 s_mov_b32 s32, s14
 v_readfirstlane_b32 s15, v1
-s_lshl_b32 s14, ttmp9, 3
+s_lshl_b32 s14, ttmp9, {}
 s_add_u32 s14, s14, s15
+s_lshl_b32 s14, s14, {}
 s_lshr_b32 s15, s14, 6
 s_waitcnt lgkmcnt(0)
 s_add_u32 s8, s30, s32
@@ -260,63 +299,80 @@ s_cmp_ge_u32 s15, s12
 s_cbranch_scc1 .Ldone
 s_cmp_gt_u32 s12, 24
 s_cbranch_scc1 .Ldone",
+            WAVES.ilog2(),
+            VALUES.ilog2()
+        ),
     );
-    out.comment("offsets in a row: the state's v5, the keys' v[20:22], the query's v23, the values' v[24:26], the rates' v[27:30], the answer's v6");
+    out.comment("the wave's first value s14, its head s15; each lane's value of the four v2");
+    out.comment("offsets in a row: the state's v5, the keys' v[26:28], the query's v29, the values' v[36:38], the rates' v[44:47], the answer's v6");
     ops(
         &mut out,
         "s_lshl_b32 s16, s14, 9
 v_lshlrev_b32 v1, 4, v0
 v_add_u32 v5, s16, v1
+v_bfe_u32 v2, v0, 3, 1
+v_bfe_u32 v3, v0, 2, 1
+v_lshl_add_u32 v2, v3, 1, v2
+v_lshlrev_b32 v2, 2, v2
 s_lshl_b32 s17, s15, 9
-v_add_u32 v23, s17, v1
+v_add_u32 v29, s17, v1
 s_lshl_b32 s18, s12, 9
-v_add_u32 v20, s18, v23
-v_add_u32 v21, s18, v20
-v_add_u32 v22, s18, v21
+v_add_u32 v26, s18, v29
+v_add_u32 v27, s18, v26
+v_add_u32 v28, s18, v27
 s_lshl_b32 s16, s14, 2
-v_mov_b32 v6, s16
+v_add_u32 v6, s16, v2
 s_lshl_b32 s21, s12, 11
-v_add_u32 v24, s21, v6
+v_add_u32 v36, s21, v6
 s_lshl_b32 s19, s12, 8
-v_add_u32 v25, s19, v24
-v_add_u32 v26, s19, v25
+v_add_u32 v37, s19, v36
+v_add_u32 v38, s19, v37
 s_lshl_b32 s17, s15, 2
-v_mov_b32 v27, s17
+v_mov_b32 v44, s17
 s_lshl_b32 s20, s12, 2
-v_add_u32 v28, s20, v27
-v_add_u32 v29, s20, v28
-v_add_u32 v30, s20, v29
+v_add_u32 v45, s20, v44
+v_add_u32 v46, s20, v45
+v_add_u32 v47, s20, v46
 s_mul_i32 s22, s12, 2816
 s_lshl_b32 s23, s12, 4
 s_mov_b32 s24, 0x76543210
 s_mov_b32 s25, 0xfedcba98
-s_sub_u32 s26, s13, 1
-global_load_dwordx4 v[8:11], v5, s[8:9]",
+s_mov_b32 s34, 0xff00ff00
+s_mov_b32 s35, 0xf0f0f0f0
+s_sub_u32 s26, s13, 1",
     );
-    let base = |set: u32| 32 + SET * set;
-    let issue = |out: &mut Source, set: u32| {
+    for value in 0..VALUES {
+        let to = STATE + 4 * value;
+        out.line(&format!(
+            "global_load_dwordx4 v[{to}:{}], v5, s[8:9] offset:{}",
+            to + 3,
+            512 * value
+        ));
+    }
+    let base = |set: usize| KEYS + SET * set;
+    let issue = |out: &mut Source, set: usize| {
         let at = base(set);
-        out.line(&format!("global_load_dword v{}, v27, s[6:7]", at + 19));
+        out.line(&format!("global_load_dword v{}, v44, s[6:7]", at + 19));
         for i in 0..3 {
             let key = at + 4 * i;
             out.line(&format!(
                 "global_load_dwordx4 v[{key}:{}], v{}, s[4:5]",
                 key + 3,
-                20 + i
+                26 + i
             ));
             out.line(&format!(
                 "global_load_dword v{}, v{}, s[4:5]",
                 at + 16 + i,
-                24 + i
+                36 + i
             ));
             out.line(&format!(
                 "global_load_dword v{}, v{}, s[6:7]",
                 at + 20 + i,
-                28 + i
+                45 + i
             ));
         }
         out.line(&format!(
-            "global_load_dwordx4 v[{}:{}], v23, s[4:5]",
+            "global_load_dwordx4 v[{}:{}], v29, s[4:5]",
             at + 12,
             at + 15
         ));
@@ -338,60 +394,97 @@ s_sub_u32 s26, s26, s29",
         issue(&mut out, set);
     }
     let loads = 11 * (SETS - 1);
-    let dot = |out: &mut Source, key: u32| {
-        out.line(&format!("v_mul_f32 v18, v8, v{key}"));
-        for i in 1..4 {
-            out.line(&format!("v_fma_f32 v18, v{}, v{}, v18", 8 + i, key + i));
+    let state = |value: usize, word: usize| STATE + 4 * value + word;
+    // The products of every value's state row with one key, in the lane's own order.
+    let dots = |out: &mut Source, key: usize| {
+        for word in 0..4 {
+            let op = if word == 0 { "mul" } else { "fmac" };
+            for value in (0..VALUES).step_by(2) {
+                out.line(&format!(
+                    "v_dual_{op}_f32 v{}, v{}, v{} :: v_dual_{op}_f32 v{}, v{}, v{}",
+                    DOT + value,
+                    state(value, word),
+                    key + word,
+                    DOT + value + 1,
+                    key + word,
+                    state(value + 1, word)
+                ));
+            }
         }
-        for mask in [8, 4, 2, 1] {
-            out.line(&format!(
-                "v_add_f32_dpp v18, v18, v18 row_xmask:{mask} row_mask:0xf bank_mask:0xf"
-            ));
-        }
-        out.line("v_permlanex16_b32 v19, v18, s24, s25");
-        out.line("v_add_f32 v18, v19, v18");
+        gathered(out);
     };
     out.label(".Ltoken");
     for set in 0..SETS {
         let at = base(set);
         out.line(&format!("s_waitcnt vmcnt({loads})"));
-        out.line(&format!("v_mul_f32 v17, 0x3fb8aa3b, v{}", at + 19));
-        out.line("v_exp_f32 v17, v17");
-        for i in 8..12 {
-            out.line(&format!("v_mul_f32 v{i}, v17, v{i}"));
+        out.line(&format!("v_mul_f32 v30, 0x3fb8aa3b, v{}", at + 19));
+        out.line("v_exp_f32 v30, v30");
+        out.line("v_mov_b32 v31, v30");
+        for value in 0..VALUES {
+            for word in [0, 2] {
+                let one = state(value, word);
+                out.line(&format!(
+                    "v_dual_mul_f32 v{one}, v{one}, v30 :: v_dual_mul_f32 v{0}, v{0}, v31",
+                    one + 1
+                ));
+            }
         }
         for i in 0..3 {
             let key = at + 4 * i;
-            dot(&mut out, key);
-            out.line(&format!("v_sub_f32 v16, v{}, v18", at + 16 + i));
-            out.line(&format!("v_mul_f32 v16, v{}, v16", at + 20 + i));
-            for j in 0..4 {
-                out.line(&format!("v_fma_f32 v{0}, v16, v{1}, v{0}", 8 + j, key + j));
+            dots(&mut out, key);
+            out.line(&format!("v_sub_f32 v{DOT}, v{}, v{DOT}", at + 16 + i));
+            out.line(&format!("v_mul_f32 v{DOT}, v{}, v{DOT}", at + 20 + i));
+            for value in 0..VALUES {
+                let lane = 8 * (value % 2) + 4 * (value / 2);
+                out.line(&format!(
+                    "v_mov_b32_dpp v{}, v{DOT} row_share:{lane} row_mask:0xf bank_mask:0xf",
+                    ERROR + value
+                ));
+            }
+            for value in (0..VALUES).step_by(2) {
+                for word in 0..4 {
+                    let other = word ^ 1;
+                    out.line(&format!(
+                        "v_dual_fmac_f32 v{}, v{}, v{} :: v_dual_fmac_f32 v{}, v{}, v{}",
+                        state(value, word),
+                        ERROR + value,
+                        key + word,
+                        state(value + 1, other),
+                        ERROR + value + 1,
+                        key + other
+                    ));
+                }
             }
         }
-        dot(&mut out, at + 12);
+        dots(&mut out, at + 12);
         ops(
             &mut out,
-            "v_mul_f32 v18, 0x3db504f3, v18
-s_mov_b32 exec_lo, 1
-global_store_dword v6, v18, s[10:11]
+            &format!(
+                "v_mul_f32 v{DOT}, 0x3db504f3, v{DOT}
+s_mov_b32 exec_lo, 0x1111
+global_store_dword v6, v{DOT}, s[10:11]
 s_mov_b32 exec_lo, -1
 s_add_u32 s10, s10, s19
 s_addc_u32 s11, s11, 0
 s_sub_u32 s13, s13, 1
 s_cmp_eq_u32 s13, 0
-s_cbranch_scc1 .Lstepped",
+s_cbranch_scc1 .Lstepped"
+            ),
         );
         issue(&mut out, set);
     }
     out.line("s_branch .Ltoken");
     out.label(".Lstepped");
-    ops(
-        &mut out,
-        "s_waitcnt vmcnt(0)
-global_store_dwordx4 v5, v[8:11], s[8:9]
-s_wait_storecnt 0x0",
-    );
+    out.line("s_waitcnt vmcnt(0)");
+    for value in 0..VALUES {
+        let from = STATE + 4 * value;
+        out.line(&format!(
+            "global_store_dwordx4 v5, v[{from}:{}], s[8:9] offset:{}",
+            from + 3,
+            512 * value
+        ));
+    }
+    out.line("s_wait_storecnt 0x0");
     out.label(".Ldone");
     out.line("s_endpgm");
     out.finish()

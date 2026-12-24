@@ -210,7 +210,7 @@ use super::{
     nano_int16_q5k_up_program, nano_int16_q6k_program, nano_int16_q6k_up_program,
     nano_int16_q8_program, nano_int16_q8_up_program, nano_int16_quantize_program,
     nano_product_program, nano_product_tiles_program, nano_rows_combine_program,
-    nano_rows_fold_program, nano_rows_mix_program, nano_rows_visit_program,
+    nano_rows_fold_program, nano_rows_join_program, nano_rows_mix_program, nano_rows_visit_program,
     nano_sparse_dots_program, nano_sparse_join_program, nano_sparse_norm_program,
     nano_sparse_scores_program, nano_sparse_select_program, nano_sparse_shares_program,
     nano_sparse_sums_program, nano_sparse_turn_program, nano_step_combine_program,
@@ -2831,6 +2831,9 @@ pub(super) fn build_nano_rows_visit(emitter: Emitter) -> Result<NativeModule, Em
 }
 pub(super) fn build_nano_rows_combine(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_combine_spec())
+}
+pub(super) fn build_nano_rows_join(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_rows_join_spec())
 }
 pub(super) fn build_nano_rows_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_mix_spec())
@@ -7141,13 +7144,14 @@ fn conv_causal_spec() -> ModuleSpec {
 fn nano_delta_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanogdp1");
-    source_bytes[16..18].copy_from_slice(&256_u16.to_le_bytes());
+    source_bytes[16..18].copy_from_slice(&128_u16.to_le_bytes());
     source_bytes[18..20].copy_from_slice(&48_u16.to_le_bytes());
     ModuleSpec {
         instruction_set_version: "gfx1201-nano-delta-v1",
         kernel_abi_version: 1,
         kernarg_bytes: 48,
-        compute_pgm_rsrc1: 0xe00c_000f,
+        // Eighteen granules hold v0 to v143.
+        compute_pgm_rsrc1: 0xe00c_0011,
         source_bytes,
         program: nano_delta_program().to_vec(),
     }
@@ -7198,14 +7202,14 @@ fn nano_book_product_spec() -> ModuleSpec {
 fn nano_product_tiles_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanotil1");
-    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[16..18].copy_from_slice(&128_u16.to_le_bytes());
     source_bytes[18..20].copy_from_slice(&64_u16.to_le_bytes());
     ModuleSpec {
         instruction_set_version: "gfx1201-nano-product-tiles-v1",
         kernel_abi_version: 1,
         kernarg_bytes: 64,
-        // The denormal modes of `nano_product_spec`, or the bits would differ from its rows'.
-        compute_pgm_rsrc1: 0xe00f_000b,
+        // The denormal modes of `nano_product_spec`, or the bits would differ from its rows'. 26 granules hold v0 to v207.
+        compute_pgm_rsrc1: 0xe00f_0019,
         source_bytes,
         program: nano_product_tiles_program().to_vec(),
     }
@@ -7563,6 +7567,13 @@ fn nano_rows_combine_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001b,
         program: nano_rows_combine_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-rows-combine-v1", b"gfx1201-nanorwco")
+    }
+}
+fn nano_rows_join_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0019,
+        program: nano_rows_join_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-rows-join-v1", b"gfx1201-nanorwjo")
     }
 }
 fn nano_rows_mix_spec() -> ModuleSpec {
@@ -9529,6 +9540,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-int16-iq1s-v1" => Ok(nano_int16_iq1s_spec()),
         "gfx1201-nano-rows-visit-v1" => Ok(nano_rows_visit_spec()),
         "gfx1201-nano-rows-combine-v1" => Ok(nano_rows_combine_spec()),
+        "gfx1201-nano-rows-join-v1" => Ok(nano_rows_join_spec()),
         "gfx1201-nano-rows-mix-v1" => Ok(nano_rows_mix_spec()),
         "gfx1201-nano-rows-fold-v1" => Ok(nano_rows_fold_spec()),
         "gfx1201-nano-step-route-v1" => Ok(nano_step_route_spec()),

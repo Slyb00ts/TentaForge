@@ -204,14 +204,21 @@ impl IndexNorm {
             .map(|&a| (f64::from(a) - mean).powi(2))
             .sum::<f64>()
             / count;
-        let mut row = Vec::with_capacity(640);
-        row.extend_from_slice(key);
-        row.extend_from_slice(value);
-        for ((&a, &g), &b) in index.iter().zip(&self.gain).zip(&self.bias) {
-            let unit = (f64::from(a) - mean) / (spread + 1e-6).sqrt();
-            row.push((unit * f64::from(g) + f64::from(b)) as f32);
+        let mut row = [0.; 640];
+        let (keys, rest) = row.split_at_mut(256);
+        let (values, codes) = rest.split_at_mut(256);
+        if [key.len(), value.len(), index.len()] != [256, 256, 128] {
+            return None;
         }
-        tenta_numerics::nano_cache::target_row(row.as_slice().try_into().ok()?)
+        keys.copy_from_slice(key);
+        values.copy_from_slice(value);
+        let spread = (spread + 1e-6).sqrt();
+        let sides = self.gain.iter().zip(&self.bias);
+        for ((code, &a), (&g, &b)) in codes.iter_mut().zip(index).zip(sides) {
+            let unit = (f64::from(a) - mean) / spread;
+            *code = (unit * f64::from(g) + f64::from(b)) as f32;
+        }
+        tenta_numerics::nano_cache::target_row(&row)
     }
 }
 
