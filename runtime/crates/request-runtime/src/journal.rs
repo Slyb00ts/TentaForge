@@ -37,8 +37,14 @@
 //!
 //! A record is named by its position and the position is inside the digest that seals it, so a
 //! record copied to another name does not decode there. Replay stops at the first position the
-//! medium does not hold: what comes back is the longest uninterrupted prefix, which is exactly what
+//! medium does not hold: what comes back is the longest uninterrupted run, which is exactly what
 //! a crash leaves behind when every record is one atomic install.
+//!
+//! ## Where the journal begins
+//!
+//! Settled attempts are let go ([`crate::submission::SubmissionJournal::collect_settled`]), always the oldest first, so
+//! what the medium holds stays one run of records. [`HEAD_NAME`] says where it begins, and it is written before a record is
+//! removed: a crash in between leaves records that no replay reads.
 
 use crate::canonical::{CanonicalReader, CanonicalWriter, schema};
 use crate::consumption::ConsumedAdmission;
@@ -86,6 +92,44 @@ pub fn record_name(position: u64) -> String {
     name.push_str("submission-");
     name.extend(digits.iter().map(|digit| char::from(*digit)));
     name
+}
+
+/// The name of the journal's head: the position of the first record the medium holds.
+pub const HEAD_NAME: &str = "submission-head";
+
+/// The digest that seals a head.
+fn head_seal(first: u64) -> StepCommitResult<ContentHash> {
+    let mut writer = CanonicalWriter::new();
+    writer.text("submission-journal-head");
+    writer.u32(JOURNAL_SCHEMA_VERSION);
+    writer.u64(first);
+    writer.hash(schema("submission-journal-head", 1)?)
+}
+
+/// The bytes of a head that names `first`.
+pub fn encode_head(first: u64) -> StepCommitResult<Vec<u8>> {
+    let mut writer = CanonicalWriter::new();
+    writer.u32(JOURNAL_SCHEMA_VERSION);
+    writer.u64(first);
+    writer.digest(&head_seal(first)?);
+    Ok(writer.into_bytes())
+}
+
+/// Reads a head back, refusing another version and bytes that its digest does not seal.
+pub fn decode_head(bytes: &[u8]) -> StepCommitResult<u64> {
+    let mut reader = CanonicalReader::new(bytes);
+    let version = reader.u32()?;
+    if version != JOURNAL_SCHEMA_VERSION {
+        return Err(StepCommitRefusal::UnknownVariant {
+            subject: VariantSubject::RecordKind,
+            code: version,
+        });
+    }
+    let first = reader.u64()?;
+    if reader.digest()? != head_seal(first)? {
+        return Err(StepCommitRefusal::ChecksumMismatch);
+    }
+    Ok(first)
 }
 
 /// What a record says happened.
@@ -223,6 +267,21 @@ pub enum JournalRecord {
 }
 
 impl JournalRecord {
+    /// The attempt that the record is about.
+    #[must_use]
+    pub fn intent(&self) -> u64 {
+        match self {
+            Self::Opened(opened) => opened.id,
+            Self::AllocationRecorded { key } => key.intent().get(),
+            Self::AllocationAllocated { intent, .. }
+            | Self::Prepared { intent, .. }
+            | Self::Advanced { intent, .. }
+            | Self::ReleaseBegun { intent, .. }
+            | Self::Tombstoned { intent, .. }
+            | Self::ReleaseFinished { intent, .. } => *intent,
+        }
+    }
+
     #[must_use]
     pub const fn kind(&self) -> JournalRecordKind {
         match self {

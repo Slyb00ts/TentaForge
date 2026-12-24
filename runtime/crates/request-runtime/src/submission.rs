@@ -918,6 +918,10 @@ pub struct SubmissionJournal<S: BlockStore = RecordingStore> {
     /// at a position the journal has since moved past rules out nothing that happened in between.
     /// It is not held in memory across a restart — it is the number of records on the medium.
     position: u64,
+    /// The first position the medium holds: the records before it belonged to attempts that were let go.
+    first: u64,
+    /// Where the records of each held attempt begin.
+    began: BTreeMap<u64, u64>,
     /// Whether a medium write was refused. See the type's own note.
     poisoned: bool,
 }
@@ -960,6 +964,8 @@ impl<S: BlockStore> SubmissionJournal<S> {
             stop_after: None,
             next_intent: 1,
             position: 0,
+            first: 1,
+            began: BTreeMap::new(),
             poisoned: false,
         }
     }
@@ -981,7 +987,15 @@ impl<S: BlockStore> SubmissionJournal<S> {
     }
 
     fn replay(&mut self) -> StepCommitResult<()> {
-        let mut position = 0_u64;
+        if let Some(head) = self
+            .medium
+            .read(crate::journal::HEAD_NAME)
+            .map_err(StepCommitRefusal::from)?
+        {
+            self.first = crate::journal::decode_head(&head)?;
+        }
+        let mut position = self.first.saturating_sub(1);
+        self.position = position;
         loop {
             let next = position
                 .checked_add(1)
@@ -994,11 +1008,67 @@ impl<S: BlockStore> SubmissionJournal<S> {
                 break;
             };
             let record = decode_record(&bytes, next)?;
-            self.apply(&record)?;
+            self.position = next;
+            // attempts may overlap, so one that was let go may have records behind the first of an attempt that is held
+            let held = self.began.keys().next();
+            if held.is_none_or(|oldest| record.intent() >= *oldest) {
+                self.apply(&record)?;
+            }
             position = next;
         }
-        self.position = position;
         Ok(())
+    }
+
+    /// **Lets the settled attempts go, all but the newest one**: chapter 22's joint collection of an intent and its
+    /// allocation records. An attempt is settled once it is terminal and every lease of it has its tombstone. The oldest go
+    /// first and nothing behind an unsettled one does, so what the medium holds stays one run of records. An attempt that
+    /// was let go is unknown from then on, and an allocation under its key is refused.
+    ///
+    /// Without it a request kept 5.8 KB of its journal for every token of its answer (TF-P02-142).
+    pub fn collect_settled(&mut self) -> StepCommitResult<usize> {
+        self.admit_use()?;
+        let newest = self.began.keys().next_back().copied();
+        let settled: Vec<u64> = self
+            .began
+            .keys()
+            .copied()
+            .take_while(|intent| Some(*intent) != newest && self.is_settled(*intent))
+            .collect();
+        let first = self.began.values().nth(settled.len()).copied();
+        let Some(first) = first.filter(|first| *first > self.first) else {
+            return Ok(0);
+        };
+        let head = crate::journal::encode_head(first)?;
+        let removed = self
+            .medium
+            .publish(crate::journal::HEAD_NAME, &head)
+            .and_then(|()| self.medium.barrier())
+            .and_then(|()| {
+                (self.first..first).try_for_each(|gone| self.medium.remove(&record_name(gone)))
+            });
+        if let Err(refusal) = removed {
+            self.poisoned = true;
+            return Err(StepCommitRefusal::from(refusal));
+        }
+        self.first = first;
+        for intent in &settled {
+            self.began.remove(intent);
+            self.intents.remove(intent);
+            while let Some((&key, _)) = self.allocations.range(owned_by(*intent)).next() {
+                self.allocations.remove(&key);
+            }
+        }
+        Ok(settled.len())
+    }
+
+    /// Whether nothing of an attempt is open any more: it is terminal and each of its allocations is released.
+    fn is_settled(&self, intent: u64) -> bool {
+        let terminal = |record: &SubmissionIntentRecord| record.state().is_terminal();
+        self.intents.get(&intent).is_some_and(terminal)
+            && self
+                .allocations
+                .range(owned_by(intent))
+                .all(|(_, record)| record.state() == AllocationState::Released)
     }
 
     /// The same journal, told to stop after `count` of its own writes.
@@ -1024,6 +1094,15 @@ impl<S: BlockStore> SubmissionJournal<S> {
     #[must_use]
     pub const fn position(&self) -> u64 {
         self.position
+    }
+
+    /// How many records the medium holds, and of how many attempts.
+    #[must_use]
+    pub fn held(&self) -> (u64, usize) {
+        (
+            (self.position + 1).saturating_sub(self.first),
+            self.began.len(),
+        )
     }
 
     /// How many writes this journal has applied since it was opened.
@@ -1120,6 +1199,10 @@ impl<S: BlockStore> SubmissionJournal<S> {
                 });
             }
             return Ok(existing.clone());
+        }
+        // an attempt that was let go had its tombstones: its key makes no second lease
+        if self.began.keys().next().is_some_and(|held| slot.0 < *held) {
+            return Err(StepCommitRefusal::UnknownIntent { intent: slot.0 });
         }
         let record = JournalRecord::AllocationRecorded { key };
         self.write(Some(ResolverStep::RecordAllocationKey), &record)?;
@@ -1634,6 +1717,7 @@ impl<S: BlockStore> SubmissionJournal<S> {
                     .checked_add(1)
                     .ok_or(StepCommitRefusal::SequenceExhausted)?;
                 self.next_intent = self.next_intent.max(next);
+                self.began.insert(opened.id, self.position);
             }
             JournalRecord::AllocationRecorded { key } => {
                 self.allocations.insert(

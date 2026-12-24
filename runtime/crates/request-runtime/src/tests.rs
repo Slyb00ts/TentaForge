@@ -2633,6 +2633,94 @@ fn prepared_is_never_visible_partially() {
     }
 }
 
+/// Settles an attempt that [`resolve`] prepared: the device answered and its pins were released on that.
+fn settle<S: tenta_state::tiering::persistent::BlockStore>(
+    journal: &mut SubmissionJournal<S>,
+    intent: SubmissionIntentId,
+) {
+    for state in [IntentState::Dispatched, IntentState::Running] {
+        journal.advance(intent, state).expect("the device's answer");
+    }
+    journal
+        .release_pins(intent, LeaseReleaseEvidence::Completion)
+        .expect("the pins go on a completion");
+}
+
+/// The settled attempts before the newest go, with their allocations; an unsettled one stays and keeps what lies behind it.
+/// The key of an attempt that was let go makes no second lease.
+#[test]
+fn settled_attempts_go_and_an_unsettled_one_stays() {
+    let mut journal = SubmissionJournal::new();
+    let attempts: Vec<_> = (0..4)
+        .map(|_| resolve(&mut journal).expect("a resolution"))
+        .collect();
+    assert_eq!(journal.collect_settled().expect("nothing is settled"), 0);
+    for settled in [0, 1, 3] {
+        settle(&mut journal, attempts[settled]);
+    }
+    assert_eq!(journal.collect_settled().expect("two go"), 2);
+    assert_eq!(journal.collect_settled().expect("no more go"), 0);
+    for gone in [0, 1] {
+        assert!(matches!(
+            journal.record(attempts[gone]),
+            Err(StepCommitRefusal::UnknownIntent { .. })
+        ));
+        assert!(journal.allocations_of(attempts[gone]).is_empty());
+        let key = AllocationKey::seal(attempts[gone], 0, hash("requirement")).expect("a key");
+        assert!(matches!(
+            journal.record_allocation(key),
+            Err(StepCommitRefusal::UnknownIntent { .. })
+        ));
+    }
+    assert_eq!(journal.unresolved(), vec![attempts[2]]);
+    // the last one is settled too, and it stays as the newest
+    settle(&mut journal, attempts[2]);
+    assert_eq!(journal.collect_settled().expect("one goes"), 1);
+    assert_eq!(journal.held().1, 1);
+    let next = resolve(&mut journal).expect("a resolution behind the collection");
+    assert_eq!(
+        next.get(),
+        attempts[3].get() + 1,
+        "an identity is never used again"
+    );
+}
+
+/// **A process that dies inside a collection loses nothing that was not settled**: whatever operation the medium stops at,
+/// the reopened journal holds every attempt from the unsettled one on, as it was, and its position.
+///
+/// **Mutation.** Remove the records before the head is written: the reopened journal is empty and this fails.
+#[test]
+fn a_crash_inside_a_collection_keeps_every_unsettled_attempt() {
+    use tenta_state::tiering::persistent::RecordingStore;
+    let build = |medium: RecordingStore| {
+        let mut journal = SubmissionJournal::over(medium);
+        let attempts: Vec<_> = (0..3)
+            .map(|_| resolve(&mut journal).expect("a resolution"))
+            .collect();
+        settle(&mut journal, attempts[0]);
+        settle(&mut journal, attempts[1]);
+        (journal, attempts)
+    };
+    let (mut whole, _) = build(RecordingStore::new());
+    let before = whole.medium().operations().len();
+    assert_eq!(whole.collect_settled().expect("a collection"), 2);
+    let after = whole.medium().operations().len();
+    assert!(after > before + 2, "a head, a barrier and the records");
+    for stop in before..=after {
+        let (mut journal, attempts) = build(RecordingStore::new().interrupting_after(stop));
+        assert_eq!(journal.collect_settled().is_ok(), stop == after, "{stop}");
+        let reopened = SubmissionJournal::recover(journal.medium().restarted())
+            .expect("a journal replayed from the medium");
+        assert_eq!(reopened.position(), journal.position(), "{stop}");
+        assert_eq!(reopened.unresolved(), vec![attempts[2]], "{stop}");
+        assert_eq!(
+            reopened.record(attempts[2]).expect("the unsettled attempt"),
+            journal.record(attempts[2]).expect("the unsettled attempt"),
+            "{stop}"
+        );
+    }
+}
+
 #[test]
 fn intent_state_machine_rejects_skipped_and_reversed_states() {
     // Every ordered pair against the one table.

@@ -19230,6 +19230,7 @@ mod cached_room;
 mod chat_completions;
 mod decode_gap;
 mod device_lost;
+mod ending_requests;
 mod gathered_prompts;
 mod mixed_rounds;
 mod prefill_slices;

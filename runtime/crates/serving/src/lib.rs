@@ -144,6 +144,7 @@ pub mod dspine;
 pub mod encode;
 pub mod encoder_model;
 pub mod encoding;
+pub(crate) mod ended_requests;
 pub mod engine;
 pub mod entry;
 pub mod error;

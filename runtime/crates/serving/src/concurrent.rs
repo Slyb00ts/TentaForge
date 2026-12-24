@@ -1679,6 +1679,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .collect();
         self.round_waiting.retain(|slot| generating.contains(slot));
         self.mixed_riding.retain(|slot| generating.contains(slot));
+        // **The seats that ended in a round are closed behind it, a turn each**, and before anything new begins. To close
+        // one may bring in the round in flight, which a seat that cannot rewind already has a step in, and it gives the
+        // seat's memory back. The round's other tokens stood ready behind each of them (32 clients of a model over three
+        // cards, 16 of which ended at once: a round and then 2.6 ms a seat).
+        if self.round_waiting.is_empty() {
+            let closed = self.close_completed(runtime, clock, audit)?;
+            if closed != Turn::Idle {
+                return Ok(closed);
+            }
+        }
         // **Between two decode rounds, one prefill slice**, shared by the seats whose prompts are
         // not yet written. Never inside a round, whose rows are prepared and waiting to be
         // claimed. See [`tenta_schedule::planner::HOLD`] for the bound this gives a decoding client.
@@ -1960,11 +1970,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 .get(chosen)
                 .is_some_and(|seat| seat.flight.is_generating());
         if ended {
-            return Ok(if self.close_seat(chosen, runtime, clock, audit)? {
-                Turn::Finished { request, slot }
-            } else {
-                Turn::Failed { request, slot }
-            });
+            if !self.round_waiting.is_empty() {
+                return Ok(Turn::Stepped { request, slot });
+            }
+            return self.close_completed(runtime, clock, audit);
         }
         end.stop(tenta_device::hot_trace::Point::DriverSeatEnd);
         Ok(Turn::Stepped { request, slot })
@@ -4632,7 +4641,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             let gone = self
                 .seated
                 .get_mut(index)
-                .is_some_and(|seat| seat.transport.peer_gone());
+                .is_some_and(|seat| seat.flight.is_generating() && seat.transport.peer_gone());
             if !gone {
                 index += 1;
                 continue;
@@ -4714,6 +4723,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             subject: "a failed seat leaving the batch",
             reason: format!("{error:?}"),
         })?;
+        seat.flight.let_go();
         self.failures.push((request, refusal));
         Ok(())
     }

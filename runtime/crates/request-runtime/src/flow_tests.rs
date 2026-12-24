@@ -2405,16 +2405,18 @@ fn prepared_context_is_exact_and_shared_across_step_calls() {
     let mut flow = RequestFlow::open(setup).expect("an opened flow");
     flow.choose_plan(&[PlanEpoch::initial()]).expect("a plan");
     flow.prefill().expect("a prefill");
-    flow.decode_step().expect("a decode step");
-
     let prefill_intent =
         tenta_executor::identity::SubmissionIntentId::new(1).expect("the prefill intent");
     let decode_intent =
         tenta_executor::identity::SubmissionIntentId::new(2).expect("the decode intent");
-    let prefill_record = flow
+    // Read here: the decode step's commit lets this attempt go.
+    let prefill_record = &flow
         .journal()
         .record(prefill_intent)
-        .expect("the prefill record");
+        .expect("the prefill record")
+        .clone();
+    flow.decode_step().expect("a decode step");
+
     let decode_record = flow
         .journal()
         .record(decode_intent)
@@ -3710,8 +3712,17 @@ fn end_to_end_request_completes_over_stub_backend() {
     let attempts = record.commits() + 1;
     assert_eq!(record.pins_released(), attempts);
     assert_eq!(flow.released_pins().len(), attempts);
+    // The attempts before the last commit's were let go, which only a settled attempt is. The last commit's and the one
+    // behind it are still held.
     for intent in 1..=attempts as u64 {
         let id = tenta_executor::identity::SubmissionIntentId::new(intent).expect("an intent");
+        if intent + 1 < attempts as u64 {
+            assert!(matches!(
+                flow.journal().record(id),
+                Err(StepCommitRefusal::UnknownIntent { .. })
+            ));
+            continue;
+        }
         let held = flow.journal().record(id).expect("a record");
         assert_eq!(
             held.state(),
@@ -5360,8 +5371,33 @@ fn sixty_four_step_digest() -> String {
     .expect("an accepted request");
     let mut flow = RequestFlow::open(setup).expect("an opened flow");
     flow.choose_plan(&[PlanEpoch::initial()]).expect("a plan");
-    flow.prefill().expect("a prefill");
-    flow.run_to_stop().expect("a generation");
+    // Everything of an attempt's record but its admission (the nonce again): the attempt key, the state, the intent, the
+    // preconditions and the resolved snapshot, with every hash they hold. Read behind its step, before a later commit lets
+    // it go.
+    let mut intents = String::new();
+    let mut read = |flow: &RequestFlow<_, _>, raw: u64| {
+        let id = tenta_executor::identity::SubmissionIntentId::new(raw).expect("an intent");
+        let record = flow.journal().record(id).expect("the newest attempt");
+        intents += &format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?}\n",
+            record.id(),
+            record.key(),
+            record.state(),
+            record.intent(),
+            record.preconditions(),
+            record.snapshot()
+        );
+    };
+    for raw in 1..=2 {
+        assert_eq!(flow.prefill_chunks(1).expect("a chunk"), 1);
+        read(&flow, raw);
+    }
+    for raw in 3..=66 {
+        assert_eq!(flow.decode_once().expect("a step"), 1);
+        read(&flow, raw);
+    }
+    assert!(!flow.is_generating(), "the budget is 64 tokens");
+    flow.close_generation().expect("closed");
     flow.finish().expect("a finalized request");
     assert_eq!(
         flow.commits(),
@@ -5382,31 +5418,7 @@ fn sixty_four_step_digest() -> String {
         };
         digest.update(format!("{} {length}\n", operation.label()).as_bytes());
     }
-    let mut intents = 0;
-    for raw in 1..=1_000u64 {
-        let Ok(id) = tenta_executor::identity::SubmissionIntentId::new(raw) else {
-            break;
-        };
-        let Ok(record) = flow.journal().record(id) else {
-            break;
-        };
-        // Everything of the record but its admission (the nonce again): the attempt key, the state,
-        // the intent, the preconditions and the resolved snapshot, with every hash they hold.
-        digest.update(
-            format!(
-                "{:?} {:?} {:?} {:?} {:?} {:?}\n",
-                record.id(),
-                record.key(),
-                record.state(),
-                record.intent(),
-                record.preconditions(),
-                record.snapshot()
-            )
-            .as_bytes(),
-        );
-        intents += 1;
-    }
-    assert!(intents >= 64, "{intents} journal intents");
+    digest.update(intents.as_bytes());
     digest
         .finalize()
         .iter()
@@ -5599,4 +5611,30 @@ fn a_stopped_stream_writes_no_flush_at_a_capacity_end() {
     flow.end_for_capacity()
         .expect("a capacity end after a stop");
     assert_eq!(flow.commits(), commits, "no flush after a stop");
+}
+
+/// **A flow's journal does not grow with its answer** (TF-P02-142): behind every commit it holds the newest attempt and at
+/// most one more, in memory and on its medium, and a reopened journal goes on where this one stands.
+///
+/// **Mutation.** Take the collection out of the commit: the journal holds an attempt a step and this fails.
+#[test]
+fn the_journal_of_a_long_answer_holds_its_newest_attempts_alone() {
+    let mut flow = RequestFlow::open(setup(&[0, 1, 2, 5])).expect("an opened flow");
+    flow.choose_plan(&[PlanEpoch::initial()]).expect("a plan");
+    flow.prefill().expect("a prefill");
+    let mut steps = 0;
+    while flow.is_generating() && flow.decode_once().expect("a step") > 0 {
+        steps += 1;
+        let (records, attempts) = flow.journal().held();
+        assert!(
+            attempts <= 2 && records <= 16,
+            "{attempts} attempts in {records} records after {steps} steps"
+        );
+        let reopened =
+            crate::submission::SubmissionJournal::recover(flow.journal().medium().restarted())
+                .expect("a journal that begins behind its first record");
+        assert_eq!(reopened.held(), (records, attempts));
+        assert_eq!(reopened.position(), flow.journal().position());
+    }
+    assert!(steps >= 4, "{steps} steps show nothing");
 }

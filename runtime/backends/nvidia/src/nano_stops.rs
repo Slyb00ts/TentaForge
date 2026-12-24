@@ -26,8 +26,8 @@ const SIZES: usize = MOST_TOKENS.ilog2() as usize + 1;
 /// The rows of the pass in which a layer was last timed, and what the layer took the card.
 type Timed = Option<(usize, Duration)>;
 
-/// The last time of each kind of layer in a pass of each size. A pass of a few rows runs other kernels than one of many, so
-/// the time of one does not foretell the other's.
+/// The time of each kind of layer in a pass of each size, from its last ones. A pass of a few rows runs other kernels than
+/// one of many, so the time of one does not foretell the other's.
 #[derive(Clone, Copy, Default)]
 struct Pace([[Timed; SIZES]; KINDS]);
 
@@ -42,22 +42,31 @@ impl Pace {
         (rows.max(1).ilog2() as usize).min(SIZES - 1)
     }
 
+    /// `spent` of a pass of `timed` rows, for one of `rows` of the same size.
+    fn scaled(spent: Duration, timed: usize, rows: usize) -> Duration {
+        spent.mul_f64((PASS_ROWS + rows) as f64 / (PASS_ROWS + timed) as f64)
+    }
+
+    /// A slower time counts at once and a faster one by a quarter. A card at its power limit runs one layer faster behind a
+    /// pause than it runs each of several in a row, and a turn that ends late holds every decoding client.
     fn timed(&mut self, layer: usize, rows: usize, spent: Duration) {
-        self.0[kind(layer)][Self::size(rows)] = Some((rows, spent));
+        let last = &mut self.0[kind(layer)][Self::size(rows)];
+        let before = last.map(|(timed, before)| Self::scaled(before, timed, rows));
+        let faster = before.map_or(Duration::ZERO, |before| before.saturating_sub(spent));
+        *last = Some((rows, spent + faster * 3 / 4));
     }
 
     /// What a layer of the kind takes in a pass of `rows`, from its last time in one of that size. Without one it is no more
     /// than the time of the next larger size, or than that of the next smaller one for as many times the rows.
     fn of(&self, kind: usize, rows: usize) -> Option<Duration> {
         let (smaller, others) = self.0[kind].split_at(Self::size(rows));
-        let share = |own: usize, all: usize| own as f64 / all.max(1) as f64;
         if let Some((timed, spent)) = others[0] {
-            return Some(spent.mul_f64(share(PASS_ROWS + rows, PASS_ROWS + timed)));
+            return Some(Self::scaled(spent, timed, rows));
         }
         let larger = others.iter().flatten().next().map(|(_, spent)| *spent);
         larger.or_else(|| {
             let (timed, spent) = smaller.iter().flatten().next_back()?;
-            Some(spent.mul_f64(share(rows, *timed)))
+            Some(spent.mul_f64(rows as f64 / (*timed).max(1) as f64))
         })
     }
 
@@ -295,6 +304,14 @@ mod tests {
         let mut tail = Pace::default();
         (0..40).for_each(|layer| tail.timed(layer, 5, Duration::from_micros(500)));
         assert_eq!(full(&tail), 0);
+        // A faster time shortens the forecast by a quarter of what it gained, a slower one lengthens it at once.
+        let mut capped = Pace::default();
+        let one = |pace: &Pace, left| pace.layers(ms(left), 2048, 0..1);
+        capped.timed(0, 2048, ms(20));
+        capped.timed(0, 2048, ms(12));
+        assert_eq!([one(&capped, 17), one(&capped, 18)], [0, 1]);
+        capped.timed(0, 2048, ms(25));
+        assert_eq!([one(&capped, 24), one(&capped, 25)], [0, 1]);
         // Every kind has its own time.
         let other = kinds.iter().position(|&k| k != kinds[0]).unwrap();
         pace.timed(other, 1024, ms(30));

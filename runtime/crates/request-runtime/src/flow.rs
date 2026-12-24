@@ -2025,6 +2025,13 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         Ok(output)
     }
 
+    /// **What an ended flow kept of its steps**: the commit store, the consumption records and the submission journal, a few
+    /// records a token. Nothing reads them again, and freeing them takes time that grows with the answer, so the caller
+    /// chooses where it is spent. The backend's handle and the slot are given back here.
+    pub fn into_history(self) -> (S, AdmissionConsumption, SubmissionJournal) {
+        (self.store, self.consumption, self.journal)
+    }
+
     /// The steps entered, in the order they were entered.
     #[must_use]
     pub fn trace(&self) -> &[FlowStep] {
@@ -2631,6 +2638,8 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             .journal
             .release_pins(intent, LeaseReleaseEvidence::Completion)?;
         self.released_pins.extend(released);
+        // The commit is in the store and the attempt has its tombstones, so the attempts before it go.
+        self.journal.collect_settled()?;
         phase.stop(tenta_device::hot_trace::Point::FlowCommitRelease);
         let phase = tenta_device::hot_trace::Span::start();
 

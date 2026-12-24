@@ -2604,7 +2604,7 @@ impl ServingEntry {
         self.governor
             .settle(hold, u64::try_from(generated_tokens).unwrap_or(u64::MAX));
 
-        Ok(ServingAnswer {
+        let answer = ServingAnswer {
             request: identifier,
             slot,
             text,
@@ -2643,7 +2643,9 @@ impl ServingEntry {
             // this is a value that has not been taken yet and is overwritten before the answer
             // leaves the entry.
             entry_wall: Duration::ZERO,
-        })
+        };
+        crate::ended_requests::free_beside_the_rounds(flow.into_history());
+        Ok(answer)
     }
 
     /// Chapter 38.2: the encoder flow, with no decode loop and no state budget.
@@ -3963,6 +3965,11 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
     #[must_use]
     pub const fn request(&self) -> RequestId {
         self.identifier
+    }
+
+    /// Lets a request go that ends without an answer: what it kept of its steps is freed beside the rounds.
+    pub(crate) fn let_go(self) {
+        crate::ended_requests::free_beside_the_rounds(self.flow.into_history());
     }
 
     /// The slot, and therefore the sequence, this request's steps run on.

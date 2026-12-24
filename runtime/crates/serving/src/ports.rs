@@ -591,7 +591,8 @@ pub enum BusyRoom {
 /// changes the composition root and not the entry — and, more importantly, so the entry cannot
 /// quietly choose a store, a backend or an output-transform program of its own.
 pub trait FlowRuntime {
-    type Store: StepCommitStore;
+    /// `Send`: an ended request's store is freed on a thread of its own ([`crate::ended_requests`]).
+    type Store: StepCommitStore + Send + 'static;
     type Backend: FlowBackend;
 
     /// **Whether this runtime's backend hands seats out on demand** (ABI 41 group 38
