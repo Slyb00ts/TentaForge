@@ -141,6 +141,11 @@ pub(crate) const TOWER_PROFILE: &str = "qwen3vl-vision-tower";
 /// matrix in its file's encoding and F32 constants.
 use tenta_execution_artifact::NEMOCHONK_VISION_PROFILE_NAME as NANO_TOWER_PROFILE;
 
+/// Whether a profile is a vision tower's.
+pub(crate) fn is_tower(profile: &str) -> bool {
+    profile == TOWER_PROFILE || profile == NANO_TOWER_PROFILE
+}
+
 /// Whether `code` is an encoding NemoChonk Nano's tower keeps a tensor in whose GGUF type its products read.
 fn nano_tower_reads(code: u32) -> bool {
     crate::nano_price::unit_types()

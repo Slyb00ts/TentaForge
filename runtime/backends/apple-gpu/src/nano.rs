@@ -67,7 +67,7 @@ use plan::NanoPlan;
 use products::NanoTiles;
 use rows::NanoRows;
 use sparse::Codes;
-pub(crate) use tower::NanoTower;
+pub(crate) use tower::{NanoTower, price as tower_price};
 use turns::{PassSpan, RowKind};
 
 /// The blocks of sixteen positions the host counts, in an extent.

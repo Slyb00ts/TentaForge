@@ -36220,120 +36220,68 @@ mod ",
         assert!(USAGE.contains("  --mmproj <file>    for `serve`"));
     }
 
-    /// **A planned vision tower is held where its backend keeps it** (TF-P02-136): on AMD the
-    /// weights and the working set on the card and one row pool of two half-precision regions in host
-    /// memory whatever the seats;
-    /// on the CPU one pool of two `f32` regions and one working set whatever the seats; the figures of
-    /// the Qwen 3.8 mmproj (4,096 rows of 5,120, hidden 1,152, feed-forward 4,304, merge 2).
+    /// **A planned vision tower is held where its backend keeps it** (TF-P02-136), over the window the backend answers
+    /// through group 24 beside the tower's manifest and metadata (ABI 57 and 58): on AMD the weights and the window on the
+    /// card and one row pool of two half-precision regions in host memory beside the host bytes it answers; on the CPU the
+    /// answer alone, its one pool among it; nothing a seat on either. The rows of the Qwen 3.8 mmproj (4,096 of 5,120).
+    ///
+    /// **Mutation.** Ignore `window` in `tower_sizing`, count the CPU's pool beside its answer, or drop AMD's host bytes:
+    /// this fails.
     #[test]
     fn a_planned_tower_is_held_where_its_backend_keeps_it() {
-        let block = (4096, 5120, 1152, 4304, 2);
-        let working = 16_384 * (5 * 1152 + 4304) * 4;
-        let amd = backend::tower_sizing(backend::Backend::Amd, 900, block, None);
-        assert_eq!(amd.at(3), (900 + working, 2 * 4096 * 5120 * 2));
+        let rows = (4096, 5120);
+        let window = backend::TowerWindow {
+            device: 407_300_000,
+            host: 70_000_000,
+        };
+        let amd = backend::tower_sizing(backend::Backend::Amd, 900, rows, window);
+        assert_eq!(
+            amd.at(3),
+            (900 + window.device, 80 * 1024 * 1024 + window.host),
+            "two 40 MiB regions and the backend's own host bytes"
+        );
         assert_eq!(amd.at(1), amd.at(64), "the pool whatever the seats");
-        assert_eq!(amd.at(3).1, 80 * 1024 * 1024, "two 40 MiB regions");
-        let cpu = backend::tower_sizing(backend::Backend::Cpu, 900, block, None);
-        // One pool of two maximal images (160 MiB) and the estimated window, whatever the seats,
-        // where the CPU answered nothing.
-        assert_eq!(cpu.at(2), (900 + 2 * 4096 * 5120 * 4 + working, 0));
+        let cpu = backend::tower_sizing(
+            backend::Backend::Cpu,
+            900,
+            rows,
+            backend::TowerWindow { host: 0, ..window },
+        );
+        assert_eq!(
+            cpu.at(2),
+            (900 + window.device, 0),
+            "the CPU's answer holds its pool"
+        );
         assert_eq!(cpu.at(64), cpu.at(1), "a seat added bytes");
         assert_eq!(cpu.pool_rows, 8192);
         assert_eq!(backend::TowerSizing::default().at(64), (0, 0));
     }
 
-    /// **A tower on a card that draws its image rows from one pool costs nothing a seat**
-    /// (TF-P02-136, the encoder cache of vLLM): the weights, the window and a pool of two maximal
-    /// images, whatever the seats.
-    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    /// **A tower on a card that draws its image rows from one pool costs nothing a seat** (TF-P02-136, the encoder cache of
+    /// vLLM): NVIDIA and the Apple GPU hold the weights, the window the backend answers and a pool of two maximal images,
+    /// whatever the seats.
+    #[cfg(any(
+        all(feature = "nvidia", any(target_os = "linux", target_os = "windows")),
+        all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+    ))]
     #[test]
     fn a_pooled_tower_costs_nothing_a_seat() {
-        let block = (4096, 5120, 1152, 4304, 2);
-        let working = 16_384 * (5 * 1152 + 4304) * 4;
-        let pool = 2 * 4096 * 5120 * 2;
-        let card = backend::tower_sizing(backend::Backend::Nvidia, 900, block, None);
-        assert_eq!(card.at(1), (900 + working + pool, 0));
-        assert_eq!(card.at(64), card.at(1), "a seat added bytes");
-        assert_eq!(card.pool_rows, 8192);
-    }
-
-    /// **The tower's window is the backend's answer where it gives one** (TF-P02-136), through group
-    /// 24 beside the tower's manifest and metadata (ABI 57 and 58): the CPU answers its whole
-    /// workspace (the one pool and the one working window its begin reserves), which replaces the
-    /// host's pool and estimate together; AMD's card bytes replace the estimate and its host bytes
-    /// are held beside its row pool of two half regions (the coordinator's item of 2026-11-18); with
-    /// no answer the estimate stands.
-    ///
-    /// **Mutation.** Ignore `window` in `tower_sizing`, count the CPU's pool beside its answer, drop
-    /// AMD's host bytes, or stop asking AMD in `prices_a_tower`: this fails.
-    #[test]
-    fn a_towers_window_is_the_backends_answer_where_it_gives_one() {
-        let block = (4096, 5120, 1152, 4304, 2);
-        let window = 407_300_000;
-        let answer = backend::TowerWindow {
-            device: window,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        let chosen = backend::Backend::Nvidia;
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        let chosen = backend::Backend::AppleGpu;
+        let window = backend::TowerWindow {
+            device: 407_300_000,
             host: 0,
         };
-        for chosen in [backend::Backend::Amd, backend::Backend::Cpu] {
-            assert!(backend::prices_a_tower(chosen));
-            let estimated = backend::tower_sizing(chosen, 900, block, None);
-            let answered = backend::tower_sizing(chosen, 900, block, Some(answer));
-            assert_eq!(answered.pool_rows, estimated.pool_rows);
-            assert_eq!(answered.at(1).1, estimated.at(1).1, "the host tier moved");
-            assert_ne!(answered.at(1).0, estimated.at(1).0);
-        }
-        let amd = backend::tower_sizing(backend::Backend::Amd, 900, block, Some(answer));
-        assert_eq!(amd.at(3), (900 + window, 2 * 4096 * 5120 * 2));
-        let amd = backend::tower_sizing(
-            backend::Backend::Amd,
-            900,
-            block,
-            Some(backend::TowerWindow {
-                device: window,
-                host: 70_000_000,
-            }),
-        );
-        assert_eq!(
-            amd.at(3),
-            (900 + window, 2 * 4096 * 5120 * 2 + 70_000_000),
-            "AMD's host bytes beside its row pool"
-        );
-        assert_eq!(amd.at(1), amd.at(64), "a seat added bytes");
-        let cpu = backend::tower_sizing(backend::Backend::Cpu, 900, block, Some(answer));
-        assert_eq!(
-            cpu.at(3),
-            (900 + window, 0),
-            "the CPU's answer holds its pool"
-        );
-        assert_eq!(cpu.pool_rows, 8192);
-    }
-
-    /// **On NVIDIA the backend's window replaces the estimate, and only the window does**
-    /// (TF-P02-136): weights, the answered window (407.3 MB at the 16,384-patch ceiling) and the
-    /// pool of two maximal half-precision images, nothing a seat; 251.6 MB less than the estimate
-    /// for the Qwen 3.8 mmproj.
-    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-    #[test]
-    fn an_nvidia_towers_window_is_the_backends_answer() {
-        let block = (4096, 5120, 1152, 4304, 2);
-        let estimate = 16_384 * (5 * 1152 + 4304) * 4;
-        let window = 407_300_000;
+        let card = backend::tower_sizing(chosen, 900, (4096, 5120), window);
         let pool = 2 * 4096 * 5120 * 2;
-        assert!(backend::prices_a_tower(backend::Backend::Nvidia));
-        let card = backend::tower_sizing(
-            backend::Backend::Nvidia,
-            900,
-            block,
-            Some(backend::TowerWindow {
-                device: window,
-                host: 0,
-            }),
-        );
-        assert_eq!(card.at(1), (900 + window + pool, 0));
+        assert_eq!(card.at(1), (900 + window.device + pool, 0));
         assert_eq!(card.at(64), card.at(1), "a seat added bytes");
+        // the Apple GPU makes a picture's region with the picture, so its load's part of the memory line leaves it out
+        let not_yet = u64::from(chosen.as_str() == "apple-gpu") * pool;
+        assert_eq!(card.not_at_the_load, not_yet);
         assert_eq!(card.pool_rows, 8192);
-        let estimated = backend::tower_sizing(backend::Backend::Nvidia, 900, block, None);
-        assert_eq!(estimated.at(1).0 - card.at(1).0, estimate - window);
     }
 
     /// **(b) The same card with a pool the operator declared is as it was**: the drafter is counted whatever its fit,

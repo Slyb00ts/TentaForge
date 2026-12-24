@@ -5610,6 +5610,9 @@ pub(crate) struct TowerSizing {
     /// Rows of the one pool the tower's seats draw their image rows from (the encoder cache of
     /// vLLM: one budget, none a seat); zero where the backend still keeps a region a seat.
     pub(crate) pool_rows: u64,
+    /// The bytes of `device_fixed` a load does not take: the rows' pool of a backend of [`ROWS_AS_PICTURES_COME`]. They
+    /// are planned for, and are no part of what the card holds behind the load.
+    pub(crate) not_at_the_load: u64,
 }
 
 impl TowerSizing {
@@ -5630,25 +5633,14 @@ impl TowerSizing {
 /// profile it does not know with its decoders' row.
 const NANO_TOWER_BACKENDS: &[&str] = &["apple-gpu"];
 
+/// **The backends that take the room of a picture's rows as the picture comes**, by their CLI names: the Apple GPU makes a
+/// seat's region with its first window. Every other backend holds its pool of rows from the load on.
+const ROWS_AS_PICTURES_COME: &[&str] = &["apple-gpu"];
+
 /// Whether an engine of `backend` runs the vision tower of `profile`. Qwen3-VL's runs wherever a tower attaches.
 pub(crate) fn runs_tower(backend: Backend, profile: &str) -> bool {
     profile != tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME
         || NANO_TOWER_BACKENDS.contains(&backend.as_str())
-}
-
-/// **Whether `backend` prices a vision tower before its load** (TF-P02-136): group 24's `plan_working_set_bytes` beside
-/// the tower's manifest and resident metadata (ABI 57 and 58), which answers its largest window's buffers and the weights
-/// it uploads (the CPU's answer holds its pool of image rows too; AMD's names the host bytes beside its row pool). The
-/// Apple GPU answers its decoders' working set for the same shape, so it is not asked and [`tower_sizing`]'s estimate
-/// stands for it.
-pub(crate) const fn prices_a_tower(backend: Backend) -> bool {
-    match backend {
-        Backend::Amd | Backend::Cpu => true,
-        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => false,
-        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => true,
-    }
 }
 
 /// **The working set a backend answered for a vision tower's largest window** ([`tower_sizing`]'s `window`): the bytes on
@@ -5669,21 +5661,15 @@ impl TowerWindow {
     }
 }
 
-/// **A vision tower's planned bytes on `backend`** (TF-P02-136), from the vision block and, where
-/// the backend answers it ([`prices_a_tower`]), the backend's own working set for the tower
-/// (`window`, read before the load by `PluginHost::plan_tower`):
+/// **A vision tower's planned bytes on `backend`** (TF-P02-136), from the weights the backend answered it holds (the CPU's
+/// sealed model charge, NVIDIA's half-precision tiles whatever the file stores; the manifest's arena where it answered
+/// zero) and its working set for the tower (`window`, read before the load by `PluginHost::plan_tower`), which every
+/// backend answers from the tower's manifest and metadata (group 24, ABI 57 and 58):
 ///
-/// - the weights: what the backend answered it holds (the CPU's sealed model charge, NVIDIA's
-///   half-precision tiles whatever the file stores), else the manifest's arena (`weights`);
-/// - the working set of the largest window (`max_rows x merge²` patches): the backend's answer
-///   `window` where there is one, its card bytes and its host bytes (NVIDIA's window buffers; the
-///   CPU's whole workspace, its one pool of two maximal `f32` images among it; AMD's runner and
-///   window on the card, its patches and rows in host memory beside its row pool); otherwise a
-///   conservative estimate of five hidden-wide rows and one feed-forward-wide row of `f32` a patch —
-///   the residual, the normed input, the three of Q/K/V, the MLP's inner row (attention is flash, so
-///   no patch x patch matrix), and nothing in host memory past the pool;
-/// - a seat's region: `max_rows` rows of `projection` values in the text model's activation type
-///   (half on AMD and NVIDIA, `f32` on the CPU).
+/// - the working set of the largest window (`max_rows x merge²` patches): NVIDIA's and the Apple GPU's window buffers; the
+///   CPU's whole workspace, its one pool of two maximal `f32` images among it; AMD's runner and window on the card, its
+///   patches and rows in host memory beside its row pool;
+/// - an image's rows: `max_rows` rows of `projection` values in the text model's activation type (half, `f32` on the CPU).
 ///
 /// Where each lives is the backends' own rule: AMD keeps one row pool of two regions in host memory
 /// (`MemoryKind::HostData`) whatever the seats, each seat's region a range of it, and the engine on
@@ -5692,18 +5678,9 @@ impl TowerWindow {
 pub(crate) fn tower_sizing(
     backend: Backend,
     weights: u64,
-    (max_rows, projection, hidden, feed_forward, merge): (u64, u64, u64, u64, u64),
-    window: Option<TowerWindow>,
+    (max_rows, projection): (u64, u64),
+    window: TowerWindow,
 ) -> TowerSizing {
-    let patches = max_rows.saturating_mul(merge.saturating_mul(merge));
-    let working = window.map_or_else(
-        || {
-            patches
-                .saturating_mul(hidden.saturating_mul(5).saturating_add(feed_forward))
-                .saturating_mul(4)
-        },
-        |window| window.device,
-    );
     let row_bytes = if matches!(backend, Backend::Cpu) {
         4
     } else {
@@ -5714,42 +5691,39 @@ pub(crate) fn tower_sizing(
         .saturating_mul(row_bytes);
     match backend {
         Backend::Amd => TowerSizing {
-            device_fixed: weights.saturating_add(working),
+            device_fixed: weights.saturating_add(window.device),
             device_per_seat: 0,
-            host_fixed: region
-                .saturating_mul(2)
-                .saturating_add(window.map_or(0, |window| window.host)),
+            host_fixed: region.saturating_mul(2).saturating_add(window.host),
             host_per_seat: 0,
             pool_rows: 0,
+            not_at_the_load: 0,
         },
         // The CPU draws its rows from one pool of two maximal images and keeps one window, a seat
-        // paying nothing; its answer is the two together, as its begin reserves them (the estimate
-        // beside the pool where it gave none).
+        // paying nothing; its answer is the two together, as its begin reserves them.
         Backend::Cpu => TowerSizing {
-            device_fixed: weights.saturating_add(window.map_or_else(
-                || region.saturating_mul(2).saturating_add(working),
-                |window| window.device,
-            )),
+            device_fixed: weights.saturating_add(window.device),
             device_per_seat: 0,
             host_fixed: 0,
             host_per_seat: 0,
             pool_rows: max_rows.saturating_mul(2),
+            not_at_the_load: 0,
         },
         // One pool of two maximal images, shared by every seat, and nothing a seat: a seat's rows
         // go back when the text prompt has read them, so two images in flight is room enough.
         #[allow(unreachable_patterns)]
         _ => {
-            let pool_rows = max_rows.saturating_mul(2);
+            let pool = region.saturating_mul(2);
             TowerSizing {
-                device_fixed: weights.saturating_add(working).saturating_add(
-                    pool_rows
-                        .saturating_mul(projection)
-                        .saturating_mul(row_bytes),
-                ),
+                device_fixed: weights.saturating_add(window.device).saturating_add(pool),
                 device_per_seat: 0,
                 host_fixed: 0,
                 host_per_seat: 0,
-                pool_rows,
+                pool_rows: max_rows.saturating_mul(2),
+                not_at_the_load: if ROWS_AS_PICTURES_COME.contains(&backend.as_str()) {
+                    pool
+                } else {
+                    0
+                },
             }
         }
     }

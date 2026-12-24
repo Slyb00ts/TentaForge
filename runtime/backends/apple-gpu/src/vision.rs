@@ -1,7 +1,7 @@
 // =============================================================================
 // File: vision.rs
 // Description: The Qwen3-VL vision tower on Metal (ADR-0065, TF-P02-104): an image window's patch rows to the merged 5,120-wide image rows, every product on the Apple matrix units over half-precision weights with float sums, the activations between products half and the residual stream f32. Heads are padded from 72 to 96 channels, the feed-forward from 4,304 to 4,352, with zero rows and columns, so every product's depth is a whole 128.
-// Example: let engine = VisionEngine::new(&device, &parts)?; let rows = engine.encode(&device, 8, 6, &patches)?;
+// Example: let engine = VisionEngine::new(&device, &parts)?; engine.encode(&device, 8, 6, &patches)?; let rows = engine.rows();
 // =============================================================================
 
 //! **The graph is the CPU oracle's** (`tenta_vision_tower::VisionTower::forward`): patch projection
@@ -33,7 +33,7 @@ use crate::whisper::{
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
     CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr, FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
-    FeatureWindowInput,
+    FeatureWindowInput, WorkingSetRepr,
 };
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING};
 use tenta_quant::f32_to_fp16;
@@ -151,7 +151,7 @@ struct BlockAt {
 
 /// A matrix in the weights buffer or a vector in the constants buffer, by byte offset.
 #[derive(Default)]
-struct Layout {
+pub(crate) struct TowerLayout {
     patch: usize,
     patch_bias: usize,
     blocks: Vec<BlockAt>,
@@ -208,7 +208,7 @@ fn row_of(matrix: &StoredMatrix, output: usize, row: &mut [f32]) -> Result<(), M
 }
 
 /// The weights of the tower in the layout the kernels read.
-fn stage(parts: &TowerParts, slot: usize) -> Result<(Staging, Layout), MetalError> {
+fn stage(parts: &TowerParts, slot: usize) -> Result<(Staging, TowerLayout), MetalError> {
     let shape = &parts.shape;
     let (hidden, heads, head_dim) = (shape.hidden, shape.heads, shape.head_dim());
     let ffn_padded = round_up(shape.ffn, DEPTH);
@@ -216,7 +216,7 @@ fn stage(parts: &TowerParts, slot: usize) -> Result<(Staging, Layout), MetalErro
         weights: Vec::new(),
         constants: Vec::new(),
     };
-    let mut layout = Layout::default();
+    let mut layout = TowerLayout::default();
 
     let summed: Vec<f32> = parts
         .patch_weight0
@@ -334,31 +334,104 @@ fn check(shape: &TowerShape) -> Result<(), MetalError> {
 }
 
 // The buffers of one window's set, by slot (the weights and constants are the pass's arena).
-const PATCHES: usize = 0;
-const POSITIONS: usize = 1;
-const TABLE: usize = 2;
-const X: usize = 3;
-const X_NEXT: usize = 4;
-const NORMED: usize = 5;
-const QKV: usize = 6;
-const CONTEXT: usize = 7;
-const UP: usize = 8;
-const MERGED: usize = 9;
-const ROWS: usize = 10;
+const TABLE: usize = 0;
+const X: usize = 1;
+const X_NEXT: usize = 2;
+const NORMED: usize = 3;
+const QKV: usize = 4;
+/// The interpolated positions, read once, before the first block's Q, K and V.
+const POSITIONS: usize = QKV;
+const CONTEXT: usize = 5;
+/// The image rows, behind the last attention.
+const ROWS: usize = CONTEXT;
+const UP: usize = 6;
+/// The patches, read once, before the first branch, and the merger's rows, behind the last.
+const PATCHES: usize = UP;
+const MERGED: usize = UP;
 /// The fused Q, K and V rows in half, what the attention reads.
-const QKV_HALF: usize = 11;
+const QKV_HALF: usize = 7;
+
+/// **The buffers of the largest window**, by slot: a load's, so an image allocates nothing.
+fn window_of(shape: &TowerShape) -> [usize; 8] {
+    let tokens = WINDOW_PATCH_CEILING;
+    let hidden = shape.hidden;
+    let context = shape.heads * SLOT;
+    let merged = tokens / (MERGE * MERGE);
+    let up = [
+        tokens * round_up(shape.ffn, DEPTH) * 2,
+        tokens * shape.patch_values() * 2,
+        merged * shape.merged_width() * 2,
+    ];
+    [
+        tokens * shape.head_dim() / 2 * 2 * 4,
+        tokens * hidden * 4,
+        tokens * hidden * 4,
+        tokens * hidden * 2,
+        tokens * (3 * context).max(hidden) * 4,
+        (tokens * context * 2).max(merged * shape.output_width * 2),
+        up.into_iter().max().unwrap_or_default(),
+        tokens * 3 * context * 2,
+    ]
+}
+
+/// The engine's own arena, where its vectors begin, and the place of every part.
+pub(crate) fn laid_out(parts: &TowerParts) -> Result<(Vec<u8>, usize, TowerLayout), MetalError> {
+    let (staging, layout) = stage(parts, SLOT)?;
+    let constants_base = round_up(staging.weights.len(), 256);
+    let mut bytes = staging.weights;
+    bytes.resize(constants_base, 0);
+    bytes.extend_from_slice(&staging.constants);
+    Ok((bytes, constants_base, layout))
+}
+
+/// The bytes that [`laid_out`] answers for a shape, and where its vectors begin.
+pub(crate) fn staged_bytes(shape: &TowerShape) -> (usize, usize) {
+    let (hidden, context, merged) = (shape.hidden, shape.heads * SLOT, shape.merged_width());
+    let wide = round_up(shape.ffn, DEPTH);
+    let after = |to: usize, sizes: &[usize], at: usize| {
+        sizes.iter().fold(at, |at, size| round_up(at, to) + size)
+    };
+    let half = [
+        3 * context * hidden,
+        hidden * context,
+        wide * hidden,
+        hidden * wide,
+    ]
+    .map(|own| own * 2);
+    let floats = [
+        3 * context,
+        hidden,
+        wide,
+        hidden,
+        hidden,
+        hidden,
+        hidden,
+        hidden,
+    ]
+    .map(|own| own * 4);
+    let mut at = [shape.patch_values() * hidden * 2, hidden * 4];
+    for _ in 0..shape.blocks {
+        at = [after(256, &half, at[0]), after(16, &floats, at[1])];
+    }
+    let half = [merged * merged * 2, shape.output_width * merged * 2];
+    let floats = [hidden, hidden, merged, shape.output_width].map(|own| own * 4);
+    let constants = round_up(after(256, &half, at[0]), 256);
+    (constants + after(16, &floats, at[1]), constants)
+}
 
 /// **The tower on one Metal device.** Weights and constants are uploaded once into one arena; a
-/// window allocates its working buffers and leaves its rows in a half buffer the caller keeps.
+/// window runs in the buffers of the largest one, cut at the load, and leaves its half rows in one of them.
 pub(crate) struct VisionEngine {
     pipelines: Pipelines,
     shape: TowerShape,
-    layout: Layout,
+    layout: TowerLayout,
     /// Half matrices, then (at `constants_base`) the f32 vectors.
     arena: MetalBuffer,
     constants_base: usize,
     position_table: Vec<f32>,
     ffn_padded: usize,
+    /// The buffers of a window, by slot.
+    window: Vec<MetalBuffer>,
 }
 
 /// The arguments of one product.
@@ -383,11 +456,7 @@ impl VisionEngine {
     /// A geometry the kernels do not run, a weight half cannot hold, or a device refusal.
     pub(crate) fn new(device: &MetalDevice, parts: &TowerParts) -> Result<Self, MetalError> {
         check(&parts.shape)?;
-        let (staging, layout) = stage(parts, SLOT)?;
-        let constants_base = round_up(staging.weights.len(), 256);
-        let mut bytes = staging.weights;
-        bytes.resize(constants_base, 0);
-        bytes.extend_from_slice(&staging.constants);
+        let (bytes, constants_base, layout) = laid_out(parts)?;
         let mut arena = device.allocate_as(crate::device::HeldAs::Weights, bytes.len().max(16))?;
         arena.write(&bytes)?;
         Ok(Self {
@@ -398,6 +467,10 @@ impl VisionEngine {
             constants_base,
             position_table: parts.position_table.clone(),
             ffn_padded: round_up(parts.shape.ffn, DEPTH),
+            window: window_of(&parts.shape)
+                .into_iter()
+                .map(|bytes| device.allocate(bytes))
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -659,18 +732,18 @@ impl VisionEngine {
     }
 
     /// **Runs one window**: `grid_w x grid_h` patches (both even, at most 128) in merge-group
-    /// order, `patch_values` each. Answers the merged rows, `grid_w / 2 * grid_h / 2` rows of
-    /// `output_width` half values, in a buffer of their own, and the device's span in seconds.
+    /// order, `patch_values` each. Answers the device's span in seconds; the merged rows, `grid_w / 2 * grid_h / 2` of
+    /// `output_width` half values, are at the beginning of [`Self::rows`].
     ///
     /// # Errors
     /// A grid or patch buffer that does not fit, a value that is not finite, or a device refusal.
     pub(crate) fn encode(
-        &self,
+        &mut self,
         device: &MetalDevice,
         grid_w: usize,
         grid_h: usize,
         patches: &[f32],
-    ) -> Result<(MetalBuffer, f64), MetalError> {
+    ) -> Result<f64, MetalError> {
         let shape = &self.shape;
         if grid_w == 0
             || grid_h == 0
@@ -692,12 +765,7 @@ impl VisionEngine {
         if !patches.iter().all(|value| value.is_finite()) {
             return Err(invalid("a patch value is not finite"));
         }
-        let (hidden, heads) = (shape.hidden, shape.heads);
-        let head_dim = shape.head_dim();
-        let context = heads * SLOT;
-        let qkv_width = 3 * context;
-        let merged_width = shape.merged_width();
-        let merged_rows = tokens / (MERGE * MERGE);
+        let (hidden, head_dim) = (shape.hidden, shape.head_dim());
         let coords = position::merge_group_coordinates(grid_w, grid_h);
 
         // The host's inputs: half patches, the interpolated positions in merge-group order, and the
@@ -747,40 +815,38 @@ impl VisionEngine {
             }
         }
 
-        // the tower's patch and position tables are model data wherever they live
-        let upload = |bytes: &[u8]| -> Result<MetalBuffer, MetalError> {
-            let mut buffer =
-                device.allocate_as(crate::device::HeldAs::Weights, bytes.len().max(16))?;
-            buffer.write(bytes)?;
-            Ok(buffer)
-        };
-        let scratch = |bytes: usize| device.allocate(bytes.max(16));
-        let mut set = vec![
-            upload(&patch_bytes)?,
-            upload(&position_bytes)?,
-            upload(&table)?,
-            scratch(tokens * hidden * 4)?,
-            scratch(tokens * hidden * 4)?,
-            scratch(tokens * hidden * 2)?,
-            scratch(tokens * qkv_width * 4)?,
-            scratch(tokens * context * 2)?,
-            scratch(tokens * self.ffn_padded * 2)?,
-            scratch(merged_rows * merged_width * 2)?,
-            scratch(merged_rows * shape.output_width * 2)?,
-            scratch(tokens * qkv_width * 2)?,
-        ];
+        let mut set = std::mem::take(&mut self.window);
+        for (slot, bytes) in [
+            (PATCHES, &patch_bytes),
+            (POSITIONS, &position_bytes),
+            (TABLE, &table),
+        ] {
+            set[slot].as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        }
         drop((patch_bytes, position_bytes, table));
-        let seconds = {
-            let mut pass = Pass {
-                batch: device.batch(&mut set)?,
-                arena: Some(&self.arena),
-                bases: Vec::new(),
-            };
-            self.passes(&mut pass, tokens)?;
-            pass.batch.finish()?.gpu_seconds
+        let seconds = self.run(device, tokens, &mut set);
+        self.window = set;
+        seconds
+    }
+
+    fn run(
+        &self,
+        device: &MetalDevice,
+        tokens: usize,
+        set: &mut [MetalBuffer],
+    ) -> Result<f64, MetalError> {
+        let mut pass = Pass {
+            batch: device.batch(set)?,
+            arena: Some(&self.arena),
+            bases: Vec::new(),
         };
-        let rows = set.swap_remove(ROWS);
-        Ok((rows, seconds))
+        self.passes(&mut pass, tokens)?;
+        Ok(pass.batch.finish()?.gpu_seconds)
+    }
+
+    /// The merged rows of the window encoded last, half.
+    pub(crate) fn rows(&self) -> &[u8] {
+        self.window[ROWS].as_bytes()
     }
 }
 
@@ -850,14 +916,8 @@ impl Sources<'_> {
     }
 }
 
-/// **The tower's parts from a sealed `qwen3vl-vision-tower` image**: the shape from the vision
-/// block, every tensor by its source name; the `BF16` planes from the weights span (code 1) and the
-/// `F32` tensors from the constants span (code 0).
-fn parts_of(
-    metadata: &ResidentMetadata,
-    weights: &[u8],
-    constants: &[u8],
-) -> AppleResult<TowerParts> {
+/// The geometry of a `qwen3vl-vision-tower` image, from its vision block.
+fn shape_of(metadata: &ResidentMetadata) -> AppleResult<TowerShape> {
     let vision = metadata.vision.as_ref().ok_or_else(|| {
         AppleRefusal::NotComputed("a vision tower image carries the vision block".to_owned())
     })?;
@@ -865,7 +925,12 @@ fn parts_of(
         .admit()
         .map_err(|error| AppleRefusal::NotComputed(format!("the vision block: {error}")))?;
     let count = |value: u32| value as usize;
-    let shape = TowerShape {
+    if count(vision.spatial_merge) != MERGE {
+        return Err(AppleRefusal::NotComputed(
+            "a spatial merge other than two is not qwen3vl_merger's".to_owned(),
+        ));
+    }
+    Ok(TowerShape {
         hidden: count(vision.hidden),
         heads: count(vision.heads),
         ffn: count(vision.feed_forward),
@@ -875,12 +940,63 @@ fn parts_of(
         output_width: count(vision.projection),
         layer_norm_eps: f32::from_bits(vision.epsilon_bits),
         rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
+    })
+}
+
+/// **What a sealed tower holds from its load on**, from its metadata (`plan_working_set_bytes`, group 24): the buffers of
+/// its largest window as its working set, and beside its arena of `arena` bytes the weights its load lays out again. A
+/// seat's region of image rows is the pool's.
+///
+/// # Errors
+/// A geometry no engine here runs.
+pub(crate) fn tower_working_set(
+    metadata: &ResidentMetadata,
+    arena: u64,
+    exact: bool,
+    page: u64,
+) -> AppleResult<WorkingSetRepr> {
+    let (window, weights) = if is_nano(metadata) {
+        let vision = metadata.vision.as_ref().ok_or(AppleRefusal::OutOfRange)?;
+        crate::nano::tower_price(vision, exact)?
+    } else {
+        let shape = shape_of(metadata)?;
+        check(&shape).map_err(AppleRefusal::from)?;
+        (window_of(&shape).to_vec(), vec![staged_bytes(&shape).0])
     };
-    if count(vision.spatial_merge) != MERGE {
-        return Err(AppleRefusal::NotComputed(
-            "a spatial merge other than two is not qwen3vl_merger's".to_owned(),
-        ));
-    }
+    let sum = |sizes: &[usize]| {
+        sizes
+            .iter()
+            .map(|&size| crate::seats::paged(size, page))
+            .sum::<u64>()
+    };
+    let bytes = sum(&window);
+    Ok(WorkingSetRepr {
+        struct_size: std::mem::size_of::<WorkingSetRepr>(),
+        allocations: window.len() as u64,
+        bytes,
+        budgeted: bytes,
+        pass_scratch_bytes: bytes,
+        device_weight_bytes: arena
+            .checked_add(sum(&weights))
+            .ok_or(AppleRefusal::OutOfRange)?,
+        ..WorkingSetRepr::UNWRITTEN
+    })
+}
+
+/// Whether the image is NemoChonk Nano's tower; the other one is Qwen3-VL's.
+fn is_nano(metadata: &ResidentMetadata) -> bool {
+    metadata.architecture_name == tenta_execution_artifact::NEMOCHONK_VISION_ARCHITECTURE
+}
+
+/// **The tower's parts from a sealed `qwen3vl-vision-tower` image**: the shape from the vision
+/// block, every tensor by its source name; the `BF16` planes from the weights span (code 1) and the
+/// `F32` tensors from the constants span (code 0).
+fn parts_of(
+    metadata: &ResidentMetadata,
+    weights: &[u8],
+    constants: &[u8],
+) -> AppleResult<TowerParts> {
+    let shape = shape_of(metadata)?;
     let sources = Sources {
         metadata,
         weights,
@@ -963,19 +1079,27 @@ impl TowerEngine {
         }
     }
 
-    /// One window's rows in half, in a buffer of their own.
+    /// One window; its rows are at the beginning of [`Self::rows`].
     fn encode(
-        &self,
+        &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
         (width, height): (usize, usize),
         values: &[f32],
-    ) -> Result<MetalBuffer, MetalError> {
-        let (rows, _) = match self {
+    ) -> Result<(), MetalError> {
+        match self {
             Self::Qwen(engine) => engine.encode(device, width, height, values),
             Self::Nano(engine) => engine.encode(device, arena, (width, height), values),
-        }?;
-        Ok(rows)
+        }
+        .map(drop)
+    }
+
+    /// The half rows of the window encoded last.
+    fn rows(&self) -> &[u8] {
+        match self {
+            Self::Qwen(engine) => engine.rows(),
+            Self::Nano(engine) => engine.rows(),
+        }
     }
 }
 
@@ -1028,9 +1152,7 @@ impl VisionTowerModel {
             .vision
             .as_ref()
             .map_or(0, |vision| vision.max_rows as usize);
-        let (engine, seat_rows) = if metadata.architecture_name
-            == tenta_execution_artifact::NEMOCHONK_VISION_ARCHITECTURE
-        {
+        let (engine, seat_rows) = if is_nano(metadata) {
             let engine =
                 crate::nano::NanoTower::of_resident(device, metadata, bases, arena, exact)?;
             (TowerEngine::Nano(Box::new(engine)), max_rows * MOST_IMAGES)
@@ -1319,7 +1441,7 @@ impl VisionTowerModel {
         if encoded.is_err() && fresh {
             self.release_to(seat, before)?;
         }
-        let rows = encoded?;
+        encoded?;
         let width_bytes = self.engine.row_width() * 2;
         // **the region a seat's record was charged for, made before anything is written**: when the
         // device refuses it, the record goes back and the budget shrinks (plan 3.5)
@@ -1352,7 +1474,8 @@ impl VisionTowerModel {
             .get_mut(at..at + added * width_bytes)
             .ok_or(AppleRefusal::OutOfRange)?
             .copy_from_slice(
-                rows.as_bytes()
+                self.engine
+                    .rows()
                     .get(..added * width_bytes)
                     .ok_or(AppleRefusal::OutOfRange)?,
             );

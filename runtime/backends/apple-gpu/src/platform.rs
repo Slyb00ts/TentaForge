@@ -15,7 +15,7 @@
 pub(crate) use imp::{
     ChainPass, PlatformBuffer, PlatformDevice, PlatformEngine, PlatformInFlight, PlatformKeptRun,
     PlatformPromise, device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts,
-    page_bytes, process_footprint_bytes,
+    page_bytes, process_footprint_bytes, tower_working_set,
 };
 
 /// **What a prompt call takes of its paired tower seat** (ABI 38): the call's plan against the
@@ -3892,6 +3892,8 @@ mod imp {
     }
 
     /// The page the kernel maps memory in.
+    pub(crate) use crate::vision::tower_working_set;
+
     pub(crate) fn page_bytes() -> Option<u64> {
         Some(ffi::page_bytes() as u64).filter(|page| page.is_power_of_two())
     }
@@ -5048,6 +5050,18 @@ mod imp {
 
     pub(crate) fn page_bytes() -> Option<u64> {
         None
+    }
+
+    /// No tower runs here, so none has a price.
+    pub(crate) fn tower_working_set(
+        _metadata: &tenta_execution_artifact::ResidentMetadata,
+        _arena: u64,
+        _exact: bool,
+        _page: u64,
+    ) -> crate::refusal::AppleResult<tenta_device::plugin::repr::WorkingSetRepr> {
+        Err(crate::refusal::AppleRefusal::PlacementUnanswered(
+            "no Metal device",
+        ))
     }
 
     pub(crate) fn kernel_reserve_bytes() -> Option<u64> {

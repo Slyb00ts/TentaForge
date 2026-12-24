@@ -3,7 +3,7 @@
 // Description: NemoChonk Nano's vision tower on Metal (ADR-0016 amendment of 2026-12-23): an image window's patch rows to
 //              its image rows, break rows included, every matrix read from the sealed arena in the file's own codes and
 //              multiplied on the matrix units.
-// Example: let (rows, seconds) = tower.encode(device, arena, (46, 36), &patches)?;
+// Example: let seconds = tower.encode(device, arena, (46, 36), &patches)?; let rows = tower.rows();
 // =============================================================================
 
 //! **The graph is the CPU oracle's** (`tenta_vision_tower::nemochonk_rows`). The matrix units take FP16 and make `f32`
@@ -17,7 +17,8 @@
 //!
 //! **Between two attentions no row reads another**, so what stands there runs in slices of [`SLICE`] rows: the last
 //! block's output product, its feed-forward branch and the next block's Q, K and V. Only the stream, Q, K, V and the
-//! attention's rows are held for a whole window; the wide rows of the branch are a slice's.
+//! attention's rows are held for a whole window; the wide rows of the branch are a slice's. **The buffers are the load's**,
+//! for the largest window, so a picture allocates nothing and the pricing word names what the tower holds ([`price`]).
 //!
 //! A row's bits follow from its window alone: the units' sums are the same in every tile, and an attention reads every
 //! row of the window.
@@ -56,29 +57,29 @@ const HEAD_CHANNELS: usize = 128;
 // "Rows" are what a product reads, four bytes a value: two of FP16 for the matrix units, `f32` for the exact products.
 /// The bytes of a value of a row and of a sum.
 const ROW_VALUE: usize = 4;
-/// The patches' rows, each padded with zeros to a whole number of [`COLUMNS`].
-const PATCHES: usize = 0;
 /// The residual stream; behind the last block, rows and sums of the merger.
-const STREAM: usize = 1;
+const STREAM: usize = 0;
 /// Q, K and V as the attention reads them, FP16 or `f32`; behind the last block, sums and rows of the merger.
-const Q: usize = 2;
-const K: usize = 3;
-const V: usize = 4;
+const Q: usize = 1;
+const K: usize = 2;
+const V: usize = 3;
 /// What the attention leaves, rows; behind the last block, rows of the merger.
-const CONTEXT: usize = 5;
+const CONTEXT: usize = 4;
+/// The patches' rows, each padded with zeros to a whole number of [`COLUMNS`], which are read before any attention.
+const PATCHES: usize = CONTEXT;
 /// A slice's normalised rows.
-const INPUT: usize = 6;
+const INPUT: usize = 5;
 /// The exact products' sums over a slice, which kernels of their own read behind them: Q and the branch's two sides at
 /// their full width, K, V and an update of the stream.
-const UP: usize = 7;
-const GATE: usize = 8;
-const UPDATE: usize = 9;
+const UP: usize = 6;
+const GATE: usize = 7;
+const UPDATE: usize = 8;
 /// A slice's gated rows.
-const FEED: usize = 10;
-/// The image rows, FP16, the break rows written by the host.
-const ROWS: usize = 11;
-/// The picture's values as the call brings them, `f32`.
-const VALUES: usize = 12;
+const FEED: usize = 9;
+/// The picture's values as the call brings them, `f32`, which are read before any branch.
+const VALUES: usize = FEED;
+/// The image rows, FP16, behind the last branch; the break rows are the host's.
+const ROWS: usize = FEED;
 
 fn refused(reason: String) -> AppleRefusal {
     AppleRefusal::NotComputed(format!(
@@ -224,6 +225,43 @@ impl Shape {
         Ok(shape)
     }
 
+    /// **The buffers of the largest window**, by slot: `cell` bytes a value of Q, K and V, and sums only where the
+    /// products are the `exact` ones, for the units' never leave their tiles.
+    fn window(self, exact: bool) -> [usize; 10] {
+        let most = self.side * self.side;
+        let cells = [self.side / MERGE; 2];
+        // a tile reads its whole height, 64 rows at most of a slice or of the merger, whose rows are four patches each
+        let every = most.next_multiple_of(64 * MERGE * MERGE);
+        let slice = every.min(SLICE);
+        let cell = if exact { 4 } else { 2 };
+        let sums = |width: usize| if exact { slice * width * ROW_VALUE } else { 16 };
+        let feed = [
+            slice * self.wide * ROW_VALUE,
+            most * self.patch * 4,
+            (cells[0] * cells[1] + cells[1] - 1) * self.output * 2,
+        ];
+        [
+            every * self.hidden * ROW_VALUE,
+            every * self.hidden * cell,
+            every * self.hidden * cell,
+            every * self.hidden * cell,
+            every * self.hidden.max(self.padded) * ROW_VALUE,
+            slice * self.hidden * ROW_VALUE,
+            sums(self.wide),
+            sums(self.wide),
+            sums(self.hidden),
+            feed.into_iter().max().unwrap_or_default(),
+        ]
+    }
+
+    /// The bytes of the padded patch embedding and of the rotary's table.
+    const fn tables(self) -> [usize; 2] {
+        [
+            self.hidden * self.padded * 4,
+            2 * self.side * HEAD_CHANNELS / 4 * 8,
+        ]
+    }
+
     /// The patch embedding in [`NanoTower::taps`].
     const fn embedding(self) -> NanoPlace {
         NanoPlace {
@@ -252,6 +290,17 @@ impl Shape {
     }
 }
 
+/// **What a load of the tower holds beside its arena**, from the vision block alone: the buffers of its largest window, and
+/// the bytes of its two tables.
+///
+/// # Errors
+///
+/// A geometry the tower does not run.
+pub(crate) fn price(vision: &VisionMetadata, exact: bool) -> AppleResult<(Vec<usize>, Vec<usize>)> {
+    let shape = Shape::of(vision)?;
+    Ok((shape.window(exact).to_vec(), shape.tables().to_vec()))
+}
+
 /// The products of a load.
 enum Products {
     /// On the matrix units, over rows of two FP16 parts.
@@ -261,14 +310,6 @@ enum Products {
 }
 
 impl Products {
-    /// The bytes of a value of Q, K and V.
-    const fn cell(&self) -> usize {
-        match self {
-            Self::Units(_) => 2,
-            Self::Exact => 4,
-        }
-    }
-
     /// The rows of a buffer that hold a row they read.
     const fn parts(&self) -> usize {
         match self {
@@ -354,6 +395,8 @@ pub(crate) struct NanoTower {
     turns: MetalBuffer,
     /// The break row in FP16.
     between: Vec<u8>,
+    /// The buffers of a window, by slot, long enough for the largest.
+    window: Vec<MetalBuffer>,
 }
 
 /// One window as its dispatches see it.
@@ -879,6 +922,11 @@ impl NanoTower {
             kernels: Kernels::compile(device, &products)?,
             products,
             tiles,
+            window: shape
+                .window(exact)
+                .into_iter()
+                .map(|bytes| device.allocate(bytes))
+                .collect::<Result<_, _>>()?,
             taps: held(&taps)?,
             turns: held(&shape.turns())?,
             between: between
@@ -903,28 +951,21 @@ impl NanoTower {
         self.shape.side * self.shape.side
     }
 
-    /// **Runs one window** of `across` x `down` patches in raster order, both even. Answers its image rows in FP16, a
-    /// break row behind each line of merged rows but the last, and the device's time in seconds.
+    /// **Runs one window** of `across` x `down` patches in raster order, both even, and answers the device's time in
+    /// seconds. Its image rows are at the beginning of [`Self::rows`], a break row behind each line of merged rows but the
+    /// last.
     ///
     /// # Errors
     ///
-    /// A grid or a buffer that does not fit, a value that is not finite, or a device's refusal.
+    /// A grid that does not fit, a value that is not finite, or a device's refusal.
     pub(crate) fn encode(
-        &self,
+        &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
         (across, down): (usize, usize),
         values: &[f32],
-    ) -> Result<(MetalBuffer, f64), MetalError> {
-        let Shape {
-            hidden,
-            wide,
-            patch,
-            padded,
-            side,
-            output,
-            ..
-        } = self.shape;
+    ) -> Result<f64, MetalError> {
+        let Shape { patch, side, .. } = self.shape;
         let fits = |own: usize| own > 0 && own <= side && own.is_multiple_of(MERGE);
         if !fits(across) || !fits(down) || values.len() != across * down * patch {
             return Err(invalid(format!(
@@ -939,53 +980,44 @@ impl NanoTower {
         {
             return Err(invalid("a patch value is not finite".to_owned()));
         }
-        let patches = across * down;
-        // a tile reads its whole height, 64 rows at most of a slice or of the merger, whose rows are four patches each
-        let every = patches.next_multiple_of(64 * MERGE * MERGE);
-        let slice = every.min(SLICE);
-        let cells = [across / MERGE, down / MERGE];
-        let lines = cells[0] * cells[1] + cells[1] - 1;
-        let cell = self.products.cell();
-        // the units' sums never leave their tiles
-        let sums = |bytes: usize| match self.products {
-            Products::Units(_) => 16,
-            Products::Exact => bytes,
-        };
-        let mut set = [
-            every * padded * ROW_VALUE,
-            every * hidden * ROW_VALUE,
-            every * hidden * cell,
-            every * hidden * cell,
-            every * hidden * cell,
-            every * hidden * ROW_VALUE,
-            slice * hidden * ROW_VALUE,
-            sums(slice * wide * ROW_VALUE),
-            sums(slice * wide * ROW_VALUE),
-            sums(slice * hidden * ROW_VALUE),
-            slice * wide * ROW_VALUE,
-            lines * output * 2,
-            values.len() * 4,
-        ]
-        .into_iter()
-        .map(|bytes| device.allocate(bytes))
-        .collect::<Result<Vec<_>, _>>()?;
+        let mut window = std::mem::take(&mut self.window);
+        let seconds = self.run(device, arena, (across, down), values, &mut window);
+        self.window = window;
+        seconds
+    }
+
+    /// The image rows of the window encoded last, FP16.
+    pub(crate) fn rows(&self) -> &[u8] {
+        self.window[ROWS].as_bytes()
+    }
+
+    fn run(
+        &self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        (across, down): (usize, usize),
+        values: &[f32],
+        set: &mut [MetalBuffer],
+    ) -> Result<f64, MetalError> {
         let words = set[VALUES].as_bytes_mut().as_chunks_mut::<4>().0;
         for (word, value) in words.iter_mut().zip(values) {
             *word = value.to_le_bytes();
-        }
-        let rows = set[ROWS].as_bytes_mut().chunks_exact_mut(output * 2);
-        for row in rows.skip(cells[0]).step_by(cells[0] + 1) {
-            row.copy_from_slice(&self.between);
         }
         let window = Window {
             own: self,
             arena,
             across,
-            patches,
+            patches: across * down,
         };
-        let mut batch = device.batch_with(&mut set, true)?;
+        let mut batch = device.batch_with(set, true)?;
         window.walk(&mut batch)?;
         let (_, spans) = batch.finish_spans()?;
-        Ok((set.swap_remove(ROWS), spans.iter().sum()))
+        let line = across / MERGE;
+        let rows = set[ROWS].as_bytes_mut();
+        let rows = rows.chunks_exact_mut(self.shape.output * 2);
+        for row in rows.skip(line).step_by(line + 1).take(down / MERGE - 1) {
+            row.copy_from_slice(&self.between);
+        }
+        Ok(spans.iter().sum())
     }
 }

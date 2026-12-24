@@ -7700,45 +7700,39 @@ impl PluginHost {
             .spans
             .iter()
             .fold(0_u64, |sum, span| sum.saturating_add(span.length));
-        // **The working set the backend answers for the tower** (before any load), where it prices one
-        // ([`crate::backend::prices_a_tower`]): group 24's beside the manifest and the resident metadata it names (ABI 57 and
-        // 58), the bytes it holds on the card and in host memory and the weights it uploads; the host's estimate where the
-        // backend answers nothing (zero weights keep the manifest's arena). The pool and the regions stay the host's policy.
-        let answered = if crate::backend::prices_a_tower(self.chosen) {
-            let shape = artifact
-                .load_snapshot()
-                .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?
-                .shape;
-            let beside = resident_artifacts!(&artifact)
-                .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?;
-            self.tower_window(
+        // **The working set the backend answers for the tower** (before any load): group 24's beside the manifest and the
+        // resident metadata it names (ABI 57 and 58), the bytes it holds on the card and in host memory and the weights it
+        // uploads (zero weights keep the manifest's arena). The pool and the regions stay the host's policy.
+        let shape = artifact
+            .load_snapshot()
+            .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?
+            .shape;
+        let beside = resident_artifacts!(&artifact)
+            .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?;
+        let working = self
+            .tower_window(
                 self.tower_card_or_loading(),
                 (&shape, artifact.profile()),
                 beside.borrowed(),
             )
             .map_err(|error| io::Error::new(error.kind(), format!("--mmproj {name}: {error}")))?
-        } else {
-            None
-        };
-        // the weights the backend answered it holds, else the manifest's arena
-        let weights = answered
-            .as_ref()
-            .and_then(crate::backend::weights_the_backend_answered)
-            .unwrap_or(arena);
+            .filter(|working| working.bytes > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "--mmproj {name}: the `{}` backend answers no working set for the tower `{}`, so its room \
+                         cannot be kept",
+                        self.chosen.as_str(),
+                        artifact.profile()
+                    ),
+                )
+            })?;
         let sizing = crate::backend::tower_sizing(
             self.chosen,
-            weights,
-            (
-                u64::from(vision.max_rows),
-                u64::from(vision.projection),
-                u64::from(vision.hidden),
-                u64::from(vision.feed_forward),
-                u64::from(vision.spatial_merge),
-            ),
-            answered
-                .as_ref()
-                .filter(|working| working.bytes > 0)
-                .map(crate::backend::TowerWindow::of),
+            crate::backend::weights_the_backend_answered(&working).unwrap_or(arena),
+            (u64::from(vision.max_rows), u64::from(vision.projection)),
+            crate::backend::TowerWindow::of(&working),
         );
         self.tower_plan.set(Some(sizing));
         Ok(PlannedTower {
@@ -7768,8 +7762,8 @@ impl PluginHost {
     /// most patches), group 24's `plan_working_set_bytes` under the load plan `beside` the tower's
     /// encoded manifest and resident metadata under their addresses (ABI 57 and 58; no plan
     /// kept, a test, asks nothing). `None` where the backend does not answer the question
-    /// ([`no_disk_tier`]'s refusals: an absent word, `INVALID`, `UNSUPPORTED`), so the host's
-    /// estimate stands; any other failure (a busy, draining or lost device) stops the plan with
+    /// ([`no_disk_tier`]'s refusals: an absent word, `INVALID`, `UNSUPPORTED`), which stops the
+    /// plan by name; any other failure (a busy, draining or lost device) stops the plan with
     /// what it was.
     fn tower_window(
         &self,
@@ -8149,10 +8143,11 @@ impl PluginHost {
                 .ok()
                 .map(|report| before.saturating_sub(report.device_free))
         });
-        // **a named part of its card's `vram_parts` line** (the memory contract's C6): the bytes the plan counted for it,
-        // beside what the card holds; the CPU's device is read from its models' ledgers, so the tower's own is noted
+        // **a named part of its card's `vram_parts` line** (the memory contract's C6): the bytes the plan counted for its
+        // load, beside what the card holds; the CPU's device is read from its models' ledgers, so the tower's own is noted
         let card = self.tower_card_or_loading();
-        crate::memory_ceiling::note_tower_part(card, planned_bytes.0);
+        let not_yet = sizing.map_or(0, |sizing| sizing.not_at_the_load);
+        crate::memory_ceiling::note_tower_part(card, planned_bytes.0.saturating_sub(not_yet));
         if self.chosen == crate::backend::Backend::Cpu {
             crate::memory_ceiling::note_tower_held(card, session.placement_ledger()?.on_card_total);
         }
@@ -11790,6 +11785,7 @@ mod tests {
             host_fixed: 0,
             host_per_seat: 1 << 8,
             pool_rows: 0,
+            not_at_the_load: 0,
         };
         assert_eq!(
             super::tower_held_on(tower, 0, 0, 4),

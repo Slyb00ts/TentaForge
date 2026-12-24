@@ -1134,6 +1134,33 @@ impl AppleBackend {
         {
             return Ok(Err(why));
         }
+        // **A vision tower holds its largest window and its own tables** (kinds 10 and 20, `crate::vision`): asked beside
+        // its manifest, it is priced from the vision block and by nothing below, for it offers no prompt word
+        if let Some((manifest, metadata)) = model
+            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
+            && crate::model_load::is_tower(&manifest.profile.name)
+        {
+            let page = self
+                .figures(self.record(device)?)
+                .page
+                .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
+            let arena = manifest
+                .spans
+                .iter()
+                .try_fold(0_u64, |sum, span| sum.checked_add(span.length));
+            let priced =
+                tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
+                    .and_then(|metadata| {
+                        platform::tower_working_set(
+                            &metadata,
+                            arena.ok_or(AppleRefusal::OutOfRange)?,
+                            precision.prompt_exact,
+                            page,
+                        )
+                    });
+            return Ok(priced.map_err(|refusal| refusal.to_string()));
+        }
         let chunk = precision.pass.unwrap_or(placement::METAL_PROMPT_PASS);
         // **A wide word is the Stream program's or NemoChonk Nano's** (`prompt-pass` `parameters[2]`): asked beside a
         // manifest of any other schedule class, or beside none (nothing to price it for), it is refused by name

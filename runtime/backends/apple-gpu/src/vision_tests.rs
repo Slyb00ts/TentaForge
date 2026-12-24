@@ -70,7 +70,7 @@ fn the_metal_tower_matches_the_reference_and_libmtmd() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = MetalDevice::open_default().expect("a Metal device");
     let started = std::time::Instant::now();
-    let engine = VisionEngine::new(&device, tower.parts()).expect("the engine builds");
+    let mut engine = VisionEngine::new(&device, tower.parts()).expect("the engine builds");
     eprintln!("engine built in {:?}", started.elapsed());
     let width = tower.shape().output_width;
     for (grid_w, grid_h, patches, libmtmd) in [
@@ -82,11 +82,10 @@ fn the_metal_tower_matches_the_reference_and_libmtmd() {
         let want = tower
             .forward(grid_w, grid_h, &patches)
             .expect("the reference runs");
-        let (buffer, seconds) = engine
+        let seconds = engine
             .encode(&device, grid_w, grid_h, &patches)
             .expect("the Metal tower runs");
-        let got = half_rows(buffer.as_bytes());
-        assert_eq!(got.len(), want.len());
+        let got = half_rows(&engine.rows()[..2 * want.len()]);
         let (cosine, l2) = compare(&got, &want, width);
         let (cosine_mtmd, l2_mtmd) = compare(&got, &libmtmd, width);
         eprintln!(
@@ -122,7 +121,7 @@ fn the_metal_tower_on_larger_windows() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = MetalDevice::open_default().expect("a Metal device");
-    let engine = VisionEngine::new(&device, tower.parts()).expect("the engine builds");
+    let mut engine = VisionEngine::new(&device, tower.parts()).expect("the engine builds");
     let width = tower.shape().output_width;
     let values = tower.shape().patch_values();
     for (grid_w, grid_h, check) in [
@@ -139,14 +138,12 @@ fn the_metal_tower_on_larger_windows() {
             .encode(&device, grid_w, grid_h, &patches)
             .expect("the Metal tower runs");
         let mut spans = Vec::new();
-        let mut last = None;
         for _ in 0..5 {
             let started = std::time::Instant::now();
-            let (buffer, seconds) = engine
+            let seconds = engine
                 .encode(&device, grid_w, grid_h, &patches)
                 .expect("the Metal tower runs");
             spans.push((started.elapsed().as_secs_f64() * 1e3, seconds * 1e3));
-            last = Some(buffer);
         }
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (wall, device_ms) = spans[spans.len() / 2];
@@ -158,7 +155,7 @@ fn the_metal_tower_on_larger_windows() {
             let want = tower
                 .forward(grid_w, grid_h, &patches)
                 .expect("the reference runs");
-            let got = half_rows(last.expect("a run").as_bytes());
+            let got = half_rows(&engine.rows()[..2 * want.len()]);
             let (cosine, l2) = compare(&got, &want, width);
             line.push_str(&format!("; vs reference cosine {cosine:.7} l2 {l2:.2e}"));
             assert!(cosine > 0.9999);
@@ -258,4 +255,63 @@ fn the_simdgroup_tower_attention_gives_a_row_one_order_at_every_query_count() {
         .fold(0.0_f32, f32::max);
     eprintln!("simdgroup tower attention vs scalar: worst difference {worst:e}");
     assert!(worst <= f32::powi(2.0, -10), "worst difference {worst}");
+}
+
+/// **What a load of the tower holds is what its price names**: the engine's own arena, laid out here from a small tower's
+/// parts, and a window whose every buffer holds what is written into it.
+///
+/// **Mutation.** Leave the alignment of a matrix out of the price: short.
+#[test]
+fn a_tower_is_priced_at_what_its_load_lays_out() {
+    use tenta_vision_tower::{BlockWeights, StoredMatrix, TowerParts, TowerShape};
+    let shape = TowerShape {
+        hidden: 128,
+        heads: 4,
+        ffn: 300,
+        blocks: 2,
+        patch: 16,
+        position_side: 4,
+        output_width: 130,
+        layer_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+    };
+    let (h, f, m) = (shape.hidden, shape.ffn, shape.merged_width());
+    let matrix = |outputs: usize, inputs: usize| {
+        StoredMatrix::from_bf16(inputs, outputs, vec![0x3f80; outputs * inputs]).expect("a matrix")
+    };
+    let block = || BlockWeights {
+        ln1_weight: vec![1.0; h],
+        ln1_bias: vec![1.0; h],
+        qkv: matrix(3 * h, h),
+        qkv_bias: vec![1.0; 3 * h],
+        out: matrix(h, h),
+        out_bias: vec![1.0; h],
+        ln2_weight: vec![1.0; h],
+        ln2_bias: vec![1.0; h],
+        up: matrix(f, h),
+        up_bias: vec![1.0; f],
+        down: matrix(h, f),
+        down_bias: vec![1.0; h],
+    };
+    let taps = h * shape.patch_values();
+    let parts = TowerParts {
+        shape,
+        patch_weight0: vec![0.5; taps],
+        patch_weight1: vec![0.5; taps],
+        patch_bias: vec![1.0; h],
+        position_table: vec![0.0; 16 * h],
+        blocks: vec![block(), block()],
+        post_ln_weight: vec![1.0; h],
+        post_ln_bias: vec![1.0; h],
+        merger_up: matrix(m, m),
+        merger_up_bias: vec![1.0; m],
+        merger_down: matrix(130, m),
+        merger_down_bias: vec![1.0; 130],
+    };
+    let (arena, constants_base, _) =
+        crate::vision::laid_out(&parts).expect("the parts are laid out");
+    assert_eq!(
+        crate::vision::staged_bytes(&parts.shape),
+        (arena.len(), constants_base)
+    );
 }

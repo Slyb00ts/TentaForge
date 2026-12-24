@@ -1822,7 +1822,7 @@ pub(crate) struct MemoryParts {
     pub weights_prepared: u64,
     pub drafter_fixed: u64,
     /// The vision tower beside the text model (`--mmproj`): its weights, its largest window's working set and its rows'
-    /// pool, on the one card that holds it ([`note_tower_part`]).
+    /// pool, where the backend holds that from the load on, on the one card that holds it ([`note_tower_part`]).
     pub tower: u64,
     pub pass_scratch: u64,
     pub graphs: u64,
@@ -1936,7 +1936,7 @@ pub(crate) fn note_memory_parts(card: u64, parts: MemoryParts) {
     }
 }
 
-/// **Notes the vision tower's planned bytes as a part of card `card`** ([`MemoryParts::tower`]), once it is loaded there:
+/// **Notes the planned bytes of the vision tower's load as a part of card `card`** ([`MemoryParts::tower`]), once it is loaded there:
 /// the plan's other parts stand by then on every road a tower is served on. A card with no parts noted prints no line and
 /// takes none.
 pub(crate) fn note_tower_part(card: u64, bytes: u64) {
