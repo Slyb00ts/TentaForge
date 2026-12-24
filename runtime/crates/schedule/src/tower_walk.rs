@@ -7,16 +7,23 @@
 // =============================================================================
 
 //! **A pass is `blocks + 2` parts**: the patches' way in, the blocks, and the rows' way out. A segment is the parts whose
-//! time fits its budget, at least one block (or the way out), and a window with no budget runs whole.
+//! time fits its budget less a little ([`SPARE`]), at least one block (or the way out), and a window with no budget
+//! runs whole.
 //!
 //! **A part is priced as a block** by the last segment that ran one: `t0` over `n0` patches gives at most
 //! `t0 * r * max(r, 1)` for `n = r * n0`, which bounds a cost of `a n + b n^2`. The two ways in and out are timed with the
-//! blocks beside them, so they raise the price and never lower it.
+//! blocks beside them, so they raise the price and never lower it. **A tower whose parts are not whole blocks says what its
+//! ends weigh** ([`TowerWalk::with_ends`]): a first block taken for a whole one foretells the ones behind it too short, and
+//! the segment that follows holds every decoding client past the gap.
 //!
 //! **A slower segment counts at once and a faster one by a quarter** ([`TowerWalk::timed`]). A device behind a pause runs its
 //! first blocks faster than the ones that follow, and a segment that ends late holds every decoding client.
 
 use std::time::{Duration, Instant};
+
+/// The part of a budget a segment is cut to: a device's block takes some hundredths longer or shorter from one segment to
+/// the next. Twice as much kept spare makes a window's segments twice as many more.
+const SPARE: f64 = 31.0 / 32.0;
 
 /// A window's seat and its grid of patches (across, down).
 type WalkedWindow = (u32, [usize; 2]);
@@ -35,6 +42,8 @@ struct Held {
 pub struct TowerWalk {
     /// The parts of a pass: its blocks and two.
     parts: usize,
+    /// What the way in with the first block, and the way out, are timed as, in blocks.
+    ends: [f64; 2],
     /// What a block took over how many patches.
     price: Option<(Duration, usize)>,
     held: Option<Held>,
@@ -63,9 +72,17 @@ impl TowerWalk {
     pub const fn of(blocks: usize) -> Self {
         Self {
             parts: blocks + 2,
+            ends: [1.0, 0.0],
             price: None,
             held: None,
         }
+    }
+
+    /// The walk of a tower whose way in with its first block takes `first` blocks' time, and its way out `last`.
+    #[must_use]
+    pub const fn with_ends(mut self, [first, last]: [f64; 2]) -> Self {
+        self.ends = [first, last];
+        self
     }
 
     /// **The next segment of a window of `patches` patches**: from the part its last one stopped at (`stood`, what
@@ -102,7 +119,7 @@ impl TowerWalk {
         let ratio = patches as f64 / over.max(1) as f64;
         let each = took.as_secs_f64() * ratio * ratio.max(1.0);
         // a quotient past the parts, or of nothing, is every part
-        (budget.as_secs_f64() / each).min(self.parts as f64) as usize
+        (budget.as_secs_f64() * SPARE / each).min(self.parts as f64) as usize
     }
 
     /// **The part this very window goes on from**, seat, grid and values, or `None` where the tower holds another or none.
@@ -136,7 +153,8 @@ impl TowerWalk {
             .min(self.parts - 1)
             .saturating_sub(segment.from.max(1));
         if blocks > 0 {
-            self.timed(segment.began.elapsed() / blocks as u32, across * down);
+            let weight = self.weight(&segment, blocks);
+            self.timed(segment.began.elapsed().div_f64(weight), across * down);
         }
         if segment.ends(self) {
             self.held = None;
@@ -153,6 +171,14 @@ impl TowerWalk {
             }
         }
         false
+    }
+
+    /// What `segment`, with `blocks` blocks in it, is timed as, in blocks.
+    fn weight(&self, segment: &TowerSegment, blocks: usize) -> f64 {
+        let [first, last] = self.ends;
+        let begins = if segment.from == 0 { first - 1.0 } else { 0.0 };
+        let ends = if segment.ends(self) { last } else { 0.0 };
+        blocks as f64 + begins + ends
     }
 
     /// **A block of `patches` patches took `spent`.** What it is faster than the last price foretells at the least,
@@ -229,9 +255,46 @@ mod tests {
     /// A larger window's block is priced by its patches, and by their square where it is the larger one.
     #[test]
     fn a_block_is_priced_by_its_patches() {
-        let within = |patches| priced(10, 1000).within(Duration::from_millis(81), patches);
+        let within = |patches| priced(10, 1000).within(Duration::from_millis(83), patches);
         assert_eq!([500, 1000, 2000, 4000].map(within), [16, 8, 2, 0]);
+        // eight blocks would fill the budget to its end
+        let full = priced(10, 1000).within(Duration::from_millis(80), 1000);
+        assert_eq!(full, 7);
         assert_eq!(priced(0, 1000).within(Duration::from_millis(1), 1000), 32);
+    }
+
+    /// **No segment is longer than its budget, also behind a first block that is a part of one.** A large window follows a
+    /// small one, its blocks of 36 ms growing by a twentieth over the window, its way in with the first block worth 0.4 of one
+    /// and its way out 0.8.
+    ///
+    /// **Mutation.** Time the first block as a whole one (`with_ends([1.0, 0.0])`): the second segment takes 290 ms.
+    #[test]
+    fn a_light_first_block_foretells_a_whole_one() {
+        let ends = [0.4, 0.8];
+        let budget = 220.0;
+        let block = |part: usize| 36.0 * (1.0 + 0.05 * part as f64 / 32.0);
+        let took = |part: usize| match part {
+            0 => 0.0,
+            1 => ends[0] * block(1),
+            31 => ends[1] * block(31),
+            part => block(part),
+        };
+        let mut walk = priced(0, 768).with_ends(ends);
+        walk.price = Some((Duration::from_micros(4500), 768));
+        let (mut at, mut longest, mut count) = (0, 0.0_f64, 0);
+        while at < 32 {
+            let stood = (at > 0).then_some(at);
+            let segment = walk.segment(stood, 5208, Some(Duration::from_millis(220)));
+            let spent: f64 = (segment.from..segment.to).map(took).sum();
+            let blocks = segment.to.min(31) - segment.from.max(1);
+            if blocks > 0 {
+                let weight = walk.weight(&segment, blocks);
+                walk.timed(Duration::from_secs_f64(spent / weight / 1e3), 5208);
+            }
+            (at, longest, count) = (segment.to, longest.max(spent), count + 1);
+        }
+        assert!(longest <= budget && longest > budget * 0.8, "{longest} ms");
+        assert_eq!(count, 7);
     }
 
     /// **Mutation.** Take a segment's own time whatever stood before: the first line answers 20 ms.
@@ -254,7 +317,7 @@ mod tests {
     /// **Mutation.** Compare the grids alone in [`TowerWalk::stands`]: the changed value goes on from the walked blocks.
     #[test]
     fn another_window_begins_at_its_first_part() {
-        let budget = Some(Duration::from_millis(50));
+        let budget = Some(Duration::from_millis(52));
         let walked = || {
             let mut walk = priced(10, 8);
             let segment = walk.segment(None, 8, budget);

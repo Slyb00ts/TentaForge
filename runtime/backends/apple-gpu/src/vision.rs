@@ -1082,6 +1082,11 @@ enum TowerEngine {
     Nano(Box<crate::nano::NanoTower>),
 }
 
+/// What the ends of a NemoChonk Nano pass take, in blocks: a part of that tower ends behind an attention, so the first has
+/// no block's branch before it and the last has a branch and no attention. The medians of 15 windows of 4,144 to 5,208
+/// patches (TF-P02-142, 2026-12-24).
+const NANO_ENDS: [f64; 2] = [0.4, 0.8];
+
 impl TowerEngine {
     fn patch_values(&self) -> usize {
         match self {
@@ -1119,6 +1124,15 @@ impl TowerEngine {
         match self {
             Self::Qwen(engine) => engine.parts() - 2,
             Self::Nano(engine) => engine.parts() - 2,
+        }
+    }
+
+    /// The walk of its passes.
+    const fn walk(&self) -> TowerWalk {
+        let walk = TowerWalk::of(self.blocks());
+        match self {
+            Self::Qwen(_) => walk,
+            Self::Nano(_) => walk.with_ends(NANO_ENDS),
         }
     }
 
@@ -1227,7 +1241,7 @@ impl VisionTowerModel {
             pool.hold_records_under(device.budget_ledger(), bytes, page)?;
         }
         Ok(Self {
-            walk: TowerWalk::of(engine.blocks()),
+            walk: engine.walk(),
             engine,
             max_rows,
             seat_rows,

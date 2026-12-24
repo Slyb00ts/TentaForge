@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::refusal::RefusalClass;
 use tenta_device::plugin::repr::{RefusalReasonRepr, SeatAcquireRepr};
 use tenta_execution_artifact::ResidentMetadata;
-use tenta_schedule::image_rows::ImageCursor;
+use tenta_schedule::image_rows::{CallPlan, ImageCursor};
 use tenta_schedule::nemochonk::{Crew, hand_out, prompt_cuts};
 
 use crate::device::{MetalBuffer, MetalDevice};
@@ -59,7 +59,7 @@ use crate::nano_price::{
     drafting_record_bytes, extent_record_bytes, extents, slot, slot_words, state_record_bytes,
 };
 use crate::placement::{BatchRoom, CacheKind, METAL_BLOCK_POSITIONS, SeatFigures, SeatPlan};
-use crate::platform::{PassAnswers, Pick};
+use crate::platform::{PackedPrompt, PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::seats::{RecordRoom, SeatPool};
 use crate::stream_program::PromptPacking;
@@ -249,11 +249,13 @@ struct Laid {
     readouts: [Range<usize>; 2],
 }
 
-/// A call as a cut pass knows it again.
+/// A call as a cut pass knows it again. Its image rows are part of it: two pictures of one size have the same tokens, and a
+/// seat cut to nothing keeps its pass.
 struct Awaited {
     seat: usize,
     first: usize,
     tokens: Vec<u32>,
+    images: Option<(CallPlan, Vec<u8>)>,
     picks: Vec<Pick>,
 }
 
@@ -281,9 +283,11 @@ impl CutPass {
     fn is_of(&self, calls: &[Call<'_>]) -> bool {
         self.calls.len() == calls.len()
             && self.calls.iter().zip(calls).all(|(own, call)| {
+                let images = own.images.as_ref().map(|(plan, rows)| (plan, &rows[..]));
                 (own.seat, own.first) == (call.seat, call.first)
                     && own.picks == call.picks
                     && own.tokens == call.starts.tokens
+                    && images == call.starts.images.map(|own| (own.plan, own.rows))
             })
     }
 }
@@ -996,21 +1000,21 @@ impl NanoEngine {
         self.step(device, arena, &[call])
     }
 
-    /// **A prompt chunk of each of several seats**, `(seat, first, tokens, pick)` a run.
+    /// **A prompt chunk of each of several seats**, image rows among a chunk's own as in [`Self::step_from`].
     pub(crate) fn step_prompts(
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        runs: &[(usize, usize, &[u32], Pick)],
+        runs: &[PackedPrompt<'_>],
     ) -> AppleResult<PassAnswers> {
-        let runs = runs.iter().map(|(seat, first, tokens, pick)| Call {
-            seat: *seat,
-            first: *first,
+        let runs = runs.iter().map(|run| Call {
+            seat: run.seat,
+            first: run.first,
             starts: Starts {
-                tokens,
-                images: None,
+                tokens: run.tokens,
+                images: run.images,
             },
-            picks: std::slice::from_ref(pick),
+            picks: std::slice::from_ref(&run.pick),
         });
         self.step(device, arena, &runs.collect::<Vec<_>>())
     }
@@ -1527,6 +1531,10 @@ impl NanoEngine {
             seat: call.seat,
             first: call.first,
             tokens: call.starts.tokens.to_vec(),
+            images: call
+                .starts
+                .images
+                .map(|own| (own.plan.clone(), own.rows.to_vec())),
             picks: call.picks.to_vec(),
         });
         Ok(CutPass {

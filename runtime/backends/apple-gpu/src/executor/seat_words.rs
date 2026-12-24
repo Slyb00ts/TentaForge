@@ -116,9 +116,16 @@ fn deliver_to(
     Ok(())
 }
 
+/// **Whether a chunk with the image plan `plan` runs alone.** An engine whose passes take image rows as any others
+/// (`any_pass`) packs every chunk. Any other packs the chunks of a seat that has taken none, in this chunk or before it: a
+/// projector loaded beside a model says nothing of a prompt without a picture.
+fn alone_for_images(plan: Option<&CallPlan>, any_pass: bool) -> bool {
+    !any_pass && plan.is_some_and(|plan| plan.after != ImageCursor::default())
+}
+
 /// **The packed groups of a batched prefill's chunks** (`executor`'s `prefill_answers`): every chunk not a decode row,
-/// carrying no image rows (`imaged`) and of the packing's lengths, grouped in call order into passes of at most
-/// `packing.rows` rows and `packing.runs` runs; a group of one is no group (its chunk runs alone).
+/// not kept out for its image rows (`imaged`, [`alone_for_images`]) and of the packing's lengths, grouped in call order into
+/// passes of at most `packing.rows` rows and `packing.runs` runs; a group of one is no group (its chunk runs alone).
 pub(crate) fn packed_groups(
     chunks: &[PlannedChunk],
     imaged: &[bool],
@@ -229,6 +236,7 @@ use tenta_device::plugin::repr::{
     PlacementReportRepr, PrefixContextRepr, SeatAcquireRepr, SeatCapacityRepr, SeatContextRepr,
     SeatReservationRepr, SeatSupplyRepr, WorkspacePolicyRepr,
 };
+use tenta_schedule::image_rows::{CallPlan, ImageCursor};
 
 /// A batch of decode steps after admission: see `AppleBackend::admit_steps`.
 pub(crate) struct AdmittedSteps {
@@ -1463,9 +1471,10 @@ impl AppleBackend {
     /// which the Stream program runs in its wide passes where it runs them (`step_wide`).
     ///
     /// **Several seats' prompt chunks are packed into one pass** where the engine packs them (the Stream program's
-    /// `prompt_packing`): every chunk not a decode row, carrying no image rows, of the packing's lengths, grouped in call
-    /// order into passes of at most its rows and runs (a group of one runs alone); each row is the bits of its chunk's
-    /// own pass. Every other chunk runs alone, as before.
+    /// `prompt_packing`): every chunk not a decode row, of the packing's lengths, and of a seat that has taken no image row
+    /// where the engine's packed pass takes none ([`alone_for_images`]), grouped in call order into passes of at most its
+    /// rows and runs (a group of one runs alone); each row is the bits of its chunk's own pass. Every other chunk runs
+    /// alone, as before.
     fn prefill_answers(
         &mut self,
         executable: ExecutableHandle,
@@ -1609,7 +1618,11 @@ impl AppleBackend {
             .prompt_packing()
             .filter(|_| !joined && chunks.len() > 1);
         let groups = packing.map_or_else(Vec::new, |packing| {
-            let imaged: Vec<bool> = images.iter().map(Option::is_some).collect();
+            let any_pass = engine.engine.images_ride_any_pass();
+            let plans = images
+                .iter()
+                .map(|image| image.as_ref().map(|(plan, _)| plan));
+            let imaged: Vec<bool> = plans.map(|plan| alone_for_images(plan, any_pass)).collect();
             packed_groups(chunks, &imaged, packing)
         });
         // **the cut budget** (ABI 80, ABI 82): a lone chunk's, or a packed call's whose chunks are all one packed pass;
@@ -1657,10 +1670,17 @@ impl AppleBackend {
                 if members.first() != Some(&at) {
                     continue;
                 }
-                let mut runs: Vec<(usize, usize, &[u32], crate::platform::Pick)> =
+                let pictures: Vec<Option<crate::platform::ImageCall<'_>>> = members
+                    .iter()
+                    .map(|member| images[*member].as_ref())
+                    .map(|image| {
+                        image.map(|(plan, rows)| crate::platform::ImageCall { plan, rows })
+                    })
+                    .collect();
+                let mut runs: Vec<crate::platform::PackedPrompt<'_>> =
                     Vec::with_capacity(members.len());
                 let mut noted: Vec<usize> = Vec::with_capacity(members.len());
-                for member in members {
+                for (member, picture) in members.iter().zip(&pictures) {
                     let chunk = &chunks[*member];
                     let pick = match destinations[*member].as_deref() {
                         Some(SeatAnswer::Pick(_)) => crate::platform::Pick::Greedy,
@@ -1682,13 +1702,14 @@ impl AppleBackend {
                         .engine
                         .note_prompt_end(member_slot, usize::try_from(chunk.prompt_end).ok());
                     noted.push(member_slot);
-                    runs.push((
-                        slot(chunk.slot).map_err(PrefillRowsFailure::Partial)?,
-                        usize::try_from(chunk.first)
+                    runs.push(crate::platform::PackedPrompt {
+                        seat: member_slot,
+                        first: usize::try_from(chunk.first)
                             .map_err(|_| PrefillRowsFailure::Partial(AppleRefusal::OutOfRange))?,
-                        &chunk.tokens,
+                        tokens: &chunk.tokens,
+                        images: picture.as_ref(),
                         pick,
-                    ));
+                    });
                 }
                 engine.engine.set_prompt_rows(true);
                 // (ABI 82) a packed call's cut budget, for its one pass alone
@@ -2440,5 +2461,42 @@ mod tests {
         );
         // a lone prompt chunk packs nothing
         assert!(packed_groups(&chunks[..1], &imaged[..1], packing).is_empty());
+    }
+
+    /// **A tower attached to a model keeps no prompt of text out of a packed pass**: every chunk has an image plan then, and
+    /// only one that takes image rows, or of a seat that took some before, runs alone, and that only where the engine's
+    /// packed pass takes no image row.
+    ///
+    /// **Mutation.** Keep every chunk with a plan out: a prompt of text beside a projector packs nothing. Look at the chunk's
+    /// own rows alone: the text behind a picture packs on an engine that would lose the seat's image cursor.
+    #[test]
+    fn a_tower_keeps_only_pictured_seats_out_of_a_packed_pass() {
+        use tenta_schedule::image_rows::{WindowGrid, plan_call};
+        const PAD: u32 = 10;
+        let nothing = ImageCursor::default();
+        let taken = ImageCursor {
+            consumed: 2,
+            after_pad: false,
+        };
+        let windows = [WindowGrid { nx: 2, ny: 1 }];
+        let plan = |tokens: &[u32], first, held, windows: &[WindowGrid]| {
+            plan_call(tokens, PAD, first, held, windows).expect("a plan")
+        };
+        let text = plan(&[1, 2, 3], 0, nothing, &[]);
+        let ahead = plan(&[1, 2, 3], 0, nothing, &windows);
+        let picture = plan(&[1, PAD, PAD, 3], 3, nothing, &windows);
+        let behind = plan(&[1, 2, 3], 7, taken, &windows);
+        let alone = |any_pass| {
+            [
+                None,
+                Some(&text),
+                Some(&ahead),
+                Some(&picture),
+                Some(&behind),
+            ]
+            .map(|plan| alone_for_images(plan, any_pass))
+        };
+        assert_eq!(alone(false), [false, false, false, true, true]);
+        assert_eq!(alone(true), [false; 5]);
     }
 }

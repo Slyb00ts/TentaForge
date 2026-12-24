@@ -33,6 +33,25 @@ pub(crate) struct ImageCall<'t> {
     pub(crate) rows: &'t [u8],
 }
 
+/// **One seat's chunk of a packed prompt pass**: its tokens from position `first` on, the image rows that stand in for some
+/// of them where its model has a tower attached, and what its last row answers.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct PackedPrompt<'t> {
+    pub(crate) seat: usize,
+    pub(crate) first: usize,
+    pub(crate) tokens: &'t [u32],
+    pub(crate) images: Option<&'t ImageCall<'t>>,
+    pub(crate) pick: Pick,
+}
+
 /// **What a pass answers for one of its rows**: its logits, its greedy pick
 /// (`GreedyPickRepr::of_row`) or its sampled pick (`SampledPickRepr::of_row` under the given
 /// parameters, the generator counter being the row's own), the last two computed on the device;
@@ -3415,17 +3434,31 @@ mod imp {
             }
         }
 
-        /// **Several seats' prompt chunks in one pass** ([`crate::hybrid::HybridEngine::step_prompts`]):
-        /// `(seat, first, tokens, pick)` a run, the last row of each deciding run answered in run order.
+        /// **Several seats' prompt chunks in one pass** ([`crate::hybrid::HybridEngine::step_prompts`],
+        /// [`crate::nano::NanoEngine::step_prompts`]), the last row of each deciding run answered in run order. A hybrid
+        /// model's packed pass takes no image row: its executor packs no chunk of a seat that took one.
         pub(crate) fn step_prompts(
             &mut self,
             device: &PlatformDevice,
             arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            runs: &[(usize, usize, &[u32], super::Pick)],
+            runs: &[super::PackedPrompt<'_>],
         ) -> crate::refusal::AppleResult<super::PassAnswers> {
             let view = view_of(arena)?;
             match self {
-                Self::Hybrid(engine) => engine.step_prompts(device.metal(), &view, runs),
+                Self::Hybrid(engine) => {
+                    let pictured = |run: &super::PackedPrompt<'_>| {
+                        run.images.is_some_and(|own| !own.plan.segments.is_empty())
+                    };
+                    if runs.iter().any(pictured) {
+                        return Err(crate::refusal::AppleRefusal::NotComputed(
+                            "image rows in a hybrid model's packed prompt pass".to_owned(),
+                        ));
+                    }
+                    let runs = runs
+                        .iter()
+                        .map(|run| (run.seat, run.first, run.tokens, run.pick));
+                    engine.step_prompts(device.metal(), &view, &runs.collect::<Vec<_>>())
+                }
                 Self::Nano(engine) => engine.step_prompts(device.metal(), view.resident, runs),
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal engine packs no prompt chunks",
@@ -5045,7 +5078,7 @@ mod imp {
             &mut self,
             _device: &PlatformDevice,
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            _runs: &[(usize, usize, &[u32], super::Pick)],
+            _runs: &[super::PackedPrompt<'_>],
         ) -> crate::refusal::AppleResult<super::PassAnswers> {
             match *self {}
         }

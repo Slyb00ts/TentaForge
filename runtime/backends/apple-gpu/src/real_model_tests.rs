@@ -16271,6 +16271,12 @@ fn nemochonk_nano_iq2_xxs_prompts_on_the_matrix_units_have_one_rows_bits() {
 }
 
 #[test]
+#[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
+fn nemochonk_nano_iq2_xxs_pictures_share_a_prompt_pass_with_text() {
+    nemochonk_pictures::beside_prompts_of_text();
+}
+
+#[test]
 #[ignore = "opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file through the plugin's words"]
 fn nemochonk_nano_q3_k_xl_prompts_on_the_matrix_units_have_one_rows_bits() {
     nemochonk_group31::prompts_on_the_matrix_units(
@@ -16331,6 +16337,7 @@ mod dspine_draft;
 mod dspine_serve;
 mod nemochonk_drafts;
 mod nemochonk_group31;
+mod nemochonk_pictures;
 mod piper_group34;
 mod vision_group32;
 mod whisper_group32;
