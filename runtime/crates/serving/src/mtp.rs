@@ -20,8 +20,9 @@
 //! `tenta_execution_artifact::encode_image` lays out. The image records the SHA-256 of the whole
 //! file it was cut from and [`MTP_TRANSFORMATION`]; the snapshot and manifest follow DFlash's
 //! (`DFlashImage::load`), under the `apple-mtp-drafter` profile.
+//!
+//! NemoChonk Nano's head is no block of the target's file but a file of its own beside it: `mtp/nemochonk.rs` cuts that one.
 
-use sha2::{Digest, Sha256};
 use tenta_execution_artifact::{
     MTP_RECORDS, MTP_ROLES, MtpFormat, MtpRole, encode_image, encode_mtp_shape,
     planned_image_length,
@@ -32,8 +33,13 @@ use crate::dflash::{DFlashChunk, DFlashLoad};
 use crate::error::{ServingRefusal, ServingResult};
 use crate::model::AdmittedModel;
 
+mod nemochonk;
+pub use nemochonk::*;
+
 /// The destination encoding the image declares, and the shape placement sizes.
-pub use tenta_execution_artifact::{MTP_ALIGN, MTP_IMAGE_ENCODING, MtpShape};
+pub use tenta_execution_artifact::{
+    MTP_ALIGN, MTP_IMAGE_ENCODING, MtpShape, NANO_MTP_POSITION_BYTES, NanoMtpHead,
+};
 
 /// The conversion this module performs, recorded beside every image: the head's tensors copied raw.
 pub const MTP_TRANSFORMATION: &str = "gguf-nextn-block-raw/1";
@@ -281,112 +287,29 @@ impl MtpImage {
     /// **The load this image is written through**: a manifest whose one weights tensor is the
     /// image, and a snapshot naming the head's shape for a seat context of `context` positions.
     pub fn load(&self, context: u64) -> ServingResult<MtpLoad> {
-        use tenta_core_types::{ContentHash, SchemaId};
-        use tenta_device::plugin::repr::{
-            ContentHashRepr, ModelShapeRepr, ModelSnapshotRepr, ProfileRefRepr,
-        };
-        let hash = |schema: &str, bytes: &[u8]| -> ServingResult<ContentHash> {
-            Ok(ContentHash::new(
-                SchemaId::new(schema, 1).map_err(|error| refused(format!("{error:?}")))?,
-                Sha256::digest(bytes).into(),
-            ))
-        };
-        let repr = |value: &ContentHash| {
-            ContentHashRepr::of(value).map_err(|refusal| refused(refusal.to_string()))
-        };
         let shape = &self.shape;
-        let shape_bytes = encode_mtp_shape(shape);
-        let source = ContentHash::new(
-            SchemaId::new("tentaforge-model-source", 1)
-                .map_err(|error| refused(format!("{error:?}")))?,
-            self.source_sha256,
-        );
-        let mut identity = Vec::new();
-        identity.extend_from_slice(&self.source_sha256);
-        identity.extend_from_slice(self.transformation.as_bytes());
-        identity.extend_from_slice(&shape_bytes);
-        let snapshot_hash = hash("tentaforge-model-snapshot", &identity)?;
-        let threads = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get)
-            .min(16);
-        let leaves = tenta_execution_artifact::chunk_leaves_parallel(&self.bytes, threads);
-        let binding = tenta_execution_artifact::MtpBinding {
-            id: "draft-v1".to_owned(),
-            version: 1,
-            hash: hash("tentaforge-binding-schema", b"draft-v1")?,
-        };
-        let artifact = tenta_execution_artifact::mtp_artifact(
-            shape,
-            self.bytes.len() as u64,
-            leaves.clone(),
-            snapshot_hash.clone(),
-            &binding,
-        )
-        .map_err(|error| refused(error.to_string()))?;
-        let manifest = artifact
-            .manifest
-            .encode()
-            .map_err(|error| refused(error.to_string()))?;
-        let address = artifact
-            .manifest
-            .content_address()
-            .map_err(|error| refused(error.to_string()))?;
-        let profile = &artifact.manifest.profile;
-        let words = |value: u32| u64::from(value);
-        let snapshot = ModelSnapshotRepr {
-            struct_size: std::mem::size_of::<ModelSnapshotRepr>(),
-            source_artifact_hash: repr(&source)?,
-            source_artifact_length: self.bytes.len() as u64,
-            profile: ProfileRefRepr::new(
-                &profile.name,
-                profile.version,
-                repr(&profile.body_hash)?,
-                repr(&profile.schema_ref)?,
-            )
-            .map_err(|refusal| refused(refusal.to_string()))?,
-            shape_hash: repr(&hash("tentaforge-model-shape", &shape_bytes)?)?,
-            shape: ModelShapeRepr {
-                struct_size: std::mem::size_of::<ModelShapeRepr>(),
+        crate::dflash::image_load(
+            &crate::dflash::ImageLoadParts {
+                shape_bytes: &encode_mtp_shape(shape),
+                source_sha256: self.source_sha256,
+                transformation: self.transformation,
+                image: &self.bytes,
                 layers: 1,
-                hidden: words(shape.hidden),
-                feed_forward: words(shape.feed_forward),
-                query_heads: words(shape.query_heads),
-                kv_heads: words(shape.kv_heads),
-                head_dim: words(shape.head_dim),
-                kv_elements: words(shape.kv_heads) * words(shape.head_dim),
-                rotary_dim: words(shape.rotary_dim),
-                rope_base_bits: self.rope_base.to_bits(),
-                epsilon_bits: self.epsilon.to_bits(),
+                hidden: u64::from(shape.hidden),
+                feed_forward: u64::from(shape.feed_forward),
+                query_heads: u64::from(shape.query_heads),
+                kv_heads: u64::from(shape.kv_heads),
+                head_dim: u64::from(shape.head_dim),
+                rotary_dim: u64::from(shape.rotary_dim),
+                rope_base: self.rope_base,
+                epsilon: self.epsilon,
+                vocabulary: self.vocabulary,
                 context,
-                vocabulary: u64::from(self.vocabulary),
-                recurrence_present: 0,
-                recurrence_reserved: 0,
-                gdp: [0; 4],
-                recurrence_state: 0,
-                recurrence_key_heads: 0,
-                recurrence_value_heads: 0,
-                recurrence_conv_kernel: 0,
-                recurrence_full_attention_interval: 0,
-                moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
-                stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
-                kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
-                suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
             },
-            pinned_model_hash: repr(&source)?,
-            pinned_processors_hash: repr(&source)?,
-            pinned_configuration_hash: repr(&hash(
-                "tentaforge-configuration",
-                self.transformation.as_bytes(),
-            )?)?,
-            snapshot_hash: repr(&snapshot_hash)?,
-        };
-        Ok(MtpLoad::assembled(
-            manifest,
-            repr(&address)?,
-            snapshot,
-            artifact.metadata,
-            leaves,
-        ))
+            |length, leaves, snapshot, binding| {
+                tenta_execution_artifact::mtp_artifact(shape, length, leaves, snapshot, binding)
+            },
+        )
     }
 }
 

@@ -73,8 +73,8 @@ pub use tenta_speculative::drafter::{
     CATALOGUE, CurlTransport, DraftClass, DraftTarget, DrafterEntry, DrafterError, DrafterKind,
     GEMMA4_DFLASH, LISTED_BY_BACKEND, SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE,
     SERVING_DSPINE_STOCK, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH,
-    SERVING_MUSE_GLIMMER_DFLASH, SERVING_MUSE_GLIMMER_EXACT_DFLASH, SERVING_QWEN4_DFLASH,
-    Transport, drafter_by_id, drafters_for, fetch,
+    SERVING_MUSE_GLIMMER_DFLASH, SERVING_MUSE_GLIMMER_EXACT_DFLASH, SERVING_NEMOCHONK_MTP,
+    SERVING_QWEN4_DFLASH, Transport, drafter_by_id, drafters_for, fetch,
 };
 
 /// The live counts a row of [`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`] names.
@@ -961,6 +961,7 @@ impl DFlashImage {
                 query_heads: words(shape.heads),
                 kv_heads: words(shape.kv_heads),
                 head_dim: words(shape.head_dim),
+                rotary_dim: words(shape.head_dim),
                 rope_base: shape.rope_base,
                 epsilon: shape.epsilon,
                 vocabulary: shape.vocabulary,
@@ -993,13 +994,15 @@ pub(crate) struct ImageLoadParts<'a> {
     pub query_heads: u64,
     pub kv_heads: u64,
     pub head_dim: u64,
+    /// The width of a head its rotary embedding turns, and that embedding's base: zero and zero where it has none.
+    pub rotary_dim: u64,
     pub rope_base: f32,
     pub epsilon: f32,
     pub vocabulary: u32,
     pub context: u64,
 }
 
-/// **The load a one-image drafter is written through** (DFlash, DSpine): the manifest `artifact`
+/// **The load a one-image drafter is written through** (DFlash, DSpine, a prediction head): the manifest `artifact`
 /// builds over the image's leaves, its content address, and a snapshot naming the shape for a seat
 /// context of `parts.context` positions.
 pub(crate) fn image_load(
@@ -1083,7 +1086,7 @@ pub(crate) fn image_load(
             kv_heads: parts.kv_heads,
             head_dim: parts.head_dim,
             kv_elements: parts.kv_heads * parts.head_dim,
-            rotary_dim: parts.head_dim,
+            rotary_dim: parts.rotary_dim,
             rope_base_bits: parts.rope_base.to_bits(),
             epsilon_bits: parts.epsilon.to_bits(),
             context: parts.context,
@@ -1119,23 +1122,6 @@ pub(crate) fn image_load(
 }
 
 impl DFlashLoad {
-    /// A load assembled by another drafter kind's image (MTP), whose chunks are cut the same way.
-    pub(crate) fn assembled(
-        manifest: Vec<u8>,
-        hash: tenta_device::plugin::repr::ContentHashRepr,
-        snapshot: tenta_device::plugin::repr::ModelSnapshotRepr,
-        metadata: Vec<u8>,
-        leaves: Vec<tenta_execution_artifact::ChunkDigest>,
-    ) -> Self {
-        Self {
-            manifest,
-            hash,
-            snapshot,
-            metadata,
-            leaves,
-        }
-    }
-
     /// **Every write of the load, in order**: the metadata, then the image in whole leaves.
     pub fn chunks<'a>(&'a self, image: &'a [u8]) -> ServingResult<Vec<DFlashChunk<'a>>> {
         use tenta_device::plugin::repr::ContentHashRepr;

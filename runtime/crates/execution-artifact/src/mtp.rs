@@ -6,6 +6,9 @@
 // Example: let bytes = encode_image(shape, &records)?; let view = parse_image(&bytes)?;
 // =============================================================================
 
+//! Two models have a head here. NemoChonk Nano's, a routed block of its own file, is [`NanoMtpHead`]; the rest of this
+//! module is the hybrid Qwen's.
+//!
 //! **One image, fifteen records in a fixed order.** The MTP head of a hybrid Qwen checkpoint is
 //! one extra block (`blk.<block_count - 1>.*`) that the target's own profile leaves out of its
 //! manifest. The host copies that block's tensors out of the target file **byte for byte** (no
@@ -34,6 +37,9 @@ use crate::{
 use tenta_core_types::ContentHash;
 
 pub use crate::dflash::DFlashBinding as MtpBinding;
+
+mod nemochonk;
+pub use nemochonk::*;
 
 /// The resident profile (version 1) a MTP drafter's manifest and snapshot carry.
 pub const MTP_PROFILE_NAME: &str = "apple-mtp-drafter";

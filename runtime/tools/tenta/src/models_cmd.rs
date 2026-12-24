@@ -43,7 +43,7 @@ enum Item {
 fn drafters() -> impl Iterator<Item = &'static DrafterEntry> {
     tenta_serving::dflash::CATALOGUE
         .iter()
-        .filter(|entry| entry.kind.pins_files())
+        .filter(|entry| entry.pins_files())
 }
 
 fn lookup(id: &str) -> Option<Item> {

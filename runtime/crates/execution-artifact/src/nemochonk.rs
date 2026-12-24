@@ -302,6 +302,42 @@ impl NanoRowGeometry {
             stride,
         })
     }
+
+    /// **The rows of the tensor `name` of `dimensions`, innermost first, stored as `ggml_type`**, where the model's files
+    /// have that type for it.
+    ///
+    /// # Errors
+    ///
+    /// Any other type, by the tensor and the type.
+    pub fn stored(name: &str, dimensions: &[u64], ggml_type: u32) -> ExecutionArtifactResult<Self> {
+        let columns = dimensions.first().copied().unwrap_or(0);
+        let format = NEMOCHONK_FORMATS.iter().copied();
+        let format = format
+            .filter(|_| permitted(name, dimensions.len(), columns, ggml_type))
+            .find(|own| own.0 == ggml_type)
+            .ok_or_else(|| refusal(&format!("{name} is stored as type {ggml_type}")))?;
+        let elements = dimensions.iter().product::<u64>();
+        let length = elements / u64::from(format.2) * u64::from(format.3);
+        Self::checked(dimensions, length, format)
+    }
+
+    /// The bytes of all its rows.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.rows * self.stride
+    }
+
+    /// The code its GGML type has in a manifest.
+    ///
+    /// # Errors
+    ///
+    /// None for rows [`Self::stored`] answered.
+    pub fn encoding(&self) -> ExecutionArtifactResult<u32> {
+        let format = NEMOCHONK_FORMATS.iter().find(|r| r.0 == self.ggml_type);
+        format
+            .map(|own| own.1)
+            .ok_or_else(|| refusal("unknown Nano storage"))
+    }
 }
 
 impl crate::ManifestTensorDescriptor {

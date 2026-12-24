@@ -114,6 +114,7 @@ impl DSpineImage {
                 query_heads: words(shape.heads),
                 kv_heads: words(shape.kv_heads),
                 head_dim: words(shape.head_dim),
+                rotary_dim: words(shape.head_dim),
                 rope_base: shape.rope_base,
                 epsilon: shape.epsilon,
                 vocabulary: shape.vocabulary,

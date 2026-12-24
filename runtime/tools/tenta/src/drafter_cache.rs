@@ -197,7 +197,7 @@ mod tests {
         }
         let entry = tenta_serving::dflash::CATALOGUE
             .iter()
-            .find(|entry| entry.kind.pins_files())
+            .find(|entry| entry.pins_files())
             .expect("a catalogue drafter that pins files");
         let root = std::env::temp_dir().join(format!("tenta-no-download-{}", std::process::id()));
         let _cleared = std::fs::remove_dir_all(&root);

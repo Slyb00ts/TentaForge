@@ -44,8 +44,9 @@ pub enum DrafterKind {
     /// target's hidden states.
     DFlash,
     /// The target's own multi-token-prediction head: one extra block its checkpoint carries, drafted
-    /// one token a pass from the target's last hidden state. It pins no file — the weights are the
-    /// served target file's own bytes — so nothing is downloaded for it.
+    /// one token a pass from the target's last hidden state. Where the served target file holds the
+    /// block, the entry pins no file and nothing is downloaded for it; where its publisher keeps the
+    /// block in a file of its own (NemoChonk Nano's sidecar), the entry pins that file.
     Mtp,
     /// A DSpine drafter (TF-P02-104): a causal block of sixteen over the target's hidden states, a
     /// code bridge after every layer, and a head refined serially over the target's own head.
@@ -53,16 +54,6 @@ pub enum DrafterKind {
 }
 
 impl DrafterKind {
-    /// Whether an entry of this kind pins files to download. An MTP head is cut from the target
-    /// file, so it has none.
-    #[must_use]
-    pub const fn pins_files(self) -> bool {
-        match self {
-            Self::DFlash | Self::DSpine => true,
-            Self::Mtp => false,
-        }
-    }
-
     /// The word a start-up line names the kind by.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -96,8 +87,8 @@ pub struct DraftClass {
 ///   is one of `lineages`. Two models of one architecture, vocabulary and shape (Qwen 3.6 and Qwen 3.8 27B) are told
 ///   apart only so.
 ///
-/// An entry built from the target (the MTP head) matches a file of one of its classes that carries a prediction block,
-/// whatever its vocabulary or lineage: the head is the file's own.
+/// An entry built from the target (an MTP head that pins no file) matches a file of one of its classes that carries a
+/// prediction block, whatever its vocabulary or lineage: the head is the file's own.
 ///
 /// Not an authority: a wrong match can only cost speed, see the module note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +208,12 @@ pub struct DrafterEntry {
 ///   top-16 selector, a block of sixteen, conditioned on the target's residuals after its layers 1, 13, 25, 37 and 49,
 ///   the target's raw embedding and its head before the logit scale and the cap. The exact road's drafter
 ///   ([`SERVING_MUSE_GLIMMER_EXACT_DFLASH`]). Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
+/// - `ggml-org-nemochonk-nano-mtp`, `unsloth-nemochonk-nano-mtp-q8_0` and `unsloth-nemochonk-nano-mtp-bf16`: NemoChonk
+///   Nano 95B A7B Preview's own prediction head, block 40 of its checkpoint, which every publisher keeps in a sidecar GGUF
+///   beside the target; resolved 2026-12-21 (TF-P02-142, ADR-0016 amendment of 2026-12-24). The first two hold the same
+///   `Q8_0` matrices and differ in the storage of the index's weighing (`BF16`, `F32`); the third keeps them in `BF16`. The
+///   head is the model's, so each drafts for every quantization of it; the first is the default. The sidecar's embedding
+///   and output head are the target's and are not loaded. Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
 pub const CATALOGUE: &[DrafterEntry] = &[
     MIRAI_QWEN38_27B,
     INCOAI_QWEN38_27B_FP8,
@@ -233,6 +230,9 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     ZLAB_GEMMA4_12B,
     META_MUSE_GLIMMER_30B_INT4,
     META_MUSE_GLIMMER_30B,
+    GGML_ORG_NEMOCHONK_NANO_MTP,
+    UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0,
+    UNSLOTH_NEMOCHONK_NANO_MTP_BF16,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -290,11 +290,15 @@ pub const SERVING_MUSE_GLIMMER_DFLASH: &str = META_MUSE_GLIMMER_30B_INT4.id;
 /// interleaved `Q8_0` as every BF16 drafter's, the drafter of a target served under the exact activation road.
 pub const SERVING_MUSE_GLIMMER_EXACT_DFLASH: &str = META_MUSE_GLIMMER_30B.id;
 
+/// **NemoChonk Nano's own prediction head** (TF-P02-142), ggml-org's sidecar: the default of every Nano file where a
+/// backend lists it.
+pub const SERVING_NEMOCHONK_MTP: &str = GGML_ORG_NEMOCHONK_NANO_MTP.id;
+
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 7] = [
+pub const LISTED_BY_BACKEND: [&str; 10] = [
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
     SERVING_GEMMA4_DFLASH,
@@ -302,6 +306,9 @@ pub const LISTED_BY_BACKEND: [&str; 7] = [
     SERVING_GEMMA4_12B_DFLASH,
     SERVING_MUSE_GLIMMER_DFLASH,
     SERVING_MUSE_GLIMMER_EXACT_DFLASH,
+    SERVING_NEMOCHONK_MTP,
+    UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0.id,
+    UNSLOTH_NEMOCHONK_NANO_MTP_BF16.id,
 ];
 
 /// The resident kinds and encodings the catalogue's classes name.
@@ -789,6 +796,78 @@ const TENCENT_QWEN38_27B_DSPINE_STOCK: DrafterEntry = DrafterEntry {
     ..TENCENT_QWEN38_27B_DSPINE
 };
 
+/// The vocabulary of every NemoChonk Nano file (tokens and merges), its MTP sidecars' among them.
+const NEMOCHONK_VOCABULARY: &str =
+    "2fc8d80c260b029acb031b49ba5c9d76eeb332476f0cee891ee7bb5fb41f5fa0";
+
+/// A NemoChonk Nano file whose bytes are most in `bulk`, one of the types its experts come in.
+const fn nemochonk_nano(bulk: Encoding) -> DraftClass {
+    DraftClass {
+        kind: Kind::NemoChonkNano,
+        bulk,
+        decoder_layers: 40,
+        hidden: 3072,
+    }
+}
+
+/// Every quantization of the model: the head is the model's own, whatever its target's experts are stored in.
+const NEMOCHONK_NANO: TargetMatch = TargetMatch {
+    architecture: "nemochonk",
+    vocabularies: &[NEMOCHONK_VOCABULARY],
+    classes: &[
+        nemochonk_nano(Encoding::Mxfp4),
+        nemochonk_nano(Encoding::Iq3S),
+        nemochonk_nano(Encoding::Iq3Xxs),
+        nemochonk_nano(Encoding::Iq2S),
+        nemochonk_nano(Encoding::Iq2Xs),
+        nemochonk_nano(Encoding::Iq2Xxs),
+        nemochonk_nano(Encoding::Iq1S),
+    ],
+    lineages: &[
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "NemoChonk-Nano-95B-A7B-Preview",
+    ],
+};
+
+/// What the model's publisher and both repositories name its licence.
+const NEMOCHONK_LICENSE: &str = "LicenseRef-mistral-5-ecosystem-open-weight-license";
+
+const GGML_ORG_NEMOCHONK_NANO_MTP: DrafterEntry = DrafterEntry {
+    id: "ggml-org-nemochonk-nano-mtp",
+    kind: DrafterKind::Mtp,
+    target: NEMOCHONK_NANO,
+    repository: "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    revision: "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+    license: NEMOCHONK_LICENSE,
+    files: &[PinnedFile {
+        path: "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        bytes: 3_530_462_432,
+        sha256: "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    }],
+};
+
+const UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0: DrafterEntry = DrafterEntry {
+    id: "unsloth-nemochonk-nano-mtp-q8_0",
+    repository: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    revision: "230bd63684ec5070de38c6feecec8ce2767de429",
+    files: &[PinnedFile {
+        path: "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        bytes: 3_530_492_736,
+        sha256: "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce",
+    }],
+    ..GGML_ORG_NEMOCHONK_NANO_MTP
+};
+
+const UNSLOTH_NEMOCHONK_NANO_MTP_BF16: DrafterEntry = DrafterEntry {
+    id: "unsloth-nemochonk-nano-mtp-bf16",
+    files: &[PinnedFile {
+        path: "mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+        bytes: 5_113_063_712,
+        sha256: "fd94a3c4b2356cc464654dba3e5be4dce522ee69fc35f9d073be4e8e92fc0869",
+    }],
+    ..UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0
+};
+
 const MTP_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
     id: "mtp-qwen38-27b",
     kind: DrafterKind::Mtp,
@@ -905,6 +984,12 @@ fn is_name_segment(segment: &str) -> bool {
 }
 
 impl DrafterEntry {
+    /// Whether the entry's weights are files to download. An MTP head that names none is cut from the target's own file.
+    #[must_use]
+    pub const fn pins_files(&self) -> bool {
+        !(matches!(self.kind, DrafterKind::Mtp) && self.files.is_empty())
+    }
+
     /// Checks the entry's shape: an exact commit, a plain `owner/name`, and files that are data,
     /// with safe relative names, nonzero bounded lengths and well-formed digests, none twice.
     pub fn admit(&self) -> Result<(), DrafterError> {
@@ -917,19 +1002,19 @@ impl DrafterEntry {
         if !is_name_segment(self.id) {
             return refuse("its id is not a plain name");
         }
-        if !self.kind.pins_files() {
+        if !self.pins_files() {
             // The weights are the target file's own: no repository, no commit, no download.
             if !self.repository.is_empty() || !self.revision.is_empty() || !self.files.is_empty() {
                 return refuse(
-                    "a kind built from its target names no repository, revision or file",
+                    "an entry built from its target names no repository, revision or file",
                 );
             }
             if self.target.classes.is_empty() {
-                return refuse("a kind built from its target names the classes it drafts for");
+                return refuse("an entry built from its target names the classes it drafts for");
             }
             if !self.target.vocabularies.is_empty() || !self.target.lineages.is_empty() {
                 return refuse(
-                    "a kind built from its target reads the target's own head, whatever its vocabulary",
+                    "an entry built from its target reads the target's own head, whatever its vocabulary",
                 );
             }
             return Ok(());
@@ -1004,7 +1089,7 @@ impl DrafterEntry {
         {
             return false;
         }
-        if !self.kind.pins_files() {
+        if !self.pins_files() {
             return target.predicts;
         }
         let vocabulary: String = target
@@ -1199,7 +1284,7 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
 /// **Downloads `entry` into `directory`**, a path that must not exist: the fetch creates it (mode
 /// 0700, its missing parents aside) and refuses an existing path of any kind, a symlink to a
 /// directory included. Every file is verified, from the open file the transport wrote, before it
-/// takes its final name. Answers the directory. A kind that pins no file ([`DrafterKind::Mtp`])
+/// takes its final name. Answers the directory. An entry that pins no file ([`DrafterEntry::pins_files`])
 /// downloads nothing and creates nothing. On any failure the directory and everything in it
 /// are removed, so a retry can use the same path.
 pub fn fetch(
@@ -1209,7 +1294,7 @@ pub fn fetch(
     downloads_off: bool,
 ) -> Result<PathBuf, DrafterError> {
     entry.admit()?;
-    if !entry.kind.pins_files() {
+    if !entry.pins_files() {
         // Nothing to download: no directory is created.
         return Ok(directory.to_path_buf());
     }
@@ -1968,18 +2053,74 @@ mod drafter_tests {
             assert_eq!(chosen.kind, DrafterKind::DFlash, "{class:?}");
         }
         assert_eq!(
-            CATALOGUE
-                .iter()
-                .filter(|entry| entry.kind == DrafterKind::Mtp)
-                .count(),
+            CATALOGUE.iter().filter(|entry| !entry.pins_files()).count(),
             1
         );
         assert!(drafter_by_id(CATALOGUE, "mtp-qwen38-27b").is_some());
     }
 
-    /// **An entry built from its target pins nothing, and a fetch of it downloads nothing.**
+    /// **Every quantization of NemoChonk Nano drafts with the model's own head, ggml-org's sidecar first, and nothing else
+    /// does**: the vocabulary of the published files is the entry's, each names the model by itself or by its base.
+    ///
+    /// **Mutation caught:** another architecture, class, vocabulary or lineage matched, Unsloth's file first, or an entry
+    /// left out of the listed ones, so a backend that runs none would fetch it.
     #[test]
-    fn a_kind_built_from_its_target_pins_nothing_and_fetches_nothing() {
+    fn the_nemochonk_head_drafts_for_every_quantization_of_its_model_alone() {
+        let nano = |bulk, base_models: &[&str], names: &[&str]| {
+            let mut vocabulary = [0_u8; 32];
+            for (at, byte) in vocabulary.iter_mut().enumerate() {
+                *byte =
+                    u8::from_str_radix(&NEMOCHONK_VOCABULARY[2 * at..2 * at + 2], 16).expect("hex");
+            }
+            let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            DraftTarget {
+                architecture: "nemochonk".to_owned(),
+                vocabulary,
+                class: nemochonk_nano(bulk),
+                predicts: false,
+                lineage: tenta_model_formats::Lineage {
+                    base_models: owned(base_models),
+                    names: owned(names),
+                },
+            }
+        };
+        let every = [
+            GGML_ORG_NEMOCHONK_NANO_MTP,
+            UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0,
+            UNSLOTH_NEMOCHONK_NANO_MTP_BF16,
+        ];
+        let named = every.map(|entry| entry.id);
+        assert_eq!(named[0], SERVING_NEMOCHONK_MTP);
+        for entry in every {
+            entry.admit().expect("a well-formed entry");
+            assert!(entry.pins_files() && LISTED_BY_BACKEND.contains(&entry.id));
+        }
+        let released = nano(Encoding::Mxfp4, &[], &["NemoChonk-Nano-95B-A7B-Preview"]);
+        assert_eq!(ids(&released), named);
+        let base = &["mistralai/NemoChonk-Nano-95B-A7B-Preview"];
+        assert_eq!(ids(&nano(Encoding::Iq2Xxs, base, &["a fine-tune"])), named);
+        assert!(ids(&nano(Encoding::Mxfp4, &[], &["another model"])).is_empty());
+        assert!(ids(&nano(Encoding::Q4K, base, &[])).is_empty());
+        let mut other = released.clone();
+        other.vocabulary[0] ^= 1;
+        assert!(ids(&other).is_empty());
+        other = released.clone();
+        other.architecture = "qwen35".to_owned();
+        assert!(ids(&other).is_empty());
+        other = released;
+        other.class.decoder_layers = 41;
+        assert!(ids(&other).is_empty());
+    }
+
+    /// **An entry built from its target pins nothing, and a fetch of it downloads nothing; one of any other kind that
+    /// pins no file is refused.**
+    #[test]
+    fn an_entry_built_from_its_target_pins_nothing_and_fetches_nothing() {
+        for kind in [DrafterKind::DFlash, DrafterKind::DSpine] {
+            let mut empty = MTP_QWEN38_27B_STOCK;
+            empty.kind = kind;
+            assert!(empty.pins_files() && empty.admit().is_err());
+        }
         let mut mtp = MTP_QWEN38_27B_STOCK;
         assert!(mtp.admit().is_ok());
         mtp.repository = "owner/name";

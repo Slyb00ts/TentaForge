@@ -1419,6 +1419,13 @@ pub(crate) enum DrafterSizing<'a> {
         /// The positions of one seat's context, which the head's own key/value cache holds.
         window: u64,
     },
+    /// NemoChonk Nano's own head, of a sidecar whose types are its image's size.
+    NanoMtp {
+        /// The image's bytes (`NanoMtpHead::image_bytes`).
+        image_bytes: u64,
+        /// The positions of one seat's context, which the head's own sparse attention keeps.
+        window: u64,
+    },
 }
 
 /// **What a DFlash drafter's products keep beside its shape**, read from its catalogue entry before anything is loaded:
@@ -3534,8 +3541,9 @@ pub(crate) const fn runs_drafter_kind(
 /// program of the head's encoding, so only a target whose resident profile keeps its head in one of
 /// those encodings takes it (`tenta_backend_amd::plugin::capability::dspine_drafts_over`: the MXFP4
 /// W4A4 export's resident BF16 head and the frozen Q4_K_M's `Q6_K` head; before `Q6Rerank` the
-/// Q4_K_M's attach was refused, window a49-dsone). Every other backend and kind drafts for every file
-/// its catalogue entry names.
+/// Q4_K_M's attach was refused, window a49-dsone). **No backend's engine drafts with NemoChonk Nano's own head yet**
+/// (ADR-0016 amendment of 2026-12-24): each one's row is written here when its engine runs it, so until then a start
+/// fetches and plans nothing for it. Every other backend and kind drafts for every file its catalogue entry names.
 pub(crate) fn drafts_for_target(
     backend: Backend,
     kind: tenta_serving::dflash::DrafterKind,
@@ -3547,6 +3555,7 @@ pub(crate) fn drafts_for_target(
             (Backend::Amd, DrafterKind::DSpine) => {
                 tenta_backend_amd::plugin::capability::dspine_drafts_over(target)
             }
+            (_, DrafterKind::Mtp) => target != tenta_serving::ResidentProfileKind::NemoChonkNano,
             _ => true,
         }
 }
@@ -4359,6 +4368,14 @@ fn mtp_device_bytes(
         .saturating_add(per_seat.saturating_mul(seats as u64))
 }
 
+/// **The device bytes NemoChonk Nano's head takes** beside a target with `seats` seats: its image and, a seat, what its
+/// one sparse attention keeps of `window` positions (`NANO_MTP_POSITION_BYTES`), which under the one byte budget is a
+/// record of `P` and no part of this (`seats` zero). What a backend's engine holds past the two is its own row.
+fn nano_mtp_device_bytes(image_bytes: u64, window: u64, seats: usize) -> u64 {
+    let seat = window.saturating_mul(tenta_serving::mtp::NANO_MTP_POSITION_BYTES);
+    image_bytes.saturating_add(seat.saturating_mul(seats as u64))
+}
+
 /// **Whether an Apple GPU target plans its short passes' drafter follows in the drafter's stash**: the hybrid engine
 /// (a recurrent target) and Gemma 4's program of the dense engine (a shape of layer kinds, whose chained rounds leave
 /// their captures there); the Llama-family program follows each pass at once and cuts none.
@@ -4613,6 +4630,19 @@ pub(crate) fn drafter_device_bytes(
             )?),
         )
     };
+    if let DrafterSizing::NanoMtp {
+        image_bytes,
+        window,
+    } = drafter
+    {
+        let beside = if crate::precision::names_pool_accounting() {
+            0
+        } else {
+            seats
+        };
+        return (!matches!(backend, Backend::Cpu))
+            .then(|| Ok(nano_mtp_device_bytes(*image_bytes, *window, beside)));
+    }
     // **Under the one byte budget a drafter's rings are records of `P`** (the memory plan's S4b): only its fixed part, every
     // buffer but the rings, is charged here, and the backend maps a ring from the budget when a seat's drafting takes one
     if crate::precision::names_pool_accounting() {
@@ -5090,7 +5120,7 @@ pub(crate) fn reference_padding_cap(backend: Backend) -> usize {
 /// DFlash ring record in whole map granules (`dflash_ring_record_bytes`, 83,886,080 B for the 27B's DFlash 2), AMD's
 /// DFlash ring record for appends of the serving pass and its DSpine ring record (`ring_record_bytes`), the Apple GPU's
 /// DFlash ring (`dflash_ring_bytes`; its DSpine drafter beside a streamed hybrid is refused by name, and its MTP head's
-/// caches are not yet stated). `None` for a backend or a kind whose rings are no records of the budget.
+/// caches are not yet stated, nor is any backend's record of NemoChonk Nano's head: its engine states it). `None` for a backend or a kind whose rings are no records of the budget.
 ///
 /// **Not counted yet, said:** NVIDIA's verify lane of a drafting seat (100,663,296 B mapped on the 27B, the 3090's
 /// figure): the backend states no per-seat figure for it that the host can ask before a load, so the ask is the ring
@@ -5299,7 +5329,7 @@ pub(crate) fn drafter_attach_bytes(
 
 /// **The host bytes a pinned drafter holds on `backend`** (TF-P02-095): its host tables — a DFlash 2
 /// drafter's two selector codebooks — which placement charges to the host tier as
-/// [`drafter_device_bytes`] is charged to the card; a MTP head holds [`MTP_HOST_BYTES`]. `None` for
+/// [`drafter_device_bytes`] is charged to the card; a MTP head holds [`MTP_HOST_BYTES`], NemoChonk Nano's none. `None` for
 /// a backend that runs no drafter of this kind.
 pub(crate) fn drafter_host_bytes(
     backend: Backend,
@@ -5312,6 +5342,8 @@ pub(crate) fn drafter_host_bytes(
         (Backend::Amd, DrafterSizing::DSpine(shape)) => {
             Some(tenta_backend_amd::plugin::capability::dspine_drafter_host_bytes(shape))
         }
+        (Backend::Cpu, _) => None,
+        (_, DrafterSizing::NanoMtp { .. }) => Some(Ok(0)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::Mtp { .. }) => Some(Ok(MTP_HOST_BYTES)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -9143,6 +9175,48 @@ pub(crate) mod drafter_sizing_tests {
             let rows = adaptive_verify_rows(table[0], 0.75, position, cost);
             assert!(rows <= previous, "{position}: {rows} after {previous}");
             previous = rows;
+        }
+    }
+
+    /// **NemoChonk Nano's head is its image and one sparse layer's cache a seat**, whichever backend holds it, and
+    /// until a backend's engine runs it nothing is planned for a Nano file.
+    #[test]
+    fn a_nano_head_is_its_image_and_a_seats_positions_and_no_engine_drafts_with_it_yet() {
+        use tenta_serving::ResidentProfileKind as Kind;
+        use tenta_serving::dflash::DrafterKind;
+        const IMAGE: u64 = 1_800_001_536;
+        assert_eq!(nano_mtp_device_bytes(IMAGE, 32_768, 0), IMAGE);
+        assert_eq!(
+            nano_mtp_device_bytes(IMAGE, 32_768, 8),
+            IMAGE + 8 * 32_768 * 1_152
+        );
+        assert_eq!(nano_mtp_device_bytes(IMAGE, u64::MAX, 2), u64::MAX);
+        let sizing = DrafterSizing::NanoMtp {
+            image_bytes: IMAGE,
+            window: 32_768,
+        };
+        assert_eq!(
+            drafter_host_bytes(Backend::Amd, &sizing).map(|bytes| bytes.expect("bytes")),
+            Some(0)
+        );
+        assert!(drafter_host_bytes(Backend::Cpu, &sizing).is_none());
+        for backend in [
+            Backend::Amd,
+            Backend::Cpu,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Backend::AppleGpu,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Backend::Nvidia,
+        ] {
+            assert!(!drafts_for_target(
+                backend,
+                DrafterKind::Mtp,
+                Kind::NemoChonkNano
+            ));
+            assert_eq!(
+                drafts_for_target(backend, DrafterKind::Mtp, Kind::Qwen35Hybrid),
+                runs_drafter_kind(backend, DrafterKind::Mtp)
+            );
         }
     }
 

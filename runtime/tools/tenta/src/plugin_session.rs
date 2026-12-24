@@ -1061,11 +1061,12 @@ fn release_the_drafter(port: &ModelPort, sources: (&SourceParent, usize), sealed
 
 /// **A converted drafter, whichever kind**: the image its load writes and the destination encoding
 /// that image declares. A DFlash image is converted from its pinned download, a MTP image is cut
-/// from the served target file; both load through the same words.
+/// from the served target file, NemoChonk Nano's from its pinned sidecar; all load through the same words.
 pub(crate) enum DrafterImage {
     DFlash(tenta_serving::dflash::DFlashImage),
     DSpine(tenta_serving::dspine::DSpineImage),
     Mtp(tenta_serving::mtp::MtpImage),
+    NanoMtp(tenta_serving::mtp::NanoMtpImage),
 }
 
 impl DrafterImage {
@@ -1075,6 +1076,7 @@ impl DrafterImage {
             Self::DFlash(image) => &image.bytes,
             Self::DSpine(image) => &image.bytes,
             Self::Mtp(image) => &image.bytes,
+            Self::NanoMtp(image) => &image.bytes,
         }
     }
 
@@ -1084,6 +1086,7 @@ impl DrafterImage {
             Self::DFlash(image) => image.destination_encoding(),
             Self::DSpine(_) => tenta_serving::dflash::DFLASH_IMAGE_ENCODING,
             Self::Mtp(_) => tenta_serving::mtp::MTP_IMAGE_ENCODING,
+            Self::NanoMtp(image) => image.head.encoding(),
         }
     }
 
@@ -1096,6 +1099,7 @@ impl DrafterImage {
             Self::DFlash(image) => image.load(context),
             Self::DSpine(image) => image.load(context),
             Self::Mtp(image) => image.load(context),
+            Self::NanoMtp(image) => image.load(context),
         }
     }
 
@@ -1136,6 +1140,13 @@ impl DrafterImage {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>(),
+            ),
+            Self::NanoMtp(image) => format!(
+                "tenta drafter={} kind=mtp revision={} image_bytes={} transformation={}",
+                entry.id,
+                entry.revision,
+                image.bytes.len(),
+                tenta_serving::mtp::NANO_MTP_TRANSFORMATION,
             ),
         }
     }
@@ -1212,7 +1223,7 @@ impl HeldDrafter {
     ) -> io::Result<Self> {
         let whole_block = match &image {
             DrafterImage::DSpine(image) => image.shape.block_size,
-            DrafterImage::DFlash(_) | DrafterImage::Mtp(_) => 0,
+            DrafterImage::DFlash(_) | DrafterImage::Mtp(_) | DrafterImage::NanoMtp(_) => 0,
         };
         let selector =
             matches!(&image, DrafterImage::DFlash(image) if image.shape.selector.is_some());
@@ -6554,6 +6565,32 @@ impl PluginHost {
                     )
                     .map(|bytes| bytes.map(|bytes| (bytes, attach)))
                 }),
+            tenta_serving::dflash::DrafterKind::Mtp if entry.pins_files() => {
+                crate::drafter_cache::ensure(entry)
+                    .ok()
+                    .and_then(|directory| {
+                        tenta_serving::mtp::pinned_nano_head(entry, &directory).ok()
+                    })
+                    .and_then(|head| {
+                        crate::backend::drafter_device_bytes(
+                            self.chosen,
+                            &crate::backend::DrafterSizing::NanoMtp {
+                                image_bytes: head.image_bytes(),
+                                window,
+                            },
+                            seats,
+                            crate::backend::DrafterTarget {
+                                window,
+                                shape: target,
+                                unified: crate::backend::card_shares_host_memory(
+                                    self.chosen,
+                                    self.drafter_card(),
+                                ),
+                            },
+                        )
+                    })
+                    .map(|bytes| bytes.map(|bytes| (bytes, 0)))
+            }
             tenta_serving::dflash::DrafterKind::Mtp => {
                 tenta_serving::mtp::planned(&drafted).ok().and_then(|plan| {
                     crate::backend::drafter_device_bytes(
@@ -6582,8 +6619,8 @@ impl PluginHost {
 
     /// The plan for `entry`, `None` when this backend runs no drafter of its kind or the target
     /// would not fit beside it. **Nothing is fetched for a backend that cannot run the drafter**:
-    /// the kind is asked of the backend first, and only a DFlash entry has a download at all (a MTP
-    /// head is cut from the target file `target` describes).
+    /// the kind is asked of the backend first, and an entry that pins no file has no download at all (a MTP
+    /// head cut from the target file `target` describes).
     /// A drafter the operator did not write (`written` false) is planned only where the pool beside it holds a lone
     /// prompt of [`LONE_PROMPT_ON_THE_CARD`] positions on the card.
     // Nine, as `plan_pinned_drafter`: the entry and its identity, plus that method's own and whether it was written.
@@ -6640,6 +6677,18 @@ impl PluginHost {
                 (
                     Some(directory),
                     crate::backend::DrafterSizing::DSpine(&dspine_shape),
+                )
+            }
+            tenta_serving::dflash::DrafterKind::Mtp if entry.pins_files() => {
+                let directory = crate::drafter_cache::ensure(entry)?;
+                let head = tenta_serving::mtp::pinned_nano_head(entry, &directory)
+                    .map_err(|refusal| refused("reading the pinned head", &refusal))?;
+                (
+                    Some(directory),
+                    crate::backend::DrafterSizing::NanoMtp {
+                        image_bytes: head.image_bytes(),
+                        window,
+                    },
                 )
             }
             tenta_serving::dflash::DrafterKind::Mtp => {
@@ -6820,7 +6869,8 @@ impl PluginHost {
                 }
             }
             crate::backend::DrafterSizing::DSpine(_)
-            | crate::backend::DrafterSizing::Mtp { .. } => Vec::new(),
+            | crate::backend::DrafterSizing::Mtp { .. }
+            | crate::backend::DrafterSizing::NanoMtp { .. } => Vec::new(),
         };
         // **A tensor group of a backend that cuts the drafter by rank is never charged whole to the last card**: every NVIDIA rank holds its
         // share, so the whole drafter put on the last rank would charge one card for all of them. With no per-rank shares (the drafter or the head cannot be cut, or the
@@ -7084,7 +7134,7 @@ impl PluginHost {
             self.give_back_row(opened);
             return Ok(None);
         };
-        // A MTP head is cut from the admitted target: the model row the drafter drafts for.
+        // A MTP head that pins no file is cut from the admitted target: the model row the drafter drafts for.
         let target = sources
             .slots()
             .get(model)
@@ -7159,7 +7209,11 @@ impl PluginHost {
                 tenta_serving::dspine::load_pinned(entry, directory, threads)
                     .map(DrafterImage::DSpine)
             }
-            (tenta_serving::dflash::DrafterKind::Mtp, _, Some(model)) => {
+            (tenta_serving::dflash::DrafterKind::Mtp, Some(directory), _) => {
+                tenta_serving::mtp::NanoMtpImage::load_pinned(entry, directory)
+                    .map(DrafterImage::NanoMtp)
+            }
+            (tenta_serving::dflash::DrafterKind::Mtp, None, Some(model)) => {
                 tenta_serving::mtp::MtpImage::from_admitted(model).map(DrafterImage::Mtp)
             }
             _ => Err(ServingRefusal::ModelAdmissionRefused {
@@ -7233,6 +7287,10 @@ impl PluginHost {
                 ),
                 DrafterImage::DSpine(image) => crate::backend::DrafterSizing::DSpine(&image.shape),
                 DrafterImage::Mtp(_) => return None,
+                DrafterImage::NanoMtp(image) => crate::backend::DrafterSizing::NanoMtp {
+                    image_bytes: image.head.image_bytes(),
+                    window: context,
+                },
             };
             // a DSpine drafter its group really split carries a share a rank in its plan (never the flag alone), and so
             // does a DFlash drafter split by key heads
@@ -7243,7 +7301,7 @@ impl PluginHost {
                     &image.shape,
                     plan.rank_bytes.len(),
                 ),
-                DrafterImage::Mtp(_) => false,
+                DrafterImage::Mtp(_) | DrafterImage::NanoMtp(_) => false,
             } && plan.rank_bytes.len() > 1)
                 .then_some(plan.rank_bytes.len());
             crate::backend::drafter_seat_record_bytes(self.chosen, &sizing, split_ranks)
@@ -13974,7 +14032,7 @@ fn drafter_candidates(
                 let head = named_for_file
                     .iter()
                     .copied()
-                    .find(|entry| entry.kind == tenta_serving::dflash::DrafterKind::Mtp);
+                    .find(|entry| !entry.pins_files());
                 let mut list: Vec<_> = preferred.into_iter().collect();
                 if let Some(fallback) = head
                     && !list.iter().any(|entry| entry.id == fallback.id)
@@ -14011,7 +14069,7 @@ fn drafter_choice_reason(
     match preference {
         Some(ids) if ids.len() > 1 && named(ids[0]) => "best-for-backend",
         Some(ids) if ids.iter().any(|id| named(id)) => "serving-default",
-        _ if entry.kind == tenta_serving::dflash::DrafterKind::Mtp => "head-of-the-served-file",
+        _ if !entry.pins_files() => "head-of-the-served-file",
         _ => "catalogue-first",
     }
 }
