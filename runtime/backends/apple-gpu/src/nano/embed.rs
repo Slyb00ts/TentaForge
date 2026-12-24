@@ -55,6 +55,11 @@ impl<'t> Starts<'t> {
             .is_none_or(|own| own.rows.len() == own.plan.rows() * MODEL_WIDTH * 2)
     }
 
+    /// Whether an image row stands in for token `at`.
+    pub(super) fn is_image(&self, at: usize) -> bool {
+        self.image(at).is_some()
+    }
+
     /// The image row in FP16 that stands in for token `at`, or none for a token of its own.
     fn image(&self, at: usize) -> Option<&'t [u8]> {
         let own = self.images?;
@@ -85,11 +90,9 @@ impl Embedding {
     /// # Errors
     ///
     /// An embedding of a type no decoder here reads, or of a stride that is not its type's.
-    pub(super) fn new(place: NanoPlace) -> AppleResult<Self> {
+    pub(super) fn new(place: NanoPlace, name: &str) -> AppleResult<Self> {
         let refused = |reason: String| {
-            AppleRefusal::NotComputed(format!(
-                "NemoChonk Nano on the Apple GPU: token_embd.weight: {reason}"
-            ))
+            AppleRefusal::NotComputed(format!("NemoChonk Nano on the Apple GPU: {name}: {reason}"))
         };
         let registry = |name: &str| {
             let resolve = || {
@@ -115,6 +118,19 @@ impl Embedding {
             return Err(refused(format!("rows of {} bytes", place.stride)));
         }
         Ok(Self { place, rows })
+    }
+
+    pub(super) const fn place(&self) -> NanoPlace {
+        self.place
+    }
+
+    /// The embedding of `token` over the sealed `arena`, or `None` for one it does not hold.
+    pub(super) fn row(&self, arena: &[u8], token: u32) -> Option<[f32; MODEL_WIDTH]> {
+        let NanoPlace { at, stride, .. } = self.place;
+        let mut out = [0.; MODEL_WIDTH];
+        let row = arena.get(at + token as usize * stride..)?.get(..stride)?;
+        self.decode(row, &mut out)?;
+        Some(out)
     }
 
     /// One stored row as `f32`; `None` for a block the registry refuses.
@@ -276,7 +292,7 @@ mod tests {
     #[test]
     fn a_q6_k_row_has_the_registrys_bits() {
         let row = stored(12 * Q6_BYTES);
-        let own = Embedding::new(place(14, 12 * Q6_BYTES, 1)).expect("Q6_K");
+        let own = Embedding::new(place(14, 12 * Q6_BYTES, 1), "token_embd.weight").expect("Q6_K");
         let registry = NumericRegistry::with_standard_formats().expect("the formats");
         let alias = standard_alias(&registry, "gguf-q6-k").expect("an alias");
         let storage =
@@ -298,7 +314,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes().repeat(MODEL_WIDTH))
             .collect::<Vec<u8>>();
-        let own = Embedding::new(place(0, MODEL_WIDTH * 4, 3)).expect("f32");
+        let own = Embedding::new(place(0, MODEL_WIDTH * 4, 3), "token_embd.weight").expect("f32");
         let mut streams = vec![0xff; 2 * STREAMS * MODEL_WIDTH * 4];
         let of = |tokens: &'static [u32]| Starts {
             tokens,
@@ -328,7 +344,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes().repeat(MODEL_WIDTH))
             .collect::<Vec<u8>>();
-        let own = Embedding::new(place(0, MODEL_WIDTH * 4, 3)).expect("f32");
+        let own = Embedding::new(place(0, MODEL_WIDTH * 4, 3), "token_embd.weight").expect("f32");
         let tokens = [PAD, PAD, 0, 1, PAD, PAD, PAD, 0];
         let held = ImageCursor {
             consumed: 1,

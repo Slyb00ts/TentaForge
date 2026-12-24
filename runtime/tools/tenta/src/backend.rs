@@ -2802,6 +2802,9 @@ pub(crate) enum DrafterTable {
     /// A plain DFlash drafter (no candidate selector): a table only where the backend measured one
     /// ([`dflash_block_verify_rows`]).
     DFlashBlock,
+    /// A prediction head: no table, its rounds priced as they are measured, each token of a draft a pass of the head
+    /// ([`tenta_serving::dflash::DrafterKind::pays_a_pass_a_token`]).
+    PassAToken,
 }
 
 /// **What [`pass_rules`] reads of one served model**: what it is composed as and what is attached to it.
@@ -2903,7 +2906,7 @@ pub(crate) fn compose_pass_rules(
         DrafterTable::DFlashBlock => {
             dflash_block_verify_rows(backend, facts.shape, compute_capability)
         }
-        DrafterTable::None => None,
+        DrafterTable::PassAToken | DrafterTable::None => None,
     };
     let rules = tenta_serving::concurrent::BackendRules {
         pass_rows,
@@ -2936,6 +2939,8 @@ pub(crate) fn compose_pass_rules(
         share_outlasts_hold: share_outlasts_hold(backend),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
+        verify_run_rows: verify_run_rows(backend, facts.shape),
+        draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
         late_probes: late_probes(backend, facts.shape),
         tail_balance: tail_balance(backend, &facts, compute_capability),
     };
@@ -2946,12 +2951,17 @@ pub(crate) fn compose_pass_rules(
 /// AMD's mixed engine for a routed-stream model (Qwen4-35B-A3B), whose shared DFlash 2 drafter parks a held seat's rows
 /// and catches them up before a draft (`tenta_pool_runtime::draft_contexts::ParkedLane`; the pair's 128K answer 136.5
 /// to 138.1 t/s against 119.4 with the drafter off, `evidence/TF-P02-140/amd-qwen4-parked-drafter-20261215.md`).
+/// And NemoChonk Nano's prediction head on the Apple GPU, which stores the last rows of every seat until a draft reads them.
 /// Nowhere else: the Apple GPU's hybrid engine and NVIDIA's Stream engine let a held seat's context go at its idle
 /// passes, so a late probe would draft from none.
 pub(crate) const fn late_probes(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
 ) -> bool {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu) && shape.gdp[0] != 0 {
+        return true;
+    }
     matches!(backend, Backend::Amd) && shape.stream.stream_present == 1
 }
 
@@ -3160,6 +3170,18 @@ const AMD_PAIR_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
         points: &[(2, 0.42), (8, 0.46)],
     };
 
+/// **NemoChonk Nano's own prediction head on the Apple GPU**: a measured row
+/// ([`tenta_serving::concurrent::DraftBreakEven`]; HTTP, T = 0, MXFP4 on an M5 Max, measured 2026-12-24,
+/// `evidence/TF-P02-142/apple-matrix-units-20261223.md`). A round of three drafts a seat ties with plain steps at a
+/// per-token acceptance of 0.36 at two seats, 0.57 at four and 0.60 at eight; the point at eight is 0.56, under which the
+/// served cells of two, four and eight clients ran 53, 37 and 13 % faster than plain steps. **From nine seats on none
+/// drafts**: at sixteen a verify takes 46 ms and a plain step 32.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(8, 0.56), (9, 1.01)],
+    };
+
 /// **Where `backend`'s attached drafter stops paying, by card, drafter, target and cards**
 /// ([`tenta_serving::concurrent::BackendRules::draft_break_even`], the shared gate's break-even rule of 2026-12-10, as
 /// vLLM 0.34's batch-size schedule of speculative tokens): a measured row where one is measured, `None` elsewhere, where
@@ -3167,7 +3189,8 @@ const AMD_PAIR_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
 /// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]); AMD's is the same drafter on one R9700
 /// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]), the 12B's rows of its own
 /// ([`AMD_ONE_CARD_GEMMA4_12B_DFLASH`], [`AMD_PAIR_GEMMA4_12B_DFLASH`]), and Qwen4-35B-A3B's DFlash 2
-/// drafter on one R9700 ([`AMD_ONE_CARD_QWEN4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_QWEN4_DFLASH`]).
+/// drafter on one R9700 ([`AMD_ONE_CARD_QWEN4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_QWEN4_DFLASH`]); the
+/// Apple GPU's is NemoChonk Nano's prediction head ([`APPLE_NANO_HEAD`]).
 fn draft_break_even(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -3178,6 +3201,12 @@ fn draft_break_even(
     match (backend, compute_capability, facts.cards) {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((8, 6)), 2) if gemma4_dflash => Some(NVIDIA_SM86_PAIR_GEMMA4_DFLASH),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, _, 1)
+            if facts.drafter_table == DrafterTable::PassAToken && facts.shape.gdp[0] != 0 =>
+        {
+            Some(APPLE_NANO_HEAD)
+        }
         (Backend::Amd, _, 1) if gemma4_dflash && gemma4_12b(facts.shape) => {
             Some(AMD_ONE_CARD_GEMMA4_12B_DFLASH)
         }
@@ -3226,6 +3255,21 @@ fn first_probe_after(
         return Some(1);
     }
     let _ = (backend, facts, compute_capability);
+    None
+}
+
+/// **The most rows a verify of one seat holds on `backend`** ([`tenta_serving::concurrent::BackendRules::verify_run_rows`]):
+/// NemoChonk Nano on the Apple GPU, whose state takes no row back, so a verify's rows wait beside it in a record that has
+/// room for a few of them (ADR-0016 amendment of 2026-12-24). `None` elsewhere.
+fn verify_run_rows(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> Option<usize> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if backend == Backend::AppleGpu && shape.gdp[0] != 0 {
+        return Some(tenta_backend_apple_gpu::capability::NANO_VERIFY_ROWS);
+    }
+    let _ = (backend, shape);
     None
 }
 
@@ -3553,7 +3597,7 @@ fn card_pass_cost(
         DrafterTable::DFlash { devices } => {
             dflash_verify_cost(backend, devices, facts.shape, compute_capability)
         }
-        DrafterTable::DFlashBlock | DrafterTable::None => None,
+        DrafterTable::DFlashBlock | DrafterTable::PassAToken | DrafterTable::None => None,
     };
     let row = tenta_serving::execute::PassCostRow {
         verify,
@@ -3589,8 +3633,8 @@ pub(crate) const fn runs_drafter_kind(
 /// program of the head's encoding, so only a target whose resident profile keeps its head in one of
 /// those encodings takes it (`tenta_backend_amd::plugin::capability::dspine_drafts_over`: the MXFP4
 /// W4A4 export's resident BF16 head and the frozen Q4_K_M's `Q6_K` head; before `Q6Rerank` the
-/// Q4_K_M's attach was refused, window a49-dsone). **No backend's engine drafts with NemoChonk Nano's own head yet**
-/// (ADR-0016 amendment of 2026-12-24): each one's row is written here when its engine runs it, so until then a start
+/// Q4_K_M's attach was refused, window a49-dsone). **NemoChonk Nano's own head drafts on the Apple GPU alone** (ADR-0016
+/// amendment of 2026-12-24): each other backend's row is written here when its engine runs it, so until then a start
 /// fetches and plans nothing for it. Every other backend and kind drafts for every file its catalogue entry names.
 pub(crate) fn drafts_for_target(
     backend: Backend,
@@ -3603,6 +3647,8 @@ pub(crate) fn drafts_for_target(
             (Backend::Amd, DrafterKind::DSpine) => {
                 tenta_backend_amd::plugin::capability::dspine_drafts_over(target)
             }
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, DrafterKind::Mtp) => true,
             (_, DrafterKind::Mtp) => target != tenta_serving::ResidentProfileKind::NemoChonkNano,
             _ => true,
         }
@@ -4697,8 +4743,19 @@ pub(crate) fn drafter_device_bytes(
         } else {
             seats
         };
-        return (!matches!(backend, Backend::Cpu))
-            .then(|| Ok(nano_mtp_device_bytes(*image_bytes, *window, beside)));
+        // what its engine holds past the two
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        let held = if matches!(backend, Backend::AppleGpu) {
+            tenta_backend_apple_gpu::capability::NANO_HEAD_BESIDE_BYTES
+        } else {
+            0
+        };
+        #[cfg(not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")))]
+        let held = 0;
+        return (!matches!(backend, Backend::Cpu)).then(|| {
+            let bytes = nano_mtp_device_bytes(*image_bytes, *window, beside);
+            Ok(bytes.saturating_add(held))
+        });
     }
     // **Under the one byte budget a drafter's rings are records of `P`** (the memory plan's S4b): only its fixed part, every
     // buffer but the rings, is charged here, and the backend maps a ring from the budget when a seat's drafting takes one
@@ -4905,7 +4962,8 @@ pub(crate) fn serving_drafters(
         // matches it to its own classes alone. **Gemma 4 12B drafts with z-lab's drafter** here too, its head masking the
         // words a draft never proposes (ADR-0016 amendment of 2026-12-16). **Muse Glimmer drafts with Meta's INT4 drafter**
         // inside the same program, its `Q4_K` projections as the file stores them (ADR-0012 amendment of 2026-12-19); the
-        // BF16 assistant is the operator's `--drafter-id`
+        // BF16 assistant is the operator's `--drafter-id`. **NemoChonk Nano drafts with its own prediction head** inside the
+        // Nano engine (ADR-0016 amendment of 2026-12-24); the catalogue matches it to Nano's files alone
         return &[
             SERVING_DSPINE_STOCK,
             SERVING_DSPINE,
@@ -4915,6 +4973,7 @@ pub(crate) fn serving_drafters(
             tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
             tenta_serving::dflash::SERVING_QWEN4_DFLASH,
             tenta_serving::dflash::SERVING_MUSE_GLIMMER_DFLASH,
+            tenta_serving::dflash::SERVING_NEMOCHONK_MTP,
             SERVING_DEFAULT,
         ];
     }
@@ -5177,7 +5236,8 @@ pub(crate) fn reference_padding_cap(backend: Backend) -> usize {
 /// DFlash ring record in whole map granules (`dflash_ring_record_bytes`, 83,886,080 B for the 27B's DFlash 2), AMD's
 /// DFlash ring record for appends of the serving pass and its DSpine ring record (`ring_record_bytes`), the Apple GPU's
 /// DFlash ring (`dflash_ring_bytes`; its DSpine drafter beside a streamed hybrid is refused by name, and its MTP head's
-/// caches are not yet stated, nor is any backend's record of NemoChonk Nano's head: its engine states it). `None` for a backend or a kind whose rings are no records of the budget.
+/// caches are not yet stated) and what a drafting seat of NemoChonk Nano keeps (`capability::NANO_DRAFTING_BYTES`). `None` for
+/// a backend or a kind whose rings are no records of the budget.
 ///
 /// **Not counted yet, said:** NVIDIA's verify lane of a drafting seat (100,663,296 B mapped on the 27B, the 3090's
 /// figure): the backend states no per-seat figure for it that the host can ask before a load, so the ask is the ring
@@ -5271,6 +5331,10 @@ pub(crate) fn drafter_seat_record_bytes(
         (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => {
             Some(vec![apple_dspine::dspine_ring_bytes(shape)])
         }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::NanoMtp { .. }) => Some(vec![
+            tenta_backend_apple_gpu::capability::NANO_DRAFTING_BYTES,
+        ]),
         _ => None,
     }
 }
@@ -6917,8 +6981,8 @@ mod tests {
             let apple = bare.matches("tenta_backend_apple_gpu").count();
             if name == "backend.rs" {
                 assert_eq!(
-                    apple, 17,
-                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); seventeen is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                    apple, 20,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
                      registration, its device, its attestation, its kernel release, the graph \
                      group it declares (TF-P02-080 S6-A), the host memory a graph account \
                      reads where there is no `/proc/meminfo`, the instruments \
@@ -6928,7 +6992,8 @@ mod tests {
                      device price charges (the RAM \
                      line's remainder), the runs its Stream program's cut of a packed prompt call walks \
                      (ABI 82), the chunks of NemoChonk Nano's cut pass and the rows of its longest \
-                     one, and the read rates it states for the device it opened (the \
+                     one, the rows of its verify, the bytes of a seat its head drafts for and those its \
+                     head keeps beside its file, and the read rates it states for the device it opened (the \
                      plan's estimate of a streamed order); a voice \
                      is a model, not a name"
                 );
@@ -9286,9 +9351,9 @@ pub(crate) mod drafter_sizing_tests {
     }
 
     /// **NemoChonk Nano's head is its image and one sparse layer's cache a seat**, whichever backend holds it, and
-    /// until a backend's engine runs it nothing is planned for a Nano file.
+    /// until a backend's engine runs it nothing is planned for a Nano file: the Apple GPU's alone does.
     #[test]
-    fn a_nano_head_is_its_image_and_a_seats_positions_and_no_engine_drafts_with_it_yet() {
+    fn a_nano_head_is_its_image_and_a_seats_positions_and_the_apple_gpu_drafts_with_it() {
         use tenta_serving::ResidentProfileKind as Kind;
         use tenta_serving::dflash::DrafterKind;
         const IMAGE: u64 = 1_800_001_536;
@@ -9315,11 +9380,13 @@ pub(crate) mod drafter_sizing_tests {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             Backend::Nvidia,
         ] {
-            assert!(!drafts_for_target(
-                backend,
-                DrafterKind::Mtp,
-                Kind::NemoChonkNano
-            ));
+            let drafts = backend.is_apple_gpu();
+            assert_eq!(
+                drafts_for_target(backend, DrafterKind::Mtp, Kind::NemoChonkNano),
+                drafts
+            );
+            let record = drafter_seat_record_bytes(backend, &sizing, None);
+            assert_eq!(record.is_some(), drafts, "{record:?}");
             assert_eq!(
                 drafts_for_target(backend, DrafterKind::Mtp, Kind::Qwen35Hybrid),
                 runs_drafter_kind(backend, DrafterKind::Mtp)
@@ -10555,6 +10622,8 @@ mod pass_rules_tests {
                 draft_break_even: None,
                 run_word: 0,
                 first_probe_after: None,
+                verify_run_rows: None,
+                draft_pass_a_token: false,
                 late_probes: false,
                 tail_balance: None,
             }

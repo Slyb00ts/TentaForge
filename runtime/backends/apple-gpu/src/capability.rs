@@ -660,6 +660,32 @@ pub const NANO_PROMPT_ROWS: usize = crate::nano_price::PROMPT_ROWS;
 ))]
 pub const NANO_CUT_CHUNKS: usize = crate::nano_price::CUT_SEATS;
 
+/// **The most rows a verify of one seat of NemoChonk Nano holds**: its last token's and three drafts'.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_VERIFY_ROWS: usize = crate::nano_price::WAITING_ROWS;
+
+/// **What a drafting seat of NemoChonk Nano takes of the one budget** beside its state and its extents: the room the rows of a
+/// verify wait in and the prediction head's own cache, in whole pages of an Apple GPU.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_DRAFTING_BYTES: u64 = crate::nano_price::drafting_record_bytes(16_384);
+
+/// **What NemoChonk Nano's prediction head takes once beside its image**: the coarse copy of the output matrix its tokens are
+/// chosen by, and the buffers of a draft, in whole pages of an Apple GPU.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_HEAD_BESIDE_BYTES: u64 = crate::nano_price::head_beside_bytes(16_384);
+
 /// **The packed prompt calls the Stream program cuts at its layers' ends** (ABI 82, the ADR-0013 amendment of 2026-12-11
 /// on a packed call's cut): `(runs, least)`, at most `runs` chunks, the records its cut pass walks
 /// (`stream_program::cut_walked_records` of the prompt pass `chunk` and the widest pass the load runs, `widest`, never

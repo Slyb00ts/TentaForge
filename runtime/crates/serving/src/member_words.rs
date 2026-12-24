@@ -921,6 +921,14 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.draft_break_even()
     }
 
+    fn verify_run_rows(&self) -> Option<usize> {
+        self.inner.verify_run_rows()
+    }
+
+    fn draft_pass_a_token(&self) -> bool {
+        self.inner.draft_pass_a_token()
+    }
+
     fn verify_run(&mut self, run: &DraftRun) -> ServingResult<Vec<Vec<f32>>> {
         self.run(
             &MirroredWord::Verify {

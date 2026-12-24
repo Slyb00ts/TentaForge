@@ -24,9 +24,10 @@
 
 use crate::device::{
     KernelInput, KernelOutput, MetalBinding, MetalBuffer, MetalDevice, MetalDispatch,
-    MetalPipeline, SIMD_WIDTH,
+    MetalPipeline, MetalViewMut, SIMD_WIDTH,
 };
 use crate::error::MetalError;
+use crate::nano_price::WAITING_ROWS;
 use crate::shape::{
     AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape,
     GatherShape, GemmShape, GemvShape, KvCacheFormat, KvPaging, KvPlane, L2NormShape,
@@ -8081,7 +8082,18 @@ mod selected_list_tests {
 
 /// Construct only for Nano, without changing the common kernel library.
 pub struct NanoDelta {
-    nano_delta_f32: MetalPipeline,
+    /// Without rows that wait, and with them.
+    pipelines: [MetalPipeline; 2],
+}
+
+/// **The rows of a seat that wait for its state**, as a pass meets them: `waiting` of them run before its own rows, and
+/// the state takes the first `stored` of all. Their rates lie in the plane `side` of the two behind `kept`'s start, and
+/// those of the rows left waiting go to the other.
+pub(crate) struct NanoDeltaWaits<'a> {
+    pub(crate) waiting: u32,
+    pub(crate) stored: u32,
+    pub(crate) side: u32,
+    pub(crate) kept: MetalViewMut<'a>,
 }
 
 impl NanoDelta {
@@ -8089,7 +8101,10 @@ impl NanoDelta {
     pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
         let library = device.compile(include_str!("nano_delta.metal"))?;
         Ok(Self {
-            nano_delta_f32: device.pipeline(&library, "nano_delta_f32")?,
+            pipelines: [
+                device.pipeline_with(&library, "nano_delta_f32", &[0])?,
+                device.pipeline_with(&library, "nano_delta_f32", &[1])?,
+            ],
         })
     }
 
@@ -8104,9 +8119,49 @@ impl NanoDelta {
         state: &'a mut MetalBuffer,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        if !(1..=1048576).contains(&tokens)
+        self.advance(tokens, heads, mixed, rates, state, output, None)
+    }
+
+    /// [`Self::nano_delta_f32`] of a seat with rows that wait: `mixed` begins with them, `rates` and `output` with the
+    /// pass's own.
+    pub(crate) fn nano_delta_waiting<'a>(
+        &'a self,
+        (tokens, heads): (u32, u32),
+        mixed: impl KernelInput<'a>,
+        rates: impl KernelInput<'a>,
+        state: &'a mut MetalBuffer,
+        output: impl KernelOutput<'a>,
+        waits: NanoDeltaWaits<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.advance(tokens, heads, mixed, rates, state, output, Some(waits))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance<'a>(
+        &'a self,
+        tokens: u32,
+        heads: u32,
+        mixed: impl KernelInput<'a>,
+        rates: impl KernelInput<'a>,
+        state: &'a mut MetalBuffer,
+        output: impl KernelOutput<'a>,
+        waits: Option<NanoDeltaWaits<'a>>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (waiting, stored) = waits
+            .as_ref()
+            .map_or((0, tokens), |own| (own.waiting, own.stored));
+        // a pass of no row of its own only stores those that waited
+        let left = (waiting + tokens).checked_sub(stored);
+        let whole = waits.is_none() || left.is_some_and(|left| left as usize <= WAITING_ROWS);
+        if waiting as usize > WAITING_ROWS || !whole {
+            return Err(MetalError::InvalidShape {
+                kernel: "nano_delta_f32",
+                reason: format!("{waiting} rows wait and {stored} are stored of {tokens} more"),
+            });
+        }
+        if !(1..=1048576).contains(&(waiting + tokens))
             || !(1..=24).contains(&heads)
-            || u64::from(tokens) * u64::from(heads) * 704 > u64::from(u32::MAX)
+            || u64::from(waiting + tokens) * u64::from(heads) * 704 > u64::from(u32::MAX)
         {
             return Err(MetalError::InvalidShape {
                 kernel: "nano_delta_f32",
@@ -8114,20 +8169,30 @@ impl NanoDelta {
             });
         }
         let count = tokens as usize * heads as usize;
-        at_least("mixed", mixed.byte_len(), count * 704 * 4)?;
+        let walked = count + waiting as usize * heads as usize;
+        at_least("mixed", mixed.byte_len(), walked * 704 * 4)?;
         at_least("rates", rates.byte_len(), count * 4 * 4)?;
         at_least("state", state.byte_len(), heads as usize * 64 * 128 * 4)?;
         at_least("output", output.byte_len(), count * 64 * 4)?;
-        let pipeline = &self.nano_delta_f32;
+        let pipeline = &self.pipelines[usize::from(waits.is_some())];
+        let plane = WAITING_ROWS as u32 * heads * 4;
+        let side = waits.as_ref().map_or(0, |own| own.side);
+        let [from, to] = [side * plane, (1 - side) * plane];
+        let args = words(&[tokens, heads, waiting, stored, from, to]);
+        let mut bindings = vec![
+            mixed.bind(),
+            rates.bind(),
+            MetalBinding::Write(state),
+            output.bind(),
+            MetalBinding::Inline(args),
+        ];
+        if let Some(own) = waits {
+            at_least("kept", own.kept.byte_len(), 2 * plane as usize * 4)?;
+            bindings.push(MetalBinding::WriteAt(own.kept));
+        }
         Ok(MetalDispatch::checked(
             pipeline,
-            vec![
-                mixed.bind(),
-                rates.bind(),
-                MetalBinding::Write(state),
-                output.bind(),
-                MetalBinding::Inline(words(&[tokens, heads])),
-            ],
+            bindings,
             [heads as usize * 64, 1, 1],
             [fixed_threads(pipeline, SIMD_WIDTH)?, 1, 1],
         ))

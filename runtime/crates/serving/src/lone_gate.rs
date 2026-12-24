@@ -125,6 +125,17 @@ const _: () = assert!(
 /// [`LONE_LATE_WAITS`]' two a request, of either kind.
 pub(crate) const LONE_LATE_BURST: u32 = 2;
 
+/// **What the probes of a request held plain may cost it, as a share of its plain steps**, where each token of a draft costs
+/// the drafter a pass and a held seat's rows are kept for it ([`LoneGate::set_paid_probes`]): a probe that lost is paid back
+/// by the plain steps behind it before the next one runs, however long the request is, so a request probes to its end and
+/// no kind of text loses more than this. Its text turns more than once: a code answer of 1,193 tokens on NemoChonk Nano stood
+/// plain over its last 701 behind two early probes, where the rounds before them had cost 11.5 ms a token against a plain
+/// step's 14.7 (`evidence/TF-P02-142/several-seats-20261223.md`).
+pub(crate) const LONE_PROBE_SHARE: f64 = 0.01;
+/// **The most plain steps a lost probe is paid back over**: a round a neighbour of the process held up reads as a loss no
+/// probe has.
+pub(crate) const LONE_PROBE_WAIT_MOST: u32 = 256;
+
 /// **The least length that takes the late probes** ([`LONE_LATE_WAITS`], the coordinator's decision of 2026-12-15): on
 /// the R9700 pair the 32K answer (a 32,594-token prompt, under the 32,768 first tried) gains 7.6 to 7.9 % over drafter
 /// off and an 8K answer 5.1 %, texts byte-equal (`evidence/TF-P02-140/amd-qwen4-parked-drafter-20261215.md`); a 1K
@@ -242,6 +253,10 @@ pub(crate) struct LoneGate {
     /// **Whether the backend's drafter parks a held seat's rows** (`BackendRules::late_probes`, kept by a reset): the late
     /// probes are taken only there.
     late_on: bool,
+    /// **Whether a held request probes to its end, each lost probe paid back first** ([`LONE_PROBE_SHARE`], kept by a reset),
+    /// and the plain steps that pay for the last one.
+    paid_probes: bool,
+    probe_wait: u32,
     /// The position of the last draft a seat proposed in this run (a seat its acceptance holds plain waits from it).
     last_proposed: Option<u64>,
     /// Acceptance probes proposed since the seat's own price last drafted (the early ones, then the late ones).
@@ -292,6 +307,7 @@ impl LoneGate {
             chained_seen: self.chained_seen,
             fed_ratio: self.fed_ratio,
             late_on: self.late_on,
+            paid_probes: self.paid_probes,
             counts: self.counts,
             ..Self::default()
         };
@@ -304,6 +320,13 @@ impl LoneGate {
         self.late_on = on;
     }
 
+    /// **Whether each token of a draft costs the drafter a pass, and a held seat's rows are kept for it**
+    /// (`BackendRules::draft_pass_a_token` beside `late_probes`): its held request then probes to its end, whatever its
+    /// length, each lost probe paid back first ([`LONE_PROBE_SHARE`]).
+    pub(crate) fn set_paid_probes(&mut self, on: bool) {
+        self.paid_probes = on;
+    }
+
     /// **The wait before late probe `late`** ([`LONE_LATE_WAITS`]), `None` past them, for a request short of
     /// [`LONE_LATE_LEAST`], or where the backend parks nothing.
     ///
@@ -314,6 +337,9 @@ impl LoneGate {
     /// early probes' bar, priced over the wait, took no late probe at that ratio and left the 32K answer at 123 t/s
     /// against 136 with the probes (the review of 1f6c40054, its Medium 3, and the cells that withdrew it).
     fn late_wait(&self, late: usize, long: bool) -> Option<u32> {
+        if self.paid_probes {
+            return Some(self.probe_wait.max(LONE_REPROBE_PLAIN));
+        }
         if !(long && self.late_on) {
             return None;
         }
@@ -467,7 +493,7 @@ impl LoneGate {
             {
                 probe.proposed_at = Some(self.dispatched);
             } else if self.asked_probe == Some((position, true)) {
-                if self.acceptance_probes >= LONE_REPROBES {
+                if self.acceptance_probes >= LONE_REPROBES && !self.paid_probes {
                     self.open_late();
                 }
                 self.acceptance_probes = self.acceptance_probes.saturating_add(1);
@@ -663,7 +689,7 @@ impl LoneGate {
     /// were skipped only where a fed step's ratio passed [`LONE_REPROBE_FED_MOST`], which a backend that feeds a held seat
     /// for its idle passes reads (1.066 there): the published 32K figure came from that side effect.
     pub(crate) const fn skips_early_probes(&self) -> bool {
-        self.long && self.late_on
+        self.long && self.late_on && !self.paid_probes
     }
 
     /// **The plain price a probe's first round is judged against** at `length`: the most of the prices measured at no
@@ -717,10 +743,14 @@ impl LoneGate {
         let Some(plain) = self.known_plain(sample.length) else {
             return;
         };
-        if sample.seconds <= sample.committed as f64 * plain {
+        let lost = sample.seconds - sample.committed as f64 * plain;
+        if lost <= 0.0 {
             self.burst_left = false;
+            self.probe_wait = 0;
             return;
         }
+        self.probe_wait =
+            ((lost / (LONE_PROBE_SHARE * plain)).ceil() as u32).min(LONE_PROBE_WAIT_MOST);
         if time {
             self.long |= lone_long(sample.length);
             self.hold();
@@ -1869,6 +1899,80 @@ mod tests {
             (gate.last_proposed, gate.acceptance_probes, gate.asked_probe),
             (None, 0, None)
         );
+    }
+
+    /// **A request held where its drafter pays a pass a token probes to its end, and its lost probes cost a hundredth of its
+    /// plain steps**, held by its acceptance or by time; one whose text turns drafts again. Past the two early probes a probe
+    /// that lost 11 ms against a plain step of 15 waits for 74 of them, one that paid for none.
+    #[test]
+    fn a_held_request_pays_its_probes_back_and_probes_to_its_end() {
+        const PLAIN: f64 = 0.015;
+        const VERIFY: f64 = 0.026;
+        let held = |gate: &mut LoneGate, from: u64, rounds: u64, tokens: u64| {
+            let mut rounds_run = Executor::after(gate);
+            let (mut length, mut probes, mut lost) = (from, Vec::new(), 0.0);
+            for _ in 0..rounds {
+                rounds_run.ask(gate);
+                // (as the draft's length asks: the seat's own price holds it plain, a lost probe or not)
+                let probes_now = !gate.plain_now(length, false) && {
+                    let _ = gate.probe_holds((1, 0));
+                    gate.acceptance_probe(length, true, false)
+                };
+                if probes_now {
+                    gate.proposed(length);
+                    probes.push(length);
+                    lost += VERIFY - tokens as f64 * PLAIN;
+                    rounds_run.dispatch(at(length, sample(0, true, tokens, VERIFY)));
+                    length += tokens;
+                } else {
+                    rounds_run.dispatch(at(length, sample(0, false, 1, PLAIN)));
+                    length += 1;
+                }
+            }
+            (length, probes, lost)
+        };
+        let mut gate = LoneGate {
+            floor: Some((1, PLAIN)),
+            ..LoneGate::default()
+        };
+        gate.set_late_probes(true);
+        gate.set_paid_probes(true);
+        let (end, probes, lost) = held(&mut gate, 100, 2_000, 1);
+        assert!(probes.len() > 20, "{probes:?}");
+        let early = LONE_REPROBES as usize;
+        assert!(
+            probes[..early]
+                .windows(2)
+                .all(|own| own[1] - own[0] <= u64::from(LONE_REPROBE_PLAIN) + 2)
+        );
+        assert!(
+            probes[early..]
+                .windows(2)
+                .all(|own| (74..=78).contains(&(own[1] - own[0]))),
+            "{probes:?}"
+        );
+        assert!(lost < (0.01 + 0.002) * (end - 100) as f64 * PLAIN, "{lost}");
+        assert!(!gate.settled_plain());
+        // a probe that pays is owed nothing
+        let (_, paid, _) = held(&mut gate, end, 200, 2);
+        assert!(
+            paid.windows(2)
+                .skip(1)
+                .all(|own| own[1] - own[0] <= u64::from(LONE_REPROBE_PLAIN) + 3),
+            "{paid:?}"
+        );
+        // the time gate's hold: its probes wait as long, and it never lets the request go
+        let mut timed = LoneGate::default();
+        timed.set_late_probes(true);
+        timed.set_paid_probes(true);
+        let plain = run(&mut timed, 2_000, (PLAIN, VERIFY, 1), 2_000);
+        assert!(timed.held_plain() && !timed.settled_plain());
+        assert!(timed.counts().reprobes > 10, "{:?}", timed.counts());
+        assert!(plain > 1_900, "{plain}");
+        // elsewhere the bounded probes stand
+        let mut bounded = LoneGate::default();
+        run(&mut bounded, 2_000, (PLAIN, VERIFY, 1), 2_000);
+        assert_eq!(bounded.counts().reprobes, u64::from(LONE_REPROBES));
     }
 
     /// **A seat the time gate held, then its acceptance holds, probes from the last draft it proposed**: the positions

@@ -75,30 +75,31 @@ const NEAR: f64 = 0.95;
 /// sums are not this engine's, so a row closer than this may pick the other one.
 const DECIDED: f32 = 0.5;
 
-const VOCABULARY: usize = 262_144;
-const HIDDEN: usize = 3_072;
+pub(super) const VOCABULARY: usize = 262_144;
+pub(super) const HIDDEN: usize = 3_072;
 /// Positions a row attends to whole; the index picks the best ones beyond.
 const LIMIT: usize = 2_048;
 /// Tokens of one prompt call for one seat, the server's.
-const CHUNK: usize = 512;
+pub(super) const CHUNK: usize = 512;
 /// One more than a decode pass has rows.
 const SEATS: u32 = 33;
-/// Two extents of [`LIMIT`] positions a seat, so a text can cross the first one's end.
-const WINDOW: u64 = 4_096;
+/// Five extents of [`LIMIT`] positions a seat: a text can cross the first one's end, and stand past the first wave of the index's
+/// scores, which is four of them.
+pub(super) const WINDOW: u64 = 10_240;
 /// `P`: four seats take 212 MB of it, a state and two extents each.
 const BUDGET: u64 = 2 << 30;
 /// Decode steps behind each prompt that is compared bit for bit.
 const STEPS: usize = 8;
 
 /// The greeting's prompt, and its answer up to and with the end token.
-const GREETING: [u32; 16] = [
+pub(super) const GREETING: [u32; 16] = [
     1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 35909, 4,
 ];
 const GREETING_ANSWERS: usize = 81;
 const GREETING_TEXT: &str = "2033d13a3d8719562c3380856a8349f79267f99379b337833c62910323229def";
-const END: u32 = 2;
+pub(super) const END: u32 = 2;
 
-const PROMPT: [u32; 39] = [
+pub(super) const PROMPT: [u32; 39] = [
     1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 19089, 1263, 3779,
     18798, 64674, 16702, 3309, 1263, 7356, 7301, 69481, 1327, 101_021, 1670, 1398, 1263, 72541,
     45493, 1413, 168_563, 1263, 23650, 78986, 1046, 4,
@@ -145,7 +146,7 @@ const PINNED: [Pinned; 4] = [
 ];
 
 /// [`PROMPT`] with its middle repeated to `count` tokens, as the probes lengthen it.
-fn extended(count: usize) -> Vec<u32> {
+pub(super) fn extended(count: usize) -> Vec<u32> {
     let middle = PROMPT[14..38].iter().cycle().take(count - PROMPT.len());
     let tokens = PROMPT[..14].iter().chain(middle).chain(&PROMPT[14..]);
     let tokens: Vec<u32> = tokens.copied().collect();
@@ -157,13 +158,13 @@ fn extended(count: usize) -> Vec<u32> {
 
 /// What held and what did not, named together at the end of a run.
 #[derive(Default)]
-struct Report {
+pub(super) struct Report {
     held: usize,
     broken: Vec<String>,
 }
 
 impl Report {
-    fn holds(&mut self, held: bool, what: impl FnOnce() -> String) {
+    pub(super) fn holds(&mut self, held: bool, what: impl FnOnce() -> String) {
         if held {
             self.held += 1;
             return;
@@ -203,7 +204,7 @@ impl Report {
         self.holds(invalid, || format!("{what} answered {answer:?}"));
     }
 
-    fn end(self, run: &str) {
+    pub(super) fn end(self, run: &str) {
         eprintln!("nano {run} held={} broken={}", self.held, self.broken.len());
         assert!(
             self.broken.is_empty(),
@@ -215,7 +216,7 @@ impl Report {
 }
 
 /// The answer of a word that must not be refused.
-fn ran<T>(what: &str, answer: PluginResult<T>) -> T {
+pub(super) fn ran<T>(what: &str, answer: PluginResult<T>) -> T {
     answer.unwrap_or_else(|refusal| panic!("{what}: {refusal:?}: {}", last_reason()))
 }
 
@@ -236,7 +237,7 @@ fn logits_digest(row: &[u8]) -> String {
 }
 
 /// The greedy pick of a row, whose every logit is finite.
-fn pick(row: &[u8]) -> u32 {
+pub(super) fn pick(row: &[u8]) -> u32 {
     let row = row_floats(row);
     assert!(
         row.iter().all(|logit| logit.is_finite()),
@@ -298,7 +299,7 @@ fn oracle_rows(release: &Release) -> Vec<Vec<f32>> {
 
 // ---- the model and its seats --------------------------------------------------------------------
 
-fn model(release: &Release) -> PathBuf {
+pub(super) fn model(release: &Release) -> PathBuf {
     let path = PathBuf::from(tenta_test_models::path(release.file));
     let length = if path.is_dir() {
         let members = std::fs::read_dir(&path).expect("the pair's directory");
@@ -333,7 +334,7 @@ pub(super) enum DecodeRows {
 }
 
 /// The same with its prompts on the matrix units in FP16.
-fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Stepping {
+pub(super) fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Stepping {
     use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT16};
     let required = |role, encoding, parameters| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, parameters)
@@ -397,7 +398,7 @@ fn open_with(path: &Path, lone: bool, asked: &[PrecisionRoleRepr], window: u64) 
     stepping
 }
 
-fn acquired(stepping: &mut Stepping) -> u32 {
+pub(super) fn acquired(stepping: &mut Stepping) -> u32 {
     let workspace = stepping.seat(0);
     let taken = ran("a seat", stepping.adapter.acquire_seat(&workspace));
     assert_eq!(taken.exhausted, SeatAcquireRepr::EXHAUSTED_NONE);
@@ -417,7 +418,7 @@ fn held(stepping: &mut Stepping, slot: u32) -> u64 {
 // ---- requests -----------------------------------------------------------------------------------
 
 /// `tokens` on `slot` from position zero through group 31, `cut` tokens a call: the row of the last one.
-fn prompt(stepping: &mut Stepping, slot: u32, tokens: &[u32], cut: usize) -> Vec<u8> {
+pub(super) fn prompt(stepping: &mut Stepping, slot: u32, tokens: &[u32], cut: usize) -> Vec<u8> {
     let end = tokens.len() as u64;
     let mut first = 0;
     let mut answered = Vec::new();
@@ -573,12 +574,12 @@ fn together(stepping: &mut Stepping, report: &mut Report, asked: &[&Alone], seat
 }
 
 /// A greedy text through the words a server calls, whose decode steps answer a pick and no row.
-struct Told {
+pub(super) struct Told {
     row: Vec<u8>,
-    ids: Vec<u32>,
+    pub(super) ids: Vec<u32>,
 }
 
-fn tell(
+pub(super) fn tell(
     stepping: &mut Stepping,
     slot: u32,
     tokens: &[u32],
@@ -859,7 +860,13 @@ pub(super) fn prompts_on_the_matrix_units(release: &Release, decode: DecodeRows)
         &mut report,
         &[short, middle, long, &crossing],
     );
+    long_rows_among_short(&mut stepping, &mut report);
     several_prompts_a_pass(
+        &mut stepping,
+        &mut report,
+        &[short, middle, long, &crossing],
+    );
+    verified_rows(
         &mut stepping,
         &mut report,
         &[short, middle, long, &crossing],
@@ -870,7 +877,7 @@ pub(super) fn prompts_on_the_matrix_units(release: &Release, decode: DecodeRows)
 }
 
 /// Lends the engine behind `stepping`.
-fn with_nano<R>(stepping: &mut Stepping, body: impl FnOnce(&mut NanoEngine) -> R) -> R {
+pub(super) fn with_nano<R>(stepping: &mut Stepping, body: impl FnOnce(&mut NanoEngine) -> R) -> R {
     let model = stepping.seat(0).model.0.raw;
     let lent = executor::backend().with_engine(model, |engine, _, _| match engine {
         PlatformEngine::Nano(engine) => body(engine),
@@ -982,6 +989,265 @@ fn several_seats_a_pass(stepping: &mut Stepping, report: &mut Report, asked: &[&
         });
     }
     step_all(stepping, report, 2, None);
+}
+
+/// **A verify's rows are the rows single steps answer, and the kept ones are all it leaves**: seats of other lengths, one
+/// past the index's limit and one that crosses it, verify runs of one to four tokens in one call, whose first tokens are
+/// their requests' own and the rest others. Each row up to the first wrong token is held to the request's step, each commit
+/// keeps from none of them to all, and between verifies some seats decode a plain row in one call with others. At the end
+/// every seat's matrices, histories and codes are those of a seat that only stepped. Then a prompt behind
+/// a verify stores the rows that wait, whole or by its blocks, and a verify that a seat's lost matrix silences answers no
+/// number while the other seat's of its call has every one.
+///
+/// **Mutation:** store a verify's own rows, or read the waiting rows' rates from the plane the pass writes: the rows behind
+/// the first commit differ.
+fn verified_rows(stepping: &mut Stepping, report: &mut Report, asked: &[&Alone; 4]) {
+    const SEATED: u32 = 8;
+    let of = |slot: u32| asked[slot as usize % asked.len()];
+    let wanted = asked.map(|one| {
+        prompt(stepping, 0, &one.prompt, CHUNK);
+        for at in 0..STEPS {
+            ran("a lone step", stepping.rows_of(&[one.step(0, at)]));
+        }
+        records(stepping, 0)
+    });
+    for slot in 0..SEATED {
+        prompt(stepping, slot, &of(slot).prompt, CHUNK);
+    }
+    // the steps each seat has taken
+    let mut taken = [0_usize; SEATED as usize];
+    let mut round = 0;
+    while taken.iter().any(|&own| own < STEPS) {
+        let (mut runs, mut steps) = (Vec::new(), Vec::new());
+        for slot in 0..SEATED {
+            let (one, at) = (of(slot), taken[slot as usize]);
+            let left = STEPS - at;
+            if left == 0 {
+                continue;
+            }
+            // a seat verifies in turn with plain steps, and its last row is always one
+            if left == 1 || (round + slot as usize) % 3 == 2 {
+                steps.push(one.step(slot, at));
+                continue;
+            }
+            // one row is kept as it ran, and four are the most a seat has room for
+            let rows = (1 + (round + slot as usize) % 4).min(left);
+            // a plain step is every seat's last, so nothing waits at the end
+            let right = match rows {
+                1 => 1,
+                _ => ((round * 5 + slot as usize * 3) % (rows + 1)).min(left - 1),
+            };
+            let mut tokens = one.picks[at..at + rows].to_vec();
+            tokens[right.max(1).min(rows)..]
+                .iter_mut()
+                .for_each(|token| *token = (*token + 977) % 4_096);
+            let first = (one.prompt.len() + at) as u64;
+            runs.push(((slot, first, tokens), right, at));
+        }
+        if !runs.is_empty() {
+            let asked = runs.iter().map(|own| own.0.clone()).collect::<Vec<_>>();
+            let rows = ran("a verify of several seats", stepping.verify(&asked));
+            let mut rows = rows.iter();
+            let mut commits = Vec::new();
+            for ((slot, first, tokens), right, at) in &runs {
+                let one = of(*slot);
+                for (row, answered) in rows.by_ref().take(tokens.len()).enumerate() {
+                    if row < (*right).max(1) {
+                        report.same_row(answered, &one.rows[at + row + 1], || {
+                            format!(
+                                "row {row} of {} verified at {first} on seat {slot}",
+                                tokens.len()
+                            )
+                        });
+                    }
+                }
+                commits.push((*slot, *right as u64));
+                taken[*slot as usize] += right;
+            }
+            ran("the commits", stepping.commit(&commits));
+        }
+        if !steps.is_empty() {
+            let rows = ran("plain steps beside", stepping.rows_of(&steps));
+            for (row, (slot, _, position)) in rows.iter().zip(&steps) {
+                let at = taken[*slot as usize];
+                report.same_row(row, &of(*slot).rows[at + 1], || {
+                    format!("the plain step at {position} on seat {slot} behind a verify")
+                });
+                taken[*slot as usize] += 1;
+            }
+        }
+        round += 1;
+    }
+    for slot in 0..SEATED {
+        let own = records(stepping, slot);
+        report.holds(own == wanted[slot as usize % asked.len()], || {
+            format!("seat {slot} holds other records than one that never verified")
+        });
+    }
+    eprintln!("nano verified {round} rounds");
+
+    // a prompt behind a verify stores the rows that wait, whole or stopped at every block's end
+    let one = asked[0];
+    for (slot, by_blocks) in [(0, false), (1, true)] {
+        prompt(stepping, slot, &one.prompt, CHUNK);
+        let first = one.prompt.len() as u64;
+        let run = [(slot, first, one.picks[..3].to_vec())];
+        ran("a verify", stepping.verify(&run));
+        ran("its commit", stepping.commit(&[(slot, 3)]));
+        let longer = Alone {
+            prompt: [
+                &one.prompt[..],
+                &one.picks[..3],
+                &one.prompt[..40.min(one.prompt.len())],
+            ]
+            .concat(),
+            rows: Vec::new(),
+            picks: Vec::new(),
+        };
+        let part = first as usize + 3..longer.prompt.len();
+        let rows = if by_blocks {
+            portions_by_blocks(stepping, &[(slot, &longer, part)], |_, _| {}).0
+        } else {
+            ran(
+                "a prompt behind it",
+                portions_call(stepping, &[(slot, &longer, part)], 0),
+            )
+        };
+        let own = records(stepping, slot);
+        prompt(stepping, 2, &one.prompt, CHUNK);
+        for at in 0..3 {
+            ran("a lone step", stepping.rows_of(&[one.step(2, at)]));
+        }
+        let part = first as usize + 3..longer.prompt.len();
+        let plain = ran(
+            "the same prompt",
+            portions_call(stepping, &[(2, &longer, part)], 0),
+        );
+        report.same_row(&rows[0], &plain[0], || {
+            format!("a prompt behind a verify, by blocks {by_blocks}")
+        });
+        report.holds(own == records(stepping, 2), || {
+            format!("a prompt behind a verify leaves other records, by blocks {by_blocks}")
+        });
+    }
+
+    // seat 3's matrix has no number: its rows answer none, seat 2's go on, and seat 3 starts again
+    for slot in [2, 3] {
+        prompt(stepping, slot, &of(slot).prompt, CHUNK);
+    }
+    with_nano(stepping, |engine| engine.spoil(3));
+    let run = |slot: u32| {
+        (
+            slot,
+            of(slot).prompt.len() as u64,
+            of(slot).picks[..2].to_vec(),
+        )
+    };
+    let rows = ran(
+        "a verify beside a lost seat",
+        stepping.verify(&[run(2), run(3)]),
+    );
+    for (at, row) in rows[..2].iter().enumerate() {
+        report.same_row(row, &of(2).rows[at + 1], || {
+            format!("row {at} beside a lost seat")
+        });
+    }
+    report.holds(
+        rows[2..]
+            .iter()
+            .flat_map(|row| row_floats(row))
+            .all(f32::is_nan),
+        || "a verify of a lost seat has numbers".to_owned(),
+    );
+    ran("the commits", stepping.commit(&[(2, 2), (3, 1)]));
+    let row = ran("a step of a lost seat", {
+        let one = of(3);
+        stepping.rows_of(&[(3, one.picks[1], one.prompt.len() as u64 + 1)])
+    });
+    report.holds(
+        row_floats(&row[0]).iter().all(|logit| logit.is_nan()),
+        || "a lost seat found its numbers again".to_owned(),
+    );
+    let row = prompt(stepping, 3, &of(3).prompt, CHUNK);
+    report.same_row(&row, &of(3).rows[0], || {
+        "the prompt behind a lost verify".to_owned()
+    });
+}
+
+/// **The long rows of a round and its short ones are each their own, however many of either it has**: in rounds of 32 seats and
+/// of 8, one to twenty stand past the index's limit, first in the round, last and spread over it, and one in five of them so
+/// far past it that its index is scored in a second wave. Each row is held to the row alone, and what each seat holds at the
+/// end to a seat that stepped alone.
+fn long_rows_among_short(stepping: &mut Stepping, report: &mut Report) {
+    /// The seats of a round and how many of them are long, by how many of all seats are.
+    const ROUNDS: [(usize, &[(usize, usize)]); 2] =
+        [(1, &[(32, 1)]), (20, &[(8, 1), (8, 3), (8, 7), (32, 20)])];
+    /// The long ones first, last, and spread.
+    const ORDERS: usize = 3;
+    let asked = [39, 700, LIMIT + 90, 4 * LIMIT + 60].map(|tokens| {
+        let one = Alone::of(stepping, 0, &extended(tokens), STEPS);
+        (one, records(stepping, 0))
+    });
+    for (all_long, rounds) in ROUNDS {
+        let of = |slot: usize| match slot {
+            slot if slot >= all_long => &asked[slot % 2],
+            slot => &asked[if slot.is_multiple_of(5) { 3 } else { 2 }],
+        };
+        for slot in 0..SEATS {
+            let one = &of(slot as usize).0;
+            let row = prompt(stepping, slot, &one.prompt, CHUNK);
+            report.same_row(&row, &one.rows[0], || format!("the prompt of seat {slot}"));
+        }
+        let mut stepped = [0; SEATS as usize];
+        let mut round = |stepping: &mut Stepping, report: &mut Report, seats: &[usize]| {
+            let steps = seats
+                .iter()
+                .map(|&slot| of(slot).0.step(slot as u32, stepped[slot]));
+            let steps = steps.collect::<Vec<_>>();
+            let rows = ran("a round of long and short rows", stepping.rows_of(&steps));
+            let long = seats.iter().filter(|&&slot| slot < all_long).count();
+            for (&slot, row) in seats.iter().zip(&rows) {
+                let at = stepped[slot];
+                report.same_row(row, &of(slot).0.rows[at + 1], || {
+                    format!("step {at} of seat {slot}, {long} long of {seats:?}")
+                });
+                stepped[slot] += 1;
+            }
+            (0..SEATS as usize)
+                .filter(|&slot| stepped[slot] < STEPS)
+                .collect::<Vec<_>>()
+        };
+        // the seats of a kind take turns
+        let kinds = [(0, all_long), (all_long, SEATS as usize - all_long)];
+        let mut turn = [0; 2];
+        let mut left = Vec::new();
+        for (&(count, long), order) in rounds
+            .iter()
+            .flat_map(|own| (0..ORDERS).map(move |at| (own, at)))
+        {
+            let is_long = |place: usize| match order {
+                0 => place < long,
+                1 => place >= count - long,
+                _ => place * long / count != (place + 1) * long / count,
+            };
+            let seats = (0..count).map(|place| {
+                let kind = usize::from(!is_long(place));
+                let (first, among) = kinds[kind];
+                turn[kind] += 1;
+                first + (turn[kind] - 1) % among
+            });
+            left = round(stepping, report, &seats.collect::<Vec<_>>());
+        }
+        while !left.is_empty() {
+            left = round(stepping, report, &left);
+        }
+        for slot in 0..SEATS {
+            let own = records(stepping, slot);
+            report.holds(own == of(slot as usize).1, || {
+                format!("seat {slot} of {all_long} long ones holds other records than one that stepped alone")
+            });
+        }
+    }
 }
 
 /// A part of a prompt in a call of several: its seat, the request, and the positions of its prompt.

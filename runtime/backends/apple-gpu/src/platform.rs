@@ -1108,13 +1108,16 @@ mod imp {
             }
         }
 
-        /// Group 22 belongs to the device. Nano cannot commit a verified prefix
-        /// of its recurrent state, so explicitly decline verification for this model.
+        /// Group 22 belongs to the device. NemoChonk Nano verifies on every seat where its passes run on the device alone,
+        /// and none under the exact plan, whose recurrence stores every row it runs.
         /// Engines that do not size lanes keep the role absent.
         pub(crate) fn verify_lanes(&self) -> Option<u64> {
             match self {
                 Self::Hybrid(engine) if engine.runs_stream_program() => {
                     Some(engine.seat_count() as u64)
+                }
+                Self::Nano(engine) if engine.prompts_on_units() => {
+                    Some(engine.pool().seats() as u64)
                 }
                 Self::Nano(_) => Some(0),
                 _ => None,
@@ -2856,11 +2859,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.verify_pending(seat),
                 Self::Hybrid(engine) => engine.verify_pending(seat),
+                Self::Nano(engine) => engine.verify_pending(seat),
                 Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => false,
             }
@@ -2871,11 +2874,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.pending_rows(seat),
                 Self::Hybrid(engine) => engine.pending_rows(seat),
+                Self::Nano(engine) => engine.pending_rows(seat),
                 Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => None,
             }
@@ -2931,11 +2934,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.verify_batch(device.metal(), &view, runs, picked),
                 Self::Hybrid(engine) => engine.verify_batch(device.metal(), &view, runs, picked),
+                Self::Nano(engine) => {
+                    engine.verify_batch(device.metal(), view.resident, runs, picked)
+                }
                 Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
@@ -2977,6 +2982,11 @@ mod imp {
                         Err(crate::refusal::AppleRefusal::NotComputed(
                             "a DSpine drafter attaches from its sealed arena beside the target's"
                                 .to_owned(),
+                        ))
+                    }
+                    crate::model_load::DrafterShape::NanoMtp(_) => {
+                        Err(crate::refusal::AppleRefusal::NoEngine(
+                            "NemoChonk Nano's head drafts for NemoChonk Nano alone",
                         ))
                     }
                 },
@@ -3098,6 +3108,10 @@ mod imp {
                         crate::hybrid::DflashImage::Shared(arena, image),
                         shape,
                     ),
+                (Self::Nano(engine), crate::model_load::DrafterShape::NanoMtp(head)) => {
+                    let view = view_of(target)?;
+                    engine.attach_head((device.metal(), view.resident), head, (arena, image.0))
+                }
                 _ => {
                     let bytes = arena
                         .bytes(image.0 as u64, image.1 as u64)
@@ -3112,6 +3126,25 @@ mod imp {
                 return Err(refusal);
             }
             Ok(())
+        }
+
+        /// Tests: NemoChonk Nano's head over rows a test gives it ([`crate::nano::NanoEngine::head_behind`]).
+        #[cfg(test)]
+        pub(crate) fn head_behind(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            rows: Vec<(u32, Vec<f32>)>,
+            most: usize,
+        ) -> crate::refusal::AppleResult<(Vec<u32>, Vec<f32>)> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Nano(engine) => {
+                    engine.head_behind(device.metal(), view.resident, seat, rows, most)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no Nano engine")),
+            }
         }
 
         /// The attached DSpine drafter's walk tables, for a test.
@@ -3403,13 +3436,19 @@ mod imp {
         /// **The host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`): the attached drafter feeds it nothing
         /// more and drafts it nothing; a DFlash drafter lets its context go at the next pass that carries it, and the
         /// hybrid's DSpine and MTP heads drop their parked proposals at the word and their state at that pass. The mark
-        /// stands until the seat's next request starts. Any other engine holds no drafter.
-        pub(crate) fn let_go_drafting(&mut self, seat: usize) {
+        /// stands until the seat's next request starts. NemoChonk Nano's head gives the seat's record back at the word.
+        /// Any other engine holds no drafter.
+        ///
+        /// # Errors
+        /// A record the pool does not take back.
+        pub(crate) fn let_go_drafting(&mut self, seat: usize) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Dense(engine) => engine.let_go_drafting(seat),
                 Self::Hybrid(engine) => engine.let_go_drafting(seat),
+                Self::Nano(engine) => return engine.let_go_drafting(seat),
                 _ => {}
             }
+            Ok(())
         }
 
         /// **Whether the host's gate let `seat` go and its next request has not started** (ABI 86), for any drafter.
@@ -3417,6 +3456,7 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.drafter_let_go(seat),
                 Self::Hybrid(engine) => engine.drafting_let_go_of(seat),
+                Self::Nano(engine) => engine.drafting_let_go(seat),
                 _ => false,
             }
         }
@@ -3428,6 +3468,7 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.note_prompt_end(seat, prompt_end),
                 Self::Hybrid(engine) => engine.note_prompt_end(seat, prompt_end),
+                Self::Nano(engine) => engine.note_prompt_end(seat, prompt_end),
                 _ => {}
             }
         }
@@ -3714,6 +3755,7 @@ mod imp {
                     engine.detach_dflash();
                     engine.drop_drafter_scratch(device.metal())
                 }
+                Self::Nano(engine) => engine.detach_head(),
                 _ => Ok(()),
             }
         }
@@ -3727,6 +3769,7 @@ mod imp {
                         || engine.dspine_can_draft(seat)
                 }
                 Self::Dense(engine) => engine.dflash_can_draft(seat),
+                Self::Nano(engine) => engine.can_draft(seat),
                 _ => false,
             }
         }
@@ -3763,6 +3806,7 @@ mod imp {
                 Self::Hybrid(engine) if engine.dspine_block() > 0 => engine.dspine_block(),
                 Self::Hybrid(engine) if engine.dflash_block() > 0 => engine.dflash_block(),
                 Self::Dense(engine) if engine.dflash_block() > 0 => engine.dflash_block(),
+                Self::Nano(engine) => engine.draft_limit(),
                 _ => super::MTP_DRAFT_DEPTH,
             }
         }
@@ -3796,6 +3840,9 @@ mod imp {
                     }
                     engine.dflash_draft_one(device.metal(), &view, seat, last_token, depth)
                 }
+                Self::Nano(engine) if engine.has_head() => {
+                    engine.draft(device.metal(), view.resident, seat, last_token, depth)
+                }
                 Self::Dense(_)
                 | Self::Encoder(_)
                 | Self::Speech(_)
@@ -3819,11 +3866,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.commit_verified(seat, kept),
                 Self::Hybrid(engine) => engine.commit_verified(device.metal(), seat, kept),
+                Self::Nano(engine) => engine.commit_verified(seat, kept),
                 Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
@@ -4941,7 +4988,7 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn let_go_drafting(&mut self, _seat: usize) {
+        pub(crate) fn let_go_drafting(&mut self, _seat: usize) -> crate::refusal::AppleResult<()> {
             match *self {}
         }
 

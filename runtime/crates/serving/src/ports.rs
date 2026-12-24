@@ -768,6 +768,13 @@ pub trait FlowRuntime {
     /// chain, until it is told no such prompt waits. The default ignores it.
     fn note_cut_prompt_waits(&self, _waits: bool) {}
 
+    /// **Whether a seated request still waits for its first text**, from its prompt's first call on, when the round about
+    /// to be gathered runs: told before [`Self::gate_round`]. Under a drafter that pays a pass a token
+    /// ([`crate::execute::ModelStepExecutor::draft_pass_a_token`]) the runtime holds every drafting seat plain in such a
+    /// round: the drafter's reading of the prompt and its drafts would stand between the client and its first text, and a
+    /// verify behind a prompt call sized for a plain step is past the decode gap. The default ignores it.
+    fn note_first_text_waits(&self, _waits: bool) {}
+
     /// **Whether the steps about to be gathered ride a prompt's call** (ADR-0062 amendment of 2026-12-05): `true` from a
     /// mixed round's gather until the next boundary's round (its riders' rows claimed), so no seat drafts there and no
     /// draft declines the call; `false` wherever a boundary's round makes no call (declined, held for room, refused, no

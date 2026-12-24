@@ -17,8 +17,8 @@ use crate::device::{
 use crate::error::MetalError;
 use crate::nano_price::{
     CHANNELS, EXPERTS, EXTENT_BYTES, INDEX, INDEX_PLANE_BYTES, INDEX_SIDES, LATENT_CHANNELS, LIMIT,
-    LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, SPARSE_BLOCKS, STEP_ROWS,
-    STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at,
+    LISTED, MODEL_WIDTH, RING_BYTES, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, SPARSE_BLOCKS,
+    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at,
 };
 
 use super::coded::{CodedForm, NanoCoded};
@@ -127,7 +127,8 @@ pub(super) struct NanoTurns {
     /// Laid in channel order, and as MXFP4 codes lie.
     lay: [MetalPipeline; 2],
     merge: [MetalPipeline; 2],
-    cache: MetalPipeline,
+    /// Rows with an index, and without one.
+    cache: [MetalPipeline; 2],
     norm: [MetalPipeline; 2],
     score: MetalPipeline,
     pick: MetalPipeline,
@@ -162,9 +163,9 @@ impl PassSpan {
         rows_at_mut(slot, self.placed(), bytes).map(MetalBinding::WriteAt)
     }
 
-    /// The word its rows report to. A kernel of one seat knows no other.
-    fn word(self, status: &mut MetalBuffer) -> Result<MetalBinding<'_>, MetalError> {
-        fault_words(status, self.first..self.first + 1)
+    /// The words its rows report to, one each.
+    fn reports(self, status: &mut MetalBuffer) -> Result<MetalBinding<'_>, MetalError> {
+        fault_words(status, self.placed())
     }
 
     /// Its rows' index scores: a decode row's in the room the scores of its positions take afterwards ([`Self::turned`]).
@@ -248,7 +249,10 @@ impl NanoTurns {
                 kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 1])?,
             ],
             merge: both("nano_merge_rows", MERGED, [0; 2])?,
-            cache: kernel("nano_cache_rows", 32, &[])?,
+            cache: [
+                kernel("nano_cache_rows", 32, &[0])?,
+                kernel("nano_cache_rows", 32, &[1])?,
+            ],
             norm: both("nano_norm_rows", 32, [0; 2])?,
             score: kernel("nano_score_rows", SCORED, &[])?,
             pick: kernel("nano_pick_rows", 256, &[])?,
@@ -591,16 +595,52 @@ impl NanoTurns {
         let norm = norm.iter().flatten().map(|&value| (value as f32).to_bits());
         let places = [position, plane_at(block), index_at(block)].map(|word| word as u32);
         Ok(MetalDispatch::checked(
-            &self.cache,
+            &self.cache[0],
             vec![
                 span.of(keys, SIDE_WIDTH * 4)?,
                 span.of(values, SIDE_WIDTH * 4)?,
                 span.of(index, INDEX * 4)?,
                 MetalBinding::Write(extent),
-                span.word(status)?,
+                span.reports(status)?,
                 MetalBinding::Inline(words(norm.chain(places).chain([site]))),
             ],
             [rows, 1, 1],
+            [32, 1, 1],
+        ))
+    }
+
+    /// **Stores the codes of the rows of `span`** in `ring`, rows of [`LIMIT`] with no index, `span.base` the first one's.
+    pub(super) fn cache_unlisted<'a>(
+        &'a self,
+        span: PassSpan,
+        [keys, values]: [&'a MetalBuffer; 2],
+        ring: &'a mut MetalBuffer,
+        status: &'a mut MetalBuffer,
+        site: u32,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_cache_rows";
+        const NORM: usize = 2 * INDEX;
+        admit_rows(NAME, span.rows)?;
+        hold(
+            NAME,
+            &[
+                ("ring", ring.byte_len(), RING_BYTES),
+                ("rows", LIMIT, span.end()),
+            ],
+        )?;
+        let words = words([0; NORM].into_iter().chain([span.base as u32, 0, 0, site]));
+        Ok(MetalDispatch::checked(
+            &self.cache[1],
+            vec![
+                span.of(keys, SIDE_WIDTH * 4)?,
+                span.of(values, SIDE_WIDTH * 4)?,
+                // the index's, which this form does not read
+                span.of(values, INDEX * 4)?,
+                MetalBinding::Write(ring),
+                span.reports(status)?,
+                MetalBinding::Inline(words),
+            ],
+            [span.rows, 1, 1],
             [32, 1, 1],
         ))
     }
@@ -703,7 +743,7 @@ impl NanoTurns {
             vec![
                 span.scored(scores)?,
                 span.of_mut(picked, LIMIT * 4)?,
-                span.word(status)?,
+                span.reports(status)?,
                 MetalBinding::Inline(words(args.into_iter().chain([site]))),
             ],
             [span.rows, 1, 1],
@@ -752,7 +792,7 @@ impl NanoTurns {
                 Self::places(NAME, span, extents, listed)?,
                 span.of(picked, LIMIT * 4)?,
                 span.of_mut(out, ROW * 2)?,
-                span.word(status)?,
+                span.reports(status)?,
                 MetalBinding::Inline(words([span.base as u32, plane_at(block) as u32, site])),
             ],
             [SIDES / HEADS, span.rows, 1],
@@ -832,7 +872,7 @@ impl NanoTurns {
             vec![
                 MetalBinding::ReadAt(MetalView::new(sums, at, bytes)?),
                 span.of_mut(out, ROW * 4)?,
-                span.word(status)?,
+                span.reports(status)?,
                 span.parts(0, site),
             ],
             [ROW / 4 / JOINED, span.rows, 1],

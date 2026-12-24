@@ -11226,7 +11226,8 @@ fn qwen35_an_mtp_seat_let_go_is_drafted_no_more() {
 
     executor::backend()
         .with_engine(model, |engine, _, _| engine.let_go_drafting(1))
-        .expect("an engine");
+        .expect("an engine")
+        .expect("the seat let go");
     assert!(
         !view(1).0,
         "the draft made ahead for the seat let go was dropped"
@@ -16279,6 +16280,12 @@ fn nemochonk_nano_q3_k_xl_prompts_on_the_matrix_units_have_one_rows_bits() {
 }
 
 #[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file and its 3.5 GB MTP sidecar through the plugin's words"]
+fn nemochonk_nano_mxfp4_drafts_with_its_own_head() {
+    nemochonk_drafts::with_its_own_head();
+}
+
+#[test]
 #[ignore = "a clock: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
 fn nemochonk_nano_mxfp4_prompt_clock() {
     nemochonk_group31::prompt_clock(&nemochonk_group31::MXFP4, nemochonk_group31::Cut::Served);
@@ -16322,6 +16329,7 @@ fn nemochonk_nano_iq2_xxs_prompt_profile_by_step() {
 
 mod dspine_draft;
 mod dspine_serve;
+mod nemochonk_drafts;
 mod nemochonk_group31;
 mod piper_group34;
 mod vision_group32;

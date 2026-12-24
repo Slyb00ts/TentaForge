@@ -5,8 +5,7 @@
 // Example: compiled behind nano_math.metal by NanoTurns::compile in nano/turns.rs.
 // =============================================================================
 // nano/turns.rs states every definition for the host. No kernel here reads another row's numbers, so a row's bits are
-// its own beside any other rows. A row reports to a word of its own, for beside it may lie another seat's; a kernel that runs
-// over one seat's rows to that seat's first.
+// its own beside any other rows. A row reports to a word of its own, for beside it may lie another seat's.
 
 // Whether a row attends to the positions picked for it, or to every one it sees.
 constant uint nano_choice [[function_constant(0)]];
@@ -400,6 +399,9 @@ kernel void nano_merge_rows(device const float *reduced [[buffer(0)]],
 
 // ---- the sparse blocks --------------------------------------------------------------------
 
+// Whether a stored row has an index: the prediction head attends to all it holds, and its rows have none.
+constant bool nano_indexed = nano_choice == 0;
+
 struct NanoCache {
     float gain[128];
     float bias[128];
@@ -413,7 +415,7 @@ struct NanoCache {
 // Each row's key, value and normalized index codes, behind the positions its extent holds. One SIMD group a row.
 kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
                             device const float *values [[buffer(1)]],
-                            device const float *raw [[buffer(2)]],
+                            device const float *raw [[buffer(2), function_constant(nano_indexed)]],
                             device uchar *extent [[buffer(3)]],
                             device atomic_uint *status [[buffer(4)]],
                             constant NanoCache &args [[buffer(5)]],
@@ -427,6 +429,10 @@ kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
         record[i] = nano_code(key);
         record[256 + i] = nano_code(value);
         finite = finite && isfinite(key) && isfinite(value);
+    }
+    if (!nano_indexed) {
+        if (!finite) nano_report(status + row, args.site);
+        return;
     }
     float own[4];
     float sum = 0.0f;
@@ -448,7 +454,7 @@ kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
         index[at] = nano_code(value);
         finite = finite && isfinite(value);
     }
-    if (!finite) nano_report(status, args.site);
+    if (!finite) nano_report(status + row, args.site);
 }
 
 // The same norm over the 3,072 channels of a row, for the index's query: of FP16 rows and in FP16, or a decode row's in
@@ -651,7 +657,7 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
         list[i] = places[i];
         own[i] = held[i];
     }
-    if (!finite) nano_report(status, args.site);
+    if (!finite) nano_report(status + row, args.site);
 }
 
 // The extents of the seat, by address.
@@ -751,7 +757,7 @@ kernel void nano_attend_rows(device const float4 *query [[buffer(0)]],
         out[2048 * row + 1024 * group.x + 128 * h + tid] = value;
         finite = finite && all(isfinite(value));
     }
-    if (!finite) nano_report(status, args.site);
+    if (!finite) nano_report(status + row, args.site);
 }
 
 // ---- the attention of a decode row ------------------------------------------------------
@@ -914,5 +920,5 @@ kernel void nano_join_turns(device const float *sums [[buffer(0)]],
     }
     const float4 value = sum / mass;
     out[1024 * row + i] = value;
-    if (!all(isfinite(value))) nano_report(status, args.site);
+    if (!all(isfinite(value))) nano_report(status + row, args.site);
 }

@@ -28,7 +28,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 mod ends;
-pub(crate) use ends::{PLANE, PairEnd, pair_scales, scales_grid};
+pub(crate) use ends::{PairEnd, pair_scales, scales_grid};
 pub(crate) use ends::{block_code, block_scales};
 
 /// Columns of a stage, two blocks: what one turn of the loop multiplies.

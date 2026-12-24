@@ -810,7 +810,7 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let values = side.iter().map(|&value| f64::from(value));
             values.collect::<Vec<_>>()
         });
-        let mut status = held(device, &CLEAN).expect("a word");
+        let mut status = silent(device, rows);
         let sides = [&keys, &values, &raw].map(|side| floats_of(device, side));
         run(
             device,

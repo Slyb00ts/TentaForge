@@ -50,6 +50,9 @@ pub(super) const FEED_WRITE: usize = 4;
 /// Fewer rows than this would leave host threads idle, so each one's pairs of heads are attended for apart.
 const FEW: usize = 8;
 
+/// The prediction head's place among the blocks a site names, behind the output head's.
+pub(super) const DRAFTING: usize = BLOCKS + 1;
+
 pub(super) const fn site(block: usize, operation: usize) -> u32 {
     (block * 8 + operation) as u32
 }
@@ -60,6 +63,7 @@ pub(super) fn named(site: u32) -> String {
         (BLOCKS, 0) => "the head's read".to_owned(),
         (block, operation) => match OPERATIONS.get(operation) {
             Some(name) if block < BLOCKS => format!("block {block}'s {name}"),
+            Some(name) if block == DRAFTING => format!("the prediction head's {name}"),
             _ => format!("site {site}"),
         },
     }
@@ -320,7 +324,7 @@ impl<'s> Pass<'s> {
                 loan.slots([slot::QUERY, slot::KEY, slot::VALUE], [slot::MIXED])?;
             parts
                 .rows
-                .convolution(0..rows, inputs, weights, history, mixed)
+                .convolution(0..rows, inputs, weights, history, (mixed, 0), None)
         })?;
         self.place(true, move |loan| {
             let (inputs, [rates]) = loan.slots([slot::ALPHA, slot::BETA], [slot::RATES])?;

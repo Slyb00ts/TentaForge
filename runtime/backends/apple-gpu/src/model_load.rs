@@ -799,13 +799,16 @@ pub(crate) fn admit_drafter_manifest(
     let declared = snapshot.profile.name().map_err(|_| {
         AppleRefusal::ModelManifest("the load's profile name is unreadable".to_owned())
     })?;
-    // The profile the load declares picks the drafter kind: the MTP head, a DFlash drafter (with or
-    // without a DFlash 2 candidate selector) or a DSpine drafter.
+    // The profile the load declares picks the drafter kind: an MTP head (NemoChonk Nano's is its own), a DFlash drafter
+    // (with or without a DFlash 2 candidate selector) or a DSpine drafter.
     let expected = if declared == tenta_execution_artifact::DFLASH_PROFILE_NAME {
         tenta_execution_artifact::dflash_profile_version(snapshot.profile.version)
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else if declared == tenta_execution_artifact::DSPINE_PROFILE_NAME {
         tenta_execution_artifact::dspine_profile()
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
+    } else if declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME {
+        tenta_execution_artifact::nano_mtp_profile_ref()
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else {
         tenta_execution_artifact::mtp_profile_ref()
@@ -834,10 +837,17 @@ pub(crate) fn admit_drafter_manifest(
                 .to_owned(),
         ));
     }
+    // NemoChonk Nano's head keeps the blocks of its file, as its target does; the attach reads each tensor's own type and
+    // refuses one that no product decodes by name
+    let own_blocks = declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME;
+    let admitted = |encoding: u32| {
+        computes(encoding)
+            || (own_blocks && encoding == tenta_core_types::encoding_code::MXFP4_SOURCE)
+    };
     if let Some(tensor) = manifest
         .tensors
         .iter()
-        .find(|tensor| !computes(tensor.encoding))
+        .find(|tensor| !admitted(tensor.encoding))
     {
         return Err(AppleRefusal::NotComputed(format!(
             "tensor {} names destination encoding {}, which this Metal profile does not admit",
@@ -1044,6 +1054,8 @@ pub(crate) enum DrafterShape {
         tenta_execution_artifact::DFlashEncoding,
     ),
     DSpine(tenta_execution_artifact::DSpineShape),
+    /// NemoChonk Nano's own head: the types its image stores its tensors in, which place every one.
+    NanoMtp(tenta_execution_artifact::NanoMtpHead),
 }
 
 /// A sealed drafter image: its arena, every byte verified, and the head's shape.
@@ -1942,6 +1954,14 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         ) {
             DrafterShape::DSpine(
                 tenta_execution_artifact::decode_dspine_shape(&self.metadata)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
+            )
+        } else if tenta_execution_artifact::is_nano_mtp_profile(
+            &self.manifest.profile.name,
+            self.manifest.profile.version,
+        ) {
+            DrafterShape::NanoMtp(
+                tenta_execution_artifact::NanoMtpHead::decode(&self.metadata)
                     .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
             )
         } else {

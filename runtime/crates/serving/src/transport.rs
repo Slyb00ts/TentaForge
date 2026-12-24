@@ -86,6 +86,8 @@ pub struct SplittingTransport<'wrapped> {
     /// its delivery comes back `Delivered`, and the dispatcher stops offering at the first failure,
     /// so in an ordinary run this holds at most one division.
     pending: Vec<(u64, String, String)>,
+    /// Whether a delivery with text in either half arrived ([`SplitState::has_given_text`]).
+    given_text: bool,
 }
 
 /// A split in progress, kept by whoever outlives one call: the concurrent driver, which lends the
@@ -94,6 +96,7 @@ pub struct SplittingTransport<'wrapped> {
 pub(crate) struct SplitState {
     splitter: ReasoningSplitter,
     pending: Vec<(u64, String, String)>,
+    given_text: bool,
 }
 
 impl SplitState {
@@ -101,7 +104,15 @@ impl SplitState {
         Self {
             splitter,
             pending: Vec::new(),
+            given_text: false,
         }
+    }
+
+    /// **Whether the client was given any text yet**, reasoning or answer. A delivery with both halves empty is none: a
+    /// model that opens its reasoning with a marker of its own commits that marker first and gives its first text a step
+    /// later.
+    pub(crate) const fn has_given_text(&self) -> bool {
+        self.given_text
     }
 
     /// Whatever the splitter was still holding when the run ended; see [`SplittingTransport::finish`].
@@ -121,6 +132,7 @@ impl<'wrapped> SplittingTransport<'wrapped> {
             inner,
             splitter: state.splitter,
             pending: state.pending,
+            given_text: state.given_text,
         }
     }
 
@@ -129,6 +141,7 @@ impl<'wrapped> SplittingTransport<'wrapped> {
         SplitState {
             splitter: self.splitter,
             pending: self.pending,
+            given_text: self.given_text,
         }
     }
 
@@ -138,6 +151,7 @@ impl<'wrapped> SplittingTransport<'wrapped> {
             inner,
             splitter,
             pending: Vec::new(),
+            given_text: false,
         }
     }
 
@@ -179,6 +193,7 @@ impl OutputTransport for SplittingTransport<'_> {
                 (reasoning, content)
             }
         };
+        let holds_text = !reasoning.is_empty() || !content.is_empty();
         let outcome = self.inner.send(&Delivery::split(
             delivery.request(),
             delivery.sequence(),
@@ -186,6 +201,7 @@ impl OutputTransport for SplittingTransport<'_> {
             content,
         ));
         if outcome == DeliveryOutcome::Delivered {
+            self.given_text |= holds_text;
             self.pending
                 .retain(|(remembered, _, _)| *remembered != sequence);
         }

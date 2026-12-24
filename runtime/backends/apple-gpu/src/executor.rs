@@ -1752,6 +1752,7 @@ impl AppleBackend {
             name == tenta_execution_artifact::MTP_PROFILE_NAME
                 || name == tenta_execution_artifact::DFLASH_PROFILE_NAME
                 || name == tenta_execution_artifact::DSPINE_PROFILE_NAME
+                || name == tenta_execution_artifact::NANO_MTP_PROFILE_NAME
         }) {
             model_load::admit_drafter_manifest(manifest_bytes, artifact_hash, snapshot)?
         } else {

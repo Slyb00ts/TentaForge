@@ -729,9 +729,19 @@ struct CutBesideDrafts {
 /// then a prompt past the cut line (`prompt_cut` 100 tokens, so the fixture's 512-position window holds it) is seated
 /// beside them; its passes are cut into four segments while they wait. Run to the end with speculation `speculating`.
 fn drafting_beside_a_cut_prompt(speculating: bool) -> CutBesideDrafts {
+    drafting_beside_a_long_prompt(speculating, Some(100), false)
+}
+
+/// [`drafting_beside_a_cut_prompt`] with the cut line `prompt_cut`, over a drafter that pays a pass a token where
+/// `pass_a_token`.
+fn drafting_beside_a_long_prompt(
+    speculating: bool,
+    prompt_cut: Option<usize>,
+    pass_a_token: bool,
+) -> CutBesideDrafts {
     use super::speculation_policy::{script, speculating_world};
     let scripts = vec![script(0, 60), script(1, 60), script(2, 60)];
-    let steps = ScriptedSteps::new(Vec::new())
+    let mut steps = ScriptedSteps::new(Vec::new())
         .holding(scripts)
         .not_rewinding()
         .verifying()
@@ -744,11 +754,14 @@ fn drafting_beside_a_cut_prompt(speculating: bool) -> CutBesideDrafts {
         .on_virtual_time()
         .packing_prefill()
         .cutting_passes(4);
+    if pass_a_token {
+        steps = steps.paying_a_pass_a_token();
+    }
     let mut world = speculating_world(steps, 3, 32, speculating);
     world.serving.set_prefill_slice(Duration::from_millis(240));
     world.serving.set_rules(&BackendRules {
         decode_gap: Some(Duration::from_millis(50)),
-        prompt_cut: Some(100),
+        prompt_cut,
         ..BackendRules::UNBATCHED
     });
     for _ in 0..2 {
@@ -860,6 +873,129 @@ fn drafting_seats_step_plain_beside_a_cut_prompt_and_draft_again_after_it() {
             "seat {slot} was held and released: {:?}",
             on.told
         );
+    }
+}
+
+/// **Nobody drafts beside a prompt being written where each token of a draft costs the drafter a pass**, whether or not the
+/// backend cuts a lone prompt's passes ([`crate::ports::FlowRuntime::note_first_text_waits`]): eight clients that drafted
+/// between two calls of NemoChonk Nano's 29K prompt waited 290 ms, a verify's round behind a call sized for a plain one.
+/// Under a drafter that writes its block in one pass the decoders draft there as before.
+///
+/// **Mutation caught.** A request's wait for its first text counted from its written prompt on.
+#[test]
+fn nobody_drafts_beside_a_prompt_where_a_draft_pays_a_pass_a_token() {
+    let off = drafting_beside_a_long_prompt(false, None, false);
+    for pass_a_token in [true, false] {
+        let on = drafting_beside_a_long_prompt(true, None, pass_a_token);
+        assert_eq!(on.cuts, 0, "this backend cuts no lone prompt");
+        assert_eq!(on.answers, off.answers, "speculation changed an answer");
+        assert_eq!(
+            on.drafted_during == 0,
+            pass_a_token,
+            "{} rounds drafted beside the prompt",
+            on.drafted_during
+        );
+    }
+}
+
+/// What [`a_first_text_beside_drafting_seats`] left: the answers by slot and, from the third request's seating on, what the
+/// executor was told of each seat's drafting and the verifies that carried a draft.
+struct FirstTextBesideDrafts {
+    answers: Vec<(u32, Vec<u32>)>,
+    told: Vec<(u32, bool)>,
+    drafted: usize,
+}
+
+/// Two drafting requests decode, then a third with a short prompt is seated beside them; every draft is accepted.
+fn a_first_text_beside_drafting_seats(
+    speculating: bool,
+    pass_a_token: bool,
+) -> FirstTextBesideDrafts {
+    use super::speculation_policy::{script, speculating_world};
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![script(0, 60), script(1, 60), script(2, 60)])
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![99; 3])
+        .pricing_rows(0.015)
+        .pricing_rounds(0.2)
+        .pausing_prefill(Duration::from_millis(20))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time();
+    if pass_a_token {
+        steps = steps.paying_a_pass_a_token();
+    }
+    let mut world = speculating_world(steps, 3, 32, speculating);
+    let request = generation().overriding(ConfigKey::MaxTokens, 32);
+    for _ in 0..2 {
+        world.seat(&request).expect("a decoding request");
+    }
+    let drafted = |world: &ConcurrentWorld| {
+        let steps = world.steps.borrow();
+        let drafts = |pass: &&Vec<(u32, u64, Vec<u32>)>| pass.iter().any(|run| run.2.len() > 1);
+        steps.verify_passes.iter().filter(drafts).count()
+    };
+    for _ in 0..100 {
+        if !speculating || drafted(&world) > 0 {
+            break;
+        }
+        world.advance().expect("the decoders step");
+    }
+    let told_before = world.steps.borrow().drafting_told.len();
+    let drafted_before = drafted(&world);
+    world.seat(&request).expect("the third request, seat 2");
+    for _ in 0..100_000 {
+        if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<(u32, Vec<u32>)> = world
+        .serving
+        .take_answers()
+        .iter()
+        .map(|answer| (answer.slot().get(), answer.committed_tokens().to_vec()))
+        .collect();
+    answers.sort();
+    let told = world.steps.borrow().drafting_told[told_before..].to_vec();
+    let drafted = drafted(&world) - drafted_before;
+    FirstTextBesideDrafts {
+        answers,
+        told,
+        drafted,
+    }
+}
+
+/// **No draft is made between a prompt's end and its request's first text where each token of a draft costs the drafter
+/// a pass** ([`crate::ports::FlowRuntime::note_first_text_waits`]): such a drafter reads what it owes of the prompt before
+/// its first draft, so the executor is told that the decoders beside a prompt draft nothing in the round behind it and
+/// that they draft again behind that one. Under a drafter that writes its block in one pass no seat is
+/// held, and every answer is speculation off's.
+///
+/// **Mutation caught.** The driver never telling the runtime that a first text waits: no seat is held and this fails.
+#[test]
+fn a_round_behind_a_prompt_is_plain_where_a_draft_pays_a_pass_a_token() {
+    let off = a_first_text_beside_drafting_seats(false, false).answers;
+    assert_eq!(off.len(), 3);
+    for pass_a_token in [true, false] {
+        let FirstTextBesideDrafts {
+            answers,
+            told,
+            drafted,
+        } = a_first_text_beside_drafting_seats(true, pass_a_token);
+        assert_eq!(answers, off, "speculation changed an answer");
+        assert!(drafted > 0, "the seats draft on: {pass_a_token}");
+        for slot in 0..2 {
+            let own: Vec<bool> = told
+                .iter()
+                .filter(|(at, _)| *at == slot)
+                .map(|(_, drafts)| *drafts)
+                .collect();
+            assert_eq!(
+                own.windows(2).any(|pair| pair == [false, true]),
+                pass_a_token,
+                "seat {slot} was held and released, a pass a token {pass_a_token}: {told:?}"
+            );
+        }
     }
 }
 

@@ -79,6 +79,7 @@ pub mod draft_contexts;
 pub mod expand;
 pub mod group;
 pub mod group_map;
+pub mod head_drafts;
 pub mod host_copy;
 pub mod import_fit;
 pub mod import_room;

@@ -6,7 +6,8 @@
 // =============================================================================
 
 use tenta_execution_artifact::{
-    CONSTANTS_SPAN_KIND, ResidentMetadata, WEIGHTS_SPAN_KIND, nemochonk_branches,
+    CONSTANTS_SPAN_KIND, NANO_MTP_BLOCK, NanoMtpHead, NanoRowGeometry, ResidentMetadata,
+    WEIGHTS_SPAN_KIND, nano_mtp_tensor_name, nemochonk_branches,
 };
 
 use crate::device::{MetalBuffer, MetalView};
@@ -146,46 +147,50 @@ fn refused(reason: String) -> AppleRefusal {
     AppleRefusal::NotComputed(format!("NemoChonk Nano on the Apple GPU: {reason}"))
 }
 
-/// The tensors by name, over the arena they were sealed in.
-struct Directory<'a> {
-    geometry: &'a [tenta_execution_artifact::NanoRowGeometry],
-    metadata: &'a ResidentMetadata,
-    arena: &'a MetalBuffer,
-    bases: (usize, usize),
+/// **The plan of the model's own prediction head** (`tenta_schedule::nemochonk::mtp_hidden`): a sparse block with a routed feed,
+/// as the target's are, over one residual. It lies in the first of the three streams, and nothing is ever written to the others.
+#[derive(Debug)]
+pub(super) struct NanoHeadPlan {
+    /// The residual of a normed embedding with the normed readout before it.
+    pub(super) join: NanoPlace,
+    /// The gains of those two norms.
+    pub(super) gains: [Vec<f32>; 2],
+    pub(super) block: PlannedBlock,
+    /// What the target's output matrix multiplies, and the head reads in the place of the target's readout for its next draft.
+    pub(super) readout: StreamsRead,
 }
 
+/// Where a tensor begins in its arena, and how its rows are stored.
+type Stored = (usize, NanoRowGeometry);
+
+/// The tensors by name, over the arena they were sealed in.
+struct Directory<'a> {
+    find: &'a dyn Fn(&str) -> AppleResult<Stored>,
+    arena: &'a MetalBuffer,
+    /// Whether the blocks run over one residual, so no tensor mixes any.
+    alone: bool,
+}
+
+/// The mix of a read, and of a write, where one residual stands for the three.
+const FIRST_STREAM: [f32; STREAMS] = [1., 0., 0.];
+const EACH_STREAM: [f32; STREAMS * STREAMS] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
 impl Directory<'_> {
-    /// `name` where the metadata places it, its shape held to `[width, rows]`.
+    /// `name` where its file's layout places it, its shape held to `[width, rows]`.
     fn place(&self, name: &str, [width, rows]: [usize; 2]) -> AppleResult<NanoPlace> {
-        let (source, geometry) = self
-            .metadata
-            .sources
-            .iter()
-            .zip(self.geometry)
-            .find(|(source, _)| source.name == name)
-            .ok_or_else(|| refused(format!("the metadata places no {name}")))?;
+        let (at, geometry) = (self.find)(name)?;
         if (geometry.columns, geometry.rows) != (width as u64, rows as u64) {
             return Err(refused(format!(
                 "{name} holds {} rows of {}, the model has {rows} of {width}",
                 geometry.rows, geometry.columns
             )));
         }
-        let base = match source.destination_span {
-            WEIGHTS_SPAN_KIND => self.bases.0,
-            CONSTANTS_SPAN_KIND => self.bases.1,
-            other => return Err(refused(format!("{name} lies in span {other}"))),
-        };
-        let stride = usize::try_from(geometry.stride).map_err(|_| AppleRefusal::OutOfRange)?;
-        let at = usize::try_from(source.destination_offset)
-            .ok()
-            .and_then(|offset| offset.checked_add(base))
-            .ok_or(AppleRefusal::OutOfRange)?;
         let place = NanoPlace {
             at,
             code: geometry.ggml_type,
             width,
             rows,
-            stride,
+            stride: usize::try_from(geometry.stride).map_err(|_| AppleRefusal::OutOfRange)?,
         };
         // the view holds the range to the arena once, here
         place.view(self.arena).map_err(AppleRefusal::Device)?;
@@ -241,12 +246,22 @@ impl Directory<'_> {
 
     fn reading(&self, mix: &str, gain: &str) -> AppleResult<StreamsRead> {
         Ok(StreamsRead {
-            mix: self.few(mix, [STREAMS, 1])?,
+            mix: if self.alone {
+                FIRST_STREAM
+            } else {
+                self.few(mix, [STREAMS, 1])?
+            },
             gain: self.plain(gain, [MODEL_WIDTH, 1])?,
         })
     }
 
     fn residual(&self, mix: &str, gain: &str) -> AppleResult<StreamsWrite> {
+        if self.alone {
+            return Ok(StreamsWrite {
+                mix: EACH_STREAM,
+                gain: FIRST_STREAM,
+            });
+        }
         Ok(StreamsWrite {
             mix: self.few(mix, [STREAMS, STREAMS])?,
             gain: self.few(gain, [STREAMS, 1])?,
@@ -335,10 +350,9 @@ impl Directory<'_> {
         })
     }
 
-    fn block(&self, block: usize) -> AppleResult<PlannedBlock> {
+    /// Block `block`, its attention `sparse` or a recurrence, and its feed-forward none, dense or routed.
+    fn block(&self, block: usize, (sparse, feed): (bool, u32)) -> AppleResult<PlannedBlock> {
         let name = |part: &str| format!("blk.{block}.{part}");
-        let (sparse, feed) = nemochonk_branches(block)
-            .ok_or_else(|| refused(format!("the schedule has no block {block}")))?;
         let branch = match feed {
             0 => None,
             1 => Some(NanoBranch::Dense([
@@ -381,18 +395,35 @@ impl NanoPlan {
     /// By tensor name: one that is missing, of another shape, outside the arena, or of a type no kernel here decodes.
     pub(super) fn read(
         metadata: &ResidentMetadata,
-        geometry: &[tenta_execution_artifact::NanoRowGeometry],
+        geometry: &[NanoRowGeometry],
         arena: &MetalBuffer,
         bases: (usize, usize),
     ) -> AppleResult<Self> {
+        let find = |name: &str| {
+            let mut sources = metadata.sources.iter().zip(geometry);
+            let (source, geometry) = sources
+                .find(|(source, _)| source.name == name)
+                .ok_or_else(|| refused(format!("the metadata places no {name}")))?;
+            let base = match source.destination_span {
+                WEIGHTS_SPAN_KIND => bases.0,
+                CONSTANTS_SPAN_KIND => bases.1,
+                other => return Err(refused(format!("{name} lies in span {other}"))),
+            };
+            let at = usize::try_from(source.destination_offset).ok();
+            let at = at.and_then(|offset| offset.checked_add(base));
+            Ok((at.ok_or(AppleRefusal::OutOfRange)?, *geometry))
+        };
         let directory = Directory {
-            geometry,
-            metadata,
+            find: &find,
             arena,
-            bases,
+            alone: false,
         };
         let blocks = (0..BLOCKS)
-            .map(|block| directory.block(block))
+            .map(|block| {
+                let branches = nemochonk_branches(block)
+                    .ok_or_else(|| refused(format!("the schedule has no block {block}")))?;
+                directory.block(block, branches)
+            })
             .collect::<AppleResult<Vec<_>>>()?;
         let held = |sparse: bool| {
             blocks
@@ -420,57 +451,118 @@ impl NanoPlan {
 
     /// **The matrices a decode row takes over 16-bit codes** where the plan asks them (ADR-0050 amendment of 2026-12-23 on
     /// the 16-bit decode), and its expert banks: all but the rates', the router and the index's.
-    pub(super) fn coded(&self) -> (Vec<NanoPlace>, Vec<[NanoPlace; 2]>) {
-        let (mut parts, mut banks) = (vec![self.output], Vec::new());
-        for block in &self.blocks {
-            match &block.attention {
-                NanoAttention::Recurrent(own) => {
-                    let [q, k, v, _, _, gate] = own.project;
-                    parts.extend([q, k, v, gate, own.output]);
-                }
-                NanoAttention::Sparse(own) => {
-                    let [q, k, v, _] = own.project;
-                    parts.extend([q, k, v, own.output]);
-                }
-            }
-            match block.feed.as_ref().map(|feed| &feed.branch) {
-                None => {}
-                Some(NanoBranch::Dense(own)) => parts.extend(own),
-                Some(NanoBranch::Routed(own)) => {
-                    parts.extend([own.reduce, own.expand].iter().chain(&own.shared));
-                    banks.push(own.experts);
-                }
-            }
-        }
-        parts.retain(|part| coded_type(part.code, false));
-        banks.retain(|own| own.iter().all(|bank| coded_type(bank.code, true)));
-        (parts, banks)
+    pub(super) fn coded(&self) -> CodedParts {
+        coded_parts(&self.blocks, self.output)
     }
 
     /// **Every matrix a pass multiplies**, and whether its input rows come as a list of expert jobs.
     pub(super) fn matrices(&self) -> Vec<(NanoPlace, bool)> {
-        let mut parts = vec![(self.output, false)];
-        for block in &self.blocks {
-            match &block.attention {
-                NanoAttention::Recurrent(own) => {
-                    parts.extend(own.project.iter().chain([&own.output]).map(|&p| (p, false)));
-                }
-                NanoAttention::Sparse(own) => {
-                    let every = own.project.iter().chain([&own.output, &own.ask, &own.gate]);
-                    parts.extend(every.map(|&p| (p, false)));
-                }
+        matrices(&self.blocks, self.output)
+    }
+}
+
+impl NanoHeadPlan {
+    /// **The plan of a sealed head** whose image begins at `base` in `arena`.
+    ///
+    /// # Errors
+    ///
+    /// As [`NanoPlan::read`].
+    pub(super) fn read(head: &NanoMtpHead, arena: &MetalBuffer, base: usize) -> AppleResult<Self> {
+        const ROUTED: (bool, u32) = (true, 2);
+        let tensors = head.tensors();
+        let find = |name: &str| {
+            let own = tensors.iter();
+            let mut own = own.filter(|own| nano_mtp_tensor_name(own.0) == name);
+            let &(_, offset, geometry) = own
+                .next()
+                .ok_or_else(|| refused(format!("the prediction head has no {name}")))?;
+            let at = usize::try_from(offset).ok();
+            let at = at.and_then(|offset| offset.checked_add(base));
+            Ok((at.ok_or(AppleRefusal::OutOfRange)?, geometry))
+        };
+        let directory = Directory {
+            find: &find,
+            arena,
+            alone: true,
+        };
+        let gain = |part: &str| directory.values(&nano_mtp_tensor_name(part), [MODEL_WIDTH, 1]);
+        Ok(Self {
+            join: directory.matrix(
+                &nano_mtp_tensor_name("nextn.eh_proj.weight"),
+                [2 * MODEL_WIDTH, MODEL_WIDTH],
+            )?,
+            gains: [gain("nextn.enorm.weight")?, gain("nextn.hnorm.weight")?],
+            block: directory.block(NANO_MTP_BLOCK as usize, ROUTED)?,
+            readout: directory
+                .reading("", &nano_mtp_tensor_name("nextn.shared_head_norm.weight"))?,
+        })
+    }
+
+    /// [`NanoPlan::coded`] of the head.
+    pub(super) fn coded(&self) -> CodedParts {
+        coded_parts(std::slice::from_ref(&self.block), self.join)
+    }
+
+    /// [`NanoPlan::matrices`] of the head.
+    pub(super) fn matrices(&self) -> Vec<(NanoPlace, bool)> {
+        matrices(std::slice::from_ref(&self.block), self.join)
+    }
+}
+
+/// Matrices a row of a pass reads whole, and pairs of expert banks.
+pub(super) type CodedParts = (Vec<NanoPlace>, Vec<[NanoPlace; 2]>);
+
+/// Of `blocks`, and of a matrix `beside` them.
+fn coded_parts(blocks: &[PlannedBlock], beside: NanoPlace) -> CodedParts {
+    let (mut parts, mut banks) = (vec![beside], Vec::new());
+    for block in blocks {
+        match &block.attention {
+            NanoAttention::Recurrent(own) => {
+                let [q, k, v, _, _, gate] = own.project;
+                parts.extend([q, k, v, gate, own.output]);
             }
-            match block.feed.as_ref().map(|feed| &feed.branch) {
-                None => {}
-                Some(NanoBranch::Dense(own)) => parts.extend(own.map(|p| (p, false))),
-                Some(NanoBranch::Routed(own)) => {
-                    let [up, down] = own.shared;
-                    let every = [own.router, own.reduce, own.expand, up, down];
-                    parts.extend(every.map(|p| (p, false)));
-                    parts.extend(own.experts.map(|p| (p, true)));
-                }
+            NanoAttention::Sparse(own) => {
+                let [q, k, v, _] = own.project;
+                parts.extend([q, k, v, own.output]);
             }
         }
-        parts
+        match block.feed.as_ref().map(|feed| &feed.branch) {
+            None => {}
+            Some(NanoBranch::Dense(own)) => parts.extend(own),
+            Some(NanoBranch::Routed(own)) => {
+                parts.extend([own.reduce, own.expand].iter().chain(&own.shared));
+                banks.push(own.experts);
+            }
+        }
     }
+    parts.retain(|part| coded_type(part.code, false));
+    banks.retain(|own| own.iter().all(|bank| coded_type(bank.code, true)));
+    (parts, banks)
+}
+
+/// The matrices of `blocks` and one `beside` them, and which of them take expert jobs.
+fn matrices(blocks: &[PlannedBlock], beside: NanoPlace) -> Vec<(NanoPlace, bool)> {
+    let mut parts = vec![(beside, false)];
+    for block in blocks {
+        match &block.attention {
+            NanoAttention::Recurrent(own) => {
+                parts.extend(own.project.iter().chain([&own.output]).map(|&p| (p, false)));
+            }
+            NanoAttention::Sparse(own) => {
+                let every = own.project.iter().chain([&own.output, &own.ask, &own.gate]);
+                parts.extend(every.map(|&p| (p, false)));
+            }
+        }
+        match block.feed.as_ref().map(|feed| &feed.branch) {
+            None => {}
+            Some(NanoBranch::Dense(own)) => parts.extend(own.map(|p| (p, false))),
+            Some(NanoBranch::Routed(own)) => {
+                let [up, down] = own.shared;
+                let every = [own.router, own.reduce, own.expand, up, down];
+                parts.extend(every.map(|p| (p, false)));
+                parts.extend(own.experts.map(|p| (p, true)));
+            }
+        }
+    }
+    parts
 }

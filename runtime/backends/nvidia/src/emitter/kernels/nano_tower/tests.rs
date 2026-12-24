@@ -149,14 +149,13 @@ fn every_kernel_builds_for_every_card() {
             }
             built.push(land(target, from));
         }
-        built.push(take(target));
         for kernel in built {
             let kernel = kernel.unwrap();
             assert_eq!(kernel.descriptor.bounds.exact_block, Some([32, WARPS, 1]));
             names.insert(kernel.image.text().to_owned());
         }
         // three of the six norms without an update are one exact kernel, and one is pushed twice
-        assert_eq!(names.len(), 3 + 3 + 12 + 3 + 1);
+        assert_eq!(names.len(), 3 + 3 + 12 + 3);
     }
     assert!(tower_grid(0, 2048).is_none() && tower_grid(1, 2040).is_none());
     assert_eq!(tower_grid(3, 6144).unwrap().grid, [3, 3, 1]);
@@ -313,7 +312,7 @@ fn a_cell_is_its_four_patches_inside_each_channel() {
 }
 
 #[test]
-fn a_picture_lands_in_a_region_and_is_taken_from_it() {
+fn a_picture_lands_in_its_rows_of_a_region_alone() {
     const COLUMNS: usize = 3072;
     const ACROSS: usize = 4;
     const DOWN: usize = 6;
@@ -322,11 +321,16 @@ fn a_picture_lands_in_a_region_and_is_taken_from_it() {
     let mut noise = noise();
     let values = noise.values(ACROSS * DOWN * COLUMNS);
     let ending = noise.values(COLUMNS);
-    let table: Vec<u8> = [4_u32, 0, 3]
+    let blocks = [4_usize, 0, 3];
+    let table: Vec<u8> = blocks
         .iter()
-        .flat_map(|block| block.to_le_bytes())
+        .flat_map(|&block| (block as u32).to_le_bytes())
         .collect();
-    let short = |value: f64| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(value as f32));
+    let short = |value: f64| {
+        f64::from(tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(
+            value as f32,
+        )))
+    };
     for form in FORMS {
         let (lines, joined) = sums(form, &values, COLUMNS);
         let mut memory = Memory::default();
@@ -345,14 +349,11 @@ fn a_picture_lands_in_a_region_and_is_taken_from_it() {
         ];
         let kernel = land(Target::Sm121a, form).unwrap();
         launch(&kernel, [ROWS, COLUMNS], &args, &mut memory);
-        let out = memory.add(vec![0; ROWS * COLUMNS * 4]);
-        let args = [pool, table, out, COLUMNS as u64, FIRST as u64];
-        let kernel = take(Target::Sm121a).unwrap();
-        launch(&kernel, [ROWS, COLUMNS], &args, &mut memory);
-        let own = floats(memory.bytes(out));
-        for (row, own) in own.as_chunks::<COLUMNS>().0.iter().enumerate() {
+        let pool = halves(memory.bytes(pool));
+        for row in 0..ROWS {
+            let own = (blocks[(FIRST + row) / 16] * 16 + (FIRST + row) % 16) * COLUMNS;
             let (line, at) = (row / (ACROSS + 1), row % (ACROSS + 1));
-            for (c, &own) in own.iter().enumerate() {
+            for (c, &own) in pool[own..own + COLUMNS].iter().enumerate() {
                 let want = if at == ACROSS {
                     short(f64::from(ending[c]))
                 } else {
@@ -366,10 +367,9 @@ fn a_picture_lands_in_a_region_and_is_taken_from_it() {
             }
         }
         // the rows of the three blocks that are not the picture's keep what they held
-        let untouched = halves(memory.bytes(pool));
         let block = |row: usize| 4 * 16 * COLUMNS + row * COLUMNS;
         assert!(
-            untouched[block(0)..block(FIRST)]
+            pool[block(0)..block(FIRST)]
                 .iter()
                 .all(|value| !value.is_finite())
         );

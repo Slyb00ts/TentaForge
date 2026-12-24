@@ -2,7 +2,7 @@
 // File: nano_tower.rs
 // Description: NemoChonk Nano's vision tower between its products on NVIDIA where no product ends in what follows it: the
 //              RMS norm over the residual stream, the attention's rows, the merge of two by two patches inside a channel,
-//              the projection's GELU, and the image rows' way into a seat's region and out of it.
+//              the projection's GELU, and the image rows' way into a seat's region.
 // Example: let kernel = nano_tower::write(Target::Sm121a, TowerStep::Gelu, TowerRows::Panels, TowerRows::Panels)?;
 // =============================================================================
 
@@ -578,34 +578,6 @@ pub fn land(target: Target, from: TowerRows) -> Result<PtxKernel, EmitError> {
         let halves = sums.map(|sum| half(k, sum));
         own.row = region_line(k, pointers[3], row);
         own.store(k, pointers[2], own.row, &halves);
-    })
-}
-
-/// **Image rows out of a seat's region into the FP32 rows of a prompt's block**, exactly. Bind `pool`, `table`, `out` at
-/// the first row written, then the columns of a row and the region's first row read. The launch is [`tower_grid`]'s.
-/// # Errors
-/// Invalid PTX.
-pub fn take(target: Target) -> Result<PtxKernel, EmitError> {
-    let names: [&[&str]; 2] = [&["pool", "table", "out"], &["columns", "first"]];
-    kernel(target, "nano_tower_take", names, |k, pointers, words| {
-        let own = Lane::read(k, words[0], false);
-        let row = k.reg(RegClass::B32);
-        k.line(format!("add.u32 {row}, {}, {};", words[1], own.row));
-        let line = region_line(k, pointers[1], row);
-        let at = own.at(k, pointers[0], line, 2);
-        let values = eight(k);
-        for (half, four) in values.as_chunks::<4>().0.iter().enumerate() {
-            let halves: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B16));
-            k.line(format!(
-                "ld.global.v4.b16 {{{}}}, [{at}+{}];",
-                list(&halves),
-                32 * half
-            ));
-            for (value, half) in four.iter().zip(halves) {
-                k.line(format!("cvt.f32.f16 {value}, {half};"));
-            }
-        }
-        own.store(k, pointers[2], own.row, &values);
     })
 }
 

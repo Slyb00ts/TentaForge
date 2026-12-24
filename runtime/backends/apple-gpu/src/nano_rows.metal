@@ -12,6 +12,10 @@ constant uint nano_halves [[function_constant(0)]];
 constant bool nano_narrows = is_function_constant_defined(nano_halves) && nano_halves != 0;
 constant bool nano_plain = !nano_narrows;
 
+// Whether rows of the seat that no history holds yet run before the pass's own: a verify's, whose kept ones it takes.
+constant uint nano_waited [[function_constant(1)]];
+constant bool nano_waits = is_function_constant_defined(nano_waited) && nano_waited != 0;
+
 // x * sigmoid(x). A large negative x divides by infinity and answers -0.
 inline float nano_silu(float x) {
     return x / (1.0f + precise::exp(-x));
@@ -144,13 +148,24 @@ kernel void nano_write_sum_rows(device packed_float4 *streams [[buffer(0)]],
 // to token, so token t sees t - 1, t - 2 and t - 3 alone, and the history it
 // stores is the one t single steps leave. The first 96 groups are the 24 query
 // and 72 key heads, each normalized over its 128 channels.
+//
+// Where rows wait, `kept` holds their channels, four rows at most: they run first
+// and `mixed` begins with them, the history advances by the `stored` rows alone,
+// and the channels of the rows behind those take their place in `kept`.
+struct NanoConvolution {
+    uint tokens;
+    uint waiting;
+    uint stored;
+};
+
 kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
                                   device const float *k [[buffer(1)]],
                                   device const float *v [[buffer(2)]],
                                   device const float *weights [[buffer(3)]],
                                   device float *history [[buffer(4)]],
                                   device float *mixed [[buffer(5)]],
-                                  constant uint &tokens [[buffer(6)]],
+                                  constant NanoConvolution &args [[buffer(6)]],
+                                  device float *kept [[buffer(7), function_constant(nano_waits)]],
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_simdgroup]]) {
     const uint planes = 16896;
@@ -167,15 +182,25 @@ kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
         three[i] = history[at + 2 * planes];
         w[i] = float4(*(device const packed_float4 *)(weights + at * 4));
     }
-    for (uint t = 0; t < tokens; ++t) {
+    const uint waiting = nano_waits ? args.waiting : 0;
+    float held[4][4];
+    if (nano_waits) {
+        for (uint t = 0; t < waiting; ++t) {
+            for (uint i = 0; i < 4; ++i) held[t][i] = kept[t * planes + base + i * 32];
+        }
+    }
+    for (uint t = 0; t < waiting + args.tokens; ++t) {
+        const uint own = t - waiting;
         float z[4];
         float energy = 0.0f;
         #pragma unroll
         for (uint i = 0; i < 4; ++i) {
             const uint at = base + i * 32;
-            const float now = at < 3072 ? q[t * 3072 + at]
-                            : at < 12288 ? k[t * 9216 + at - 3072]
-                                         : v[t * 4608 + at - 12288];
+            const float now = nano_waits && t < waiting ? held[t][i]
+                            : at < 3072 ? q[own * 3072 + at]
+                            : at < 12288 ? k[own * 9216 + at - 3072]
+                                         : v[own * 4608 + at - 12288];
+            if (nano_waits && t >= args.stored) kept[(t - args.stored) * planes + at] = now;
             float sum = now * w[i].w;
             sum = fma(one[i], w[i].z, sum);
             sum = fma(two[i], w[i].y, sum);
@@ -190,13 +215,14 @@ kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
         const float scale = group < 96 ? nano_root(energy + 1e-6f) : 1.0f;
         #pragma unroll
         for (uint i = 0; i < 4; ++i) mixed[t * planes + base + i * 32] = z[i] / scale;
-    }
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        const uint at = base + i * 32;
-        history[at] = one[i];
-        history[at + planes] = two[i];
-        history[at + 2 * planes] = three[i];
+        if (t + 1 != args.stored) continue;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            const uint at = base + i * 32;
+            history[at] = one[i];
+            history[at + planes] = two[i];
+            history[at + 2 * planes] = three[i];
+        }
     }
 }
 

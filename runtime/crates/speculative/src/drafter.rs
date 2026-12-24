@@ -63,6 +63,12 @@ impl DrafterKind {
             Self::DSpine => "dspine",
         }
     }
+
+    /// **Whether each token it proposes costs it a pass**: a prediction head does, a block drafter proposes its block in one.
+    #[must_use]
+    pub const fn pays_a_pass_a_token(self) -> bool {
+        matches!(self, Self::Mtp)
+    }
 }
 
 /// **A class of target file an entry was measured on** (ADR-0070): the resident kind its matrices' encodings name,

@@ -60,6 +60,7 @@ numeric_module!(packed_lanes);
 numeric_module!(affine);
 numeric_module!(token_int8);
 numeric_module!(block_int16);
+numeric_module!(coarse_rows);
 
 pub use contract::{
     BackendId, BatchingStrategy, DeterminismDeclaration, ErrorTolerance, ExecutionFingerprint,

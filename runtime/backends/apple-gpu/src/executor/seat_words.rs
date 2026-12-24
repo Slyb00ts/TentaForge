@@ -2026,8 +2026,7 @@ impl AppleBackend {
     pub fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> AppleResult<()> {
         let model = self.admit_seat(seat, GroupFunction::LetGoDrafting)?;
         let index = slot(seat.slot)?;
-        self.engine_of_mut(model)?.let_go_drafting(index);
-        Ok(())
+        self.engine_of_mut(model)?.let_go_drafting(index)
     }
 
     /// **Ends each named seat's verify keeping a prefix of its rows** (ABI 20 group 22).

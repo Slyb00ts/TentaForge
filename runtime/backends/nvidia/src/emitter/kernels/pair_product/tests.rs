@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::super::interpreter::{Memory, run};
+use super::ends::PLANE;
 use super::*;
 
 const TILES: [PairTile; 6] = [

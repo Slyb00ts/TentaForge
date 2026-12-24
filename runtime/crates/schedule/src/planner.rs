@@ -1258,6 +1258,15 @@ pub struct BackendRules {
     /// probe that verified nothing backs off as every probe does. `None` where no row is measured: the probe waits as
     /// before.
     pub first_probe_after: Option<usize>,
+    /// **The most rows a verify of one seat holds**, its last token's and its drafts', where the engine keeps them apart from
+    /// a state it cannot take back and has room for fewer than the ABI's thirty-two: no request drafts more, whoever proposes.
+    /// `None` elsewhere.
+    pub verify_run_rows: Option<usize>,
+    /// **Whether each token of a draft costs the attached drafter a pass of its own**, as a prediction head's does, which reads
+    /// the token before it: a request then asks it for the tokens its round verifies and no more. `false` for a drafter that
+    /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
+    /// ask too.
+    pub draft_pass_a_token: bool,
     /// **Whether a lone request held plain probes again late** (`tenta_serving`'s `lone_gate::LONE_LATE_WAITS`,
     /// 2026-12-15): set only where the backend's drafter keeps a held seat's rows behind its context past its idle
     /// passes and catches them up before a draft (AMD's mixed engine for a routed-stream model,
@@ -1448,6 +1457,8 @@ impl BackendRules {
         share_outlasts_hold: true,
         draft_break_even: None,
         first_probe_after: None,
+        verify_run_rows: None,
+        draft_pass_a_token: false,
         late_probes: false,
         tail_balance: None,
     };

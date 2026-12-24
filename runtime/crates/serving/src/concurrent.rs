@@ -254,6 +254,11 @@ struct StepBusy {
     liftable: bool,
 }
 
+/// **How many committed tokens a request's first text is waited for** ([`FlowRuntime::note_first_text_waits`]): a model
+/// that reasons opens with a marker that is no text (one token, or a marker and a line's end), and its text starts right
+/// behind it. A request that gives none past them (a tool call read whole) holds no other request's drafts any longer.
+const FIRST_TEXT_TOKENS: usize = 4;
+
 impl<R: FlowRuntime> Seat<R> {
     /// Whether this seat may take a decode turn: its flow still generates, **its whole prompt is
     /// written** and it is not swapped out. A seat whose prompt is part-way through its slices is
@@ -280,6 +285,21 @@ impl<R: FlowRuntime> Seat<R> {
         self.ready()
             && self.flight.committed_tokens() == 0
             && self.flight.pending_decode().is_none()
+    }
+
+    /// Whether this seat's client still waits for its first text: its prompt is being written, or it is written, no text
+    /// was given ([`crate::transport::SplitState::has_given_text`]) and fewer than [`FIRST_TEXT_TOKENS`] tokens are
+    /// committed. A seat that waits itself, for room or after a `BUSY`, holds nobody.
+    fn awaits_first_text(&self) -> bool {
+        self.flight.is_generating()
+            && self.swapped_at.is_none()
+            && !self.waits_busy()
+            && self.room_wait.is_none()
+            && self.flight.committed_tokens() < FIRST_TEXT_TOKENS
+            && self
+                .split
+                .as_ref()
+                .is_some_and(|split| !split.has_given_text())
     }
 
     /// Whether this seat holds blocks of the pool now, or will as its prompt is written: it is in
@@ -2598,6 +2618,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // is theirs too.
         runtime.note_prompts_waiting(self.prompts_waiting());
         runtime.note_cut_prompt_waits(self.cut_prompt_waits(runtime));
+        runtime.note_first_text_waits(self.seated.iter().any(Seat::awaits_first_text));
         runtime.note_next_call(self.next_call(runtime, &round));
         runtime.gate_round(Some(&slots));
         for (seat, pending) in round {

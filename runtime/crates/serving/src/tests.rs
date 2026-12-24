@@ -3092,6 +3092,8 @@ struct ScriptedSteps {
     /// What [`crate::execute::ModelStepExecutor::seats_rewind`] answers: `true`, a dense model's
     /// answer, unless [`Self::not_rewinding`] says this fixture stands for a recurrent one.
     rewinds: bool,
+    /// What [`crate::execute::ModelStepExecutor::draft_pass_a_token`] answers.
+    pass_a_token: bool,
     /// **Row buffers the serving core handed back**, kept for the next row to be written into.
     ///
     /// One per declared seat at most, which is the bound `PreparedRows` keeps on the real path:
@@ -3574,6 +3576,7 @@ impl ScriptedSteps {
             minimum_chunk: 0,
             refuse_park: None,
             rewinds: true,
+            pass_a_token: false,
             verifies: false,
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
@@ -4134,6 +4137,12 @@ impl ScriptedSteps {
     /// Stands for a model whose seats cannot be rewound — one that declares a recurrence.
     fn not_rewinding(mut self) -> Self {
         self.rewinds = false;
+        self
+    }
+
+    /// Each token of a draft costs its drafter a pass.
+    fn paying_a_pass_a_token(mut self) -> Self {
+        self.pass_a_token = true;
         self
     }
 
@@ -4887,6 +4896,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn restart_round_clock(&mut self) {
         self.round_clock_restarts += 1;
+    }
+
+    fn draft_pass_a_token(&self) -> bool {
+        self.pass_a_token
     }
 
     fn draft_break_even(&self) -> Option<crate::concurrent::DraftBreakEven> {

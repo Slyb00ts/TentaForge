@@ -10,6 +10,7 @@ pub(crate) use tenta_execution_artifact::NEMOCHONK_EXPERTS as EXPERTS;
 
 use tenta_device::plugin::repr::{KvBlockBytesRepr, ModelShapeRepr, WorkingSetRepr};
 use tenta_pool_runtime::{Pricing, WorkingParts, price};
+use tenta_quant::coarse_rows;
 
 use crate::placement::{ApplePricing, METAL_BLOCK_POSITIONS, PoolMode, block_table_bytes};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -392,6 +393,37 @@ pub(crate) const BOOKED: [(u32, usize); 7] = [
 pub(crate) const MATRIX_BYTES: usize = RECURRENT_HEADS * 64 * 128 * 4;
 pub(crate) const HISTORY_BYTES: usize = 3 * CHANNELS * 4;
 
+/// **The rows of a drafting seat that its state may not hold yet**: the row a round begins with and three drafts. A verify
+/// leaves its rows waiting, and the pass after it runs the kept ones first, so a draft the target refuses is never taken
+/// back out of a state.
+pub(crate) const WAITING_ROWS: usize = 4;
+/// Where a recurrent block's part of the waiting rows keeps their rates, behind their projected channels, and its bytes:
+/// two planes of rates, of which a pass reads one and writes the other.
+pub(crate) const WAITING_RATES_AT: usize = WAITING_ROWS * CHANNELS * 4;
+pub(crate) const WAITING_BLOCK_BYTES: usize =
+    WAITING_RATES_AT + 2 * WAITING_ROWS * 4 * RECURRENT_HEADS * 4;
+pub(crate) const WAITING_BYTES: usize = RECURRENT_BLOCKS * WAITING_BLOCK_BYTES;
+
+/// **The rows a drafting seat holds for the model's prediction head**: its last [`LIMIT`] of them, a key and a value each, one
+/// behind another and then from the start again. The head's attention knows no positions, so a row needs none, and a seat's
+/// proposals are asked of its last rows, never of a whole window.
+pub(crate) const RING_BYTES: usize = LIMIT * RECORD;
+
+/// The passes of one draft: with the row a round begins with its tokens fill the room of a verify.
+pub(crate) const DRAFT_PASSES: usize = WAITING_ROWS - 1;
+/// The words of a readout's codes on the device: eight planes of its columns' bits, and the codes' sum.
+pub(crate) const PLANE_WORDS: usize = MODEL_WIDTH / 4 + 1;
+/// **What the prediction head keeps on the device beside its image**, a buffer each: the coarse copy of the target's output
+/// matrix, the gains of its two input norms, and of a draft that runs its readouts' planes, their candidates and the tokens
+/// chosen.
+pub(crate) const HEAD_BESIDE: [usize; 5] = [
+    coarse_rows::bytes(VOCABULARY, MODEL_WIDTH),
+    2 * MODEL_WIDTH * 4,
+    STEP_ROWS * PLANE_WORDS * 4,
+    STEP_ROWS * coarse_rows::count(VOCABULARY) * 4,
+    DRAFT_PASSES * STEP_ROWS * 8,
+];
+
 /// Bytes of a stored position in one sparse block: 256 key codes, then 256 value codes. The index's 128 lie apart.
 pub(crate) const RECORD: usize = 2 * SIDE_WIDTH;
 /// **An extent of a seat's keys, values and index**: [`LIMIT`] positions of every sparse block, block after block, the
@@ -421,6 +453,21 @@ pub(crate) const fn state_record_bytes(page: u64) -> u64 {
 /// **What an extent is charged.**
 pub(crate) const fn extent_record_bytes(page: u64) -> u64 {
     paged(EXTENT_BYTES as u64, page)
+}
+
+/// **What a drafting seat is charged** beside its state and extents, while it drafts: the rows it keeps apart and the head's.
+pub(crate) const fn drafting_record_bytes(page: u64) -> u64 {
+    paged(WAITING_BYTES as u64, page) + paged(RING_BYTES as u64, page)
+}
+
+/// **What a model that drafts is charged once**, beside the image of its prediction head.
+pub(crate) const fn head_beside_bytes(page: u64) -> u64 {
+    let (mut at, mut sum) = (0, 0);
+    while at < HEAD_BESIDE.len() {
+        sum += paged(HEAD_BESIDE[at] as u64, page);
+        at += 1;
+    }
+    sum
 }
 
 const fn paged(bytes: u64, page: u64) -> u64 {

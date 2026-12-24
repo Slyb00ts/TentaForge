@@ -13,7 +13,7 @@ use crate::device::{
 use crate::error::MetalError;
 use crate::nano_price::{
     CHANNELS, HISTORY_BYTES, LATENT_CHANNELS, MODEL_WIDTH, PROMPT_ROWS, RECURRENT_HEADS,
-    ROUTE_PICKS, STREAMS,
+    ROUTE_PICKS, STREAMS, WAITING_BLOCK_BYTES, WAITING_RATES_AT, WAITING_ROWS,
 };
 
 use super::plan::StreamsWrite;
@@ -77,11 +77,49 @@ fn bits(values: impl IntoIterator<Item = f32>) -> impl Iterator<Item = u32> {
     values.into_iter().map(f32::to_bits)
 }
 
+/// **The rows of a seat that its state does not hold**, as one pass meets them: `waiting` of them run before the pass's
+/// own, and the state takes the first `stored` of all. Those behind take their place, no more than
+/// [`WAITING_ROWS`]. Their rates lie in plane `side` of the two, and the next ones' go to the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Waits {
+    pub(super) waiting: usize,
+    pub(super) stored: usize,
+    pub(super) side: usize,
+}
+
+impl Waits {
+    /// Whether a pass of `rows` rows of its own can run so.
+    fn admit(self, kernel: &'static str, rows: usize) -> Result<(), MetalError> {
+        let left = (self.waiting + rows).checked_sub(self.stored);
+        if self.waiting <= WAITING_ROWS && left.is_some_and(|left| left <= WAITING_ROWS) {
+            return Ok(());
+        }
+        Err(MetalError::InvalidShape {
+            kernel,
+            reason: format!("{self:?} before {rows} rows"),
+        })
+    }
+
+    /// Recurrent block `at`'s channels of the waiting rows, or their rates.
+    pub(super) fn channels(
+        room: &mut MetalBuffer,
+        at: usize,
+    ) -> Result<MetalViewMut<'_>, MetalError> {
+        MetalViewMut::new(room, at * WAITING_BLOCK_BYTES, WAITING_RATES_AT)
+    }
+
+    pub(super) fn rates(room: &mut MetalBuffer, at: usize) -> Result<MetalViewMut<'_>, MetalError> {
+        let first = at * WAITING_BLOCK_BYTES + WAITING_RATES_AT;
+        MetalViewMut::new(room, first, WAITING_BLOCK_BYTES - WAITING_RATES_AT)
+    }
+}
+
 pub(super) struct NanoRows {
     read: MetalPipeline,
     write: MetalPipeline,
     write_sum: MetalPipeline,
-    convolution: MetalPipeline,
+    /// Without rows that wait, and with them.
+    convolution: [MetalPipeline; 2],
     rates: MetalPipeline,
     /// In `f32`, or in FP16.
     gate: [MetalPipeline; 2],
@@ -114,7 +152,10 @@ impl NanoRows {
             read: kernel("nano_read_rows", &[], 256)?,
             write: kernel("nano_write_rows", &[], 32)?,
             write_sum: kernel("nano_write_sum_rows", &[], 32)?,
-            convolution: kernel("nano_convolution_rows", &[], 32)?,
+            convolution: [
+                kernel("nano_convolution_rows", &[0, 0], 32)?,
+                kernel("nano_convolution_rows", &[0, 1], 32)?,
+            ],
             rates: kernel("nano_rates_rows", &[], 32)?,
             gate: [
                 kernel("nano_gate_rows", &[0], 32)?,
@@ -204,18 +245,23 @@ impl NanoRows {
         ))
     }
 
-    /// The causal convolution over a seat's `rows` of `q`, `k` and `v`, each behind the one before it; the seat's history
-    /// advances by every row.
+    /// The causal convolution over a seat's `rows` of `q`, `k` and `v`, each behind the one before it, answered from row
+    /// `at` of `mixed` on. The seat's history advances by every row, or by those `waits` names, whose waiting ones run
+    /// first and are answered in front of the others.
     pub(super) fn convolution<'a>(
         &'a self,
         rows: Range<usize>,
         [q, k, v]: [&'a MetalBuffer; 3],
         weights: MetalView<'a>,
         history: &'a mut MetalBuffer,
-        mixed: &'a mut MetalBuffer,
+        (mixed, at): (&'a mut MetalBuffer, usize),
+        waits: Option<(Waits, MetalViewMut<'a>)>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_convolution_rows";
-        admit_rows(NAME, rows.len())?;
+        let own = waits.as_ref().map(|own| own.0);
+        let (waiting, stored) = own.map_or((0, rows.len()), |own| (own.waiting, own.stored));
+        let walked = waiting + rows.len();
+        admit_rows(NAME, walked)?;
         hold(
             NAME,
             &[
@@ -223,20 +269,30 @@ impl NanoRows {
                 ("history", history.byte_len(), HISTORY_BYTES),
             ],
         )?;
+        // a pass of no row of its own names one it does not read
+        let read = rows.start..rows.end.max(rows.start + 1);
         let own =
-            |side, width: usize| rows_at(side, rows.clone(), width * 4).map(MetalBinding::ReadAt);
+            |side, width: usize| rows_at(side, read.clone(), width * 4).map(MetalBinding::ReadAt);
         let [q, k, v] = [own(q, 3072)?, own(k, 9216)?, own(v, 4608)?];
+        let args = [rows.len(), waiting, stored].map(|word| word as u32);
+        let mut bindings = vec![
+            q,
+            k,
+            v,
+            MetalBinding::ReadAt(weights),
+            MetalBinding::Write(history),
+            MetalBinding::WriteAt(rows_at_mut(mixed, at..at + walked, CHANNELS * 4)?),
+            MetalBinding::Inline(words(args)),
+        ];
+        let pipeline = &self.convolution[usize::from(waits.is_some())];
+        if let Some((own, kept)) = waits {
+            own.admit(NAME, rows.len())?;
+            hold(NAME, &[("kept", kept.byte_len(), WAITING_RATES_AT)])?;
+            bindings.push(MetalBinding::WriteAt(kept));
+        }
         Ok(MetalDispatch::checked(
-            &self.convolution,
-            vec![
-                q,
-                k,
-                v,
-                MetalBinding::ReadAt(weights),
-                MetalBinding::Write(history),
-                MetalBinding::WriteAt(rows_at_mut(mixed, rows.clone(), CHANNELS * 4)?),
-                MetalBinding::Inline(words([rows.len() as u32])),
-            ],
+            pipeline,
+            bindings,
             [CHANNELS / 128, 1, 1],
             [32, 1, 1],
         ))

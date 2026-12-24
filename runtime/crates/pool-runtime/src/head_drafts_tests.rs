@@ -1,0 +1,348 @@
+// =============================================================================
+// File: head_drafts_tests.rs
+// Description: Drafting with a prediction head over a scripted one: what the head has read of each seat is its own rows, in order
+//              and once, whatever was kept, refused, cut or drafted beside others.
+// Example: cargo test -p tenta-pool-runtime --lib head_drafts
+// =============================================================================
+
+use super::*;
+
+/// The scripted target's token at a position of a seat, and its readout there: the position itself.
+fn told(seat: usize, position: usize) -> u32 {
+    ((seat * 7 + position * 13) % 97) as u32
+}
+
+/// Seats over a scripted head, and what the head holds of each: a row's token and the position its readout is of.
+struct Script {
+    seats: Vec<HeadSeat<usize>>,
+    held: Vec<usize>,
+    ring: Vec<Vec<HeadRow<usize>>>,
+    passes: usize,
+    /// Whether a pass answers a whole draft.
+    whole: bool,
+}
+
+const DEPTH: usize = 3;
+const PASS_ROWS: usize = 32;
+
+impl Script {
+    fn new(seats: usize) -> Self {
+        Self {
+            seats: (0..seats).map(|_| HeadSeat::default()).collect(),
+            held: vec![0; seats],
+            ring: vec![Vec::new(); seats],
+            passes: 0,
+            whole: false,
+        }
+    }
+
+    /// A pass of the target over `rows` rows of `seat`'s own.
+    fn step(&mut self, seat: usize, rows: usize) {
+        for _ in 0..rows {
+            let at = self.held[seat];
+            self.seats[seat].saw(at, told(seat, at), at, Some(told(seat, at + 1)));
+            self.held[seat] += 1;
+        }
+    }
+
+    /// For every part that wants tokens the first of them, or all in a script whose pass answers a whole draft, and the position
+    /// of the last one's readout.
+    fn pass(&mut self, parts: &[HeadPart<usize>]) -> Vec<(Vec<u32>, usize)> {
+        self.passes += 1;
+        assert!(parts.iter().map(|own| own.rows.len()).sum::<usize>() <= PASS_ROWS);
+        let mut answers = Vec::new();
+        for part in parts {
+            let ring = &mut self.ring[part.seat];
+            ring.truncate(self.seats[part.seat].written());
+            assert_eq!(
+                ring.len(),
+                self.seats[part.seat].written(),
+                "no row is skipped"
+            );
+            ring.extend(part.rows.iter().cloned());
+            // right behind the seat's own rows, and wrong at every fifth position
+            let last = part
+                .rows
+                .last()
+                .and_then(|own| own.before)
+                .map_or(0, |at| at + 1);
+            let next = |at: usize| told(part.seat, at + 1) + u32::from((at + 1).is_multiple_of(5));
+            let count = if self.whole {
+                part.wants
+            } else {
+                part.wants.min(1)
+            };
+            let tokens = (last..last + count).map(next).collect::<Vec<_>>();
+            for (at, &token) in tokens.iter().enumerate().skip(1) {
+                ring.push(HeadRow {
+                    token: tokens[at - 1],
+                    before: Some(last + at - 1),
+                });
+                assert!(token < 98);
+            }
+            if count > 0 {
+                answers.push((tokens, last));
+            }
+        }
+        answers
+    }
+
+    fn draft(&mut self, seat: usize, depth: usize) -> Vec<u32> {
+        let position = self.held[seat];
+        let token = told(seat, position);
+        assert!(self.seats[seat].can_draft(position));
+        if let Some(kept) = self.seats[seat].asks(position, token, depth) {
+            return kept;
+        }
+        while let Some(rows) = self.seats[seat].owes(DEPTH, PASS_ROWS) {
+            let count = rows.len();
+            self.pass(&[HeadPart {
+                seat,
+                rows,
+                wants: 0,
+            }]);
+            self.seats[seat].has_read(count);
+        }
+        let held = self.held.iter().copied().map(Some).collect::<Vec<_>>();
+        let mut asks = vec![HeadAsk {
+            seat,
+            position,
+            token,
+            depth,
+        }];
+        asks.extend(drafted_beside(&mut self.seats, seat, &held, PASS_ROWS));
+        let (mut draft, mut parts) = HeadDraft::begin(&mut self.seats, asks).unwrap();
+        while !parts.is_empty() {
+            let answers = self.pass(&parts).into_iter();
+            if self.whole {
+                let tokens = answers.map(|own| own.0);
+                draft.told(&mut self.seats, tokens.collect());
+                break;
+            }
+            let answers = answers.map(|(tokens, last)| Some((tokens[0], last)));
+            parts = draft.next(&mut self.seats, answers.collect());
+        }
+        draft.end(&mut self.seats)
+    }
+
+    /// A verify of the seat's next token and `drafts`, of which the target keeps those that are its own.
+    fn verify(&mut self, seat: usize, drafts: &[u32]) -> usize {
+        let first = self.held[seat];
+        let rows = std::iter::once(told(seat, first)).chain(drafts.iter().copied());
+        for (row, token) in rows.enumerate() {
+            let at = first + row;
+            self.seats[seat].verified(token, at, Some(told(seat, at + 1)));
+        }
+        let own = |own: &(usize, &u32)| *own.1 == told(seat, first + 1 + own.0);
+        let kept = 1 + drafts.iter().enumerate().take_while(own).count();
+        self.seats[seat].commit(first, kept);
+        self.held[seat] += kept;
+        kept
+    }
+
+    /// What the head has read of `seat` for good, against the seat's own rows from `first` on.
+    fn is_read(&self, seat: usize, first: usize) {
+        let own = &self.seats[seat];
+        for (at, row) in self.ring[seat][..own.read].iter().enumerate() {
+            let position = first + at;
+            let before = position.checked_sub(1);
+            let token = told(seat, position);
+            assert_eq!(
+                row,
+                &HeadRow { token, before },
+                "seat {seat} row {position}"
+            );
+        }
+        assert_eq!(
+            first + own.read + own.owed.len(),
+            self.held[seat],
+            "none is lost"
+        );
+    }
+}
+
+/// The head reads every row of a seat once and in order, whatever the target keeps of its drafts.
+#[test]
+fn the_head_reads_a_seats_own_rows_once_and_in_order() {
+    let mut own = Script::new(1);
+    own.step(0, 40);
+    let mut kept = 0;
+    for round in 0..200 {
+        if round % 7 == 3 {
+            own.step(0, 1 + round % 3);
+        }
+        let drafts = own.draft(0, 1 + round % DEPTH);
+        assert_eq!(drafts.len(), 1 + round % DEPTH);
+        kept += own.verify(0, &drafts);
+        own.is_read(0, 0);
+    }
+    assert!(kept > 300, "drafts were kept: {kept}");
+}
+
+/// **A seat drafted for beside others is answered what it asks for itself**: a draft kept for it is never longer, and seats of
+/// uneven depths in the same passes answer what each answers alone.
+#[test]
+fn a_kept_draft_is_never_longer_than_its_seat_asks_for() {
+    let mut own = Script::new(8);
+    let mut alone = (0..8).map(|_| Script::new(8)).collect::<Vec<_>>();
+    for (seat, alone) in alone.iter_mut().enumerate() {
+        own.step(seat, 3 + seat);
+        alone.step(seat, 3 + seat);
+    }
+    for round in 0..60 {
+        for (seat, alone) in alone.iter_mut().enumerate() {
+            let depth = 1 + (round + seat) % DEPTH;
+            let drafts = own.draft(seat, depth);
+            assert!(
+                drafts.len() <= depth,
+                "round {round} seat {seat}: {drafts:?}"
+            );
+            let same = alone.draft(seat, depth);
+            assert_eq!(drafts, same[..drafts.len()], "round {round} seat {seat}");
+            assert_eq!(own.verify(seat, &drafts), alone.verify(seat, &drafts));
+        }
+        (0..8).for_each(|seat| own.is_read(seat, 0));
+    }
+    let most = alone.iter().map(|own| own.passes).sum::<usize>();
+    assert!(
+        own.passes * 3 < most,
+        "{} passes against {most}",
+        own.passes
+    );
+}
+
+/// **A head that answers a whole draft in one call** proposes what one that answers a token a pass does, and reads the same rows.
+#[test]
+fn a_whole_draft_is_the_draft_of_its_passes() {
+    let mut whole = Script::new(3);
+    whole.whole = true;
+    let mut each = Script::new(3);
+    for own in [&mut whole, &mut each] {
+        (0..3).for_each(|seat| own.step(seat, 4 + 9 * seat));
+    }
+    for round in 0..60 {
+        for seat in 0..3 {
+            let depth = 1 + (round + seat) % DEPTH;
+            let drafts = whole.draft(seat, depth);
+            assert_eq!(drafts, each.draft(seat, depth), "round {round} seat {seat}");
+            assert_eq!(whole.verify(seat, &drafts), each.verify(seat, &drafts));
+        }
+        (0..3).for_each(|seat| whole.is_read(seat, 0));
+    }
+    assert!(whole.passes * 2 < each.passes);
+    // a row with no number: the drafts before it stand, and the head begins the seat again
+    let ask = HeadAsk {
+        seat: 0,
+        position: whole.held[0],
+        token: told(0, whole.held[0]),
+        depth: 3,
+    };
+    let (mut draft, _) = HeadDraft::begin(&mut whole.seats, vec![ask]).unwrap();
+    draft.told(&mut whole.seats, vec![vec![7]]);
+    assert_eq!(draft.end(&mut whole.seats), [7]);
+    assert_eq!(whole.seats[0].written(), 0);
+}
+
+/// **Seats that all ask share one draft from their second round on**, however many they are: a seat already answered where it
+/// stands is not drafted for again beside the next one that asks, and does not count as one that left its draft.
+///
+/// **Mutation:** leave `answered` out: past four seats each comes to run a draft of its own.
+#[test]
+fn many_seats_share_a_draft_every_round() {
+    let mut own = Script::new(12);
+    own.whole = true;
+    for seat in 0..12 {
+        own.step(seat, 3);
+    }
+    for round in 0..8 {
+        let before = own.passes;
+        for seat in 0..12 {
+            let drafts = own.draft(seat, DEPTH);
+            assert_eq!(drafts.len(), DEPTH);
+        }
+        if round > 0 {
+            assert_eq!(own.passes - before, 1, "round {round}");
+        }
+        for seat in 0..12 {
+            own.step(seat, 1);
+        }
+    }
+}
+
+/// A seat that no longer asks is drafted for no more, and one the gate let go leaves no readouts until its next request.
+#[test]
+fn a_seat_that_stops_asking_is_left_out() {
+    let mut own = Script::new(2);
+    own.step(0, 5);
+    own.step(1, 5);
+    own.draft(1, 2);
+    own.step(1, 1);
+    for _ in 0..=QUIET_DRAFTS {
+        let drafts = own.draft(0, 2);
+        own.verify(0, &drafts);
+        own.step(1, 1);
+    }
+    let held = [Some(own.held[0]), Some(own.held[1])];
+    assert!(drafted_beside(&mut own.seats, 0, &held, PASS_ROWS).is_empty());
+    own.seats[1].let_go();
+    assert_eq!(own.seats[1].reads(false, &(9..10), 32), 0);
+    assert!(!own.seats[1].can_draft(own.held[1]));
+    own.seats[1].begin();
+    assert_eq!(own.seats[1].reads(false, &(0..4), 32), 4);
+}
+
+/// A prompt leaves the readouts of its last rows alone, whatever chunks it comes in.
+#[test]
+fn a_prompt_leaves_its_last_rows() {
+    let mut own = HeadSeat::<usize>::default();
+    own.note_prompt_end(Some(5_000));
+    assert_eq!(own.reads(true, &(0..2_048), 2_048), 0);
+    assert_eq!(
+        own.reads(true, &(4_096..4_800), 2_048),
+        4_800 - (5_000 - READ_ROWS)
+    );
+    assert_eq!(own.reads(true, &(4_800..5_000), 2_048), 200);
+    assert_eq!(own.reads(true, &(4_800..5_000), 64), 64);
+}
+
+/// Behind a row whose readout is not known the head reads on from the next, and an image's rows are not the head's.
+#[test]
+fn a_gap_and_an_image_are_not_read() {
+    let mut own = HeadSeat::<usize>::default();
+    own.saw(10, 1, 10, None);
+    assert!(own.owed.is_empty() && own.can_draft(11));
+    own.saw(11, 2, 11, None);
+    own.saw_image(12, 12);
+    own.saw_image(13, 13);
+    own.saw(14, 5, 14, None);
+    let owed = own.owes(0, 8).unwrap();
+    let row = |token, before| HeadRow {
+        token,
+        before: Some(before),
+    };
+    assert_eq!(owed, [row(2, 10), row(5, 13)]);
+}
+
+/// A draft whose pass failed leaves nothing of any of its seats, those that had their draft already among them.
+#[test]
+fn a_failed_draft_leaves_nothing_read() {
+    let mut own = Script::new(2);
+    own.step(0, 5);
+    own.step(1, 5);
+    let ask = |seat, depth| HeadAsk {
+        seat,
+        position: 5,
+        token: told(seat, 5),
+        depth,
+    };
+    let asks = vec![ask(0, 3), ask(1, 1)];
+    let (mut draft, parts) = HeadDraft::begin(&mut own.seats, asks).unwrap();
+    let answers = own.pass(&parts).into_iter();
+    let answers = answers.map(|(tokens, last)| Some((tokens[0], last)));
+    let parts = draft.next(&mut own.seats, answers.collect());
+    assert_eq!(parts.iter().map(|own| own.seat).collect::<Vec<_>>(), [0]);
+    draft.failed(&mut own.seats);
+    for seat in &own.seats {
+        assert_eq!((seat.written(), seat.can_draft(5)), (0, false));
+    }
+}
