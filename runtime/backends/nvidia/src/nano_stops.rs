@@ -7,6 +7,7 @@
 use super::super::residual::AsideRows;
 use super::{NanoSession, NanoTurn, RowToken, SeatRows, invalid, rows_of};
 use crate::driver::Event;
+use crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
 use crate::engine::EngineError;
 use crate::nano_attention::PICKS;
 use std::ops::Range;
@@ -16,12 +17,19 @@ use tenta_execution_artifact::nemochonk_branches;
 /// The kinds of layers, by their mixer and their feed-forward branch.
 const KINDS: usize = 6;
 
-/// What a pass costs beside its rows, in rows.
+/// What a pass costs beside its rows, in rows, against one of up to twice as many.
 const PASS_ROWS: usize = 256;
 
-/// What a layer of each kind took the card when it was last timed, each as if its pass had one row and no cost of its own.
+/// The sizes of a pass that have times of their own: from a power of two of rows to the next one.
+const SIZES: usize = MOST_TOKENS.ilog2() as usize + 1;
+
+/// The rows of the pass in which a layer was last timed, and what the layer took the card.
+type Timed = Option<(usize, Duration)>;
+
+/// The last time of each kind of layer in a pass of each size. A pass of a few rows runs other kernels than one of many, so
+/// the time of one does not foretell the other's.
 #[derive(Clone, Copy, Default)]
-struct Pace([Option<Duration>; KINDS]);
+struct Pace([[Timed; SIZES]; KINDS]);
 
 fn kind(layer: usize) -> usize {
     nemochonk_branches(layer).map_or(0, |(sparse, branch)| {
@@ -30,28 +38,44 @@ fn kind(layer: usize) -> usize {
 }
 
 impl Pace {
-    fn work(rows: usize) -> u32 {
-        u32::try_from(PASS_ROWS + rows).unwrap_or(u32::MAX)
+    fn size(rows: usize) -> usize {
+        (rows.max(1).ilog2() as usize).min(SIZES - 1)
     }
 
     fn timed(&mut self, layer: usize, rows: usize, spent: Duration) {
-        self.0[kind(layer)] = Some(spent / Self::work(rows));
+        self.0[kind(layer)][Self::size(rows)] = Some((rows, spent));
+    }
+
+    /// What a layer of the kind takes in a pass of `rows`, from its last time in one of that size. Without one it is no more
+    /// than the time of the next larger size, or than that of the next smaller one for as many times the rows.
+    fn of(&self, kind: usize, rows: usize) -> Option<Duration> {
+        let (smaller, others) = self.0[kind].split_at(Self::size(rows));
+        let share = |own: usize, all: usize| own as f64 / all.max(1) as f64;
+        if let Some((timed, spent)) = others[0] {
+            return Some(spent.mul_f64(share(PASS_ROWS + rows, PASS_ROWS + timed)));
+        }
+        let larger = others.iter().flatten().next().map(|(_, spent)| *spent);
+        larger.or_else(|| {
+            let (timed, spent) = smaller.iter().flatten().next_back()?;
+            Some(spent.mul_f64(share(rows, *timed)))
+        })
     }
 
     /// How many of `layers` a pass of `rows` ends within `left`. A kind that was never timed runs alone, so that it is, and
     /// only where the dearest one would end. Before any was timed nothing is known to end.
     fn layers(&self, left: Duration, rows: usize, layers: Range<usize>) -> usize {
-        let Some(dearest) = self.0.iter().flatten().max().copied() else {
+        let times: [_; KINDS] = std::array::from_fn(|kind| self.of(kind, rows));
+        let Some(dearest) = times.iter().flatten().max().copied() else {
             return 0;
         };
-        let mut times = layers.map(|layer| self.0[kind(layer)]).peekable();
+        let mut times = layers.map(|layer| times[kind(layer)]).peekable();
         if times.next_if(Option::is_none).is_some() {
-            return usize::from(dearest * Self::work(rows) <= left);
+            return usize::from(dearest <= left);
         }
         let ends = times
             .map_while(|time| time)
             .scan(Duration::ZERO, |sum, time| {
-                *sum += time * Self::work(rows);
+                *sum += time;
                 Some(*sum)
             });
         ends.take_while(|end| *end <= left).count()
@@ -254,8 +278,23 @@ mod tests {
         assert_eq!(pace.layers(ms(75), 1024, 10..14), 4);
         assert_eq!(pace.layers(ms(9), 1024, 0..40), 0);
         assert_eq!(pace.layers(ms(24), 1024, 40..40), 0);
-        // 64 rows of a pass that costs 256 of its own take a quarter of the time of 1,024.
-        assert_eq!(pace.layers(ms(24), 64, 0..40), 9);
+        // A pass of a size that was never timed takes at most the time of a larger one, and at most twice that of half as
+        // many rows.
+        assert_eq!(pace.layers(ms(24), 64, 0..40), 2);
+        assert_eq!(pace.layers(ms(39), 2048, 0..40), 1);
+        // A prompt's tail of five rows between two full passes does not shorten the forecast of the second one, and a full
+        // pass does not lengthen the tail's.
+        let full = |pace: &Pace| pace.layers(ms(100), 2048, 0..40);
+        (0..40).for_each(|layer| pace.timed(layer, 2048, ms(16)));
+        assert_eq!(full(&pace), 6);
+        (0..40).for_each(|layer| pace.timed(layer, 5, Duration::from_micros(500)));
+        assert_eq!(full(&pace), 6);
+        assert_eq!(pace.layers(ms(24), 1024, 0..40), 2);
+        assert_eq!(pace.layers(ms(24), 5, 0..40), 40);
+        // Behind a tail alone, no full layer is known to end.
+        let mut tail = Pace::default();
+        (0..40).for_each(|layer| tail.timed(layer, 5, Duration::from_micros(500)));
+        assert_eq!(full(&tail), 0);
         // Every kind has its own time.
         let other = kinds.iter().position(|&k| k != kinds[0]).unwrap();
         pace.timed(other, 1024, ms(30));
