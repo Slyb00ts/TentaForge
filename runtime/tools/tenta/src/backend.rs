@@ -3988,10 +3988,7 @@ pub(crate) fn nano_prompt(
 ///
 /// The Apple GPU takes the matrices stored in `Q8_0` over the codes, and the expert banks in MXFP4 and the IQ types too; the
 /// K types and IQ4_XS it answers exact, matrix by matrix, because their exact products are the faster ones there.
-///
-/// NVIDIA has the kernels and no row: a round of several rows over the codes left rows without a number (2026-12-24), so
-/// its row waits for the cause and a test that holds the fix.
-pub(crate) const NANO_DECODE_ROWS: &[&str] = &["amd", "apple-gpu"];
+pub(crate) const NANO_DECODE_ROWS: &[&str] = &["amd", "apple-gpu", "nvidia"];
 
 /// The decode a load of NemoChonk Nano alone takes on `backend`, named by its CLI name, where one of `rows`
 /// ([`NANO_DECODE_ROWS`]) names it.

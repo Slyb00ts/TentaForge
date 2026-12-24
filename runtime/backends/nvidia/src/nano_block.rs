@@ -495,7 +495,7 @@ impl Block {
         matrices: &[Product],
         (tokens, own): (usize, Range<usize>),
     ) -> Result<(), EngineError> {
-        let input = Input::Rows(ROW_AT + own.start * ROW_BYTES);
+        let input = Input::Some(ROW_AT + own.start * ROW_BYTES, tokens);
         let at = tokens * ROW_BYTES + own.start * 4 * INDEX_QUERIES as usize;
         Planes::resolve(matrices, arena, self, input, at, own.len())?.submit()
     }
@@ -555,6 +555,9 @@ fn routed_places(tokens: usize) -> [usize; 5] {
 enum Input {
     /// FP32 rows, coded first where a matrix of the group reads codes.
     Rows(usize),
+    /// The same for some of the rows of a pass of so many. Their codes lie behind the whole pass, whose other rows have planes
+    /// that are still to be read.
+    Some(usize, usize),
     /// FP32 rows whose codes the group before left behind.
     Coded(usize),
     /// The codes of an activation.
@@ -605,6 +608,7 @@ impl<'a> Planes<'a> {
         let tile = wide(form, tokens);
         let (rows, codes, coding) = match input {
             Input::Rows(at) => (Some(at), Block::coded_at(tokens), block.coding.as_ref()),
+            Input::Some(at, pass) => (Some(at), Block::coded_at(pass), block.coding.as_ref()),
             Input::Coded(at) => (Some(at), Block::coded_at(tokens), None),
             Input::Activated(at) => (None, at, None),
         };

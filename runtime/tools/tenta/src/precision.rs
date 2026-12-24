@@ -5902,7 +5902,7 @@ mod tests {
         for (backend, landed) in [
             ("amd", true),
             ("apple-gpu", true),
-            ("nvidia", false),
+            ("nvidia", true),
             ("cpu", false),
         ] {
             let own = nano_decode(NANO_DECODE_ROWS, backend, &[nano]);

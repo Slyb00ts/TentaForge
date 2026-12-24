@@ -190,13 +190,51 @@ mod tests {
             .collect()
     }
 
-    /// The model on card 0 behind the host's own reading of its `file`, or nothing where the file or the memory for it is
-    /// not here. Each of its seats has its blocks for every position.
-    fn session(file: &str, seats: usize, positions: usize, coded_turns: bool) -> Option<NanoSpan> {
+    /// How much of the model a test opens, and on which cards.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Opens {
+        /// All of it on card 0.
+        Whole,
+        /// All of it, over every card of the machine where card 0 does not hold it.
+        Spanned,
+        /// The first layers on card 0. They have no head, so their rows end as streams.
+        Layers(usize),
+    }
+
+    /// The model behind the host's own reading of its `file`, or nothing where the file or the memory for it is not here.
+    /// Each of its seats has its blocks for every position.
+    fn session(
+        file: &str,
+        opens: Opens,
+        [seats, positions]: [usize; 2],
+        coded_turns: bool,
+    ) -> Option<NanoSpan> {
         let path = format!("whole/NemoChonk-Nano-95B-A7B-Preview-{file}.gguf");
         let path = std::path::PathBuf::from(tenta_test_models::path(&path));
-        let card = Driver::load().unwrap().open(0).unwrap();
-        let (free, least) = (card.free_memory().unwrap() >> 30, 60);
+        let driver = Driver::load().unwrap();
+        let present = driver.device_count().unwrap();
+        let cards: Vec<_> = (0..present).map(|n| driver.open(n).unwrap()).collect();
+        let limits: Vec<_> = cards.iter().map(|c| c.free_memory().unwrap()).collect();
+        let (whole, layers) = (60, MODEL.layers);
+        let least = if matches!(opens, Opens::Layers(_)) {
+            20
+        } else {
+            whole
+        };
+        let stages = match opens {
+            Opens::Spanned if limits[0] >> 30 < whole => cards.len(),
+            _ => 1,
+        };
+        let ends = match opens {
+            Opens::Layers(layers) => Some(vec![layers]),
+            _ => (stages > 1).then(|| {
+                (1..=stages)
+                    .map(|n| (n * layers).div_ceil(stages))
+                    .collect()
+            }),
+        };
+        let (cards, limits) = (&cards[..stages], &limits[..stages]);
+        let free = limits.iter().sum::<u64>() >> 30;
         if !path.exists() {
             skipped!(
                 "nothing was compared, the model file {} is not on this machine",
@@ -206,7 +244,7 @@ mod tests {
         }
         if free < least {
             skipped!(
-                "nothing was compared, card 0 has {free} GiB free and the whole model takes {least}"
+                "nothing was compared, {stages} cards have {free} GiB free and the test takes {least}"
             );
             return None;
         }
@@ -242,13 +280,12 @@ mod tests {
             },
             coded_prompt: true,
             coded_turns,
-            ends: None,
+            ends,
         };
-        let (address, limits) = (produced.content_address(), [60 << 30]);
+        let address = produced.content_address();
         let metadata = produced.metadata();
-        let cards = [card];
         let upload =
-            NanoTargetUpload::open(&context, address, metadata, &cards, &limits, 8 << 30, plan);
+            NanoTargetUpload::open(&context, address, metadata, cards, limits, 8 << 30, plan);
         let mut upload = upload.unwrap();
         let sent = produced.upload::<ServingRefusal>(model, |c| {
             if c.component != COMPONENT_METADATA {
@@ -349,7 +386,7 @@ mod tests {
     fn a_pass_has_the_scores_of_its_rows_one_by_one() {
         const SEATS: usize = 32;
         const STEPS: usize = 8;
-        let Some(mut session) = session(MXFP4, SEATS, 4096, true) else {
+        let Some(mut session) = session(MXFP4, Opens::Whole, [SEATS, 4096], true) else {
             return;
         };
         // Every fourth prompt of the second round is longer than the positions before the index selects.
@@ -428,7 +465,7 @@ mod tests {
         const SEATS: usize = 32;
         const STEPS: usize = 5;
         const WINDOW: usize = 4096;
-        let Some(mut span) = session(file, SEATS, WINDOW, coded) else {
+        let Some(mut span) = session(file, Opens::Spanned, [SEATS, WINDOW], coded) else {
             return;
         };
         let count = |seat: usize| match seat % 4 {
@@ -464,7 +501,12 @@ mod tests {
             let picks = span.step(&rows).unwrap();
             let of = |(row, pick): (usize, &[u32; 4])| {
                 let scores = span.scores(row).unwrap();
-                assert!(scores.iter().all(|score| !score.is_nan()));
+                let (seat, position) = (rows[row].seat, rows[row].position);
+                assert!(
+                    scores.iter().all(|score| !score.is_nan()),
+                    "{file}: seat {seat} at {position}, row {row} of {}, has no number",
+                    rows.len()
+                );
                 let mut hash = DefaultHasher::new();
                 scores
                     .iter()
@@ -533,6 +575,122 @@ mod tests {
         }
     }
 
+    /// A round mixes seats on both sides of the position from which the index selects, and what its products write for the
+    /// rows that select leaves the other rows alone. The rows that select are few or most of the round, its first ones, its
+    /// last ones or apart, and one seat crosses that position between two rounds. Eight layers have both kinds of attention.
+    #[test]
+    #[ignore = "opens card 0 and loads eight layers of UD-Q3_K_XL (10 GB)"]
+    fn rounds_of_short_and_long_seats_keep_the_bits_of_their_rows() {
+        use crate::nano_arena::{SpanRow, SpanToken};
+        const SEATS: usize = 32;
+        const STEPS: usize = 4;
+        const WINDOW: usize = 4096;
+        const STREAMS: usize = 3 * 4 * 3072;
+        // The longer rows of a round and all of them.
+        const ROUNDS: [[usize; 2]; 9] = [
+            [1, 8],
+            [3, 8],
+            [7, 8],
+            [1, 7],
+            [1, 13],
+            [2, 16],
+            [5, 31],
+            [1, 32],
+            [20, 32],
+        ];
+        for coded in [true, false] {
+            let opened = session("UD-Q3_K_XL", Opens::Layers(8), [SEATS, WINDOW], coded);
+            let Some(mut span) = opened else {
+                return;
+            };
+            // The first short seat crosses the position in its rounds.
+            let count = |seat: usize, long: bool| match (long, seat) {
+                (true, _) => 2049 + 13 * seat,
+                (false, 0) => 2046,
+                (false, _) => 39 + 17 * seat,
+            };
+            let start = |span: &mut NanoSpan, seats: &[(usize, bool)]| {
+                for &(seat, _) in seats {
+                    span.reset(seat).unwrap();
+                }
+                let counts = seats.iter().map(|&(seat, long)| count(seat, long));
+                let tokens: Vec<_> = seats.iter().zip(counts).collect();
+                let tokens: Vec<_> = tokens.iter().map(|((s, _), n)| prompt(*s, *n)).collect();
+                let chunks = seats.iter().zip(&tokens);
+                let chunks: Vec<_> = chunks
+                    .map(|(&(seat, _), tokens)| SeatRows { seat, tokens })
+                    .collect();
+                assert!(!span.prompt(&chunks, &[], None).unwrap());
+            };
+            // The streams that each row of a round leaves.
+            let round = |span: &mut NanoSpan, seats: &[(usize, bool)]| -> Vec<Vec<u8>> {
+                let row = |&(seat, _): &(usize, bool)| {
+                    let position = span.position(seat);
+                    SpanRow {
+                        seat,
+                        position,
+                        token: SpanToken::Id(
+                            (1000 + (position + 977 * seat) * 7919 % 90_000) as u32,
+                        ),
+                    }
+                };
+                let rows: Vec<_> = seats.iter().map(row).collect();
+                span.step(&rows).unwrap();
+                let count = rows.len();
+                let streams = span.ask(move |session| {
+                    let streams = session.streams(NanoSession::decode_pass(count))?;
+                    let mut bytes = vec![0; count * STREAMS];
+                    streams.view(0, count * STREAMS)?.read(&mut bytes)?;
+                    Ok(bytes)
+                });
+                let streams = streams.unwrap().remove(0);
+                let streams = streams.as_chunks::<STREAMS>().0.iter();
+                streams.map(|row| row.to_vec()).collect()
+            };
+            let alone = [false, true].map(|long| {
+                let steps = |seat: usize| {
+                    start(&mut span, &[(seat, long)]);
+                    let steps: Vec<_> = (0..STEPS)
+                        .map(|_| round(&mut span, &[(seat, long)]).remove(0))
+                        .collect();
+                    let finite = |b: &[u8; 4]| f32::from_le_bytes(*b).is_finite();
+                    let mut values = steps.iter().flat_map(|step| step.as_chunks::<4>().0);
+                    assert!(values.all(finite), "seat {seat} alone, long {long}");
+                    steps
+                };
+                (0..SEATS).map(steps).collect::<Vec<_>>()
+            });
+            let mut wrong = Vec::new();
+            for [long, rows] in ROUNDS {
+                let first = |row: usize| row < long;
+                let last = |row: usize| row >= rows - long;
+                let apart = |row: usize| (row + 1) * long / rows > row * long / rows;
+                let places: [(&str, &dyn Fn(usize) -> bool); 3] =
+                    [("first", &first), ("last", &last), ("apart", &apart)];
+                for (place, is_long) in places {
+                    let seats: Vec<_> = (0..rows).map(|row| (row, is_long(row))).collect();
+                    start(&mut span, &seats);
+                    let steps: Vec<_> = (0..STEPS).map(|_| round(&mut span, &seats)).collect();
+                    for (step, found) in steps.iter().enumerate() {
+                        let other = |&(row, long): &(usize, bool)| {
+                            found[row] != alone[usize::from(long)][row][step]
+                        };
+                        let other: Vec<_> = seats.iter().filter(|row| other(row)).collect();
+                        if !other.is_empty() {
+                            wrong.push(format!(
+                                "{long} long rows of {rows}, {place}, step {step}: {other:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "coded {coded}: rows with other bits than alone (row, long): {wrong:#?}"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn rounds_keep_the_bits_of_their_rows_in_mxfp4() {
@@ -577,7 +735,7 @@ mod tests {
         use std::time::{Duration, Instant};
         const SHORT: usize = 32;
         const DECODING: [usize; 2] = [SHORT, SHORT + 1];
-        let Some(mut span) = session(MXFP4, SHORT + 2, 4096, true) else {
+        let Some(mut span) = session(MXFP4, Opens::Whole, [SHORT + 2, 4096], true) else {
             return;
         };
         let hash = |span: &NanoSpan, row: usize| {
@@ -739,7 +897,7 @@ mod tests {
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn a_recorded_step_has_the_scores_of_its_launches_one_by_one() {
         const STEPS: usize = 12;
-        let Some(mut session) = session(MXFP4, 1, 4096, true) else {
+        let Some(mut session) = session(MXFP4, Opens::Whole, [1, 4096], true) else {
             return;
         };
         let run = |count: usize, session: &mut NanoSpan| {

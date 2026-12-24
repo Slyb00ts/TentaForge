@@ -13,9 +13,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Instant;
     use tenta_backend_nvidia::driver::Driver;
     use tenta_backend_nvidia::engine::EngineError;
-    use tenta_backend_nvidia::vision::{
-        NvidiaVisionEngine, NvidiaVisionShape, VisionMatrix, VisionTensors,
-    };
+    use tenta_backend_nvidia::vision::{NvidiaVisionShape, VisionMatrix, VisionTensors};
+    use tenta_backend_nvidia::vision_region::NvidiaVisionEngine;
     use tenta_vision_tower::{StoredMatrix, TowerParts, VisionTower};
 
     struct Source<'a>(&'a TowerParts);
@@ -194,7 +193,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|i| ((i * 2_654_435_761) % 2001) as f32 / 1000.0 - 1.0)
             .collect(),
     };
-    let rows = engine.encode_window(0, gw, gh, &patches)?;
+    // A window without a budget runs whole.
+    let rows = engine
+        .encode_window(0, [gw, gh], &patches, None)?
+        .ok_or("the window stopped")?;
     let width = shape.output_width;
     let mine: Vec<f32> = engine.read_rows(0)?.into_iter().map(half).collect();
     assert_eq!(mine.len(), rows * width);
@@ -239,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.drop_region(0)?;
         engine.set_table(0, &table)?;
         let started = Instant::now();
-        engine.encode_window(0, gw, gh, &patches)?;
+        engine.encode_window(0, [gw, gh], &patches, None)?;
         times.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
