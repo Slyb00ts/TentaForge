@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::super::{Int8Weights, int8_place};
+use tenta_quant::block_int16::{Int16Block, int16_halves, quantize_block_int16};
 use tenta_quant::{NumericRegistry, fp16_to_f32, packed_lanes};
 
 /// Neighbouring columns under one scale, thirty-two of them or sixteen: their integer codes, the scale, and the minimum
@@ -227,5 +228,75 @@ pub(super) fn answer(row: &[Group], token: &[([i32; 32], f32)]) -> f32 {
             return sum;
         }
         (all as f32 * d).mul_add(-least, sum)
+    })
+}
+
+/// The blocks of a stored row as the shared definition of sixteen-bit codes reads them. A `Q6_K` code is four times the
+/// file's under a quarter of its factor.
+pub(super) fn int16_blocks(weights: Int8Weights, row: &[u8], grid: &[u8]) -> Vec<Int16Block> {
+    let groups = groups(weights, row, grid);
+    let size = weights.unit()[1] as usize;
+    let least = matches!(weights, Int8Weights::Q5K | Int8Weights::Q4K);
+    let block = |(b, groups): (usize, &[Group])| {
+        let unit = &row[b / 8 * size..];
+        let level = |g: usize| (unit[g + b % 8] >> 4 << 1 | 1, unit[g + b % 8] << 1 & 31 | 1);
+        // the integer scales of the halves and what both are multiples of
+        let (own, scale) = match weights {
+            Int8Weights::Q6K => {
+                let own = [0, 1].map(|half| unit[192 + b % 8 * 2 + half].cast_signed());
+                (own, half(unit, 208) / 4.)
+            }
+            Int8Weights::Iq2S | Int8Weights::Iq2Xs => {
+                let at = if weights == Int8Weights::Iq2S { 74 } else { 66 };
+                let (last, first) = level(at);
+                ([first, last].map(u8::cast_signed), half(unit, 0) / 8.)
+            }
+            _ => ([1; 2], groups[0].1),
+        };
+        let codes: Vec<_> = groups.iter().flat_map(|group| &group.0).collect();
+        Int16Block {
+            codes: std::array::from_fn(|i| i8::try_from(*codes[i]).unwrap()),
+            groups: own,
+            scale,
+            minimum: least.then_some(groups[0].2),
+        }
+    };
+    let wide = 32 / groups[0].0.len();
+    groups.chunks_exact(wide).enumerate().map(block).collect()
+}
+
+/// A row's blocks of sixteen-bit codes, each with its scale.
+pub(super) fn int16_codes(row: &[f32]) -> Vec<([i16; 32], f32)> {
+    row.as_chunks::<32>()
+        .0
+        .iter()
+        .map(quantize_block_int16)
+        .collect()
+}
+
+/// FP32 rows of `columns` as pairs of rows of codes, the low halves' first. The scales of the high ones, which no program
+/// may read, are no number.
+pub(super) fn int16_coded(rows: &[f32], columns: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for row in rows.chunks_exact(columns) {
+        let blocks = int16_codes(row);
+        for half in [1, 0] {
+            let at = bytes.len();
+            bytes.resize(at + columns, 0);
+            for (i, code) in blocks.iter().flat_map(|block| block.0).enumerate() {
+                bytes[at + int8_place(i)] = int16_halves(code)[half].cast_unsigned();
+            }
+            let scale = |own: f32| if half == 1 { own } else { f32::NAN };
+            bytes.extend(blocks.iter().flat_map(|block| scale(block.1).to_le_bytes()));
+        }
+    }
+    bytes
+}
+
+/// A row's answer over a token of sixteen-bit codes.
+pub(super) fn int16_answer(row: &[Int16Block], token: &[([i16; 32], f32)]) -> f32 {
+    let steps = row.iter().zip(token);
+    steps.fold(0., |sum, (block, (codes, scale))| {
+        block.step(codes, *scale, sum)
     })
 }

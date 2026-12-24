@@ -9,14 +9,19 @@ use super::*;
 #[test]
 fn the_program_builds_and_joins_its_lanes() {
     for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-        let kernel = nano_route(target, Jobs::Own).unwrap();
-        let bounds = kernel.descriptor.bounds;
-        assert_eq!(bounds.max_local_bytes, 0);
-        assert_eq!(bounds.static_shared_bytes, 2768);
-        assert_eq!(kernel.image.text().matches("bar.sync 0;").count(), 2);
-        assert_eq!(kernel.image.text().matches("bar.red.and.pred").count(), 1);
-        // Eight loads of a warp's own keys, then forty of the best ten of every warp.
-        assert_eq!(kernel.image.text().matches("ld.shared.v4.u32").count(), 48);
+        for codes in [None, Some(Int8Codes::Sixteen)] {
+            for jobs in [Jobs::Own, Jobs::Shared] {
+                let kernel = nano_route(target, jobs, codes).unwrap();
+                let bounds = kernel.descriptor.bounds;
+                assert_eq!(bounds.max_local_bytes, 0);
+                assert_eq!(bounds.static_shared_bytes, 2768);
+                let text = kernel.image.text();
+                assert_eq!(text.matches("bar.sync 0;").count(), 2);
+                assert_eq!(text.matches("bar.red.and.pred").count(), 1);
+                // Eight loads of a warp's own keys, then forty of the best ten of every warp.
+                assert_eq!(text.matches("ld.shared.v4.u32").count(), 48);
+            }
+        }
     }
     assert_eq!(
         [ROUTE_PACKET, ROUTE_SCORES, ROUTE_GATES, ROUTE_BIAS],
@@ -74,6 +79,7 @@ fn the_launches_are_those_of_any_choice() {
 mod card {
     use super::*;
     use crate::driver::{Arg, Driver, ModuleMap};
+    use crate::emitter::kernels::nemochonk::int8::{int8_rows, int8_rows_grid};
     use tenta_schedule::nemochonk::expert_route;
 
     const ROWS: usize = 400;
@@ -194,10 +200,17 @@ mod card {
         let card = Driver::load().unwrap().open(0).unwrap();
         let target = crate::engine::target_of(&card).unwrap();
         let modules = ModuleMap::new();
-        let kernel = nano_route(target, Jobs::Own).unwrap();
-        let route = modules
-            .load(&card, &kernel.descriptor, &kernel.image)
-            .unwrap();
+        let load = |kernel: Result<PtxKernel, EmitError>| {
+            let kernel = kernel.unwrap();
+            let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
+            loaded.unwrap()
+        };
+        let sixteen = Int8Codes::Sixteen;
+        let route = load(nano_route(target, Jobs::Own, None));
+        // over codes, with tiles of its own and with none, and the program that is held to the shared definition of a code
+        let coded =
+            [Jobs::Own, Jobs::Shared].map(|jobs| load(nano_route(target, jobs, Some(sixteen))));
+        let coder = load(int8_rows(target, sixteen));
         let bias = card.alloc(ROUTE_BIAS).unwrap();
         let (up, down) = (1_671_168_u64, 1_720_320_u64);
         let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
@@ -222,6 +235,57 @@ mod card {
             let mut found = [vec![0; packet.len()], vec![0; gates.len()]];
             packet.read(&mut found[0]).unwrap();
             gates.read(&mut found[1]).unwrap();
+            let wide = n * shared::SHARED_PACKET;
+            let row = sixteen.row_bytes(768);
+            let mut rows = vec![0; n * row];
+            let [codes, raised] = [rows.len(), 4 * n].map(|n| card.alloc(n).unwrap());
+            let plane = scores.view(n * 2048, n * 3072).unwrap();
+            let args_of_rows = [
+                Arg::View(&plane),
+                Arg::Ptr(&codes),
+                Arg::Ptr(&raised),
+                Arg::U32(768),
+            ];
+            let grid = int8_rows_grid([768, n as u32]).unwrap();
+            codes.fill(0x7f).unwrap();
+            coder.launch(&grid, &args_of_rows, None).unwrap();
+            codes.read(&mut rows).unwrap();
+            let words = |bytes: &[u8]| -> Vec<u32> {
+                let words = bytes.as_chunks::<4>().0.iter();
+                words.map(|word| u32::from_le_bytes(*word)).collect()
+            };
+            for (route, own) in coded.iter().zip([true, false]) {
+                let packet = card.alloc(wide).unwrap();
+                packet.fill(0x7f).unwrap();
+                let mut args = args;
+                args[2] = Arg::Ptr(&packet);
+                route.launch(&route_grid(n as u32), &args, None).unwrap();
+                let [mut tiles, mut heads] = [vec![0; wide], vec![0; gates.len()]];
+                packet.read(&mut tiles).unwrap();
+                gates.read(&mut heads).unwrap();
+                let at = n * 320;
+                assert!(tiles[at..][..rows.len()] == rows, "coded rows");
+                let below = shared::shared_down(n);
+                assert!(tiles[at + rows.len()..below].iter().all(|&b| b == 0x7f));
+                let [plain, mine] = [&found[1], &heads].map(|heads| words(heads));
+                let picks = found[0][..n * 160].as_chunks::<16>().0.iter();
+                let picks = picks.map(|d| u64::from_le_bytes(*d.first_chunk().unwrap()) / up);
+                for (job, expert) in picks.enumerate() {
+                    let place = 20 * (job / 10) + 10 + job % 10;
+                    let named = if own { plain[place] } else { expert as u32 };
+                    assert_eq!(mine[place], named, "place of pick {job}");
+                    assert_eq!(mine[place - 10], plain[place - 10], "weight of pick {job}");
+                    let tile = |at: usize| words(&tiles[at + 32 * job..][..32]);
+                    let (job, one) = (job as u32, own.then_some(1));
+                    let latent = at as u32 + job / 10 * row as u32;
+                    let line = at as u32 + job * sixteen.row_bytes(4096) as u32;
+                    for (at, bank, row) in [(0, up, latent), (below, down, line)] {
+                        let bank = (expert * bank) as u32;
+                        let stated = one.map(|one| vec![bank, one, job, 0, row, row, row, row]);
+                        assert_eq!(tile(at), stated.unwrap_or(vec![0x7f7f_7f7f; 8]));
+                    }
+                }
+            }
             found
         };
         for index in 0..ROWS {

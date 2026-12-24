@@ -192,7 +192,7 @@ mod tests {
 
     /// The model on card 0 behind the host's own reading of its `file`, or nothing where the file or the memory for it is
     /// not here. Each of its seats has its blocks for every position.
-    fn session(file: &str, seats: usize, positions: usize) -> Option<NanoSpan> {
+    fn session(file: &str, seats: usize, positions: usize, coded_turns: bool) -> Option<NanoSpan> {
         let path = format!("whole/NemoChonk-Nano-95B-A7B-Preview-{file}.gguf");
         let path = std::path::PathBuf::from(tenta_test_models::path(&path));
         let card = Driver::load().unwrap().open(0).unwrap();
@@ -241,6 +241,7 @@ mod tests {
                 grows: false,
             },
             coded_prompt: true,
+            coded_turns,
             ends: None,
         };
         let (address, limits) = (produced.content_address(), [60 << 30]);
@@ -348,7 +349,7 @@ mod tests {
     fn a_pass_has_the_scores_of_its_rows_one_by_one() {
         const SEATS: usize = 32;
         const STEPS: usize = 8;
-        let Some(mut session) = session(MXFP4, SEATS, 4096) else {
+        let Some(mut session) = session(MXFP4, SEATS, 4096, true) else {
             return;
         };
         // Every fourth prompt of the second round is longer than the positions before the index selects.
@@ -420,14 +421,14 @@ mod tests {
 
     /// The rows of a decode round have the picks and scores of rounds of their own, whatever the size of the round, which
     /// seats stand in it and in which order, while seats leave their memory and join again between the rounds. The seats stand
-    /// on both sides of the position from which the index selects.
-    fn rounds_keep_the_bits_of_their_rows(file: &str) {
+    /// on both sides of the position from which the index selects. So it is over the 16-bit codes and in the exact decode.
+    fn rounds_keep_the_bits_of_their_rows(file: &str, coded: bool) {
         use crate::nano_arena::{SpanRow, SpanToken};
         use std::hash::{DefaultHasher, Hash, Hasher};
         const SEATS: usize = 32;
         const STEPS: usize = 5;
         const WINDOW: usize = 4096;
-        let Some(mut span) = session(file, SEATS, WINDOW) else {
+        let Some(mut span) = session(file, SEATS, WINDOW, coded) else {
             return;
         };
         let count = |seat: usize| match seat % 4 {
@@ -535,25 +536,33 @@ mod tests {
     #[test]
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn rounds_keep_the_bits_of_their_rows_in_mxfp4() {
-        rounds_keep_the_bits_of_their_rows(MXFP4);
+        for coded in [true, false] {
+            rounds_keep_the_bits_of_their_rows(MXFP4, coded);
+        }
     }
 
     #[test]
     #[ignore = "opens card 0 and loads the whole model (50 GB)"]
     fn rounds_keep_the_bits_of_their_rows_in_q3() {
-        rounds_keep_the_bits_of_their_rows("UD-Q3_K_XL");
+        for coded in [true, false] {
+            rounds_keep_the_bits_of_their_rows("UD-Q3_K_XL", coded);
+        }
     }
 
     #[test]
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn rounds_keep_the_bits_of_their_rows_in_q4() {
-        rounds_keep_the_bits_of_their_rows("UD-Q4_K_XL-00001-of-00002");
+        for coded in [true, false] {
+            rounds_keep_the_bits_of_their_rows("UD-Q4_K_XL-00001-of-00002", coded);
+        }
     }
 
     #[test]
     #[ignore = "opens card 0 and loads the whole model (27 GB)"]
     fn rounds_keep_the_bits_of_their_rows_in_iq2() {
-        rounds_keep_the_bits_of_their_rows("UD-IQ2_XXS");
+        for coded in [true, false] {
+            rounds_keep_the_bits_of_their_rows("UD-IQ2_XXS", coded);
+        }
     }
 
     /// Prompts of several seats leave in the passes they share what each leaves alone: the scores of its last row and of the
@@ -568,7 +577,7 @@ mod tests {
         use std::time::{Duration, Instant};
         const SHORT: usize = 32;
         const DECODING: [usize; 2] = [SHORT, SHORT + 1];
-        let Some(mut span) = session(MXFP4, SHORT + 2, 4096) else {
+        let Some(mut span) = session(MXFP4, SHORT + 2, 4096, true) else {
             return;
         };
         let hash = |span: &NanoSpan, row: usize| {
@@ -730,7 +739,7 @@ mod tests {
     #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn a_recorded_step_has_the_scores_of_its_launches_one_by_one() {
         const STEPS: usize = 12;
-        let Some(mut session) = session(MXFP4, 1, 4096) else {
+        let Some(mut session) = session(MXFP4, 1, 4096, true) else {
             return;
         };
         let run = |count: usize, session: &mut NanoSpan| {

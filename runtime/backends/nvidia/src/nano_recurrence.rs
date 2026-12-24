@@ -135,7 +135,7 @@ impl Recurrence {
         let state_rows = load(nano_recurrence_rows(target))?;
         let history_rows = load(nano_history_rows(target))?;
         let gate_rows = load(nano_gate_rows(target))?;
-        let coded = weights.prompt().coded;
+        let coded = weights.prompt().codes.is_some();
         let gate_single = coded.then(|| load(nano_gate_single(target))).transpose()?;
         let work = card.alloc(WORK)?;
         work.view(TOKEN, constants.len())?.write(&constants)?;

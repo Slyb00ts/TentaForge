@@ -1,7 +1,7 @@
 // =============================================================================
 // File: shared.rs
 // Description: Cut the picks of a pass's rows into tiles on the card, so that an expert is read once for its rows.
-// Example: let kernel = nano_expert_tiles(target)?;
+// Example: let kernel = nano_expert_tiles(target, None)?;
 // =============================================================================
 
 //! Behind [`nano_route`](super::nano_route) under [`Jobs::Shared`](super::Jobs), which leaves the ten experts of every
@@ -12,9 +12,15 @@
 //! **Packet of a pass.** The up tiles, the latent row of every pass row, the down tiles and the activated lines, which the
 //! up products write in the order of the down products' input. The launches have a tile for every pick of the pass,
 //! and those behind the last one have no tokens.
+//!
+//! Banks that read codes take the same tiles in the same places. Their latent rows and their activated lines are rows of
+//! codes, which are shorter.
 
 use super::{EXPERTS, INNER, LATENT, PICKS, ROUTE_GATES};
 use crate::emitter::kernels::nano_prefill::experts::{Matrices, TILE, TILE_TOKENS, tile_grid};
+use crate::emitter::kernels::nemochonk::int8::{
+    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_picks_grid,
+};
 use crate::emitter::kernels::nemochonk::residual::NANO_LOCAL_ROW;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -78,12 +84,82 @@ pub fn nano_shared_launches(
         .then_some((whole, launches))
 }
 
+/// [`nano_shared_launches`] of the programs over rows of `codes`. The banks come as their weights and their bytes.
+#[must_use]
+pub fn nano_coded_launches(
+    codes: Int8Codes,
+    [up, down]: [(Int8Weights, u64); 2],
+    rows: usize,
+) -> Option<([u64; 2], [LaunchConfig; 2])> {
+    let bank = |(weights, bytes): (Int8Weights, u64), shape: [u32; 2], out| {
+        let matrix = Int8Matrix {
+            weights,
+            form: Int8Form::Routed,
+            codes,
+        };
+        let one = bytes / u64::from(EXPERTS);
+        let stated = weights.stride(shape[0])? as u64 * u64::from(shape[1]);
+        let grid = int8_picks_grid(matrix, shape, out, rows * PICKS as usize)?;
+        (one == stated && one * u64::from(EXPERTS) == bytes && u32::try_from(bytes).is_ok())
+            .then_some((one, grid))
+    };
+    let (up, first) = bank(up, [LATENT, INNER], Int8Out::Activated)?;
+    let (down, second) = bank(down, [INNER, LATENT], Int8Out::Plain)?;
+    (rows <= SHARED_ROWS).then_some(([up, down], [first, second]))
+}
+
+/// The bytes of one latent row and of one activated line in the packet.
+fn lines(codes: Option<Int8Codes>) -> [u32; 2] {
+    [LATENT, INNER].map(|n| codes.map_or(4 * n, |codes| codes.row_bytes(n as usize) as u32))
+}
+
+/// The two tiles of a lane's pick on its own, `job` of all `rows`' picks: `expert` over the coded row that lies `latent`
+/// bytes behind the packet, and over the activated line of the pick. `packet`, `up` and `down` are 64 bits wide.
+pub(super) fn own_tiles(
+    k: &mut KernelBuilder,
+    codes: Int8Codes,
+    [packet, up, down]: [Reg; 3],
+    [rows, job, expert, latent]: [Reg; 4],
+) {
+    let [_, line] = lines(Some(codes));
+    let [matrix, one, zero, activated] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("mov.u32 {one}, 1;"));
+    k.line(format!("mov.u32 {zero}, 0;"));
+    k.line(format!(
+        "mul.lo.u32 {activated}, {rows}, {};",
+        PICKS * TILE as u32
+    ));
+    k.line(format!(
+        "mad.lo.u32 {activated}, {job}, {line}, {activated};"
+    ));
+    let to = k.reg(RegClass::B64);
+    k.line(format!("mad.wide.u32 {to}, {job}, {TILE}, {packet};"));
+    for (bytes, row) in [(up, latent), (down, activated)] {
+        k.line(format!("cvt.u32.u64 {matrix}, {bytes};"));
+        k.line(format!("mul.lo.u32 {matrix}, {expert}, {matrix};"));
+        k.line(format!(
+            "st.global.v4.u32 [{to}], {{{matrix}, {one}, {job}, {zero}}};"
+        ));
+        k.line(format!(
+            "st.global.v4.u32 [{to}+16], {{{row}, {row}, {row}, {row}}};"
+        ));
+        k.line(format!("mad.wide.u32 {to}, {rows}, {DOWN_AT}, {to};"));
+    }
+}
+
 /// Cut the picks of a pass into the tiles of both banks. Bind the packet, the heads of the reduction, whose places name
 /// experts and get the places of the expert rows, the bytes of one expert in either bank and the rows of the pass.
+/// Where the banks read `codes`, so do the lines that the tiles name.
 /// # Errors
 /// Invalid PTX or unsupported target.
-pub fn nano_expert_tiles(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_expert_tiles")?;
+pub fn nano_expert_tiles(target: Target, codes: Option<Int8Codes>) -> Result<PtxKernel, EmitError> {
+    let name = if codes.is_some() {
+        "nano_expert_tiles_coded"
+    } else {
+        "nano_expert_tiles"
+    };
+    let [latent_row, line_row] = lines(codes);
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block(shared_grid().block)?;
     k.shared(SHARED, 0);
     for name in ["packet", "gates"] {
@@ -236,15 +312,13 @@ pub fn nano_expert_tiles(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("brev.b32 {next}, {mask};"));
         k.line(format!("clz.b32 {next}, {next};"));
         k.line(format!(
-            "{guard}mad.lo.u32 {}, {next}, {}, {latents};",
-            read[token],
-            4 * LATENT
+            "{guard}mad.lo.u32 {}, {next}, {latent_row}, {latents};",
+            read[token]
         ));
         k.line(format!("add.u32 {next}, {line}, {token};"));
         k.line(format!(
-            "{guard}mad.lo.u32 {}, {next}, {}, {activated};",
-            lit[token],
-            4 * INNER
+            "{guard}mad.lo.u32 {}, {next}, {line_row}, {activated};",
+            lit[token]
         ));
         k.line(format!("sub.u32 {next}, {mask}, 1;"));
         k.line(format!("{guard}and.b32 {mask}, {mask}, {next};"));

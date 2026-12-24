@@ -9,7 +9,7 @@ use super::tables::{LaneTable, LaneTables};
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
-use crate::emitter::kernels::nemochonk::int8::Int8Weights;
+use crate::emitter::kernels::nemochonk::int8::{self, Int8Codes, Int8Weights};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use crate::nano_attention::normalize;
@@ -27,7 +27,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{PromptShape, ROWS_SCORES, ROWS_WORK, RowCoding, work as block_work};
+pub(super) use block::{PromptShape, ROWS_WORK, RowCoding, work as block_work};
 #[path = "nano_handoff.rs"]
 mod handoff;
 use handoff::RouterHandoff;
@@ -47,10 +47,12 @@ struct Product {
     code: u32,
     /// Whether it is an up projection, whose activation is stored.
     up: bool,
-    /// The programs over several rows, for the bits of the one-row program.
-    block: block::Programs,
+    /// The programs over several rows, for the bits of the one-row program, where any pass has those.
+    block: Option<block::Programs>,
     /// The prompt-block programs over rows of codes, where the plan asks for them and the matrix has them.
     coded: Option<block::CodedPrograms>,
+    /// The programs of a pass of decode rows, likewise.
+    turns: Option<block::CodedPrograms>,
 }
 
 /// Matrices that read one input and write one behind another.
@@ -60,11 +62,13 @@ struct Matrices {
     merged: Vec<Merged>,
 }
 
-/// The rows of several matrices of one encoding in one launch.
+/// The rows of several matrices of one encoding in one launch, or those of any that codes the row itself.
 struct Merged {
     function: Arc<LoadedKernel>,
     grid: LaunchConfig,
     members: Vec<Member>,
+    /// The block of a launch in codes that each member starts at.
+    starts: Option<Vec<u32>>,
 }
 
 /// A matrix of the list, the launch row that it starts at and the output row that it writes first.
@@ -74,6 +78,7 @@ struct Member {
     first: u32,
     row: u32,
 }
+const _: () = assert!(MOST_PARTS == int8::MOST_PARTS);
 
 /// The matrices of each encoding, from the encodings and the row counts of a list.
 fn alike(matrices: &[(u32, u32)]) -> Vec<Vec<Member>> {
@@ -201,9 +206,18 @@ struct Job<'a> {
     weights: DeviceView<'a>,
     output: DeviceView<'a>,
     table: Option<DeviceView<'a>>,
-    /// The weights of each further matrix, the launch row that it starts at and the output rows between the launch's rows
-    /// and its own.
-    further: Vec<(DeviceView<'a>, u32, u32)>,
+    /// The word behind the views.
+    word: u32,
+    further: Vec<Further<'a>>,
+}
+
+/// A further matrix of a launch: its weights, and where a launch in codes writes it.
+struct Further<'a> {
+    weights: DeviceView<'a>,
+    output: Option<DeviceView<'a>>,
+    /// The launch row that it starts at and the output rows between the launch's rows and its own, or its rows and the
+    /// block that it starts at.
+    words: [u32; 2],
 }
 
 /// Matrices that read one scratch row and write consecutive outputs.
@@ -236,22 +250,40 @@ impl<'a> Group<'a> {
                 Some((launch, at))
             });
             let weights = |m: &Product| arena.view(m.start, m.bytes);
+            let lines = |row: u32, end: u32| scratch.view(place(row), place(end) - place(row));
             match merged {
                 Some((launch, 0)) => {
+                    // A launch in codes reads a table for fewer encodings than an exact one.
+                    let codes = launch.starts.as_ref().and(Int8Weights::of(matrix.code));
+                    let table = matrix.table.as_ref();
+                    let table = table.filter(|_| codes.is_none_or(Int8Weights::tabled));
                     let mut last = end;
                     let mut further = Vec::with_capacity(launch.members.len() - 1);
-                    for member in &launch.members[1..] {
+                    for (at, member) in launch.members.iter().enumerate().skip(1) {
                         let matrix = &list[member.matrix];
-                        last = member.row + matrix.rows;
-                        let skip = member.row - row - member.first;
-                        further.push((weights(matrix)?, member.first, skip));
+                        let end = member.row + matrix.rows;
+                        let (output, words) = match &launch.starts {
+                            Some(starts) => {
+                                (Some(lines(member.row, end)?), [matrix.rows, starts[at]])
+                            }
+                            None => {
+                                last = end;
+                                (None, [member.first, member.row - row - member.first])
+                            }
+                        };
+                        further.push(Further {
+                            weights: weights(matrix)?,
+                            output,
+                            words,
+                        });
                     }
                     jobs.push(Job {
                         function: &launch.function,
                         grid: &launch.grid,
                         weights: weights(matrix)?,
-                        output: scratch.view(place(row), place(last) - place(row))?,
-                        table: matrix.table.as_ref().map(LaneTable::view).transpose()?,
+                        output: lines(row, last)?,
+                        table: table.map(LaneTable::view).transpose()?,
+                        word: launch.starts.as_ref().map_or(columns, |_| matrix.rows),
                         further,
                     });
                 }
@@ -260,8 +292,9 @@ impl<'a> Group<'a> {
                     function: &matrix.function,
                     grid: &matrix.grid,
                     weights: weights(matrix)?,
-                    output: scratch.view(place(row), place(end) - place(row))?,
+                    output: lines(row, end)?,
                     table: matrix.table.as_ref().map(LaneTable::view).transpose()?,
+                    word: columns,
                     further: Vec::new(),
                 }),
             }
@@ -279,20 +312,22 @@ impl<'a> Group<'a> {
     /// Queue every matrix on the default stream. A refused launch waits for
     /// the work already queued.
     fn submit(&self) -> Result<(), EngineError> {
-        let columns = (self.input.len() / 4) as u32;
         for job in &self.jobs {
             let mut args = vec![
                 Arg::View(&job.weights),
                 Arg::View(&self.input),
                 Arg::View(&job.output),
-                Arg::U32(columns),
+                Arg::U32(job.word),
             ];
             args.extend(job.table.as_ref().map(Arg::View));
-            for (weights, first, skip) in &job.further {
-                args.extend([Arg::View(weights), Arg::U32(*first), Arg::U32(*skip)]);
+            for further in &job.further {
+                args.push(Arg::View(&further.weights));
+                args.extend(further.output.as_ref().map(Arg::View));
+                args.extend(further.words.map(Arg::U32));
             }
             if let Err(e) = job.function.launch(job.grid, &args, None) {
-                self.scratch.card().synchronize()?;
+                // A thread that records has nothing to wait for, and its wait is refused.
+                let _ = self.scratch.card().synchronize();
                 return Err(EngineError(e.to_string()));
             }
         }
@@ -412,6 +447,7 @@ impl NanoFeedForward {
             .card();
         let layout = &arenas.layout;
         let prompt = arenas.prompt();
+        let turns = arenas.turns();
         let mut left = allowance
             .checked_sub((WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE))
             .and_then(|left| {
@@ -428,87 +464,113 @@ impl NanoFeedForward {
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
         let mut largest = SHORTCUT_AT + ROW_BYTES;
-        // `codes` is whether the plan lets the matrix read rows of codes in a prompt block.
-        let mut product = |name: String, up: bool, codes: bool| -> Result<Product, EngineError> {
-            let t = manifest
-                .tensors
-                .iter()
-                .find(|t| t.name == name)
-                .ok_or("missing Nano projection")?;
-            let g = layout
-                .geometry(t.span, t.offset)
-                .map_err(|e| EngineError(e.to_string()))?;
-            let cols = host_size(g.columns)?;
-            let rows = host_size(g.rows)?;
-            if g != t
-                .nano_row_geometry()
-                .map_err(|e| EngineError(e.to_string()))?
-                || cols > u32::MAX as usize
-                || rows > u32::MAX as usize
-            {
-                return Err("invalid Nano projection shape".into());
-            }
-            let (rank, start, bytes) = arenas.resident(t.span, t.offset, g.rows)?;
-            if rank != 0
-                || bytes != t.length
-                || start
-                    .checked_add(bytes)
-                    .is_none_or(|end| end > arena_bytes as u64)
-            {
-                return Err("invalid Nano projection placement".into());
-            }
-            // A release's F32 matrix may hold BF16 values, and then half of its bytes say everything.
-            let (code, bytes) = if g.ggml_type == FLOAT32 && arenas.narrow(start, bytes)? {
-                (BF16, bytes / 2)
-            } else {
-                (g.ggml_type, bytes)
-            };
-            let (kernel, grid) =
-                coordinator_product(target, code, cols as u32, rows as u32, bytes, up)
-                    .map_err(|e| EngineError(format!("{e:?}")))?;
-            let function = modules
-                .load(card, &kernel.descriptor, &kernel.image)
-                .map_err(|e| EngineError(e.to_string()))?;
-            let shape = [code, cols as u32, rows as u32];
-            let coded = if let Some(weights) = Int8Weights::of(code).filter(|_| codes) {
-                let class = (weights, cols, up);
-                if let Entry::Vacant(slot) = coded.entry(class) {
-                    let shape = (weights, cols as u32);
-                    slot.insert(block::coded_programs(card, target, &modules, shape, up)?);
+        // `codes` is whether the plan lets the matrix read rows of codes in a prompt block, and in a decode row.
+        let mut product =
+            |name: String, up: bool, codes: [bool; 2]| -> Result<Product, EngineError> {
+                let t = manifest
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == name)
+                    .ok_or("missing Nano projection")?;
+                let g = layout
+                    .geometry(t.span, t.offset)
+                    .map_err(|e| EngineError(e.to_string()))?;
+                let cols = host_size(g.columns)?;
+                let rows = host_size(g.rows)?;
+                if g != t
+                    .nano_row_geometry()
+                    .map_err(|e| EngineError(e.to_string()))?
+                    || cols > u32::MAX as usize
+                    || rows > u32::MAX as usize
+                {
+                    return Err("invalid Nano projection shape".into());
                 }
-                coded.get(&class).cloned()
-            } else {
-                None
-            };
-            // A program's text depends on the row count only below eight rows.
-            let class = (code, cols, rows.min(8), up);
-            let block = match programs.entry(class) {
-                Entry::Occupied(known) => known.get().clone(),
-                Entry::Vacant(slot) => {
-                    let loaded = block::programs(card, target, &modules, shape, bytes, up)?;
-                    slot.insert(loaded).clone()
+                let (rank, start, bytes) = arenas.resident(t.span, t.offset, g.rows)?;
+                if rank != 0
+                    || bytes != t.length
+                    || start
+                        .checked_add(bytes)
+                        .is_none_or(|end| end > arena_bytes as u64)
+                {
+                    return Err("invalid Nano projection placement".into());
                 }
+                // A release's F32 matrix may hold BF16 values, and then half of its bytes say everything.
+                let (code, bytes) = if g.ggml_type == FLOAT32 && arenas.narrow(start, bytes)? {
+                    (BF16, bytes / 2)
+                } else {
+                    (g.ggml_type, bytes)
+                };
+                let (kernel, grid) =
+                    coordinator_product(target, code, cols as u32, rows as u32, bytes, up)
+                        .map_err(|e| EngineError(format!("{e:?}")))?;
+                let function = modules
+                    .load(card, &kernel.descriptor, &kernel.image)
+                    .map_err(|e| EngineError(e.to_string()))?;
+                let shape = [code, cols as u32, rows as u32];
+                let mut of = |codes: Int8Codes| -> Result<_, EngineError> {
+                    let Some(weights) = Int8Weights::of(code) else {
+                        return Ok(None);
+                    };
+                    let class = (weights, cols, up, codes == Int8Codes::Eight);
+                    if let Entry::Vacant(slot) = coded.entry(class) {
+                        let shape = (weights, cols as u32);
+                        slot.insert(block::coded_programs(
+                            card, target, &modules, shape, codes, up,
+                        )?);
+                    }
+                    Ok(coded.get(&class).cloned())
+                };
+                let [prompt, turns] = codes;
+                let coded = { prompt.then(|| of(Int8Codes::Eight)).transpose()? }.flatten();
+                let turns = { turns.then(|| of(Int8Codes::Sixteen)).transpose()? }.flatten();
+                // A program's text depends on the row count only below eight rows.
+                let class = (code, cols, rows.min(8), up);
+                let block = match programs.entry(class) {
+                    _ if coded.is_some() && turns.is_some() => None,
+                    Entry::Occupied(known) => Some(known.get().clone()),
+                    Entry::Vacant(slot) => {
+                        let loaded = block::programs(card, target, &modules, shape, bytes, up)?;
+                        Some(slot.insert(loaded).clone())
+                    }
+                };
+                Ok(Product {
+                    function,
+                    grid,
+                    rows: rows as u32,
+                    table: tables.of(code)?,
+                    start: host_size(start)?,
+                    bytes: host_size(bytes)?,
+                    columns: cols as u32,
+                    code,
+                    up,
+                    block,
+                    coded,
+                    turns,
+                })
             };
-            Ok(Product {
-                function,
-                grid,
-                rows: rows as u32,
-                table: tables.of(code)?,
-                start: host_size(start)?,
-                bytes: host_size(bytes)?,
-                columns: cols as u32,
-                code,
-                up,
-                block,
-                coded,
-            })
-        };
 
         let merge = |list: Vec<Product>| -> Result<Matrices, EngineError> {
             let kinds: Vec<_> = list.iter().map(|m| (m.code, m.rows)).collect();
             let mut merged = Vec::new();
-            for members in alike(&kinds).into_iter().filter(|kind| kind.len() > 1) {
+            for members in alike(&kinds) {
                 let of = &list[members[0].matrix];
+                let weights = Int8Weights::of(of.code).filter(|_| of.turns.is_some());
+                if let Some(weights) = weights {
+                    let rows: Vec<_> = members.iter().map(|m| list[m.matrix].rows).collect();
+                    let shape = (weights, of.columns);
+                    let (function, grid, starts) =
+                        block::lone_program(card, target, &modules, shape, &rows, of.up)?;
+                    merged.push(Merged {
+                        function,
+                        grid,
+                        members,
+                        starts: Some(starts),
+                    });
+                    continue;
+                }
+                if members.len() == 1 {
+                    continue;
+                }
                 let parts: Vec<_> = members
                     .iter()
                     .map(|m| (list[m.matrix].rows, list[m.matrix].bytes as u64))
@@ -522,6 +584,7 @@ impl NanoFeedForward {
                     function,
                     grid,
                     members,
+                    starts: None,
                 });
             }
             Ok(Matrices { list, merged })
@@ -538,7 +601,11 @@ impl NanoFeedForward {
                     } else {
                         format!("blk.{id}.{name}.weight")
                     };
-                    let m = product(key, false, prompt.coded && block::codes(name))?;
+                    let codes = [
+                        prompt.codes.is_some() && block::codes(name),
+                        turns.is_some(),
+                    ];
+                    let m = product(key, false, codes)?;
                     count = count
                         .checked_add(m.rows as usize)
                         .ok_or("Nano output overflow")?;
@@ -595,12 +662,12 @@ impl NanoFeedForward {
             };
             let names = ["up", "down"].map(|way| format!("blk.{id}.ffn_{way}{suffix}.weight"));
             // The activation between them has one format, so both read codes or neither does.
-            let codes = prompt.coded
-                && names.iter().all(|name| {
-                    let tensor = manifest.tensors.iter().find(|t| &t.name == name);
-                    let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
-                    shape.is_some_and(|g| Int8Weights::of(g.ggml_type).is_some())
-                });
+            let coded = names.iter().all(|name| {
+                let tensor = manifest.tensors.iter().find(|t| &t.name == name);
+                let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
+                shape.is_some_and(|g| Int8Weights::of(g.ggml_type).is_some())
+            });
+            let codes = [prompt.codes.is_some() && coded, turns.is_some() && coded];
             let [up, down] = names;
             let up = product(up, true, codes)?;
             let down = product(down, false, codes)?;
@@ -618,8 +685,8 @@ impl NanoFeedForward {
             .ok_or("insufficient Nano projection room")?;
         let scratch = card.alloc(largest)?;
         let several = [
-            block::Block::new(card, prompt, 0)?,
-            block::Block::new(card, PromptShape::ROWS, ROWS_SCORES)?,
+            block::Block::prompt(card, prompt)?,
+            block::Block::rows(card, turns)?,
         ];
         let norms = norms::Norms::bind(&arenas, manifest, card, &modules)?;
         let handoff = RouterHandoff::bind(card, prompt.rows)?;

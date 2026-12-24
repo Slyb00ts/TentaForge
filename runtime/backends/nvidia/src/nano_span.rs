@@ -1630,6 +1630,7 @@ mod tests {
                 let free: Vec<_> = cards.iter().map(|c| c.free_memory().unwrap()).collect();
                 let plan = NanoSeatPlan {
                     coded_prompt: true,
+                    coded_turns: true,
                     ends: Some(ends.to_vec()),
                     places: NanoSeatPlaces {
                         seats: SEATS,

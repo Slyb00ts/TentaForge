@@ -20,14 +20,15 @@ use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
 };
 use crate::emitter::kernels::nemochonk::int8::{
-    INT8_TILE, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors, int8_header,
-    int8_product, int8_row_bytes, int8_views,
+    INT8_TILE, Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors,
+    int8_header, int8_product, int8_row_bytes, int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
 };
 use crate::emitter::kernels::nemochonk::route::shared::{
-    SHARED_PACKET, nano_expert_tiles, nano_shared_launches, shared_down, shared_grid,
+    SHARED_PACKET, nano_coded_launches, nano_expert_tiles, nano_shared_launches, shared_down,
+    shared_grid,
 };
 use crate::emitter::kernels::nemochonk::route::{
     Jobs, ROUTE_BIAS, ROUTE_GATES, ROUTE_PACKET, ROUTE_SCORES, nano_expert_launches, nano_route,
@@ -91,11 +92,13 @@ struct Bank {
     bytes: usize,
     source: Option<Source>,
     function: Arc<LoadedKernel>,
-    /// The program that reads a matrix once for several tokens, for an encoding that has one. A prompt block over codes
-    /// has another.
+    /// The program that reads a matrix once for several tokens of a prompt block or rows of a decode pass, for an encoding
+    /// that has one, unless both of them read codes.
     tiles: Option<Arc<LoadedKernel>>,
     /// The prompt block's program over rows of codes, in both banks of a layer or in none.
     coded: Option<Coded>,
+    /// The decode pass's over codes of sixteen bits, for a lone row as for several, in both banks or in none.
+    turns: Option<Coded>,
     table: Option<LaneTable>,
 }
 
@@ -111,7 +114,10 @@ impl Bank {
     fn lines(&self) -> [usize; 2] {
         let [columns, rows] = [self.columns, self.rows].map(|n| n as usize);
         match &self.coded {
-            Some(coded) => [int8_row_bytes(columns), coded.out.line(rows)],
+            Some(coded) => [
+                int8_row_bytes(columns),
+                coded.out.line(Int8Codes::Eight, rows),
+            ],
             None => [4 * columns, 4 * rows],
         }
     }
@@ -235,31 +241,57 @@ struct Beside {
     scored: Event,
     done: Event,
     stream: std::sync::Mutex<Stream>,
-    route: Arc<LoadedKernel>,
+    exact: Choice,
+    /// For banks that read codes.
+    coded: Option<Choice>,
+}
+
+/// The programs in front of a pass's pairs.
+struct Choice {
+    /// The choice that writes the descriptors of its own picks.
+    own: Arc<LoadedKernel>,
     /// The choice whose rows share their experts, and what cuts it into tiles.
     shared: [Arc<LoadedKernel>; 2],
 }
+
+/// Whether the picks of a decode pass are read in codes where its plan has them. Their arithmetic is most of the time on the
+/// RTX 3090, and on the GB10 the reads of the weights are.
+const fn codes_picks(target: Target) -> bool {
+    matches!(target, Target::Sm86 | Target::Sm89)
+}
+/// The codes of a decode pass's picks.
+const TURNS: Int8Codes = Int8Codes::Sixteen;
 const _: () = assert!(ROUTE_PACKET == 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH);
 const _: () = assert!(SHARED_PACKET + 4 * ROUTES * INNER <= ROW_INPUT);
 
 impl Beside {
-    fn bind(card: &Arc<crate::driver::Card>, modules: &ModuleMap) -> Result<Self, EngineError> {
+    fn bind(
+        card: &Arc<crate::driver::Card>,
+        modules: &ModuleMap,
+        codes: Option<Int8Codes>,
+    ) -> Result<Self, EngineError> {
         let target = target_of(card)?;
         let load = |image: Result<PtxKernel, EmitError>| {
             let image = image.map_err(|e| EngineError(format!("{e:?}")))?;
             let loaded = modules.load(card, &image.descriptor, &image.image);
             loaded.map_err(super::error)
         };
+        let choice = |codes: Option<Int8Codes>| -> Result<Choice, EngineError> {
+            Ok(Choice {
+                own: load(nano_route(target, Jobs::Own, codes))?,
+                shared: [
+                    load(nano_route(target, Jobs::Shared, codes))?,
+                    load(nano_expert_tiles(target, codes))?,
+                ],
+            })
+        };
         let stream = card.create_stream(crate::driver::StreamKind::blocking())?;
         Ok(Self {
             scored: card.create_event()?,
             done: card.create_event()?,
             stream: std::sync::Mutex::new(stream),
-            route: load(nano_route(target, Jobs::Own))?,
-            shared: [
-                load(nano_route(target, Jobs::Shared))?,
-                load(nano_expert_tiles(target))?,
-            ],
+            exact: choice(None)?,
+            coded: codes.map(|codes| choice(Some(codes))).transpose()?,
         })
     }
 }
@@ -542,6 +574,9 @@ impl NanoExperts {
             let card = arenas.buffers[rank].card();
             let target = target_of(card)?;
             price(&mut left[rank], work(most))?;
+            // Only the card that holds every expert chooses the picks of a decode row itself, and that choice writes the codes.
+            let chooses = cache.is_none() && arenas.buffers.len() == 1;
+            let turns = arenas.turns().filter(|_| chooses && codes_picks(target));
             let mut layers = BTreeMap::new();
             for layer in arenas.layers() {
                 if nemochonk_branches(layer).ok_or("missing Nano layer")?.1 != 2 {
@@ -555,11 +590,13 @@ impl NanoExperts {
                         .ok_or("missing Nano expert tensor")
                 };
                 // The activations between the banks have one format, so both read codes or neither does.
-                let mut codes = prompt.coded;
+                let mut known = true;
                 for t in [tensor("up")?, tensor("down")?] {
                     let code = t.nano_row_geometry().map_err(super::error)?.ggml_type;
-                    codes &= Int8Weights::of(code).is_some();
+                    known &= Int8Weights::of(code).is_some();
                 }
+                let codes = prompt.codes.filter(|_| known);
+                let turns = turns.filter(|_| known);
                 let bank = |up: bool| -> Result<Bank, EngineError> {
                     let (direction, rows, cols) = if up {
                         ("up", INNER, EXPERT_WIDTH)
@@ -613,29 +650,34 @@ impl NanoExperts {
                     } else {
                         Int8Out::Plain
                     };
-                    let coded = match Int8Weights::of(code).filter(|_| codes) {
-                        Some(weights) => {
-                            let form = Int8Form::Routed;
-                            let matrix = Int8Matrix { weights, form };
-                            let image = int8_product(target, matrix, cols as u32, out)
-                                .map_err(|e| EngineError(format!("{e:?}")))?;
-                            let loaded = modules.load(card, &image.descriptor, &image.image);
-                            Some(Coded {
-                                program: loaded.map_err(super::error)?,
-                                weights,
-                                out,
-                            })
-                        }
-                        None => None,
-                    };
-                    let tiles = if shares_tiles(code) {
-                        let image = expert_tiles(target, code, cols as u32, up)
+                    let program = |codes: Int8Codes| -> Result<Coded, EngineError> {
+                        let weights = Int8Weights::of(code).ok_or("no Nano expert codes")?;
+                        let form = Int8Form::Routed;
+                        let matrix = Int8Matrix {
+                            weights,
+                            form,
+                            codes,
+                        };
+                        let image = int8_product(target, matrix, cols as u32, out)
                             .map_err(|e| EngineError(format!("{e:?}")))?;
                         let loaded = modules.load(card, &image.descriptor, &image.image);
-                        Some(loaded.map_err(super::error)?)
-                    } else {
-                        None
+                        Ok(Coded {
+                            program: loaded.map_err(super::error)?,
+                            weights,
+                            out,
+                        })
                     };
+                    let coded = codes.map(program).transpose()?;
+                    let turns = turns.map(program).transpose()?;
+                    let exact = coded.is_none() || turns.is_none();
+                    let tiles = (shares_tiles(code) && exact)
+                        .then(|| {
+                            let image = expert_tiles(target, code, cols as u32, up)
+                                .map_err(|e| EngineError(format!("{e:?}")))?;
+                            let loaded = modules.load(card, &image.descriptor, &image.image);
+                            loaded.map_err(super::error)
+                        })
+                        .transpose()?;
                     Ok(Bank {
                         target,
                         code,
@@ -647,6 +689,7 @@ impl NanoExperts {
                         function,
                         tiles,
                         coded,
+                        turns,
                         table: tables[rank].of(code)?,
                     })
                 };
@@ -658,7 +701,13 @@ impl NanoExperts {
             });
         }
         let beside = match (&cache, ranks.as_slice()) {
-            (None, [rank]) => Some(Beside::bind(rank.work.card(), &modules)?),
+            (None, [rank]) => {
+                let card = rank.work.card();
+                let codes = arenas
+                    .turns()
+                    .filter(|_| target_of(card).is_ok_and(codes_picks));
+                Some(Beside::bind(card, &modules, codes)?)
+            }
             _ => None,
         };
         Ok((
@@ -750,26 +799,37 @@ impl NanoExperts {
             return Err(invalid());
         }
         let banks = rank.layers.get(&layer).ok_or_else(invalid)?;
-        let shares = rows > 1 && banks.iter().all(|bank| bank.tiles.is_some());
-        let (strides, grids) = if shares {
-            let shapes = banks.each_ref().map(|bank| (bank.code, bank.bytes as u64));
-            nano_shared_launches(shapes, rows)
+        let coded = match banks.each_ref().map(|bank| bank.turns.as_ref()) {
+            [Some(up), Some(down)] => Some([up, down]),
+            _ => None,
+        };
+        let shares = rows > 1 && (coded.is_some() || banks.iter().all(|bank| bank.tiles.is_some()));
+        let bytes = banks.each_ref().map(|bank| bank.bytes as u64);
+        let [up, down] = banks;
+        let (strides, grids) = if let Some([first, second]) = coded {
+            let shapes = [(first.weights, bytes[0]), (second.weights, bytes[1])];
+            nano_coded_launches(TURNS, shapes, rows)
+        } else if shares {
+            nano_shared_launches([(up.code, bytes[0]), (down.code, bytes[1])], rows)
         } else {
-            let shapes = banks
-                .each_ref()
-                .map(|bank| ((bank.target, bank.code), bank.bytes as u64));
+            let shapes = [
+                ((up.target, up.code), bytes[0]),
+                ((down.target, down.code), bytes[1]),
+            ];
             nano_expert_launches(shapes, rows)
         }
         .ok_or_else(invalid)?;
         // The second descriptors lie behind the latent rows, and their activations behind them.
-        let (end, below) = if shares {
+        let tiled = shares || coded.is_some();
+        let (end, below) = if tiled {
             (rows * SHARED_PACKET, shared_down(rows))
         } else {
             let end = rows * ROUTE_PACKET;
             (end, end - rows * HEADER * ROUTES)
         };
         let packet = rank.work.view(0, end)?;
-        let activated = rows * 4 * ROUTES * INNER;
+        let line = coded.map_or(4 * INNER, |_| TURNS.row_bytes(INNER));
+        let activated = rows * ROUTES * line;
         let input = rank.work.view(below, end - below + activated)?;
         let places = [
             (&packet, rank.work.view(end, activated)?),
@@ -784,8 +844,12 @@ impl NanoExperts {
             beside.scored.record(None)?;
             stream.wait_event(&beside.scored)?;
             let grid = route_grid(rows as u32);
-            let [route, tiles] = &beside.shared;
-            let route = if shares { route } else { &beside.route };
+            let choice = match coded {
+                Some(_) => beside.coded.as_ref().ok_or_else(invalid)?,
+                None => &beside.exact,
+            };
+            let [route, tiles] = &choice.shared;
+            let route = if shares { route } else { &choice.own };
             let route = route.launch(&grid, &args, Some(stream));
             route.map_err(super::error)?;
             if shares {
@@ -805,18 +869,22 @@ impl NanoExperts {
                 let weights = arena.view(bank.offset, bank.bytes)?;
                 let views = [weights.address(), input.address(), output.address()];
                 // A tile takes the rows of a matrix, a grouped job its columns.
-                let (function, extent) = match &bank.tiles {
-                    Some(tiles) if shares => {
-                        if !tile_views(bank.code, views) {
-                            return Err("unaligned Nano expert tile".into());
-                        }
-                        (tiles, bank.rows)
+                let (function, extent, aligned) = match (&bank.turns, &bank.tiles) {
+                    (Some(codes), _) if coded.is_some() => {
+                        (&codes.program, bank.rows, int8_views(codes.out, views))
                     }
-                    _ => (&bank.function, width as u32),
+                    (_, Some(tiles)) if shares => (tiles, bank.rows, tile_views(bank.code, views)),
+                    _ => (&bank.function, width as u32, true),
                 };
+                if !aligned {
+                    return Err("unaligned Nano expert tile".into());
+                }
                 let mut args = [&weights, input, output].map(Arg::View).to_vec();
                 args.push(Arg::U32(extent));
-                let table = bank.table.as_ref().map(LaneTable::view).transpose()?;
+                let tabled = bank.turns.as_ref().filter(|_| coded.is_some());
+                let tabled = tabled.is_none_or(|codes| codes.weights.tabled());
+                let table = bank.table.as_ref().filter(|_| tabled);
+                let table = table.map(LaneTable::view).transpose()?;
                 args.extend(table.as_ref().map(Arg::View));
                 function
                     .launch(grid, &args, Some(stream))

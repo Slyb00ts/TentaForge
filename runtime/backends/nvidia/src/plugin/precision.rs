@@ -45,7 +45,7 @@ pub(crate) use tenta_core_types::encoding_code::PLAN_BF16;
 /// `int8` (fixed code 82): within Muse Glimmer the per-token INT8 road ([`ActivationChoice::MuseGlimmerToken`]).
 pub(crate) use tenta_core_types::encoding_code::PLAN_INT8;
 /// `gguf-q8-0`, row-major (fixed code 9): activation blocks of 32 elements, `s8` codes under an `f32` scale.
-pub(crate) use tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
+pub(crate) use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
 
 /// **Which activation formats a load can choose between**, known when the plan is set (the manifest's tensor encodings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,11 +119,13 @@ pub(crate) fn capability_rows() -> Vec<Row> {
             .with(PLAN_BF16)
             .with(PLAN_F32)
             .with(PLAN_INT8),
+        // `int16` is NemoChonk Nano's alone (`plugin::nano`)
         Row::native(role::DECODE_ACTIVATION)
             .with(PLAN_Q8_BLOCKS)
             .with(FP16)
             .with(PLAN_F32)
-            .with(PLAN_INT8),
+            .with(PLAN_INT8)
+            .with(PLAN_INT16),
         Row::native(role::VOCABULARY_HEAD),
         // half-precision operands and probabilities on the matrix unit (the arithmetic AMD calls exact: f16 query, key and
         // value, f32 accumulation and softmax, probabilities rounded to f16 for the value product).

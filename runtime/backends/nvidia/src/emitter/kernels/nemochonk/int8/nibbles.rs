@@ -235,6 +235,7 @@ pub(super) fn blocks(
         Block {
             codes: [first[0], last[0], first[1], last[1]],
             scales: vec![scales],
+            factor: None,
             least,
         }
     })

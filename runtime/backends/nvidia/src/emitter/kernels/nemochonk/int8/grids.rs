@@ -13,7 +13,7 @@
 //! -1, 0 and 1, all moved up or all down by an eighth over a block: its codes are `8 v + 1` or `8 v - 1`, and shared
 //! memory holds the first.
 
-use super::{Block, Int8Weights, woven};
+use super::{Block, Int8Codes, Int8Matrix, Int8Weights, woven};
 use crate::emitter::{KernelBuilder, Reg, RegClass};
 
 /// Bytes of the lane table before the masks of seven bits, and before the grid.
@@ -22,8 +22,9 @@ const GRID: u32 = 4224;
 /// Bits 0 to 3 of a word times this are the top bits of the product's bytes.
 const SPREAD: u32 = 0x1020_4080;
 
-/// A row's two halves of a block, four neighbours a word, and its scales: one, or one a half.
-type Coded = ([Reg; 2], Vec<Reg>);
+/// A row's two halves of a block, four neighbours a word, and its scales: one, or one a half with the factor that they
+/// leave out for codes of sixteen bits.
+type Coded = ([Reg; 2], Vec<Reg>, Option<Reg>);
 
 /// Where a lane looks up, and its share of a row's fields.
 #[derive(Clone, Copy)]
@@ -157,23 +158,24 @@ impl Grids {
     pub(super) fn blocks(
         &self,
         k: &mut KernelBuilder,
-        weights: Int8Weights,
+        matrix: Int8Matrix,
         (row, down): (Reg, u32),
         t: Reg,
         pair: u32,
     ) -> [Block; 2] {
+        let weights = matrix.weights;
         let [own, near] = regs(k);
         k.line(format!("add.u32 {own}, {row}, {t};"));
         k.line(format!("add.u32 {near}, {row}, {};", self.side));
         let rows = [0, down].map(|down| match weights {
             Int8Weights::Iq3S => self.iq3_s(k, [row, own, near, t], down, pair),
-            Int8Weights::Iq2S => self.iq2_s(k, [row, near], down, pair),
-            Int8Weights::Iq2Xs => self.iq2_xs(k, row, down, pair),
+            Int8Weights::Iq2S => self.iq2_s(k, matrix.codes, [row, near], down, pair),
+            Int8Weights::Iq2Xs => self.iq2_xs(k, matrix.codes, row, down, pair),
             Int8Weights::Iq1S => self.iq1_s(k, [row, near], down, pair),
             _ => self.sevens(k, weights, [row, own, near], down, pair),
         });
         [0, 1].map(|b: usize| {
-            let [(first, w), (last, v)] = [&rows[0][b], &rows[1][b]];
+            let [(first, w, factor), (last, v, other)] = [&rows[0][b], &rows[1][b]];
             let scales: Vec<_> = w.iter().zip(v).map(|(&w, &v)| [w, v]).collect();
             // under a scale a half its columns stay together
             let [first, last] = [first, last].map(|halves| match scales.len() {
@@ -183,19 +185,22 @@ impl Grids {
             Block {
                 codes: [first[0], last[0], first[1], last[1]],
                 scales,
+                factor: factor.zip(*other).map(|(first, last)| [first, last]),
                 least: None,
             }
         })
     }
 
-    /// The scale of a block: the odd multiplier that `level` counts, times the unit's `factor`.
-    fn scale(k: &mut KernelBuilder, level: Reg, factor: Reg) -> Reg {
+    /// The scale of a block: the odd multiplier that `level` counts, times the unit's `factor` where it is given.
+    fn scale(k: &mut KernelBuilder, level: Reg, factor: Option<Reg>) -> Reg {
         let bits = k.reg(RegClass::B32);
         let scale = k.reg(RegClass::F32);
         k.line(format!("mad.lo.u32 {bits}, {level}, 2, 0x4b000001;"));
         k.line(format!("mov.b32 {scale}, {bits};"));
         k.line(format!("sub.rn.f32 {scale}, {scale}, 0f4b000000;"));
-        k.line(format!("mul.rn.f32 {scale}, {scale}, {factor};"));
+        if let Some(factor) = factor {
+            k.line(format!("mul.rn.f32 {scale}, {scale}, {factor};"));
+        }
         scale
     }
 
@@ -263,7 +268,7 @@ impl Grids {
             });
             let level = k.reg(RegClass::B32);
             k.line(format!("bfe.u32 {level}, {levels}, {}, 4;", 4 * b));
-            (codes, vec![Self::scale(k, level, factor)])
+            (codes, vec![Self::scale(k, level, Some(factor))], None)
         })
     }
 
@@ -307,26 +312,43 @@ impl Grids {
             });
             let level = k.reg(RegClass::B32);
             k.line(format!("shr.u32 {level}, {word}, 28;"));
-            (codes, vec![Self::scale(k, level, factor)])
+            (codes, vec![Self::scale(k, level, Some(factor))], None)
         })
     }
 
-    /// The scales of a block's halves, four bits each of the byte `at` bytes behind `row`.
-    fn halves(k: &mut KernelBuilder, row: Reg, at: u32, factor: Reg) -> Vec<Reg> {
+    /// The scales of a block's halves, four bits each of the byte `at` bytes behind `row`, and `factor` where `by` leaves
+    /// it out of them.
+    fn halves(
+        k: &mut KernelBuilder,
+        by: Int8Codes,
+        row: Reg,
+        at: u32,
+        factor: Reg,
+    ) -> (Vec<Reg>, Option<Reg>) {
+        let (within, behind) = match by {
+            Int8Codes::Eight => (Some(factor), None),
+            Int8Codes::Sixteen => (None, Some(factor)),
+        };
         let both = k.reg(RegClass::B32);
         k.line(format!("ld.shared.u8 {both}, [{row}+{at}];"));
-        [0, 4]
-            .map(|from| {
-                let level = k.reg(RegClass::B32);
-                k.line(format!("bfe.u32 {level}, {both}, {from}, 4;"));
-                Self::scale(k, level, factor)
-            })
-            .to_vec()
+        let scales = [0, 4].map(|from| {
+            let level = k.reg(RegClass::B32);
+            k.line(format!("bfe.u32 {level}, {both}, {from}, 4;"));
+            Self::scale(k, level, within)
+        });
+        (scales.to_vec(), behind)
     }
 
     /// Two blocks of an `IQ2_XS` row: a halfword for eight columns, nine bits of index under seven of signs. A level is an
     /// eighth of its grid value.
-    fn iq2_xs(&self, k: &mut KernelBuilder, row: Reg, down: u32, pair: u32) -> [Coded; 2] {
+    fn iq2_xs(
+        &self,
+        k: &mut KernelBuilder,
+        by: Int8Codes,
+        row: Reg,
+        down: u32,
+        pair: u32,
+    ) -> [Coded; 2] {
         let factor = Self::factor(k, row, down, 8);
         let own = k.reg(RegClass::B32);
         k.line(format!("mad.lo.u32 {own}, {}, 2, {row};", self.side));
@@ -340,7 +362,8 @@ impl Grids {
                 k.line(format!("shr.u32 {signs}, {both}, 9;"));
                 self.signed(k, index, signs)
             });
-            (codes, Self::halves(k, row, down + 66 + block, factor))
+            let (scales, factor) = Self::halves(k, by, row, down + 66 + block, factor);
+            (codes, scales, factor)
         })
     }
 
@@ -359,6 +382,7 @@ impl Grids {
     fn iq2_s(
         &self,
         k: &mut KernelBuilder,
+        by: Int8Codes,
         [row, near]: [Reg; 2],
         down: u32,
         pair: u32,
@@ -384,7 +408,8 @@ impl Grids {
                 let mask = mask(k, signs);
                 negated(k, levels, mask)
             });
-            (codes, Self::halves(k, row, down + 74 + block, factor))
+            let (scales, factor) = Self::halves(k, by, row, down + 74 + block, factor);
+            (codes, scales, factor)
         })
     }
 
@@ -425,7 +450,7 @@ impl Grids {
                 codes
             });
             k.line(format!("bfe.u32 {level}, {half_word}, 12, 3;"));
-            (codes, vec![Self::scale(k, level, factor)])
+            (codes, vec![Self::scale(k, level, Some(factor))], None)
         })
     }
 }

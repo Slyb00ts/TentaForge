@@ -41,7 +41,7 @@ use tenta_cache::capacity::UNMAPPED;
 use tenta_cache::device_ledger::Account;
 use tenta_cache::one_budget::PoolMode;
 use tenta_core_types::ContentHash;
-use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_Q8_BLOCKS};
+use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
     KvBlockBytesRepr, ModelShapeRepr, PlacementLedgerRepr, PrecisionRoleRepr as Role,
     SamplingParamsRepr, WorkspacePolicyRepr as Policy, precision_role as role,
@@ -194,8 +194,8 @@ pub(crate) fn kv_block_bytes(key: u32, value: u32) -> NvidiaResult<KvBlockBytesR
         value_bytes_per_block: values / layers,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
-        // A budget cut to the cache's reach would leave the recurrent state no room.
-        most_pool_bytes: 0,
+        // The blocks the block table names. A span by layers is cut there; a budget, which holds the recurrent states too, is not.
+        most_pool_bytes: crate::plugin::models::addressable_pool_blocks(0).saturating_mul(block),
     })
 }
 
@@ -203,12 +203,13 @@ pub(crate) fn kv_block_bytes(key: u32, value: u32) -> NvidiaResult<KvBlockBytesR
 ///
 /// The cache pair has to be asked for and required, since no other precision of it exists here and a reader of FP8 keys and
 /// values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a block of 32, where the
-/// plan asks for it (ADR-0050 amendment of 2026-12-22). The rest of the arithmetic is the model's own. A preferred entry
+/// plan asks for it (ADR-0050 amendment of 2026-12-22). A decode row's read 16-bit ones where the plan requires them, and
+/// where it prefers them on a target of [`CODED_TURNS`]. The rest of the arithmetic is the model's own. A preferred entry
 /// for anything else falls back to it and says so.
 ///
 /// # Errors
 /// A cache pair that is not required in FP8 E4M3, or a required entry this engine does not compute.
-pub(crate) fn resolve_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
+pub(crate) fn resolve_plan(plan: &[Role], target: Option<(u32, u32)>) -> Result<Vec<Role>, String> {
     let asked = |wanted: &Role| {
         plan.iter().any(|entry| {
             entry.role == wanted.role
@@ -233,6 +234,11 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
                     entry.encoding == PLAN_FP8_E4M3 && entry.parameters == [0; 4]
                 }
                 role::PROMPT_ACTIVATION => native || codes_a_prompt(entry),
+                role::DECODE_ACTIVATION => {
+                    let asked = entry.requirement == Role::REQUIRED;
+                    let gains = target.is_some_and(|target| CODED_TURNS.contains(&target));
+                    native || codes_a_turn(entry) && (asked || gains)
+                }
                 role::POOL_ACCOUNTING => {
                     crate::plugin::precision::one_budget(std::slice::from_ref(entry))
                 }
@@ -277,10 +283,21 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
         .collect()
 }
 
+/// Compute capabilities whose decode rows read 16-bit codes where a plan leaves them the choice. A round of 32 rows takes
+/// 42 % less on the RTX 3090, whose products are bound by arithmetic, and one row takes the same. The GB10 waits for memory
+/// up to eight rows, where the codes cost it time.
+const CODED_TURNS: &[(u32, u32)] = &[(8, 6), (8, 9)];
+
 /// Whether an entry is the prompt's INT8 activations, a scale a block of 32.
 fn codes_a_prompt(entry: &Role) -> bool {
     entry.role == role::PROMPT_ACTIVATION
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
+}
+
+/// Whether an entry is the decode rows' 16-bit activations, a scale a block of 32.
+fn codes_a_turn(entry: &Role) -> bool {
+    entry.role == role::DECODE_ACTIVATION
+        && (entry.encoding, entry.parameters) == (PLAN_INT16, [0; 4])
 }
 
 /// The seats that the answers to a plan ask for, over stages that end at `ends` where it is a span.
@@ -289,6 +306,7 @@ fn seat_plan(places: NanoSeatPlaces, answers: &[Role], ends: Option<&[usize]>) -
         ends: ends.map(<[usize]>::to_vec),
         places,
         coded_prompt: answers.iter().any(codes_a_prompt),
+        coded_turns: answers.iter().any(codes_a_turn),
     }
 }
 
@@ -376,8 +394,9 @@ pub(crate) struct NanoHolding {
     pub(crate) state: u64,
     pub(crate) scratch: u64,
     pub(crate) host: u64,
-    /// Whether the prompt runs on INT8 activations, which the sealed model's plan names.
+    /// Whether the prompt runs on INT8 activations and a decode row on 16-bit ones, which the sealed model's plan names.
     pub(crate) coded_prompt: bool,
+    pub(crate) coded_turns: bool,
 }
 
 impl NanoHolding {
@@ -431,6 +450,7 @@ impl NanoHolding {
                 scratch,
                 host: if stage == 0 { host } else { 0 },
                 coded_prompt: seat.coded_prompt,
+                coded_turns: seat.coded_turns,
             });
         }
         Ok(answers)
@@ -452,7 +472,8 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
-    let answers = resolve_plan(&beside.plan).map_err(NvidiaRefusal::NotComputed)?;
+    let answers =
+        resolve_plan(&beside.plan, query.compute_capability).map_err(NvidiaRefusal::NotComputed)?;
     let seat = seat_plan(places, &answers, None);
     let held = NanoHolding::of(&beside.manifest, &seat, (&[u64::MAX], u64::MAX))?;
     let [held] = held[..] else {
@@ -544,7 +565,8 @@ pub(crate) fn stage_working_parts(
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
-    let answers = resolve_plan(&beside.plan).map_err(NvidiaRefusal::NotComputed)?;
+    let answers =
+        resolve_plan(&beside.plan, query.compute_capability).map_err(NvidiaRefusal::NotComputed)?;
     let seat = seat_plan(places, &answers, Some(ends));
     let cards = vec![u64::MAX; ends.len()];
     let held = NanoHolding::of(&beside.manifest, &seat, (&cards, u64::MAX))?;

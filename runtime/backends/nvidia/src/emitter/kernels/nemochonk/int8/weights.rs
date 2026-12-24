@@ -192,12 +192,17 @@ impl Int8Weights {
         (field.bytes + 16 - self.align()).div_ceil(16)
     }
 
-    /// Bytes between two rows of a stage in shared memory.
+    /// Bytes between two rows of a stage in shared memory. Those that a grid is looked up for are read a byte or two at a
+    /// time, by all lanes of a warp together, so their rows lie an odd number of pieces apart: then eight rows begin in eight
+    /// different places of a line of the memory, and no read waits for another's bank.
     pub(super) const fn pitch(self) -> u32 {
         let (fields, mut i, mut pieces) = (self.fields(), 0, 0);
         while i < fields.len() {
             pieces += self.pieces(&fields[i]);
             i += 1;
+        }
+        if self.tabled() {
+            pieces |= 1;
         }
         16 * pieces
     }

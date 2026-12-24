@@ -150,6 +150,8 @@ fn a_block_is_priced_as_the_cache_is_cut() {
     let price = kv_block_bytes(FP8, FP8).unwrap();
     let layer = price.key_bytes_per_block + price.value_bytes_per_block;
     assert_eq!(layer * price.cache_layers, block_bytes(&LAYERS));
+    // The blocks that the block table names.
+    assert_eq!(price.most_pool_bytes, 131_072 * block_bytes(&LAYERS));
     // Keys of 256 bytes a position with index rows of 128, and values of 256.
     assert_eq!(price.key_bytes_per_block, 384 * BLOCK as u64);
     assert_eq!(price.value_bytes_per_block, 256 * BLOCK as u64);
@@ -161,7 +163,7 @@ fn a_block_is_priced_as_the_cache_is_cut() {
 /// The FP8 cache pair has to be required, and is answered as asked.
 #[test]
 fn a_plan_has_to_require_the_fp8_cache() {
-    let answers = resolve_plan(&plan_with(&[])).unwrap();
+    let answers = resolve_plan(&plan_with(&[]), RTX_3090).unwrap();
     assert!(answers.iter().zip(plan_with(&[])).all(|(answer, asked)| {
         (answer.role, answer.encoding, answer.reason)
             == (asked.role, PLAN_FP8_E4M3, Role::REASON_HONOURED)
@@ -177,7 +179,11 @@ fn a_plan_has_to_require_the_fp8_cache() {
         vec![key, half],
         vec![key, with_a_parameter],
     ] {
-        assert!(resolve_plan(&plan).unwrap_err().contains("FP8 E4M3"));
+        assert!(
+            resolve_plan(&plan, RTX_3090)
+                .unwrap_err()
+                .contains("FP8 E4M3")
+        );
     }
 }
 
@@ -197,9 +203,9 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     ];
     for (id, encoding, parameters) in not_computed {
         let entry = |requirement| Role::request(id, requirement, encoding, parameters);
-        let why = resolve_plan(&plan_with(&[entry(Role::REQUIRED)])).unwrap_err();
+        let why = resolve_plan(&plan_with(&[entry(Role::REQUIRED)]), RTX_3090).unwrap_err();
         assert!(why.contains("does not compute"), "role {id}: {why}");
-        let answer = resolve_plan(&plan_with(&[entry(Role::PREFERRED)])).unwrap()[2];
+        let answer = resolve_plan(&plan_with(&[entry(Role::PREFERRED)]), RTX_3090).unwrap()[2];
         assert_eq!((answer.role, answer.encoding), (id, Role::NATIVE));
         assert_eq!(answer.parameters, [0; 4], "role {id}");
         assert_ne!(answer.reason, Role::REASON_HONOURED, "role {id}");
@@ -219,40 +225,80 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
         };
         Role::request(id, Role::REQUIRED, encoding, parameters)
     });
-    let answers = resolve_plan(&plan_with(&computed)).unwrap();
+    let answers = resolve_plan(&plan_with(&computed), RTX_3090).unwrap();
     assert!(answers.iter().all(|it| it.reason == Role::REASON_HONOURED));
 }
 
-/// A prompt's INT8 activations have a scale a block of 32: the plan names them, and the seat it is cut to computes them.
+/// The compute capability of the RTX 3090.
+const RTX_3090: Option<(u32, u32)> = Some((8, 6));
+
+/// A prompt's INT8 activations and a decode row's 16-bit ones have a scale a block of 32: the plan names either, and the seat
+/// it is cut to computes that one.
 #[test]
-fn a_prompt_reads_codes_only_where_the_plan_asks_for_them() {
-    let asked = |requirement, parameters| {
-        plan_with(&[Role::request(
-            role::PROMPT_ACTIVATION,
-            requirement,
-            PLAN_Q8_BLOCKS,
-            parameters,
-        )])
-    };
-    let coded = |plan: &[Role]| {
-        let answers = resolve_plan(plan).unwrap();
-        (
-            answers[2..].to_vec(),
-            seat_plan(NanoSeatPlaces::alone(BLOCK), &answers, None).coded_prompt,
-        )
-    };
-    let plan = asked(Role::REQUIRED, [0; 4]);
-    let (answers, computed) = coded(&plan);
-    assert!(computed);
-    assert_eq!(answers[0].reason, Role::REASON_HONOURED);
-    assert_eq!(
-        (answers[0].encoding, answers[0].parameters),
-        (PLAN_Q8_BLOCKS, [0; 4])
-    );
-    assert!(!coded(&plan_with(&[])).1);
-    for parameters in [[1, 0, 0, 0], [0, 1, 0, 0]] {
-        resolve_plan(&asked(Role::REQUIRED, parameters)).unwrap_err();
-        assert!(!coded(&asked(Role::PREFERRED, parameters)).1);
+fn a_road_reads_codes_only_where_the_plan_asks_for_them() {
+    for (role, encoding, own) in [
+        (role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS, [true, false]),
+        (role::DECODE_ACTIVATION, PLAN_INT16, [false, true]),
+    ] {
+        let asked = |requirement, encoding, parameters| {
+            plan_with(&[Role::request(role, requirement, encoding, parameters)])
+        };
+        let coded = |plan: &[Role]| {
+            let answers = resolve_plan(plan, RTX_3090).unwrap();
+            let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), &answers, None);
+            (answers[2], [seat.coded_prompt, seat.coded_turns])
+        };
+        for requirement in [Role::REQUIRED, Role::PREFERRED] {
+            let (answer, computed) = coded(&asked(requirement, encoding, [0; 4]));
+            assert_eq!(computed, own);
+            assert_eq!(answer.reason, Role::REASON_HONOURED);
+            assert_eq!((answer.encoding, answer.parameters), (encoding, [0; 4]));
+            let exact = coded(&asked(requirement, Role::NATIVE, [0; 4]));
+            assert_eq!(exact.1, [false; 2]);
+        }
+        // a scale of another block, or the other road's codes
+        let other = PLAN_Q8_BLOCKS + PLAN_INT16 - encoding;
+        for (encoding, parameters) in [
+            (encoding, [1, 0, 0, 0]),
+            (encoding, [0, 1, 0, 0]),
+            (other, [0; 4]),
+        ] {
+            resolve_plan(&asked(Role::REQUIRED, encoding, parameters), RTX_3090).unwrap_err();
+            let (answer, computed) = coded(&asked(Role::PREFERRED, encoding, parameters));
+            assert_eq!(computed, [false; 2]);
+            assert_eq!(answer.reason, Role::REASON_NOT_COMPUTED);
+        }
+    }
+    let answers = resolve_plan(&plan_with(&[]), RTX_3090).unwrap();
+    let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), &answers, None);
+    assert_eq!([seat.coded_prompt, seat.coded_turns], [false; 2]);
+}
+
+/// The GB10 and a target nobody measured decode over 16-bit codes only where the plan requires them. A prompt has no such
+/// choice.
+#[test]
+fn a_preferred_code_of_a_decode_row_is_taken_where_it_gains() {
+    for (target, gains) in [
+        (RTX_3090, true),
+        (Some((8, 9)), true),
+        (Some((12, 1)), false),
+        (Some((10, 0)), false),
+        (None, false),
+    ] {
+        for (role, encoding, preferred) in [
+            (role::DECODE_ACTIVATION, PLAN_INT16, gains),
+            (role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS, true),
+        ] {
+            for (requirement, taken) in [(Role::REQUIRED, true), (Role::PREFERRED, preferred)] {
+                let entry = Role::request(role, requirement, encoding, [0; 4]);
+                let answer = resolve_plan(&plan_with(&[entry]), target).unwrap()[2];
+                let expected = match taken {
+                    true => (encoding, Role::REASON_HONOURED),
+                    false => (Role::NATIVE, Role::REASON_NOT_COMPUTED),
+                };
+                assert_eq!((answer.encoding, answer.reason), expected, "{target:?}");
+            }
+        }
     }
 }
 

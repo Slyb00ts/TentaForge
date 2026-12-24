@@ -240,10 +240,10 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    /// Seal the weights, each part with its own. `coded` is the plan's choice of the prompt arithmetic.
+    /// Seal the weights, each part with its own. `coded` are the plan's choices of the prompt's and the decode's arithmetic.
     fn finish(
         self,
-        coded: bool,
+        coded: [bool; 2],
         parts: impl IntoIterator<Item = NanoPart>,
     ) -> Result<Vec<NanoArenas>, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
@@ -251,7 +251,7 @@ impl NanoArenaUpload {
             buffer.card().synchronize()?;
         }
         let layout = Arc::new(layout);
-        let prompt = PromptShape::of(experts.is_some(), coded);
+        let prompt = PromptShape::of(experts.is_some(), coded[0]);
         // A cached target is one part, which takes the only store.
         let (mut buffers, mut experts) = (buffers.into_iter(), experts);
         parts
@@ -263,6 +263,7 @@ impl NanoArenaUpload {
                 }
                 Ok(NanoArenas {
                     prompt,
+                    turns: coded[1].then_some(Int8Codes::Sixteen),
                     layout: Arc::clone(&layout),
                     part,
                     buffers: own,
@@ -294,6 +295,8 @@ pub struct NanoArenas {
     experts: Option<ExpertStore>,
     /// The prompt blocks of this form. Its seat is priced and bound for them.
     prompt: PromptShape,
+    /// The codes that the products of a decode row read, where the plan asks for any.
+    turns: Option<Int8Codes>,
     /// Where the coordinator's F32 matrices that a binding asked about lie, and whether each holds BF16 values since.
     narrowed: Mutex<BTreeMap<u64, bool>>,
 }
@@ -305,6 +308,10 @@ impl NanoArenas {
 
     fn prompt(&self) -> PromptShape {
         self.prompt
+    }
+
+    fn turns(&self) -> Option<Int8Codes> {
+        self.turns
     }
 
     /// The layers that these weights are of.
@@ -439,6 +446,7 @@ mod tests {
         NanoSeatPlan {
             places: NanoSeatPlaces::alone(positions),
             coded_prompt: false,
+            coded_turns: false,
             ends: None,
         }
     }
@@ -548,6 +556,7 @@ mod tests {
 
 #[path = "nano_products.rs"]
 mod products;
+use crate::emitter::kernels::nemochonk::int8::Int8Codes;
 pub use products::{NanoFeedForward, Projection};
 use products::{PromptShape, handoff_bytes};
 
@@ -584,6 +593,8 @@ pub struct NanoSeatPlan {
     /// Whether the linear projections of a prompt read INT8 activations (ADR-0050 amendment of 2026-12-22). The rows
     /// of a decode step never do.
     pub coded_prompt: bool,
+    /// Whether the products of a decode row read 16-bit ones (ADR-0050 amendment of 2026-12-23), which changes no price.
+    pub coded_turns: bool,
     /// The layers that the stages of a span by layers end at, a card each. `None` runs every layer on one card.
     pub ends: Option<Vec<usize>>,
 }
@@ -941,7 +952,9 @@ impl NanoTargetUpload {
             return Err("wrong Nano target seal address".into());
         }
         let cuts: Vec<_> = self.parts.iter().map(|part| part.part.clone()).collect();
-        let weights = self.upload.finish(self.plan.coded_prompt, cuts)?;
+        let weights = self
+            .upload
+            .finish([self.plan.coded_prompt, self.plan.coded_turns], cuts)?;
         let mut sessions = Vec::with_capacity(weights.len());
         for (weights, part) in weights.into_iter().zip(&self.parts) {
             let (device, host) = &part.before;

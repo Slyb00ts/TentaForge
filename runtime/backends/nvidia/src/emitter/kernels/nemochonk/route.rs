@@ -1,9 +1,10 @@
 // =============================================================================
 // File: route.rs
 // Description: Pick and weigh the ten experts of every Nano decode row of a pass on the card that holds them.
-// Example: let kernel = nano_route(Target::Sm86, Jobs::Own)?;
+// Example: let kernel = nano_route(Target::Sm86, Jobs::Own, None)?;
 // =============================================================================
 
+use super::int8::{CODED, Int8Codes, code_lane};
 use super::residual::{EXPERT_WIDTH, NANO_LOCAL_ROW};
 use super::sparse::power;
 use crate::emitter::kernels::nano_product::block_descriptors;
@@ -153,14 +154,30 @@ fn emit_rank(k: &mut KernelBuilder, from: Reg, count: u32, [key, own, rank]: [Re
 ///
 /// Under [`Jobs::Shared`] it writes no descriptor. The latent rows lie where `shared` has them, and the places of a row's
 /// head name its experts.
+///
+/// Where the banks read `codes`, it leaves the latent rows in them, where `shared` has them, and its own descriptors are
+/// `shared`'s tiles, one for each pick.
 /// # Errors
 /// Invalid PTX or unsupported target.
-pub fn nano_route(target: Target, jobs: Jobs) -> Result<PtxKernel, EmitError> {
-    let (name, latent_at) = match jobs {
-        Jobs::Own => ("nano_route", LATENT_AT),
-        Jobs::Shared => ("nano_route_shared", shared::LATENT_AT),
+pub fn nano_route(
+    target: Target,
+    jobs: Jobs,
+    codes: Option<Int8Codes>,
+) -> Result<PtxKernel, EmitError> {
+    let name = match jobs {
+        Jobs::Own => "nano_route",
+        Jobs::Shared => "nano_route_shared",
     };
-    let mut k = KernelBuilder::new(target, name)?;
+    let latent_at = match (jobs, codes) {
+        (Jobs::Own, None) => LATENT_AT,
+        _ => shared::LATENT_AT,
+    };
+    let latent_row = codes.map_or(4 * LATENT, |codes| codes.row_bytes(EXPERT_WIDTH) as u32);
+    let bits = codes.map_or("", |codes| match codes {
+        Int8Codes::Eight => "_int8",
+        Int8Codes::Sixteen => "_int16",
+    });
+    let mut k = KernelBuilder::new(target, &format!("{name}{bits}"))?;
     k.exact_block(route_grid(1).block)?;
     k.shared(SHARED, 0);
     for name in ["scores", "bias", "packet", "gates"] {
@@ -194,25 +211,39 @@ pub fn nano_route(target: Target, jobs: Jobs) -> Result<PtxKernel, EmitError> {
     let plane = k.reg(RegClass::B64);
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
     k.line(format!("mov.u32 {rows}, %nctaid.x;"));
-    k.line(format!("mul.lo.u32 {latent}, {row}, {};", 4 * LATENT));
+    k.line(format!("mul.lo.u32 {below}, {row}, {};", 4 * LATENT));
     k.line(format!(
-        "mad.lo.u32 {below}, {rows}, {}, {latent};",
+        "mad.lo.u32 {below}, {rows}, {}, {below};",
         4 * EXPERTS
     ));
+    k.line(format!("mul.lo.u32 {latent}, {row}, {latent_row};"));
     k.line(format!(
         "mad.lo.u32 {latent}, {rows}, {latent_at}, {latent};"
     ));
+    if let Some(codes) = codes {
+        let [columns, first] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        k.line(format!("mul.lo.u32 {first}, {warp}, {CODED};"));
+        k.line(format!("setp.ge.u32 {out}, {first}, {LATENT};"));
+        k.line(format!("@{out} bra coded;"));
+        k.line(format!("mov.u32 {columns}, {LATENT};"));
+        k.line(format!("mad.wide.u32 {from}, {below}, 1, {scores};"));
+        k.line(format!("mad.wide.u32 {to}, {latent}, 1, {packet};"));
+        code_lane(&mut k, codes, [columns, first, local], [from, to]);
+        k.label("coded")?;
+    }
     k.line(format!("mad.wide.u32 {plane}, {lane}, 4, {scores};"));
     k.line(format!(
         "mad.wide.u32 {from}, {row}, {}, {plane};",
         4 * EXPERTS
     ));
     k.line(format!("mad.wide.u32 {plane}, {below}, 1, {plane};"));
-    k.line(format!("mad.wide.u32 {to}, {lane}, 4, {packet};"));
-    k.line(format!("mad.wide.u32 {to}, {latent}, 1, {to};"));
     k.line(format!("ld.global.f32 {value}, [{plane}];"));
     k.line(format!("testp.finite.f32 {good}, {value};"));
-    k.line(format!("st.global.f32 [{to}], {value};"));
+    if codes.is_none() {
+        k.line(format!("mad.wide.u32 {to}, {lane}, 4, {packet};"));
+        k.line(format!("mad.wide.u32 {to}, {latent}, 1, {to};"));
+        k.line(format!("st.global.f32 [{to}], {value};"));
+    }
     k.line(format!(
         "setp.lt.u32 {second}, {lane}, {};",
         LATENT - EXPERTS
@@ -221,7 +252,9 @@ pub fn nano_route(target: Target, jobs: Jobs) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.f32 {value}, [{plane}+{}];", 4 * EXPERTS));
     k.line(format!("testp.finite.f32 {finite}, {value};"));
     k.line(format!("and.pred {good}, {good}, {finite};"));
-    k.line(format!("st.global.f32 [{to}+{}], {value};", 4 * EXPERTS));
+    if codes.is_none() {
+        k.line(format!("st.global.f32 [{to}+{}], {value};", 4 * EXPERTS));
+    }
     k.label("scored")?;
 
     // The sigmoid of the score, and the corrected one as a key whose unsigned order is that of the numbers.
@@ -305,6 +338,18 @@ pub fn nano_route(target: Target, jobs: Jobs) -> Result<PtxKernel, EmitError> {
     k.line(format!("st.global.u32 [{gates}+{}], {place};", 4 * PICKS));
 
     if jobs == Jobs::Shared {
+        k.label("done")?;
+        k.line("ret;");
+        return k.finish();
+    }
+
+    if let Some(codes) = codes {
+        shared::own_tiles(
+            &mut k,
+            codes,
+            [packet, up, down],
+            [rows, job, expert, latent],
+        );
         k.label("done")?;
         k.line("ret;");
         return k.finish();

@@ -8,7 +8,7 @@
 //! factor. A code `q` stands for `q - 32`. The program multiplies `4 q - 128`, which is one shift and two selects from
 //! the file's bits, and takes a quarter of the factor, so the product is the same number.
 
-use super::Block;
+use super::{Block, Int8Codes};
 use crate::emitter::{KernelBuilder, Reg, RegClass};
 
 /// Registers of one row in a stage: four words of low nibbles, two of top bits and a quarter of the factor.
@@ -84,8 +84,15 @@ fn codes(k: &mut KernelBuilder, low: Reg, tops: Reg, b: u32) -> Reg {
     codes
 }
 
-/// Blocks `2 pair` and `2 pair + 1` of the stage.
-pub(super) fn blocks(k: &mut KernelBuilder, held: &Held, down: u32, pair: u32) -> [Block; 2] {
+/// Blocks `2 pair` and `2 pair + 1` of the stage, for activations in codes `by`.
+pub(super) fn blocks(
+    k: &mut KernelBuilder,
+    by: Int8Codes,
+    held: &Held,
+    (down, pair): (u32, u32),
+) -> [Block; 2] {
+    let factors = held.rows.each_ref().map(|row| row.factor);
+    let whole = by == Int8Codes::Eight;
     // a row's four scales of the pair, two for each block
     let scales = [0, 1].map(|row: usize| {
         let halves = [0, 2].map(|at| {
@@ -104,10 +111,9 @@ pub(super) fn blocks(k: &mut KernelBuilder, held: &Held, down: u32, pair: u32) -
                 0x7650 + byte
             ));
             k.line(format!("sub.rn.f32 {scale}, {scale}, 0f4b000080;"));
-            k.line(format!(
-                "mul.rn.f32 {scale}, {scale}, {};",
-                held.rows[row].factor
-            ));
+            if whole {
+                k.line(format!("mul.rn.f32 {scale}, {scale}, {};", factors[row]));
+            }
             scale
         })
     });
@@ -122,6 +128,7 @@ pub(super) fn blocks(k: &mut KernelBuilder, held: &Held, down: u32, pair: u32) -
             scales: [0, 1]
                 .map(|half| scales.map(|row| row[2 * side + half]))
                 .to_vec(),
+            factor: (!whole).then_some(factors),
             least: None,
         }
     })

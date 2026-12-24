@@ -163,7 +163,7 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
         }
     };
     match op {
-        "mov.b32" | "mov.u32" => a[0],
+        "mov.b32" | "mov.u32" | "mov.b64" => a[0],
         "add.u32" | "add.u64" | "add.s64" => a[0].wrapping_add(a[1]),
         "sub.u32" => a[0].wrapping_sub(a[1]),
         "mul.lo.u32" => low(0).wrapping_mul(low(1)),

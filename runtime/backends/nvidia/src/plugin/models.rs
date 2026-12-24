@@ -2603,7 +2603,10 @@ impl Models {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
         }
         if let Some(nano) = record.nano.as_mut() {
-            let answers = match crate::plugin::nano::resolve_plan(plan) {
+            let answers = match crate::plugin::nano::resolve_plan(
+                plan,
+                Some(record.card.info().compute_capability),
+            ) {
                 Ok(answers) => answers,
                 Err(why) => return Ok(Err(why)),
             };
@@ -2820,13 +2823,22 @@ impl Models {
         {
             entry.encoding = crate::plugin::precision::PLAN_BF16;
         }
-        // Nano's INT8 prompt products (ADR-0050 amendment of 2026-12-23) are echoed the same way, its decode's are exact
-        if record.nano.is_some_and(|nano| nano.coded_prompt)
-            && let Some(entry) = plan.iter_mut().find(|entry| {
-                entry.role == tenta_device::plugin::repr::precision_role::PROMPT_ACTIVATION
-            })
-        {
-            entry.encoding = crate::plugin::precision::PLAN_Q8_BLOCKS;
+        // Nano's INT8 prompt products and the 16-bit codes of its decode rows (both ADR-0050 amendments of 2026-12-23) are
+        // echoed the same way
+        if let Some(nano) = record.nano {
+            use crate::plugin::precision::{PLAN_INT16, PLAN_Q8_BLOCKS};
+            use tenta_device::plugin::repr::precision_role::{
+                DECODE_ACTIVATION, PROMPT_ACTIVATION,
+            };
+            for (role, coded, encoding) in [
+                (PROMPT_ACTIVATION, nano.coded_prompt, PLAN_Q8_BLOCKS),
+                (DECODE_ACTIVATION, nano.coded_turns, PLAN_INT16),
+            ] {
+                let entry = plan.iter_mut().find(|entry| coded && entry.role == role);
+                if let Some(entry) = entry {
+                    entry.encoding = encoding;
+                }
+            }
         }
         // the load-time `Q8_0` copy the load honoured (role 26) is echoed with its scope, so the host reads what the
         // sealed model computes (the operator's `q8-copy` names the layers' copy a lossy decode)

@@ -501,7 +501,7 @@ impl NanoSession {
 
     /// How the rows of one cut run. A row alone takes the decode road, unless the prompt has arithmetic of its own.
     pub(super) fn prompt_turn(&self, tokens: usize) -> NanoTurn {
-        if tokens == 1 && !self.ops.weights.prompt().coded {
+        if tokens == 1 && self.ops.weights.prompt().codes.is_none() {
             NanoTurn::Row
         } else {
             NanoTurn::Block(tokens)
