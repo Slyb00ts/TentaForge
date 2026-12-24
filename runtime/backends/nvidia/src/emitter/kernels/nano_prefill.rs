@@ -38,10 +38,10 @@
 //! bit of the token count, which [`prefill_grid`] keeps at zero. The compiler cannot know that, so it keeps
 //! the loads.
 //!
-//! **Resources.** No shared memory and no barrier. A block is eight warps over 32 rows and 16 tokens, so its
-//! warps share weight and activation lines in L1. Neighbouring blocks in x hold the same rows and share
-//! them in L2. The program asks for one resident block, which leaves a lane 255 registers, and allows no
-//! local memory, so a load refuses a build that spills.
+//! **Resources.** No shared memory and no barrier. A block is eight warps over 32 rows and 16 tokens, or four over
+//! 16 rows and 8 tokens, so its warps share weight and activation lines in L1. Neighbouring blocks in x hold the
+//! same rows and share them in L2. The program asks for one resident block, or for two of the narrow ones, which
+//! leaves a lane 255 registers, and allows no local memory, so a load refuses a build that spills.
 
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -77,7 +77,7 @@ struct Cut {
     ahead: u32,
 }
 
-/// The cut of every full block. A lane holds 64 sums under it.
+/// The cut of the blocks that [`NARROW`] and [`LOOKED_UP`] leave. A lane holds 64 sums under it.
 const CUT: Cut = Cut {
     tile: [8, 8],
     warps: [4, 2],
@@ -85,7 +85,39 @@ const CUT: Cut = Cut {
     ahead: 0,
 };
 
+/// The cut of a block of eight tokens, and of up to three. Its blocks are half as large and two are resident, so more of a
+/// matrix is on its way at once: eight rows of a decode pass take 19 to 53 % less on the 3090 and 3 to 36 % less on the GB10.
+/// Six rows fill one and a half of its blocks and lose up to a fifth, so four to seven keep [`CUT`].
+const NARROW: Cut = Cut {
+    tile: [4, 8],
+    warps: [4, 1],
+    resident: 2,
+    ahead: 0,
+};
+
+/// The cut of an IQ4_XS block of sixteen tokens and more. It decodes that encoding once for all sixteen, 13 to 15 % less time on the
+/// GB10 and as much on the 3090.
+const LOOKED_UP: Cut = Cut {
+    tile: [4, 16],
+    warps: [8, 1],
+    resident: 1,
+    ahead: 0,
+};
+
+/// The fewest tokens of the blocks that share a program, which a matrix has one of for each entry. A block takes the first that
+/// it fills.
+pub const BLOCKS: [u32; 5] = [LOOKED_UP.tile[1], NARROW.tile[1] + 1, NARROW.tile[1], 4, 2];
+
 impl Cut {
+    /// The cut of a block of `tokens`.
+    const fn of(ggml: u32, tokens: u32) -> Self {
+        match (ggml, tokens) {
+            (_, 0..=3 | 8) => NARROW,
+            (23, 16..) => LOOKED_UP,
+            _ => CUT,
+        }
+    }
+
     /// The same cut as a target reads an encoding. The memory of the GB10 answers these faster where the second cache was asked
     /// a turn before the first: 2 to 32 tokens of a matrix of 4,608 or 9,216 rows took 6 to 18 % less. IQ4_XS and the
     /// encodings without blocks do not gain.
@@ -161,7 +193,9 @@ pub fn prefill_grid(
     bytes: [u64; 3],
 ) -> Option<LaunchConfig> {
     let stride = row_bytes(ggml, width)?;
-    let launch = CUT.fit([rows, tokens])?.launch([rows, tokens]);
+    let launch = Cut::of(ggml, tokens)
+        .fit([rows, tokens])?
+        .launch([rows, tokens]);
     if launch.grid[1] > MOST_ROW_BLOCKS || tokens > i32::MAX as u32 {
         return None;
     }
@@ -192,8 +226,8 @@ pub fn prefill_views(ggml: u32, views: [(u64, u64); 3]) -> bool {
 }
 
 /// The program of one coordinator matrix over a prompt block, and its launch. `activate` belongs to the up
-/// projections alone. The program depends on the token count only below eight tokens, so a caller keeps it
-/// and asks [`prefill_grid`] for the launch of another block.
+/// projections alone. The program depends on the tokens only through the entry of [`BLOCKS`] they fill, so a caller keeps
+/// it and asks [`prefill_grid`] for the launch of another block.
 /// # Errors
 /// An encoding, shape or byte count outside the contract, or invalid PTX.
 pub fn prefill_product(
@@ -205,7 +239,10 @@ pub fn prefill_product(
     activate: bool,
 ) -> Result<(PtxKernel, LaunchConfig), EmitError> {
     let invalid = EmitError::BadOperand("invalid Nano prompt block");
-    let (Some(launch), Some(cut)) = (prefill_grid(ggml, width, axes, bytes), CUT.fit(axes)) else {
+    let (Some(launch), Some(cut)) = (
+        prefill_grid(ggml, width, axes, bytes),
+        Cut::of(ggml, axes[1]).fit(axes),
+    ) else {
         return Err(invalid);
     };
     let cut = cut.ahead(target, ggml);

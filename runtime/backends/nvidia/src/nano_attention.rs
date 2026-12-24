@@ -185,8 +185,6 @@ pub(crate) struct AttentionShape {
 /// each seat, and the picks of a group at the start of the answers.
 #[derive(Clone, Copy)]
 struct Places {
-    reach: usize,
-    cached: usize,
     faults: usize,
     slices: usize,
     heads: usize,
@@ -205,17 +203,14 @@ impl Places {
             rows,
             lanes,
         } = shape;
-        let reach = LANE * rows;
-        let cached = reach + REACH * rows;
-        let faults = (cached + PLACE * rows).next_multiple_of(16);
+        // What a pass sends lies packed at the start: its lanes, then their reach, then the cache rows.
+        let faults = ((LANE + REACH + PLACE) * rows).next_multiple_of(16);
         let slices = (faults + FAULT * rows).next_multiple_of(16);
         let heads = slices + SLICES;
         let tables = heads + seats * LIST;
         let table = 4 * window.div_ceil(POSITIONS);
         let answers = (tables + seats * table).next_multiple_of(256);
         Self {
-            reach,
-            cached,
             faults,
             slices,
             heads,
@@ -432,14 +427,8 @@ impl SeatAttention {
             .flat_map(|group| &group.lanes)
             .copied()
             .collect();
-        let sent = [
-            (0, words(lanes.as_flattened())),
-            (self.at.reach, words(reach.as_flattened())),
-            (self.at.cached, words(&cached)),
-        ];
-        for (at, bytes) in sent {
-            uploads.put(&self.work.view(at, bytes.len())?, &bytes)?;
-        }
+        let sent = words(&[lanes.as_flattened(), reach.as_flattened(), &cached].concat());
+        uploads.put(&self.work.view(0, sent.len())?, &sent)?;
         self.picking.clear();
         for (row, _) in seen.iter().enumerate().filter(|(_, n)| **n > PICKS) {
             match self.picking.last_mut() {
@@ -488,7 +477,8 @@ impl SeatAttention {
         if planes.len() != self.rows * 4 * WIDTHS.iter().sum::<usize>() {
             return Err(invalid());
         }
-        let places = self.work.view(self.at.cached, PLACE * self.rows)?;
+        let places = (LANE + REACH) * self.rows;
+        let places = self.work.view(places, PLACE * self.rows)?;
         let faults = self.faults(0..self.rows)?;
         let [k, v, index] = &cache.planes;
         let [planes, k, v, index, places, faults] =
@@ -576,7 +566,7 @@ impl SeatAttention {
         let rows = group.rows.len();
         let scores = self.work.view(behind, self.work.len() - behind)?;
         let lists = self.work.view(0, behind)?;
-        let reach = self.at.reach + REACH * group.rows.start;
+        let reach = LANE * self.rows + REACH * group.rows.start;
         let reach = self.work.view(reach, REACH * rows)?;
         let (lanes, faults) = (self.lanes(group)?, self.faults(group.rows.clone())?);
         let args = [&scores, &lanes, &lists, &reach, &faults].map(Arg::View);
@@ -726,9 +716,7 @@ mod tests {
     #[test]
     fn a_seat_costs_its_table_and_its_first_positions() {
         let at = Places::of(shape(32, 1 << 20, 2048));
-        let starts = [
-            at.reach, at.cached, at.faults, at.slices, at.heads, at.tables, at.answers,
-        ];
+        let starts = [at.faults, at.slices, at.heads, at.tables, at.answers];
         assert!(starts.is_sorted() && starts.iter().all(|at| at.is_multiple_of(16)));
         let [one, two] = [1, 2].map(|seats| work(shape(seats, 1 << 20, 32)));
         assert!((two - one).abs_diff(LIST + (4 << 20) / POSITIONS) < 256);

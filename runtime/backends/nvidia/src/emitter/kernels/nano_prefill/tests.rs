@@ -627,6 +627,7 @@ fn a_prompt_block_answers_the_one_token_kernels_bits() {
         for (width, axes, tame) in [
             (256, [33, 17], true),
             (256, [12, 8], false),
+            (256, [21, 11], true),
             (512, [5, 3], true),
             (768, [2, 1], true),
         ] {
@@ -729,7 +730,7 @@ fn six_bit_blocks() -> Vec<u8> {
 fn a_block_asks_for_the_lines_of_a_turn_before_it() {
     let mut random = Random(388);
     for ggml in TYPES {
-        for axes in [[32, 16], [32, 4], [4, 16]] {
+        for axes in [[32, 16], [16, 8], [32, 4], [16, 2], [2, 16]] {
             let bytes = sizes(ggml, 768, axes);
             let (kernel, launch) =
                 prefill_product(Target::Sm121a, ggml, 768, axes, bytes, false).unwrap();
@@ -755,7 +756,8 @@ fn a_launch_needs_the_exact_block() {
     for ggml in TYPES {
         let bytes = sizes(ggml, 3072, axes);
         let launch = prefill_grid(ggml, 3072, axes, bytes).unwrap();
-        assert_eq!((launch.grid, launch.block), ([4, 144, 1], [32, 2, 4]));
+        let block = if ggml == 23 { [32, 1, 8] } else { [32, 2, 4] };
+        assert_eq!((launch.grid, launch.block), ([4, 144, 1], block));
         for (i, exact) in bytes.into_iter().enumerate() {
             for wrong in [0, exact - 1, exact + 1, u64::MAX] {
                 let mut views = bytes;
@@ -790,9 +792,12 @@ fn a_launch_needs_the_exact_block() {
     // Axes below a tile keep one tile a block.
     for (axes, grid, block) in [
         ([4, 64], [4, 1, 1], [32, 2, 1]),
+        ([24, 15], [1, 1, 1], [32, 2, 4]),
+        ([24, 8], [1, 2, 1], [32, 1, 4]),
         ([24, 5], [2, 1, 1], [32, 1, 4]),
+        ([24, 3], [2, 2, 1], [32, 1, 4]),
         ([9, 1], [1, 1, 1], [32, 1, 4]),
-        ([262_144, 1], [1, 8192, 1], [32, 1, 4]),
+        ([262_144, 1], [1, 16_384, 1], [32, 1, 4]),
     ] {
         let launch = prefill_grid(8, 256, axes, sizes(8, 256, axes)).unwrap();
         assert_eq!((launch.grid, launch.block), (grid, block), "{axes:?}");
@@ -869,7 +874,7 @@ fn the_activation_is_the_one_token_kernels_own() {
 
 #[test]
 fn a_warp_decodes_a_row_once_for_all_its_tokens() {
-    // Loads of one row over a turn of 256 columns, and a lane's loads ahead over its four rows.
+    // Loads of one row over a turn of 256 columns, and a lane's loads ahead over four rows.
     for (ggml, reads, ahead) in [
         (0, 8, 8),
         (8, 16, 4),
@@ -879,29 +884,37 @@ fn a_warp_decodes_a_row_once_for_all_its_tokens() {
         (23, 9, 2),
         (30, 8, 4),
     ] {
-        for tokens in [1, 2, 4, 8] {
-            let axes = [32, tokens];
+        for block in [1, 2, 4, 8, 16] {
+            // A lane holds half the rows of its tile.
+            let cut = Cut::of(ggml, block).fit([32, block]).unwrap();
+            let [held, tokens] = [cut.tile[0] / 2, cut.tile[1]];
+            let axes = [32, block];
             let bytes = sizes(ggml, 512, axes);
             let (module, _) =
                 prefill_product(Target::Sm121a, ggml, 512, axes, bytes, false).unwrap();
             let bounds = module.descriptor.bounds;
             assert_eq!((bounds.max_local_bytes, bounds.static_shared_bytes), (0, 0));
             let text = module.image.text();
-            assert!(text.contains(".minnctapersm 1"));
+            let resident = if matches!(block, 4 | 16) { 1 } else { 2 };
+            assert!(text.contains(&format!(".minnctapersm {resident}")));
             let (entry, turn) = text.split_once("turn_loop:").unwrap();
             let (turn, rest) = turn.split_once("bra turn_loop;").unwrap();
-            // Four warps share the activations of a tile, so each asks for a fourth of the tokens.
-            let ahead = ahead + tokens.div_ceil(4);
+            // The row warps of a block share the activations of a tile, so each asks for its part of the tokens.
+            let ahead = (ahead * held).div_ceil(4) + tokens.div_ceil(cut.warps[0]);
             let guarded = |line: &&str| line.starts_with('@') && line.contains("ld.global");
             let asked = turn.lines().map(str::trim).filter(guarded).count();
             assert_eq!(asked as u32, ahead, "type {ggml}");
             assert_eq!(entry.matches("ld.global").count(), asked, "type {ggml}");
             let loads = turn.matches("ld.global").count() - asked;
-            assert_eq!(loads as u32, 4 * reads + 8 * tokens, "type {ggml}");
+            assert_eq!(loads as u32, held * reads + 8 * tokens, "type {ggml}");
             // Q4_K and Q5_K weights take one of their own.
-            let weights = if matches!(ggml, 12 | 13) { 64 } else { 0 };
+            let weights = if matches!(ggml, 12 | 13) {
+                16 * held
+            } else {
+                0
+            };
             let sums = turn.matches("fma.rn.f32").count();
-            assert_eq!(sums as u32, weights + 64 * tokens, "type {ggml}");
+            assert_eq!(sums as u32, weights + 16 * held * tokens, "type {ggml}");
             assert!(!rest.contains("ld.global"));
         }
     }
@@ -991,6 +1004,8 @@ mod card {
             for (width, axes, tame) in [
                 (256, [4, 3], true),
                 (768, [41, 23], false),
+                (768, [41, 13], false),
+                (3072, [1536, 8], true),
                 (1536, [72, 64], true),
                 (12288, [130, 17], false),
                 (3072, [4608, 64], true),
@@ -1052,6 +1067,89 @@ mod card {
                         words(out)
                     });
                     assert_same(&answers[0], &answers[1], &case);
+                }
+            }
+        }
+    }
+
+    /// The products of a pass as `nano_block` launches them, the program of an entry of [`BLOCKS`] under the launch of the
+    /// row count, for every count without a gap and from changing first rows.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_pass_of_any_rows_answers_the_one_token_kernels_bits_on_a_card() {
+        let bench = Bench::open();
+        let target = bench.target;
+        let mut random = Random(4242);
+        let most = 32;
+        for ggml in TYPES {
+            let table = bench.table(ggml);
+            for (width, rows) in [(768, 200), (1536, 72), (3072, 24)] {
+                let bytes = sizes(ggml, width, [rows, most]);
+                let [matrix, input, output] = bytes.map(|bytes| bytes as usize);
+                let weights = bench.buffer(&random.matrix(ggml, bytes[0], true), 0);
+                let inputs = bench.buffer(&random.activations(most * width), 0);
+                assert_eq!([weights.len(), inputs.len()], [matrix, input]);
+                for activate in [false, true] {
+                    let alone = bench.card.alloc(output).unwrap();
+                    let (kernel, launch) =
+                        coordinator_product(target, ggml, width, rows, bytes[0], activate).unwrap();
+                    let views = [&weights, &inputs, &alone].map(|b| b.view(0, b.len()).unwrap());
+                    let axes = [ggml, width, rows, most];
+                    token_loop(
+                        &bench.load(&kernel),
+                        &launch,
+                        views.each_ref(),
+                        &table,
+                        axes,
+                    );
+                    let mut own = vec![0; output];
+                    alone.read(&mut own).unwrap();
+                    for count in 2..=most {
+                        let first = (7 * count) % (most + 1 - count);
+                        let entry = BLOCKS.into_iter().find(|&least| least <= count).unwrap();
+                        let named = [bytes[0], input as u64, output as u64];
+                        let named = named.map(|bytes| bytes / u64::from(most) * u64::from(entry));
+                        let named = [bytes[0], named[1], named[2]];
+                        let (kernel, _) =
+                            prefill_product(target, ggml, width, [rows, entry], named, activate)
+                                .unwrap();
+                        let [line, step] = [4 * rows, 4 * width].map(|bytes| bytes as usize);
+                        let lines = count as usize * line;
+                        let from = inputs.view(first as usize * step, count as usize * step);
+                        let from = from.unwrap();
+                        let sizes = [bytes[0], from.len() as u64, lines as u64];
+                        let launch = prefill_grid(ggml, width, [rows, count], sizes).unwrap();
+                        let buffer = bench.card.alloc(lines + 512).unwrap();
+                        buffer.fill(0xa5).unwrap();
+                        let out = buffer.view(256, lines).unwrap();
+                        let places = [weights.address(), from.address(), out.address()];
+                        assert!(prefill_views(
+                            ggml,
+                            std::array::from_fn(|i| (places[i], sizes[i]))
+                        ));
+                        let args = [
+                            Arg::Ptr(&weights),
+                            Arg::View(&from),
+                            Arg::View(&out),
+                            Arg::U32(rows),
+                            Arg::U32(count),
+                        ];
+                        let module = bench.load(&kernel);
+                        module.launch(&launch, &args, None).unwrap();
+                        let mut read = vec![0; lines + 512];
+                        buffer.read(&mut read).unwrap();
+                        let case = format!(
+                            "type {ggml} [{rows}, {width}] up {activate}: {count} rows from {first}"
+                        );
+                        let (before, rest) = read.split_at(256);
+                        let (out, after) = rest.split_at(lines);
+                        assert!(
+                            before.iter().chain(after).all(|&byte| byte == 0xa5),
+                            "{case}: outside"
+                        );
+                        let own = &own[first as usize * line..][..lines];
+                        assert_same(&words(out), &words(own), &case);
+                    }
                 }
             }
         }

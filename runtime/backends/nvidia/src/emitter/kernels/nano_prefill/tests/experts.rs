@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::emitter::kernels::nano_prefill::experts::{
-    CUT, ExpertTileShape, Matrices, TILE, expert_tiles, pack, program, shares_tiles, side_by_side,
-    tile_descriptors, tile_header, tile_views, tiles,
+    CUT, ExpertTileShape, Matrices, TILE, cut_for, expert_tiles, pack, program, shares_tiles,
+    side_by_side, tile_descriptors, tile_grid, tile_header, tile_views, tiles,
 };
 use crate::emitter::kernels::nano_product::{block_descriptors, experts};
 use crate::nano_cache::{MIN_SLOTS, Unbound};
@@ -332,6 +332,44 @@ fn every_cut_answers_the_same_bits() {
         for cut in &CUTS[1..] {
             let name = format!("type {ggml} {cut:?}");
             assert_same(&tiled(&case, *cut, false), &expected, &name);
+        }
+    }
+}
+
+/// The programs of a decode pass under the launch that the pass has. A store behind the lines or a second one of a word
+/// shows in the interpreter.
+#[test]
+fn a_pass_stores_every_line_of_its_tiles_once() {
+    let mut random = Random(77);
+    for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+        for ggml in TYPES {
+            for (shape, up) in [([256, 128], true), ([256, 64], false)] {
+                let case = Case::new(&mut random, ggml, shape, &[3, 1, 2], true);
+                let cut = cut_for(target, ggml);
+                let (_, packet) = case.packet(cut);
+                let count = tiles(&case.jobs, cut).count();
+                let launch = tile_grid(case.from, count).unwrap();
+                let kernel = expert_tiles(target, ggml, shape[0], up).unwrap();
+                let mut memory = Memory::default();
+                let mut args = vec![
+                    memory.add(case.bank.clone(), block(ggml)[2] as u64),
+                    memory.add(packet, 16),
+                    memory.add(vec![0xaa; case.output()], 4),
+                    u64::from(shape[1]),
+                ];
+                if ggml != 39 {
+                    args.push(memory.add(table(ggml), table_align(ggml)));
+                }
+                interpret(&kernel, &launch, &args, &mut memory);
+                let name = format!("type {ggml} {shape:?} up {up} on {target:?}");
+                assert_eq!(4 * memory.stores.len(), case.output(), "{name}");
+                assert!(memory.stores.values().all(|&count| count == 1), "{name}");
+                assert_same(
+                    &words(&memory.buffers[2].1),
+                    &one_pick_at_a_time(&case, up),
+                    &name,
+                );
+            }
         }
     }
 }

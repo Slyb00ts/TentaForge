@@ -27,7 +27,7 @@ use super::{
     SPARSE_AT, SPARSE_ROWS, WEIGHTS_AT, WIDEST, WIDTH, handoff_bytes, is_finite, shaped, values_of,
 };
 use crate::driver::{Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
-use crate::emitter::kernels::nano_prefill::{prefill_grid, prefill_product, prefill_views};
+use crate::emitter::kernels::nano_prefill::{BLOCKS, prefill_grid, prefill_product, prefill_views};
 use crate::emitter::kernels::nemochonk::block::{MOST_RUNS, MOST_TOKENS};
 use crate::emitter::kernels::nemochonk::int8::{
     Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_dense_grid, int8_dense_tokens, int8_product,
@@ -154,10 +154,8 @@ pub(super) fn codes(name: &str) -> bool {
     .contains(&name)
 }
 
-/// Token tiles of the loaded programs. A block takes the widest one it fills.
-const TOKENS: [u32; 3] = [8, 4, 2];
-/// One matrix's program for each entry of [`TOKENS`].
-pub(super) type Programs = [Arc<LoadedKernel>; TOKENS.len()];
+/// One matrix's program for each entry of [`BLOCKS`].
+pub(super) type Programs = [Arc<LoadedKernel>; BLOCKS.len()];
 
 /// FP32 bytes of one GDP token: the mixed row, the rates, and the result or its gate.
 const MIXED: usize = 4 * 16896;
@@ -242,8 +240,8 @@ pub(super) fn programs(
             .load(card, &kernel.descriptor, &kernel.image)
             .map_err(|e| named(e.to_string()))
     };
-    let [eight, four, two] = TOKENS;
-    Ok([load(eight)?, load(four)?, load(two)?])
+    let [a, b, c, d, e] = BLOCKS;
+    Ok([load(a)?, load(b)?, load(c)?, load(d)?, load(e)?])
 }
 
 /// Load the block programs of a matrix of these weights and columns that reads rows of codes. `up` stores its activation
@@ -576,7 +574,7 @@ impl<'a> Planes<'a> {
                 job.table = matrix.table.as_ref().map(LaneTable::view).transpose()?;
             } else {
                 let from = input.as_ref().ok_or_else(invalid)?;
-                let tile = TOKENS
+                let tile = BLOCKS
                     .iter()
                     .position(|&t| t <= count)
                     .ok_or_else(invalid)?;
