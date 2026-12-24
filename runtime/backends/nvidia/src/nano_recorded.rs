@@ -575,17 +575,113 @@ mod tests {
         }
     }
 
+    /// Write the prompt of each seat, which ends in front of the position from which the index selects or behind it. The first
+    /// short seat crosses it in its rounds.
+    fn begin(span: &mut NanoSpan, seats: &[(usize, bool)]) {
+        for &(seat, _) in seats {
+            span.reset(seat).unwrap();
+        }
+        let tokens = |&(seat, long): &(usize, bool)| {
+            let count = match (long, seat) {
+                (true, _) => 2049 + 13 * seat,
+                (false, 0) => 2046,
+                (false, _) => 39 + 17 * seat,
+            };
+            prompt(seat, count)
+        };
+        let tokens: Vec<_> = seats.iter().map(tokens).collect();
+        let chunks = seats.iter().zip(&tokens);
+        let chunks: Vec<_> = chunks
+            .map(|(&(seat, _), tokens)| SeatRows { seat, tokens })
+            .collect();
+        assert!(!span.prompt(&chunks, &[], None).unwrap());
+    }
+
+    /// The streams that each row of a round leaves behind the first layers.
+    fn round(span: &mut NanoSpan, seats: &[(usize, bool)]) -> Vec<Vec<u8>> {
+        use crate::nano_arena::{SpanRow, SpanToken};
+        const STREAMS: usize = 3 * 4 * 3072;
+        let row = |&(seat, _): &(usize, bool)| {
+            let position = span.position(seat);
+            let token = SpanToken::Id((1000 + (position + 977 * seat) * 7919 % 90_000) as u32);
+            SpanRow {
+                seat,
+                position,
+                token,
+            }
+        };
+        let rows: Vec<_> = seats.iter().map(row).collect();
+        span.step(&rows).unwrap();
+        let count = rows.len();
+        let streams = span.ask(move |session| {
+            let streams = session.streams(NanoSession::decode_pass(count))?;
+            let mut bytes = vec![0; count * STREAMS];
+            streams.view(0, count * STREAMS)?.read(&mut bytes)?;
+            Ok(bytes)
+        });
+        let streams = streams.unwrap().remove(0);
+        let streams = streams.as_chunks::<STREAMS>().0.iter();
+        streams.map(|row| row.to_vec()).collect()
+    }
+
+    /// No order between the two streams of a card hangs on the pace of either. Where the one beside the default stream comes a
+    /// millisecond late at every fork, and where the default one does, every row has the bits that it has without: alone and
+    /// in rounds of several rows, behind prompts that ran so too. Five steps, because a history that a late copy spoiled is
+    /// read up to three tokens later.
+    #[test]
+    #[ignore = "opens card 0 and loads eight layers of UD-Q3_K_XL (10 GB), six times"]
+    fn a_late_stream_changes_no_bits() {
+        use crate::nano_arena::side::late::{self, Side};
+        const SEATS: usize = 32;
+        const STEPS: usize = 5;
+        const ROWS: [usize; 6] = [1, 2, 3, 4, 8, SEATS];
+        for coded in [true, false] {
+            // The streams of every row, by the rows of the round and the step.
+            let run = |side: Side| -> Option<Vec<Vec<Vec<Vec<u8>>>>> {
+                let shape = [SEATS, 4096];
+                let open = || session("UD-Q3_K_XL", Opens::Layers(8), shape, coded);
+                let mut span = late::with(side, open)?;
+                let rounds = ROWS.map(|rows| {
+                    let seats: Vec<_> = (0..rows).map(|row| (row, row % 3 == 1)).collect();
+                    begin(&mut span, &seats);
+                    (0..STEPS).map(|_| round(&mut span, &seats)).collect()
+                });
+                Some(rounds.into())
+            };
+            let Some(expected) = run(Side::Neither) else {
+                return;
+            };
+            let mut wrong = Vec::new();
+            for side in [Side::Beside, Side::Default] {
+                let found = run(side).unwrap();
+                for (rows, (found, expected)) in ROWS.iter().zip(found.iter().zip(&expected)) {
+                    for (step, (found, expected)) in found.iter().zip(expected).enumerate() {
+                        let other = (0..*rows).filter(|&row| found[row] != expected[row]);
+                        let other: Vec<_> = other.collect();
+                        if !other.is_empty() {
+                            wrong.push(format!(
+                                "{side:?} late, {rows} rows, step {step}: {other:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "coded {coded}: rows with other bits: {wrong:#?}"
+            );
+        }
+    }
+
     /// A round mixes seats on both sides of the position from which the index selects, and what its products write for the
     /// rows that select leaves the other rows alone. The rows that select are few or most of the round, its first ones, its
     /// last ones or apart, and one seat crosses that position between two rounds. Eight layers have both kinds of attention.
     #[test]
     #[ignore = "opens card 0 and loads eight layers of UD-Q3_K_XL (10 GB)"]
     fn rounds_of_short_and_long_seats_keep_the_bits_of_their_rows() {
-        use crate::nano_arena::{SpanRow, SpanToken};
         const SEATS: usize = 32;
         const STEPS: usize = 4;
         const WINDOW: usize = 4096;
-        const STREAMS: usize = 3 * 4 * 3072;
         // The longer rows of a round and all of them.
         const ROUNDS: [[usize; 2]; 9] = [
             [1, 8],
@@ -603,53 +699,9 @@ mod tests {
             let Some(mut span) = opened else {
                 return;
             };
-            // The first short seat crosses the position in its rounds.
-            let count = |seat: usize, long: bool| match (long, seat) {
-                (true, _) => 2049 + 13 * seat,
-                (false, 0) => 2046,
-                (false, _) => 39 + 17 * seat,
-            };
-            let start = |span: &mut NanoSpan, seats: &[(usize, bool)]| {
-                for &(seat, _) in seats {
-                    span.reset(seat).unwrap();
-                }
-                let counts = seats.iter().map(|&(seat, long)| count(seat, long));
-                let tokens: Vec<_> = seats.iter().zip(counts).collect();
-                let tokens: Vec<_> = tokens.iter().map(|((s, _), n)| prompt(*s, *n)).collect();
-                let chunks = seats.iter().zip(&tokens);
-                let chunks: Vec<_> = chunks
-                    .map(|(&(seat, _), tokens)| SeatRows { seat, tokens })
-                    .collect();
-                assert!(!span.prompt(&chunks, &[], None).unwrap());
-            };
-            // The streams that each row of a round leaves.
-            let round = |span: &mut NanoSpan, seats: &[(usize, bool)]| -> Vec<Vec<u8>> {
-                let row = |&(seat, _): &(usize, bool)| {
-                    let position = span.position(seat);
-                    SpanRow {
-                        seat,
-                        position,
-                        token: SpanToken::Id(
-                            (1000 + (position + 977 * seat) * 7919 % 90_000) as u32,
-                        ),
-                    }
-                };
-                let rows: Vec<_> = seats.iter().map(row).collect();
-                span.step(&rows).unwrap();
-                let count = rows.len();
-                let streams = span.ask(move |session| {
-                    let streams = session.streams(NanoSession::decode_pass(count))?;
-                    let mut bytes = vec![0; count * STREAMS];
-                    streams.view(0, count * STREAMS)?.read(&mut bytes)?;
-                    Ok(bytes)
-                });
-                let streams = streams.unwrap().remove(0);
-                let streams = streams.as_chunks::<STREAMS>().0.iter();
-                streams.map(|row| row.to_vec()).collect()
-            };
             let alone = [false, true].map(|long| {
                 let steps = |seat: usize| {
-                    start(&mut span, &[(seat, long)]);
+                    begin(&mut span, &[(seat, long)]);
                     let steps: Vec<_> = (0..STEPS)
                         .map(|_| round(&mut span, &[(seat, long)]).remove(0))
                         .collect();
@@ -669,7 +721,7 @@ mod tests {
                     [("first", &first), ("last", &last), ("apart", &apart)];
                 for (place, is_long) in places {
                     let seats: Vec<_> = (0..rows).map(|row| (row, is_long(row))).collect();
-                    start(&mut span, &seats);
+                    begin(&mut span, &seats);
                     let steps: Vec<_> = (0..STEPS).map(|_| round(&mut span, &seats)).collect();
                     for (step, found) in steps.iter().enumerate() {
                         let other = |&(row, long): &(usize, bool)| {

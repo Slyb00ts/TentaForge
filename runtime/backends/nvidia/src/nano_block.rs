@@ -1299,6 +1299,10 @@ fn spread<T: Send>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        BRANCH_END, GATE_AT, GDP_END, OPENING_AT, PLANES_AT, RATED_AT, ROUTER_AT, SHARED_OUT,
+        SHORTCUT_AT, UPDATE_AT,
+    };
     use super::*;
 
     #[test]
@@ -1395,6 +1399,99 @@ mod tests {
                 assert!(at >= tokens * ROW_BYTES);
                 assert!(at + tokens * ROW_BYTES <= kept_at(tokens));
             }
+        }
+    }
+
+    /// Between a fork and its join only the two events order the two streams. So what a side road reads in the scratch the
+    /// default stream does not write meanwhile, and what the road writes the default stream does not touch. Only the word of a
+    /// row with no number may be raised by both, to the same value.
+    #[test]
+    fn a_side_road_shares_no_byte_that_changes_beside_it() {
+        type Places = Vec<Range<usize>>;
+        /// One road from its fork to its join: what it reads and writes, and what the default stream does meanwhile.
+        struct Beside {
+            road: String,
+            reads: Places,
+            writes: Places,
+            theirs: [Places; 2],
+        }
+        fn apart(road: &str, some: &Places, others: &Places) {
+            for a in some {
+                for b in others {
+                    assert!(
+                        a.end <= b.start || b.end <= a.start,
+                        "{road}: {a:?} meets {b:?}"
+                    );
+                }
+            }
+        }
+        let place = |at: usize, bytes: usize| at..at + bytes;
+        let input = place(ROW_AT, ROW_BYTES);
+        let [planes, rates, gate] = [PLANES_AT..RATED_AT, RATED_AT..GATE_AT, GATE_AT..GDP_END];
+        let [branch, opening] = [ROUTER_AT..OPENING_AT, OPENING_AT..BRANCH_END];
+        let [gated, update] = [place(ROW_AT, RESULT), place(UPDATE_AT, ROW_BYTES)];
+        // the choice of the experts writes the residual's own packet, which is another buffer
+        let sparse = place(SPARSE_AT, ROW_BYTES);
+        let shared = place(ROW_AT, SHARED_OUT + ROW_BYTES);
+        let mut roads = vec![
+            Beside {
+                road: "the rates and the openings of a lone row".into(),
+                reads: vec![input.clone(), gate.clone()],
+                writes: vec![rates.clone(), opening.clone()],
+                theirs: [vec![input.clone()], vec![planes.clone()]],
+            },
+            Beside {
+                road: "the history of a lone row".into(),
+                reads: vec![planes.clone()],
+                writes: vec![],
+                theirs: [
+                    vec![gate.clone(), opening.clone(), gated.clone()],
+                    vec![gated.clone(), update.clone()],
+                ],
+            },
+            Beside {
+                road: "the experts of a lone row".into(),
+                reads: vec![place(SHORTCUT_AT, ROW_BYTES)],
+                writes: vec![branch],
+                theirs: [
+                    vec![],
+                    vec![0..GDP_END, opening, update, 0..sparse.end, shared],
+                ],
+            },
+        ];
+        for tokens in 1..=PromptShape::ROWS.rows {
+            let [latents, expanded, packet] = beside_places(tokens);
+            let packet_end = packet + tokens * NANO_PACKET_BYTES;
+            assert!(latents < expanded && packet_end <= BESIDE_CODES_AT);
+            let streams = tokens * STREAMS_AT..tokens * TOKEN;
+            // An attention and the shared branch end in front of the kept rows.
+            roads.push(Beside {
+                road: format!("the experts of {tokens} rows"),
+                reads: vec![place(kept_at(tokens), tokens * ROW_BYTES)],
+                writes: vec![
+                    tokens * ROUTED_AT..tokens * STREAMS_AT,
+                    BESIDE_AT..ROWS_WORK,
+                ],
+                theirs: [
+                    vec![streams.clone()],
+                    vec![
+                        0..kept_at(tokens),
+                        streams,
+                        Block::coded_at(tokens)..SCORES_AT,
+                    ],
+                ],
+            });
+        }
+        for Beside {
+            road,
+            reads,
+            writes,
+            theirs: [read, written],
+        } in &roads
+        {
+            apart(road, reads, written);
+            apart(road, writes, written);
+            apart(road, writes, read);
         }
     }
 }

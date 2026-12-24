@@ -175,9 +175,35 @@ const GDP_ROWS: [u32; 6] = [3072, 9216, 4608, 72, 24, 1536];
 /// The matrices of the betas and the alphas among them, and that of the gate.
 const RATED: Range<usize> = 3..5;
 const GATE: usize = 5;
-const GDP_END: usize = ROW_BYTES
-    + 4 * (GDP_ROWS[0] + GDP_ROWS[1] + GDP_ROWS[2] + GDP_ROWS[3] + GDP_ROWS[4] + GDP_ROWS[5])
-        as usize;
+/// Scratch offsets of a GDP row behind its input: the planes of the queries, keys and values, the rates, and the gate.
+const PLANES_AT: usize = ROW_BYTES;
+const RATED_AT: usize = PLANES_AT + 4 * (GDP_ROWS[0] + GDP_ROWS[1] + GDP_ROWS[2]) as usize;
+const GATE_AT: usize = RATED_AT + 4 * (GDP_ROWS[3] + GDP_ROWS[4]) as usize;
+const GDP_END: usize = GATE_AT + 4 * GDP_ROWS[GATE] as usize;
+/// The update of a GDP row, behind the planes: the history reads them on the side road until the layer ends. The rates and
+/// the gate, whose place it takes, have been read by then.
+const UPDATE_AT: usize = RATED_AT;
+
+/// Where a launch of a GDP row's products stands around the fork of its side road.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GdpTurn {
+    Front,
+    Side,
+    Behind,
+}
+
+/// The program of the rates runs on the side and reads the gate too. So a launch that computes the gate, or a rate beside
+/// anything else, comes in front of the fork. The rates alone run on the side, and the rest behind the fork.
+fn gdp_turn(members: &[usize]) -> GdpTurn {
+    let rates = members.iter().filter(|m| RATED.contains(m)).count();
+    if !members.contains(&GATE) && rates == 0 {
+        GdpTurn::Behind
+    } else if rates == members.len() {
+        GdpTurn::Side
+    } else {
+        GdpTurn::Front
+    }
+}
 
 /// Output rows of one sparse input group in manifest projection order: the
 /// query, the key, the value and the index row. The weights of the four index
@@ -197,7 +223,10 @@ const WEIGHTS_AT: usize = INDEX_AT + 4 * SPARSE_ROWS[3] as usize;
 const MERGED_AT: usize = WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize;
 const SPARSE_AT: usize = MERGED_AT + QUERY_BYTES;
 const _: () = assert!(
-    SHORTCUT_AT >= WORK_BYTES && SHORTCUT_AT >= GDP_END && SHORTCUT_AT >= SPARSE_AT + ROW_BYTES
+    SHORTCUT_AT >= WORK_BYTES
+        && SHORTCUT_AT >= GDP_END
+        && SHORTCUT_AT >= UPDATE_AT + ROW_BYTES
+        && SHORTCUT_AT >= SPARSE_AT + ROW_BYTES
 );
 
 /// Device views of one staged GDP row. The gated row takes the place of the
@@ -832,23 +861,21 @@ impl NanoFeedForward {
             return Err("invalid Nano product input".into());
         }
         let arena = &self.arenas.buffers[0];
-        let group = Group::resolve(matrices, arena, &self.scratch, ROW_AT, ROW_BYTES)?;
-        let [q, k, v, beta, alpha, gate] = GDP_ROWS.map(|n| 4 * n as usize);
-        let rates = ROW_BYTES + q + k + v;
+        let group = Group::resolve(matrices, arena, &self.scratch, ROW_AT, PLANES_AT)?;
+        let gate = GDP_END - GATE_AT;
         let views = GdpRow {
-            qkv: self.scratch.view(ROW_BYTES, q + k + v)?,
-            rates: self.scratch.view(rates, beta + alpha)?,
-            gate: self.scratch.view(rates + beta + alpha, gate)?,
+            qkv: self.scratch.view(PLANES_AT, RATED_AT - PLANES_AT)?,
+            rates: self.scratch.view(RATED_AT, GATE_AT - RATED_AT)?,
+            gate: self.scratch.view(GATE_AT, gate)?,
             opening: self.scratch.view(OPENING_AT, 2 * gate)?,
             gated: self.scratch.view(0, gate)?,
         };
         self.failed = true;
-        let opens = |members: &[usize]| members.contains(&GATE);
-        let rates = |members: &[usize]| members.iter().all(|m| RATED.contains(m));
-        group.submit_where(None, opens)?;
+        let turn = |of: GdpTurn| move |members: &[usize]| gdp_turn(members) == of;
+        group.submit_where(None, turn(GdpTurn::Front))?;
         side.fork()?;
-        group.submit_where(side.stream()?.as_deref(), rates)?;
-        group.submit_where(None, |members| !opens(members) && !rates(members))?;
+        group.submit_where(side.stream()?.as_deref(), turn(GdpTurn::Side))?;
+        group.submit_where(None, turn(GdpTurn::Behind))?;
         self.staged = Some((layer, Projection::Attention));
         Ok(views)
     }
@@ -867,10 +894,9 @@ impl NanoFeedForward {
             .filter(|m| shaped(m, columns, &[WIDTH as u32]))
             .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
-        let update = 4 * columns;
-        Group::resolve(matrices, arena, &self.scratch, 0, update)?.submit()?;
+        Group::resolve(matrices, arena, &self.scratch, ROW_AT, UPDATE_AT)?.submit()?;
         self.failed = false;
-        Ok(update)
+        Ok(UPDATE_AT)
     }
 
     /// Queue the products of a pass's sparse layer and leave them on the device: the queries, the planes of the cache with
@@ -1249,5 +1275,26 @@ mod tests {
             ]
         );
         assert_eq!(alike(&[(8, 4); MOST_PARTS + 1]).len(), 2);
+    }
+
+    /// Every way to give six matrices three encodings: what the side road reads is written in front of the fork or on it.
+    #[test]
+    fn nothing_the_rates_read_is_written_beside_them() {
+        for file in 0..3_u32.pow(6) {
+            let matrices: [(u32, u32); 6] =
+                std::array::from_fn(|i| (file / 3_u32.pow(i as u32) % 3, GDP_ROWS[i]));
+            for launch in alike(&matrices) {
+                let members: Vec<usize> = launch.iter().map(|member| member.matrix).collect();
+                let turn = gdp_turn(&members);
+                let read = |m: &usize| RATED.contains(m) || *m == GATE;
+                assert_eq!(turn == GdpTurn::Behind, !members.iter().any(read));
+                if turn == GdpTurn::Side {
+                    assert!(members.iter().all(|m| RATED.contains(m)), "{members:?}");
+                }
+            }
+        }
+        assert_eq!(gdp_turn(&[0, 1, 3]), GdpTurn::Front);
+        assert_eq!(gdp_turn(&[3, 4]), GdpTurn::Side);
+        assert_eq!(gdp_turn(&[0, 1, 2]), GdpTurn::Behind);
     }
 }
