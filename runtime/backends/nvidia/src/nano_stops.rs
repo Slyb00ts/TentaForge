@@ -11,7 +11,7 @@ use crate::driver::Event;
 use crate::engine::EngineError;
 use crate::nano_attention::PICKS;
 use std::time::{Duration, Instant};
-use tenta_schedule::nemochonk::{BlockTimes, Clock, feed_forward};
+use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows, feed_forward};
 
 /// What a pass costs beside its rows, in rows, against one of up to twice as many.
 const PASS_ROWS: usize = 256;
@@ -41,6 +41,8 @@ pub(super) struct Stops {
     times: BlockTimes,
     /// What opening a pass that may stop took last, a row.
     opening: Duration,
+    /// What followed the last operator of a pass that may stop, for one whose rows leave no scores and one whose do.
+    closing: [Duration; 2],
     /// The ends of the operators of a call, and its start first.
     ends: Vec<Event>,
 }
@@ -51,6 +53,7 @@ impl Default for Stops {
             stopped: None,
             times: BlockTimes::over(PASS_ROWS),
             opening: Duration::ZERO,
+            closing: [Duration::ZERO; 2],
             ends: Vec::new(),
         }
     }
@@ -63,9 +66,10 @@ impl NanoSession {
         self.stops.stopped.take_if(named);
     }
 
-    /// Whether a pass of `rows` that opens now ends its first operator within `left`.
-    pub(in super::super) fn opens_within(&self, rows: usize, left: Duration) -> bool {
-        let opening = self.stops.opening * u32::try_from(rows).unwrap_or(u32::MAX);
+    /// Whether a pass over `runs` that opens now ends its first operator within `left`.
+    pub(in super::super) fn opens_within(&self, runs: &[SeatRows<'_>], left: Duration) -> bool {
+        let rows = self.pass_rows(runs);
+        let opening = self.stops.opening * u32::try_from(rows.count).unwrap_or(u32::MAX);
         let left = left.saturating_sub(opening);
         self.stops
             .times
@@ -113,6 +117,14 @@ impl NanoSession {
         Ok(ended)
     }
 
+    /// What tells the time of a pass over `runs`.
+    fn pass_rows(&self, runs: &[SeatRows<'_>]) -> WalkRows {
+        WalkRows {
+            count: rows_of(runs),
+            selects: runs.iter().any(|run| self.position(run.seat) >= PICKS),
+        }
+    }
+
     /// The seat, the first position and the rows of each run.
     fn places(&self, runs: &[SeatRows<'_>]) -> Vec<[usize; 3]> {
         let place = |run: &SeatRows<'_>| [run.seat, self.position(run.seat), run.tokens.len()];
@@ -153,7 +165,9 @@ impl NanoSession {
         };
         // A copy, because an operator takes the whole session.
         let mut times = self.stops.times;
-        let mut clock = until.map(|until| Clock::begins(until, rows, &mut times, Instant::now()));
+        let told = self.pass_rows(runs);
+        let mut clock = until.map(|until| Clock::begins(until, told, &mut times, Instant::now()));
+        let scores = usize::from(!scored.is_empty());
         let first = ran;
         if clock.is_some() {
             self.mark(0)?;
@@ -164,6 +178,9 @@ impl NanoSession {
                 while let Some(mark) = clock.awaited(number) {
                     let took = self.waited(mark)?;
                     clock.ends(Instant::now(), Some(took));
+                }
+                if ran + 1 == operators.len() {
+                    clock.closes_in(self.stops.closing[scores]);
                 }
                 if !clock.holds(number, ran == first || whole && own.1) {
                     break;
@@ -185,7 +202,11 @@ impl NanoSession {
                 let took = self.waited(mark)?;
                 clock.ends(Instant::now(), Some(took));
             }
+            let from = Instant::now();
             self.card().synchronize()?;
+            if ended {
+                self.stops.closing[scores] = from.elapsed();
+            }
             self.stops.times = times;
         }
         if ended {

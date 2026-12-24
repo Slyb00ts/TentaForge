@@ -2937,6 +2937,12 @@ pub(crate) fn compose_pass_rules(
         .filter(|_| prefill_call_rows > 0),
         cut_share_percent: cut_share_percent(backend, facts.shape, facts.cards, compute_capability),
         share_outlasts_hold: share_outlasts_hold(backend),
+        leaves_room_for_rows: leaves_room_for_rows(
+            backend,
+            facts.shape,
+            facts.cards,
+            compute_capability,
+        ),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
         verify_run_rows: verify_run_rows(backend, facts.shape),
@@ -3486,10 +3492,6 @@ pub(crate) fn packed_cut(
 /// 2026-12-24: its memory binds a round of 32 rows to 95 ms and more, so the gap of 125 ms leaves a prompt nothing but its
 /// share, and at 60 a prompt of 30K beside 31 decoders ended 8 s behind llama-server's
 /// (`evidence/TF-P02-142/nvidia-seats-20261223.md`).
-#[cfg_attr(
-    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
-    allow(dead_code)
-)]
 const NANO_CUT_SHARE_BY_TARGET: &[(&str, &str, u32)] = &[("nvidia", "sm121a", 85)];
 
 /// The row of [`NANO_CUT_SHARE_BY_TARGET`] for this card, and [`tenta_serving::concurrent::CUT_SHARE_PERCENT`] for every
@@ -3500,20 +3502,42 @@ fn cut_share_percent(
     cards: u32,
     compute_capability: Option<(u32, u32)>,
 ) -> u32 {
+    let target = nano_card(backend, shape, cards, compute_capability);
+    let row = NANO_CUT_SHARE_BY_TARGET
+        .iter()
+        .find(|(word, listed, _)| target == Some((*word, *listed)));
+    row.map_or(tenta_serving::concurrent::CUT_SHARE_PERCENT, |row| row.2)
+}
+
+/// **The one NVIDIA card that serves NemoChonk Nano**, as the tables by target name it; `None` for a span, another backend or
+/// another model.
+fn nano_card(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<(&'static str, &'static str)> {
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     if backend.is_nvidia() && cards <= 1 && shape.gdp != [0; 4] {
-        let target = compute_capability
+        return compute_capability
             .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
-            .map(tenta_backend_nvidia::kernel::Target::key);
-        let row = NANO_CUT_SHARE_BY_TARGET
-            .iter()
-            .find(|(word, listed, _)| *word == "nvidia" && Some(*listed) == target);
-        if let Some((.., percent)) = row {
-            return *percent;
-        }
+            .map(|target| ("nvidia", target.key()));
     }
     let _ = (backend, shape, cards, compute_capability);
-    tenta_serving::concurrent::CUT_SHARE_PERCENT
+    None
+}
+
+/// **Where the prompts of NemoChonk Nano leave the next decode round the time of its new rows**
+/// ([`tenta_serving::concurrent::BackendRules::leaves_room_for_rows`]): on one GB10, where a round of 17 rows takes 16 ms longer
+/// than one of 13 and clients waited past the gap of 125 ms for it (`evidence/TF-P02-142/rounds-that-grow-20261224.md`). On two
+/// R9700s a round grows by 2 ms at most, and a span over several NVIDIA cards has a gap of its own.
+fn leaves_room_for_rows(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+    compute_capability: Option<(u32, u32)>,
+) -> bool {
+    nano_card(backend, shape, cards, compute_capability) == Some(("nvidia", "sm121a"))
 }
 
 /// **Whether a prompt's calls go on in a gap past their slice's hold** ([`tenta_serving::concurrent::BackendRules::share_outlasts_hold`]):
@@ -10046,6 +10070,24 @@ mod pass_rules_tests {
         assert_eq!(cut_share_percent(Backend::Amd, &nano, 1, None), 60);
     }
 
+    /// **The prompts of NemoChonk Nano leave a growing round its time on one GB10**, and nowhere else.
+    ///
+    /// **Mutation caught.** One answer for every model, for every NVIDIA target or for a span fails its line.
+    #[test]
+    fn nanos_prompts_leave_a_growing_round_its_time_on_one_gb10() {
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        assert!(!leaves_room_for_rows(Backend::Amd, &nano, 2, None));
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let on = |shape, cards, capability| {
+                leaves_room_for_rows(Backend::Nvidia, shape, cards, capability)
+            };
+            assert!(on(&nano, 1, Some((12, 1))));
+            assert!(!on(&nano, 3, Some((8, 6))) && !on(&nano, 2, Some((12, 1))));
+            assert!(!on(&nano, 1, Some((8, 6))) && !on(&qwen38_27b(), 1, Some((12, 1))));
+        }
+    }
+
     /// **The Apple GPU alone ends a prompt's calls with their slice's hold** beside decoders, whatever the gap has left.
     ///
     /// **Mutation caught:** one answer for every backend.
@@ -10627,6 +10669,7 @@ mod pass_rules_tests {
                 packed_cut: None,
                 cut_share_percent: 60,
                 share_outlasts_hold: true,
+                leaves_room_for_rows: false,
                 draft_break_even: None,
                 run_word: 0,
                 first_probe_after: None,

@@ -33,7 +33,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
-use tenta_schedule::nemochonk::{BlockTimes, Clock};
+use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows};
 
 use crate::device::{
     BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut,
@@ -1257,9 +1257,13 @@ impl NanoOnDevice {
             room,
             times,
         } = self;
+        let rows = WalkRows {
+            count,
+            selects: held.iter().any(|own| own.span.base >= LIMIT),
+        };
         let clock = stretch
             .until
-            .map(|until| Clock::begins(until, count, times, Instant::now()));
+            .map(|until| Clock::begins(until, rows, times, Instant::now()));
         // the seats' buffers stand in the pass's set while it runs
         let mut seats = Vec::<SeatRows>::with_capacity(held.len());
         for own in held.iter_mut() {

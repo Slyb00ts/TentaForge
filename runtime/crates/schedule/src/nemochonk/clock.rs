@@ -2,7 +2,7 @@
 // File: nemochonk/clock.rs
 // Description: When a prompt pass of NemoChonk Nano stops: before the block that would end past its time, judged by what
 //              each block last took in a pass of its size.
-// Example: let mut clock = Clock::begins(until, rows, &mut times, Instant::now());
+// Example: let mut clock = Clock::begins(until, WalkRows { count, selects }, &mut times, Instant::now());
 // =============================================================================
 
 use std::collections::VecDeque;
@@ -18,6 +18,18 @@ const BRANCHES: usize = 3;
 const PARTS: usize = 2 * BLOCKS;
 /// The sizes of a pass that have times of their own: from a power of two of rows to the next one, the last from 2,048 on.
 const SIZES: usize = 12;
+/// The sizes, and behind them the same for a block that attends in a pass that selects.
+const SLOTS: usize = 2 * SIZES;
+
+/// **The rows of a prompt pass, by what tells its time.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkRows {
+    pub count: usize,
+    /// Whether one of them selects its keys: a row at the index's limit or behind it. A block that attends runs other
+    /// kernels for such rows than for those that score every position before them. Kept under one time, each prompt of more
+    /// than 2,048 tokens ran 7 to 9 ms past its budget on one GB10, up to five times, behind short ones (TF-P02-142).
+    pub selects: bool,
+}
 
 /// The kind of a block, by its mixer and its branch. At 2,048 rows on an M5 Max one without routed experts takes 11 ms, one
 /// with them 25, and one that attends 40. Blocks of a kind are close, and not equal where a file stores them differently.
@@ -42,6 +54,16 @@ fn size(rows: usize) -> usize {
     (rows.max(1).ilog2() as usize).min(SIZES - 1)
 }
 
+/// Whether the rows of `part` attend. Of a device that stops inside a block, the mixer does and the feed-forward does not.
+fn attends(part: usize) -> bool {
+    part < BLOCKS && nemochonk_branches(part).is_some_and(|(sparse, _)| sparse)
+}
+
+/// Where the times of `part` lie for a pass of `size`.
+fn slot(part: usize, size: usize, selects: bool) -> usize {
+    size + SIZES * usize::from(selects && attends(part))
+}
+
 /// The rows of a pass, and what a block of it took.
 type Timed = (usize, Duration);
 
@@ -49,7 +71,9 @@ type Timed = (usize, Duration);
 /// runs other kernels than one of many, so the time of one does not foretell the other's.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockTimes {
-    took: [[Option<Timed>; SIZES]; PARTS],
+    took: [[Option<Timed>; SLOTS]; PARTS],
+    /// The slot in which each block was told last.
+    latest: [usize; PARTS],
     /// What a pass costs the device beside its rows, in rows.
     fixed: usize,
 }
@@ -59,22 +83,24 @@ impl BlockTimes {
     #[must_use]
     pub const fn over(fixed: usize) -> Self {
         Self {
-            took: [[None; SIZES]; PARTS],
+            took: [[None; SLOTS]; PARTS],
+            latest: [0; PARTS],
             fixed,
         }
     }
 
     /// A slower time counts at once and a faster one by a quarter. A card at its power limit runs one block faster behind a
     /// pause than it runs each of several in a row, and a pass that ends late holds every client that decodes.
-    fn told(&mut self, block: usize, rows: usize, took: Duration) {
-        let before = self.last(block, size(rows));
-        let before = before.map_or(Duration::ZERO, |last| self.scaled(last, rows));
-        let own = self
-            .took
-            .get_mut(block)
-            .and_then(|own| own.get_mut(size(rows)));
+    fn told(&mut self, block: usize, rows: WalkRows, took: Duration) {
+        let slot = slot(block, size(rows.count), rows.selects);
+        let before = self.last(block, slot);
+        let before = before.map_or(Duration::ZERO, |last| self.scaled(last, rows.count));
+        let own = self.took.get_mut(block).and_then(|own| own.get_mut(slot));
         if let Some(own) = own {
-            *own = Some((rows, took + before.saturating_sub(took) * 3 / 4));
+            *own = Some((rows.count, took + before.saturating_sub(took) * 3 / 4));
+        }
+        if let Some(latest) = self.latest.get_mut(block) {
+            *latest = slot;
         }
     }
 
@@ -83,40 +109,59 @@ impl BlockTimes {
         took.mul_f64((self.fixed + rows) as f64 / (self.fixed + timed).max(1) as f64)
     }
 
-    fn last(&self, block: usize, size: usize) -> Option<Timed> {
-        *self.took.get(block)?.get(size)?
+    fn last(&self, block: usize, slot: usize) -> Option<Timed> {
+        *self.took.get(block)?.get(slot)?
     }
 
     /// The longest that a block of `alike` is found to take from its last time in a pass of that size.
     fn longest(
         &self,
         alike: impl Fn(usize) -> bool,
-        size: usize,
+        (size, selects): (usize, bool),
         found: impl Fn(Timed) -> Duration,
     ) -> Option<Duration> {
         let blocks = (0..PARTS).filter(|&block| alike(block));
         blocks
-            .filter_map(|block| self.last(block, size).map(&found))
+            .filter_map(|block| self.last(block, slot(block, size, selects)).map(&found))
             .max()
     }
 
     /// What the longest block of `alike` takes in a pass of `rows`, from the last times in passes of that size. Without one
     /// it is no more than in the next larger size, or than in the next smaller one for as many times the rows.
-    fn of(&self, alike: impl Fn(usize) -> bool + Copy, rows: usize) -> Option<Duration> {
-        let own = size(rows);
-        self.longest(alike, own, |last| self.scaled(last, rows))
-            .or_else(|| (own + 1..SIZES).find_map(|size| self.longest(alike, size, |own| own.1)))
+    fn of(&self, alike: impl Fn(usize) -> bool + Copy, rows: WalkRows) -> Option<Duration> {
+        let WalkRows { count, selects } = rows;
+        let own = size(count);
+        self.longest(alike, (own, selects), |last| self.scaled(last, count))
             .or_else(|| {
-                let more = |(timed, took): Timed| took.mul_f64(rows as f64 / timed.max(1) as f64);
-                (0..own)
-                    .rev()
-                    .find_map(|size| self.longest(alike, size, more))
+                let larger = |size| self.longest(alike, (size, selects), |own| own.1);
+                (own + 1..SIZES).find_map(larger)
+            })
+            .or_else(|| {
+                let more = |(timed, took): Timed| took.mul_f64(count as f64 / timed.max(1) as f64);
+                let smaller = |size| self.longest(alike, (size, selects), more);
+                (0..own).rev().find_map(smaller)
             })
     }
 
-    /// What `block` takes in a pass of `rows`: from its own time in one of that size, else from the longest of its kind.
-    fn told_of(&self, block: usize, rows: usize) -> Option<Duration> {
-        let own = self.last(block, size(rows)).is_some();
+    /// What `block` just took in a pass of a larger size, for one of `rows`; zero where its last pass was no larger.
+    ///
+    /// The last call of a long prompt has fewer rows than those before it. The times of its size then come from another
+    /// prompt, and a block that attends takes longer the more positions its seat holds: 1,624 rows at position 28,672 ran up
+    /// to 20 ms past their time on one GB10 (TF-P02-142).
+    fn behind_a_larger(&self, block: usize, rows: WalkRows) -> Duration {
+        let own = slot(block, size(rows.count), rows.selects);
+        let latest = self.latest.get(block).copied();
+        latest
+            .filter(|&latest| latest > own && latest / SIZES == own / SIZES)
+            .and_then(|latest| self.last(block, latest))
+            .map_or(Duration::ZERO, |last| self.scaled(last, rows.count))
+    }
+
+    /// What `block` takes in a pass of `rows`: from its own time in one of that size, else from the longest of its kind, and
+    /// no less than [`Self::behind_a_larger`] says.
+    fn told_of(&self, block: usize, rows: WalkRows) -> Option<Duration> {
+        let own = slot(block, size(rows.count), rows.selects);
+        let own = self.last(block, own).is_some();
         let alike = |other: usize| {
             if own {
                 other == block
@@ -125,17 +170,22 @@ impl BlockTimes {
             }
         };
         self.of(alike, rows)
+            .map(|took| took.max(self.behind_a_larger(block, rows)))
     }
 
-    /// The same, and of a kind that no pass has told the longest of the others'.
-    fn expected(&self, block: usize, rows: usize) -> Option<Duration> {
-        self.told_of(block, rows)
-            .or_else(|| self.of(|_| true, rows))
+    /// The same, and of a kind that no pass has told the longest of the others', in a pass that selects and in one that does
+    /// not.
+    fn expected(&self, block: usize, rows: WalkRows) -> Option<Duration> {
+        self.told_of(block, rows).or_else(|| {
+            let either =
+                [false, true].map(|selects| self.of(|_| true, WalkRows { selects, ..rows }));
+            either.into_iter().flatten().max()
+        })
     }
 
     /// Whether `block` of a pass of `rows` ends within `left`. Before any block was timed nothing is known to.
     #[must_use]
-    pub fn ends_within(&self, block: usize, rows: usize, left: Duration) -> bool {
+    pub fn ends_within(&self, block: usize, rows: WalkRows, left: Duration) -> bool {
         self.expected(block, rows).is_some_and(|took| took <= left)
     }
 }
@@ -145,7 +195,7 @@ impl BlockTimes {
 /// under a mark that its device can wait for: a command buffer, an event.
 pub struct Clock<'t> {
     until: Instant,
-    rows: usize,
+    rows: WalkRows,
     times: &'t mut BlockTimes,
     /// When the last block that ended did, or the pass began.
     ended: Instant,
@@ -155,7 +205,7 @@ pub struct Clock<'t> {
 
 impl<'t> Clock<'t> {
     /// A pass of `rows` that begins `now` on a device that stands still.
-    pub fn begins(until: Instant, rows: usize, times: &'t mut BlockTimes, now: Instant) -> Self {
+    pub fn begins(until: Instant, rows: WalkRows, times: &'t mut BlockTimes, now: Instant) -> Self {
         Self {
             until,
             rows,
@@ -200,6 +250,11 @@ impl<'t> Clock<'t> {
         first || took.is_some_and(|took| self.ended + took <= self.until)
     }
 
+    /// The pass's last block is judged next, and behind it the pass takes `closing` more.
+    pub fn closes_in(&mut self, closing: Duration) {
+        self.until -= closing;
+    }
+
     /// `block` runs under `mark`.
     pub fn runs(&mut self, block: usize, mark: usize) {
         self.running.push_back((block, mark));
@@ -210,12 +265,20 @@ impl<'t> Clock<'t> {
 mod tests {
     use super::*;
 
+    /// Rows that score every position before them.
+    fn few(count: usize) -> WalkRows {
+        WalkRows {
+            count,
+            selects: false,
+        }
+    }
+
     /// Walks the blocks of a pass of 2,048 rows from the first, each taking the milliseconds `took` says, within `budget`.
     /// Answers how many ran and when the last ended.
     fn walked(times: &mut BlockTimes, budget: u64, took: impl Fn(usize) -> u64) -> (usize, u64) {
         let began = Instant::now();
         let at = |ms: u64| began + Duration::from_millis(ms);
-        let mut clock = Clock::begins(at(budget), 2_048, times, began);
+        let mut clock = Clock::begins(at(budget), few(2_048), times, began);
         let end = |block: usize| (0..=block).map(&took).sum::<u64>();
         let mut ran = BLOCKS;
         for block in 0..BLOCKS {
@@ -295,9 +358,9 @@ mod tests {
         let ms = Duration::from_millis;
         let mut times = BlockTimes::over(0);
         let alike: Vec<_> = (0..BLOCKS).filter(|&own| kind(own) == kind(0)).collect();
-        times.told(alike[0], 1_024, ms(10));
-        times.told(alike[1], 1_024, ms(14));
-        let expected = |at: usize| times.expected(alike[at], 1_024);
+        times.told(alike[0], few(1_024), ms(10));
+        times.told(alike[1], few(1_024), ms(14));
+        let expected = |at: usize| times.expected(alike[at], few(1_024));
         assert_eq!(
             [0, 1, 2].map(expected),
             [10, 14, 14].map(|own| Some(ms(own)))
@@ -312,14 +375,14 @@ mod tests {
         let ms = Duration::from_millis;
         let mut times = BlockTimes::over(0);
         // blocks 4 and 5 recur and route, block 0 has a dense feed-forward
-        times.told(4, 2_048, ms(8));
-        times.told(feed_forward(4), 2_048, ms(14));
+        times.told(4, few(2_048), ms(8));
+        times.told(feed_forward(4), few(2_048), ms(14));
         let own = [4, 5, feed_forward(4), feed_forward(5)];
         assert_eq!(
-            own.map(|part| times.expected(part, 2_048)),
+            own.map(|part| times.expected(part, few(2_048))),
             [8, 8, 14, 14].map(|own| Some(ms(own)))
         );
-        assert_eq!(times.told_of(feed_forward(0), 2_048), None);
+        assert_eq!(times.told_of(feed_forward(0), few(2_048)), None);
     }
 
     /// **A faster time shortens the forecast by a quarter of what it gained, a slower one lengthens it at once.** Three
@@ -331,8 +394,8 @@ mod tests {
         let ms = Duration::from_millis;
         let mut times = BlockTimes::over(256);
         let mut told = |rows, took| {
-            times.told(3, rows, ms(took));
-            times.expected(3, 2_048)
+            times.told(3, few(rows), ms(took));
+            times.expected(3, few(2_048))
         };
         assert_eq!(told(2_048, 20), Some(ms(20)));
         assert_eq!(told(2_048, 12), Some(ms(18)));
@@ -349,7 +412,7 @@ mod tests {
         let ms = Duration::from_millis;
         let mut times = BlockTimes::over(0);
         let now = Instant::now();
-        let mut clock = Clock::begins(now + ms(100), 1_024, &mut times, now);
+        let mut clock = Clock::begins(now + ms(100), few(1_024), &mut times, now);
         clock.runs(4, 0);
         clock.ends(now + ms(30), Some(ms(10)));
         // the pass itself is as late as the host sees it
@@ -358,7 +421,7 @@ mod tests {
             clock.runs(4, block);
         }
         assert!(!clock.holds(4, false));
-        assert_eq!(times.expected(4, 1_024), Some(ms(10)));
+        assert_eq!(times.expected(4, few(1_024)), Some(ms(10)));
     }
 
     /// **A kind that was never timed never runs behind another block or before one**, so that it is timed, and only where
@@ -368,9 +431,9 @@ mod tests {
         let ms = Duration::from_millis;
         let mut times = BlockTimes::over(0);
         let other = (0..BLOCKS).find(|&block| kind(block) != kind(0)).unwrap();
-        times.told(0, 1_024, ms(10));
+        times.told(0, few(1_024), ms(10));
         let now = Instant::now();
-        let mut clock = Clock::begins(now + ms(1_000), 1_024, &mut times, now);
+        let mut clock = Clock::begins(now + ms(1_000), few(1_024), &mut times, now);
         clock.runs(0, 7);
         assert_eq!(clock.awaited(0), None);
         assert_eq!(clock.awaited(other), Some(7));
@@ -378,13 +441,85 @@ mod tests {
         assert!(clock.holds(other, false));
         clock.runs(other, 8);
         assert_eq!(clock.awaited(0), Some(8));
-        let clock = Clock::begins(now + ms(9), 1_024, &mut times, now);
+        let clock = Clock::begins(now + ms(9), few(1_024), &mut times, now);
         assert!(!clock.holds(other, false));
         assert!(clock.holds(other, true));
     }
 
-    /// **The tail of a prompt says nothing about a pass of many rows, and they say nothing about it.** Between sizes a time
-    /// is a bound and no forecast.
+    /// **The last call of a long prompt is judged by the calls before it**, although it has fewer rows and short prompts told
+    /// the times of its size. Its own time takes over as soon as it is told, for each block by itself.
+    ///
+    /// **Mutation:** judge by the size alone: 1,624 rows are foretold at 14.7 ms where the block takes 32.
+    #[test]
+    fn a_long_prompts_last_call_is_judged_by_the_one_before() {
+        let ms = Duration::from_millis;
+        let mut times = BlockTimes::over(256);
+        for block in [3, 4] {
+            times.told(block, few(1_024), ms(10));
+            times.told(block, few(2_048), ms(40));
+        }
+        let foretold = |times: &BlockTimes, block| {
+            let took = times.expected(block, few(1_624)).unwrap_or_default();
+            (took.as_secs_f64() * 1e4).round() / 10.0
+        };
+        assert_eq!([3, 4].map(|block| foretold(&times, block)), [32.6, 32.6]);
+        times.told(3, few(1_624), ms(30));
+        assert_eq!([3, 4].map(|block| foretold(&times, block)), [30.0, 32.6]);
+        // a larger pass is never judged by a smaller one
+        assert_eq!(times.expected(3, few(2_048)), Some(ms(40)));
+    }
+
+    /// **A block that attends is judged by passes that select their keys, or by passes that do not, as its own does**, however
+    /// many of the others ran last. A block that recurs does the same work in both and has one time.
+    ///
+    /// **Mutation:** keep one time for both: behind a short prompt the pass that selects is foretold at 20 ms, not at 28.
+    #[test]
+    fn a_pass_that_selects_has_times_of_its_own() {
+        let ms = Duration::from_millis;
+        let mut times = BlockTimes::over(256);
+        let selecting = |count| WalkRows {
+            selects: true,
+            ..few(count)
+        };
+        let recurs = (0..BLOCKS).find(|&own| !attends(own)).unwrap();
+        let attend: Vec<_> = (0..BLOCKS).filter(|&own| attends(own)).collect();
+        let alike = |own: &&usize| kind(**own) == kind(attend[0]);
+        let two: Vec<_> = attend.iter().filter(alike).take(2).copied().collect();
+        times.told(recurs, few(2_048), ms(8));
+        two.iter()
+            .for_each(|&own| times.told(own, few(2_048), ms(20)));
+        // nobody has told it: alone behind the others, and no shorter than the longest that is known
+        assert_eq!(times.told_of(two[0], selecting(2_048)), None);
+        assert_eq!(times.expected(two[0], selecting(2_048)), Some(ms(20)));
+        times.told(two[0], selecting(2_048), ms(28));
+        two.iter()
+            .for_each(|&own| times.told(own, few(2_048), ms(20)));
+        let expected =
+            |own: usize| [few(2_048), selecting(2_048)].map(|rows| times.expected(own, rows));
+        assert_eq!(expected(two[0]), [20, 28].map(|own| Some(ms(own))));
+        assert_eq!(expected(two[1]), [20, 28].map(|own| Some(ms(own))));
+        assert_eq!(expected(recurs), [8, 8].map(|own| Some(ms(own))));
+    }
+
+    /// **The last block of a pass is let in only where what follows it ends in time too.**
+    ///
+    /// **Mutation:** leave the pass's end as it is: the block is let in and the pass is 5 ms late.
+    #[test]
+    fn a_pass_leaves_time_for_what_follows_its_last_block() {
+        let ms = Duration::from_millis;
+        let mut times = BlockTimes::over(0);
+        times.told(4, few(1_024), ms(10));
+        let now = Instant::now();
+        let mut clock = Clock::begins(now + ms(15), few(1_024), &mut times, now);
+        assert!(clock.holds(4, false));
+        clock.closes_in(ms(5));
+        assert!(clock.holds(4, false));
+        clock.closes_in(ms(1));
+        assert!(!clock.holds(4, false));
+    }
+
+    /// **The tail of a prompt says nothing about a pass of many rows, and they say nothing about it** but the least it takes
+    /// ([`BlockTimes::behind_a_larger`]). Between sizes a time is a bound and no forecast.
     ///
     /// **Mutation:** scale one time by the rows over every size: a pass of 2,048 rows behind a tail of five is judged at a
     /// fraction or at a multiple of its time.
@@ -392,21 +527,23 @@ mod tests {
     fn a_pass_is_judged_by_those_of_its_size() {
         let ms = Duration::from_millis;
         let mut times = BlockTimes::over(256);
-        assert_eq!(times.expected(3, 512), None);
-        assert!(!times.ends_within(3, 512, ms(1_000)));
-        (0..BLOCKS).for_each(|block| times.told(block, 2_048, ms(16)));
+        assert_eq!(times.expected(3, few(512)), None);
+        assert!(!times.ends_within(3, few(512), ms(1_000)));
+        (0..BLOCKS).for_each(|block| times.told(block, few(2_048), ms(16)));
         // no time of its size: a larger pass's as it is
-        assert_eq!(times.expected(3, 5), Some(ms(16)));
-        (0..BLOCKS).for_each(|block| times.told(block, 5, Duration::from_micros(500)));
-        assert_eq!(times.expected(3, 2_048), Some(ms(16)));
-        assert_eq!(times.expected(3, 5), Some(Duration::from_micros(500)));
-        assert!(times.ends_within(3, 2_048, ms(16)) && !times.ends_within(3, 2_048, ms(15)));
+        assert_eq!(times.expected(3, few(5)), Some(ms(16)));
+        (0..BLOCKS).for_each(|block| times.told(block, few(5), Duration::from_micros(500)));
+        assert_eq!(times.expected(3, few(2_048)), Some(ms(16)));
+        assert_eq!(times.expected(3, few(5)), Some(Duration::from_micros(500)));
+        assert!(
+            times.ends_within(3, few(2_048), ms(16)) && !times.ends_within(3, few(2_048), ms(15))
+        );
         // a tail alone bounds a longer pass by as many times its rows
         let mut tail = BlockTimes::over(256);
-        (0..BLOCKS).for_each(|block| tail.told(block, 4, ms(1)));
-        assert_eq!(tail.expected(3, 1_024), Some(ms(256)));
+        (0..BLOCKS).for_each(|block| tail.told(block, few(4), ms(1)));
+        assert_eq!(tail.expected(3, few(1_024)), Some(ms(256)));
         // inside a size a pass costs 256 rows of its own
-        times.told(3, 1_024, ms(20));
-        assert_eq!(times.expected(3, 1_536), Some(ms(28)));
+        times.told(3, few(1_024), ms(20));
+        assert_eq!(times.expected(3, few(1_536)), Some(ms(28)));
     }
 }

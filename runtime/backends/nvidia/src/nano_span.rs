@@ -348,6 +348,16 @@ fn rows_of(pass: &[Run]) -> usize {
     pass.iter().map(|run| run.rows.len()).sum()
 }
 
+/// The rows that each run of `pass` steps its seat by.
+fn runs_of(pass: &[Run]) -> Vec<SeatRows<'_>> {
+    pass.iter()
+        .map(|run| SeatRows {
+            seat: run.life.seat,
+            tokens: &run.tokens[run.rows.clone()],
+        })
+        .collect()
+}
+
 /// One stage of the span.
 struct Stage {
     card: StageCard,
@@ -607,7 +617,7 @@ impl PassRoad<Pass> for StageCard {
 
     fn fits(&mut self, pass: &Pass, until: Instant) -> bool {
         let left = until.saturating_duration_since(Instant::now());
-        self.session.opens_within(rows_of(pass), left)
+        self.session.opens_within(&runs_of(pass), left)
     }
 
     fn begin(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {
@@ -623,13 +633,9 @@ impl PassRoad<Pass> for StageCard {
     }
 
     fn go_on(&mut self, pass: &Pass, until: Option<Instant>) -> Result<bool, EngineError> {
-        let rows = pass.iter().map(|run| SeatRows {
-            seat: run.life.seat,
-            tokens: &run.tokens[run.rows.clone()],
-        });
         let scored = (0..pass.len()).filter(|&run| pass[run].scores.is_some());
-        let (rows, scored): (Vec<_>, Vec<_>) = (rows.collect(), scored.collect());
-        self.session.walk_pass(&rows, &scored, until)
+        let scored: Vec<_> = scored.collect();
+        self.session.walk_pass(&runs_of(pass), &scored, until)
     }
 
     fn end(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {

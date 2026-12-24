@@ -1287,7 +1287,9 @@ fn offers_a_gap(segment: Duration, hold: Duration, outlasts: bool) -> Vec<(Vec<u
 /// **A gap holds one share of prompt time, whichever calls run it** (ADR-0013 amendment of 2026-12-24): a pass that ends
 /// inside a gap leaves the call behind it the rest of the share, and where that is under the floor of 24 ms the decoders'
 /// round goes first. What a gap leaves of its share, because a segment ends with a layer, the next one adds to its own, up
-/// to the floor. **And a prompt moves in every gap**, however long the round is.
+/// to the floor. **And a prompt moves in every gap**, however long the round is. Where the first prompt ends the decoder steps
+/// ahead of its only token ([`ConcurrentServing::steps_before_first_tokens`](crate::concurrent::ConcurrentServing)), so no gap
+/// runs over it.
 ///
 /// **Mutation caught.** Offering the second call a share of its own (`written` left at zero) runs 80 ms of prompts in a gap
 /// of 54; keeping what earlier gaps ran (no reset at a round, `note_round_turn`) offers less than a share behind a round;
@@ -1302,8 +1304,8 @@ fn calls_of_one_gap_share_one_share_and_a_prompt_moves_in_every_gap() {
                 &[54],
                 &[78, 58],
                 &[78, 58],
-                &[78, 60, 40],
-                &[74],
+                &[78, 60],
+                &[78, 58],
                 &[78, 58],
                 &[78],
             ],
@@ -1368,17 +1370,15 @@ fn a_spent_hold_leaves_the_rest_of_the_share_to_the_next_call() {
 }
 
 /// **Where the backend's share does not outlast the hold, a spent hold ends the slice** ([`BackendRules::share_outlasts_hold`],
-/// the Apple GPU): a gap holds one call, whatever is left of its share. The gap in which the first prompt ends holds one of
-/// each prompt: the round that answers its only token steps no decoder, and a new slice begins behind it. A hold that lasts
-/// changes nothing.
+/// the Apple GPU): a gap holds one call, whatever is left of its share. Where the first prompt ends the decoder steps ahead of
+/// its only token, so the call behind it has a round before it too. A hold that lasts changes nothing.
 ///
 /// **Mutation caught.** Going on without asking the rule offers a second call of 58 ms in the second gap.
 #[test]
 fn a_spent_hold_ends_the_slice_where_the_share_does_not_outlast_it() {
     let segment = Duration::from_millis(20);
     let spent = offers_a_gap(segment, Duration::from_millis(1), false);
-    let calls: Vec<usize> = spent.iter().map(|(own, _)| own.len()).collect();
-    assert_eq!(calls, [1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1], "{spent:?}");
+    assert!(spent.iter().all(|(own, _)| own.len() == 1), "{spent:?}");
     let lasting = |outlasts| offers_a_gap(segment, crate::HOLD, outlasts);
     assert_eq!(lasting(false), lasting(true));
 }

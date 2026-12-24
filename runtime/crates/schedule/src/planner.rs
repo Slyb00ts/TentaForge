@@ -201,6 +201,56 @@ pub fn cut_budget(gap: Duration, round_cost: Duration) -> u16 {
     budget_ms(cut_share(gap, round_cost, CUT_SHARE_PERCENT))
 }
 
+/// **What a decode round costs by its rows**, as a driver saw it. Prompts that end beside decoding clients give the next
+/// round more rows than the last one had, and it takes longer: 65 ms for 17 rows behind one of 13 that took 49, NemoChonk
+/// Nano on one GB10 (TF-P02-142).
+#[derive(Clone, Debug, Default)]
+pub struct RowPrices(Vec<(usize, Duration)>);
+
+impl RowPrices {
+    /// A round of `rows` took `spent`. The price of that many rows moves by a quarter of the difference.
+    pub fn told(&mut self, rows: usize, spent: Duration) {
+        let at = self.0.partition_point(|(seen, _)| *seen < rows);
+        match self.0.get_mut(at) {
+            Some((seen, price)) if *seen == rows => *price = (*price * 3 + spent) / 4,
+            _ => self.0.insert(at, (rows, spent)),
+        }
+    }
+
+    /// **What a round of `rows` costs**: its own price, or that of the nearest larger round. Past every round seen the price
+    /// goes on along the line through the smallest and the largest one, as long as a row costs no more than it does in the
+    /// largest. One size alone tells no slope, and a larger round is taken to cost up to twice as much until one was seen.
+    /// `None` before that.
+    #[must_use]
+    pub fn of(&self, rows: usize) -> Option<Duration> {
+        let larger = self.0.partition_point(|(seen, _)| *seen < rows);
+        if let Some((_, price)) = self.0.get(larger) {
+            return Some(*price);
+        }
+        let ((few, low), (many, high)) = (*self.0.first()?, *self.0.last()?);
+        let past = (rows - many) as f64;
+        let most = high.as_secs_f64() * past / many.max(1) as f64;
+        let line = if few == many {
+            high.as_secs_f64()
+        } else {
+            high.saturating_sub(low).as_secs_f64() * past / (many - few) as f64
+        };
+        Some(high + Duration::from_secs_f64(line.min(most)))
+    }
+
+    /// **What a round of `rows` takes longer than the last one**, of `last` rows. A client's wait runs from text to text and
+    /// the gap from offer to offer, so it is this much longer than the gap, and the prompts before the round leave it room.
+    #[must_use]
+    pub fn growth(&self, last: usize, rows: usize) -> Duration {
+        if rows <= last {
+            return Duration::ZERO;
+        }
+        let (next, last) = (self.of(rows), self.of(last));
+        next.unwrap_or_default()
+            .saturating_sub(last.unwrap_or_default())
+    }
+}
+
 /// **What prompts get of one decode gap** where the backend cuts packed calls (ABI 82, the ADR-0013 amendment of 2026-12-11
 /// on a packed call's cut): what the gap leaves, and at least a share of the last round. **The gap runs from offer to
 /// offer** (ADR-0062, as in [`decode_round_due`]), so it holds one round (ADR-0013 amendment of 2026-12-23), **and it holds
@@ -1248,6 +1298,9 @@ pub struct BackendRules {
     /// 2026-12-24). It fills the gap, so a prompt ends sooner and fewer rounds fit beside it. A measured value of the backend;
     /// `false` ends the slice with its hold.
     pub share_outlasts_hold: bool,
+    /// **Whether the prompts of a gap leave the next decode round the time that its new rows cost** ([`RowPrices::growth`]).
+    /// A client waits from text to text and the gap runs from offer to offer, so a round that grows ends past the gap.
+    pub leaves_room_for_rows: bool,
     /// **Where the attached drafter's drafts stop paying** ([`DraftBreakEven`]): past its break-even a seat that has
     /// not drafted starts undrafted and drafts once the measured acceptance pays at the live seats. `None` where no row
     /// is measured: the gate decides as before.
@@ -1455,6 +1508,7 @@ impl BackendRules {
         packed_cut: None,
         cut_share_percent: CUT_SHARE_PERCENT,
         share_outlasts_hold: true,
+        leaves_room_for_rows: false,
         draft_break_even: None,
         first_probe_after: None,
         verify_run_rows: None,
@@ -3807,5 +3861,41 @@ mod tests {
             matches!(word, Ok(Some(Word::Prompts { ref chunks })) if chunks.len() == 4),
             "{word:?}"
         );
+    }
+
+    /// **A round is priced by its rows** (TF-P02-142): by its own price, by the nearest larger one, and past every round seen
+    /// by the line through the smallest and the largest. Fewer rows cost less again at once.
+    ///
+    /// **Mutation caught.** Taking the nearest smaller price answers 19 for 9 rows; a line without its bound answers 159 for
+    /// 32 rows behind 1 and 2.
+    #[test]
+    fn a_round_is_priced_by_its_rows() {
+        let ms = Duration::from_millis;
+        let mut prices = super::RowPrices::default();
+        assert_eq!((prices.of(1), prices.growth(1, 17)), (None, ms(0)));
+        prices.told(1, ms(19));
+        assert_eq!(
+            [1, 2, 17].map(|rows| prices.of(rows)),
+            [19, 38, 38].map(|at| Some(ms(at)))
+        );
+        prices.told(17, ms(35));
+        assert_eq!(
+            [1, 9, 17].map(|rows| prices.of(rows)),
+            [19, 35, 35].map(|at| Some(ms(at)))
+        );
+        assert_eq!(prices.of(33), Some(ms(51)));
+        assert_eq!(
+            (prices.growth(1, 17), prices.growth(17, 1)),
+            (ms(16), ms(0))
+        );
+        prices.told(17, ms(43));
+        assert_eq!(prices.of(17), Some(ms(37)));
+        let mut close = super::RowPrices::default();
+        close.told(1, ms(9));
+        close.told(2, ms(14));
+        assert_eq!(close.of(32), Some(ms(14 + 5 * 30)));
+        close.told(2, ms(34));
+        assert_eq!(close.of(2), Some(ms(19)));
+        assert_eq!(close.of(4), Some(ms(38)), "a row costs no more than it did");
     }
 }

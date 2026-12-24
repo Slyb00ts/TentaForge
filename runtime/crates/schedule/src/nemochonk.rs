@@ -10,7 +10,7 @@ use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS as EXPE
 mod clock;
 mod crew;
 mod rows;
-pub use clock::{BlockTimes, Clock, feed_forward};
+pub use clock::{BlockTimes, Clock, WalkRows, feed_forward};
 pub use crew::{Alone, Crew, hand_out};
 pub use rows::{
     RowOperators, RowSpace, advance_rows, prompt_cuts, route_rows, routed_rows, target_rows,

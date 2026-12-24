@@ -3294,6 +3294,14 @@ struct ScriptedSteps {
     cut_segments: usize,
     cuts_packed: bool,
     held_cut: Option<(Vec<(u32, u64)>, usize)>,
+    /// **What the pass of the held cut has still to run**, where a segment lasts as long as its budget
+    /// ([`Self::cutting_by_budget`]) and not a fixed part of the pass.
+    cut_left: Option<Duration>,
+    /// **What a decode pass takes, and what each of its rows adds** ([`Self::timing_rounds`]).
+    round_time: Option<(Duration, Duration)>,
+    /// The rows of the last timed batch whose seats have not taken them, `(slot, position)`, and the decode passes run.
+    round_rows: Vec<(u32, u64)>,
+    decode_passes: usize,
     cuts_answered: usize,
     cut_calls: Vec<Vec<(u32, u64)>>,
     /// The budget each of [`Self::cut_calls`] was offered, in milliseconds, and when it began and ended.
@@ -3663,6 +3671,10 @@ impl ScriptedSteps {
             cut_segments: 0,
             cuts_packed: false,
             held_cut: None,
+            cut_left: None,
+            round_time: None,
+            round_rows: Vec::new(),
+            decode_passes: 0,
             cuts_answered: 0,
             cut_calls: Vec::new(),
             cut_offers: Vec::new(),
@@ -4385,6 +4397,27 @@ impl ScriptedSteps {
         self
     }
 
+    /// Cuts a budgeted pass where its budget ends, as a backend does whose layers are short beside it.
+    fn cutting_by_budget(mut self) -> Self {
+        self.cut_left = Some(Duration::ZERO);
+        self.cutting_passes(usize::MAX).cutting_packed_passes()
+    }
+
+    /// A decode pass takes `pass` and `row` more for each of its rows: a batch once for all its seats, a lone step for its
+    /// own. It counts its passes.
+    fn timing_rounds(mut self, pass: Duration, row: Duration) -> Self {
+        self.round_time = Some((pass, row));
+        self.counting_passes()
+    }
+
+    /// Runs a timed decode pass of `rows` rows.
+    fn time_round(&mut self, rows: usize) {
+        if let Some((pass, row)) = self.round_time {
+            self.spend(pass + row * u32::try_from(rows).unwrap_or(u32::MAX));
+            self.decode_passes += 1;
+        }
+    }
+
     /// Counts its device passes: every segment of a cut call and every decode step.
     fn counting_passes(mut self) -> Self {
         self.counts_passes = true;
@@ -4578,7 +4611,11 @@ impl ScriptedSteps {
 impl crate::execute::ModelStepExecutor for ScriptedSteps {
     fn dispatches(&self) -> u64 {
         if self.counts_passes {
-            (1 + self.cut_calls.len() + self.decoded.len()) as u64
+            let decodes = match self.round_time {
+                Some(_) => self.decode_passes,
+                None => self.decoded.len(),
+            };
+            (1 + self.cut_calls.len() + decodes) as u64
         } else {
             0
         }
@@ -6593,11 +6630,23 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 0
             }
         };
-        let share = chunks
+        let whole = chunks
             .iter()
             .map(|chunk| self.prefill_pause_of(chunk.tokens.len()))
-            .sum::<Duration>()
-            / u32::try_from(self.cut_segments).unwrap_or(u32::MAX);
+            .sum::<Duration>();
+        let mut ran = ran;
+        let share = match self.cut_left {
+            Some(left) => {
+                let left = if ran == 0 { whole } else { left };
+                let share = left.min(Duration::from_millis(u64::from(cut_ms)));
+                self.cut_left = Some(left - share);
+                if share == left {
+                    ran = self.cut_segments - 1;
+                }
+                share
+            }
+            None => whole / u32::try_from(self.cut_segments).unwrap_or(u32::MAX),
+        };
         let began = self.virtual_elapsed();
         self.spend(share);
         self.cut_calls.push(key.clone());
@@ -6848,6 +6897,16 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         if !self.decode_pause.is_zero() {
             self.spend(self.decode_pause);
         }
+        let ran = self
+            .round_rows
+            .iter()
+            .position(|row| *row == (slot.get(), position));
+        match ran {
+            Some(index) => {
+                self.round_rows.swap_remove(index);
+            }
+            None => self.time_round(1),
+        }
         self.order.push((slot.get(), StepKind::Decode));
         self.order_times.push(self.virtual_elapsed());
         self.decoded.push((token, position));
@@ -7011,6 +7070,13 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 subject: "a batched decode",
                 reason: "the block pool has 0 free blocks and this claim needs 1".to_owned(),
             });
+        }
+        if self.forms_rounds && self.round_time.is_some() {
+            self.time_round(steps.len());
+            self.round_rows = steps
+                .iter()
+                .map(|step| (step.slot.get(), step.position))
+                .collect();
         }
         // A fixture that forms rounds answers the whole set prepared; each seat's own step still
         // reads its row from its script, so nothing a step answers depends on the offer.
@@ -19327,7 +19393,9 @@ mod chat_completions;
 mod decode_gap;
 mod device_lost;
 mod ending_requests;
+
 mod gathered_prompts;
+mod growing_rounds;
 mod mixed_rounds;
 mod pictures;
 mod prefill_slices;

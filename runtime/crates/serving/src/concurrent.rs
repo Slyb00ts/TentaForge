@@ -776,6 +776,12 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// slice clock and inside this driver's turns only (never the boundary's other work, nor another model's turns on
     /// the loop), decayed by a quarter a round. `None` before a round was seen.
     round_cost: Option<std::time::Duration>,
+    /// What a round costs by its rows, by the same clock ([`Self::room_for_rows`]).
+    row_prices: tenta_schedule::planner::RowPrices,
+    /// The rows of the open round, and of the last one that ran a device pass.
+    round_rows: [usize; 2],
+    /// Whether the open round steps one client ahead of others' first tokens ([`Self::steps_before_first_tokens`]).
+    round_leads: bool,
     /// The time the open round's own turns have taken so far ([`Self::round_cost`]); `None` outside a round.
     round_spent: Option<std::time::Duration>,
     /// **The runtime's device passes when the open round began** ([`crate::ports::FlowRuntime::device_passes`]): a
@@ -923,6 +929,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             passed_by_refused: Vec::new(),
             cut_start_overrun: std::time::Duration::ZERO,
             round_cost: None,
+            row_prices: tenta_schedule::planner::RowPrices::default(),
+            round_rows: [0; 2],
+            round_leads: false,
             round_spent: None,
             round_passes: 0,
             gap_counts: (0, 0, 0),
@@ -1940,6 +1949,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             } else {
                 riding
             };
+            if round.is_empty() {
+                round.extend(self.steps_before_first_tokens());
+                self.round_leads = !round.is_empty();
+            }
+            self.round_rows[0] = round.len();
             // **Every prompt written by the last slice claims its first token in this round**
             // (TF-P02-116). A seat that has committed nothing commits the token its prompt's
             // deciding row already answered: no device step, so it is in no batched pass, and
@@ -1958,7 +1972,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     }
                 }
             }
-            if !round.is_empty() {
+            if round.is_empty() {
+                // this turn's one step
+                self.round_rows[0] = 1;
+            } else {
                 self.round_waiting = round;
                 self.round_stepped.clear();
             }
@@ -2936,8 +2953,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     fn decoders_gap(&self, segment: Instant) -> Option<GapClock> {
         let gap = self.rules.decode_gap?;
         let offer = self.last_offer?;
-        self.a_decoder_waits().then_some(GapClock {
-            gap,
+        self.a_decoder_waits().then(|| GapClock {
+            gap: gap.saturating_sub(self.room_for_rows()),
             offer,
             segment,
             round_cost: self.round_cost.unwrap_or_default(),
@@ -2947,11 +2964,43 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         })
     }
 
-    /// **Whether a seat waits to decode**: its prompt written and its next step pending.
-    fn a_decoder_waits(&self) -> bool {
+    /// **The seats that wait to decode**: their prompts written and their next steps pending.
+    fn decoders(&self) -> impl Iterator<Item = &Seat<R>> {
         self.seated
             .iter()
-            .any(|seat| seat.ready() && seat.flight.pending_decode().is_some())
+            .filter(|seat| seat.ready() && seat.flight.pending_decode().is_some())
+    }
+
+    fn a_decoder_waits(&self) -> bool {
+        self.decoders().next().is_some()
+    }
+
+    /// **What the next round's new rows cost**, which the prompts before it leave it where the backend asks for that
+    /// ([`BackendRules::leaves_room_for_rows`]).
+    fn room_for_rows(&self) -> std::time::Duration {
+        if !self.rules.leaves_room_for_rows {
+            return std::time::Duration::ZERO;
+        }
+        self.row_prices
+            .growth(self.round_rows[1], self.decoders().count())
+    }
+
+    /// **The one client that decodes, where others get their first tokens and the round of all of them would end past the
+    /// gap.** No batch carries a step alone, so its step waits for that round, which takes longer for every new row: 38 to 40
+    /// ms where its own takes 28 on one GB10 (TF-P02-142). It then steps ahead, and the round of all follows in the same gap,
+    /// before a prompt's next call. Where that round ends in time nobody steps ahead, and the new clients read their second
+    /// token that much sooner.
+    fn steps_before_first_tokens(&self) -> Option<RequestSlotId> {
+        let mut decoders = self.decoders();
+        let alone = decoders.next().filter(|_| decoders.next().is_none())?;
+        let firsts = self.seated.iter().filter(|seat| seat.awaits_first_token());
+        let firsts = firsts.count();
+        let since = self
+            .last_offer?
+            .saturating_duration_since(self.offer_before?);
+        let longer = self.row_prices.growth(self.round_rows[1], 1 + firsts);
+        let late = firsts > 0 && since + longer > self.rules.decode_gap?;
+        late.then(|| alone.flight.slot())
     }
 
     /// **A turn of the open round took `took`** (its offer, its claim's step), the runtime's device passes standing at
@@ -2970,18 +3019,27 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             self.round_spent = None;
             if self.packed_call_lines {
                 eprintln!(
-                    "tenta decode_round end_unix_ms={} took_us={} passes={}",
+                    "tenta decode_round end_unix_ms={} took_us={} passes={} rows={}",
                     unix_ms(),
                     round.as_micros(),
                     passes.wrapping_sub(self.round_passes),
+                    self.round_rows[0],
                 );
             }
             // **a round that ran no device pass stepped no decoder** (the first tokens of prompts just written, read
             // off their prompt rows: the served burst of 2026-12-11, where such a round restarted the gap and the
             // lead client waited a whole tail segment and a fresh call's first segment): the gap goes on from the
-            // offer before it (a runtime that counts no passes, zero, says nothing of it), what prompts ran of it stands,
+            // offer before it, or from its own where no round came before (a runtime that counts no passes, zero, says
+            // nothing of it), what prompts ran of it stands,
             // and its time is no round's price: next to nothing, it took a quarter off the price and off the prompts' share
             if passes > 0 && passes == self.round_passes {
+                self.last_offer = self.offer_before.or(self.last_offer);
+                return;
+            }
+            self.round_rows[1] = self.round_rows[0];
+            // the new clients' round is of the same gap, where one of them reads on
+            if std::mem::take(&mut self.round_leads) && self.decoders().count() > 1 {
+                self.row_prices.told(self.round_rows[0], round);
                 self.last_offer = self.offer_before;
                 return;
             }
@@ -3005,6 +3063,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 self.round_cost
                     .map_or(round, |cost| (cost.saturating_mul(3) + round) / 4),
             );
+            self.row_prices.told(self.round_rows[0], round);
         }
     }
 

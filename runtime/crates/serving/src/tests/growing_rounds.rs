@@ -1,0 +1,164 @@
+// =============================================================================
+// File: tests/growing_rounds.rs
+// Description: The longest wait of clients that decode while several prompts end at once beside them, so that the next
+//              round has many more rows than the last one. Virtual time, no card.
+// Example: cargo test -p tenta-serving --features fixture growing_rounds
+// =============================================================================
+
+use super::{ConcurrentWorld, ScriptedSteps, credential};
+use crate::concurrent::{BackendRules, Turn};
+use crate::config::ConfigKey;
+use crate::fixture::MODEL;
+use crate::ports::PromptTurn;
+use crate::request::ServingRequest;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+use tenta_request_runtime::dispatch::{Delivery, DeliveryOutcome, OutputTransport};
+
+/// The decode gap of the driver.
+const GAP: Duration = Duration::from_millis(125);
+
+/// What a turn of the driver costs the host.
+const TURN: Duration = Duration::from_micros(500);
+
+/// When the texts of a seat went out, on the virtual clock.
+struct Stamping {
+    seat: usize,
+    steps: Rc<RefCell<ScriptedSteps>>,
+    log: Rc<RefCell<Vec<Vec<Duration>>>>,
+}
+
+impl OutputTransport for Stamping {
+    fn send(&mut self, _delivery: &Delivery) -> DeliveryOutcome {
+        let now = self.steps.borrow().virtual_elapsed();
+        self.log.borrow_mut()[self.seat].push(now);
+        DeliveryOutcome::Delivered
+    }
+}
+
+/// When every text went out of `decoders` clients that decode, and of two bursts of `burst` prompts seated together beside
+/// them. The backend writes one burst a call and cuts it where its budget ends. A decode pass takes 17 ms and 3 ms a row.
+fn texts_beside_bursts(
+    decoders: usize,
+    burst: usize,
+    leaves_room_for_rows: bool,
+) -> Vec<Vec<Duration>> {
+    let seats = decoders + 2 * burst;
+    let scripts = (0..seats).map(|_| vec![0; 400]).collect();
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .forming_rounds()
+        .timing_rounds(Duration::from_millis(17), Duration::from_millis(3))
+        .pausing_prefill_per_token(Duration::from_micros(300))
+        .packing_prefill()
+        .cutting_by_budget()
+        .on_virtual_time();
+    let mut world = ConcurrentWorld::wide(steps, true, seats as u32).expect("a batching world");
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(GAP),
+        leaves_room_for_rows,
+        prefill_call_rows: 128 * burst,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: burst,
+            least: 32,
+            seats: burst,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        ..BackendRules::UNBATCHED
+    });
+    let log = Rc::new(RefCell::new(vec![Vec::new(); seats]));
+    let seat = |world: &mut ConcurrentWorld, seat: usize, words: usize, tokens: u64| {
+        let content = "Witaj ".repeat(words);
+        let request =
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+                .overriding(ConfigKey::MaxTokens, tokens);
+        let (steps, log) = (Rc::clone(&world.steps), Rc::clone(&log));
+        world
+            .seat_over(&request, Box::new(Stamping { seat, steps, log }))
+            .expect("a seat");
+    };
+    for decoder in 0..decoders {
+        seat(&mut world, decoder, 1, 32);
+    }
+    // the driver learns what a round of the decoders alone costs
+    for _ in 0..4 * decoders {
+        world.advance().expect("a round of the decoders");
+    }
+    for prompt in decoders..seats {
+        seat(&mut world, prompt, 15, 8);
+    }
+    for _ in 0..100_000 {
+        world.steps.borrow().spend(TURN);
+        match world.advance().expect("a turn") {
+            Turn::Failed { slot, .. } => panic!("seat {} failed", slot.get()),
+            Turn::Idle => break,
+            _ if world.serving.in_flight() == 0 => break,
+            _ => {}
+        }
+    }
+    let texts = log.take();
+    assert!(texts.iter().all(|own| own.len() >= 8), "{texts:?}");
+    texts
+}
+
+/// The longest time between two texts of one of the first `decoders` seats.
+fn longest(texts: &[Vec<Duration>], decoders: usize) -> Duration {
+    let waits = texts[..decoders]
+        .iter()
+        .flat_map(|own| own.windows(2).map(|pair| pair[1] - pair[0]));
+    waits.max().expect("a decoder with two texts")
+}
+
+/// **A client that decodes waits no longer than the gap where the prompts beside it end** (TF-P02-142), and one turn for each
+/// first token that goes out before its own text: the round behind the prompts has a row for each of them and takes longer
+/// than the one before, so they leave it that time. A client that decodes alone steps ahead of the first tokens where their
+/// round would end too late.
+///
+/// **Mutation caught.** Without the room each shape of six and eight prompts waits 142 to 149 ms, and without the step ahead
+/// the one client beside four prompts 141.
+#[test]
+fn clients_that_decode_wait_no_longer_than_the_gap_where_a_burst_of_prompts_ends() {
+    for (decoders, burst) in [(1, 4), (1, 6), (2, 6), (3, 6), (4, 8)] {
+        let texts = texts_beside_bursts(decoders, burst, true);
+        let wait = longest(&texts, decoders);
+        assert!(
+            wait <= GAP + TURN * (2 + burst as u32),
+            "{decoders} beside {burst}: {wait:?} in {texts:?}"
+        );
+    }
+}
+
+/// **New clients read their second token before the next prompt call**, whether the one client that decodes beside them steps
+/// ahead of their first tokens or not: a model whose first token is a hidden mark shows its first word with the second.
+///
+/// **Mutation caught.** Closing the gap with the step ahead lets a call of the next burst run before their round.
+#[test]
+fn new_clients_have_their_second_token_before_the_next_prompt_call() {
+    for burst in [4, 6] {
+        let texts = texts_beside_bursts(1, burst, true);
+        // a round of one row and one of all of them
+        let rounds = Duration::from_millis(17 + 3 + 17 + 3 * (1 + burst as u64));
+        for own in &texts[1..=burst] {
+            let second = own[1] - own[0];
+            assert!(
+                second <= rounds + TURN * (2 + 2 * burst as u32),
+                "{burst}: {second:?} in {texts:?}"
+            );
+        }
+    }
+}
+
+/// **A backend that does not ask for the room gives its prompts the whole gap**: a client that decodes beside them waits past
+/// it. The room costs these prompts nothing, their last first token comes at the same time.
+#[test]
+fn a_backend_that_leaves_no_room_for_rows_keeps_its_prompts_whole_gap() {
+    let (with, without) = (
+        texts_beside_bursts(3, 6, true),
+        texts_beside_bursts(3, 6, false),
+    );
+    let last = |texts: &[Vec<Duration>]| texts[3..].iter().map(|own| own[0]).max();
+    assert_eq!(last(&without), last(&with));
+    assert!(longest(&without, 3) > GAP + TURN * 8);
+}
