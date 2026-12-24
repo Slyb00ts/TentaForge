@@ -84,6 +84,7 @@ use std::sync::Arc;
 use tenta_serving::gathered_prompt::{
     PromptMaker, PromptMakers, SharedEncoder, SharedTemplate, SharedVerifier,
 };
+use tenta_serving::pictures::PictureReader;
 
 /// The tenant this binary's local operator is.
 const LOCAL_TENANT: u64 = 1;
@@ -2829,7 +2830,7 @@ impl ResidentServing {
         let tower = match tower {
             Some(tower) => {
                 let name = tower.name().to_owned();
-                ports.images = Some(tower.reader());
+                ports.images = Some(PictureReader::of(tower.reader()));
                 let (tower, kept) = tower.into_executor().map_err(|error| {
                     io::Error::new(
                         error.kind(),
@@ -3274,8 +3275,8 @@ pub struct ServingPorts {
     /// The reasoning span this composition declares, and `ReasoningSpan::none()` when it declares
     /// none — which is what every path that never mentions it gets.
     reasoning: ReasoningSpan,
-    /// How a client's images are read, where the composition holds a vision tower.
-    images: Option<tenta_serving::image_input::ImageReader>,
+    /// How a client's images are read, where the composition holds a vision tower: the entry's and the gatherers' one.
+    images: Option<PictureReader>,
     /// What this deployment permits a warm seat to be reused across.
     ///
     /// `PrefixSharing::Disabled` unless an operator declared otherwise, which is what every path
@@ -4063,7 +4064,7 @@ fn serving_entry(
     let mut entry = ServingEntry::new(gate, configuration, governor)
         .declaring_reasoning(ports_bag.reasoning.clone())
         .declaring_stop_tokens(ports_bag.stop_tokens.clone());
-    if let Some(reader) = ports_bag.images {
+    if let Some(reader) = ports_bag.images.clone() {
         entry = entry.reading_images(reader);
     }
     // An encoder model has no continuation: a generation request for it is refused by identity at
@@ -6385,16 +6386,19 @@ impl ServingHost {
             let measures = model.reads_stable_prefix;
             match makers.iter_mut().find(|(name, _)| *name == model.name) {
                 Some((_, maker)) => maker.serving_also(template, encoder, measures),
-                None => makers.push((
-                    model.name.clone(),
-                    PromptMaker::new(
+                None => {
+                    let mut maker = PromptMaker::new(
                         template,
                         encoder,
                         Arc::new(model.resident.ports.operator.clone()) as SharedVerifier,
                         model.reasoning.clone(),
                         measures,
-                    ),
-                )),
+                    );
+                    if let Some(reader) = model.resident.ports.images.clone() {
+                        maker = maker.reading(reader);
+                    }
+                    makers.push((model.name.clone(), maker));
+                }
             }
         }
         PromptMakers::of(makers)

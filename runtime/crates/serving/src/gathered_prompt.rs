@@ -12,7 +12,8 @@
 //! ([`crate::keepalive::LoopHold`]), the gatherer that reads the request's bytes ([`crate::gather`])
 //! now also reads its JSON and, for a generation request with no image whose model the server serves, renders and
 //! encodes its prompt with the [`PromptMaker`] of that name: the same template and encoder objects the loop's ports
-//! borrow, shared, never copied. An idle loop, which nothing would delay, reads and makes the request itself.
+//! borrow, shared, never copied. An idle loop, which nothing would delay, reads and makes the request itself. The pictures of
+//! a request to a model with a vision tower are read here too, behind the JSON ([`crate::pictures`]); its prompt is the loop's.
 //!
 //! **The loop decides what it answers.** The prompt rides on the request ([`GatheredPrompt`]); the entry's
 //! preparation takes it at the place it would render and encode, after the credential, the catalogue and the
@@ -37,6 +38,7 @@ use crate::encode::PreprocessingVersions;
 use crate::entry::StableNote;
 use crate::error::ServingRefusal;
 use crate::gather::{ByteHold, GatheredBytes};
+use crate::pictures::PictureReader;
 use crate::ports::{ChatTemplateRenderer, PromptEncoder};
 use crate::reasoning::ReasoningSpan;
 use crate::request::{KeptPrompt, ServiceClass, ServingRequest};
@@ -60,6 +62,8 @@ pub struct PromptMaker {
     verifier: SharedVerifier,
     reasoning: ReasoningSpan,
     measures: bool,
+    /// How the model's pictures are read ahead ([`Self::reading`]); none for a model without a vision tower.
+    pictures: Option<PictureReader>,
 }
 
 impl PromptMaker {
@@ -79,7 +83,15 @@ impl PromptMaker {
             verifier,
             reasoning,
             measures,
+            pictures: None,
         }
+    }
+
+    /// The same maker, a request's pictures read ahead of the loop with the `reader` its entries have.
+    #[must_use]
+    pub fn reading(mut self, reader: PictureReader) -> Self {
+        self.pictures = Some(reader);
+        self
     }
 
     /// **Another composition of the name, which renders and encodes as the first** (a replica: one file and one set
@@ -137,6 +149,11 @@ impl PromptMakers {
             }
         }
         Self(named.into())
+    }
+
+    /// Whether a model here reads pictures.
+    pub(crate) fn read_pictures(&self) -> bool {
+        self.0.iter().any(|(_, maker)| maker.pictures.is_some())
     }
 
     /// Whether the maker of `name` measures a prompt's stable prefix ahead of the loop; `None` for a name no maker
@@ -237,6 +254,23 @@ fn kept_bytes(tokens: usize) -> u64 {
         .saturating_mul(std::mem::size_of::<u32>())
         .saturating_add(std::mem::size_of::<KeptPrompt>() + std::mem::size_of::<GatheredPrompt>());
     u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// **Reads `request`'s pictures ahead of the loop** ([`crate::pictures`]), where its model has a tower and the maker's
+/// verifier takes its bearer. It waits for the pictures' room until `closing`, so no permit is held here.
+pub(crate) fn read_pictures_ahead(
+    request: &ServingRequest,
+    makers: &PromptMakers,
+    closing: &std::sync::atomic::AtomicBool,
+) {
+    let maker = makers.named(request.model());
+    let Some((reader, maker)) = maker.and_then(|maker| Some((maker.pictures.as_ref()?, maker)))
+    else {
+        return;
+    };
+    if maker.verifier.verify(request.credential()).is_some() {
+        reader.read_ahead(request, closing);
+    }
 }
 
 /// **Makes `request`'s prompt ahead of the loop, where its model has a maker** (on the gatherer, once its JSON was

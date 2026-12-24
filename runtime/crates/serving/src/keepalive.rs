@@ -455,6 +455,35 @@ impl Drop for Inbound {
     }
 }
 
+/// **An accepted connection whose request is whole and which the loop has not taken**, in [`DoorShared::fresh`]: counted
+/// while its request waits for a permit or for its pictures' room, so the acceptor runs no further ahead for it. The count
+/// goes with the arrival once it is posted, and back with a gatherer that ends without one.
+struct Ahead(Option<Arc<DoorShared>>);
+
+impl Ahead {
+    fn count(shared: &Arc<DoorShared>) -> Self {
+        let mut fresh = shared.fresh();
+        *fresh = fresh.saturating_add(1);
+        drop(fresh);
+        Self(Some(Arc::clone(shared)))
+    }
+
+    fn posted(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            let mut fresh = shared.fresh();
+            *fresh = fresh.saturating_sub(1);
+            drop(fresh);
+            shared.taken.notify_all();
+        }
+    }
+}
+
 /// One place among [`MAX_GATHERERS`], given back on drop on whichever thread drops it.
 struct Gathering(Arc<DoorShared>);
 
@@ -507,6 +536,18 @@ impl<'shared> Making<'shared> {
             })
             .ok()
             .map(|_| Self(making))
+    }
+
+    /// A permit once one is free, or `None` once the door is `closing`: for a server that reads pictures, where a request
+    /// the loop reads has them decoded there, and every client behind it waits.
+    fn wait(making: &'shared AtomicUsize, closing: &AtomicBool) -> Option<Self> {
+        loop {
+            let own = Self::take(making);
+            if own.is_some() || closing.load(Ordering::SeqCst) {
+                return own;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -916,11 +957,9 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<DoorShared>, post: &Sender<A
                 // and its prompt made, which a permit of its own bounds; `_inbound` keeps the request counted on its
                 // way until it is posted, so the loop's hold for a burst waits for it
                 drop(place);
+                let ahead = Ahead::count(&shared);
                 let (carry, read) = read_ahead(&shared, carry);
-                {
-                    let mut fresh = shared.fresh();
-                    *fresh = fresh.saturating_add(1);
-                }
+                ahead.posted();
                 let _posted = post.send(Arrival {
                     stream,
                     place: None,
@@ -941,18 +980,29 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<DoorShared>, post: &Sender<A
 /// **The request `carry` holds, read off the loop** (`crate::server::read_carried`), and what of `carry` the loop
 /// still reads: nothing once it is read here, all of it otherwise. Read here only while the loop holds a request
 /// ([`LoopHold`]), and at most [`PROMPT_MAKERS`] at once, over bytes the body budget holds; with
-/// the loop idle or every permit taken the request goes to the loop unread at once.
+/// the loop idle or every permit taken the request goes to the loop unread at once. **A server that reads pictures waits
+/// for a permit instead**, and for the request's pictures behind it ([`crate::pictures`]).
 fn read_ahead(shared: &DoorShared, carry: Vec<u8>) -> (Vec<u8>, Option<CarriedRead>) {
     if shared.held.load(Ordering::SeqCst) == 0 {
         return (carry, None);
     }
-    let Some(_making) = Making::take(&shared.making) else {
+    let making = if shared.makers.read_pictures() {
+        Making::wait(&shared.making, &shared.stopping)
+    } else {
+        Making::take(&shared.making)
+    };
+    let Some(making) = making else {
         return (carry, None);
     };
-    match crate::server::read_carried(&carry, &shared.gather, &shared.makers, &shared.budget) {
-        Some(read) => (Vec::new(), Some(read)),
-        None => (carry, None),
+    let read = crate::server::read_carried(&carry, &shared.gather, &shared.makers, &shared.budget);
+    drop(making);
+    let Some(read) = read else {
+        return (carry, None);
+    };
+    if let Some(request) = read.request() {
+        crate::gathered_prompt::read_pictures_ahead(request, &shared.makers, &shared.stopping);
     }
+    (Vec::new(), Some(read))
 }
 
 impl Drop for Doorway {
@@ -1319,6 +1369,33 @@ mod tests {
         assert_eq!(made, super::PROMPT_MAKERS);
         assert_eq!(doorway.shared.making.load(super::Ordering::SeqCst), 0);
         drop(clients);
+    }
+
+    /// **A server that reads pictures waits for a permit instead**, and gives up once the door is closing.
+    ///
+    /// **Mutation.** Answer at once with every permit taken: the request goes to the loop unread, which decodes its pictures.
+    #[test]
+    fn a_server_that_reads_pictures_waits_for_a_permit() {
+        use super::{Making, Ordering};
+        let making = std::sync::atomic::AtomicUsize::new(0);
+        let closing = std::sync::atomic::AtomicBool::new(false);
+        let mut taken: Vec<_> = (0..super::PROMPT_MAKERS)
+            .map(|_| Making::take(&making).expect("a permit"))
+            .collect();
+        assert!(Making::take(&making).is_none());
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| Making::wait(&making, &closing).is_some());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!waiting.is_finished(), "answered with every permit taken");
+            drop(taken.pop());
+            assert!(waiting.join().expect("the waiter"));
+        });
+        taken.push(Making::take(&making).expect("given back"));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| Making::wait(&making, &closing).is_none());
+            closing.store(true, Ordering::SeqCst);
+            assert!(waiting.join().expect("the waiter"));
+        });
     }
 
     /// **A request whose prompt is being made counts as on its way, and the loop takes it as soon as it is posted**:

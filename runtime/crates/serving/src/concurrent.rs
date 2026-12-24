@@ -190,10 +190,13 @@ struct Seat<R: FlowRuntime> {
     reasoning_open: bool,
     /// The functions the request declared, for finding calls in the finished answer.
     tool_schemas: crate::tool_calls::ToolSchemas,
-    /// **How many prefill slices went to seats seated after this one since it last had one**, while
+    /// **How many prefill slices went to requests that arrived after this one since it last had one**, while
     /// its prompt is still being written: the starvation guard of
     /// [`ConcurrentServing::prefill_choice`].
     prefill_passed_over: usize,
+    /// When its request arrived. A request whose pictures were read off the loop is seated behind texts that arrived
+    /// with it (TF-P02-142: 32 clients at once), and is not a later one for it.
+    arrived: Instant,
     /// **When this seat was swapped out to host memory, while it is** (ADR-0055): its flow is open
     /// and its turn waits for [`ConcurrentServing::advance`] to bring it back.
     swapped_at: Option<Instant>,
@@ -1482,6 +1485,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     reasoning_open,
                     tool_schemas,
                     prefill_passed_over: 0,
+                    arrived: request.arrived(),
                     swapped_at: None,
                     step_busy: None,
                     room_wait: None,
@@ -4149,7 +4153,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
 
     /// [`Self::prefill_order`]'s rule over the seats still prefilling that `takes` names.
     fn slice_order(&self, takes: impl Fn(&Seat<R>) -> bool) -> Vec<usize> {
-        let mut prefilling: Vec<(usize, usize, usize)> = self
+        let mut prefilling: Vec<(usize, usize, (usize, Instant))> = self
             .seated
             .iter()
             .enumerate()
@@ -4163,17 +4167,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 (
                     index,
                     seat.prefill_passed_over,
-                    seat.flight.prefill_remaining(),
+                    (seat.flight.prefill_remaining(), seat.arrived),
                 )
             })
             .collect();
-        // the starved first, most passed over first, ties to the seat seated first; then the
-        // fewest prompt tokens left, ties to the seat seated first
-        prefilling.sort_by_key(|(index, passed_over, remaining)| {
+        // the starved first, most passed over first, ties to the request that arrived first; then the
+        // fewest prompt tokens left, ties to the request that arrived first
+        prefilling.sort_by_key(|(index, passed_over, (remaining, arrived))| {
             if *passed_over >= PREFILL_STARVATION_SLICES {
-                (0, std::cmp::Reverse(*passed_over), 0, *index)
+                (0, std::cmp::Reverse(*passed_over), 0, *arrived, *index)
             } else {
-                (1, std::cmp::Reverse(0), *remaining, *index)
+                (1, std::cmp::Reverse(0), *remaining, *arrived, *index)
             }
         });
         prefilling.into_iter().map(|(index, _, _)| index).collect()
@@ -4194,10 +4198,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     }
 
     /// **The starvation guard's count after a slice that wrote the seats at `written`** (indices
-    /// into `seated` in seating order): a seat still prefilling that the slice passed over for a
-    /// later seat counts one more, and every seat the slice wrote starts again from zero.
+    /// into `seated`): a seat still prefilling that the slice passed over for a
+    /// request that arrived later counts one more, and every seat the slice wrote starts again from zero.
     ///
-    /// Only a seat seated **before** one the slice wrote counts it as passed over: the guard is
+    /// Only a request that arrived **before** one the slice wrote counts it as passed over: the guard is
     /// against later, shorter arrivals holding an earlier prompt back. Prompts that wait together
     /// behind the one being written are not starved by it, and counting them made the guard share
     /// slices round-robin among equal prompts, which put every first token at the end (measured:
@@ -4207,14 +4211,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// was written over it as much as a surviving one, so a stream of refused short arrivals never holds an earlier
     /// prompt back for good (the review of ead4ee887, its H1).
     fn count_passed_over(&mut self, written: &[usize], passed: &[RequestId]) {
-        let latest = written.iter().max().copied();
+        let came = |&index: &usize| Some((self.seated.get(index)?.arrived, index));
+        let latest = written.iter().filter_map(came).max();
         if latest.is_none() && passed.is_empty() {
             return;
         }
         for (index, seat) in self.seated.iter_mut().enumerate() {
             if written.contains(&index) {
                 seat.prefill_passed_over = 0;
-            } else if (latest.is_some_and(|latest| index < latest)
+            } else if (latest.is_some_and(|latest| (seat.arrived, index) < latest)
                 || passed.contains(&seat.flight.request()))
                 && seat.flight.prefill_remaining() > 0
             {
@@ -4226,7 +4231,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// **Which seat still prefilling takes the next slice**: the one with the fewest prompt tokens
     /// left, so a short newcomer is not queued behind a long prompt, unless a seat has been passed
     /// over [`PREFILL_STARVATION_SLICES`] times, in which case the most passed over goes first.
-    /// Ties go to the seat seated first. `None` when no seat is prefilling; a seat with a picture left takes no chunk.
+    /// Ties go to the request that arrived first. `None` when no seat is prefilling; a seat with a picture left takes no chunk.
     fn prefill_choice(&self) -> Option<usize> {
         let prefilling = || {
             self.seated.iter().enumerate().filter(|(_, seat)| {
@@ -4239,10 +4244,18 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         };
         let starved = prefilling()
             .filter(|(_, seat)| seat.prefill_passed_over >= PREFILL_STARVATION_SLICES)
-            .min_by_key(|(index, seat)| (std::cmp::Reverse(seat.prefill_passed_over), *index));
+            .min_by_key(|(index, seat)| {
+                (
+                    std::cmp::Reverse(seat.prefill_passed_over),
+                    seat.arrived,
+                    *index,
+                )
+            });
         starved
             .or_else(|| {
-                prefilling().min_by_key(|(index, seat)| (seat.flight.prefill_remaining(), *index))
+                prefilling().min_by_key(|(index, seat)| {
+                    (seat.flight.prefill_remaining(), seat.arrived, *index)
+                })
             })
             .map(|(index, _)| index)
     }

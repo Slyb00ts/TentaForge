@@ -173,6 +173,7 @@ mod no_number_rows;
 pub mod ocr;
 pub(crate) mod osfs;
 pub mod patch_model;
+pub mod pictures;
 pub mod piper_artifact;
 pub mod placement;
 pub mod ports;

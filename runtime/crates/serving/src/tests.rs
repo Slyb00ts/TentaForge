@@ -19321,6 +19321,7 @@ mod device_lost;
 mod ending_requests;
 mod gathered_prompts;
 mod mixed_rounds;
+mod pictures;
 mod prefill_slices;
 mod prefix_leaders;
 mod prompt_chunk_runs;

@@ -80,6 +80,11 @@ impl GatheredBytes {
             })
     }
 
+    /// The most bytes it holds.
+    pub(crate) const fn limit(&self) -> u64 {
+        self.limit
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(std::sync::atomic::Ordering::SeqCst)

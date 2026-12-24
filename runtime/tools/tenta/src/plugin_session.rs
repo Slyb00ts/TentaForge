@@ -1624,14 +1624,15 @@ fn tower_line(
     card: u64,
     seats: u32,
     (rows, region_bytes): (u32, u64),
-    (planned_device, planned_host): (u64, u64),
+    (planned_device, planned_host, pictures): (u64, u64, u64),
     measured: Option<u64>,
     loaded_s: f64,
 ) -> String {
     format!(
         "tenta vision_tower={name} profile={profile} card={card} seats={seats} rows_per_image_max={rows} \
          region_bytes_per_seat={region_bytes} planned_device_bytes={planned_device} \
-         planned_host_bytes={planned_host} measured_device_bytes={} loaded_s={loaded_s:.1}",
+         planned_host_bytes={planned_host} pictures_bytes_max={pictures} measured_device_bytes={} \
+         loaded_s={loaded_s:.1}",
         measured.map_or_else(|| "unread".to_owned(), |bytes| bytes.to_string()),
     )
 }
@@ -5430,11 +5431,24 @@ impl PluginHost {
     }
 
     /// **The device bytes a planned vision tower holds on card `ordinal` at `seats` seats**, zero
-    /// with none planned or on another card.
+    /// with none planned or on another card. The decoded pictures the process keeps are among them where the device is the
+    /// host's own memory ([`crate::backend::TowerSizing::pictures`]).
     pub(crate) fn planned_tower_on(&self, ordinal: u64, seats: u64) -> u64 {
         self.tower_plan.get().map_or(0, |tower| {
-            tower_held_on(tower, self.tower_card_or_loading(), ordinal, seats).0
+            let device = tower_held_on(tower, self.tower_card_or_loading(), ordinal, seats).0;
+            if self.unified_card(ordinal) {
+                device.saturating_add(self.planned_pictures_on(ordinal))
+            } else {
+                device
+            }
         })
+    }
+
+    /// **The most bytes of decoded pictures the process keeps for a planned tower** on card `ordinal`, zero on another.
+    fn planned_pictures_on(&self, ordinal: u64) -> u64 {
+        let here = self.tower_card_or_loading() == ordinal;
+        let tower = self.tower_plan.get().filter(|_| here);
+        tower.map_or(0, |tower| tower.pictures)
     }
 
     /// **Which catalogue entry drafts** (TF-P02-095): the one `id` names, or with `None` the
@@ -5649,10 +5663,15 @@ impl PluginHost {
         // Only the tower's own card counts it (rank zero's beside a tensor group).
         if let Some(tower) = self.tower_plan.get() {
             let seats = models.iter().map(|question| question.2).max().unwrap_or(1);
-            let (device, host) = tower_held_on(tower, self.tower_card_or_loading(), ordinal, seats);
-            reports.capabilities.device_free =
-                reports.capabilities.device_free.saturating_sub(device);
+            let (_, host) = tower_held_on(tower, self.tower_card_or_loading(), ordinal, seats);
+            reports.capabilities.device_free = reports
+                .capabilities
+                .device_free
+                .saturating_sub(self.planned_tower_on(ordinal, seats));
             reports.hold_on_host(host);
+            if !self.unified_card(ordinal) {
+                reports.hold_pageable(self.planned_pictures_on(ordinal));
+            }
         }
         // **And what the replicas planned before this one will hold** (ADR-0061 §6).
         reports.hold_on_host(self.held_host.get());
@@ -8235,7 +8254,11 @@ impl PluginHost {
                 card,
                 seats,
                 (region.cross_positions, region.bytes),
-                planned_bytes,
+                (
+                    planned_bytes.0,
+                    planned_bytes.1,
+                    sizing.map_or(0, |sizing| sizing.pictures)
+                ),
                 measured,
                 started.elapsed().as_secs_f64(),
             )
@@ -11248,17 +11271,17 @@ mod tests {
                 2,
                 8,
                 (4096, 41_943_040),
-                (1_600_000_000, 335_544_320),
+                (1_600_000_000, 335_544_320, 268_435_456),
                 Some(1_234),
                 2.04,
             ),
             "tenta vision_tower=mmproj-Qwen3.8-27B-BF16.gguf profile=qwen3vl-vision-tower card=2 \
              seats=8 rows_per_image_max=4096 region_bytes_per_seat=41943040 \
-             planned_device_bytes=1600000000 planned_host_bytes=335544320 \
+             planned_device_bytes=1600000000 planned_host_bytes=335544320 pictures_bytes_max=268435456 \
              measured_device_bytes=1234 loaded_s=2.0"
         );
         assert!(
-            super::tower_line(("t", "p"), 0, 1, (1, 1), (0, 0), None, 0.0)
+            super::tower_line(("t", "p"), 0, 1, (1, 1), (0, 0, 0), None, 0.0)
                 .contains("measured_device_bytes=unread")
         );
     }
@@ -11905,6 +11928,7 @@ mod tests {
             host_per_seat: 1 << 8,
             pool_rows: 0,
             not_at_the_load: 0,
+            pictures: 1 << 9,
         };
         assert_eq!(
             super::tower_held_on(tower, 0, 0, 4),
@@ -11977,11 +12001,11 @@ mod tests {
         assert!(plugin.plans_a_tower());
         // no card named: the loading card holds it
         let (device, host_bytes) = tower.at(4);
-        assert_eq!(read(), (free - device, held + host_bytes));
+        assert_eq!(read(), (free - device, held + host_bytes + tower.pictures));
         // rank zero is this card
         plugin.tower_on(0);
         assert_eq!(plugin.tower_card(), Some(0));
-        assert_eq!(read(), (free - device, held + host_bytes));
+        assert_eq!(read(), (free - device, held + host_bytes + tower.pictures));
         // rank zero is another card: this one is read as it stands
         plugin.tower_on(1);
         assert_eq!(read(), (free, held));

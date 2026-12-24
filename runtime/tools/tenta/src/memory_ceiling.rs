@@ -807,8 +807,10 @@ pub(crate) const fn seat_fall(before: u64, between: u64, after: Option<u64>) -> 
 ///
 /// **In the words of the command that loaded** (the review of 4e69c087d, Medium 2: a one-shot
 /// command under the ceiling was refused here in `serve`'s words, "of this server's", "Nothing was served",
-/// "serve fewer slots", with no command named): `serve`'s sentence is what it was, to the letter; a one-shot
-/// command's names the command and its own remedies, since it has no slots to serve fewer of.
+/// with no command named): a one-shot command's sentence names the command and its own remedies.
+///
+/// **It never says to lower the ceiling** (TF-P02-142, three RTX 3090s: a start refused by 1.4 MB was refused by 2.1 MB under a
+/// lower one): the pool takes what a ceiling leaves, so the bytes over it stay. What a card is asked to hold beside the pool has to go.
 ///
 /// # Errors
 ///
@@ -828,7 +830,8 @@ pub(crate) fn admit_held(
         (
             "this server's".to_owned(),
             "Nothing was served",
-            "serve fewer slots".to_owned(),
+            "leave out the vision tower (--mmproj) or the drafter (--drafter off), or serve on one more card"
+                .to_owned(),
         )
     } else {
         (
@@ -841,11 +844,10 @@ pub(crate) fn admit_held(
         "{}: once loaded, card {card} holds {held} bytes of {whose}, {} over its ceiling of \
          {}: the backend holds more there than it answered before the load (a working set larger \
          than its placement answer, or memory its process makes outside any allocation). {nothing}. \
-         Lower {} by that much, or {remedy}",
+         A lower ceiling does not help, as the pool takes what it leaves: {remedy}",
         binding.0,
         held - bytes,
         binding.1,
-        binding.0
     ))
 }
 
@@ -3882,11 +3884,14 @@ mod tests {
         .expect_err("one byte past the ceiling");
         assert!(refused.starts_with("--vram: "), "{refused}");
         assert!(
-            refused.ends_with("Lower --vram by that much, or serve fewer slots"),
+            refused.ends_with(
+                "Nothing was served. A lower ceiling does not help, as the pool takes what it leaves: leave out the \
+                 vision tower (--mmproj) or the drafter (--drafter off), or serve on one more card"
+            ),
             "{refused}"
         );
         // **a one-shot command is refused in its own words** (the review of 4e69c087d, Medium 2): the command
-        // named, nothing "served", no slots to serve fewer of; `serve`'s sentence is the one above, unchanged
+        // named and nothing "served"
         let one_shot = admit_held(
             "bench",
             whole,
@@ -3902,7 +3907,7 @@ mod tests {
         assert!(one_shot.contains("Nothing was run. "), "{one_shot}");
         assert!(
             one_shot.ends_with(
-                "Lower --vram by that much, or run `bench` with a shorter prompt or without a drafter"
+                "as the pool takes what it leaves: run `bench` with a shorter prompt or without a drafter"
             ),
             "{one_shot}"
         );

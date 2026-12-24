@@ -788,7 +788,7 @@ pub struct ServingEntry {
     /// existed gets, and it means the answer is one field — exactly what it was.
     reasoning: ReasoningSpan,
     /// How a client's images are read ([`Self::reading_images`]); none for a server that loaded no vision tower.
-    images: Option<crate::image_input::ImageReader>,
+    images: Option<crate::pictures::PictureReader>,
     /// The models that have said their stable prefix could not be measured: once a model (one entry serves every
     /// model of a server).
     stable_prefix_unmeasured_said: std::collections::BTreeSet<String>,
@@ -858,7 +858,7 @@ impl ServingEntry {
     /// ([`crate::execute::ExecutorFlowRuntime::with_tower`]). An entry told of none refuses a request with an image
     /// before it decodes one.
     #[must_use]
-    pub const fn reading_images(mut self, reader: crate::image_input::ImageReader) -> Self {
+    pub fn reading_images(mut self, reader: crate::pictures::PictureReader) -> Self {
         self.images = Some(reader);
         self
     }
@@ -1780,28 +1780,24 @@ impl ServingEntry {
     fn prepare_images(
         &self,
         request: &ServingRequest,
-    ) -> ServingResult<(
-        Vec<crate::image_input::PreparedImage>,
-        Option<crate::image_input::ImageReader>,
-    )> {
-        let mut encoded = request
-            .turns()
-            .iter()
-            .flat_map(|turn| &turn.images)
-            .peekable();
-        if encoded.peek().is_none() {
-            return Ok((Vec::new(), None));
+    ) -> ServingResult<
+        Option<(
+            std::sync::Arc<crate::pictures::Pictures>,
+            crate::image_input::ImageReader,
+        )>,
+    > {
+        if request.turns().iter().all(|turn| turn.images.is_empty()) {
+            return Ok(None);
         }
         let reader = self
             .images
+            .as_ref()
             .ok_or_else(|| ServingRefusal::ChatTemplateLacks {
                 field: "image_url".to_owned(),
                 reason: "this server loaded no vision tower for the model".to_owned(),
             })?;
-        let images = encoded
-            .map(|image| reader.prepare(&image.bytes))
-            .collect::<ServingResult<_>>()?;
-        Ok((images, Some(reader)))
+        let pictures = reader.of_request(request)?;
+        Ok(pictures.map(|own| (own, *reader.image())))
     }
 
     /// Steps 1 to 6, plus the live re-check and the quota, for both flows.
@@ -1895,7 +1891,7 @@ impl ServingEntry {
         };
         let mut tokens = Vec::new();
         let mut input_tokens = Vec::new();
-        let mut images = Vec::new();
+        let mut pictures = None;
         let mut reasoning_open = false;
         // what of the prompt a following turn's prompt begins with ([`stable_prefix_of`]); none where it is not
         // measured or the framing has no generation prompt
@@ -1948,8 +1944,8 @@ impl ServingEntry {
                     stable_prefix_tokens = kept.stable_prefix_tokens;
                     kept_wall = Some(kept.tokenize_wall);
                 }
-                // **the images are decoded again**, held by nothing between asks; the kept tokens carry their pads
-                (images, _) = self.prepare_images(request)?;
+                // the kept tokens carry the pictures' pads
+                pictures = self.prepare_images(request)?.map(|own| own.0);
             }
             // **the prompt its gatherer made**: rendered and tokenized off the loop by these very ports; the stable
             // prefix is taken where this preparation reads it
@@ -2015,9 +2011,7 @@ impl ServingEntry {
                 // the one placeholder the template wrote for each becomes one pad per row the
                 // tower will answer. Done here, before the flow plan and the admission, so the
                 // promise and the reservation count the rows.
-                let reader;
-                (images, reader) = self.prepare_images(request)?;
-                if let Some(reader) = reader {
+                if let Some((own, reader)) = self.prepare_images(request)? {
                     let id = |spelling| {
                         prompt_encoder.token_id_of(spelling).ok_or_else(|| {
                             ServingRefusal::ChatTemplateLacks {
@@ -2027,13 +2021,14 @@ impl ServingEntry {
                         })
                     };
                     let closing = reader.closing().map(id).transpose()?;
-                    let rows: Vec<usize> = images.iter().map(|image| image.rows).collect();
+                    let rows: Vec<usize> = own.images.iter().map(|image| image.rows).collect();
                     tokens = crate::image_input::expand_image_pads(
                         &tokens,
                         id(reader.pad())?,
                         closing,
                         &rows,
                     )?;
+                    pictures = Some(own);
                 }
                 request.keep_prompt(std::sync::Arc::new(crate::request::KeptPrompt {
                     preprocessing: preprocessing.clone(),
@@ -2267,7 +2262,7 @@ impl ServingEntry {
             preprocessing,
             tokens,
             input_tokens,
-            images,
+            pictures,
             parameters,
             hold,
             reasoning_open,
@@ -2425,7 +2420,7 @@ impl ServingEntry {
             hold,
             tokenize_wall,
             open_ended,
-            images,
+            pictures,
             stable_prefix_tokens,
             ..
         } = prepared;
@@ -2487,8 +2482,8 @@ impl ServingEntry {
         // answers the same wait, and gives the grant back the same way. A refusal has taken nothing but what the
         // caller's `release_images` gives back. The windows themselves are the first part of the prompt
         // ([`InFlightGeneration::picture`]), so a request the key/value pool turns away below has run none.
-        if !images.is_empty()
-            && let Err(refusal) = runtime.take_images(slot, &images)
+        if let Some(own) = &pictures
+            && let Err(refusal) = runtime.take_images(slot, &own.images)
         {
             if matches!(refusal, ServingRefusal::KvPoolExhausted { .. }) {
                 self.governor.refund(hold);
@@ -2513,6 +2508,7 @@ impl ServingEntry {
         // Step 10.
         flow.choose_plan(&runtime.plan_variants())?;
         overhead.add(HostOverheadPart::SchedulerTick, scheduler_tick.elapsed());
+        request.pictures_seated();
 
         Ok(InFlightGeneration {
             identifier,
@@ -2524,7 +2520,8 @@ impl ServingEntry {
             flow,
             overhead,
             tokenize_wall,
-            pictures: images.into(),
+            pictures,
+            pictures_read: 0,
             prefill_started: None,
             prefill_wall: Duration::ZERO,
             prefilled_tokens: 0,
@@ -3364,9 +3361,9 @@ pub(crate) struct PreparedRequest {
     /// generation prompt is empty for an encoder one — the two are different inputs and sharing a
     /// field would let one flow read the other's.
     input_tokens: Vec<Vec<u32>>,
-    /// The request's images, decoded and cut into the tower's patch rows, in prompt order; the
-    /// prompt's pads were expanded to their rows. Empty for a text request.
-    images: Vec<crate::image_input::PreparedImage>,
+    /// The request's pictures, decoded and cut into the tower's patch rows, in prompt order; the
+    /// prompt's pads were expanded to their rows. `None` for a text request.
+    pictures: Option<std::sync::Arc<crate::pictures::Pictures>>,
     parameters: GenerationParameters,
     hold: crate::quota::AdmissionHold,
     /// Whether the prompt this request rendered ends inside the declared reasoning span.
@@ -3941,9 +3938,10 @@ pub struct InFlightGeneration<R: FlowRuntime> {
     /// The whole of it is spent before admission, so a request in flight carries a closed span and
     /// nothing here reads a clock for it.
     tokenize_wall: Duration,
-    /// **The pictures the tower has not read yet**, in prompt order: the first part of the prompt, so no chunk of it is
-    /// named or written while one is left ([`Self::picture`]).
-    pictures: std::collections::VecDeque<crate::image_input::PreparedImage>,
+    /// **The request's pictures until the tower has read the last**, in prompt order, and how many it has: the first part
+    /// of the prompt, so no chunk of it is named or written while one is left ([`Self::picture`]).
+    pictures: Option<std::sync::Arc<crate::pictures::Pictures>>,
+    pictures_read: usize,
     /// When the first prompt chunk was handed to the flow, or `None` before any was. The tower's time is before it: the
     /// prompt's rate leaves it out, the first token's time does not.
     prefill_started: Option<Instant>,
@@ -4073,12 +4071,15 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
     /// **The picture the tower reads next for this request**, `None` once it has read them all.
     #[must_use]
     pub fn picture(&self) -> Option<&crate::image_input::PreparedImage> {
-        self.pictures.front()
+        self.pictures.as_ref()?.images.get(self.pictures_read)
     }
 
     /// The tower holds the rows of [`Self::picture`]: the next one is due, or the prompt's first chunk.
     pub fn picture_written(&mut self) {
-        self.pictures.pop_front();
+        self.pictures_read += 1;
+        if self.picture().is_none() {
+            self.pictures = None;
+        }
     }
 
     /// **Whether this request's prefill has written a prompt chunk**: a prompt started, so no burst it is part of is led

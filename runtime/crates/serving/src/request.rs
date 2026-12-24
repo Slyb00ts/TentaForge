@@ -156,6 +156,10 @@ pub struct ServingRequest {
     kept_prompt: KeptPromptCell,
     /// The prompt its gatherer made off the loop ([`crate::gathered_prompt`]), for the loop's first preparation.
     gathered_prompt: GatheredPromptCell,
+    /// Its pictures once they were read ([`crate::pictures`]), until a seat has them.
+    pictures: PicturesCell,
+    /// When it was read from its bytes.
+    arrived: std::time::Instant,
 }
 
 /// **A generation request's prompt after the chat template and the tokenizer, kept with the request** (the review of
@@ -163,10 +167,8 @@ pub struct ServingRequest {
 /// 500 ms for a seating waiting on the device's room, and a prompt may be hundreds of thousands of tokens). Only the
 /// part that is a function of the request, of the two preprocessing versions and of the reasoning span it was made
 /// under: the credential, the catalogue, the configuration, the live re-check and the quota are asked again at every
-/// preparation. **The tokens alone, never the decoded images** (the review of 5524a8b44: an image is up to about
-/// 50 MB of patch rows, sixteen a request, and a waiting request's kept prompt is charged to no budget, where its
-/// body was at most the gathered bytes): a request with images decodes them again at every ask, a transient as
-/// before, and its kept tokens already carry each image's pads.
+/// preparation. The tokens already carry each picture's pads; the decoded pictures are kept beside it under a bound of
+/// their own ([`crate::pictures`]).
 #[derive(Debug)]
 pub(crate) struct KeptPrompt {
     /// The template and tokenizer that made it; a preparation under any other makes its own.
@@ -223,6 +225,16 @@ impl fmt::Debug for GatheredPromptCell {
     }
 }
 
+/// Where a request keeps its decoded pictures while it waits. **A clone keeps none**, as it keeps no [`KeptPrompt`].
+#[derive(Debug, Default)]
+struct PicturesCell(std::sync::Mutex<Option<std::sync::Arc<crate::pictures::Pictures>>>);
+
+impl Clone for PicturesCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// **What `/v1/vision/detect` asks of a profiled graph** (S4d step 4): the uploaded file's span in
 /// the received body and the request's own thresholds, each a decimal in `[0, 1]` that the
 /// profile admits once (processors.md §4.3, §5.5).
@@ -265,6 +277,8 @@ impl ServingRequest {
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
+            pictures: PicturesCell::default(),
+            arrived: std::time::Instant::now(),
         }
     }
 
@@ -295,6 +309,8 @@ impl ServingRequest {
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
+            pictures: PicturesCell::default(),
+            arrived: std::time::Instant::now(),
         }
     }
 
@@ -329,6 +345,8 @@ impl ServingRequest {
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
+            pictures: PicturesCell::default(),
+            arrived: std::time::Instant::now(),
         })
     }
 
@@ -398,6 +416,8 @@ impl ServingRequest {
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
+            pictures: PicturesCell::default(),
+            arrived: std::time::Instant::now(),
         })
     }
 
@@ -536,6 +556,35 @@ impl ServingRequest {
     /// Keeps the prompt this request was rendered and tokenized into; the first kept stands.
     pub(crate) fn keep_prompt(&self, kept: std::sync::Arc<KeptPrompt>) {
         let _first_stands = self.kept_prompt.0.set(kept);
+    }
+
+    /// When it was read from its bytes, which its pictures may delay the seating of.
+    pub(crate) const fn arrived(&self) -> std::time::Instant {
+        self.arrived
+    }
+
+    /// Its decoded pictures, once they were read and no seat has taken them.
+    pub(crate) fn pictures(&self) -> Option<std::sync::Arc<crate::pictures::Pictures>> {
+        self.pictures_cell().clone()
+    }
+
+    /// Keeps the pictures while the request waits.
+    pub(crate) fn keep_pictures(&self, own: std::sync::Arc<crate::pictures::Pictures>) {
+        *self.pictures_cell() = Some(own);
+    }
+
+    /// A seat has the pictures: the request holds them no longer.
+    pub(crate) fn pictures_seated(&self) {
+        *self.pictures_cell() = None;
+    }
+
+    fn pictures_cell(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<std::sync::Arc<crate::pictures::Pictures>>> {
+        self.pictures
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The same request carrying the prompt its gatherer made.

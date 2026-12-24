@@ -980,6 +980,39 @@ fn a_slice_counts_a_seat_passed_over_for_any_later_seat_it_wrote() {
     }
 }
 
+/// **A long prompt is passed over by a request that arrived after it, not by one that was seated after it**: a request
+/// whose pictures were read off the loop is seated behind texts that arrived later.
+///
+/// **Mutation.** Compare the seats' places in `seated` instead of their arrivals: the long prompt counts one.
+#[test]
+fn a_request_seated_late_keeps_the_place_it_arrived_at() {
+    for late in [true, false] {
+        let mut world = ConcurrentWorld::over(
+            ScriptedSteps::new(Vec::new())
+                .holding(vec![vec![0; 4]; 2])
+                .pausing_prefill_per_token(Duration::from_millis(1)),
+        )
+        .expect("a two-seat world");
+        let (first, second) = (prompt_of(10), prompt_of(60));
+        let short = if late { first } else { prompt_of(10) };
+        world.seat(&second).expect("long, seat 0");
+        world.seat(&short).expect("short, seat 1");
+        let tokens = world.serving.seat_progress()[1].prompt_tokens;
+        world
+            .serving
+            .set_prefill_slice(Duration::from_millis(tokens));
+        world
+            .advance()
+            .expect("the slice that writes the short prompt");
+        assert_eq!(
+            world.serving.prefill_passed_over(),
+            vec![usize::from(!late), 0]
+        );
+        drain(&mut world);
+        assert_eq!(world.serving.take_answers().len(), 2);
+    }
+}
+
 /// **A seat still prefilling takes no share of a verify pass**: a decoding seat beside two prompts
 /// being written is asked for a draft of its whole share of a pass of one, as it is alone, and not
 /// of a pass over all three seats.

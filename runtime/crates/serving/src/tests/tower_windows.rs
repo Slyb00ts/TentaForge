@@ -21,6 +21,7 @@ use crate::entry::ServingEntry;
 use crate::error::{ServingRefusal, ServingResult};
 use crate::fixture::{MODEL, clock, configuration, quota, tenant};
 use crate::image_input::ImageReader;
+use crate::pictures::PictureReader;
 use crate::ports::{
     ChatTemplateRenderer, InstalledPorts, PromptEncoder, PromptText, PromptTurn, TurnImage,
 };
@@ -146,7 +147,7 @@ impl Pictures {
             configuration().expect("a configuration"),
             TenantGovernor::new().with(tenant(), quota().expect("a quota")),
         )
-        .reading_images(ImageReader::QwenVl);
+        .reading_images(PictureReader::of(ImageReader::QwenVl));
         world.serving = ConcurrentServing::over(entry, &world.runtime).expect("a driver");
         world.serving.set_prefill_slice(Duration::ZERO);
         world.serving.set_rules(&BackendRules {

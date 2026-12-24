@@ -5766,6 +5766,10 @@ pub(crate) struct TowerSizing {
     /// The bytes of `device_fixed` a load does not take: the rows' pool of a backend of [`ROWS_AS_PICTURES_COME`]. They
     /// are planned for, and are no part of what the card holds behind the load.
     pub(crate) not_at_the_load: u64,
+    /// The most bytes of decoded pictures the process keeps for requests on their way to the tower
+    /// ([`tenta_serving::pictures::MAX_PICTURE_BYTES`]): its own heap, so the device's bytes where the device is the host's
+    /// memory and pageable host bytes beside a card.
+    pub(crate) pictures: u64,
 }
 
 impl TowerSizing {
@@ -5867,6 +5871,7 @@ pub(crate) fn tower_sizing(
     let region = max_rows
         .saturating_mul(projection)
         .saturating_mul(row_bytes);
+    let pictures = tenta_serving::pictures::MAX_PICTURE_BYTES;
     match backend {
         Backend::Amd => TowerSizing {
             device_fixed: weights.saturating_add(window.device),
@@ -5875,6 +5880,7 @@ pub(crate) fn tower_sizing(
             host_per_seat: 0,
             pool_rows: 0,
             not_at_the_load: 0,
+            pictures,
         },
         // The CPU draws its rows from one pool of two maximal images and keeps one window, a seat
         // paying nothing; its answer is the two together, as its begin reserves them.
@@ -5885,6 +5891,7 @@ pub(crate) fn tower_sizing(
             host_per_seat: 0,
             pool_rows: max_rows.saturating_mul(2),
             not_at_the_load: 0,
+            pictures,
         },
         // One pool of `images` maximal images, shared by every seat, and nothing a seat: a seat's rows
         // go back when the text prompt has read them.
@@ -5902,6 +5909,7 @@ pub(crate) fn tower_sizing(
                 } else {
                     0
                 },
+                pictures,
             }
         }
     }

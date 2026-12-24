@@ -4,9 +4,11 @@
 // Example: let image = reader.prepare(&bytes)?; let tokens = expand_image_pads(&tokens, pad, closing, &[image.rows])?;
 // =============================================================================
 
-use tenta_tensor_processors::longest_edge_patches::{LongestEdgeSpec, longest_edge_patches};
+use tenta_tensor_processors::longest_edge_patches::{
+    LongestEdgeSpec, longest_edge_patches, longest_edge_size,
+};
 use tenta_tensor_processors::vision_patches::{
-    ImagePatches, QWEN3_VL_SPEC, VisionPatchRefusal, qwen_vl_patches,
+    ImagePatches, QWEN3_VL_SPEC, VisionPatchRefusal, patch_values, qwen_vl_patches, smart_resize,
 };
 use tenta_tensor_processors::{IMAGE_LIMITS, ImageHeader, decode_rgb};
 
@@ -128,6 +130,16 @@ pub struct PreparedImage {
     pub rows: usize,
 }
 
+fn refused(refusal: VisionPatchRefusal) -> ServingRefusal {
+    ServingRefusal::RequestFieldWrongType {
+        field: FIELD,
+        expected: match refusal {
+            VisionPatchRefusal::FrameTooLarge => "an image within the tower's patch budget",
+            _ => "an image the vision preprocessing admits",
+        },
+    }
+}
+
 /// **How the images of a served model are read** (ADR-0065 §4): the processor its vision tower was
 /// trained behind and the marks its template and vocabulary spell an image with. The tower's artifact
 /// names it, and the runtime carries it from where the tower is attached.
@@ -180,19 +192,35 @@ impl ImageReader {
         }
     }
 
+    /// The bytes of the patch rows [`Self::prepare`] cuts an encoded image into, by its header alone.
+    ///
+    /// # Errors
+    ///
+    /// Bytes whose header is no image's within the decoder's bounds, or a frame the processor refuses.
+    pub(crate) fn patch_bytes(&self, bytes: &[u8]) -> ServingResult<u64> {
+        let header = ImageHeader::read(bytes, &IMAGE_LIMITS).map_err(ServingRefusal::Image)?;
+        let (mut width, mut height) = header.stored();
+        if header.orientation().transposes() {
+            (width, height) = (height, width);
+        }
+        let values = match self {
+            Self::QwenVl => smart_resize(width, height, &QWEN3_VL_SPEC).map(|(across, down)| {
+                let patches =
+                    u64::from(across / QWEN3_VL_SPEC.patch) * u64::from(down / QWEN3_VL_SPEC.patch);
+                patches * patch_values(&QWEN3_VL_SPEC) as u64
+            }),
+            Self::LongestEdge(spec) => longest_edge_size(width, height, spec)
+                .map(|(across, down)| u64::from(across) * u64::from(down) * 3),
+        };
+        values.map(|values| values * 4).map_err(refused)
+    }
+
     /// Decodes an encoded image (`image-decode` v1) and cuts it into the tower's patch rows.
     ///
     /// # Errors
     ///
     /// Bytes that are no image within the decoder's bounds, or a frame the processor refuses.
     pub fn prepare(&self, bytes: &[u8]) -> ServingResult<PreparedImage> {
-        let refused = |refusal| ServingRefusal::RequestFieldWrongType {
-            field: FIELD,
-            expected: match refusal {
-                VisionPatchRefusal::FrameTooLarge => "an image within the tower's patch budget",
-                _ => "an image the vision preprocessing admits",
-            },
-        };
         let header = ImageHeader::read(bytes, &IMAGE_LIMITS).map_err(ServingRefusal::Image)?;
         let image = decode_rgb(bytes, &header).map_err(ServingRefusal::Image)?;
         let (cut, rows) = match self {

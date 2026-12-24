@@ -488,6 +488,16 @@ impl std::fmt::Debug for CarriedRead {
     }
 }
 
+impl CarriedRead {
+    /// The text request read, if one was.
+    pub(crate) fn request(&self) -> Option<&ServingRequest> {
+        match &self.read {
+            Ok(Read::Text(parsed)) => Some(&parsed.request),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 impl CarriedRead {
     /// The text request read, or the refusal the loop writes for it.
