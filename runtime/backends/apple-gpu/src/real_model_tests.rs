@@ -16209,25 +16209,73 @@ fn nemochonk_nano_iq2_xxs_answers_its_oracle() {
 #[test]
 #[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
 fn nemochonk_nano_mxfp4_prompts_on_the_matrix_units_have_one_rows_bits() {
-    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::MXFP4);
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::MXFP4,
+        nemochonk_group31::DecodeRows::Exact,
+    );
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
+fn nemochonk_nano_mxfp4_decode_rows_over_codes_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::MXFP4,
+        nemochonk_group31::DecodeRows::Codes,
+    );
 }
 
 #[test]
 #[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano UD-Q4_K_XL pair through the plugin's words"]
 fn nemochonk_nano_q4_k_xl_prompts_on_the_matrix_units_have_one_rows_bits() {
-    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::Q4_K_XL);
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::Q4_K_XL,
+        nemochonk_group31::DecodeRows::Exact,
+    );
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano UD-Q4_K_XL pair through the plugin's words"]
+fn nemochonk_nano_q4_k_xl_decode_rows_over_codes_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::Q4_K_XL,
+        nemochonk_group31::DecodeRows::Codes,
+    );
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file through the plugin's words"]
+fn nemochonk_nano_q3_k_xl_decode_rows_over_codes_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::Q3_K_XL,
+        nemochonk_group31::DecodeRows::Codes,
+    );
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
+fn nemochonk_nano_iq2_xxs_decode_rows_over_codes_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::IQ2_XXS,
+        nemochonk_group31::DecodeRows::Codes,
+    );
 }
 
 #[test]
 #[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
 fn nemochonk_nano_iq2_xxs_prompts_on_the_matrix_units_have_one_rows_bits() {
-    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::IQ2_XXS);
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::IQ2_XXS,
+        nemochonk_group31::DecodeRows::Exact,
+    );
 }
 
 #[test]
 #[ignore = "opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file through the plugin's words"]
 fn nemochonk_nano_q3_k_xl_prompts_on_the_matrix_units_have_one_rows_bits() {
-    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::Q3_K_XL);
+    nemochonk_group31::prompts_on_the_matrix_units(
+        &nemochonk_group31::Q3_K_XL,
+        nemochonk_group31::DecodeRows::Exact,
+    );
 }
 
 #[test]

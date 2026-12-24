@@ -14,11 +14,13 @@ use crate::nano_price::{
     TILE_WORDS, WAVE, WIDE, index_at, plane_at, unit_types,
 };
 
+use super::coded::{CodedForm, NanoCoded};
 use super::floats;
 use super::plan::{NanoPlace, StreamsWrite};
 use super::products::{Inputs, NanoTiles, Run, chained, pack};
 use super::turns::{
-    Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, TURNED, listed, shared_grid,
+    Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, TURNED, coder_grid, listed,
+    shared_grid,
 };
 use super::units::{
     Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, clipped, exponential, half_bytes,
@@ -694,7 +696,13 @@ fn rows_that_name_one_expert_share_its_tiles() {
     let turns = NanoTurns::compile(device).expect("the kernels");
     let banks =
         [(39, WIDE), (18, LATENT_CHANNELS)].map(|(code, rows)| matrix_of(code, EXPERTS * rows));
-    for rows in [STEP_ROWS, 21, 2, 1] {
+    for (rows, coded) in [
+        (STEP_ROWS, false),
+        (STEP_ROWS, true),
+        (21, true),
+        (2, false),
+        (1, false),
+    ] {
         // place `p` names one expert for `p` rows behind one another, and place 0 one for all of them
         let named = |job: usize| match (job / ROUTE_PICKS, job % ROUTE_PICKS) {
             (_, 0) => 511,
@@ -708,9 +716,9 @@ fn rows_that_name_one_expert_share_its_tiles() {
         });
         let list = held(device, &super::words(list)).expect("the list");
         let mut tiles = empty(device, SHARED_JOBS.len() * jobs * TILE_WORDS * 4);
-        let mut grids = empty(device, 2 * SHARED_JOBS.len() * 12);
+        let mut grids = empty(device, 3 * SHARED_JOBS.len() * 12);
         let out = [&mut tiles, &mut grids];
-        run(device, turns.share(jobs, &list, out, banks));
+        run(device, turns.share(jobs, &list, out, banks, coded));
         let (tiles, grids) = (words_of(&tiles), words_of(&grids));
         // the definition: an expert's jobs in order, eight a tile, in the list of the least most that holds them
         let mut wanted = SHARED_JOBS.map(|_| Vec::new());
@@ -730,14 +738,19 @@ fn rows_that_name_one_expert_share_its_tiles() {
                 rows < 21 || !wanted.is_empty(),
                 "no tile of height {height}"
             );
-            let own = Run::shared(jobs, height);
             for (down, bank) in [false, true].into_iter().zip(banks) {
+                let across = if coded {
+                    let form = CodedForm::of_jobs(SHARED_JOBS[height]);
+                    (bank.rows / EXPERTS).div_ceil(form.tall(!down))
+                } else {
+                    Run::shared(jobs, height).across(bank)
+                };
                 let grid = &grids[shared_grid(down, height) / 4..][..3];
-                assert_eq!(
-                    grid,
-                    [own.across(bank), wanted.len(), 1].map(|word| word as u32)
-                );
+                assert_eq!(grid, [across, wanted.len(), 1].map(|word| word as u32));
             }
+            let coders = NanoCoded::banded_groups(banks[0].width);
+            let grid = &grids[coder_grid(height) / 4..][..3];
+            assert_eq!(grid, [coders, wanted.len(), 1].map(|word| word as u32));
             let listed = tiles[height * jobs * TILE_WORDS..].chunks(TILE_WORDS);
             for (tile, wanted) in listed.zip(wanted) {
                 assert!(

@@ -320,21 +320,40 @@ fn model(release: &Release) -> PathBuf {
 
 /// The model bound under one budget as the server binds it, with [`SEATS`] seats taken. `lone` names `lone-decode-row`.
 fn open(path: &Path, lone: bool) -> Stepping {
-    open_with(path, lone, None, WINDOW)
+    open_with(path, lone, &[], WINDOW)
+}
+
+/// What a decode row's matrices read beside prompts on the matrix units.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecodeRows {
+    /// `f32`, as the exact plan's.
+    Exact,
+    /// 16-bit codes.
+    Codes,
 }
 
 /// The same with its prompts on the matrix units in FP16.
-fn open_on_units(path: &Path, window: u64) -> Stepping {
-    let halves = PrecisionRoleRepr::request(
+fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Stepping {
+    use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT16};
+    let required = |role, encoding, parameters| {
+        PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, parameters)
+    };
+    let mut asked = vec![required(
         precision_role::PROMPT_ACTIVATION,
-        PrecisionRoleRepr::REQUIRED,
-        tenta_core_types::encoding_code::PLAN_FP16,
+        PLAN_FP16,
         [1, 0, 0, 0],
-    );
-    open_with(path, true, Some(halves), window)
+    )];
+    if decode == DecodeRows::Codes {
+        asked.push(required(
+            precision_role::DECODE_ACTIVATION,
+            PLAN_INT16,
+            [0; 4],
+        ));
+    }
+    open_with(path, true, &asked, window)
 }
 
-fn open_with(path: &Path, lone: bool, prompts: Option<PrecisionRoleRepr>, window: u64) -> Stepping {
+fn open_with(path: &Path, lone: bool, asked: &[PrecisionRoleRepr], window: u64) -> Stepping {
     let native = |role, parameters| {
         PrecisionRoleRepr::request(
             role,
@@ -343,8 +362,8 @@ fn open_with(path: &Path, lone: bool, prompts: Option<PrecisionRoleRepr>, window
             parameters,
         )
     };
-    // a plan names its roles in order, and the prompt's comes first
-    let mut plan: Vec<_> = prompts.into_iter().chain(fp8_cache_plan()).collect();
+    // a plan names its roles in order, and the activations' come first
+    let mut plan: Vec<_> = asked.iter().copied().chain(fp8_cache_plan()).collect();
     plan.push(native(precision_role::POOL_ACCOUNTING, [1, 0, 0, 0]));
     if lone {
         plan.push(native(precision_role::LONE_DECODE_ROW, [0; 4]));
@@ -798,14 +817,17 @@ pub(super) fn against_its_oracle(release: &Release) {
 ///
 /// **Mutation:** let a pass begin where its chunk does, or give the narrow tile another order of sums: the cut prompts
 /// differ.
-pub(super) fn prompts_on_the_matrix_units(release: &Release) {
+///
+/// A decode row over 16-bit codes is held the same way: alone, beside others and in every pass the forms of its products
+/// differ in.
+pub(super) fn prompts_on_the_matrix_units(release: &Release, decode: DecodeRows) {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
     let (path, oracle) = (model(release), oracle_rows(release));
-    let mut stepping = open_on_units(&path, WINDOW);
+    let mut stepping = open_on_units(&path, decode, WINDOW);
     let mut report = Report::default();
     hold_to_the_oracle(&mut stepping, &mut report, &release.inputs, &oracle);
 
@@ -1253,7 +1275,7 @@ pub(super) fn prompt_clock(release: &Release, cut: Cut) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let mut stepping = open_on_units(&model(release), 2 * TOKENS as u64);
+    let mut stepping = open_on_units(&model(release), DecodeRows::Exact, 2 * TOKENS as u64);
     // a repeated text asks few experts for many rows, the spread tokens many for few
     let spread = (0..TOKENS as u32).map(|at| 1_000 + at.wrapping_mul(7_919) % 60_000);
     let texts = [

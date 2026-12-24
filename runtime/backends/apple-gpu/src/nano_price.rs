@@ -60,6 +60,15 @@ pub(crate) enum PromptUnits {
     Half,
 }
 
+/// **What a plan asks of NemoChonk Nano beside its exact passes**, each with whether it is required.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NanoAsked {
+    /// The prompt on the matrix units (`prompt-activation`).
+    pub(crate) units: Option<bool>,
+    /// Decode rows over 16-bit codes (`decode-activation`), in the passes the units' prompt is cut with.
+    pub(crate) codes: Option<bool>,
+}
+
 /// The packed GGUF types the units read: `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` and the IQ types. Beside them a block's matrices
 /// may be BF16, its router and its index's gate `f32`, which hold BF16 values in every release, and its experts MXFP4.
 const UNIT_CODES: [u32; 11] = [8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23];
@@ -96,6 +105,42 @@ pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest)
         };
         let geometry = tensor.nano_row_geometry().map(|own| own.ggml_type);
         geometry.is_ok_and(|code| packed.contains(&code) || beside.contains(&code))
+    })
+}
+
+/// **Whether a decode row takes a matrix of a GGUF type over 16-bit codes** (`crate::nano::coded`), `expert` a bank of experts:
+/// where the codes are the faster product at every row count, by the clock of
+/// `evidence/TF-P02-142/apple-matrix-units-20261223.md`. A K type is not: its exact product reads the weights once for eight
+/// rows, and decoding them to bytes costs more than the units give back.
+pub(crate) const fn coded_type(code: u32, expert: bool) -> bool {
+    match code {
+        8 => true,
+        16 | 17 | 18 | 19 | 21 | 22 | 39 => expert,
+        _ => false,
+    }
+}
+
+/// Whether a decode row takes any matrix of a file over 16-bit codes: it takes those of [`coded_type`], and the others exact.
+pub(crate) fn codes_read(manifest: &tenta_execution_artifact::ExecutionManifest) -> bool {
+    const ROWS: [&str; 11] = [
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_gate.weight",
+        "attn_output.weight",
+        "ffn_up.weight",
+        "ffn_down.weight",
+        "ffn_up_shexp.weight",
+        "ffn_down_shexp.weight",
+        "ffn_latent_down.weight",
+        "ffn_latent_up.weight",
+    ];
+    manifest.tensors.iter().any(|tensor| {
+        let part = tensor.name.splitn(3, '.').nth(2).unwrap_or_default();
+        let expert = matches!(part, "ffn_up_exps.weight" | "ffn_down_exps.weight");
+        let read = expert || ROWS.contains(&part) || tensor.name == "output.weight";
+        let geometry = tensor.nano_row_geometry().map(|own| own.ggml_type);
+        read && geometry.is_ok_and(|code| coded_type(code, expert))
     })
 }
 
@@ -221,7 +266,8 @@ pub(crate) mod wide {
     pub(crate) const STARTS: usize = 31;
     /// The tiles of either expert bank, a list for each of their heights.
     pub(crate) const TILES: usize = 32;
-    /// The grids of the dispatches that answer the tiles, the up bank's and then the down bank's.
+    /// The grids of the dispatches that answer the tiles, the up bank's and then the down bank's, and of those that code
+    /// the up bank's inputs.
     pub(crate) const GRIDS: usize = 33;
     /// [`super::STEP_ROWS`] rows: those a pass is asked for.
     pub(crate) const LOGITS: usize = 34;
@@ -251,7 +297,7 @@ pub(crate) const fn wide_bytes(slot: usize) -> usize {
         wide::STEP_STREAMS => return STEP_ROWS * STREAMS * MODEL_WIDTH * 4,
         wide::COUNTS | wide::STARTS => return EXPERTS * 4,
         wide::TILES => return TILE_JOBS.len() * LISTED * 12,
-        wide::GRIDS => return 2 * SHARED_JOBS.len() * 12,
+        wide::GRIDS => return 3 * SHARED_JOBS.len() * 12,
         wide::STREAMS => STREAMS * MODEL_WIDTH * 4,
         wide::INPUT_HALF | wide::SHORTCUT_HALF | wide::FEED_HALF => MODEL_WIDTH * 2,
         wide::QUERY_ROWS => SIDES * SIDE_WIDTH * 4,

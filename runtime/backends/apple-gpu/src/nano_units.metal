@@ -45,29 +45,6 @@ struct NanoTile {
     uint count;
 };
 
-// The clipped squared activation, 16 tanh(sum / 16) squared: an odd series below one half, elsewhere one minus a
-// quotient of the exponential.
-inline float nano_clip(float sum) {
-    if (sum <= 0.0f) return 0.0f;
-    const float t = sum * (1.0f / 16.0f);
-    float a;
-    if (t < 0.5f) {
-        const float s = t * t;
-        float p = -8.86323552e-3f;
-        p = fma(p, s, 2.18694885e-2f);
-        p = fma(p, s, -5.39682540e-2f);
-        p = fma(p, s, 1.33333333e-1f);
-        p = fma(p, s, -3.33333333e-1f);
-        a = fma(p * s, t, t);
-    } else {
-        a = 1.0f - 2.0f / (nano_exp(2.0f * min(t, 16.0f)) + 1.0f);
-        // a sum that is no number stays none
-        a = isnan(t) ? t : a;
-    }
-    a *= 16.0f;
-    return a * a;
-}
-
 // Codes the units read where they lie: the columns of a run and its bytes, where its codes begin and its scale. Where
 // `near` holds a thread reads the scales of its own answers beside the codes, which spares a run two barriers.
 struct NanoQ8 {

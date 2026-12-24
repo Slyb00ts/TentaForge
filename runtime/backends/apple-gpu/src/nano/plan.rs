@@ -13,7 +13,7 @@ use crate::device::{MetalBuffer, MetalView};
 use crate::error::MetalError;
 use crate::nano_price::{
     BLOCKS, CHANNELS, DENSE_WIDE, EXPERTS, INDEX, INDEX_SIDES, LATENT_CHANNELS, MODEL_WIDTH,
-    RECURRENT_HEADS, SIDE_WIDTH, SIDES, STREAMS, VOCABULARY, WIDE,
+    RECURRENT_HEADS, SIDE_WIDTH, SIDES, STREAMS, VOCABULARY, WIDE, coded_type,
 };
 use crate::refusal::{AppleRefusal, AppleResult};
 
@@ -416,6 +416,35 @@ impl NanoPlan {
             output: directory.matrix("output.weight", [MODEL_WIDTH, VOCABULARY])?,
             embedding: directory.place("token_embd.weight", [MODEL_WIDTH, VOCABULARY])?,
         })
+    }
+
+    /// **The matrices a decode row takes over 16-bit codes** where the plan asks them (ADR-0050 amendment of 2026-12-23 on
+    /// the 16-bit decode), and its expert banks: all but the rates', the router and the index's.
+    pub(super) fn coded(&self) -> (Vec<NanoPlace>, Vec<[NanoPlace; 2]>) {
+        let (mut parts, mut banks) = (vec![self.output], Vec::new());
+        for block in &self.blocks {
+            match &block.attention {
+                NanoAttention::Recurrent(own) => {
+                    let [q, k, v, _, _, gate] = own.project;
+                    parts.extend([q, k, v, gate, own.output]);
+                }
+                NanoAttention::Sparse(own) => {
+                    let [q, k, v, _] = own.project;
+                    parts.extend([q, k, v, own.output]);
+                }
+            }
+            match block.feed.as_ref().map(|feed| &feed.branch) {
+                None => {}
+                Some(NanoBranch::Dense(own)) => parts.extend(own),
+                Some(NanoBranch::Routed(own)) => {
+                    parts.extend([own.reduce, own.expand].iter().chain(&own.shared));
+                    banks.push(own.experts);
+                }
+            }
+        }
+        parts.retain(|part| coded_type(part.code, false));
+        banks.retain(|own| own.iter().all(|bank| coded_type(bank.code, true)));
+        (parts, banks)
     }
 
     /// **Every matrix a pass multiplies**, and whether its input rows come as a list of expert jobs.

@@ -226,8 +226,9 @@ kernel void nano_route_rows(device const float *scores [[buffer(0)]],
 
 struct NanoShare {
     uint jobs;
-    // the threadgroups across a product of the up and of the down bank, by the height of its tiles
-    uint across[8];
+    // the threadgroups across a product of the up and of the down bank, by the height of its tiles, and across the codes
+    // of the up bank's inputs
+    uint across[12];
 };
 
 // Decode rows that name one expert share its tiles of up to eight jobs, so its matrix is read once for all of a tile's.
@@ -268,7 +269,7 @@ kernel void nano_share_jobs(device const uint *jobs [[buffer(0)]],
     if (job < 4) {
         uint made = 0;
         for (uint i = 0; i < args.jobs; ++i) made += uint(heights[i] == job);
-        for (uint bank = 0; bank < 2; ++bank) {
+        for (uint bank = 0; bank < 3; ++bank) {
             grids[4 * bank + job] = packed_uint3(args.across[4 * bank + job], made, 1);
         }
     }

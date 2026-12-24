@@ -538,8 +538,8 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
         let entry = Role::request(role::PROMPT_ACTIVATION, requirement, fp16, [1, 0, 0, 0]);
         let mut plan = resolve_plan(&[entry], Some(&shape)).expect("an entry the kernels have");
-        plan.decide_nano_units(&manifest)
-            .map(|()| (plan.nano_units(), plan.answers[0]))
+        plan.decide_nano(&manifest)
+            .map(|()| (plan.nano_asked().units, plan.answers[0]))
     };
     // the wide word a seat is offered goes with the units, and an entry that offered none keeps its answer
     let offered = |swapped: (usize, u32), word: u64| {
@@ -559,8 +559,7 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
             Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, fp16, [1, 0, 0, 0]),
         ];
         let mut plan = resolve_plan(&asked, Some(&shape)).expect("an entry the kernels have");
-        plan.decide_nano_units(&manifest)
-            .expect("a preferred entry");
+        plan.decide_nano(&manifest).expect("a preferred entry");
         let class = crate::model_load::NANO_SCHEDULE_CLASS;
         let pass = plan.answers[0];
         (
@@ -604,6 +603,78 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         assert_eq!(answer.reason, Role::REASON_NOT_COMPUTED);
         let refused = decided(Role::REQUIRED, Some(swapped)).expect_err("a required entry");
         assert!(refused.contains("prompt-activation"), "{refused}");
+    }
+}
+
+/// **NemoChonk Nano's decode rows are 16-bit codes beside a prompt on the units, over the matrices of the types they are
+/// faster in**: a file without one, or any other plan, declines a preferred entry, which the effective plan says too, and
+/// refuses a required one by name.
+///
+/// **Mutation:** let the codes run beside an exact prompt, or a file of `Q6_K` alone be coded: a load says a product it has not.
+#[test]
+fn a_nano_decode_row_is_coded_over_the_types_its_kernels_are_faster_in() {
+    use crate::precision::{PromptProduct, resolve_plan};
+    use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT16};
+    use tenta_device::plugin::repr::{
+        ModelShapeRepr, PrecisionRoleRepr as Role, precision_role as role,
+    };
+    // the registry's encodings, and the bytes of 256 columns
+    const Q8_0: (u32, usize) = (9, 272);
+    const MXFP4: (u32, usize) = (180, 136);
+    const Q6_K: (u32, usize) = (4, 210);
+    let read = [
+        ("blk.0.attn_k.weight", Q8_0),
+        ("blk.4.ffn_latent_down.weight", Q8_0),
+        ("blk.4.ffn_up_exps.weight", MXFP4),
+        ("blk.4.ffn_down_exps.weight", MXFP4),
+        ("blk.2.indexer.attn_k.weight", Q8_0),
+        ("output.weight", Q8_0),
+    ];
+    let shape = ModelShapeRepr::nemochonk_nano();
+    let decided = |requirement: u32, prompt: bool, swapped: &[usize]| {
+        let mut manifest = a_manifest("nemochonk-nano", &[], &[]);
+        let tensors = read.iter().enumerate().map(|(at, &(name, own))| {
+            let (encoding, stride) = if swapped.contains(&at) { Q6_K } else { own };
+            let mut own = tensor(name, encoding, 0, 0, &vec![0; 2 * stride]);
+            own.dimensions = vec![256, 2];
+            own
+        });
+        manifest.tensors = tensors.collect();
+        let units = Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            PLAN_FP16,
+            [1, 0, 0, 0],
+        );
+        let codes = Role::request(role::DECODE_ACTIVATION, requirement, PLAN_INT16, [0; 4]);
+        let asked = [units, codes];
+        let mut plan = resolve_plan(&asked[usize::from(!prompt)..], Some(&shape))?;
+        plan.decide_nano(&manifest)?;
+        let ran = |codes: bool| {
+            let effective = plan.effective(256, PromptProduct::Fp16 { codes }, None);
+            let own = effective
+                .iter()
+                .find(|entry| entry.role == role::DECODE_ACTIVATION);
+            own.map(|own| (own.encoding, own.reason))
+                .expect("the decode entry")
+        };
+        Ok::<_, String>((plan.nano_asked().codes, [ran(true), ran(false)]))
+    };
+    let (kept, declined) = (Role::REASON_HONOURED, Role::REASON_NOT_COMPUTED);
+    // one coded matrix is enough, and the index's are the exact products'
+    for swapped in [&[][..], &[0, 1, 4, 5], &[0, 1, 2, 3, 4]] {
+        for (requirement, required) in [(Role::PREFERRED, false), (Role::REQUIRED, true)] {
+            let own = decided(requirement, true, swapped).expect("types the kernels read");
+            let ran = [(PLAN_INT16, kept), (Role::NATIVE, declined)];
+            assert_eq!(own, (Some(required), ran));
+        }
+    }
+    let others = [(true, &[0, 1, 2, 3, 5][..]), (false, &[])];
+    for (prompt, swapped) in others {
+        let own = decided(Role::PREFERRED, prompt, swapped).expect("a declined entry");
+        assert_eq!(own, (None, [(Role::NATIVE, declined); 2]), "{swapped:?}");
+        let refused = decided(Role::REQUIRED, prompt, swapped).expect_err("a required entry");
+        assert!(refused.contains("decode-activation"), "{refused}");
     }
 }
 

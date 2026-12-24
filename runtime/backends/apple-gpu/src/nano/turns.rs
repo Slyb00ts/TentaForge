@@ -21,6 +21,7 @@ use crate::nano_price::{
     STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at,
 };
 
+use super::coded::{CodedForm, NanoCoded};
 use super::plan::{NanoPlace, StreamsWrite};
 use super::products::Run;
 use super::rows::{admit_rows, fault_words, hold, rows_at, rows_at_mut};
@@ -61,6 +62,11 @@ pub(super) const fn listed(down: bool, at: usize) -> (usize, usize) {
 
 /// The most jobs of a decode pass.
 const STEP_JOBS: usize = STEP_ROWS * ROUTE_PICKS;
+
+/// The byte where [`NanoTurns::share`] counts the threadgroups that code the up bank's inputs for those tiles.
+pub(super) const fn coder_grid(at: usize) -> usize {
+    (2 * SHARED_JOBS.len() + at) * GRID
+}
 
 /// The byte where [`NanoTurns::share`] counts the tiles of height `at` of [`SHARED_JOBS`] for an expert bank, `down` the
 /// second.
@@ -394,6 +400,7 @@ impl NanoTurns {
         list: &'a MetalBuffer,
         [tiles, grids]: [&'a mut MetalBuffer; 2],
         banks: [NanoPlace; 2],
+        coded: bool,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let list_bytes = jobs * TILE_WORDS * 4;
         hold(
@@ -402,14 +409,25 @@ impl NanoTurns {
                 ("jobs", STEP_JOBS, jobs),
                 ("list", list.byte_len(), list_bytes),
                 ("tiles", tiles.byte_len(), SHARED_JOBS.len() * list_bytes),
-                ("grids", grids.byte_len(), 2 * SHARED_JOBS.len() * GRID),
+                ("grids", grids.byte_len(), 3 * SHARED_JOBS.len() * GRID),
             ],
         )?;
-        let across = banks.into_iter().flat_map(|bank| {
-            let heights = 0..SHARED_JOBS.len();
-            heights.map(move |height| Run::shared(jobs, height).across(bank))
-        });
-        let own = [jobs].into_iter().chain(across);
+        let across = [false, true]
+            .into_iter()
+            .zip(banks)
+            .flat_map(|(down, bank)| {
+                (0..SHARED_JOBS.len()).map(move |height| {
+                    if coded {
+                        // the up bank leaves the codes of its answers
+                        let tall = CodedForm::of_jobs(SHARED_JOBS[height]).tall(!down);
+                        (bank.rows / EXPERTS).div_ceil(tall)
+                    } else {
+                        Run::shared(jobs, height).across(bank)
+                    }
+                })
+            });
+        let coders = SHARED_JOBS.map(|_| NanoCoded::banded_groups(banks[0].width));
+        let own = [jobs].into_iter().chain(across).chain(coders);
         Ok(MetalDispatch::checked(
             &self.share,
             vec![

@@ -22,6 +22,9 @@
 //! until its last block has run, its seats stand where they stood.
 
 mod clock;
+mod coded;
+#[cfg(test)]
+mod coded_device_tests;
 mod embed;
 mod on_device;
 mod pass;
@@ -49,9 +52,9 @@ use crate::device::{MetalBuffer, MetalDevice};
 use crate::error::MetalError;
 use crate::kernels::NanoDelta;
 use crate::nano_price::{
-    BLOCKS, CUT_SEATS, EXTENT_BYTES, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, PROMPT_ROWS,
-    RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, extent_record_bytes, extents, slot,
-    slot_words, state_record_bytes,
+    BLOCKS, CUT_SEATS, EXTENT_BYTES, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NanoAsked,
+    PROMPT_ROWS, RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, extent_record_bytes,
+    extents, slot, slot_words, state_record_bytes,
 };
 use crate::placement::{BatchRoom, CacheKind, METAL_BLOCK_POSITIONS, SeatFigures, SeatPlan};
 use crate::platform::{PassAnswers, Pick};
@@ -358,7 +361,7 @@ pub(crate) struct NanoEngine {
 
 impl NanoEngine {
     /// **Cuts the engine** over a sealed arena whose weights and constants spans begin at `bases`. The arena is handed
-    /// to every step again. `units` asks the prompt on the matrix units and says whether it must run there.
+    /// to every step again. `asked` is what the plan asks beside the exact passes.
     ///
     /// # Errors
     ///
@@ -371,7 +374,7 @@ impl NanoEngine {
         bases: (usize, usize),
         arena: &MetalBuffer,
         seats: SeatPlan,
-        units: Option<bool>,
+        asked: NanoAsked,
     ) -> AppleResult<Self> {
         if seats.cache != CacheKind::Fp8 {
             return Err(AppleRefusal::PrecisionRefused(
@@ -389,11 +392,11 @@ impl NanoEngine {
             codes: Codes::new(),
             plan,
         };
-        let on_device = match units {
+        let on_device = match asked.units {
             None => None,
             Some(required) => match NanoOnDevice::compile(device, &parts.plan, &parts.tiles) {
-                Ok(own) => Some(Passes::OnDevice(Box::new(own))),
-                Err(why) if !required && no_units(&why) => {
+                Ok(own) => Some(Box::new(own)),
+                Err(why) if !required && asked.codes != Some(true) && no_units(&why) => {
                     eprintln!(
                         "tenta-backend-apple-gpu: NemoChonk Nano's prompt does not run on this device's matrix units \
                          ({why}); the exact products run"
@@ -403,8 +406,21 @@ impl NanoEngine {
                 Err(why) => return Err(why.into()),
             },
         };
+        let on_device = match (on_device, asked.codes) {
+            (Some(mut own), Some(required)) => {
+                match own.take_codes(device, &parts) {
+                    Err(why) if !required && no_units(&why) => eprintln!(
+                        "tenta-backend-apple-gpu: NemoChonk Nano's decode rows do not run over 16-bit codes on this \
+                         device ({why}); the exact products run"
+                    ),
+                    taken => taken?,
+                }
+                Some(own)
+            }
+            (own, _) => own,
+        };
         let passes = match on_device {
-            Some(passes) => passes,
+            Some(own) => Passes::OnDevice(own),
             None => Passes::Exact(
                 (0..slot::COUNT)
                     .map(|slot| device.allocate(slot_words(slot) * 4))
@@ -468,6 +484,14 @@ impl NanoEngine {
 
     pub(crate) const fn pool(&self) -> &SeatPool {
         &self.pool
+    }
+
+    /// Whether decode rows run over 16-bit codes.
+    pub(crate) const fn decodes_over_codes(&self) -> bool {
+        match &self.passes {
+            Passes::OnDevice(own) => own.reads_codes(),
+            Passes::Exact(_) => false,
+        }
     }
 
     /// Marks the rows that follow as a prompt's, or as decode rows.

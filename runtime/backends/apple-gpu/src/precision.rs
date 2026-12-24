@@ -36,7 +36,10 @@
 //!   amendment of 2026-12-23 for the Apple GPU), where the units read every matrix of the file it names; a file they do not
 //!   read, and every other model, answers a preferred entry `not-computed` and refuses a required one;
 //! - `decode-activation`: native, or `int8` preferred on a Muse Glimmer load (the per-token road above); a required one
-//!   is refused;
+//!   is refused; **`int16` is NemoChonk Nano's** (`crate::nano::coded`, ADR-0050 amendment of 2026-12-23 on its 16-bit
+//!   decode), in the passes its prompt on the matrix units is cut with, over the matrices of the types they are faster in
+//!   (`crate::nano_price::coded_type`); for a file with none, and anywhere else, a preferred entry is answered
+//!   `not-computed` and a required one refused;
 //! - `weight-storage`, `vocabulary-head`, `attention-qk` and `attention-pv`:
 //!   native only. The Metal kernels read the quantized weights in the manifest's own formats
 //!   against `f32` or half activations; there is no W4A8 product, no MXFP4 head and no FP8 prompt
@@ -65,6 +68,7 @@
 use crate::placement::{CacheKind, METAL_BLOCK_POSITIONS, METAL_PROMPT_PASS, PoolMode};
 use tenta_core_types::encoding_code::{
     PLAN_BF16 as BF16, PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8,
+    PLAN_INT16 as INT16,
 };
 use tenta_device::plugin::repr::{
     ModelShapeRepr, PrecisionCapabilityRepr as Row, PrecisionRoleRepr as Role,
@@ -86,8 +90,9 @@ pub(crate) fn capability_rows() -> Vec<Row> {
             .with(INT8)
             .with(BF16)
             .with(FP16),
-        // Muse Glimmer's per-token INT8 road in its steps and verifies (ADR-0050 amendment of 2026-12-19)
-        Row::native(role::DECODE_ACTIVATION).with(INT8),
+        // Muse Glimmer's per-token INT8 road in its steps and verifies (ADR-0050 amendment of 2026-12-19), and NemoChonk
+        // Nano's 16-bit codes (amendment of 2026-12-23)
+        Row::native(role::DECODE_ACTIVATION).with(INT8).with(INT16),
         Row::native(role::VOCABULARY_HEAD),
         Row::native(role::ATTENTION_QK),
         Row::native(role::ATTENTION_PV),
@@ -119,8 +124,8 @@ pub(crate) enum PromptProduct {
     Int8,
     /// The Stream program's prompt expert tiles on bf16 operands (its default; `--prompt-precision exact` is `Native`).
     Bf16,
-    /// NemoChonk Nano's prompt matrices on FP16 rows.
-    Fp16,
+    /// NemoChonk Nano's prompt matrices on FP16 rows, and whether its decode rows are 16-bit codes.
+    Fp16 { codes: bool },
 }
 
 /// **What a plan chose for one model**: the cache its engine is cut in and the rows of a prompt
@@ -172,8 +177,11 @@ pub(crate) struct LoadPrecision {
     /// ([`Self::decide_stream_road`]): there a preferred entry is answered not computed and a required one refused.
     pub(crate) prompt_bf16: bool,
     /// **Whether the plan asks NemoChonk Nano's prompt on the matrix units** (an `FP16` `prompt-activation` entry of one
-    /// operand term), until the file's own tensors say otherwise ([`Self::decide_nano_units`]).
+    /// operand term), until the file's own tensors say otherwise ([`Self::decide_nano`]).
     pub(crate) prompt_fp16: bool,
+    /// **Whether the plan asks NemoChonk Nano's decode rows over 16-bit codes** (an `INT16` `decode-activation` entry beside
+    /// that prompt), until the file's own tensors say otherwise.
+    pub(crate) decode_int16: bool,
     /// The answers to the plan's entries, in the plan's order; empty for a load with no plan.
     pub(crate) answers: Vec<Role>,
 }
@@ -233,36 +241,55 @@ impl LoadPrecision {
         Ok(())
     }
 
-    /// **NemoChonk Nano's prompt on the units, decided by the types of the file's tensors** (`crate::nano_price::units_read`):
-    /// where the units read them not, a preferred entry is answered not computed, before anything is priced or cut.
+    /// **What NemoChonk Nano's plan asks, decided by the types of the file's tensors** (`crate::nano_price::units_read`,
+    /// `codes_read`): where the kernels read them not, a preferred entry is answered not computed, before anything is priced
+    /// or cut.
     ///
     /// # Errors
     ///
     /// A required entry, naming it.
-    pub(crate) fn decide_nano_units(
+    pub(crate) fn decide_nano(
         &mut self,
         manifest: &tenta_execution_artifact::ExecutionManifest,
     ) -> Result<(), String> {
-        if !self.prompt_fp16 || crate::nano_price::units_read(manifest) {
-            return Ok(());
+        if self.prompt_fp16 && !crate::nano_price::units_read(manifest) {
+            self.prompt_fp16 = false;
+            // the exact passes hold a seat's own chunk, so the wide word goes with the units
+            if self.offered.take().is_some() {
+                let pass = self.answers.iter_mut();
+                for answer in pass.filter(|answer| answer.role == role::PROMPT_PASS) {
+                    answer.parameters[2] = 0;
+                    answer.reason = Role::REASON_NOT_COMPUTED;
+                }
+            }
+            self.decline(
+                (role::PROMPT_ACTIVATION, FP16),
+                "the matrix units read NemoChonk Nano's block matrices in Q8_0, BF16, Q4_K, Q5_K, Q6_K and the IQ types, \
+                 its experts in MXFP4 and those but BF16, and its rates in Q8_0 and BF16",
+            )?;
         }
-        self.prompt_fp16 = false;
-        // the exact passes hold a seat's own chunk, so the wide word goes with the units
-        let offered = self.offered.take().is_some();
-        for answer in &mut self.answers {
-            if offered && answer.role == role::PROMPT_PASS {
-                answer.parameters[2] = 0;
-                answer.reason = Role::REASON_NOT_COMPUTED;
-            }
-            if answer.role != role::PROMPT_ACTIVATION {
-                continue;
-            }
+        if self.decode_int16 && !(self.prompt_fp16 && crate::nano_price::codes_read(manifest)) {
+            self.decode_int16 = false;
+            self.decline(
+                (role::DECODE_ACTIVATION, INT16),
+                "its 16-bit decode rows read NemoChonk Nano's matrices in Q8_0 and its experts in Q8_0, MXFP4 and the IQ \
+                 types but IQ4_XS, beside a prompt on the matrix units",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Answers the entry of `id` native, not computed.
+    ///
+    /// # Errors
+    ///
+    /// A required one, naming it and `why`.
+    fn decline(&mut self, (id, encoding): (u32, u32), why: &str) -> Result<(), String> {
+        for answer in self.answers.iter_mut().filter(|answer| answer.role == id) {
             if answer.requirement == Role::REQUIRED {
                 return Err(format!(
-                    "the plan requires {} in encoding {FP16}, which this backend does not compute for this file (the \
-                     matrix units read NemoChonk Nano's block matrices in Q8_0, BF16, Q4_K, Q5_K, Q6_K and the IQ \
-                     types, its experts in MXFP4 and those but BF16, and its rates in Q8_0 and BF16)",
-                    role::name(role::PROMPT_ACTIVATION).unwrap_or("prompt-activation")
+                    "the plan requires {} in encoding {encoding}, which this backend does not compute for this file ({why})",
+                    role::name(id).unwrap_or("a role")
                 ));
             }
             *answer = Role::answer(answer, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
@@ -281,14 +308,17 @@ impl LoadPrecision {
         })
     }
 
-    /// NemoChonk Nano's prompt on the units, where the plan asks it, and whether it is required.
+    /// What the plan asks of NemoChonk Nano, and whether it requires it.
     #[must_use]
-    pub(crate) fn nano_units(&self) -> Option<bool> {
-        self.prompt_fp16.then(|| {
-            self.answers.iter().any(|answer| {
-                answer.role == role::PROMPT_ACTIVATION && answer.requirement == Role::REQUIRED
-            })
-        })
+    pub(crate) fn nano_asked(&self) -> crate::nano_price::NanoAsked {
+        let required = |id: u32| {
+            let mut answers = self.answers.iter();
+            answers.any(|answer| answer.role == id && answer.requirement == Role::REQUIRED)
+        };
+        crate::nano_price::NanoAsked {
+            units: (self.prompt_fp16).then(|| required(role::PROMPT_ACTIVATION)),
+            codes: (self.decode_int16).then(|| required(role::DECODE_ACTIVATION)),
+        }
     }
 
     /// The accounting the plan prices a working set under: one budget where it names
@@ -342,10 +372,10 @@ impl LoadPrecision {
                         entry.encoding = match prompt {
                             PromptProduct::Int8 => INT8,
                             PromptProduct::Bf16 => BF16,
-                            PromptProduct::Fp16 => FP16,
+                            PromptProduct::Fp16 { .. } => FP16,
                             PromptProduct::Native => Role::NATIVE,
                         };
-                        if self.prompt_fp16 && prompt != PromptProduct::Fp16 {
+                        if self.prompt_fp16 && !matches!(prompt, PromptProduct::Fp16 { .. }) {
                             entry.parameters = [0; 4];
                             entry.reason = Role::REASON_NOT_COMPUTED;
                         }
@@ -358,6 +388,12 @@ impl LoadPrecision {
                         if !decode_int8_runs {
                             entry.reason = Role::REASON_NOT_COMPUTED;
                         }
+                    }
+                    role::DECODE_ACTIVATION
+                        if self.decode_int16 && prompt != (PromptProduct::Fp16 { codes: true }) =>
+                    {
+                        entry.encoding = Role::NATIVE;
+                        entry.reason = Role::REASON_NOT_COMPUTED;
                     }
                     // **The code the cache runs, asked or not** (2026-11-19): FP8 E4M3 where the plan turned it
                     // on, else half precision by its registry code, never `NATIVE`. The host prices a pool block
@@ -838,6 +874,10 @@ pub(crate) fn resolve_plan_of(
             && entry.parameters == [u64::from(ONE_OPERAND_TERM), 0, 0, 0]
             && shape.is_some_and(crate::nano_price::is_nano)
     });
+    // **Its decode rows over 16-bit codes** (ADR-0050 amendment of 2026-12-23 on the 16-bit decode), in the same passes
+    let decode_int16 = prompt_fp16
+        && named(role::DECODE_ACTIVATION)
+            .is_some_and(|entry| entry.encoding == INT16 && entry.parameters == [0; 4]);
     // **The answer to each entry.**
     let rows = capability_rows();
     let mut answers = Vec::with_capacity(plan.len());
@@ -861,7 +901,8 @@ pub(crate) fn resolve_plan_of(
                 cache,
                 (pass, offered),
                 not_in_model,
-                (prompt_int8, prompt_bf16, prompt_fp16, decode_int8),
+                (prompt_int8, prompt_bf16, prompt_fp16),
+                (decode_int8, decode_int16),
             ),
         };
         if entry.requirement == Role::REQUIRED && !answer.honoured() {
@@ -884,6 +925,7 @@ pub(crate) fn resolve_plan_of(
         prompt_exact,
         prompt_bf16,
         prompt_fp16,
+        decode_int16,
         answers,
     })
 }
@@ -895,13 +937,15 @@ fn planned_answer(
     cache: CacheKind,
     (pass, offered): (Option<u64>, Option<u64>),
     not_in_model: bool,
-    (prompt_int8, prompt_bf16, prompt_fp16, decode_int8): (bool, bool, bool, bool),
+    (prompt_int8, prompt_bf16, prompt_fp16): (bool, bool, bool),
+    (decode_int8, decode_int16): (bool, bool),
 ) -> Role {
     match entry.role {
-        // Muse Glimmer's per-token INT8 road in its steps ([`resolve_plan`])
-        role::DECODE_ACTIVATION if entry.encoding == INT8 => {
-            if decode_int8 {
-                Role::answer(entry, INT8, [0; 4], Role::REASON_HONOURED)
+        // Muse Glimmer's per-token INT8 road in its steps and NemoChonk Nano's 16-bit codes ([`resolve_plan`])
+        role::DECODE_ACTIVATION if matches!(entry.encoding, INT8 | INT16) => {
+            if (decode_int8 && entry.encoding == INT8) || (decode_int16 && entry.encoding == INT16)
+            {
+                Role::answer(entry, entry.encoding, [0; 4], Role::REASON_HONOURED)
             } else {
                 Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
             }

@@ -746,7 +746,7 @@ fn run_sum(products: &[f32]) -> f32 {
 }
 
 /// The bytes of `width` columns of a type.
-fn stride(code: u32, width: usize) -> usize {
+pub(super) fn stride(code: u32, width: usize) -> usize {
     let own = unit_types().find(|own| own.0 == code);
     own.map_or(0, |own| width / 256 * own.1)
 }
@@ -870,7 +870,7 @@ impl UnitWeights {
 
     /// The four fields of every column of `unit`: its code, its multiplier, its minimum, sign or shift, and its place in
     /// the literal.
-    fn fields(&self, unit: &[u8]) -> impl Iterator<Item = [u32; 4]> {
+    pub(super) fn fields(&self, unit: &[u8]) -> impl Iterator<Item = [u32; 4]> {
         let bit = |at: u32| u32::from(unit[at as usize / 8] >> (at % 8) & 1);
         let run = move |word: u32| {
             let (first, count) = (word & 2047, word >> 11 & 15);
@@ -887,6 +887,18 @@ impl UnitWeights {
                 |at: usize| u32::from_le_bytes(std::array::from_fn(|own| lane[4 * at + own]));
             [field(word(0)), field(word(1)), field(word(2)), word(3)]
         })
+    }
+
+    /// The whole number of an IQ column under the scale of its block (`tenta_quant::block_int16`), by its fields: the literal,
+    /// or four or eight times it, without its multiplier.
+    #[cfg(test)]
+    pub(super) fn integer(&self, [code, _, aside, place]: [u32; 4]) -> i8 {
+        let share = match self.code {
+            18 => 4.,
+            21 => 1.,
+            _ => 8.,
+        };
+        (self.grid([code, 0, aside, place]) * share) as i8
     }
 
     /// The weight of an IQ column, its unit's scale apart.

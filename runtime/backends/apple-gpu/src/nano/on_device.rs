@@ -35,11 +35,13 @@ use crate::device::{
 use crate::error::MetalError;
 use crate::nano_price::{
     BLOCKS, CHANNELS, LIMIT, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS,
-    ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, extents, wide, wide_bytes,
+    ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, coded_type, extents, wide,
+    wide_bytes,
 };
 use crate::refusal::AppleRefusal;
 
 use super::clock::{BlockTimes, Clock};
+use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::pass::{
     ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts, site,
     watched,
@@ -50,7 +52,9 @@ use super::plan::{
 };
 use super::products::{Inputs, NanoTiles, Run};
 use super::rows::{rows_at, rows_at_mut};
-use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed, shared_grid};
+use super::turns::{
+    Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, coder_grid, listed, shared_grid,
+};
 use super::units::{NanoUnits, UnitAnswer, UnitMatrix, tiles_of};
 
 /// Blocks of a command buffer, but for the first: the device starts on that one while the host encodes the rest. A pass
@@ -148,12 +152,45 @@ struct Wrote {
 /// Steps in order. What a step holds may run beside one another.
 type Lane<'s> = VecDeque<Vec<Build<'s>>>;
 
+/// A step that makes something ready for the next one, where there is anything to make.
+fn ready<'s>(lane: &mut Lane<'s>, step: Vec<Build<'s>>) {
+    if !step.is_empty() {
+        lane.push_back(step);
+    }
+}
+
 /// The most rows of a pass, a divisor of [`PROMPT_ROWS`].
 pub(super) const fn most_rows(kind: RowKind) -> usize {
     match kind {
         RowKind::Prompt => PROMPT_ROWS,
         RowKind::Decode => STEP_ROWS,
     }
+}
+
+/// **Where a decode pass keeps the codes of a slot's rows**: behind the `f32` ones of the most rows it has, `jobs` to a row,
+/// for a slot holds a prompt's. A row's whole codes come first and then the bands of the listed tiles of four jobs and of
+/// eight.
+const fn codes_at(width: usize, jobs: usize) -> usize {
+    STEP_ROWS * jobs * width * 4
+}
+
+/// The most listed tiles of [`SHARED_JOBS`]`[height]` jobs that `jobs` jobs make: each holds more than half as many.
+const fn most_tiles(jobs: usize, height: usize) -> usize {
+    jobs / (SHARED_JOBS[height] / 2 + 1)
+}
+
+/// The bytes behind [`codes_at`] where the bands of a height begin.
+fn bands_at(part: NanoPlace, jobs: usize, height: usize) -> usize {
+    let whole = codes_at(part.width, jobs)
+        + CodedRows::whole(part.width, STEP_ROWS * jobs)
+            .bytes()
+            .next_multiple_of(16);
+    let before = (0..height).filter(|&own| CodedForm::of_jobs(SHARED_JOBS[own]).reads_bands());
+    let before = before.map(|own| {
+        let tiles = most_tiles(STEP_ROWS * ROUTE_PICKS, own);
+        CodedRows::halves(part, 8 * tiles).bytes()
+    });
+    whole + before.sum::<usize>()
 }
 
 /// The slot of a pass's streams.
@@ -167,6 +204,8 @@ const fn streams(kind: RowKind) -> usize {
 struct Kernels {
     units: NanoUnits,
     turns: NanoTurns,
+    /// The products of a decode pass's rows over 16-bit codes, where the plan asks them.
+    coded: Option<NanoCoded>,
     /// The gain, then the bias, of every sparse block's index query norm.
     norms: MetalBuffer,
 }
@@ -275,6 +314,81 @@ impl<'s> Pass<'s> {
                 })
             })
             .collect()
+    }
+
+    /// The products of a decode pass's rows over 16-bit codes, where it takes them.
+    fn coded(self) -> Option<&'s NanoCoded> {
+        let own = self.own.coded.as_ref();
+        own.filter(|_| self.kind == RowKind::Decode)
+    }
+
+    /// The same for the product by `part`, whose type may be one that decode rows take exact.
+    fn coded_by(self, part: NanoPlace) -> Option<&'s NanoCoded> {
+        self.coded().filter(|_| coded_type(part.code, false))
+    }
+
+    /// The same for a pair of expert banks.
+    fn coded_banks(self, banks: [NanoPlace; 2]) -> Option<&'s NanoCoded> {
+        let own = self.coded();
+        own.filter(|_| banks.iter().all(|bank| coded_type(bank.code, true)))
+    }
+
+    /// [`Self::matrix_of`] of a product that a decode row takes over its codes, where the pass has them. Several rows read
+    /// what [`Self::codes`] left for them, one row its `f32` ones.
+    fn through(
+        self,
+        part: NanoPlace,
+        [x, y]: [usize; 2],
+        answer: UnitAnswer,
+        rows: Rows,
+    ) -> Vec<Build<'s>> {
+        let Some(own) = self.coded_by(part) else {
+            return self.matrix_of(part, [x, y], answer, rows);
+        };
+        let Rows { first, count } = rows;
+        vec![build(move |set| {
+            let ([x], [y]) = set.slots([x], [y])?;
+            let written = part.rows * 4;
+            let at = if count == 1 {
+                first * part.width * 4
+            } else {
+                codes_at(part.width, 1)
+            };
+            own.answer(
+                CodedForm::of_rows(part, count),
+                self.stored(part),
+                MetalView::new(x, at, x.byte_len() - at)?,
+                MetalViewMut::new(y, first * written, count * written)?,
+                CodedInputs::Rows(count),
+                if answer == UnitAnswer::Sums {
+                    CodedAnswer::Sums
+                } else {
+                    CodedAnswer::Activations
+                },
+            )
+        })]
+    }
+
+    /// The codes of some rows of a slot, for the products of [`Self::through`] by `parts`: nothing where none of them reads
+    /// codes, or for one row, which its products code themselves.
+    fn codes<const N: usize>(
+        self,
+        slot: usize,
+        parts: [NanoPlace; N],
+        rows: Rows,
+    ) -> Vec<Build<'s>> {
+        let part = parts.into_iter().filter(|_| rows.count > 1);
+        let own = part
+            .filter_map(|part| Some((self.coded_by(part)?, part)))
+            .next();
+        let code = own.map(|(own, part)| {
+            build(move |set| {
+                let ([], [room]) = set.slots([], [slot])?;
+                let lie = (rows.first * part.width * 4, codes_at(part.width, 1));
+                own.codes(room, lie, (rows.count, CodedRows::halves(part, rows.count)))
+            })
+        });
+        code.into_iter().collect()
     }
 
     /// The exact product of some `f32` rows of `x`, answered in `f32` where they lie.
@@ -393,17 +507,23 @@ impl<'s> Pass<'s> {
     ) {
         let rows = self.count;
         let [q, k, v, beta, alpha, gate] = own.project;
+        ready(
+            lane,
+            self.codes(wide::INPUT_HALF, [q, k, v, gate], self.rows()),
+        );
         let mut project = Vec::new();
         // the few rows of the rates' matrices go first: behind the others the device would wait for them alone
+        for (part, out) in [(beta, wide::BETA), (alpha, wide::ALPHA)] {
+            project.extend(self.matrix(part, [wide::INPUT_HALF, out], UnitAnswer::Sums));
+        }
         for (part, out) in [
-            (beta, wide::BETA),
-            (alpha, wide::ALPHA),
             (k, wide::KEY),
             (v, wide::VALUE),
             (q, wide::QUERY_ROWS),
             (gate, wide::GATE),
         ] {
-            project.extend(self.matrix(part, [wide::INPUT_HALF, out], UnitAnswer::Sums));
+            let slots = [wide::INPUT_HALF, out];
+            project.extend(self.through(part, slots, UnitAnswer::Sums, self.rows()));
         }
         lane.push_back(project);
         let mut mix = self.a_seat(|seat| {
@@ -453,7 +573,8 @@ impl<'s> Pass<'s> {
             self.parts.rows.gate(rows, inputs, norm, out, watch)
         })]);
         let slots = [wide::ATTENDED_HALF, wide::UPDATE];
-        lane.push_back(self.matrix_of(own.output, slots, UnitAnswer::Sums, asked));
+        ready(lane, self.codes(slots[0], [own.output], asked));
+        lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
     }
 
     /// From INPUT_HALF to UPDATE through sparse block `at`: each seat's rows attend ([`Self::attention`]), and what one of
@@ -461,15 +582,15 @@ impl<'s> Pass<'s> {
     fn sparse(self, lane: &mut Lane<'s>, own: &'s Sparse, at: usize, site: u32) {
         let listed = self.seats.iter().any(|seat| seat.listed());
         let [q, k, v, index] = own.project;
+        ready(lane, self.codes(wide::INPUT_HALF, [q, k, v], self.rows()));
         let mut project = Vec::new();
+        for (part, out) in [(q, wide::QUERY_ROWS), (k, wide::KEY), (v, wide::VALUE)] {
+            let slots = [wide::INPUT_HALF, out];
+            project.extend(self.through(part, slots, UnitAnswer::Sums, self.rows()));
+        }
+        // the index keeps its exact products
         let asked = listed.then_some((own.gate, wide::INDEX_GATE));
-        let sides = [
-            (q, wide::QUERY_ROWS),
-            (k, wide::KEY),
-            (v, wide::VALUE),
-            (index, wide::INDEX),
-        ];
-        for (part, out) in sides.into_iter().chain(asked) {
+        for (part, out) in [(index, wide::INDEX)].into_iter().chain(asked) {
             project.extend(self.matrix(part, [wide::INPUT_HALF, out], UnitAnswer::Sums));
         }
         if listed {
@@ -495,11 +616,9 @@ impl<'s> Pass<'s> {
             let steps = seats.iter_mut().filter_map(VecDeque::pop_front);
             lane.push_back(steps.flatten().collect());
         }
-        lane.push_back(self.matrix(
-            own.output,
-            [wide::ATTENDED_HALF, wide::UPDATE],
-            UnitAnswer::Sums,
-        ));
+        let slots = [wide::ATTENDED_HALF, wide::UPDATE];
+        ready(lane, self.codes(slots[0], [own.output], self.rows()));
+        lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, self.rows()));
     }
 
     /// The steps of one seat's attention: its rows' codes join its extents, and each row attends to the positions up to
@@ -597,6 +716,9 @@ impl<'s> Pass<'s> {
             } else {
                 ([wide::LATENT, wide::EXPERT_UP_HALF], ROUTE_PICKS)
             };
+            if let Some(own) = self.coded_banks(banks) {
+                return self.coded_jobs(own, banks, down);
+            }
             let answer = move |list: usize, run: Run, grid: Option<usize>| {
                 build(move |set| {
                     let ([x, list, grids], [y]) = set.slots([x, list, wide::GRIDS], [y])?;
@@ -649,29 +771,134 @@ impl<'s> Pass<'s> {
             .collect()
     }
 
+    /// [`Self::jobs`] over the codes: a row's tiles of one job, or the tiles [`super::turns::NanoTurns::share`] lists. The up
+    /// bank leaves the codes of its answers where the down bank reads them, and no `f32` ones.
+    fn coded_jobs(self, own: &'s NanoCoded, banks: [NanoPlace; 2], down: bool) -> Vec<Build<'s>> {
+        let slots = self.count * ROUTE_PICKS;
+        let (list, heights) = if self.count == 1 {
+            (wide::TILES, 1)
+        } else {
+            (wide::ORDER, SHARED_JOBS.len())
+        };
+        let answer = |height: usize| {
+            build(move |set| {
+                let form = CodedForm::of_jobs(SHARED_JOBS[height]);
+                let tiles = if form.reads_bands() {
+                    most_tiles(STEP_ROWS * ROUTE_PICKS, height)
+                } else {
+                    slots
+                };
+                // where a bank's inputs lie, and how
+                let lie = |part: NanoPlace, inputs: usize| {
+                    if form.reads_bands() {
+                        bands_at(part, inputs, height)
+                    } else {
+                        codes_at(part.width, inputs)
+                    }
+                };
+                let ([x, y], picks, answer, [from, to]) = if down {
+                    let slots = [wide::EXPERT_UP_HALF, wide::EXPERT_DOWN];
+                    let at = [lie(banks[1], ROUTE_PICKS), 0];
+                    (slots, 1, CodedAnswer::Sums, at)
+                } else {
+                    let slots = [wide::LATENT, wide::EXPERT_UP_HALF];
+                    let at = [lie(banks[0], 1), lie(banks[1], ROUTE_PICKS)];
+                    let codes = CodedAnswer::Codes(form.read(banks[1], tiles));
+                    (slots, ROUTE_PICKS, codes, at)
+                };
+                let ([x, list, grids], [y]) = set.slots([x, list, wide::GRIDS], [y])?;
+                let bytes = y.byte_len();
+                let jobs = CodedInputs::Jobs {
+                    list,
+                    first: height * slots,
+                    tiles,
+                    picks,
+                    slots,
+                    grid: (self.count > 1).then_some((grids, shared_grid(down, height))),
+                };
+                own.answer(
+                    form,
+                    self.stored(banks[usize::from(down)]),
+                    MetalView::new(x, from, x.byte_len() - from)?,
+                    MetalViewMut::new(y, to, bytes - to)?,
+                    jobs,
+                    answer,
+                )
+            })
+        };
+        (0..heights).map(answer).collect()
+    }
+
+    /// The whole codes of the up bank's inputs, a row's of every pass.
+    fn job_codes(self, banks: [NanoPlace; 2]) -> Vec<Build<'s>> {
+        let up = banks[0];
+        let code = self.coded_banks(banks).map(|own| {
+            build(move |set| {
+                let ([], [room]) = set.slots([], [wide::LATENT])?;
+                let lay = CodedRows::whole(up.width, self.count);
+                own.codes(room, (0, codes_at(up.width, 1)), (self.count, lay))
+            })
+        });
+        code.into_iter().collect()
+    }
+
+    /// The same inputs' codes by the tiles of several jobs that the units answer.
+    fn job_bands(self, banks: [NanoPlace; 2]) -> Vec<Build<'s>> {
+        let up = banks[0];
+        let Some(own) = self.coded_banks(banks).filter(|_| self.count > 1) else {
+            return Vec::new();
+        };
+        let heights = 0..SHARED_JOBS.len();
+        let heights =
+            heights.filter(|&height| CodedForm::of_jobs(SHARED_JOBS[height]).reads_bands());
+        let bands = heights.map(|height| {
+            build(move |set| {
+                let ([list, grids], [room]) =
+                    set.slots([wide::ORDER, wide::GRIDS], [wide::LATENT])?;
+                let tiles = most_tiles(STEP_ROWS * ROUTE_PICKS, height);
+                let first = height * self.count * ROUTE_PICKS;
+                own.banded(
+                    up,
+                    room,
+                    (0, bands_at(up, 1, height)),
+                    (list, first, tiles, ROUTE_PICKS),
+                    (grids, coder_grid(height)),
+                )
+            })
+        });
+        bands.collect()
+    }
+
     /// **The routed experts, from SHORTCUT_HALF to EXPANDED.**
     fn experts(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
         let rows = self.count;
-        let sides = [(own.reduce, wide::LATENT), (own.router, wide::ROUTER)];
-        let asked = sides.into_iter().flat_map(|(part, out)| {
-            self.matrix(part, [wide::SHORTCUT_HALF, out], UnitAnswer::Sums)
-        });
-        lane.push_back(asked.collect());
+        ready(
+            lane,
+            self.codes(wide::SHORTCUT_HALF, [own.reduce], self.rows()),
+        );
+        let slots = [wide::SHORTCUT_HALF, wide::LATENT];
+        let mut asked = self.through(own.reduce, slots, UnitAnswer::Sums, self.rows());
+        let slots = [wide::SHORTCUT_HALF, wide::ROUTER];
+        asked.extend(self.matrix(own.router, slots, UnitAnswer::Sums));
+        lane.push_back(asked);
         let named = match self.kind {
             RowKind::Prompt => wide::ORDER,
             RowKind::Decode => wide::TILES,
         };
-        lane.push_back(vec![build(move |set| {
+        let mut route = vec![build(move |set| {
             let out = [named, wide::WEIGHTS, wide::COUNTS, wide::STATUS];
             let ([scores], out) = set.slots([wide::ROUTER], out)?;
             let turns = &self.own.turns;
             turns.route(rows, scores, out, &own.bias, site, self.kind)
-        })]);
+        })];
+        route.extend(self.job_codes(own.experts));
+        lane.push_back(route);
         if self.kind == RowKind::Decode && rows > 1 {
             lane.push_back(vec![build(move |set| {
                 let ([list], out) = set.slots([wide::TILES], [wide::ORDER, wide::GRIDS])?;
                 let turns = &self.own.turns;
-                turns.share(rows * ROUTE_PICKS, list, out, own.experts)
+                let coded = self.coded_banks(own.experts).is_some();
+                turns.share(rows * ROUTE_PICKS, list, out, own.experts, coded)
             })]);
         }
         if self.kind == RowKind::Prompt {
@@ -688,6 +915,7 @@ impl<'s> Pass<'s> {
                 self.own.turns.lay(rows, from, out, own.experts[0], site)
             })]);
         }
+        ready(lane, self.job_bands(own.experts));
         lane.push_back(self.jobs(own.experts, false));
         lane.push_back(self.jobs(own.experts, true));
         lane.push_back(vec![build(move |set| {
@@ -701,11 +929,9 @@ impl<'s> Pass<'s> {
                 .turns
                 .merge(rows, answers, places, gain, out, site, self.kind)
         })]);
-        lane.push_back(self.matrix(
-            own.expand,
-            [wide::MERGED_HALF, wide::EXPANDED],
-            UnitAnswer::Sums,
-        ));
+        let slots = [wide::MERGED_HALF, wide::EXPANDED];
+        ready(lane, self.codes(slots[0], [own.expand], self.rows()));
+        lane.push_back(self.through(own.expand, slots, UnitAnswer::Sums, self.rows()));
     }
 
     /// The two lanes of a block, and the write behind both, which reads the next block's rows.
@@ -780,17 +1006,27 @@ impl<'s> Pass<'s> {
         };
         let rows = Rows { first: 0, count };
         let sides = [wide::FEED_HALF, between];
-        lane.push_back(self.matrix_of(up, sides, UnitAnswer::Activations, rows));
+        ready(lane, self.codes(sides[0], [up], rows));
+        lane.push_back(self.through(up, sides, UnitAnswer::Activations, rows));
         let sides = [between, wide::SHARED];
-        lane.push_back(self.matrix_of(down, sides, UnitAnswer::Sums, rows));
+        ready(lane, self.codes(sides[0], [down], rows));
+        lane.push_back(self.through(down, sides, UnitAnswer::Sums, rows));
         slots
     }
 
-    /// The logits of `count` rows, which INPUT_HALF begins with.
-    fn logits(self, plan: &'s NanoPlan, count: usize) -> Build<'s> {
+    /// The logits of `count` rows, which INPUT_HALF begins with, in steps.
+    fn logits(self, plan: &'s NanoPlan, count: usize) -> [Vec<Build<'s>>; 2] {
         let slots = [wide::INPUT_HALF, wide::LOGITS];
         let rows = Rows { first: 0, count };
-        self.product(plan.output, slots, UnitAnswer::Sums, rows)
+        if self.coded_by(plan.output).is_none() {
+            // the head's product is the exact one for a prompt's rows too
+            let head = self.product(plan.output, slots, UnitAnswer::Sums, rows);
+            return [Vec::new(), vec![head]];
+        }
+        [
+            self.codes(slots[0], [plan.output], rows),
+            self.through(plan.output, slots, UnitAnswer::Sums, rows),
+        ]
     }
 }
 
@@ -826,6 +1062,7 @@ impl NanoOnDevice {
             kernels: Kernels {
                 units,
                 turns: NanoTurns::compile(device)?,
+                coded: None,
                 norms,
             },
             room: (0..wide::COUNT)
@@ -833,6 +1070,25 @@ impl NanoOnDevice {
                 .collect::<Result<_, _>>()?,
             times: BlockTimes::default(),
         })
+    }
+
+    /// **Takes a decode pass's products over 16-bit codes** (`tenta_quant::block_int16`).
+    ///
+    /// # Errors
+    ///
+    /// A matrix no form reads, or a device whose units answer in another order.
+    pub(super) fn take_codes(
+        &mut self,
+        device: &MetalDevice,
+        own: &Parts,
+    ) -> Result<(), MetalError> {
+        let (parts, banks) = own.plan.coded();
+        self.kernels.coded = Some(NanoCoded::compile(device, parts, banks, &own.tiles)?);
+        Ok(())
+    }
+
+    pub(super) const fn reads_codes(&self) -> bool {
+        self.kernels.coded.is_some()
     }
 
     /// Where the rows of a pass of `kind` begin: their three streams.
@@ -1003,7 +1259,8 @@ fn walk<'s>(
     }
     let asked = pass.heads.iter().map(|own| own.rows.count).sum();
     if next == BLOCKS && asked > 0 {
-        encode(&mut batch, [pass.logits(plan, asked)])?;
+        let mut steps = pass.logits(plan, asked).into_iter();
+        steps.try_for_each(|step| encode(&mut batch, step))?;
     }
     let (_, spans) = batch.finish_spans()?;
     Ok((spans.iter().sum(), next))

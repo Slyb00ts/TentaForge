@@ -1061,7 +1061,7 @@ impl AppleBackend {
                 Err(why) => return Ok(Err(why)),
             };
         let session = self.load_mut(load, context, GroupFunction::SetPrecisionPlan)?;
-        if let Err(why) = precision.decide_nano_units(session.manifest()) {
+        if let Err(why) = precision.decide_nano(session.manifest()) {
             return Ok(Err(why));
         }
         if let Some(pass) = precision.pass
@@ -1130,7 +1130,7 @@ impl AppleBackend {
         if precision.prompt_fp16
             && let Some((manifest, _)) = model
             && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
-            && let Err(why) = precision.decide_nano_units(&manifest)
+            && let Err(why) = precision.decide_nano(&manifest)
         {
             return Ok(Err(why));
         }
@@ -3795,8 +3795,8 @@ fn cut_engine(
             ));
         }
         // a pool of seats is fitted beside the prompt pass's rows too
-        let units = model.precision.nano_units();
-        let extra = match units {
+        let asked = model.precision.nano_asked();
+        let extra = match asked.units {
             Some(_) => crate::nano_price::units_extra(fit.page)?,
             None => 0,
         };
@@ -3817,7 +3817,7 @@ fn cut_engine(
             (weights_base, constants_base),
             &model.arena,
             seats,
-            units,
+            asked,
         )?;
         engine.set_wide_pass(model.precision.offered)?;
         engine.set_suppressed(device, &model.suppressed)?;

@@ -880,8 +880,7 @@ mod imp {
         }
 
         /// **Cuts NemoChonk Nano's engine** (schedule class 7): its weights and constants spans, at `bases`, are read in
-        /// place from the sealed arena, its seat ids are `seats`'; `units` asks its prompt on the matrix units, and says
-        /// whether the plan requires them.
+        /// place from the sealed arena, its seat ids are `seats`'; `asked` is what the plan asks of it.
         pub(crate) fn cut_nano(
             device: &PlatformDevice,
             geometry: &[tenta_execution_artifact::NanoRowGeometry],
@@ -889,7 +888,7 @@ mod imp {
             bases: (usize, usize),
             arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
             seats: crate::placement::SeatPlan,
-            units: Option<bool>,
+            asked: crate::nano_price::NanoAsked,
         ) -> crate::refusal::AppleResult<Self> {
             if arena.stream().is_some() {
                 return Err(crate::refusal::AppleRefusal::StreamedEngine(
@@ -903,7 +902,7 @@ mod imp {
                 bases,
                 arena.resident().metal(),
                 seats,
-                units,
+                asked,
             )
             .map(|engine| Self::Nano(Box::new(engine)))
         }
@@ -1135,7 +1134,9 @@ mod imp {
                         _ => crate::precision::PromptProduct::Native,
                     },
                     Self::Nano(engine) if engine.prompts_on_units() => {
-                        crate::precision::PromptProduct::Fp16
+                        crate::precision::PromptProduct::Fp16 {
+                            codes: engine.decodes_over_codes(),
+                        }
                     }
                     _ => crate::precision::PromptProduct::Native,
                 }
@@ -4242,7 +4243,7 @@ mod imp {
             _bases: (usize, usize),
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
             _seats: crate::placement::SeatPlan,
-            _units: Option<bool>,
+            _asked: crate::nano_price::NanoAsked,
         ) -> crate::refusal::AppleResult<Self> {
             match *device {}
         }

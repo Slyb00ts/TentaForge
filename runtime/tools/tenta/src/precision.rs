@@ -5898,8 +5898,16 @@ mod tests {
         assert_eq!(nano_decode(&rows, "cpu", &[nano]), None);
         assert_eq!(nano_decode(&rows, "amd", &[nano, Q4]), None);
         assert_eq!(nano_decode(&rows, "amd", &[]), None);
-        // the backends without the kernels, whatever rows land
-        assert_eq!(nano_decode(NANO_DECODE_ROWS, "cpu", &[nano]), None);
+        // the rows that landed, and a backend without the kernels
+        for (backend, landed) in [
+            ("amd", true),
+            ("apple-gpu", true),
+            ("nvidia", true),
+            ("cpu", false),
+        ] {
+            let own = nano_decode(NANO_DECODE_ROWS, backend, &[nano]);
+            assert_eq!(own, landed.then_some(Decode::Int16), "{backend}");
+        }
         let planned = |words: &[(&str, &str)]| {
             let mut resolved = resolve(&options(words).unwrap(), &[nano], true, true).unwrap();
             if a_listed_decode_may_replace(&resolved)

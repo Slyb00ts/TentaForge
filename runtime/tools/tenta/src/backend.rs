@@ -3985,7 +3985,10 @@ pub(crate) fn nano_prompt(
 /// the products answers exact; `--decode-precision exact` keeps the exact ones, and `--decode-activation-precision int16`
 /// requires the codes where no row stands. A row lands with its kernels, after they held the amendment's guard, and stands
 /// for every row count: a row has the same bits alone and in a crowd.
-pub(crate) const NANO_DECODE_ROWS: &[&str] = &["amd", "nvidia"];
+///
+/// The Apple GPU takes the matrices stored in `Q8_0` over the codes, and the expert banks in MXFP4 and the IQ types too; the
+/// K types and IQ4_XS it answers exact, matrix by matrix, because their exact products are the faster ones there.
+pub(crate) const NANO_DECODE_ROWS: &[&str] = &["amd", "apple-gpu", "nvidia"];
 
 /// The decode a load of NemoChonk Nano alone takes on `backend`, named by its CLI name, where one of `rows`
 /// ([`NANO_DECODE_ROWS`]) names it.
