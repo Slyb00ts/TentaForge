@@ -1248,6 +1248,60 @@ fn a_lone_request_drafts_another_length_where_a_price_is_asked_for() {
     assert_eq!(run(2, None), run(2, Some(2)));
 }
 
+/// **A lone request whose rounds have a price for every depth drafts five tokens, everybody else three** (ADR-0062 amendment
+/// of 2026-12-25): every draft holds, and a verify of a seat holds six rows. The prices stand behind the second verify, so the
+/// first two rounds are as short as everywhere. No text changes.
+///
+/// **Mutations caught.** Five drafts beside another request, or before a price is known: both cost more than they give.
+#[test]
+fn a_lone_request_drafts_five_tokens_only_at_a_price_for_every_depth() {
+    let run = |clients: u32, rounds: Option<[f64; 5]>| {
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![script(0, 160), script(1, 160)])
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![7; 2])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(0.2)
+            .cutting_rounds(1)
+            .pricing_depths(6, rounds);
+        let mut world = speculating_world(steps, 2, 32, true);
+        let request =
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+        for _ in 0..clients {
+            world.seat(&request).expect("a request is seated");
+        }
+        loop {
+            let turn = world.advance().expect("a round");
+            if turn == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let texts: Vec<Vec<u32>> = world
+            .serving
+            .take_answers()
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect();
+        let steps = world.steps.borrow();
+        let rows = steps.verify_passes.iter();
+        let rows = rows.map(|pass| pass.iter().map(|(_, _, tokens)| tokens.len()).max());
+        (
+            texts,
+            rows.map(|most| most.unwrap_or(0)).collect::<Vec<_>>(),
+        )
+    };
+    let priced = Some([1.4, 1.6, 1.8, 2.0, 2.2]);
+    let (texts, rows) = run(1, priced);
+    let (plain_texts, three) = run(1, None);
+    assert_eq!(texts, plain_texts);
+    assert!(rows[..2].iter().all(|&own| own <= 4), "{rows:?}");
+    assert!(rows[2..].contains(&6), "{rows:?}");
+    assert_eq!(three.iter().max(), Some(&4), "{three:?}");
+    let (_, beside) = run(2, priced);
+    assert_eq!(beside.iter().max(), Some(&4), "{beside:?}");
+}
+
 /// **A lone seat its acceptance holds plain stays on the chain between its probes** (2026-12-15): one request whose
 /// every draft is rejected is held plain by its own price; the driver gathers each position's draft twice, and the
 /// second gather answered from the kept choice had cleared the hold, so the next position took the seat off the chain

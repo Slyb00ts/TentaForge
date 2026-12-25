@@ -72,8 +72,9 @@ pub(super) const fn depth_beside(rows: usize, seats: usize, depth: usize) -> usi
 }
 
 const _: () = assert!(
-    depth_beside(FEW_ROWS, 4, DRAFTS) == DRAFTS
-        && depth_beside(UNSURE_ROWS, MOST_STEP_ROWS, DRAFTS) == DRAFTS
+    depth_beside(FEW_ROWS, 2, DRAFTS) == DRAFTS
+        && depth_beside(FEW_ROWS, 4, DRAFTS) == 3
+        && depth_beside(UNSURE_ROWS, MOST_STEP_ROWS, DRAFTS) == 3
 );
 
 /// The token the target picked behind a row, where the row's answer says it.

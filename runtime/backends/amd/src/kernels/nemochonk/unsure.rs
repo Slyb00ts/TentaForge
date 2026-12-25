@@ -27,7 +27,8 @@ pub(super) const CALLS: usize = 2;
 pub(super) const CALL_ROWS: usize = 64;
 /// The rows of a layer that wait at the most.
 pub(crate) const UNSURE_ROWS: usize = CALLS * CALL_ROWS;
-/// The rows that a card has room for whatever its seats hold: whole drafts of four seats, as many as gain by them.
+/// The rows that a card has room for whatever its seats hold: a whole draft of one seat, or the three
+/// tokens that each of four seats drafts at the most, as many as gain by them.
 pub(crate) const FEW_ROWS: usize = 16;
 
 /// Bytes of a run as the programs read it: the address of the seat's record, and two words.

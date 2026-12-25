@@ -280,8 +280,8 @@ fn a_lone_seat_drafts_behind_a_crowd() {
     assert!(exact.all(|working| working.scratch[3] == 0));
     // What each of so many seats drafts while the crowd's seats hold the rest, and while their budget lends it.
     let depths = |rows| [1, 4, 5, 8, 9, 32].map(|seats| depth_beside(rows, seats, DRAFTS));
-    assert_eq!(depths(FEW_ROWS), [3, 3, 2, 1, 0, 0]);
-    assert_eq!(depths(UNSURE_ROWS), [3; 6]);
+    assert_eq!(depths(FEW_ROWS), [5, 3, 2, 1, 0, 0]);
+    assert_eq!(depths(UNSURE_ROWS), [5, 5, 5, 5, 5, 3]);
     assert_eq!(
         [depth_beside(FEW_ROWS, 1, 2), depth_beside(FEW_ROWS, 0, 3)],
         [2, 0]

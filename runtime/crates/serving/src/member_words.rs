@@ -913,6 +913,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.price_round_due()
     }
 
+    fn lone_round_costs(&self) -> Option<[f64; tenta_schedule::planner::PRICED_DRAFTS]> {
+        self.inner.lone_round_costs()
+    }
+
     fn verify_lanes(&self) -> Option<usize> {
         self.inner.verify_lanes()
     }

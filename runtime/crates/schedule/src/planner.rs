@@ -1515,6 +1515,9 @@ impl DraftBreakEven {
     }
 }
 
+/// **The most drafts whose round has a price of its own** ([`BackendRules::draft_rounds`]).
+pub const PRICED_DRAFTS: usize = 5;
+
 /// **A backend's row of pass-composition facts for one served model and plan** (ADR-0069 step 6, the design note's
 /// `BackendRules`, slice S6-1a, behaviour-neutral): what the host states per backend and no ABI word carries, built in
 /// one place (`tenta`'s `backend::pass_rules`) and read by the serving driver (`ConcurrentServing::set_rules`) and the
@@ -1611,6 +1614,11 @@ pub struct BackendRules {
     /// cost, and priced by the drafter's pass alone the longest draft always looks best. A lone seat's rows are not
     /// charged. Zero where no row is measured.
     pub draft_verify_share: f64,
+    /// **What a lone seat's verify round takes with one draft, with two, up to [`PRICED_DRAFTS`]**, the drafter's passes and
+    /// the host's part in it, read where [`Self::draft_pass_a_token`] is set. In ms on the machine that the row was measured
+    /// on. The server's own rounds go on from the ratios and set the level, the first of them at half again the row's at most.
+    /// `None` where no row is measured: every draft then has one mean price.
+    pub draft_rounds: Option<[f64; PRICED_DRAFTS]>,
     /// **Whether a lone request held plain probes again late** (`tenta_serving`'s `lone_gate::LONE_LATE_WAITS`,
     /// 2026-12-15): set only where the backend's drafter keeps a held seat's rows behind its context past its idle
     /// passes and catches them up before a draft (AMD's mixed engine for a routed-stream model,
@@ -1808,6 +1816,7 @@ impl BackendRules {
         verify_run_rows: None,
         draft_pass_a_token: false,
         draft_verify_share: 0.0,
+        draft_rounds: None,
         late_probes: false,
         drafts_by_lookup: true,
         tail_balance: None,

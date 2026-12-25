@@ -565,7 +565,7 @@ pub struct VerifyRoundSample {
     pub warm: bool,
 }
 
-use tenta_schedule::planner::DraftBreakEven;
+use tenta_schedule::planner::{DraftBreakEven, PRICED_DRAFTS};
 use tenta_schedule::planner::{
     DraftReady, DraftedRun, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word,
     plan_verify, plan_verify_lanes, round_draft_choice, verify_gate_inputs, verify_width,
@@ -691,6 +691,97 @@ impl DraftPrice {
     /// Whether the next round may be spent on a sample: the round that runs now, of `rows`, is as wide as the one before it.
     fn due(&self, rows: usize) -> bool {
         self.rounds >= self.wait && self.last[1].is_some_and(|(before, _)| before == rows)
+    }
+}
+
+/// **What a lone seat's round takes with each number of drafts** (ADR-0062 amendment of 2026-12-25), where the target has a
+/// row to begin with (`BackendRules::draft_rounds`).
+///
+/// One mean price a draft is wrong where the first draft of a round costs more than the second, on two R9700s and on the M5 Max
+/// 1.9 times as much: prose, which drafts one or two, pays up to 3 % for that. The row gives the ratios and the rounds the
+/// level. Two rounds behind each other with other numbers of drafts correct the ratio of the two, so a clock that moves
+/// both corrects nothing, and no round is spent on a measurement.
+#[derive(Clone, Copy, Debug)]
+struct DepthPrices {
+    rounds: [f64; PRICED_DRAFTS],
+    /// The decayed number of rounds, and the sum of their seconds over their entries.
+    weight: f64,
+    level: f64,
+    /// The round before, its entry and seconds: none where something else ran since.
+    last: Option<(usize, f64)>,
+}
+
+impl DepthPrices {
+    /// A round this far from what is known of it was held up.
+    const HELD_UP: f64 = 1.5;
+    /// The level of a round that takes what the row says, in ms, on the machine the row was measured on.
+    const OF_THE_ROW: f64 = 1e-3;
+    /// The part of a pair's correction that each of its two entries takes.
+    const SHARE: f64 = 0.05;
+
+    const fn new(rounds: [f64; PRICED_DRAFTS]) -> Self {
+        Self {
+            rounds,
+            weight: 0.0,
+            level: 0.0,
+            last: None,
+        }
+    }
+
+    /// The seconds of a round over its entry, as far as they are known: the row's own before a round ran.
+    fn known_level(&self) -> f64 {
+        if self.weight > 0.0 {
+            self.level / self.weight
+        } else {
+            Self::OF_THE_ROW
+        }
+    }
+
+    /// **A lone round of `drafts` drafts**, `warm` where another verify ran right before it.
+    ///
+    /// A level that is too low drafts, and the rounds correct it. One that is too high holds every request plain, and what
+    /// still runs is a probe between plain steps, a cold round. So a cold round under the level takes its place, and one
+    /// over it says nothing. On the M5 Max 210 cold rounds took what warm ones did within 4 %
+    /// (`evidence/TF-P02-142/nano-head-depth-20261225.md`).
+    fn record(&mut self, drafts: usize, seconds: f64, warm: bool) {
+        let before = self.last.take();
+        let entry = drafts.checked_sub(1);
+        let Some((own, &known)) = entry.and_then(|own| Some((own, self.rounds.get(own)?))) else {
+            return;
+        };
+        let level = (seconds / known).min(Self::HELD_UP * self.known_level());
+        if !warm {
+            if self.weight > 0.0 && level < self.known_level() {
+                (self.weight, self.level) = (1.0, level);
+            }
+            return;
+        }
+        self.weight = self.weight * CostFit::DECAY + 1.0;
+        self.level = self.level * CostFit::DECAY + level;
+        if let Some((other, other_seconds)) = before.filter(|before| before.0 != own)
+            && let Some(&other_known) = self.rounds.get(other)
+        {
+            let apart = seconds / other_seconds * other_known / known;
+            if (1.0 / Self::HELD_UP..=Self::HELD_UP).contains(&apart) {
+                for (at, share) in [(own, Self::SHARE), (other, -Self::SHARE)] {
+                    if let Some(price) = self.rounds.get_mut(at) {
+                        *price *= apart.powf(share);
+                    }
+                }
+            }
+        }
+        self.last = Some((own, seconds));
+    }
+
+    /// Something else ran: the next round has no neighbour before it.
+    const fn interrupt(&mut self) {
+        self.last = None;
+    }
+
+    /// The rounds as fractions of a plain step of `plain` seconds, once one of them ran.
+    fn over(&self, plain: f64) -> Option<[f64; PRICED_DRAFTS]> {
+        let level = self.known_level() / plain;
+        (self.weight > 0.0 && plain > 0.0).then(|| self.rounds.map(|own| own * level))
     }
 }
 
@@ -2001,6 +2092,13 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// (`DraftPrice`): only under a drafter that pays a pass a token, and only where no round has shown it lately.
     fn price_round_due(&self) -> bool {
         false
+    }
+
+    /// **What a lone seat's verify round costs with one draft, with two and so on, as fractions of a plain step**, where the
+    /// target has a row of them (`BackendRules::draft_rounds`) and both kinds of round ran. `None` elsewhere: every draft
+    /// then has one price ([`Self::verify_row_cost`]).
+    fn lone_round_costs(&self) -> Option<[f64; PRICED_DRAFTS]> {
+        None
     }
 
     /// **Whether the next round is a probe every live request drafts in** (TF-P02-095 S9): after
@@ -4053,6 +4151,8 @@ pub struct AdapterModelStepExecutor {
     draft_passes: CostFit,
     /// **What a drafted token adds to a round, by the seats of the round**, kept where [`Self::draft_passes`] is.
     draft_prices: std::collections::BTreeMap<usize, DraftPrice>,
+    /// **What a lone seat's round takes with each number of drafts**, where the target has a row to begin with.
+    depth_prices: Option<DepthPrices>,
     /// **Seconds spent on prompts since the last dispatch** (TF-P02-021, eight clients): a round is
     /// priced from one dispatch to the next, and a request seated between two of them prefilled
     /// its prompt inside that interval, which priced one plain round at seconds and left the cost
@@ -4586,6 +4686,7 @@ impl AdapterModelStepExecutor {
             drafting_seconds: 0.0,
             draft_passes: CostFit::default(),
             draft_prices: std::collections::BTreeMap::new(),
+            depth_prices: None,
             prompt_seconds: Rc::new(std::cell::Cell::new(0.0)),
             seats,
             capacity: RefCell::new(None),
@@ -8270,7 +8371,8 @@ impl AdapterModelStepExecutor {
             if was_verify && self.draft_pass_a_token && was_rows > was_seats {
                 self.draft_passes.record(was_rows - was_seats, was_drafted);
             }
-            let priced = was_verify && was_warm && self.draft_pass_a_token && prompts <= 0.0;
+            let alone = was_verify && self.draft_pass_a_token && prompts <= 0.0;
+            let priced = alone && was_warm;
             for (_, price) in self
                 .draft_prices
                 .iter_mut()
@@ -8283,6 +8385,13 @@ impl AdapterModelStepExecutor {
                     .entry(was_seats)
                     .or_default()
                     .record(was_rows, seconds);
+            }
+            if let Some(prices) = self.depth_prices.as_mut() {
+                if alone && was_seats == 1 {
+                    prices.record(was_rows - 1, seconds, was_warm);
+                } else {
+                    prices.interrupt();
+                }
             }
             if !was_verify
                 && was_seats > 1
@@ -10404,10 +10513,22 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         for price in self.draft_prices.values_mut() {
             price.interrupt();
         }
+        if let Some(prices) = self.depth_prices.as_mut() {
+            prices.interrupt();
+        }
+    }
+
+    fn lone_round_costs(&self) -> Option<[f64; PRICED_DRAFTS]> {
+        let (_, plain) = self.plain_costs.get(&1)?.mean()?;
+        self.depth_prices
+            .filter(|_| !self.timing_free_policy)?
+            .over(plain)
     }
 
     fn price_round_due(&self) -> bool {
+        // (a target with a row of its own spends no round on a measurement)
         !self.timing_free_policy
+            && self.depth_prices.is_none()
             && self.round.is_some_and(|(verify, seats, rows, ..)| {
                 verify
                     && seats == 1
@@ -11036,9 +11157,18 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.drafter_verify_cost = rules.pass_cost.and_then(|row| row.verify);
         self.draft_break_even = rules.draft_break_even;
         self.first_probe_after = rules.first_probe_after;
-        self.verify_run_rows = rules.verify_run_rows;
         self.draft_pass_a_token = rules.draft_pass_a_token;
         self.draft_verify_share = rules.draft_verify_share.max(0.0);
+        self.depth_prices = rules
+            .draft_rounds
+            .filter(|_| rules.draft_pass_a_token)
+            .map(DepthPrices::new);
+        let most = if self.depth_prices.is_some() {
+            usize::MAX
+        } else {
+            1 + SPECULATION_OPENING_DRAFT
+        };
+        self.verify_run_rows = rules.verify_run_rows.map(|rows| rows.min(most));
         self.late_probes = rules.late_probes;
         self.tail_balance = rules.tail_balance;
         // without a drafter and without prompt lookup nothing proposes a run, so every round is a plain one on the chain
@@ -15856,11 +15986,19 @@ impl SpeculationTally {
         }
     }
 
-    /// The most tokens a request drafts, whoever proposes them: a verify of its seat holds its last token beside them.
+    /// The most tokens a request drafts, whoever proposes them: a verify of its seat holds its last token beside them. Beside
+    /// other requests no more than [`SPECULATION_OPENING_DRAFT`]: longer drafts pay only at a price of their own
+    /// ([`DepthPrices`]), and under one mean price five cost two and four clients on a GB10 6 and 8 %.
     fn longest_draft(&self) -> usize {
-        self.run_rows
-            .get()
-            .map_or(usize::MAX, |rows| rows.saturating_sub(1))
+        let most = |rows: usize| {
+            let own = rows.saturating_sub(1);
+            if self.live.get() > 1 {
+                own.min(SPECULATION_OPENING_DRAFT)
+            } else {
+                own
+            }
+        };
+        self.run_rows.get().map_or(usize::MAX, most)
     }
 
     /// **The verify calls one round of this runtime may make** ([`round_calls`]).
@@ -17432,7 +17570,13 @@ pub(crate) fn lone_probe_length(
     let waiting = if live <= 1 { waiting as f64 } else { 0.0 };
     let cost = row_cost.max(0.0) * live.max(1) as f64;
     let fixed = fixed.max(-row_cost.max(0.0));
-    let at = |rate: f64| best_draft_length(limit, rate, cost, fixed, (1.0 + waiting, waiting));
+    break_even_length(limit, |rate| {
+        best_draft_length(limit, rate, cost, fixed, (1.0 + waiting, waiting))
+    })
+}
+
+/// The length that `at` chooses at the least acceptance at which it drafts anything, or one where none does.
+fn break_even_length(limit: usize, at: impl Fn(f64) -> usize) -> usize {
     if at(1.0) == 0 {
         return limit.min(1);
     }
@@ -17446,6 +17590,68 @@ pub(crate) fn lone_probe_length(
         }
     }
     at(high).max(1)
+}
+
+/// **How much better a lone round of more than [`SPECULATION_OPENING_DRAFT`] drafts has to look than the best shorter one.**
+/// The acceptance is read off about ten rounds, so a few that were kept whole make a long draft look good that is not: over
+/// 14 texts of reasoning that cost up to 1.5 %, and with this nothing (`evidence/TF-P02-142/nano-head-depth-20261225.md`).
+const DEEP_DRAFT_MARGIN: f64 = 0.05;
+
+/// **How much worse than a plain step the best lone draft has to look before the request steps plain.** The acceptance is read
+/// off about ten rounds and falls under the break-even by chance, and a hold lasts: a probe that fails is paid back over some
+/// forty plain steps. A prose answer that drafts at 149 tokens a second on two R9700s stood plain for 160 of its 512 tokens, at
+/// 125 (`evidence/TF-P02-142/nano-head-depth-20261225.md`).
+const HOLD_MARGIN: f64 = 0.1;
+
+/// **What a lone request's record opens with, in tokens kept and drafts that missed**: about what the head keeps of prose. It
+/// fades as the record's own counts do. Without it one draft that missed at the start holds a request plain.
+const LONE_OPENING_RECORD: (f64, f64) = (3.0, 2.0);
+
+/// A lone request's acceptance counts with what is left (`opening`, one at the start) of [`LONE_OPENING_RECORD`].
+fn lone_acceptance(acceptance: Option<(f64, f64)>, opening: f64) -> Option<(f64, f64)> {
+    let (kept, missed) = LONE_OPENING_RECORD;
+    acceptance.map(|own| (own.0 + kept * opening, own.1 + missed * opening))
+}
+
+/// **How many tokens a lone request drafts where each number of them has its own price**
+/// ([`ModelStepExecutor::lone_round_costs`]): the number with the most tokens a second at the request's acceptance, none
+/// where a plain step has clearly more ([`HOLD_MARGIN`]). An unmeasured request drafts short, and `waiting` prompts count as seats that take a token
+/// either way, both as in [`adaptive_draft_length`].
+fn lone_draft_length(
+    limit: usize,
+    acceptance: Option<(f64, f64)>,
+    rounds: &[f64; PRICED_DRAFTS],
+    waiting: usize,
+) -> usize {
+    let limit = if acceptance.is_none() {
+        limit.min(SPECULATION_OPENING_DRAFT)
+    } else {
+        limit
+    };
+    best_lone_length(limit, acceptance_rate(acceptance), rounds, waiting)
+}
+
+fn best_lone_length(
+    limit: usize,
+    rate: f64,
+    rounds: &[f64; PRICED_DRAFTS],
+    waiting: usize,
+) -> usize {
+    let waiting = waiting as f64;
+    let mut best = ((1.0 + waiting) * (1.0 - HOLD_MARGIN), 0);
+    let (mut expected, mut chance) = (1.0, 1.0);
+    for (drafts, cost) in (1..=limit).zip(rounds) {
+        chance *= rate;
+        expected += chance;
+        let mut value = (expected + waiting) / cost;
+        if drafts > SPECULATION_OPENING_DRAFT {
+            value *= 1.0 - DEEP_DRAFT_MARGIN;
+        }
+        if value > best.0 {
+            best = (value, drafts);
+        }
+    }
+    best.1
 }
 
 /// **How many tokens a request drafts in a round another request's draft already made a verify
@@ -18052,6 +18258,9 @@ fn lookup_beats_draft(lookup: &[u32], drafted: &[u32]) -> bool {
 /// sixty-four rows answered no faster than thirty-two while accepting less of what they drafted.
 pub const DRAFTER_PASS_ROWS: usize = 32;
 
+/// What a request reads of the prices: of a draft, of a round beside its drafts, and of a lone seat's rounds by their length.
+type DraftCosts = (Option<f64>, f64, Option<[f64; PRICED_DRAFTS]>);
+
 /// The lookup beside the drafter kept at a position: `(position, previous token, cap, tokens)`.
 type BesideLookup = (u64, u32, usize, Vec<u32>);
 
@@ -18091,6 +18300,8 @@ struct Speculation {
     acceptance: Option<(f64, f64)>,
     /// The position behind its last verify's tokens: what it stepped plain since was not measured ([`acceptance_kept`]).
     measured_to: u64,
+    /// What is left of a lone request's opening record ([`LONE_OPENING_RECORD`]), one before its first verify.
+    opening: f64,
     /// When this request is next probed while its drafts do not pay ([`ProbeSchedule`]).
     probe: std::cell::Cell<ProbeSchedule>,
     /// The draft length the policy chose at a position, so the driver's gather and the step's own
@@ -19223,6 +19434,7 @@ impl ExecutorBackend {
             verifies,
             acceptance: None,
             measured_to: 0,
+            opening: 1.0,
             probe: std::cell::Cell::new(ProbeSchedule::default()),
             chosen: std::cell::Cell::new(None),
             lane_denied: std::cell::Cell::new(None),
@@ -19260,7 +19472,7 @@ impl ExecutorBackend {
         speculation: &Speculation,
         (prompt, position): (u64, u64),
         continuation: &[u32],
-        prices: impl FnOnce() -> ((Option<f64>, f64), (bool, bool)),
+        prices: impl FnOnce() -> (DraftCosts, (bool, bool)),
         (gate, gathering): (Option<usize>, bool),
         (lane, table_plain): (bool, bool),
     ) -> usize {
@@ -19360,7 +19572,7 @@ impl ExecutorBackend {
             }
             // Read only now: a plain round the gate decided asks no seat for a price (the
             // executor's fits are evaluated per call).
-            let ((row_cost, fixed_cost), (round_probe, price_round)) = prices();
+            let ((row_cost, fixed_cost, rounds), (round_probe, price_round)) = prices();
             let beside = speculation.tally.beside_verify.get() && speculation.tally.live.get() > 1;
             match speculation.chosen.get() {
                 Some((at, length, chosen_beside))
@@ -19403,6 +19615,31 @@ impl ExecutorBackend {
                         speculation.tally.live.get(),
                         speculation.tally.prompts_waiting.get(),
                     );
+                    // (a lone seat whose rounds have a price for every length reads those, and drafts no longer than an
+                    // unmeasured request before a plain step and a verify have set their level)
+                    let rounds = rounds.filter(|_| seats.0 <= 1);
+                    let priced = rounds.is_some() || speculation.tally.run_rows.get().is_none();
+                    let limit = if priced {
+                        limit
+                    } else {
+                        limit.min(SPECULATION_OPENING_DRAFT)
+                    };
+                    let own_length = |probe: bool| match &rounds {
+                        Some(rounds) => {
+                            let counts =
+                                lone_acceptance(speculation.acceptance, speculation.opening);
+                            lone_draft_length(limit, counts, rounds, seats.1)
+                                .max(usize::from(probe).min(limit))
+                        }
+                        None => adaptive_draft_length(
+                            limit,
+                            speculation.acceptance,
+                            row_cost,
+                            fixed_cost,
+                            seats,
+                            probe,
+                        ),
+                    };
                     // (a lone seat its acceptance holds probes at its break-even length, never at one draft)
                     let mut lone_probe = false;
                     let mut lone_held = false;
@@ -19420,15 +19657,7 @@ impl ExecutorBackend {
                             .lone
                             .try_borrow_mut()
                             .is_ok_and(|mut lone| lone.probe_holds(seats));
-                        let own_plain = probe_holds
-                            || adaptive_draft_length(
-                                limit,
-                                speculation.acceptance,
-                                row_cost,
-                                fixed_cost,
-                                seats,
-                                false,
-                            ) == 0;
+                        let own_plain = probe_holds || own_length(false) == 0;
                         let due = speculation
                             .tally
                             .lone
@@ -19452,19 +19681,17 @@ impl ExecutorBackend {
                     } else {
                         position.is_multiple_of(SPECULATION_FIRST_PROBE_PERIOD * live)
                     };
-                    let own = adaptive_draft_length(
-                        limit,
-                        speculation.acceptance,
-                        row_cost,
-                        fixed_cost,
-                        seats,
-                        // One probe a period across all live requests, not one each: a round
-                        // that carries any probe pays a verify pass's fixed price. Until the
-                        // verify price is measured at all, the period is short.
-                        probe_due,
-                    );
+                    // One probe a period across all live requests, not one each: a round
+                    // that carries any probe pays a verify pass's fixed price. Until the
+                    // verify price is measured at all, the period is short.
+                    let own = own_length(probe_due);
                     let own = if lone_probe {
-                        lone_probe_length(limit, row_cost, fixed_cost, seats)
+                        match &rounds {
+                            Some(rounds) => break_even_length(limit, |rate| {
+                                best_lone_length(limit, rate, rounds, seats.1)
+                            }),
+                            None => lone_probe_length(limit, row_cost, fixed_cost, seats),
+                        }
                     } else if lone_held {
                         // (held: by its own price, which drafts nothing here anyway, or by its probe's lost first
                         // round, where its own price would draft)
@@ -19628,7 +19855,7 @@ impl ExecutorBackend {
                 (self.prompt_tokens, position),
                 continuation,
                 || {
-                    let costs = (self.row_cost(), self.fixed_cost());
+                    let costs = (self.row_cost(), self.fixed_cost(), self.lone_round_costs());
                     (costs, (self.round_probe_due(), self.price_round_due()))
                 },
                 (speculation.tally.gated_length(self.slot), gathering),
@@ -20079,6 +20306,11 @@ impl ExecutorBackend {
             );
         }
         plain
+    }
+
+    /// What the executor measures a lone seat's round to cost with each number of drafts, against a plain step.
+    fn lone_round_costs(&self) -> Option<[f64; PRICED_DRAFTS]> {
+        self.executor.try_borrow().ok()?.lone_round_costs()
     }
 
     /// What the executor measures one extra verify row to cost, against a plain step.
@@ -21077,6 +21309,7 @@ impl FlowBackend for ExecutorBackend {
                 failures * kept + failed,
             );
             speculation.acceptance = Some(counts);
+            speculation.opening *= kept;
             speculation.measured_to = position + accepted.len() as u64 + 1;
             let live = speculation.tally.live.get().max(1) as u64;
             speculation.probe.set(
@@ -34595,6 +34828,13 @@ mod lookup_beats_draft_tests {
         );
         tally.run_rows.set(Some(1));
         assert_eq!(tally.longest_draft(), 0);
+        // Six rows are five drafts of a lone request, and three beside another one.
+        tally.run_rows.set(Some(6));
+        let mosts = [0, 1, 2, 32].map(|live| {
+            tally.live.set(live);
+            tally.longest_draft()
+        });
+        assert_eq!(mosts, [5, 5, 3, 3]);
     }
 
     /// **A round's drafts are as long as pays where the verify of a token is charged beside the drafter's pass for it.** Eight
@@ -34725,8 +34965,9 @@ mod lookup_beats_draft_tests {
 #[cfg(test)]
 mod adaptive_draft_tests {
     use super::{
-        CostFit, DraftPrice, ROUND_PROBE_PLAIN_ROUNDS, SPECULATION_OPENING_DRAFT,
-        adaptive_draft_length, plain_rounds_after, round_probe_length,
+        CostFit, DepthPrices, DraftPrice, PRICED_DRAFTS, ROUND_PROBE_PLAIN_ROUNDS,
+        SPECULATION_OPENING_DRAFT, adaptive_draft_length, lone_draft_length, plain_rounds_after,
+        round_probe_length,
     };
 
     /// **The plain floor holds the price of plain steps among plain neighbours** and follows a
@@ -36131,6 +36372,7 @@ mod adaptive_draft_tests {
             drafter_answered: true.into(),
             acceptance: None,
             measured_to: 0,
+            opening: 1.0,
             probe: Default::default(),
             chosen: Default::default(),
             lane_denied: Default::default(),
@@ -36558,117 +36800,227 @@ mod adaptive_draft_tests {
         );
     }
 
+    /// How a replayed text chooses its next draft, and what it is told of the round.
+    trait Gate {
+        fn choose(&mut self, counts: Option<(f64, f64)>, rows_before: usize) -> usize;
+        fn ran(&mut self, drafts: usize, seconds: f64);
+        /// Another text begins.
+        fn begins(&mut self) {}
+    }
+
+    /// One depth for every round.
+    struct OneDepth(usize);
+
+    impl Gate for OneDepth {
+        fn choose(&mut self, _: Option<(f64, f64)>, _: usize) -> usize {
+            self.0
+        }
+
+        fn ran(&mut self, _: usize, _: f64) {}
+    }
+
+    /// One mean price a draft, learned from rounds of other lengths ([`DraftPrice`]).
+    struct MeanPrice {
+        price: DraftPrice,
+        verify: CostFit,
+        plain: f64,
+        head: f64,
+        limit: usize,
+    }
+
+    impl MeanPrice {
+        fn new(machine: &Machine, limit: usize, high: bool) -> Self {
+            let (mut price, mut verify) = (DraftPrice::default(), CostFit::default());
+            for _ in 0..10 {
+                verify.record(4, machine.rounds[2] * 1e-3);
+            }
+            if high {
+                price.spread = 10.0;
+                price.moment = 10.0 * 0.6 * machine.plain * 1e-3;
+            }
+            Self {
+                price,
+                verify,
+                plain: machine.plain * 1e-3,
+                head: machine.head * 1e-3,
+                limit,
+            }
+        }
+    }
+
+    impl Gate for MeanPrice {
+        fn choose(&mut self, counts: Option<(f64, f64)>, rows_before: usize) -> usize {
+            let mut plain = CostFit::default();
+            plain.record(1, self.plain);
+            let known = self.price.row_seconds();
+            let costs = CostFit::pass_a_token_costs(&plain, &self.verify, 1, self.head, known);
+            let own = adaptive_draft_length(
+                self.limit,
+                counts,
+                costs.map(|own| own.0),
+                costs.map_or(0.0, |own| own.1),
+                (1, 0),
+                false,
+            );
+            // (a request the gate holds plain is the lone gate's, which this leaves out)
+            let own = own.max(1);
+            if self.price.due(rows_before) {
+                super::price_round_length(own, self.limit)
+            } else {
+                own
+            }
+        }
+
+        fn ran(&mut self, drafts: usize, seconds: f64) {
+            self.verify.record(1 + drafts, seconds);
+            self.price.record(1 + drafts, seconds);
+        }
+
+        fn begins(&mut self) {
+            self.price.interrupt();
+        }
+    }
+
+    /// A price for every depth ([`DepthPrices`]).
+    struct PriceOfEach {
+        prices: DepthPrices,
+        plain: f64,
+    }
+
+    impl Gate for PriceOfEach {
+        fn choose(&mut self, counts: Option<(f64, f64)>, _: usize) -> usize {
+            let rounds = self.prices.over(self.plain).expect("a round ran");
+            lone_draft_length(PRICED_DRAFTS, counts, &rounds, 0).max(1)
+        }
+
+        fn ran(&mut self, drafts: usize, seconds: f64) {
+            self.prices.record(drafts, seconds, true);
+        }
+
+        fn begins(&mut self) {
+            self.prices.interrupt();
+        }
+    }
+
+    /// A machine's rounds of one to five drafts, its plain step and a pass of the head, in ms.
+    struct Machine {
+        rounds: [f64; PRICED_DRAFTS],
+        plain: f64,
+        head: f64,
+    }
+
+    const SM86: Machine = Machine {
+        rounds: [10.8, 12.8, 15.0, 16.6, 18.1],
+        plain: 7.9,
+        head: 0.66,
+    };
+    const GB10: Machine = Machine {
+        rounds: [31.7, 35.7, 39.9, 43.7, 47.6],
+        plain: 25.0,
+        head: 1.26,
+    };
+    const R9700S: Machine = Machine {
+        rounds: [9.9, 10.9, 12.1, 13.3, 14.5],
+        plain: 7.97,
+        head: 0.7,
+    };
+    const M5_MAX: Machine = Machine {
+        rounds: [17.1, 19.4, 21.4, 23.2, 24.9],
+        plain: 12.7,
+        head: 0.8,
+    };
+    const MACHINES: [(&str, Machine); 4] = [
+        ("three RTX 3090s", SM86),
+        ("one GB10", GB10),
+        ("two R9700s", R9700S),
+        ("the M5 Max", M5_MAX),
+    ];
+
+    /// The tokens of a replayed text, their seconds, its drafts and its rounds.
+    type Sum = (f64, f64, f64, f64);
+
+    fn add(a: Sum, b: Sum) -> Sum {
+        (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3)
+    }
+
+    /// One text through a gate. The rounds spread by 3 %, the clock moves them by 8 % within a request, as on the Apple GPU,
+    /// and one in about a hundred is held up for 40 ms.
+    fn replay(text: &str, machine: &Machine, dice: &mut u64, gate: &mut dyn Gate) -> Sum {
+        let held: Vec<usize> = text
+            .chars()
+            .map(|own| own.to_digit(16).expect("a digit") as usize)
+            .collect();
+        let (mut at, mut counts, mut sum): (usize, Option<(f64, f64)>, Sum) =
+            (0, None, (0.0, 0.0, 0.0, 0.0));
+        gate.begins();
+        let mut before = 0;
+        while at < held.len() {
+            let drafts = gate.choose(counts, before);
+            before = 1 + drafts;
+            let kept = held[at].min(drafts);
+            *dice = dice
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let spread = 1.0 + 0.06 * ((*dice >> 33) as f64 / f64::from(1_u32 << 31) - 0.5);
+            let clock = 1.0 + 0.04 * (at as f64 / 20.0).sin();
+            let seconds = machine.rounds[drafts - 1] * 1e-3 * spread * clock;
+            let held_up = if (*dice >> 20).is_multiple_of(97) {
+                0.04
+            } else {
+                0.0
+            };
+            gate.ran(drafts, seconds + held_up);
+            let (good, bad) = counts.unwrap_or((0.0, 0.0));
+            let missed = f64::from(u8::from(kept < drafts));
+            counts = Some((good * 0.9 + kept as f64, bad * 0.9 + missed));
+            at += kept + 1;
+            sum = add(sum, (kept as f64 + 1.0, seconds, drafts as f64, 1.0));
+        }
+        sum
+    }
+
+    /// Six turns over the texts of a kind: the first two and the last four.
+    fn turns(texts: &[&str], machine: &Machine, gate: &mut dyn Gate) -> [Sum; 2] {
+        let mut dice = 11;
+        let mut sums = [(0.0, 0.0, 0.0, 0.0); 2];
+        for turn in 0..6 {
+            for text in texts {
+                let own = replay(text, machine, &mut dice, gate);
+                let half = &mut sums[usize::from(turn >= 2)];
+                *half = add(*half, own);
+            }
+        }
+        sums
+    }
+
     /// **The rounds of a lone request teach what a drafted token costs, and each kind of text then drafts as long as pays**:
     /// the gate's own arithmetic over 18 recorded texts of NemoChonk Nano (`WALKS`: at each position, how many of the head's
     /// next drafts are the text's own tokens) with the round costs of three RTX 3090s, from a price that is far too low (the
-    /// head's pass alone, every round of one width) and from one that is far too high. The rounds spread by 3 %, the clock
-    /// moves them by 8 % within a request, as on the Apple GPU, and one in about a hundred is held up for 40 ms.
+    /// head's pass alone, every round of one width) and from one that is far too high ([`replay`] has the noise).
     ///
     /// **Mutations caught.** No round of another length ([`super::price_round_length`] answering `own`): code and tools never
     /// learn a price. A sample without its bounds: the round that was held up sets the price.
     #[test]
     fn a_lone_request_learns_what_a_draft_costs_and_drafts_as_long_as_it_pays() {
-        const PLAIN: f64 = 7.9e-3;
-        const HEAD: f64 = 0.66e-3;
-        // ms of a verify of 2 to 6 rows, and what a served round takes beside it and the head
-        const VERIFY: [f64; 5] = [9.2, 10.6, 12.1, 13.0, 13.9];
-        let round = |drafts: usize| (VERIFY[drafts - 1] + 0.92) * 1e-3 + HEAD * drafts as f64;
-        // the rounds of one text: its tokens, their seconds, its drafts and the rounds
-        type Sum = (f64, f64, f64, f64);
-        let serve = |text: &str,
-                     price: &mut DraftPrice,
-                     verify: &mut CostFit,
-                     dice: &mut u64,
-                     fixed: Option<usize>,
-                     limit: usize| {
-            let mut plain = CostFit::default();
-            plain.record(1, PLAIN);
-            let held: Vec<usize> = text
-                .chars()
-                .map(|own| own.to_digit(16).expect("a digit") as usize)
-                .collect();
-            let (mut at, mut counts, mut sum): (usize, Option<(f64, f64)>, Sum) =
-                (0, None, (0.0, 0.0, 0.0, 0.0));
-            price.interrupt();
-            let mut before = 0;
-            while at < held.len() {
-                let costs =
-                    CostFit::pass_a_token_costs(&plain, verify, 1, HEAD, price.row_seconds());
-                let own = adaptive_draft_length(
-                    limit,
-                    counts,
-                    costs.map(|own| own.0),
-                    costs.map_or(0.0, |own| own.1),
-                    (1, 0),
-                    false,
-                );
-                // (a request the gate holds plain is the lone gate's, which this leaves out)
-                let own = own.max(1);
-                let drafts = match fixed {
-                    Some(fixed) => fixed,
-                    None if price.due(before) => super::price_round_length(own, limit),
-                    None => own,
-                };
-                before = 1 + drafts;
-                let kept = held[at].min(drafts);
-                *dice = dice
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let spread = 1.0 + 0.06 * ((*dice >> 33) as f64 / f64::from(1_u32 << 31) - 0.5);
-                let clock = 1.0 + 0.04 * (at as f64 / 20.0).sin();
-                let seconds = round(drafts) * spread * clock;
-                let held_up = if (*dice >> 20).is_multiple_of(97) {
-                    0.04
-                } else {
-                    0.0
-                };
-                verify.record(1 + drafts, seconds + held_up);
-                price.record(1 + drafts, seconds + held_up);
-                let (good, bad) = counts.unwrap_or((0.0, 0.0));
-                let missed = f64::from(u8::from(kept < drafts));
-                counts = Some((good * 0.9 + kept as f64, bad * 0.9 + missed));
-                at += kept + 1;
-                sum.0 += kept as f64 + 1.0;
-                sum.1 += seconds;
-                sum.2 += drafts as f64;
-                sum.3 += 1.0;
-            }
-            sum
-        };
-        let add = |a: Sum, b: Sum| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3);
         for limit in [3, 5] {
             for (kind, texts) in WALKS {
                 let best = (1..=limit)
                     .map(|drafts| {
-                        let (mut price, mut verify) = (DraftPrice::default(), CostFit::default());
                         let sum = texts.iter().fold((0.0, 0.0, 0.0, 0.0), |sum, text| {
-                            let drafts = Some(drafts);
-                            let own = serve(text, &mut price, &mut verify, &mut 7, drafts, limit);
-                            add(sum, own)
+                            add(sum, replay(text, &SM86, &mut 7, &mut OneDepth(drafts)))
                         });
                         (sum.0 / sum.1, drafts)
                     })
                     .fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a });
                 for start in ["low", "high"] {
-                    let (mut price, mut verify) = (DraftPrice::default(), CostFit::default());
-                    for _ in 0..10 {
-                        verify.record(4, round(3));
-                    }
-                    if start == "high" {
-                        price.spread = 10.0;
-                        price.moment = 10.0 * 0.6 * PLAIN;
-                    }
-                    let mut dice = 11;
-                    let mut sums = [(0.0, 0.0, 0.0, 0.0); 2];
-                    for turn in 0..6 {
-                        for text in texts {
-                            let own = serve(text, &mut price, &mut verify, &mut dice, None, limit);
-                            let half = &mut sums[usize::from(turn >= 2)];
-                            *half = add(*half, own);
-                        }
-                    }
+                    let mut gate = MeanPrice::new(&SM86, limit, start == "high");
+                    let sums = turns(texts, &SM86, &mut gate);
                     let (rate, depth) = (sums[1].0 / sums[1].1, sums[1].2 / sums[1].3);
-                    let known = price.row_seconds().expect("rounds of several widths ran") / PLAIN;
+                    let known = gate
+                        .price
+                        .row_seconds()
+                        .expect("rounds of several widths ran")
+                        / gate.plain;
                     eprintln!(
                         "{kind} at most {limit}, from a {start} price: {known:.3} a draft, {depth:.1} drafts a round, {rate:.0} tok/s in the end and {:.0} at first, one depth ({}) {:.0}",
                         sums[0].0 / sums[0].1,
@@ -36683,6 +37035,265 @@ mod adaptive_draft_tests {
                         "{kind} {limit} {start} {rate} {best:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// **With a price for every depth a lone request drafts up to five, code and tool calls gain and no kind of text loses
+    /// against three drafts at one mean price**: the recorded texts of `WALKS` and `LATER_WALKS` with the round costs of three
+    /// RTX 3090s, one GB10, two R9700s and the M5 Max ([`replay`]), from the machine's own row and from another machine's.
+    ///
+    /// **Mutations caught.** No margin past three drafts: reasoning loses 1 %. No correction by neighbours: another machine's
+    /// row stays wrong.
+    #[test]
+    fn a_price_for_every_depth_drafts_longer_and_no_kind_of_text_loses() {
+        for (name, machine) in MACHINES {
+            for (kind, least) in [
+                ("reasoning", 0.99),
+                ("prose", 0.99),
+                ("code", 1.03),
+                ("tools", 1.05),
+            ] {
+                let texts: Vec<&str> = WALKS
+                    .iter()
+                    .chain(&LATER_WALKS)
+                    .filter(|(own, _)| *own == kind)
+                    .flat_map(|(_, texts)| texts.iter().copied())
+                    .collect();
+                let rate = |sums: [Sum; 2]| sums[1].0 / sums[1].1;
+                let three = [false, true].map(|high| {
+                    rate(turns(
+                        &texts,
+                        &machine,
+                        &mut MeanPrice::new(&machine, 3, high),
+                    ))
+                });
+                let three = f64::midpoint(three[0], three[1]);
+                for (start, row) in [
+                    ("its own", machine.rounds),
+                    ("the R9700s'", R9700S.rounds),
+                    ("the GB10's", GB10.rounds),
+                ] {
+                    let mut gate = PriceOfEach {
+                        prices: DepthPrices::new(row),
+                        plain: machine.plain * 1e-3,
+                    };
+                    gate.prices.record(3, machine.rounds[2] * 1e-3, true);
+                    let sums = turns(&texts, &machine, &mut gate);
+                    let five = rate(sums);
+                    eprintln!(
+                        "{name}, {kind}, from {start} row: {five:.0} tok/s, {:.1} drafts a round, {:+.1} % against three",
+                        sums[1].2 / sums[1].3,
+                        100.0 * five / three - 100.0
+                    );
+                    assert!(
+                        five >= three * least,
+                        "{name} {kind} {start} {five} {three}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A server's first request, alone, on the gate's whole road: a price for every depth, the acceptance hold and its paid
+    /// probes ([`crate::lone_gate::LoneGate`]). Its verify round `held_up.0` takes `held_up.1` seconds more. Answers the
+    /// request's seconds without those, and how many tokens behind that round it was last held plain at an acceptance at
+    /// which a price a tenth over the true one still drafts.
+    fn first_request(text: &str, machine: &Machine, held_up: (usize, f64)) -> (f64, u64) {
+        use crate::lone_gate::{LoneGate, LoneRoundSample};
+        let held: Vec<usize> = text
+            .chars()
+            .map(|own| own.to_digit(16).expect("a digit") as usize)
+            .collect();
+        let plain = machine.plain * 1e-3;
+        let dear = machine.rounds.map(|own| own * 1.1 / machine.plain);
+        let (mut prices, mut lone) = (DepthPrices::new(machine.rounds), LoneGate::default());
+        lone.set_late_probes(true);
+        lone.set_paid_probes(true);
+        let (mut at, mut counts, mut opening) = (0_u64, None::<(f64, f64)>, 1.0);
+        let (mut dice, mut measured_to) = (11_u64, 0);
+        let (mut dispatched, mut verified, mut warm) = (0_u64, 0, false);
+        let (mut total, mut since, mut last_held) = (0.0, None::<u64>, 0);
+        while let Some(&foretold) = held.get(at as usize) {
+            let known = prices.over(plain);
+            let limit = if known.is_some() {
+                PRICED_DRAFTS
+            } else {
+                SPECULATION_OPENING_DRAFT
+            };
+            let rounds = known.unwrap_or(machine.rounds.map(|own| own / machine.plain));
+            let known = super::lone_acceptance(counts, opening);
+            let own = lone_draft_length(limit, known, &rounds, 0);
+            if let Some(since) = since
+                && own == 0
+                && lone_draft_length(limit, known, &dear, 0) > 0
+            {
+                last_held = at - since;
+            }
+            lone.open_run(dispatched);
+            let own_plain = lone.probe_holds((1, 0)) || own == 0;
+            let due = lone.acceptance_probe(at, own_plain, false);
+            let drafts = match (own_plain, due) {
+                (false, _) => own,
+                (true, false) => 0,
+                (true, true) => super::break_even_length(limit, |rate| {
+                    super::best_lone_length(limit, rate, &rounds, 0)
+                }),
+            };
+            dispatched += 1;
+            let mut sample = LoneRoundSample {
+                dispatch: dispatched,
+                verify: drafts > 0,
+                warm,
+                committed: 1,
+                seconds: plain,
+                chained: drafts == 0,
+                fed: false,
+                length: at,
+            };
+            if drafts == 0 {
+                prices.interrupt();
+                lone.note(sample);
+                (total, at, warm) = (total + plain, at + 1, false);
+                continue;
+            }
+            lone.proposed(at);
+            verified += 1;
+            dice = dice
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let spread = 1.0 + 0.06 * ((dice >> 33) as f64 / f64::from(1_u32 << 31) - 0.5);
+            let clock = 1.0 + 0.04 * (at as f64 / 20.0).sin();
+            let seconds = machine.rounds[drafts - 1] * 1e-3 * spread * clock;
+            let kept = foretold.min(drafts);
+            let stays = super::acceptance_kept(at - measured_to);
+            total += seconds;
+            at += kept as u64 + 1;
+            measured_to = at;
+            sample.seconds = seconds;
+            sample.committed = kept as u64 + 1;
+            if verified == held_up.0 {
+                sample.seconds += held_up.1;
+                since = Some(at);
+            }
+            prices.record(drafts, sample.seconds, warm);
+            lone.judge_in_hand(sample);
+            let (good, bad) = counts.unwrap_or((0.0, 0.0));
+            let missed = f64::from(u8::from(kept < drafts));
+            counts = Some((good * stays + kept as f64, bad * stays + missed));
+            opening *= stays;
+            warm = true;
+        }
+        (total, last_held)
+    }
+
+    /// **A round held up at a server's start does not hold a lone request plain**: any one of the first ten verify rounds of
+    /// a server's first request, held up by 25 to 100 ms, over the 31 recorded texts and four machines. The price is back
+    /// within 16 tokens of the round, and the requests take what they take without it within 1 %.
+    ///
+    /// **Mutations caught.** A cold round that says nothing: the first sample stands, requests stay plain to their end and
+    /// those behind them too. A cold round taken into the mean: requests take up to 3 % longer. A first sample without the
+    /// row's bound: the openings lose their first drafts.
+    #[test]
+    fn a_held_up_round_does_not_hold_a_lone_request_plain() {
+        for (name, machine) in MACHINES {
+            let texts = || {
+                WALKS
+                    .iter()
+                    .chain(&LATER_WALKS)
+                    .flat_map(|(_, texts)| texts.iter().copied())
+            };
+            let whole: f64 = texts()
+                .map(|text| first_request(text, &machine, (0, 0.0)).0)
+                .sum();
+            for up in [0.025, 0.04, 0.06, 0.1] {
+                let (mut seconds, mut latest, mut late) = (0.0, 0, 0);
+                for round in 1..=10 {
+                    for text in texts() {
+                        let (own, last_held) = first_request(text, &machine, (round, up));
+                        seconds += own / 10.0;
+                        latest = latest.max(last_held);
+                        late += usize::from(last_held > 16);
+                    }
+                }
+                eprintln!(
+                    "{name}, held up by {:.0} ms: {:+.2} %, held at most {latest} tokens behind it, {late} of 310 past 16",
+                    up * 1e3,
+                    100.0 * seconds / whole - 100.0
+                );
+                assert!(late == 0, "{name} {up} {latest} {late}");
+                assert!(seconds <= whole * 1.01, "{name} {up} {seconds} {whole}");
+            }
+        }
+    }
+
+    /// A text whose every draft token is kept by chance at `rate`: 512 positions.
+    fn text_by_chance(rate: f64, dice: &mut u64) -> String {
+        let mut roll = || {
+            *dice = dice
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (*dice >> 33) as f64 / f64::from(1_u32 << 31)
+        };
+        (0..512)
+            .map(|_| {
+                let held = (0..15).take_while(|_| roll() < rate).count();
+                char::from_digit(held as u32, 16).expect("fifteen at the most")
+            })
+            .collect()
+    }
+
+    /// **A lone request steps plain only where drafting looks clearly worse**: over the recorded prose and reasoning, and over
+    /// texts whose drafts are kept by chance, against the same request that never stops drafting; and a text that keeps no
+    /// draft, or one in four, against plain steps. Four machines, the gate's whole road ([`first_request`]).
+    ///
+    /// **Mutations caught.** No [`super::HOLD_MARGIN`]: texts that keep half of their drafts are held by chance, up to 5.7 %
+    /// behind. No [`super::LONE_OPENING_RECORD`]: 2.7 %. Neither: 6.2 %, and recorded prose 3.8 %.
+    #[test]
+    fn a_lone_request_steps_plain_only_where_drafting_looks_clearly_worse() {
+        let mut dice = 5;
+        let mut by_chance =
+            |rate| -> Vec<String> { (0..40).map(|_| text_by_chance(rate, &mut dice)).collect() };
+        let chance = [0.0, 0.25, 0.42, 0.5].map(&mut by_chance);
+        let recorded = |kind: &str| -> Vec<String> {
+            WALKS
+                .iter()
+                .chain(&LATER_WALKS)
+                .filter(|(own, _)| *own == kind)
+                .flat_map(|(_, texts)| texts.iter().map(|text| (*text).to_owned()))
+                .collect()
+        };
+        let [none, quarter, some, half] = chance;
+        for (name, machine) in MACHINES {
+            for (kind, texts) in [
+                ("prose", &recorded("prose")),
+                ("reasoning", &recorded("reasoning")),
+                ("42 % kept", &some),
+                ("50 % kept", &half),
+                ("25 % kept", &quarter),
+                ("none kept", &none),
+            ] {
+                let (mut own, mut plain, mut never) = (0.0, 0.0, f64::INFINITY);
+                for text in texts {
+                    own += first_request(text, &machine, (0, 0.0)).0;
+                    plain += text.len() as f64 * machine.plain * 1e-3;
+                }
+                for depth in 1..=3 {
+                    never = never.min(
+                        texts
+                            .iter()
+                            .map(|text| replay(text, &machine, &mut 7, &mut OneDepth(depth)).1)
+                            .sum(),
+                    );
+                }
+                let best = plain.min(never);
+                eprintln!(
+                    "{name}, {kind}: {:+.1} % against the better of plain steps ({:+.1}) and one depth ({:+.1})",
+                    100.0 * own / best - 100.0,
+                    100.0 * plain / best - 100.0,
+                    100.0 * never / best - 100.0
+                );
+                assert!(own <= best * 1.025, "{name} {kind} {own} {best}");
             }
         }
     }
@@ -36727,6 +37338,38 @@ mod adaptive_draft_tests {
                 "54654795432987654349876576543221059656543a9876546543958b576365435432",
                 "032437657328425732987434341321465836843543543a9676523a48215434737654359676843a4876523557657b87656543a9376576546543a98763434432",
                 "439697887652765434876568765787454545437a9476654d4b765466836dcba76545434876543765462434a91667a5877654a9ba9586663459769c66945451343214437654873543914379576553215102",
+            ],
+        ),
+    ];
+
+    /// The same of later texts, up to 400 positions each (`evidence/TF-P02-142/nano-head-depth-20261225.md`).
+    const LATER_WALKS: [(&str, &[&str]); 3] = [
+        (
+            "reasoning",
+            &[
+                "545430100102110433321010332212523210132003210021100100322100105423110232100062436546543432121432121213210211432100010123432310214332220212043776342213210212032221233436521232121216513423211014321435530432102322123213221022103210021003321021111010174633102102432103321000100100221010000103134321043210232321004321001543021001122021074333510211101031011610021076043210034232133100443431121032102210321",
+                "250211002113211022143110432120003210432132102326632654222213214324632121654321334101300006324616443214321011042220043323210421233276543433365432110215332000210000010001011103543211101032166443210321232101010210210111062431001000765434321021001000221000107644332543353342425332324632730437987654545332100113256623343630332102302103210010031001054321543034301030111325662334333652320032102102102103111",
+                "543232854653242432216543765443211543432101003102102100210010000210001021002102100100210102100100100010102143011003210132100100100210100132101010000030100002100010111021001021000321000021000143210000021000320101010000000100000011000110210001004322101012200110021100131100101010100122102100210051331000110100100030100002101010021103010214010010021021321000102100000001101010002010321010010101021001210",
+                "543d10ba987a987654326545444143430112432111021043210321010432102101001000001001010101010100001101210101323210010110321001010100012120001101011000011032101000001303210000121101001000010100100021312104243211210322002155432000321011103212101115431010010210101321032100002100012000000101000300010110121010101321010211001102200003210000000210001032100110421001213210001411010054321003321211101210100101321",
+                "454001043221033120364421043213010000522203215432532110021102032434321212101045232101103210104487431001221102541432105102210214321321433212132137610321000210210210100210632105412321104433221332132181057875543210130110210012101321438765432100010022432414321210004321212432123210733200043222102102110011065431143432101004321001021032144432132130132144321043212103210101032521230341012134321544311232201",
+            ],
+        ),
+        (
+            "prose",
+            &[
+                "3222435454321016545432132104640326543242103454432321065432324315437544224335276542356565432125432541234243423221125435543226543294265432436546533234365434132021312165412132103012232103212100134121432132140332120533320254326543254324435376543224432143265432163422165432132134523243282656346214110321",
+                "6543200331032211210222101100421010000013210100023011024010011001043220301000210100105532100210210102102121014321000101100011013232102100110321210110321021101011000001121000210432321002101010132103321032121010210210100100110014321000021000100211043210301011010110332101014021010133200021012100210010002100100010000100101",
+                "100110101213210301013011011110421010543410100022102122100210121011000321021011100102110102104323211002324210000000010210121021001212100032100012210103213211001010021002101001002102102101000100201000322002100000100341010043210132101121320212132002121030111121021021000210243210013210104321210210010021021",
+                "1555232232104323211002243210100021003032100000101001121232110200134101121110210043210210100102105432001001010003110001210102100000110432153261442201054321010100111001001011102101010200020101000210214121004221243210200323110233210000210211011210100005100035432143210322023243221",
+                "0122120210001021000000010110210010100010110110100110211030231132430101101210110433220001000121102100100121100112101102101001010321102100010021010000121112001011000100103100001021021210110210031100100221001200000110230000343210432110000101010000010000000101000110010011101100002000000002010000000110100100002200102101101",
+            ],
+        ),
+        (
+            "code",
+            &[
+                "323254301232143210010702425244432105a725654328545321076765735665459378557876583787654432101432198795432654326543650433201044432387898776836646343212210210765543210321054487654343252100120105642243322165434374343210219586543543216ba9876566554324657655641001021143210265332354765432151651459876543432154333311745433654321",
+                "43215132769836543658765a9876653432105656543210396765644210432328737c0aa87654422193543237653321004321068734432100887654765435432104432187765432132145454323433354656523254324325212332151546550412124329b868405408166748654432432543454323237654676543221",
+                "221030210317654321020200032543243232322a767654368654541543432105321055321a967660358a98787654387656578876563232434321844223432146523236548766454314543896565438c6ad7154b8788654547414ba98a96765443876445433221021683311556a98965465543435543570243636213566855436432a56765456554476536565432876508662437754876653232254347654321",
             ],
         ),
     ];

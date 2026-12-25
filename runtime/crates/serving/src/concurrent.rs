@@ -400,7 +400,7 @@ pub use tenta_schedule::DELTA_GROUP_TOKENS;
 const _: () = assert!(tenta_schedule::planner::DECODE_RUN_ROWS == tenta_pool_runtime::RING_CHAIN);
 pub use tenta_schedule::planner::{
     BackendRules, CHUNK_RUN_MOST_TOKENS, CUT_PROMPT_PAST, CUT_SHARE_PERCENT, DRAFTER_VERIFY_TABLE,
-    DraftBreakEven, MixedRounds, PackedCut, Piece, TailBalance,
+    DraftBreakEven, MixedRounds, PRICED_DRAFTS, PackedCut, Piece, TailBalance,
 };
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).

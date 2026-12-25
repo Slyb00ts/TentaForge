@@ -3054,6 +3054,7 @@ pub(crate) fn compose_pass_rules(
         verify_run_rows: verify_run_rows(backend, facts.shape),
         draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
         draft_verify_share: draft_verify_share(backend, &facts),
+        draft_rounds: draft_rounds(backend, &facts),
         late_probes: late_probes(backend, facts.shape),
         drafts_by_lookup: drafts_by_lookup(backend, facts.shape.gdp[0] != 0),
         tail_balance: tail_balance(backend, &facts, compute_capability),
@@ -3072,6 +3073,20 @@ fn draft_verify_share(backend: Backend, facts: &PassFacts<'_>) -> f64 {
     } else {
         0.0
     }
+}
+
+/// **What a lone client's round takes with one to five drafts of NemoChonk Nano's prediction head**, in ms, by target
+/// ([`tenta_serving::concurrent::BackendRules::draft_rounds`]): the verify of the drafts and the last token, a pass of the
+/// head for each draft and the host's part. A target has a row once longer drafts were served on it and gained: two R9700s,
+/// MXFP4, the medians of their served rounds (`evidence/TF-P02-142/nano-head-depth-20261225.md`). Everywhere else a request
+/// drafts at most three tokens at one mean price.
+fn draft_rounds(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+) -> Option<[f64; tenta_serving::concurrent::PRICED_DRAFTS]> {
+    let nano_head = facts.drafter_table == DrafterTable::PassAToken && facts.shape.gdp[0] != 0;
+    (backend == Backend::Amd && nano_head && facts.cards == 2)
+        .then_some([9.9, 10.9, 12.1, 13.3, 14.5])
 }
 
 /// **Whether a model without an attached drafter drafts by prompt lookup on `backend`**
@@ -11109,6 +11124,7 @@ mod pass_rules_tests {
                 verify_run_rows: None,
                 draft_pass_a_token: false,
                 draft_verify_share: 0.0,
+                draft_rounds: None,
                 late_probes: false,
                 drafts_by_lookup: true,
                 tail_balance: None,
@@ -11448,6 +11464,43 @@ mod pass_rules_tests {
             (&shape, DrafterTable::PassAToken, 2),
         ] {
             assert_eq!(row(shape, table, cards), (None, 0.0));
+        }
+    }
+
+    /// **A lone round of NemoChonk Nano's head has a price for each number of drafts on two R9700s alone** ([`draft_rounds`]),
+    /// and the row rises, so a longer draft never looks free.
+    ///
+    /// **Mutation caught:** the row stated with no drafter, on one card, on a target whose longer drafts were not served, or
+    /// beside another model whose drafter runs a pass a token.
+    #[test]
+    fn nanos_head_has_a_price_for_every_depth_where_it_was_served() {
+        let shape = qwen38_27b();
+        let mut nano = shape;
+        nano.gdp = [1; 4];
+        let row = |backend, shape, table, cards| {
+            let facts = PassFacts {
+                cards,
+                ..hybrid(shape, table)
+            };
+            draft_rounds(backend, &facts)
+        };
+        let table = DrafterTable::PassAToken;
+        let own = row(Backend::Amd, &nano, table, 2).expect("a pair has a row");
+        assert!(own[0] > 0.0 && own.is_sorted(), "{own:?}");
+        for (backend, shape, table, cards) in [
+            (Backend::Amd, &nano, DrafterTable::None, 2),
+            (Backend::Amd, &nano, table, 1),
+            (Backend::Amd, &shape, table, 2),
+            (Backend::Cpu, &nano, table, 2),
+        ] {
+            assert_eq!(row(backend, shape, table, cards), None);
+        }
+        for cards in [1, 2] {
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            assert_eq!(row(Backend::Nvidia, &nano, table, cards), None);
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            assert_eq!(row(Backend::AppleGpu, &nano, table, cards), None);
+            assert_eq!(row(Backend::Cpu, &nano, table, cards), None);
         }
     }
 

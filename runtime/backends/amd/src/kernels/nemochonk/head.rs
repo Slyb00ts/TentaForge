@@ -48,7 +48,7 @@ const WIDTH: CodeWidth = CodeWidth::Int16;
 pub(super) const MOST_READ: usize = 256;
 pub(super) const MOST_ANSWERED: usize = MOST_STEP_ROWS;
 /// The most passes of one draft.
-pub(super) const TURNS: usize = 3;
+pub(super) const TURNS: usize = 5;
 /// Words the head reads: an embedding, and the row before it.
 const JOINED_WORDS: usize = 2 * STREAM_WORDS;
 /// Words of a key or of a value, and the bytes of one in a ring.

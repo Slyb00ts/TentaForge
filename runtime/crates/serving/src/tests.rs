@@ -3096,6 +3096,9 @@ struct ScriptedSteps {
     pass_a_token: bool,
     /// The verify passes behind which [`crate::execute::ModelStepExecutor::price_round_due`] answers yes, until the next one.
     price_due_behind: Option<usize>,
+    /// The rows a verify of a seat holds, and what a lone round takes with each number of drafts.
+    run_rows: Option<usize>,
+    lone_rounds: Option<[f64; 5]>,
     /// **Row buffers the serving core handed back**, kept for the next row to be written into.
     ///
     /// One per declared seat at most, which is the bound `PreparedRows` keeps on the real path:
@@ -3590,6 +3593,8 @@ impl ScriptedSteps {
             rewinds: true,
             pass_a_token: false,
             price_due_behind: None,
+            run_rows: None,
+            lone_rounds: None,
             verifies: false,
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
@@ -4165,6 +4170,12 @@ impl ScriptedSteps {
     }
 
     /// Asks for one round of another length, behind `passes` verify passes.
+    /// A verify of a seat holds `rows` rows, and a lone round has a price for each number of drafts where `rounds` says it.
+    fn pricing_depths(mut self, rows: usize, rounds: Option<[f64; 5]>) -> Self {
+        (self.run_rows, self.lone_rounds) = (Some(rows), rounds);
+        self
+    }
+
     fn asking_for_a_price(mut self, passes: usize) -> Self {
         self.price_due_behind = Some(passes);
         self
@@ -4961,6 +4972,14 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn price_round_due(&self) -> bool {
         self.price_due_behind == Some(self.verify_passes.len())
+    }
+
+    fn verify_run_rows(&self) -> Option<usize> {
+        self.run_rows
+    }
+
+    fn lone_round_costs(&self) -> Option<[f64; 5]> {
+        self.lone_rounds.filter(|_| self.verify_passes.len() > 1)
     }
 
     fn draft_break_even(&self) -> Option<crate::concurrent::DraftBreakEven> {
