@@ -473,6 +473,154 @@ fn a_read_ahead_nobody_takes_is_stopped_unwaited() {
     }
 }
 
+/// **A prompt's chunk whose rows lie on a disk waits for them beside the steps**: it is told they are not here yet, the
+/// decoders' steps between two of its questions read their own rows by their own reader, never waiting for the prompt's and
+/// never stopping it, and once they are here its stage takes them and reads nothing. From the file cache nothing is asked
+/// ahead.
+///
+/// **Mutation.** The step stops the read ahead: the next question starts another, which reads a first piece again. One
+/// reader for both: the step waits for the prompt's piece, which is let go only behind it (the test hangs).
+#[test]
+fn a_prompts_chunk_waits_for_its_rows_beside_the_steps() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// A reader that says whether it reads a disk.
+    struct Told<T>(T, std::sync::Arc<AtomicBool>);
+    impl<T: TableRows> TableRows for Told<T> {
+        fn read_rows(
+            &mut self,
+            rows: &[u64],
+            bytes: usize,
+            into: &mut [u8],
+        ) -> std::io::Result<()> {
+            self.0.read_rows(rows, bytes, into)
+        }
+        fn reads_a_disk(&self) -> bool {
+            self.1.load(Ordering::SeqCst)
+        }
+    }
+    let keys: Vec<SideRowKey> = [1_u32, 7, 2, 9, 3, 3, 6, 5]
+        .iter()
+        .zip(0_u64..)
+        .map(|(token, position)| key(2, *token, position))
+        .collect();
+    let chunk = &keys[3..];
+    let (directory, table) = table_file("awaited");
+    let (steps_directory, steps_table) = table_file("awaited-steps");
+    let (plain_directory, plain_table) = table_file("awaited-plain");
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let pieces = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let disk = std::sync::Arc::new(AtomicBool::new(true));
+    let told = std::sync::Arc::clone(&disk);
+    let prompts = Gated {
+        table,
+        entered: entered_tx,
+        go: go_rx,
+        pieces: std::sync::Arc::clone(&pieces),
+    };
+    let steps = Told(steps_table, std::sync::Arc::new(AtomicBool::new(false)));
+    let mut side = NgramSideRows::new(gather(), Box::new(steps))
+        .reading_prompts_from(Box::new(Told(prompts, told)));
+    let mut plain = NgramSideRows::new(gather(), Box::new(plain_table));
+    // two rows a key and a piece: a step's two rows are its own reader's, the chunk's ten the prompts'
+    (side.piece_rows, side.step_rows) = (2, 4);
+    let at_once = std::time::Duration::ZERO;
+    for side in [&mut side, &mut plain] {
+        let first = side.stage(&keys[..3]).expect("the first chunk");
+        side.commit(first.histories);
+    }
+    assert!(
+        !side.lands_within(chunk, at_once),
+        "its rows are on the disk"
+    );
+    entered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("they are being read");
+    for position in 0..3 {
+        let step = [key(3, 4, position)];
+        let read = side.stage(&step).expect("a step beside it");
+        let same = plain.stage(&step).expect("plain");
+        assert_eq!(read.rows.bytes(), same.rows.bytes());
+        side.commit(read.histories);
+        plain.commit(same.histories);
+        assert!(!side.lands_within(chunk, at_once), "still not here");
+    }
+    assert_eq!(pieces.load(Ordering::SeqCst), 1, "the same read goes on");
+    go.send(()).expect("go");
+    assert!(side.lands_within(chunk, std::time::Duration::from_secs(10)));
+    assert_eq!(pieces.load(Ordering::SeqCst), 5, "read whole, once");
+    let read = side.stage(chunk).expect("the chunk");
+    assert_eq!(
+        read.rows.bytes(),
+        plain.stage(chunk).expect("plain").rows.bytes()
+    );
+    assert_eq!(pieces.load(Ordering::SeqCst), 5, "its stage took them");
+    side.commit(read.histories);
+    disk.store(false, Ordering::SeqCst);
+    assert!(side.lands_within(&[key(2, 8, 8)], at_once) && side.ahead.is_none());
+    for made in [directory, steps_directory, plain_directory] {
+        std::fs::remove_dir_all(made).expect("clean");
+    }
+}
+
+/// **A prompt is asked about before it is seated**: its table's warm-up is given its different rows in the table's order, a
+/// repeated text's once. One no longer than a step's pass is not asked about, nor any once
+/// nothing brings the table in.
+///
+/// **Mutation.** The rows given with their repeats: the second prompt is said to read forty. The step's length not
+/// asked: the short one is asked about.
+#[test]
+fn a_prompt_is_asked_about_with_its_different_rows() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    type Asked = Arc<Mutex<Vec<(Vec<u64>, usize)>>>;
+    /// Sooner than any prompt of more rows than the last figure.
+    struct Brings(Arc<AtomicBool>, Asked, usize);
+    impl BringsTable for Brings {
+        fn under_way(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn sooner_than(&self, rows: &[u64], row_bytes: usize) -> bool {
+            { self.1.lock().expect("the record") }.push((rows.to_vec(), row_bytes));
+            rows.len() > self.2
+        }
+    }
+    let (directory, table) = table_file("asked");
+    let mut side = NgramSideRows::new(gather(), Box::new(table));
+    side.step_rows = 6;
+    let words = |count: u32| -> Vec<u32> { (1..=count).collect() };
+    assert!(!side.table_comes_first(&words(8)) && !side.table_coming());
+    let different = |tokens: &[u32]| -> Vec<u64> {
+        let (gather, mut before, mut rows) = (gather(), NgramSeat::default(), Vec::new());
+        for token in tokens {
+            gather.rows_of(*token, &mut before, &mut rows);
+        }
+        { rows.into_iter() }
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let (long, repeated) = (words(20), vec![3; 20]);
+    let rows = [different(&long), different(&repeated)];
+    let few = rows[1].len();
+    assert!(rows[0].len() > few, "{rows:?}");
+    let (under_way, asked) = (Arc::new(AtomicBool::new(true)), Asked::default());
+    let warm_up = Brings(Arc::clone(&under_way), Arc::clone(&asked), few);
+    side.keep_beside(Box::new(warm_up));
+    assert!(side.table_coming());
+    assert!(side.table_comes_first(&long));
+    assert!(!side.table_comes_first(&repeated));
+    assert!(!side.table_comes_first(&words(3)), "a step's length");
+    let row_bytes = RowEncoding::Iq4Nl.row_bytes(WIDTH).expect("row bytes");
+    let seen = std::mem::take(&mut *asked.lock().expect("the record"));
+    let expected = rows.map(|rows| (rows, row_bytes));
+    assert_eq!(seen, expected);
+    under_way.store(false, Ordering::SeqCst);
+    assert!(!side.table_comes_first(&long) && !side.table_coming());
+    assert!(asked.lock().expect("the record").is_empty());
+    std::fs::remove_dir_all(directory).expect("clean");
+}
+
 /// **A table whose read ahead panics on its first read**, every later read answered.
 struct PanicsAhead {
     table: TableFile,

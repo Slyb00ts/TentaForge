@@ -3060,6 +3060,9 @@ struct ScriptedSteps {
     /// **The positions the card and the host store hold together, on a pool whose one staged seat reaches a disk
     /// tier below them** (`staged_gap`): a promise past them is staged. `None` for a pool with no tier.
     stages_past: Option<usize>,
+    /// **The most tokens a prompt writes while the model's side table is on its way into memory**, a longer one waiting
+    /// for it (`side_table_comes_first`). `None` where no table is.
+    table_coming_past: Option<usize>,
     /// Every `open_request`, as the seat and whether it may draft.
     opened: Vec<(u32, bool)>,
     /// **Where the drafter's drafts stop paying** ([`Self::breaking_even`]), `None` by default.
@@ -3655,6 +3658,7 @@ impl ScriptedSteps {
             drafted_mid_round: 0,
             shares: false,
             stages_past: None,
+            table_coming_past: None,
             opened: Vec::new(),
             break_even: None,
             drafting_told: Vec::new(),
@@ -4749,6 +4753,15 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn take_records_short(&mut self) -> bool {
         std::mem::take(&mut self.records_short)
+    }
+
+    fn side_table_coming(&self) -> bool {
+        self.table_coming_past.is_some()
+    }
+
+    fn side_table_comes_first(&self, tokens: &[u32]) -> bool {
+        self.table_coming_past
+            .is_some_and(|most| tokens.len() > most)
     }
 
     fn kv_pool_figures(&self) -> Option<(u64, u64)> {
@@ -19511,6 +19524,7 @@ mod prompt_chunk_runs;
 mod qwen4_chat;
 mod reasoning;
 mod round_host_cost;
+mod side_table_waits;
 mod speculation_gate;
 mod speculation_lanes;
 mod speculation_policy;

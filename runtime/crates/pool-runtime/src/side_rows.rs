@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use tenta_device::plugin::repr::{SideRowKey, StepSideRows};
 use tenta_ngram::{NgramGather, NgramSeat, TableRows};
@@ -163,9 +164,46 @@ impl StagedRun {
 /// rate), some tens of milliseconds where the rows come from a disk.
 const AHEAD_PIECE_ROWS: usize = 2_048;
 
+/// **The most table rows a pass of decoders reads** (128 rows of the 16 heads of Qwen4-35B-A3B): a longer one is a
+/// prompt's ([`NgramSideRows::reading_prompts_from`]).
+const STEP_ROWS: usize = 2_048;
+
+/// **What brings a table from its disk into memory beside the reads of its rows** ([`NgramSideRows::keep_beside`]): the
+/// serving host's table warm-up (`tenta_serving::side_rows::WarmUp`).
+pub trait BringsTable: Send + Sync {
+    /// Whether it is under way and brings in the whole table.
+    fn under_way(&self) -> bool;
+
+    /// Whether it brings `rows` in, different ones of `row_bytes` each in the table's order, sooner than the disk would
+    /// one by one; never where they are in memory.
+    fn sooner_than(&self, rows: &[u64], row_bytes: usize) -> bool;
+}
+
 /// **The stages [`NgramSideRows::stage`] keeps the rows of**: a cut prompt pass's and the decode round's between two of
 /// its segments.
 const RECENT_STAGES: usize = 2;
+
+/// **Reads rows `indices` of `table` into `into`, `piece` rows under one hold**: between two pieces it lets the table go,
+/// and ends where it was `stopped`.
+fn read_pieces(
+    table: &Mutex<Box<dyn TableRows>>,
+    indices: &[u64],
+    into: &mut [u8],
+    (row_bytes, piece): (usize, usize),
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    let piece = piece.max(1);
+    for (rows, into) in indices
+        .chunks(piece)
+        .zip(into.chunks_mut(piece * row_bytes))
+    {
+        if stopped.load(Ordering::Relaxed) {
+            return Err(io::Error::other("a read ahead nobody takes"));
+        }
+        hold(table).read_rows(rows, row_bytes, into)?;
+    }
+    Ok(())
+}
 
 /// **The table, its lock taken back from a reader that panicked holding it**: a read writes nothing of the reader that
 /// a later read depends on, so the next read goes on (the panic is named where its thread is joined,
@@ -180,6 +218,9 @@ struct ReadAhead {
     keys: Vec<SideRowKey>,
     indices: Vec<u64>,
     stop: Arc<AtomicBool>,
+    /// Whether a prompt's chunk waits for it ([`NgramSideRows::lands_within`]): the steps between two of its offers read
+    /// other rows and leave it.
+    awaited: bool,
     reading: std::thread::JoinHandle<io::Result<Vec<u8>>>,
 }
 
@@ -209,12 +250,16 @@ impl ReadAhead {
 pub struct NgramSideRows {
     /// **What lives exactly as long as these side rows** ([`Self::keep_beside`]): the serving host's table warm-up, whose
     /// thread is stopped and joined when it drops. First, so it drops before anything else of the side rows.
-    beside: Option<Box<dyn std::any::Any + Send + Sync>>,
+    beside: Option<Box<dyn BringsTable>>,
     gather: NgramGather,
     table: Arc<Mutex<Box<dyn TableRows>>>,
+    /// The same table as the passes of more than [`STEP_ROWS`] rows read it, where they have a reader of their own.
+    prompts: Option<Arc<Mutex<Box<dyn TableRows>>>>,
     ahead: Option<ReadAhead>,
     /// The rows a read ahead reads under one hold of the table ([`AHEAD_PIECE_ROWS`]).
     piece_rows: usize,
+    /// The most rows of a pass that is no prompt's ([`STEP_ROWS`]).
+    step_rows: usize,
     /// Whether a read ahead's thread was found panicked, named on stderr once.
     panic_named: bool,
     /// **The last [`RECENT_STAGES`] stages' rows** ([`Self::stage`]), the latest last: a stage of exactly the keys and
@@ -254,8 +299,10 @@ impl NgramSideRows {
             beside: None,
             gather,
             table: Arc::new(Mutex::new(table)),
+            prompts: None,
             ahead: None,
             piece_rows: AHEAD_PIECE_ROWS,
+            step_rows: STEP_ROWS,
             panic_named: false,
             recent: std::collections::VecDeque::with_capacity(RECENT_STAGES),
             seats: BTreeMap::new(),
@@ -264,11 +311,91 @@ impl NgramSideRows {
         }
     }
 
-    /// **Keeps `held` as long as these side rows live**, dropped with them (before their table): the serving host's
-    /// table warm-up (`tenta_serving::side_rows::WarmUp`), so a model retired or refused at its bind stops its warm-up
-    /// and joins its thread with the records that own it. A second call drops the first.
-    pub fn keep_beside(&mut self, held: Box<dyn std::any::Any + Send + Sync>) {
-        self.beside = Some(held);
+    /// **Reads the long passes, a prompt's, from `table`**, the same rows by a reader of its own, which no decoder's step
+    /// waits for.
+    #[must_use]
+    pub fn reading_prompts_from(mut self, table: Box<dyn TableRows>) -> Self {
+        self.prompts = Some(Arc::new(Mutex::new(table)));
+        self
+    }
+
+    /// Whether the whole table is on its way into memory ([`Self::keep_beside`]).
+    #[must_use]
+    pub fn table_coming(&self) -> bool {
+        { self.beside.as_ref() }.is_some_and(|warm_up| warm_up.under_way())
+    }
+
+    /// **Whether a prompt with `tokens` to write is written sooner by waiting for the whole table** than by reading its
+    /// own rows from a disk: asked before it is seated, of its different rows, a repeated text's counted once. Never for a
+    /// prompt no longer than a step's pass. (The first two tokens behind a cached beginning are hashed as a text's first:
+    /// a few rows of thousands.)
+    #[must_use]
+    pub fn table_comes_first(&self, tokens: &[u32]) -> bool {
+        let Some(warm_up) = self.beside.as_ref().filter(|warm_up| warm_up.under_way()) else {
+            return false;
+        };
+        let heads = self.gather.hash().heads();
+        if tokens.len().saturating_mul(heads) <= self.step_rows {
+            return false;
+        }
+        let mut before = NgramSeat::default();
+        let mut rows = Vec::with_capacity(tokens.len() * heads);
+        for token in tokens {
+            self.gather.rows_of(*token, &mut before, &mut rows);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        warm_up.sooner_than(&rows, self.gather.row_bytes())
+    }
+
+    /// The reader of a pass of `rows` table rows.
+    fn reader_of(&self, rows: usize) -> &Arc<Mutex<Box<dyn TableRows>>> {
+        let prompts = self.prompts.as_ref().filter(|_| rows > self.step_rows);
+        prompts.unwrap_or(&self.table)
+    }
+
+    /// Whether the last pass of either reader read a disk; one that reads now may.
+    fn reads_a_disk(&self) -> bool {
+        { std::iter::once(&self.table).chain(&self.prompts) }.any(|table| match table.try_lock() {
+            Ok(table) => table.reads_a_disk(),
+            Err(_) => true,
+        })
+    }
+
+    /// **Whether the rows of `keys` are here within `most`**, so that their stage waits for no disk; at once where the last
+    /// passes came from the file cache. A read ahead that brings them in goes on where they are not, through the steps
+    /// staged meanwhile, and the next question finds it. Keys the records refuse are here: their stage says why.
+    pub fn lands_within(&mut self, keys: &[SideRowKey], most: Duration) -> bool {
+        if keys.is_empty()
+            || !self.reads_a_disk()
+            || self.recent.iter().any(|seen| seen.keys == keys)
+        {
+            return true;
+        }
+        let brings = |ahead: &ReadAhead| ahead.keys.windows(keys.len()).any(|run| run == keys);
+        if !self.ahead.as_ref().is_some_and(brings) {
+            self.read_ahead(keys, &NO_HISTORIES);
+        }
+        let Some(ahead) = self.ahead.as_mut() else {
+            return true;
+        };
+        ahead.awaited = true;
+        let until = Instant::now() + most;
+        while !ahead.reading.is_finished() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(1)));
+        }
+        true
+    }
+
+    /// **Keeps `warm_up` as long as these side rows live**, dropped with them (before their table): the serving host's
+    /// (`tenta_serving::side_rows::WarmUp`), so a model retired or refused at its bind stops its warm-up and joins its
+    /// thread with the records that own it. A second call drops the first.
+    pub fn keep_beside(&mut self, warm_up: Box<dyn BringsTable>) {
+        self.beside = Some(warm_up);
     }
 
     /// Side rows a step row carries: the hash's heads.
@@ -384,7 +511,7 @@ impl NgramSideRows {
     /// table rows are the planned ones is taken; every other planned row is read here, and the rest of the read ahead
     /// goes. A read ahead that read none of them is one nobody will take (its run refused, stopped, cancelled or
     /// preempted, another seat stepping): it is stopped unwaited, so the serving loop never waits out a read it does not
-    /// use.
+    /// use. One a prompt's chunk waits for ([`Self::lands_within`]) goes on.
     ///
     /// # Errors
     ///
@@ -392,6 +519,10 @@ impl NgramSideRows {
     pub fn read(&mut self, planned: PlannedRows) -> Result<StagedRows, SideRowRefusal> {
         let ahead = match self.ahead.take() {
             Some(ahead) if ahead.overlaps(&planned.keys) => Some(ahead),
+            Some(awaited) if awaited.awaited => {
+                self.ahead = Some(awaited);
+                None
+            }
             Some(stale) => {
                 stale.stop();
                 None
@@ -444,8 +575,15 @@ impl NgramSideRows {
 
     /// Rows `indices` from the table, back to back into `into`.
     fn read_table(&self, indices: &[u64], into: &mut [u8]) -> Result<(), SideRowRefusal> {
-        hold(&self.table)
-            .read_rows(indices, self.gather.row_bytes(), into)
+        let table = self.reader_of(indices.len());
+        // the file cache gives a pass at once
+        let piece = if hold(table).reads_a_disk() {
+            self.piece_rows
+        } else {
+            indices.len()
+        };
+        let pass = (self.gather.row_bytes(), piece);
+        read_pieces(table, indices, into, pass, &AtomicBool::new(false))
             .map_err(SideRowRefusal::Read)
     }
 
@@ -518,25 +656,17 @@ impl NgramSideRows {
         let Ok((planned, _, _)) = self.plan_cut(keys, &[], after) else {
             return;
         };
-        let table = Arc::clone(&self.table);
+        let table = Arc::clone(self.reader_of(planned.indices.len()));
         let indices = planned.indices.clone();
         let row_bytes = self.gather.row_bytes();
-        let piece = self.piece_rows.max(1);
+        let pass = (row_bytes, self.piece_rows);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let reading = std::thread::Builder::new()
             .name("side-rows-ahead".to_owned())
             .spawn(move || -> io::Result<Vec<u8>> {
                 let mut bytes = vec![0_u8; indices.len() * row_bytes];
-                for (rows, into) in indices
-                    .chunks(piece)
-                    .zip(bytes.chunks_mut(piece * row_bytes))
-                {
-                    if stopped.load(Ordering::Relaxed) {
-                        return Err(io::Error::other("a read ahead nobody takes"));
-                    }
-                    hold(&table).read_rows(rows, row_bytes, into)?;
-                }
+                read_pieces(&table, &indices, &mut bytes, pass, &stopped)?;
                 Ok(bytes)
             });
         if let Ok(reading) = reading {
@@ -544,6 +674,7 @@ impl NgramSideRows {
                 keys: planned.keys,
                 indices: planned.indices,
                 stop,
+                awaited: false,
                 reading,
             });
         }

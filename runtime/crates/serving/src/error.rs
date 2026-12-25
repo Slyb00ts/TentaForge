@@ -191,6 +191,10 @@ pub enum ServingRefusal {
     /// prefetch does, and is seated again once the leader published (or went), attaching the
     /// prefix instead of prefilling it beside the leader. Not the caller's fault and not for long.
     PrefixLeaderPrefilling { positions: usize },
+    /// **The table this model's prompts read their side rows from is on its way from the disk into memory**, sooner than
+    /// the rows of the `positions` positions this prompt writes would come one by one: the request waits in its model's
+    /// queue, holding nobody behind it, and is seated once the table came. Not the caller's fault and not for long.
+    SideTableComing { positions: usize },
     /// **The room this request needs is on its way** (ABI 54, H1 of AMD's tier-move note of 2026-11-17): the exports
     /// of cached prefixes that free `coming_blocks` of the `wanted_blocks` it lacks are in flight to the tier below, the
     /// serve loop collecting them while other requests run. The request waits at the head of its model's queue, as one
@@ -770,6 +774,11 @@ impl fmt::Display for ServingRefusal {
                 "a request in flight is writing {positions} positions this prompt begins with; \
                  the request is seated once they are published"
             ),
+            Self::SideTableComing { positions } => write!(
+                formatter,
+                "the table the {positions} positions of this prompt read their side rows from is on its way \
+                 into memory; the request is seated once it came"
+            ),
             Self::KvPoolRoomHeldOutside {
                 wanted_blocks,
                 room_blocks,
@@ -1236,6 +1245,7 @@ impl ServingRefusal {
             | Self::KvPoolDrainBound { .. }
             | Self::PrefixPrefetching { .. }
             | Self::PrefixLeaderPrefilling { .. }
+            | Self::SideTableComing { .. }
             | Self::TierRoomComing { .. }
             // Both of these say "not together, not now" rather than "not ever": a backend that
             // declared one seat will take this request as soon as the seat is free, and two
@@ -1544,6 +1554,7 @@ impl ServingRefusal {
             | Self::Flow(StepCommitRefusal::ExecutorCutForRoom { .. })
             | Self::PrefixPrefetching { .. }
             | Self::PrefixLeaderPrefilling { .. }
+            | Self::SideTableComing { .. }
             | Self::TierRoomComing { .. } => Some(1),
             // One graph seat or one ordinary plugin BUSY clears when one run completes.
             Self::GraphSeatsBusy { .. } | Self::GraphBusy(_) | Self::GraphMemoryBusy(_) => Some(1),

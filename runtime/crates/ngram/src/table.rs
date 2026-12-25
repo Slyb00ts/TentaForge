@@ -18,6 +18,11 @@ pub trait TableRows: Send {
     ///
     /// A row past the table, an `into` of another length or a read that fails.
     fn read_rows(&mut self, indices: &[u64], row_bytes: usize, into: &mut [u8]) -> io::Result<()>;
+
+    /// Whether the rows of the next pass may have to come from a disk: a caller that has other work does it meanwhile.
+    fn reads_a_disk(&self) -> bool {
+        false
+    }
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -305,6 +310,10 @@ impl TableRows for TableFile {
         };
         self.from_a_disk = read_a_disk(took, pieces.len());
         Ok(())
+    }
+
+    fn reads_a_disk(&self) -> bool {
+        self.from_a_disk
     }
 }
 

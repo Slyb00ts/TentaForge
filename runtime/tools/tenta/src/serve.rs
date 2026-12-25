@@ -4330,6 +4330,28 @@ const fn after_seating(
     }
 }
 
+/// **What a request put off waits for**, holding nobody behind it: it is offered a seat again once that is over, so it costs
+/// no admission work a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutOff {
+    /// A leader's publication (TF-P02-120), put off at this epoch of its model
+    /// ([`tenta_serving::ExecutorFlowRuntime::prefix_leader_epoch`]): with nobody in flight there is no leader.
+    Leader(u64),
+    /// Its model's side table on its way into memory, whoever is in flight.
+    SideTable,
+}
+
+impl PutOff {
+    /// Whether it still waits, at its model's `epoch` now, with nobody of it in flight or somebody, its side table
+    /// `coming` or not.
+    const fn stands(self, epoch: u64, nobody_in_flight: bool, coming: bool) -> bool {
+        match self {
+            Self::Leader(at) => at == epoch && !nobody_in_flight,
+            Self::SideTable => coming,
+        }
+    }
+}
+
 /// **The runtime one driver steps through**: the seats' residency, the prefix cache's tree and its
 /// tiers, the parked prefixes, speculation's tally and the output transforms. `serve` builds one for
 /// the life of the server; a one-shot composition builds one for all of its passes
@@ -7424,6 +7446,8 @@ impl ServingHost {
             if let Ok(mut peaks) = assembly.peaks.try_borrow_mut() {
                 peaks.clear();
             }
+            // this loop's queue asks again once the table came
+            assembly.runtime.put_prompts_off_for_the_side_table();
             assemblies.push(assembly);
             drivers.push(model.serving.try_borrow_mut().map_err(|_| {
                 io::Error::other("this host's seat pool was already answering, which cannot be")
@@ -7478,11 +7502,8 @@ impl ServingHost {
         // the wait a seating short of the budget's records last took before it was asked again, by model and ticket
         let mut seat_room_waits: std::collections::BTreeMap<(usize, u64), Duration> =
             std::collections::BTreeMap::new();
-        // **Per model, the leader epoch each request put off for a leader was put off at**
-        // (TF-P02-120), by ticket: it is offered a seat again only once its model's epoch moved (a
-        // publication landed or missed, a leader went), so a held request costs no admission work
-        // a pass.
-        let mut held_epochs: Vec<std::collections::HashMap<u64, u64>> =
+        // **Per model, what each request put off waits for** ([`PutOff`]), by ticket.
+        let mut put_off_for: Vec<std::collections::HashMap<u64, PutOff>> =
             vec![std::collections::HashMap::new(); self.models.len()];
         // **The queued requests whose prompt this model's prefix cache has noted** (TF-P02-133),
         // by ticket, so each is encoded and noted once while it waits.
@@ -7869,8 +7890,10 @@ impl ServingHost {
                     // (a leader that stops writing for its patience is dropped, which moves the epoch: the head is
                     // asked again then, however long it has waited)
                     if let Some(head) = waiting[index].front()
-                        && !open[index].is_empty()
-                        && held_epochs[index].get(&head.ticket) == Some(&epoch)
+                        && put_off_for[index].get(&head.ticket).is_some_and(|wait| {
+                            let coming = assemblies[index].runtime.side_table_coming();
+                            wait.stands(epoch, open[index].is_empty(), coming)
+                        })
                         && let Some(client) = waiting[index].pop_front()
                     {
                         put_off.push(client);
@@ -7928,7 +7951,7 @@ impl ServingHost {
                                 let Some(next) = waiting[index].pop_front() else {
                                     break;
                                 };
-                                held_epochs[index].remove(&next.ticket);
+                                put_off_for[index].remove(&next.ticket);
                                 keep.push((
                                     next.ticket,
                                     next.since,
@@ -8110,8 +8133,8 @@ impl ServingHost {
                     );
                     // A waiver no open took (the request was refused before the hold) goes too.
                     runtime.withdraw_leader_hold_waiver();
-                    if !held_epochs[index].is_empty() {
-                        held_epochs[index].remove(&ticket);
+                    if !put_off_for[index].is_empty() {
+                        put_off_for[index].remove(&ticket);
                     }
                     match outcome {
                         // **Every waiting request is seated in one pass** (TF-P02-026, dynamic pool
@@ -8227,9 +8250,35 @@ impl ServingHost {
                                     since,
                                     "",
                                 );
-                                held_epochs[index].insert(ticket, runtime.prefix_leader_epoch());
+                                let epoch = runtime.prefix_leader_epoch();
+                                put_off_for[index].insert(ticket, PutOff::Leader(epoch));
                                 put_off.push(client);
                             }
+                        }
+                        // **Waiting for its model's side table, on its way from the disk**: a long prompt's rows come
+                        // sooner with the whole table than one by one, so it waits here, seated nowhere and in nobody's
+                        // way, and is offered a seat once the table came
+                        Err(tenta_serving::SeatRefused {
+                            refusal: ServingRefusal::SideTableComing { .. },
+                            transport,
+                        }) => {
+                            note_room_wait(
+                                &mut room_waits,
+                                (&self.models[index].name, ticket),
+                                "side-table",
+                                since,
+                                "",
+                            );
+                            put_off_for[index].insert(ticket, PutOff::SideTable);
+                            put_off.push(Waiting {
+                                ticket,
+                                since,
+                                probed,
+                                request,
+                                transport,
+                                seated,
+                                routing,
+                            });
                         }
                         // **A seating refused for records of the one byte budget takes the room road** (AMD's two-model
                         // cell of 2026-11-19: `room_wait model=small .. reason=pool-drain .. pool=state-pages` and
@@ -8528,11 +8577,11 @@ impl ServingHost {
                     waiting[index].push_front(client);
                 }
                 // A put-off request that left the queue (it disconnected, or moved to another
-                // replica) leaves no epoch behind.
-                if !held_epochs[index].is_empty() {
+                // replica) leaves no wait behind.
+                if !put_off_for[index].is_empty() {
                     let queued: std::collections::HashSet<u64> =
                         waiting[index].iter().map(|client| client.ticket).collect();
-                    held_epochs[index].retain(|ticket, _| queued.contains(ticket));
+                    put_off_for[index].retain(|ticket, _| queued.contains(ticket));
                 }
                 // **and a ticket that stopped waiting (seated, cancelled, moved) leaves no seat-short entry** (the review
                 // of ec72e8111, its Medium: both per-ticket maps kept every ticket that ever waited, a leak by request
@@ -8635,10 +8684,12 @@ impl ServingHost {
                     // is given or something is seated; **never while an import is on its way** (AMD's 226K disk restore of
                     // 2026-11-18): with nothing seated its windows move on at each pass ([`FlowRuntime::demote_ahead`]), so a
                     // pass 100 ms apart held each window that long: it is asked again every `ROOM_RETRY_LEAST`
-                    let importing = assemblies
-                        .iter()
-                        .any(|assembly| assembly.runtime.imports_moving());
-                    if back_off && importing {
+                    // (nor behind a prompt that waits for its side table: a short call that comes meanwhile is seated at
+                    // the next pass)
+                    let soon = assemblies.iter().any(|assembly| {
+                        assembly.runtime.imports_moving() || assembly.runtime.side_table_coming()
+                    });
+                    if back_off && soon {
                         std::thread::sleep(ROOM_RETRY_LEAST);
                         self.room_retry.set(ROOM_RETRY_LEAST);
                     } else if back_off {
@@ -10244,6 +10295,26 @@ pub(crate) mod tests {
         assert!(round.contains(
             "Self::answer_what_the_round_left(&mut open, &mut waiting, &mut answered);\n        Ok(answered)"
         ));
+    }
+
+    /// **What a request put off waits for**: a leader's publication until its model's epoch moves or nobody is in flight,
+    /// a side table for as long as it is on its way, whoever is in flight; and the queue holds nobody behind either.
+    ///
+    /// **Mutation.** The table's wait ended with nobody in flight, as a leader's is: a long prompt alone on a cold server
+    /// is offered a seat, and its tokens counted anew, at every pass.
+    #[test]
+    fn a_request_put_off_waits_for_what_it_was_put_off_for() {
+        use super::PutOff;
+        for (wait, epoch, nobody, coming, stands) in [
+            (PutOff::Leader(3), 3, false, false, true),
+            (PutOff::Leader(3), 4, false, true, false),
+            (PutOff::Leader(3), 3, true, true, false),
+            (PutOff::SideTable, 3, false, true, true),
+            (PutOff::SideTable, 3, true, true, true),
+            (PutOff::SideTable, 3, false, false, false),
+        ] {
+            assert_eq!(wait.stands(epoch, nobody, coming), stands, "{wait:?}");
+        }
     }
 
     /// **A pool cut by a refused registration says why on its line, and no other line carries the word** (AMD's

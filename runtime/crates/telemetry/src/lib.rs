@@ -3187,16 +3187,8 @@ mod tests {
             PrivateTrait(&'static str),
             /// The named function is declared `unsafe fn` in the file.
             UnsafeFn(&'static str),
-            /// The side rows only store the caller's owned warm-up guard. No value flows back.
-            StoreWarmUp,
         }
-        const REVIEWED: [(&str, &str, usize, Premise); 4] = [
-            (
-                "crates/pool-runtime/src/side_rows.rs",
-                "fn keep_beside(&mut self, held: Box<dyn std::any::Any + Send + Sync>)",
-                1,
-                Premise::StoreWarmUp,
-            ),
+        const REVIEWED: [(&str, &str, usize, Premise); 3] = [
             (
                 "backends/apple-ane/src/ffi.rs",
                 "fn send<R>(self, receiver: RawId, selector: RawSel) -> R",
@@ -3222,11 +3214,6 @@ mod tests {
                 .expect("a reviewed exception's file can be read");
             let clean = strip_comments_and_literals(&text);
             let holds = match premise {
-                Premise::StoreWarmUp => {
-                    let expected = format!("pub {declaration} {{ self.beside = Some(held); }}");
-                    let source = collapse(&clean);
-                    word_positions(&clean, "keep_beside").len() == 1 && source.contains(&expected)
-                }
                 Premise::PrivateTrait(name) => {
                     let declared: Vec<usize> = word_positions(&clean, "trait")
                         .into_iter()

@@ -2536,6 +2536,7 @@ impl ServingEntry {
                 refusal @ (ServingRefusal::KvPoolExhausted { .. }
                 | ServingRefusal::PrefixPrefetching { .. }
                 | ServingRefusal::PrefixLeaderPrefilling { .. }
+                | ServingRefusal::SideTableComing { .. }
                 | ServingRefusal::TierRoomComing { .. }),
             ) => {
                 self.governor.refund(hold);

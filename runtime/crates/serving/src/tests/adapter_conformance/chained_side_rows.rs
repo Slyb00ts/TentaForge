@@ -439,6 +439,70 @@ fn a_chunk_run_reads_the_side_rows_of_the_chunks_after_it_ahead() {
     );
 }
 
+/// **A prompt's chunk beside decoders whose side rows lie on a disk answers as a pass cut before its first layer**: the
+/// device is not called, the seat's record stands where it stood, and the same chunk offered again is written once its
+/// rows are here, each read once.
+///
+/// **Mutation caught.** The chunk staged at its first offer: the call waits for the table, which is let go only behind it
+/// (the test hangs).
+#[test]
+fn a_chunk_whose_side_rows_are_on_their_way_is_offered_again() {
+    use crate::execute::PrefillCut;
+    /// A table on a disk that gives its rows once it is let go.
+    struct Disk(
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<usize>,
+    );
+    impl tenta_ngram::TableRows for Disk {
+        fn read_rows(
+            &mut self,
+            indices: &[u64],
+            _row_bytes: usize,
+            into: &mut [u8],
+        ) -> std::io::Result<()> {
+            self.0.recv().expect("let go");
+            self.1.send(indices.len()).expect("counted");
+            into.fill(0);
+            Ok(())
+        }
+        fn reads_a_disk(&self) -> bool {
+            true
+        }
+    }
+    let slot = RequestSlotId::new(0);
+    let (_fixture, mut executor) = side_reading(1, false, false);
+    let (go, gone) = std::sync::mpsc::channel();
+    let (counted, reads) = std::sync::mpsc::channel();
+    let side = side_rows_over(Box::new(Disk(gone, counted)));
+    let heads = side.heads() as usize;
+    executor.set_side_rows_for_test(side);
+    executor.open_request(slot, false);
+    assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    let chunk = [crate::execute::PrefillChunk {
+        slot,
+        first_position: 0,
+        tokens: vec![1, 2, 3],
+        decides: false,
+        prompt_end: 8,
+    }];
+    for _offer in 0..3 {
+        let answer = executor.prepare_prefill_cut(&chunk, 40).expect("an answer");
+        assert_eq!(answer, PrefillCut::Cut);
+        assert_ne!(
+            executor.side_record_next(slot),
+            Some(3),
+            "nothing was written"
+        );
+    }
+    go.send(()).expect("the disk answers");
+    let written = (0..1_000)
+        .map(|_| executor.prepare_prefill_cut(&chunk, 40).expect("an answer"))
+        .find(|answer| *answer != PrefillCut::Cut);
+    assert_eq!(written, Some(PrefillCut::Held(1)));
+    assert_eq!(executor.side_record_next(slot), Some(3));
+    assert_eq!(reads.try_iter().collect::<Vec<_>>(), vec![3 * heads]);
+}
+
 /// **A model whose steps read side rows is verified only where its plan answered verify lanes** (group 22 beside ABI 78):
 /// the conforming fixture declares group 22 for its whole device and answers no `verify-lanes` row, so a side-reading
 /// model it serves does not speculate, while a plain model on it still verifies; a plan that answers lanes (NVIDIA's

@@ -10,7 +10,7 @@
 use crate::error::{ServingRefusal, ServingResult};
 use tenta_execution_artifact::StreamEncoding;
 use tenta_ngram::{NgramGather, NgramHash, PositionalRead, TableFile, TableRows};
-use tenta_pool_runtime::side_rows::NgramSideRows;
+use tenta_pool_runtime::side_rows::{BringsTable, NgramSideRows};
 
 /// Threads a step's table rows are read on (positional reads through the system's file cache).
 pub const SIDE_ROW_READ_THREADS: usize = 4;
@@ -50,26 +50,23 @@ pub fn side_rows_of(
     let mapped = std::sync::Arc::new(MappedBytes::of(descriptor()?));
     let turn = std::sync::Arc::new(ReadingTurn::default());
     let (gather, parts, rows) = table_of(document)?;
-    let table = TableFile::in_parts(
-        std::sync::Arc::clone(&mapped),
-        &parts,
-        rows,
-        SIDE_ROW_READ_THREADS,
-    );
-    let mut side = NgramSideRows::new(
-        gather,
-        Box::new(StepsFirst {
-            table,
-            turn: std::sync::Arc::clone(&turn),
-        }),
-    );
-    let spans: Vec<(u64, u64)> = parts
-        .iter()
-        .map(|(offset, bytes)| (*offset, *bytes as u64 * rows))
-        .collect();
+    let reader = || {
+        let mapped = std::sync::Arc::clone(&mapped);
+        TableFile::in_parts(mapped, &parts, rows, SIDE_ROW_READ_THREADS)
+    };
+    let steps = StepsFirst {
+        table: reader(),
+        turn: std::sync::Arc::clone(&turn),
+    };
+    let prompts = StepsFirst {
+        table: reader(),
+        turn: std::sync::Arc::clone(&turn),
+    };
+    let mut side =
+        NgramSideRows::new(gather, Box::new(steps)).reading_prompts_from(Box::new(prompts));
     // **only what the host holds beside the model's own bytes** (the weights are read through the system's file cache
     // and are never pushed out of it for the table): what `MemAvailable` leaves past the file's other bytes and a margin
-    let table: u64 = spans.iter().map(|(_, bytes)| bytes).sum();
+    let table: u64 = parts.iter().map(|(_, bytes)| *bytes as u64 * rows).sum();
     let kept = model.source().file_len().saturating_sub(table);
     let available = warm_reading(
         crate::placement::SystemMemory::read().available(),
@@ -85,15 +82,55 @@ pub fn side_rows_of(
         // refused at its bind, drops them, which stops the warm-up between two windows and joins its thread, so nothing
         // reads the model's mapping past its records. A thread the system will not start leaves the table cold: its rows
         // are read as they are asked for, nothing else.
-        if let Some(warm) = WarmUp::start(mapped, spans, limit, turn) {
+        if let Some(warm) = WarmUp::start(mapped, (parts, rows), limit, turn) {
             side.keep_beside(Box::new(warm));
         }
     }
     Ok(Some(side))
 }
 
-/// **Whose turn it is to read the table**: a step's, whenever one reads, and its warm-up's in between. Both read one disk
-/// at the first start on a host, where a step's few rows would lie behind megabytes of the warm-up's.
+/// **How many times as long as a step's read of a disk the warm-up has the disk behind it, and the longest it has.** A disk
+/// gives the table in its order at ten times the rate and more of its scattered rows (a SATA disk behind USB: 320 against 8
+/// to 24 MB/s), so decoders that read it at every step would keep themselves at its rate for minutes; four fifths of its
+/// time bring the whole in soon.
+const WARM_SHARE: (u32, std::time::Duration) = (4, std::time::Duration::from_millis(250));
+
+/// The same from the moment a prompt waits for the table ([`BringsTable::sooner_than`]): the decoders go on, slower, a
+/// token each within a second, and the prompt is written sooner.
+const AWAITED_SHARE: (u32, std::time::Duration) = (10, std::time::Duration::from_millis(750));
+
+/// **What a disk gives of a table in its order while it gives one scattered row**: 345 MB/s against 900 to 1,900 rows a
+/// second on a SATA disk behind USB, whatever the batch. A prompt whose missing rows, at this much each, weigh more than what
+/// is left of the table waits for it: a fixed measure, since the two times a server took for it came out nearly even.
+const ORDERED_BYTES_A_ROW: u64 = 256 << 10;
+
+/// The rows of a prompt read to see whether they lie on a disk at all.
+const LOOKED_AT_ROWS: usize = 64;
+
+/// The rows of `rows` a warm-up that has `read` bytes of a table (`parts`, each a row-zero offset and the bytes it takes a
+/// row, one after the other over all `of` rows) has not brought in whole.
+fn rows_missing(rows: &[u64], (parts, of): (&[(u64, usize)], u64), read: u64) -> Vec<u64> {
+    let mut begins = 0;
+    let mut whole = of;
+    for (_, bytes) in parts {
+        // the rows whose piece in this part is in
+        let bytes = *bytes as u64;
+        whole = whole.min(read.saturating_sub(begins).checked_div(bytes).unwrap_or(of));
+        begins += bytes * of;
+    }
+    let past = rows.iter().filter(|row| **row >= whole);
+    past.copied().collect()
+}
+
+/// Whether a warm-up with `left` bytes to read is through sooner than `missing` scattered rows come
+/// ([`ORDERED_BYTES_A_ROW`]).
+const fn table_is_nearer(left: u64, missing: usize) -> bool {
+    left < (missing as u64).saturating_mul(ORDERED_BYTES_A_ROW)
+}
+
+/// **Whose turn it is to read the table**: a step's, whenever one reads, and its warm-up's in between, which is owed
+/// [`WARM_SHARE`] times what a step's read took of a disk. Both read one disk where a start leaves the table out of the
+/// file cache, and a step's few rows would lie behind megabytes of the warm-up's.
 #[derive(Default)]
 pub(crate) struct ReadingTurn {
     state: std::sync::Mutex<Turn>,
@@ -102,8 +139,16 @@ pub(crate) struct ReadingTurn {
 
 #[derive(Default)]
 struct Turn {
-    /// The reads of steps, and of prompts' next words, under way.
+    /// The reads of steps under way.
     steps: usize,
+    /// Until when the disk is the warm-up's.
+    owed: Option<std::time::Instant>,
+    /// A warm-up is under way.
+    warming: bool,
+    /// The bytes it has left, where it reads the whole table.
+    left: Option<u64>,
+    /// A prompt waits for it.
+    awaited: bool,
     /// The warm-up is to end.
     stopped: bool,
 }
@@ -117,6 +162,45 @@ impl ReadingTurn {
     fn change(&self, with: impl FnOnce(&mut Turn)) {
         with(&mut self.turn());
         self.changed.notify_all();
+    }
+
+    /// A step's read begins, once the warm-up had its share.
+    fn a_step_reads(&self) -> StepReads<'_> {
+        let mut turn = self.turn();
+        while turn.warming
+            && let Some(left) = { turn.owed }
+                .and_then(|owed| owed.checked_duration_since(std::time::Instant::now()))
+                .filter(|left| !left.is_zero())
+        {
+            let woken = self.changed.wait_timeout(turn, left);
+            turn = woken.unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        turn.steps += 1;
+        StepReads(self)
+    }
+
+    /// A few rows are read to see what one takes: no share is waited for, and the warm-up makes way as for a step.
+    fn a_look(&self) -> StepReads<'_> {
+        self.turn().steps += 1;
+        StepReads(self)
+    }
+
+    /// The bytes a warm-up under way has left, where it reads the whole table.
+    fn whole_table_left(&self) -> Option<u64> {
+        let turn = self.turn();
+        turn.left.filter(|_| turn.warming)
+    }
+
+    /// A step's read took `took` of a disk, or came from the file cache: what the warm-up is owed for it.
+    fn a_step_read(&self, took: Option<std::time::Duration>) {
+        self.change(|turn| {
+            let (share, most) = if turn.awaited {
+                AWAITED_SHARE
+            } else {
+                WARM_SHARE
+            };
+            turn.owed = took.map(|took| std::time::Instant::now() + (took * share).min(most));
+        });
     }
 
     /// Waits while a step reads; whether the warm-up goes on.
@@ -151,9 +235,17 @@ impl<T: TableRows> TableRows for StepsFirst<T> {
         row_bytes: usize,
         into: &mut [u8],
     ) -> std::io::Result<()> {
-        self.turn.change(|turn| turn.steps += 1);
-        let _reads = StepReads(&self.turn);
-        self.table.read_rows(indices, row_bytes, into)
+        let reads = self.turn.a_step_reads();
+        let began = std::time::Instant::now();
+        let read = self.table.read_rows(indices, row_bytes, into);
+        let took = { self.table.reads_a_disk() }.then(|| began.elapsed());
+        drop(reads);
+        self.turn.a_step_read(took);
+        read
+    }
+
+    fn reads_a_disk(&self) -> bool {
+        self.table.reads_a_disk()
     }
 }
 
@@ -161,29 +253,91 @@ impl<T: TableRows> TableRows for StepsFirst<T> {
 /// (`NgramSideRows::keep_beside`): dropped, it stops the thread, which asks before every window, and joins it, so the
 /// warm-up never outlives the model's records nor reads its mapping past them.
 pub struct WarmUp {
+    /// The bytes it warms, and the table they hold: its parts and its rows.
+    bytes: std::sync::Arc<dyn PositionalRead + Send + Sync>,
+    table: (Vec<(u64, usize)>, u64),
     turn: std::sync::Arc<ReadingTurn>,
     thread: Option<std::thread::JoinHandle<u64>>,
 }
 
 impl WarmUp {
-    /// Starts warming `spans` of `bytes`, at most `limit` bytes, between the steps' reads `turn` names; `None` where the
-    /// system starts no thread.
+    /// Starts warming the table of `bytes` (its parts, each a row-zero offset and the bytes it takes a row, and its rows),
+    /// at most `limit` bytes, between the steps' reads `turn` names; `None` where the system starts no thread.
     #[must_use]
     pub(crate) fn start(
         bytes: std::sync::Arc<dyn PositionalRead + Send + Sync>,
-        spans: Vec<(u64, u64)>,
+        table: (Vec<(u64, usize)>, u64),
         limit: u64,
         turn: std::sync::Arc<ReadingTurn>,
     ) -> Option<Self> {
-        let between = std::sync::Arc::clone(&turn);
+        let (parts, rows) = &table;
+        let spans: Vec<(u64, u64)> = parts
+            .iter()
+            .map(|(offset, bytes)| (*offset, *bytes as u64 * rows))
+            .collect();
+        let (between, warmed) = (std::sync::Arc::clone(&turn), std::sync::Arc::clone(&bytes));
+        let whole: u64 = spans.iter().map(|(_, length)| length).sum();
+        turn.change(|turn| {
+            turn.warming = true;
+            turn.left = (limit >= whole).then_some(whole);
+        });
         let thread = std::thread::Builder::new()
             .name("side-rows-warm".to_owned())
-            .spawn(move || warm_spans(&*bytes, &spans, limit, &between))
-            .ok()?;
+            .spawn(move || {
+                let read = warm_spans(&*warmed, &spans, limit, &between);
+                between.change(|turn| turn.warming = false);
+                read
+            });
+        let Ok(thread) = thread else {
+            turn.change(|turn| turn.warming = false);
+            return None;
+        };
         Some(Self {
+            bytes,
+            table,
             turn,
             thread: Some(thread),
         })
+    }
+}
+
+impl BringsTable for WarmUp {
+    fn under_way(&self) -> bool {
+        self.turn.whole_table_left().is_some()
+    }
+
+    fn sooner_than(&self, rows: &[u64], row_bytes: usize) -> bool {
+        let Some(left) = self.turn.whole_table_left() else {
+            return false;
+        };
+        let (parts, of) = &self.table;
+        let whole: u64 = parts.iter().map(|(_, bytes)| *bytes as u64 * of).sum();
+        let missing = rows_missing(rows, (parts, *of), whole.saturating_sub(left));
+        let waits = table_is_nearer(left, missing.len()) && self.on_a_disk(&missing, row_bytes);
+        if waits {
+            self.turn.change(|turn| turn.awaited = true);
+        }
+        eprintln!(
+            "tenta side-rows prompt_rows={} missing={} table_left={left} waits={waits}",
+            rows.len(),
+            missing.len()
+        );
+        waits
+    }
+}
+
+impl WarmUp {
+    /// Whether `rows` come from a disk, as [`LOOKED_AT_ROWS`] of them say, read between the warm-up's windows.
+    fn on_a_disk(&self, rows: &[u64], row_bytes: usize) -> bool {
+        let every = rows.len().div_ceil(LOOKED_AT_ROWS).max(1);
+        let some: Vec<u64> = rows.iter().step_by(every).copied().collect();
+        // (a reader of its own, which says the rows before it reads them, as a prompt's does where they lie on a disk)
+        let (parts, of) = &self.table;
+        let bytes = std::sync::Arc::clone(&self.bytes);
+        let mut table = TableFile::in_parts(bytes, parts, *of, SIDE_ROW_READ_THREADS);
+        let mut into = vec![0_u8; some.len() * row_bytes];
+        let _look = self.turn.a_look();
+        table.read_rows(&some, row_bytes, &mut into).is_ok() && table.reads_a_disk()
     }
 }
 
@@ -329,7 +483,9 @@ pub fn warm_budget(available: Option<u64>, table: u64, kept: u64) -> u64 {
     }
 }
 
-/// **The bytes a table warm-up reads at once**: a step's rows wait behind one such read at most, 2 ms of a SATA disk.
+/// **The bytes a table warm-up reads at once**, the next as many asked for behind them: a disk with nothing left to do
+/// between two reads gives less (a SATA disk behind USB 234 against 319 MB/s, and no more from further ahead), and a step's
+/// rows wait behind these two at most (128 rows 65 against 63 ms there).
 pub const WARM_READ_BYTES: usize = 1 << 20;
 
 /// **Reads `spans` (offset, bytes) of `bytes` once, front to back**, so the system's file cache holds the n-gram table
@@ -338,8 +494,9 @@ pub const WARM_READ_BYTES: usize = 1 << 20;
 /// step's critical path (Qwen4-35B-A3B on one AMD card, eight clients: 332 against 421 tokens a second in aggregate
 /// with the table evicted). Reads at most `limit` bytes ([`warm_budget`]), the spans' front; checks the files before each
 /// window it reads ([`PositionalRead::before_batch`]: a mapping's files at their admitted lengths, so a file truncated
-/// since is never touched) and says it whole before it reads it ([`PositionalRead::will_read`]: a step's scattered faults
-/// between two windows make the system give up reading ahead of a fault); reads only between the steps' reads
+/// since is never touched) and says it whole and the one behind it before it reads it ([`PositionalRead::will_read`]: a
+/// step's scattered faults between two windows make the system give up reading ahead of a fault); reads only between the
+/// steps' reads
 /// ([`ReadingTurn`]); stops at the first check or read that fails, and before any window once its [`WarmUp`] is dropped with
 /// the model's records; answers the bytes read.
 pub(crate) fn warm_spans(
@@ -350,6 +507,7 @@ pub(crate) fn warm_spans(
 ) -> u64 {
     let mut buffer = vec![0_u8; WARM_READ_BYTES];
     let mut read = 0_u64;
+    let table: u64 = spans.iter().map(|(_, length)| length).sum();
     for &(offset, length) in spans {
         let mut at = 0_u64;
         while at < length && read < limit {
@@ -360,12 +518,16 @@ pub(crate) fn warm_spans(
             if !turn.between_steps() || bytes.before_batch().is_err() {
                 return read;
             }
-            bytes.will_read(offset + at, take);
+            let behind = (length - at)
+                .min(limit - read)
+                .min(2 * WARM_READ_BYTES as u64);
+            bytes.will_read(offset + at, behind as usize);
             if bytes.read_exact_at(window, offset + at).is_err() {
                 return read;
             }
             at += take as u64;
             read += take as u64;
+            turn.change(|turn| turn.left = (limit >= table).then(|| table - read));
         }
     }
     read
@@ -471,20 +633,24 @@ mod tests {
     use tenta_device::plugin::groups::CapabilityPredicate;
 
     /// **A table's warm-up reads every byte of its spans once, front to back** (the system's file cache then holds the
-    /// table), in reads no larger than [`super::WARM_READ_BYTES`].
+    /// table), in reads no larger than [`super::WARM_READ_BYTES`], the next one asked for behind each.
     ///
-    /// **Mutation caught.** A span's last partial read skipped; a read of the whole span at once.
+    /// **Mutation caught.** A span's last partial read skipped; a read of the whole span at once; one read said at a time.
     #[test]
     fn a_warm_up_reads_every_span_once() {
         use std::sync::Mutex;
-        struct Recorded(Mutex<Vec<(u64, usize)>>);
+        #[derive(Default)]
+        struct Recorded(Mutex<Vec<(u64, usize)>>, Mutex<Vec<(u64, usize)>>);
         impl tenta_ngram::PositionalRead for Recorded {
             fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
                 self.0.lock().expect("the record").push((at, into.len()));
                 Ok(())
             }
+            fn will_read(&self, at: u64, length: usize) {
+                self.1.lock().expect("the record").push((at, length));
+            }
         }
-        let recorded = Recorded(Mutex::new(Vec::new()));
+        let recorded = Recorded::default();
         let chunk = super::WARM_READ_BYTES as u64;
         let spans = [(100, 2 * chunk + 7), (10 * chunk, 5)];
         assert_eq!(
@@ -501,6 +667,17 @@ mod tests {
                 (100 + 2 * chunk as u64, 7),
                 (10 * chunk as u64, 5)
             ]
+        );
+        let said = recorded.1.into_inner().expect("the record");
+        assert_eq!(
+            said,
+            vec![
+                (100, 2 * chunk),
+                (100 + chunk as u64, chunk + 7),
+                (100 + 2 * chunk as u64, 7),
+                (10 * chunk as u64, 5)
+            ],
+            "each with the one behind it"
         );
     }
 
@@ -565,10 +742,14 @@ mod tests {
         }
         let slow = std::sync::Arc::new(Slow(AtomicUsize::new(0)));
         // a terabyte of table: hours of windows at 2 ms each
-        let spans = vec![(0, 1_u64 << 40)];
         let turn = std::sync::Arc::default();
-        let warm = super::WarmUp::start(std::sync::Arc::clone(&slow) as _, spans, u64::MAX, turn)
-            .expect("a thread");
+        let warm = super::WarmUp::start(
+            std::sync::Arc::clone(&slow) as _,
+            a_terabyte(),
+            u64::MAX,
+            turn,
+        )
+        .expect("a thread");
         while slow.0.load(Ordering::SeqCst) < 3 {
             std::thread::yield_now();
         }
@@ -630,10 +811,9 @@ mod tests {
             }
         };
         let turn = Arc::<super::ReadingTurn>::default();
-        let spans = vec![(0, 1_u64 << 40)];
         let warm = super::WarmUp::start(
             Arc::clone(&windows) as _,
-            spans,
+            a_terabyte(),
             u64::MAX,
             Arc::clone(&turn),
         )
@@ -665,6 +845,167 @@ mod tests {
         assert_eq!(Arc::strong_count(&windows), 1, "its thread is gone");
         meeting.wait();
         drop(step.join().expect("the next step"));
+    }
+
+    /// **Behind a step that read a disk the warm-up has its share of it**: the next step's read begins only once the disk
+    /// was the warm-up's for [`super::WARM_SHARE`] times as long, and at once where the step's rows came from the file cache
+    /// or no warm-up is under way.
+    ///
+    /// **Mutation caught.** The next read not waiting: it begins behind the first one's end. The share owed without a
+    /// warm-up: the last read waits.
+    #[test]
+    fn the_warm_up_has_its_share_of_a_disk_the_steps_read() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tenta_ngram::TableRows;
+        const READ: Duration = Duration::from_millis(5);
+        struct Endless;
+        impl tenta_ngram::PositionalRead for Endless {
+            fn read_exact_at(&self, _into: &mut [u8], _at: u64) -> std::io::Result<()> {
+                std::thread::sleep(Duration::from_micros(200));
+                Ok(())
+            }
+        }
+        /// A table that says when each read began and ended, from a disk or not.
+        struct Timed(Vec<(Instant, Instant)>, bool);
+        impl TableRows for Timed {
+            fn read_rows(&mut self, _: &[u64], _: usize, _: &mut [u8]) -> std::io::Result<()> {
+                let began = Instant::now();
+                std::thread::sleep(READ);
+                self.0.push((began, Instant::now()));
+                Ok(())
+            }
+            fn reads_a_disk(&self) -> bool {
+                self.1
+            }
+        }
+        let turn = Arc::<super::ReadingTurn>::default();
+        let table = Timed(Vec::new(), true);
+        let turn_of_steps = Arc::clone(&turn);
+        let mut steps = super::StepsFirst {
+            table,
+            turn: turn_of_steps,
+        };
+        let read = |steps: &mut super::StepsFirst<Timed>| {
+            steps.read_rows(&[], 1, &mut []).expect("read");
+            turn.turn().owed.is_some()
+        };
+        let warm =
+            super::WarmUp::start(Arc::new(Endless), a_terabyte(), u64::MAX, Arc::clone(&turn));
+        assert!(read(&mut steps) && read(&mut steps));
+        let [(_, ended), (began, _)] = steps.table.0[..] else {
+            panic!("two reads");
+        };
+        assert!(
+            began - ended >= READ * super::WARM_SHARE.0,
+            "{:?}",
+            began - ended
+        );
+        steps.table.1 = false;
+        assert!(!read(&mut steps), "rows of the file cache owe nothing");
+        steps.table.1 = true;
+        assert!(read(&mut steps));
+        drop(warm);
+        assert!(
+            !turn.turn().warming,
+            "nothing is owed to a warm-up that ended"
+        );
+    }
+
+    /// A table of one part, a terabyte in rows of 1 KB: hours of windows.
+    fn a_terabyte() -> (Vec<(u64, usize)>, u64) {
+        (vec![(0, 1 << 10)], 1 << 30)
+    }
+
+    /// **A prompt waits by the rows it misses, not by a clock**: with 7.5 GB of the table to come the 132,000 a long text
+    /// misses weigh more than four times as much, a few hundred a short call misses next to nothing, and 10,000 are weighed
+    /// against what is left. A row is in once the warm-up is past every part of it.
+    ///
+    /// **Mutation caught.** The rows the warm-up passed counted as missing, or only a row's first part looked at.
+    #[test]
+    fn a_prompt_is_weighed_by_the_rows_it_misses() {
+        use super::{rows_missing, table_is_nearer};
+        const LEFT: u64 = 7_500_000_000;
+        assert!(table_is_nearer(LEFT / 4, 132_000) && table_is_nearer(4 * LEFT, 132_000));
+        assert!(!table_is_nearer(LEFT, 528) && !table_is_nearer(LEFT, 10_000));
+        assert!(table_is_nearer(LEFT / 4, 10_000));
+        assert!(!table_is_nearer(0, 0) && table_is_nearer(0, 1));
+        // 100 rows of four bytes in one part and two in the one behind it
+        let table = (&[(7, 4), (1_000, 2)][..], 100);
+        let missing = |read| rows_missing(&[0, 10, 49, 50, 99], table, read);
+        assert_eq!(missing(0), [0, 10, 49, 50, 99]);
+        assert_eq!(
+            missing(400),
+            [0, 10, 49, 50, 99],
+            "the second part is to come"
+        );
+        assert_eq!(missing(421), [10, 49, 50, 99]);
+        assert_eq!(missing(500), [50, 99]);
+        assert_eq!(missing(600), Vec::<u64>::new());
+    }
+
+    /// **A long prompt waits for the warm-up and a short one reads its rows**, with 64 GB of the table to come. Behind a
+    /// prompt that waits the decoders' steps give the warm-up the larger share. Nobody waits whose rows are in memory, for a
+    /// warm-up that reads only a part of the table, nor for one that ended.
+    ///
+    /// **Mutation caught.** The comparison turned round: the short prompt waits. The rows not looked at: the prompt whose
+    /// rows are in memory waits. A disk that is waited for as the rows are said taken for memory. The part warmed taken for
+    /// the whole: a long prompt waits for rows that never come.
+    #[test]
+    fn a_long_prompt_waits_for_the_warm_up_and_a_short_one_reads() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tenta_pool_runtime::side_rows::BringsTable;
+        const ROW: Duration = Duration::from_micros(100);
+        /// Where the rows lie: a disk waited for in their read, one waited for as they are said, or memory.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Disk {
+            Read,
+            Said,
+            Memory,
+        }
+        impl tenta_ngram::PositionalRead for Disk {
+            fn read_exact_at(&self, into: &mut [u8], _at: u64) -> std::io::Result<()> {
+                if into.len() == super::WARM_READ_BYTES {
+                    std::thread::sleep(2 * ROW);
+                } else if *self == Self::Read {
+                    std::thread::sleep(ROW);
+                }
+                Ok(())
+            }
+            fn will_read(&self, _at: u64, length: usize) {
+                if *self == Self::Said && length < super::WARM_READ_BYTES {
+                    std::thread::sleep(ROW);
+                }
+            }
+        }
+        const GB: u64 = 1 << 30;
+        // the table's last 300,000 rows, and its last thousand
+        let long: Vec<u64> = ((64 << 20) - 300_000..64 << 20).collect();
+        let short = &long[299_000..];
+        let owed = |turn: &super::ReadingTurn| {
+            turn.a_step_read(Some(100 * ROW));
+            let owed = turn.turn().owed.expect("a disk was read");
+            owed.saturating_duration_since(std::time::Instant::now())
+        };
+        for (limit, disk, waits) in [
+            (64 * GB, Disk::Read, true),
+            (64 * GB, Disk::Said, true),
+            (64 * GB, Disk::Memory, false),
+            (32 * GB, Disk::Read, false),
+        ] {
+            let turn = Arc::<super::ReadingTurn>::default();
+            let table = (vec![(0, 1 << 10)], 64 << 20);
+            let warm = super::WarmUp::start(Arc::new(disk), table, limit, Arc::clone(&turn))
+                .expect("a thread");
+            assert_eq!(warm.under_way(), limit == 64 * GB);
+            assert!(owed(&turn) <= 100 * ROW * super::WARM_SHARE.0);
+            assert!(!warm.sooner_than(short, 1 << 10), "a quarter of a GB");
+            assert_eq!(warm.sooner_than(&long, 1 << 10), waits, "{limit} {disk:?}");
+            assert_eq!(owed(&turn) > 100 * ROW * super::WARM_SHARE.0, waits);
+            turn.change(|turn| turn.warming = false);
+            assert!(!warm.under_way() && !warm.sooner_than(&long, 1 << 10));
+        }
     }
 
     /// **A model whose device does not declare `step-side-rows` gets no payload** (ABI 78): no predicate, no bound

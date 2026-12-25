@@ -1593,6 +1593,22 @@ fn side_steps_of(
         .collect()
 }
 
+/// The keys of `steps`' side rows, in their order.
+fn side_keys_of(steps: &[BatchedStepRepr]) -> Vec<tenta_device::plugin::repr::SideRowKey> {
+    let keys = steps
+        .iter()
+        .map(|step| tenta_device::plugin::repr::SideRowKey {
+            slot: step.slot,
+            token: step.token,
+            position: step.position,
+        });
+    keys.collect()
+}
+
+/// **The longest a prompt's chunk beside decoders waits for its side rows before the round goes on without it**: more than
+/// the file cache takes for a chunk's rows, less than a decode round.
+const SIDE_ROWS_PATIENCE: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// **Whether a model whose steps read side rows (ABI 78) is verified (group 22)**: only where the model's own plan answers
 /// verify lanes (ADR-0050 amendment of 2026-10-28), the per-model word of a device that verifies this model's runs with
 /// the side rows the host stages before a verify word (ADR-0013 amendment's note of 2026-12-09). Group 22 is declared
@@ -2118,6 +2134,18 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// before this request and is no price of a round, so it is dropped unrecorded and the next dispatch opens a fresh
     /// one. Nothing by default.
     fn restart_round_clock(&mut self) {}
+
+    /// **Whether a model's side table is on its way into memory whole** (a start left it on its disk and the host reads it
+    /// in its order): a prompt put off for it waits on while it is. Never by default.
+    fn side_table_coming(&self) -> bool {
+        false
+    }
+
+    /// Whether a prompt with `tokens` to write is written sooner by waiting for that than by reading its own rows
+    /// ([`tenta_pool_runtime::side_rows::NgramSideRows::table_comes_first`]). Never by default.
+    fn side_table_comes_first(&self, _tokens: &[u32]) -> bool {
+        false
+    }
 
     /// **Whether the plain price has gone [`PLAIN_REFRESH_ROUNDS`] verify rounds without a new
     /// sample**: the round gate then runs one plain round, which measures it again.
@@ -9004,15 +9032,18 @@ impl AdapterModelStepExecutor {
         &mut self,
         steps: &[BatchedStepRepr],
     ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
-        let keys: Vec<tenta_device::plugin::repr::SideRowKey> = steps
-            .iter()
-            .map(|step| tenta_device::plugin::repr::SideRowKey {
-                slot: step.slot,
-                token: step.token,
-                position: step.position,
-            })
-            .collect();
-        self.stage_side_keys(&keys)
+        self.stage_side_keys(&side_keys_of(steps))
+    }
+
+    /// Whether the side rows of `steps` are here within `most`, read ahead where they are not
+    /// ([`tenta_pool_runtime::side_rows::NgramSideRows::lands_within`]); always where the model reads none.
+    fn side_rows_land(&mut self, steps: &[BatchedStepRepr], most: std::time::Duration) -> bool {
+        // a deferred commit moves its seats' records, which the read plans over
+        self.flush_commits();
+        match self.side_rows.get_mut() {
+            Some(Ok(side)) => side.lands_within(&side_keys_of(steps), most),
+            _ => true,
+        }
     }
 
     /// [`Self::stage_side_rows`] of rows named by their keys: a chained call's steps ([`Self::side_chain_round`]).
@@ -9080,16 +9111,7 @@ impl AdapterModelStepExecutor {
             Some(Ok(side)) => {
                 let keyed: Vec<Vec<tenta_device::plugin::repr::SideRowKey>> = inputs
                     .iter()
-                    .map(|input| {
-                        side_steps_of(std::slice::from_ref(input))
-                            .iter()
-                            .map(|step| tenta_device::plugin::repr::SideRowKey {
-                                slot: step.slot,
-                                token: step.token,
-                                position: step.position,
-                            })
-                            .collect()
-                    })
+                    .map(|input| side_keys_of(&side_steps_of(std::slice::from_ref(input))))
                     .collect();
                 let chunks: Vec<&[tenta_device::plugin::repr::SideRowKey]> =
                     keyed.iter().map(Vec::as_slice).collect();
@@ -10502,6 +10524,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         !self.timing_free_policy
             && self.last_seats > 1
             && (self.probe_now > 0 || self.plain_rounds_since_verify >= wait)
+    }
+
+    fn side_table_coming(&self) -> bool {
+        matches!(self.side_rows.borrow().as_ref(), Some(Ok(side)) if side.table_coming())
+    }
+
+    fn side_table_comes_first(&self, tokens: &[u32]) -> bool {
+        match self.side_rows.borrow().as_ref() {
+            Some(Ok(side)) => side.table_comes_first(tokens),
+            _ => false,
+        }
     }
 
     fn restart_round_clock(&mut self) {
@@ -14123,6 +14156,15 @@ impl AdapterModelStepExecutor {
                 }
             }))
             .collect();
+        // **A prompt's chunk beside decoders waits for its side rows off the loop**: where the table lies on a disk they take
+        // longer than a round, so the pass answers as one the backend cut before its first layer, and is offered again
+        if self.prompt_cut.0 > 0 && steps.is_empty() {
+            let most = std::time::Duration::from_millis(self.prompt_cut.0.into());
+            if !self.side_rows_land(&side_steps_of(&inputs), most.min(SIDE_ROWS_PATIENCE)) {
+                self.prompt_cut.1 = true;
+                return Ok(0);
+            }
+        }
         let deciding = chunks.iter().filter(|chunk| chunk.decides).count() + steps.len();
         // **A riding step of a seat marked for the argmax is answered with the device's pick** where the backend offers
         // group 33 (ADR-0062 amendment of 2026-12-05): its row never crosses. Prompt chunks answer their rows.
@@ -21688,6 +21730,8 @@ pub struct ExecutorFlowRuntime {
     /// **The next open does not wait for a leader**: set by a server whose request has waited
     /// [`crate::prefix_cache::PREFIX_LEADER_PATIENCE`] in all, taken by that open.
     leader_hold_waived: std::cell::Cell<bool>,
+    /// Whether a prompt is put off for its model's side table ([`Self::put_prompts_off_for_the_side_table`]).
+    puts_off_for_the_table: std::cell::Cell<bool>,
     /// **The ring rule's asks** ([`Self::reserve_for_request`]): how many requests asked room for a drafter ring
     /// beside their promise, and how many of those asks the room road answered with the room.
     ring_asks: std::cell::Cell<(u64, u64)>,
@@ -22518,6 +22562,7 @@ impl ExecutorFlowRuntime {
             caching: true,
             leader_holds: true,
             leader_hold_waived: std::cell::Cell::new(false),
+            puts_off_for_the_table: std::cell::Cell::new(false),
             ring_asks: std::cell::Cell::new((0, 0)),
             room_given_now: std::cell::Cell::new(false),
             idle_wake_since: std::cell::Cell::new(None),
@@ -22792,6 +22837,50 @@ impl ExecutorFlowRuntime {
         shared.want_from_leaders(key, tokens, awaited);
         shared.leader_waited();
         Some(ServingRefusal::PrefixLeaderPrefilling { positions: awaited })
+    }
+
+    /// **From here on a prompt that is written sooner by waiting for its model's side table is put off**
+    /// ([`ServingRefusal::SideTableComing`]): a server's word, whose queue asks again once the table came. A one-shot
+    /// command has no such queue and reads the prompt's rows.
+    pub fn put_prompts_off_for_the_side_table(&self) {
+        self.puts_off_for_the_table.set(true);
+    }
+
+    /// Whether the model's side table is on its way into memory: a prompt put off for it waits on while it is.
+    #[must_use]
+    pub fn side_table_coming(&self) -> bool {
+        { self.executor.try_borrow() }.is_ok_and(|executor| executor.side_table_coming())
+    }
+
+    /// **Whether this request waits for its model's side table** ([`Self::put_prompts_off_for_the_side_table`]): what the
+    /// prefix cache and its seat hold of it is not written again, and the rest is asked about. Asked before anything is
+    /// touched, as [`Self::held_for_leader`] is.
+    fn held_for_the_side_table(
+        &self,
+        asking: RequestIdentity,
+        tokens: &[u32],
+        grid: usize,
+        offered: usize,
+    ) -> Option<ServingRefusal> {
+        if !self.puts_off_for_the_table.get() || !self.side_table_coming() {
+            return None;
+        }
+        let cached = || {
+            let key = self.prefix_key(asking).filter(|_| self.cache_live())?;
+            Some(
+                self.shared
+                    .try_borrow_mut()
+                    .ok()?
+                    .hit_now(key, tokens, grid),
+            )
+        };
+        let held = cached().unwrap_or(0).max(offered);
+        let to_write = tokens.get(held..)?;
+        let waits = { self.executor.try_borrow() }
+            .is_ok_and(|executor| executor.side_table_comes_first(to_write));
+        waits.then_some(ServingRefusal::SideTableComing {
+            positions: to_write.len(),
+        })
     }
 
     /// **The same runtime, its prefix cache keeping what leaves the device in host memory and on a
@@ -32652,6 +32741,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
         if !imaged
             && let Some(refusal) =
                 self.held_for_leader(asking, plan.accepted.tokens(), grid, offered, waived)
+        {
+            return Err(refusal);
+        }
+        // **So is the model's side table, where it comes from the disk sooner than this prompt's own rows would**
+        if let Some(refusal) =
+            self.held_for_the_side_table(asking, plan.accepted.tokens(), grid, offered)
         {
             return Err(refusal);
         }
