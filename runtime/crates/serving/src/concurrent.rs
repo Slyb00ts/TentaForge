@@ -788,6 +788,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// round whose turns ran more than two was walked seat by seat ([`round_was_walked`]), and its time is not taken
     /// into [`Self::round_cost`].
     round_passes: u64,
+    /// The rounds that have stepped a decoder so far ([`Self::rounds_stepped`]).
+    rounds_stepped: u64,
     /// The slices opened, the pauses taken and the prompt passes cut so far ([`Self::decode_gap_counts`]).
     gap_counts: (u64, u64, u64),
     /// **The prompt call the backend cut and holds** (ABI 80; a packed call's, ABI 82): each chunk's seat, its request and
@@ -934,6 +936,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             round_leads: false,
             round_spent: None,
             round_passes: 0,
+            rounds_stepped: 0,
             gap_counts: (0, 0, 0),
             held_cut: None,
             stopped_window: None,
@@ -1199,6 +1202,28 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     .saturating_sub(seat.flight.prefill_remaining()) as u64
             })
             .sum()
+    }
+
+    /// The rounds that have stepped a decoder so far, each counted once its last row is claimed. A round of first tokens
+    /// alone, which asks the device for nothing, is none.
+    #[must_use]
+    pub const fn rounds_stepped(&self) -> u64 {
+        self.rounds_stepped
+    }
+
+    /// **Whether the prompts seated here fill the next prompt call**: a request seated behind them is written no sooner
+    /// for being seated now.
+    #[must_use]
+    pub fn prompts_fill_a_call(&self) -> bool {
+        let (mut left, mut call) = (0_usize, self.rules.prefill_call_rows);
+        for seat in self.seated.iter().filter(|seat| seat.swapped_at.is_none()) {
+            let prompt = seat.flight.prefill_remaining();
+            if prompt > 0 {
+                left += prompt;
+                call = call.max(seat.flight.prefill_chunk_tokens());
+            }
+        }
+        left > 0 && left >= call
     }
 
     /// The entry these seats are admitted through.
@@ -2971,7 +2996,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .filter(|seat| seat.ready() && seat.flight.pending_decode().is_some())
     }
 
-    fn a_decoder_waits(&self) -> bool {
+    /// Whether anyone waits to decode: a seat whose prompt is written and whose next step is pending.
+    #[must_use]
+    pub fn a_decoder_waits(&self) -> bool {
         self.decoders().next().is_some()
     }
 
@@ -3036,6 +3063,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 self.last_offer = self.offer_before.or(self.last_offer);
                 return;
             }
+            self.rounds_stepped += 1;
             self.round_rows[1] = self.round_rows[0];
             // the new clients' round is of the same gap, where one of them reads on
             if std::mem::take(&mut self.round_leads) && self.decoders().count() > 1 {

@@ -5556,6 +5556,48 @@ const SEAT_ROOM_RETRY_MOST: Duration = Duration::from_millis(500);
 /// **How often a head waiting for its pool's blocks is asked again** though no request of its model finished.
 const BLOCKED_ASKED_AGAIN: Duration = Duration::from_secs(1);
 
+/// **How long the serve loop seats requests between two decode rounds.** Seating renders and tokenizes a prompt and may map
+/// and clear its seat's records: 4 to 11 ms a request of 1K for Qwen3.8 27B on a GB10, so a burst of 32 kept the clients
+/// that already decoded waiting for 0.1 to 0.35 s.
+const SEATING_SLICE: Duration = Duration::from_millis(20);
+
+/// **The seating between two decode rounds** ([`SEATING_SLICE`]), over every pass of the serve loop in between: the loop
+/// takes a pass for each row a round hands out, so a bound of one pass would let a round of 32 rows seat for 32 slices.
+/// The requests it leaves are seated behind the next round, in their order.
+#[derive(Default)]
+struct SeatingSlice {
+    spent: Duration,
+    /// The rounds each model had stepped when the slice began.
+    rounds: Vec<u64>,
+}
+
+impl SeatingSlice {
+    /// A pass begins, `models` saying of each model whether a decoder waits there and the rounds it has stepped: a new
+    /// slice, once every model where one waits has stepped a round since the last one began.
+    fn begin_pass(&mut self, models: impl Iterator<Item = (bool, u64)> + Clone) {
+        let every_decoder_stepped = models
+            .clone()
+            .enumerate()
+            .all(|(model, (waits, rounds))| !waits || self.rounds.get(model) != Some(&rounds));
+        if every_decoder_stepped {
+            self.spent = Duration::ZERO;
+            self.rounds.clear();
+            self.rounds.extend(models.map(|(_, rounds)| rounds));
+        }
+    }
+
+    /// Whether the model at hand leaves its other requests for the next slice, `pass` spent in this pass so far. It takes
+    /// them all where nobody decodes, and goes on past the slice until its seated prompts fill its next prompt call:
+    /// a call with room in it would write the prompt of a request seated now.
+    fn is_over(&self, pass: Duration, a_decoder_waits: bool, prompts_fill_a_call: bool) -> bool {
+        a_decoder_waits && prompts_fill_a_call && self.spent + pass >= SEATING_SLICE
+    }
+
+    fn end_pass(&mut self, pass: Duration) {
+        self.spent += pass;
+    }
+}
+
 /// **How often a wait that has not moved is said again.**
 const ROOM_WAIT_SAID_EVERY: Duration = Duration::from_secs(10);
 
@@ -7422,6 +7464,7 @@ impl ServingHost {
         // blocks ends on the pool's measured drain, not on a fixed time.
         let mut watches: Vec<tenta_serving::drain::DrainWatch> =
             vec![tenta_serving::drain::DrainWatch::new(); self.models.len()];
+        let mut seating = SeatingSlice::default();
         // Each model's own bound, from its own seat count.
         let holding: Vec<usize> = room
             .iter()
@@ -7708,6 +7751,12 @@ impl ServingHost {
             // **Seating, per model and against that model's own seat count.** A model whose seats
             // are full leaves its clients waiting; it does not take a seat from another model and
             // it does not stop another model being seated.
+            let decoding = drivers
+                .iter()
+                .map(|driver| (driver.a_decoder_waits(), driver.rounds_stepped()));
+            seating.begin_pass(decoding.clone());
+            let a_decoder_waits = decoding.clone().any(|(waits, _)| waits);
+            let pass_began = Instant::now();
             for index in 0..self.models.len() {
                 // **A queued client that has gone is not seated** (TF-P02-026): a request waiting
                 // for a seat or for the pool's blocks has written nothing a failed write could
@@ -7764,7 +7813,13 @@ impl ServingHost {
                 let mut put_off: Vec<Waiting> = Vec::new();
                 // A put-off request keeps its seat in the count (critic M2): the requests behind it
                 // do not take the seats it will be seated in once its leader published.
-                while open[index].len() + put_off.len() < room[index] {
+                while open[index].len() + put_off.len() < room[index]
+                    && !seating.is_over(
+                        pass_began.elapsed(),
+                        a_decoder_waits,
+                        drivers[index].prompts_fill_a_call(),
+                    )
+                {
                     let epoch = assemblies[index].runtime.prefix_leader_epoch();
                     // (a leader that stops writing for its patience is dropped, which moves the epoch: the head is
                     // asked again then, however long it has waited)
@@ -8468,6 +8523,7 @@ impl ServingHost {
                     noted[index].retain(|ticket| queued.contains(ticket));
                 }
             }
+            seating.end_pass(pass_began.elapsed());
             seat_span.stop(tenta_serving::hot_trace::Point::ServeSeat);
             // **A model with nothing seated takes no turn, so it gives its idle room here** (the memory plan's A12, point
             // 2): where another model of its device is short, the one holding the device's oldest idle context gives it
@@ -9841,6 +9897,63 @@ pub(crate) mod tests {
     use tenta_serving::{ConfigDomain, SchemaId};
 
     mod pass_runtime;
+
+    /// **A burst's seating holds no decoder longer than one slice and one request between two rounds**, whatever number of
+    /// passes a round takes: a client decodes, 31 requests arrive. Every slice seats at least one, a request dearer than
+    /// the slice alone; prompts that do not fill a call are seated until they do; with nobody decoding one pass seats all.
+    ///
+    /// **Mutation caught:** the slice counted a pass (four slices a round), asked before the first request (a dear seating
+    /// never seats anyone), or the decoder not asked for (a burst on an idle server takes a round a few requests).
+    #[test]
+    fn a_burst_is_seated_in_slices_while_somebody_decodes() {
+        // what each round's four passes of the loop seat, `fill` seated prompts filling a call
+        let seat = |each: Duration, decodes: bool, fill: usize| {
+            let (mut slice, mut left) = (SeatingSlice::default(), 31_usize);
+            let mut rounds: Vec<Duration> = Vec::new();
+            while left > 0 {
+                let mut spent = Duration::ZERO;
+                for _ in 0..4 {
+                    slice.begin_pass(std::iter::once((decodes, rounds.len() as u64)));
+                    let mut pass = Duration::ZERO;
+                    while left > 0 && !slice.is_over(pass, decodes, 31 - left >= fill) {
+                        (pass, left) = (pass + each, left - 1);
+                    }
+                    slice.end_pass(pass);
+                    spent += pass;
+                }
+                rounds.push(spent);
+            }
+            rounds
+        };
+        let each = Duration::from_millis(8);
+        let rounds = seat(each, true, 1);
+        assert_eq!(rounds.len(), 11, "three of 8 ms a round: {rounds:?}");
+        assert!(rounds.iter().all(|spent| *spent < SEATING_SLICE + each));
+        let dear = SEATING_SLICE * 3;
+        assert_eq!(seat(dear, true, 1), vec![dear; 31]);
+        assert_eq!(seat(each, true, 10)[..2], [each * 10, each * 3]);
+        assert_eq!(seat(each, false, 1), vec![each * 31]);
+    }
+
+    /// **A slice is spent for every model until each one's clients have stepped**: two models share the loop, and a round
+    /// of the one buys no second slice out of the other's wait. A model where nobody decodes is waited for by nobody.
+    #[test]
+    fn a_seating_slice_begins_again_once_every_decoding_model_has_stepped() {
+        let mut slice = SeatingSlice::default();
+        slice.begin_pass([(true, 5), (true, 9)].into_iter());
+        slice.end_pass(SEATING_SLICE);
+        for (models, over) in [
+            ([(true, 5), (true, 9)], true),
+            ([(true, 6), (true, 9)], true),
+            ([(true, 6), (true, 10)], false),
+        ] {
+            slice.begin_pass(models.into_iter());
+            assert_eq!(slice.is_over(Duration::ZERO, true, true), over);
+        }
+        slice.end_pass(SEATING_SLICE);
+        slice.begin_pass([(true, 7), (false, 10)].into_iter());
+        assert!(!slice.is_over(Duration::ZERO, true, true));
+    }
 
     /// **One card's loss at an idle wake fences that model's wake alone** (the review of e3edec5e7, its High: the wake's
     /// error ended `tenta serve` with every other model): of two models, the first's wake answers a lost device and the
