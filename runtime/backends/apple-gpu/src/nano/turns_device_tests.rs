@@ -20,11 +20,11 @@ use super::plan::{NanoPlace, StreamsWrite};
 use super::products::{Inputs, NanoTiles, Run, chained, pack};
 use super::turns::{
     Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, TURNED, coder_grid, listed,
-    shared_grid,
+    shared_grid, tallest,
 };
 use super::units::{
     Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, clipped, exponential, half_bytes,
-    held, nibble, tiles_of,
+    held, nibble, run_sum, tiles_of,
 };
 
 const CLEAN: [u8; 4] = u32::MAX.to_le_bytes();
@@ -183,13 +183,28 @@ fn dot(query: &[f32], codes: &[u8]) -> f32 {
     four(sums)
 }
 
-fn index_score(query: &[f32], gate: &[f32], codes: &[u8]) -> f32 {
+fn index_score(query: &[f32], gate: &[f32], codes: &[u8], kind: RowKind) -> f32 {
     let heads = query.chunks(INDEX).zip(gate);
     heads.fold(0., |score, (query, gate)| {
-        dot(query, codes)
-            .max(0.)
-            .mul_add(gate * 0.044_194_173, score)
+        let own = match kind {
+            RowKind::Prompt => {
+                let query = query.iter().map(|&value| in_half(value));
+                run_sum(&query.zip(codes).map(times).collect::<Vec<_>>())
+            }
+            RowKind::Decode => dot(query, codes),
+        };
+        own.max(0.).mul_add(gate * 0.044_194_173, score)
     })
+}
+
+/// A value as FP16 holds it.
+fn in_half(value: f32) -> f32 {
+    tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(value))
+}
+
+/// An FP16 value times a stored code: exact.
+fn times((value, &code): (f32, &u8)) -> f32 {
+    value * tenta_numerics::nvfp4::e4m3_value(code)
 }
 
 /// The best [`LIMIT`] of `scores` in order, the earlier first among equals.
@@ -205,31 +220,30 @@ fn share(below: f32) -> f32 {
     if below < -80. { 0. } else { exponential(below) }
 }
 
-/// One head over the stored rows of `positions`, 128 of them a turn.
+/// One head of a prompt row over the stored `rows`, 32 of them a turn, each sum the matrix unit's.
 fn attended(query: &[f32], rows: &[&[u8]]) -> Vec<f32> {
     let (mut peak, mut mass) = (f32::NEG_INFINITY, 0f32);
     let mut sums = vec![0f32; SIDE_WIDTH];
-    for turn in rows.chunks(128) {
-        let scores = turn
-            .iter()
-            .map(|row| dot(query, &row[..SIDE_WIDTH]) * (1. / 16.))
-            .collect::<Vec<_>>();
+    for turn in rows.chunks(32) {
+        let score = |row: &&[u8]| {
+            let products = query.iter().copied().zip(&row[..SIDE_WIDTH]).map(times);
+            run_sum(&products.collect::<Vec<_>>()) * (1. / 16.)
+        };
+        let scores = turn.iter().map(score).collect::<Vec<_>>();
         let next = scores.iter().fold(peak, |most, &score| most.max(score));
         let shrink = share(peak - next);
         peak = next;
-        let shares = scores.iter().map(|&score| share(score - next));
-        let shares = shares.collect::<Vec<_>>();
-        let lane = |at: usize| shares.get(at).copied().unwrap_or(0.);
-        let parts: [f32; 4] =
-            std::array::from_fn(|part| total(std::array::from_fn(|at| lane(32 * part + at))));
-        mass = mass * shrink + (((parts[0] + parts[1]) + parts[2]) + parts[3]);
-        for sum in &mut sums {
-            *sum *= shrink;
+        let mut shares = [0f32; 32];
+        for (own, score) in shares.iter_mut().zip(scores) {
+            *own = in_half(share(score - next));
         }
-        for (share, row) in shares.iter().zip(turn) {
-            for (sum, &code) in sums.iter_mut().zip(&row[SIDE_WIDTH..]) {
-                *sum = share.mul_add(tenta_numerics::nvfp4::e4m3_value(code), *sum);
+        mass = mass * shrink + total(shares);
+        for (at, sum) in sums.iter_mut().enumerate() {
+            let mut products = [0f32; 32];
+            for ((own, share), row) in products.iter_mut().zip(shares).zip(turn) {
+                *own = times((share, &row[SIDE_WIDTH + at]));
             }
+            *sum = sum.mul_add(shrink, run_sum(&products));
         }
     }
     sums.iter().map(|sum| sum / mass).collect()
@@ -713,6 +727,7 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
                 let (from, grid) = listed(down == 1, height);
                 let grid = &grids[grid / 4..][..3];
                 assert_eq!((grid[0], grid[2]), (across, 1));
+                assert!(height >= tallest(banks) || grid[1] == 0);
                 // the least height that holds what is left past the full ones
                 let least = TILE_JOBS.get(height + 1).map_or(1, |&below| below + 1);
                 for tile in list[from * 3..][..grid[1] as usize * 3].chunks(3) {
@@ -868,7 +883,7 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
     let turns = NanoTurns::compile(device).expect("the kernels");
     let mut draw = Draw::new();
     // over a turn of positions, before and behind the limit, and past a wave of extents
-    for (base, rows) in [(120, 20), (LIMIT, 5), (LIMIT * (WAVE + 1) + 300, 5)] {
+    for (base, rows) in [(120, 20), (LIMIT + 60, 11), (LIMIT * (WAVE + 1) + 300, 5)] {
         let span = PassSpan {
             kind: RowKind::Prompt,
             first: 0,
@@ -943,23 +958,30 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             &wanted[from..from + INDEX]
         };
 
-        let asked = draw.halves(rows * INDEX_SIDES * INDEX);
+        // no FP16 holds what a row asks its index with
+        let asked = draw.halves(rows * INDEX_SIDES * INDEX).into_iter();
+        let asked = asked.map(|value| value * 1.0001).collect::<Vec<_>>();
         let gate = draw.halves(rows * INDEX_SIDES);
         let query = small(&mut draw, rows * SIDES * SIDE_WIDTH);
         let listed = base >= LIMIT;
-        let positions = (0..rows).map(|row| {
-            let seen = base + row + 1;
-            if !listed {
-                return (0..seen).collect();
-            }
-            let query = &asked[row * INDEX_SIDES * INDEX..][..INDEX_SIDES * INDEX];
-            let gate = &gate[row * INDEX_SIDES..][..INDEX_SIDES];
-            let scores = (0..seen).map(|at| index_score(query, gate, index(at)));
-            best(&scores.collect::<Vec<_>>())
-        });
-        let positions = positions.collect::<Vec<Vec<usize>>>();
-        let answers = |one: fn(&[f32], &[&[u8]]) -> Vec<f32>| {
-            let rows = positions.iter().enumerate().flat_map(|(row, positions)| {
+        let picks = |kind: RowKind| {
+            let positions = (0..rows).map(|row| {
+                let seen = base + row + 1;
+                if !listed {
+                    return (0..seen).collect();
+                }
+                let query = &asked[row * INDEX_SIDES * INDEX..][..INDEX_SIDES * INDEX];
+                let gate = &gate[row * INDEX_SIDES..][..INDEX_SIDES];
+                let scores = (0..seen).map(|at| index_score(query, gate, index(at), kind));
+                best(&scores.collect::<Vec<_>>())
+            });
+            positions.collect::<Vec<Vec<usize>>>()
+        };
+        let kinds = [RowKind::Prompt, RowKind::Decode];
+        let positions = kinds.map(picks);
+        let answers = |kind: RowKind, one: fn(&[f32], &[&[u8]]) -> Vec<f32>| {
+            let positions = positions[kind as usize].iter().enumerate();
+            let rows = positions.flat_map(|(row, positions)| {
                 let rows = positions.iter().map(|&at| stored(at)).collect::<Vec<_>>();
                 let heads =
                     query[row * SIDES * SIDE_WIDTH..][..SIDES * SIDE_WIDTH].chunks(SIDE_WIDTH);
@@ -967,27 +989,25 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             });
             rows.collect::<Vec<_>>()
         };
-        let (answers, in_turns) = (answers(attended), answers(attended_in_turns));
+        let in_turns = answers(RowKind::Decode, attended_in_turns);
+        let answers = answers(RowKind::Prompt, attended);
 
         // a seat's rows from the pass's start on, and one behind other seats' rows, which are no numbers here
         for (from, count, first) in [(0, rows, 0), (rows - 1, 1, 0), (0, 1, 0), (0, 1, 2)] {
-            let own = PassSpan {
-                kind: RowKind::Prompt,
+            let [own, decoded] = kinds.map(|kind| PassSpan {
+                kind,
                 first,
                 base: base + from,
                 rows: count,
-            };
-            let decoded = PassSpan {
-                kind: RowKind::Decode,
-                ..own
-            };
+            });
             let all = first + count + 1;
-            let cut = |values: &[f32], width: usize| {
+            let beside = |values: &[f32], width: usize| {
                 let mut beside = vec![f32::NAN; all * width];
                 beside[first * width..][..count * width]
                     .copy_from_slice(&values[from * width..][..count * width]);
-                floats_of(device, &beside)
+                beside
             };
+            let cut = |values: &[f32], width: usize| floats_of(device, &beside(values, width));
             // the rows of a slot are the seat's, and those beside them stay what they were
             let alone = |out: &MetalBuffer, bytes: usize| {
                 let (before, own) = out.as_bytes().split_at(first * bytes);
@@ -998,10 +1018,10 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let mut status = silent(device, all);
             let asked = cut(&asked, INDEX_SIDES * INDEX);
             let gate = cut(&gate, INDEX_SIDES);
-            let mut picked = empty(device, all * LIMIT * 4);
-            for own in [own, decoded].into_iter().filter(|_| listed) {
+            let mut picks = kinds.map(|_| empty(device, all * LIMIT * 4));
+            let asking = [own, decoded].into_iter().zip(&mut picks);
+            for (own, picked) in asking.filter(|_| listed) {
                 let mut scores = empty(device, all * TURNED);
-                picked = empty(device, all * LIMIT * 4);
                 for wave in own.waves() {
                     for (place, at) in wave.clone().enumerate() {
                         let from = (&extents[at], BLOCK);
@@ -1012,21 +1032,24 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                     }
                     run(
                         device,
-                        turns.pick(own, &wave, [&mut scores, &mut picked, &mut status], 9),
+                        turns.pick(own, &wave, [&mut scores, picked, &mut status], 9),
                     );
                 }
                 clean(&status);
-                let own = alone(&picked, LIMIT * 4);
-                for (own, wanted) in own.chunks(LIMIT * 4).zip(&positions[from..]) {
+                let positions = &positions[own.kind as usize][from..];
+                let own = alone(picked, LIMIT * 4);
+                for (own, wanted) in own.chunks(LIMIT * 4).zip(positions) {
                     let wanted = super::words(wanted.iter().map(|&at| at as u32));
                     assert_eq!(apart(own, &wanted), 0, "the picks from {base}");
                 }
             }
+            let halves = half_bytes(&beside(&query, SIDES * SIDE_WIDTH));
+            let halves = held(device, &halves).expect("the queries");
             let query = cut(&query, SIDES * SIDE_WIDTH);
             let mut out = empty(device, all * SIDES * SIDE_WIDTH * 2);
             let places = extents.iter_mut().collect();
             let to = [&mut out, &mut status];
-            let sides = [&query, &picked];
+            let sides = [&halves, &picks[0]];
             run(
                 device,
                 turns.attend(own, sides, (places, BLOCK), listed, to, 9),
@@ -1042,12 +1065,13 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let mut scores = empty(device, all * TURNED);
             let mut sums = empty(device, all * TURNED);
             let places = (extents.iter_mut().collect(), BLOCK);
+            let sides = [&query, &picks[1]];
             run(
                 device,
                 turns.weigh(decoded, sides, places, listed, &mut scores),
             );
             let places = (extents.iter_mut().collect(), BLOCK);
-            let sides = [&scores, &picked];
+            let sides = [&scores, &picks[1]];
             run(
                 device,
                 turns.gather(decoded, sides, places, listed, &mut sums),
@@ -1064,6 +1088,51 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                 "{count} decode rows from {base} at {first}"
             );
         }
+    }
+}
+
+/// A wave's best positions among few different scores, most of them equal to the least that enters, and a wave of which
+/// none enters: the earlier position first.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn the_earlier_of_equal_scores_is_picked() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let turns = NanoTurns::compile(device).expect("the kernels");
+    let mut draw = Draw::new();
+    let span = PassSpan {
+        kind: RowKind::Prompt,
+        first: 0,
+        base: LIMIT * (2 * WAVE + 1) + 300,
+        rows: 3,
+    };
+    let of_row = (1 + WAVE) * LIMIT;
+    let mut scores = empty(device, span.rows * TURNED);
+    let mut picked = empty(device, span.rows * LIMIT * 4);
+    let mut status = silent(device, span.rows);
+    let mut all = vec![Vec::new(); span.rows];
+    for (at, wave) in span.waves().enumerate() {
+        let mut room = super::floats(scores.as_bytes());
+        for (row, all) in all.iter_mut().enumerate() {
+            let own = &mut room[row * of_row + LIMIT..][..WAVE * LIMIT];
+            // the last wave of the middle row holds nothing above what is kept
+            let level = |bits: u32| match (at, row) {
+                (2, 1) => -1.,
+                _ => [-1., 0., 0.5, 0.5, 0.5, 0.75, -0.25, 2.][(bits >> 13) as usize % (6 + at)],
+            };
+            own.fill_with(|| level(draw.next()));
+            let seen = span.base + row + 1 - wave.start * LIMIT;
+            all.extend_from_slice(&own[..seen.min(WAVE * LIMIT)]);
+        }
+        scores.write(&float_bytes(&room)).expect("the scores");
+        let out = [&mut scores, &mut picked, &mut status];
+        run(device, turns.pick(span, &wave, out, 9));
+    }
+    clean(&status);
+    for (row, all) in all.iter().enumerate() {
+        let wanted = super::words(best(all).into_iter().map(|at| at as u32));
+        let own = &picked.as_bytes()[row * LIMIT * 4..][..LIMIT * 4];
+        assert_eq!(apart(own, &wanted), 0, "row {row}");
     }
 }
 

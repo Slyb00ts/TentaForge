@@ -8193,8 +8193,9 @@ impl NanoDelta {
         Ok(MetalDispatch::checked(
             pipeline,
             bindings,
-            [heads as usize * 64, 1, 1],
-            [fixed_threads(pipeline, SIMD_WIDTH)?, 1, 1],
+            // four SIMD groups together, two of a head's 64 state rows each
+            [heads as usize * 8, 1, 1],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 }

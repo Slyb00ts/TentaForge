@@ -1673,6 +1673,17 @@ pub(crate) fn may_share_host_memory(backend: Backend) -> bool {
     !matches!(backend, Backend::Amd) && !discrete_by_architecture(backend)
 }
 
+/// **Whether an ended process's memory comes back behind its end** on `backend`'s device, so that a start right behind a
+/// server that was stopped waits for it (`main::wait_for_an_ended_server`). Measured on the Apple GPU: 0.66 s behind the
+/// end of a server of 57 GB.
+pub(crate) const fn memory_comes_back_late(backend: Backend) -> bool {
+    match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => true,
+        _ => false,
+    }
+}
+
 /// **The system memory reading where `/proc/meminfo` may be absent**: `MemAvailable` where it is read, else the operating
 /// system's own call (Windows, the NVIDIA backend's driver layer), else the unread reading. Read by the consumers whose answer
 /// moves no pool: a graph server's account (TF-P02-080 NV-2, an unread reading refuses it by name), the drafter's pageable room

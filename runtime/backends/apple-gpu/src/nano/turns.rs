@@ -60,6 +60,13 @@ pub(super) const fn listed(down: bool, at: usize) -> (usize, usize) {
     (at * LISTED, grid * GRID)
 }
 
+/// **The first of [`TILE_JOBS`] the jobs of the experts' `banks` fill**: 64 jobs, but 32 where both banks are MXFP4. Lower tiles
+/// leave fewer rows empty behind an expert's last job, and an MXFP4 product costs no more a row in them; one that decodes its
+/// blocks first does (`evidence/TF-P02-142/apple-long-prompts-20261225.md`).
+pub(super) fn tallest(banks: [NanoPlace; 2]) -> usize {
+    usize::from(banks.into_iter().all(crossed))
+}
+
 /// The most jobs of a decode pass.
 const STEP_JOBS: usize = STEP_ROWS * ROUTE_PICKS;
 
@@ -130,7 +137,7 @@ pub(super) struct NanoTurns {
     /// Rows with an index, and without one.
     cache: [MetalPipeline; 2],
     norm: [MetalPipeline; 2],
-    score: MetalPipeline,
+    score: [MetalPipeline; 2],
     pick: MetalPipeline,
     /// A prompt's attention over every position a row sees, and over those picked for it.
     attend: [MetalPipeline; 2],
@@ -213,8 +220,9 @@ impl NanoTurns {
             &format!("#define NANO_STEP_JOBS {STEP_JOBS}\n"),
             include_str!("../nano_math.metal"),
             include_str!("../nano_turns.metal"),
+            include_str!("../nano_picked.metal"),
         ];
-        let library = device.compile(&source.concat())?;
+        let library = device.compile_packed_numeric(&source.concat())?;
         let kernel = |name: &str, threads: usize, constants: &[u32]| {
             let pipeline = device.pipeline_with(&library, name, constants)?;
             let maximum = pipeline.max_threads_per_threadgroup();
@@ -254,7 +262,10 @@ impl NanoTurns {
                 kernel("nano_cache_rows", 32, &[1])?,
             ],
             norm: both("nano_norm_rows", 32, [0; 2])?,
-            score: kernel("nano_score_rows", SCORED, &[])?,
+            score: [
+                kernel("nano_score_tiles", TURN_THREADS, &[])?,
+                kernel("nano_score_rows", SCORED, &[])?,
+            ],
             pick: kernel("nano_pick_rows", 256, &[])?,
             attend: [
                 kernel("nano_attend_rows", TURN_THREADS, &[0])?,
@@ -463,6 +474,7 @@ impl NanoTurns {
             ],
         )?;
         let own = [LISTED].into_iter().chain(banks.map(across));
+        let own = own.chain([tallest(banks)]);
         Ok(MetalDispatch::checked(
             &self.start,
             vec![
@@ -705,8 +717,13 @@ impl NanoTurns {
         )?;
         let args = [span.base, span.rows, start, count, column].map(|word| word as u32);
         let index = MetalView::new(extent, index_at(block), INDEX_PLANE_BYTES)?;
+        // a prompt's rows go to the matrix units, a tile of them a threadgroup
+        let [positions, asking] = match span.kind {
+            RowKind::Prompt => [SCORED / 2, 2 * ASKING],
+            RowKind::Decode => [SCORED, ASKING],
+        };
         Ok(MetalDispatch::checked(
-            &self.score,
+            &self.score[span.kind as usize],
             vec![
                 MetalBinding::ReadAt(index),
                 span.of(query, INDEX_SIDES * INDEX * 4)?,
@@ -714,7 +731,7 @@ impl NanoTurns {
                 span.scored(scores)?,
                 MetalBinding::Inline(words(args)),
             ],
-            [count.div_ceil(SCORED), span.rows.div_ceil(ASKING), 1],
+            [count.div_ceil(positions), span.rows.div_ceil(asking), 1],
             [SCORED, 1, 1],
         ))
     }
@@ -772,7 +789,8 @@ impl NanoTurns {
         })
     }
 
-    /// **A prompt's rows of `span` attend** to every position up to their own, or to those `picked` for them, in FP16.
+    /// **A prompt's rows of `span` attend** on the matrix units to every position up to their own, or to those `picked` for
+    /// them, their queries and their answers in FP16.
     pub(super) fn attend<'a>(
         &'a self,
         span: PassSpan,
@@ -788,14 +806,14 @@ impl NanoTurns {
         Ok(MetalDispatch::checked(
             &self.attend[usize::from(listed)],
             vec![
-                span.of(query, ROW * 4)?,
+                span.of(query, ROW * 2)?,
                 Self::places(NAME, span, extents, listed)?,
                 span.of(picked, LIMIT * 4)?,
                 span.of_mut(out, ROW * 2)?,
                 span.reports(status)?,
                 MetalBinding::Inline(words([span.base as u32, plane_at(block) as u32, site])),
             ],
-            [SIDES / HEADS, span.rows, 1],
+            [span.rows, 1, 1],
             [TURN_THREADS, 1, 1],
         ))
     }

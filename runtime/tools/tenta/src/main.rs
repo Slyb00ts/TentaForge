@@ -12879,10 +12879,38 @@ const fn one_shot_under_a_ceiling(command: Command) -> bool {
 ///
 /// What [`memory_ceiling::RamState::new`] refuses.
 fn hold_the_ram_ceiling(arguments: &Arguments) -> Result<(), String> {
+    wait_for_an_ended_server(arguments);
     hold_initial_ram(arguments, || InitialRam {
         available: crate::backend::cpu_system_memory().available(),
         total: memory_ceiling::host_memory_total(),
     })
+}
+
+/// **Lets the memory of a server that has just ended come back before a start plans over what is left**, where the device
+/// gives it back behind the process's end ([`crate::backend::memory_comes_back_late`]): a restart otherwise finds the card
+/// full and is refused, or leaves its drafter out. Only a start whose models do not fit what is available waits, and only
+/// while more comes ([`memory_ceiling::wait_for_memory`]).
+fn wait_for_an_ended_server(arguments: &Arguments) {
+    if !plans_under_a_ceiling(arguments.command)
+        || !crate::backend::memory_comes_back_late(arguments.backend)
+    {
+        return;
+    }
+    let models = arguments.models.iter();
+    let models = models
+        .map(|declared| memory_ceiling::bytes_on_disk(&declared.path))
+        .sum();
+    let came = memory_ceiling::wait_for_memory(
+        models,
+        || crate::backend::cpu_system_memory().available(),
+        std::thread::sleep,
+    );
+    if let Some((first, now)) = came {
+        println!(
+            "tenta {} waited for memory: {first} bytes were available, {now} are now",
+            plan_word()
+        );
+    }
 }
 
 #[derive(Clone, Copy)]

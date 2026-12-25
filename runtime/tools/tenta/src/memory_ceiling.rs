@@ -243,6 +243,74 @@ impl MemoryCeiling {
     }
 }
 
+/// How often [`wait_for_memory`] reads.
+const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The readings in a row without growth behind which it waits no longer, two seconds of them: a server's memory stood for
+/// 0.66 s behind the end of its process before it came back at once
+/// (`evidence/TF-P02-142/apple-restart-memory-20261225.md`).
+const STILL_READINGS: usize = 8;
+
+/// The most readings it takes, twenty seconds of them.
+const MOST_READINGS: usize = 80;
+
+/// What a reading must have gained to count as growth.
+const GROWTH: u64 = 64 << 20;
+
+/// **Waits while memory comes back that `models`, the bytes of the files a start loads, need**: from a first reading under
+/// 5/4 of them until one holds that much, until [`STILL_READINGS`] in a row bring nothing, or for [`MOST_READINGS`].
+/// Answers the first reading and the last where memory came, and nothing where there was nothing to wait for.
+pub(crate) fn wait_for_memory(
+    models: u64,
+    mut read: impl FnMut() -> Option<u64>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Option<(u64, u64)> {
+    let asked = models.saturating_add(models / 4);
+    let first = read()?;
+    let (mut now, mut most, mut still) = (first, first, 0);
+    for _ in 0..MOST_READINGS {
+        if now >= asked || still == STILL_READINGS {
+            break;
+        }
+        wait(READ_EVERY);
+        now = read()?;
+        if now >= most.saturating_add(GROWTH) {
+            (most, still) = (now, 0);
+        } else {
+            still += 1;
+        }
+    }
+    (most > first).then_some((first, now))
+}
+
+/// The bytes a model's files take on disk: a directory's files, a split file's members, or the file's own; none where
+/// nothing can be read, which the load says by name.
+pub(crate) fn bytes_on_disk(path: &std::path::Path) -> u64 {
+    const FIRST: &str = "-00001-of-";
+    let own = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |own| own.len());
+    let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+    let (directory, stem) = match name.and_then(|name| name.split_once(FIRST)) {
+        _ if path.is_dir() => (Some(path), ""),
+        Some((stem, _)) => (path.parent(), stem),
+        None => return own(path),
+    };
+    let entries = directory.and_then(|directory| std::fs::read_dir(directory).ok());
+    let files = entries.into_iter().flatten().flatten();
+    let members = files.filter(|entry| {
+        let name = entry.file_name();
+        let member = |name: &str| {
+            let rest = name.strip_prefix(stem);
+            rest.is_some_and(|rest| stem.is_empty() || rest.contains("-of-"))
+        };
+        name.to_str().is_some_and(member)
+    });
+    members
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .map(|path| own(&path))
+        .sum()
+}
+
 /// The host's available memory as a one-shot command read it before anything of its own was in it
 /// ([`note_host_available_at_start`]).
 static HOST_AVAILABLE_AT_START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2406,6 +2474,77 @@ fn total_of(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A start waits for the memory of a server that has just ended, and for nothing else**: it reads through a still
+    /// stretch as long as the measured one, ends as soon as the models fit, takes what came where they never do, and a
+    /// start whose models fit, or that nobody gives anything, waits not at all or two seconds.
+    ///
+    /// **Mutation:** end at the first reading that brought nothing: the start behind a server of 57 GB sees 40 GB.
+    #[test]
+    fn a_start_waits_for_the_memory_of_an_ended_server() {
+        const GB: u64 = 1_000_000_000;
+        const MODELS: u64 = 56 * GB;
+        let run = |models: u64, readings: &[(usize, u64)]| {
+            let (at, waited) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let read = || {
+                let taken = at.replace(at.get() + 1);
+                let own = readings.iter().rev().find(|own| own.0 <= taken);
+                own.map(|own| own.1)
+            };
+            let came = wait_for_memory(models, read, |step| {
+                assert_eq!(step, READ_EVERY);
+                waited.set(waited.get() + 1);
+            });
+            (came, waited.get())
+        };
+        // 0.75 s of nothing, then two steps
+        let behind = [(0, 40 * GB), (3, 55 * GB), (5, 97 * GB)];
+        assert_eq!(run(MODELS, &behind), (Some((40 * GB, 97 * GB)), 5));
+        // more comes, and never enough
+        let short = [(0, 40 * GB), (2, 50 * GB)];
+        let (came, waited) = run(MODELS, &short);
+        assert_eq!(came, Some((40 * GB, 50 * GB)));
+        assert_eq!(waited, 2 + STILL_READINGS);
+        // what comes later than the still stretch is not waited for
+        let late = [(0, 40 * GB), (STILL_READINGS + 1, 97 * GB)];
+        assert_eq!(run(MODELS, &late), (None, STILL_READINGS));
+        // a drift is no growth
+        let drift = (0..200).map(|at| (at, 40 * GB + at as u64 * 1_000));
+        let drift = drift.collect::<Vec<_>>();
+        assert_eq!(run(MODELS, &drift), (None, STILL_READINGS));
+        // growth without an end is waited for twenty seconds
+        let slow = (0..200).map(|at| (at, 10 * GB + at as u64 * (100 << 20)));
+        let slow = slow.collect::<Vec<_>>();
+        assert_eq!(run(MODELS, &slow).1, MOST_READINGS);
+        // models that fit, no models, and a host that is not read
+        assert_eq!(run(MODELS, &[(0, 97 * GB)]), (None, 0));
+        assert_eq!(run(0, &[(0, GB)]), (None, 0));
+        assert_eq!(run(MODELS, &[]), (None, 0));
+    }
+
+    /// A split file counts its members and no neighbour, a directory its files, and a path of nothing no byte.
+    #[test]
+    fn a_models_files_are_all_counted() {
+        let directory = std::env::temp_dir().join(format!("tenta-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(directory.join("inner")).expect("a directory");
+        for (name, bytes) in [
+            ("own-00001-of-00002.gguf", 5),
+            ("own-00002-of-00002.gguf", 7),
+            ("own.gguf", 11),
+            ("other-00001-of-00002.gguf", 13),
+        ] {
+            std::fs::write(directory.join(name), vec![0; bytes]).expect("a file");
+        }
+        let of = |name: &str| bytes_on_disk(&directory.join(name));
+        let read = [
+            of("own-00001-of-00002.gguf"),
+            of("own.gguf"),
+            of("none.gguf"),
+            bytes_on_disk(&directory),
+        ];
+        std::fs::remove_dir_all(&directory).expect("the directory goes");
+        assert_eq!(read, [12, 11, 0, 36]);
+    }
 
     /// **Every placed streaming window is noted, and each plan sees the others'** (the review of fa0960337, its High: two
     /// replicas each placed a window in one remainder): a model's window on a card replaces its earlier note, a second

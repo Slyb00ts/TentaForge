@@ -12,7 +12,7 @@ use crate::nano_price::{
     CHANNELS, HISTORY_BYTES, MATRIX_BYTES, RECURRENT_HEADS, WAITING_BYTES, WAITING_ROWS,
 };
 
-use super::rows::{NanoRows, Waits, rows_at, rows_at_mut};
+use super::rows::{NanoRows, RUN, Waits, rows_at, rows_at_mut};
 use super::units::{Draw, held};
 use super::words;
 
@@ -139,6 +139,19 @@ fn a_verifys_rows_wait_and_the_kept_ones_are_stored_by_the_next_pass() {
     }
     let answer = |row: usize| &alone.answers[row * ANSWER * 4..][..ANSWER * 4];
     let mut checks = 0;
+    // and in passes of any length, on both sides of a run of the convolution and across its runs
+    for cuts in [&[ROWS][..], &[RUN, RUN + 1, 7], &[1, 2, RUN + 5, 8]] {
+        let mut own = Seat::new(device);
+        let mut first = 0;
+        for &count in cuts {
+            own.run(device, kernels, &block, first..first + count, None, 0);
+            first += count;
+            let (history, matrix) = &behind[first];
+            assert!(own.history.as_bytes() == history && own.matrix.as_bytes() == matrix);
+            checks += 1;
+        }
+        assert!(first == ROWS && own.answers == alone.answers, "{cuts:?}");
+    }
     // a room holds a part for every recurrent block, and no part is another's
     for (at, first) in [(0, 1..=WAITING_ROWS), (31, 3..=4)] {
         for rows in first {

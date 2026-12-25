@@ -141,13 +141,45 @@ kernel void nano_write_sum_rows(device packed_float4 *streams [[buffer(0)]],
 
 // ---- recurrent attention --------------------------------------------------------
 
+// What a lane carries of its four channels from token to token: their weights,
+// oldest first, and their last three values, newest first.
+struct NanoLane {
+    float4 weights[4];
+    float before[3][4];
+};
+
+// One token of a lane's channels, `now`, over the last three, which move on.
+// A query or key head is normalized over its 128 channels.
+inline void nano_convolve(thread NanoLane &own, thread const float (&now)[4], bool normed, device float *mixed) {
+    float z[4];
+    float energy = 0.0f;
+    NANO_EVERY for (uint i = 0; i < 4; ++i) {
+        const float4 w = own.weights[i];
+        float sum = now[i] * w.w;
+        sum = fma(own.before[0][i], w.z, sum);
+        sum = fma(own.before[1][i], w.y, sum);
+        sum = fma(own.before[2][i], w.x, sum);
+        own.before[2][i] = own.before[1][i];
+        own.before[1][i] = own.before[0][i];
+        own.before[0][i] = now[i];
+        z[i] = nano_silu(sum);
+        energy = fma(z[i], z[i], energy);
+    }
+    energy = nano_total(energy);
+    const float scale = normed ? nano_root(energy + 1e-6f) : 1.0f;
+    NANO_EVERY for (uint i = 0; i < 4; ++i) mixed[i * 32] = z[i] / scale;
+}
+
+// The projected channel `at` of a token.
+inline float nano_projected(device const float *q, device const float *k, device const float *v, uint token, uint at) {
+    return at < 3072 ? q[token * 3072 + at] : at < 12288 ? k[token * 9216 + at - 3072] : v[token * 4608 + at - 12288];
+}
+
 // Consecutive tokens of 16896 projected channels: q[3072], k[9216], v[4608] in
-// order. 132 groups of 32 lanes, four channels a lane. Weights are [16896, 4],
-// oldest first. History is three planes of 16896, newest first, and advances
-// here. A lane carries the last three values of its own four channels from token
-// to token, so token t sees t - 1, t - 2 and t - 3 alone, and the history it
-// stores is the one t single steps leave. The first 96 groups are the 24 query
-// and 72 key heads, each normalized over its 128 channels.
+// order. 132 groups of 32 lanes, four channels a lane. Weights are [16896, 4].
+// History is three planes of 16896, newest first, and advances here. Token t
+// sees t - 1, t - 2 and t - 3 alone, and the history a pass stores is the one t
+// single steps leave. The first 96 groups are the 24 query and 72 key heads.
 //
 // Where rows wait, `kept` holds their channels, four rows at most: they run first
 // and `mixed` begins with them, the history advances by the `stored` rows alone,
@@ -170,17 +202,11 @@ kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
                                   uint lane [[thread_index_in_simdgroup]]) {
     const uint planes = 16896;
     const uint base = group * 128 + lane;
-    float one[4];
-    float two[4];
-    float three[4];
-    float4 w[4];
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
+    NanoLane own;
+    NANO_EVERY for (uint i = 0; i < 4; ++i) {
         const uint at = base + i * 32;
-        one[i] = history[at];
-        two[i] = history[at + planes];
-        three[i] = history[at + 2 * planes];
-        w[i] = float4(*(device const packed_float4 *)(weights + at * 4));
+        NANO_EVERY for (uint j = 0; j < 3; ++j) own.before[j][i] = history[at + j * planes];
+        own.weights[i] = float4(*(device const packed_float4 *)(weights + at * 4));
     }
     const uint waiting = nano_waits ? args.waiting : 0;
     float held[4][4];
@@ -190,39 +216,58 @@ kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
         }
     }
     for (uint t = 0; t < waiting + args.tokens; ++t) {
-        const uint own = t - waiting;
-        float z[4];
-        float energy = 0.0f;
-        #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
+        float now[4];
+        NANO_EVERY for (uint i = 0; i < 4; ++i) {
             const uint at = base + i * 32;
-            const float now = nano_waits && t < waiting ? held[t][i]
-                            : at < 3072 ? q[own * 3072 + at]
-                            : at < 12288 ? k[own * 9216 + at - 3072]
-                                         : v[own * 4608 + at - 12288];
-            if (nano_waits && t >= args.stored) kept[(t - args.stored) * planes + at] = now;
-            float sum = now * w[i].w;
-            sum = fma(one[i], w[i].z, sum);
-            sum = fma(two[i], w[i].y, sum);
-            sum = fma(three[i], w[i].x, sum);
-            three[i] = two[i];
-            two[i] = one[i];
-            one[i] = now;
-            z[i] = nano_silu(sum);
-            energy = fma(z[i], z[i], energy);
+            now[i] = nano_waits && t < waiting ? held[t][i] : nano_projected(q, k, v, t - waiting, at);
+            if (nano_waits && t >= args.stored) kept[(t - args.stored) * planes + at] = now[i];
         }
-        energy = nano_total(energy);
-        const float scale = group < 96 ? nano_root(energy + 1e-6f) : 1.0f;
-        #pragma unroll
-        for (uint i = 0; i < 4; ++i) mixed[t * planes + base + i * 32] = z[i] / scale;
+        nano_convolve(own, now, group < 96, mixed + t * planes + base);
         if (t + 1 != args.stored) continue;
-        #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            const uint at = base + i * 32;
-            history[at] = one[i];
-            history[at + planes] = two[i];
-            history[at + 2 * planes] = three[i];
+        NANO_EVERY for (uint i = 0; i < 4; ++i) {
+            NANO_EVERY for (uint j = 0; j < 3; ++j) history[base + i * 32 + j * planes] = own.before[j][i];
         }
+    }
+}
+
+// The same for a pass of many tokens, none of which waits: in runs of eight
+// beside one another, 512 channels a threadgroup. A run reads the three values
+// before it from the tokens that hold them. The first run alone touches the
+// history, and stores the last three tokens' values once it has read it.
+kernel void nano_convolution_runs(device const float *q [[buffer(0)]],
+                                  device const float *k [[buffer(1)]],
+                                  device const float *v [[buffer(2)]],
+                                  device const float *weights [[buffer(3)]],
+                                  device float *history [[buffer(4)]],
+                                  device float *mixed [[buffer(5)]],
+                                  constant NanoConvolution &args [[buffer(6)]],
+                                  uint2 where [[threadgroup_position_in_grid]],
+                                  uint part [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint planes = 16896;
+    const uint group = 4 * where.x + part;
+    const uint base = group * 128 + lane;
+    const uint first = 8 * where.y;
+    NanoLane own;
+    NANO_EVERY for (uint i = 0; i < 4; ++i) {
+        const uint at = base + i * 32;
+        NANO_EVERY for (uint j = 0; j < 3; ++j) {
+            own.before[j][i] = first == 0 ? history[at + j * planes] : nano_projected(q, k, v, first - 1 - j, at);
+        }
+        own.weights[i] = float4(*(device const packed_float4 *)(weights + at * 4));
+    }
+    if (first == 0) {
+        NANO_EVERY for (uint i = 0; i < 4; ++i) {
+            const uint at = base + i * 32;
+            NANO_EVERY for (uint j = 0; j < 3; ++j) {
+                history[at + j * planes] = nano_projected(q, k, v, args.tokens - 1 - j, at);
+            }
+        }
+    }
+    for (uint t = first; t < min(args.tokens, first + 8); ++t) {
+        float now[4];
+        NANO_EVERY for (uint i = 0; i < 4; ++i) now[i] = nano_projected(q, k, v, t, base + i * 32);
+        nano_convolve(own, now, group < 96, mixed + t * planes + base);
     }
 }
 

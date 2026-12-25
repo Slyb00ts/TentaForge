@@ -135,6 +135,8 @@ pub(super) enum UnitAnswer {
     Activations,
     /// The same, a row's in the order an MXFP4 product reads them.
     Crossed,
+    /// Its sums in FP16: a prompt row's queries, which the matrix units take in turn.
+    Queries,
     /// The first of the vision tower's, whose rows are two of FP16 each, the values and 2048 times what their rounding
     /// left: its sums added to what stands in their place, in `f32`.
     Added,
@@ -161,7 +163,8 @@ pub(super) enum Beside<'a> {
 
 impl UnitAnswer {
     /// What a text model's products write.
-    pub(super) const TEXT: [Self; 3] = [Self::Sums, Self::Activations, Self::Crossed];
+    pub(super) const TEXT: [Self; 4] =
+        [Self::Sums, Self::Activations, Self::Crossed, Self::Queries];
     /// What the vision tower's do, and the sums the known question asks for.
     pub(super) const PICTURE: [Self; 6] = [
         Self::Sums,
@@ -175,7 +178,7 @@ impl UnitAnswer {
     /// The FP16 rows that hold a row.
     const fn parts(self) -> usize {
         match self {
-            Self::Sums | Self::Activations | Self::Crossed => 1,
+            Self::Sums | Self::Activations | Self::Crossed | Self::Queries => 1,
             Self::Added | Self::Halves | Self::Turned | Self::Gated | Self::Joined => 2,
         }
     }
@@ -184,7 +187,7 @@ impl UnitAnswer {
     pub(super) const fn bytes(self) -> usize {
         match self {
             Self::Sums | Self::Added | Self::Joined | Self::Gated => 4,
-            Self::Activations | Self::Crossed | Self::Halves | Self::Turned => 2,
+            Self::Activations | Self::Crossed | Self::Queries | Self::Halves | Self::Turned => 2,
         }
     }
 
@@ -737,7 +740,7 @@ pub(super) const fn nibble(at: usize) -> usize {
 
 /// **The sum of a run's products as the matrix unit adds them**: steps of sixteen columns, in a step four groups of two
 /// neighbouring pairs eight columns apart, each group added alone and then to the sum.
-fn run_sum(products: &[f32]) -> f32 {
+pub(super) fn run_sum(products: &[f32]) -> f32 {
     let steps = products.as_chunks::<16>().0.iter();
     let groups = steps.flat_map(|step| (0..8).step_by(2).map(move |at| (step, at)));
     groups.fold(0., |sum, (step, at)| {

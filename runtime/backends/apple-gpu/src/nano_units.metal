@@ -12,20 +12,21 @@ using namespace mpp::tensor_ops;
 // The definition (nano/units.rs states it for the host): a matrix unit adds the products of a run of columns, each exact
 // in FP32, into a sum of its own, and the answer takes that sum times the run's scale in one fma, runs ascending.
 
-// What an answer is: a sum, or an activation, clipped, squared and FP16, where the product behind it reads its channel: in
-// order, or as MXFP4 codes lie. The vision tower's: a sum added to what stands in its place, a sum in FP16, the same
-// turned with its neighbour by the row's place in the picture, a sum gated by the SiLU of another matrix's, and a sum.
-// Those read two rows a row, the values rounded to FP16 and 2048 times what the rounding left, and a gated sum leaves
-// two: a tile reads its weights once for both, and the sum holds to a few bits of FP32's.
+// What an answer is: a sum, or an activation, clipped, squared and FP16, where the product behind it reads its
+// channel: in order, or as MXFP4 codes lie, or a sum in FP16. The vision tower's: a sum added to what stands in its
+// place, a sum in FP16, the same turned with its neighbour by the row's place in the picture, a sum gated by the
+// SiLU of another matrix's, and a sum. Those read two rows a row, the values rounded to FP16 and 2048 times what the
+// rounding left, and a gated sum leaves two: a tile reads its weights once for both, and the sum holds to a few bits
+// of FP32's.
 constant uint nano_answer [[function_constant(0)]];
 constant bool nano_square = nano_answer == 1 || nano_answer == 2;
 constant bool nano_crossed = nano_answer == 2;
-constant bool nano_added = nano_answer == 3;
-constant bool nano_halved = nano_answer == 4;
-constant bool nano_turned = nano_answer == 5;
-constant bool nano_gated = nano_answer == 6;
+constant bool nano_added = nano_answer == 4;
+constant bool nano_halved = nano_answer == 3 || nano_answer == 5;
+constant bool nano_turned = nano_answer == 6;
+constant bool nano_gated = nano_answer == 7;
 constant bool nano_paired = nano_turned || nano_gated;
-constant bool nano_two = nano_answer > 2;
+constant bool nano_two = nano_answer > 3;
 // Whether the type has a book: its literals and signs, as tenta_quant::packed_lanes lays them.
 constant uint nano_books [[function_constant(1)]];
 constant bool nano_booked = nano_books != 0;

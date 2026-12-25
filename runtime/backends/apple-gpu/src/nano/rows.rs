@@ -114,12 +114,17 @@ impl Waits {
     }
 }
 
+/// The rows a SIMD group of the convolution takes one behind another in a pass of more; to the same bits however many.
+pub(super) const RUN: usize = 8;
+
 pub(super) struct NanoRows {
     read: MetalPipeline,
     write: MetalPipeline,
     write_sum: MetalPipeline,
     /// Without rows that wait, and with them.
     convolution: [MetalPipeline; 2],
+    /// A pass of more than [`RUN`] rows, none of which waits.
+    convolution_runs: MetalPipeline,
     rates: MetalPipeline,
     /// In `f32`, or in FP16.
     gate: [MetalPipeline; 2],
@@ -156,6 +161,7 @@ impl NanoRows {
                 kernel("nano_convolution_rows", &[0, 0], 32)?,
                 kernel("nano_convolution_rows", &[0, 1], 32)?,
             ],
+            convolution_runs: kernel("nano_convolution_runs", &[], 128)?,
             rates: kernel("nano_rates_rows", &[], 32)?,
             gate: [
                 kernel("nano_gate_rows", &[0], 32)?,
@@ -284,6 +290,14 @@ impl NanoRows {
             MetalBinding::WriteAt(rows_at_mut(mixed, at..at + walked, CHANNELS * 4)?),
             MetalBinding::Inline(words(args)),
         ];
+        if waits.is_none() && walked > RUN {
+            return Ok(MetalDispatch::checked(
+                &self.convolution_runs,
+                bindings,
+                [CHANNELS / 512, walked.div_ceil(RUN), 1],
+                [128, 1, 1],
+            ));
+        }
         let pipeline = &self.convolution[usize::from(waits.is_some())];
         if let Some((own, kept)) = waits {
             own.admit(NAME, rows.len())?;

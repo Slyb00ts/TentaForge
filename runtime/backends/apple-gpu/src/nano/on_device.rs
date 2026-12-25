@@ -60,6 +60,7 @@ use super::products::{Inputs, NanoTiles, Run};
 use super::rows::{Waits, rows_at, rows_at_mut};
 use super::turns::{
     Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, coder_grid, listed, shared_grid,
+    tallest,
 };
 use super::units::{NanoUnits, UnitAnswer, UnitMatrix, tiles_of};
 
@@ -672,9 +673,18 @@ impl<'s> Pass<'s> {
         let [q, k, v, index] = own.project;
         ready(lane, self.codes(wide::INPUT_HALF, [q, k, v], self.rows()));
         let mut project = Vec::new();
-        for (part, out) in [(q, wide::QUERY_ROWS), (k, wide::KEY), (v, wide::VALUE)] {
-            let slots = [wide::INPUT_HALF, out];
-            project.extend(self.through(part, slots, UnitAnswer::Sums, self.rows()));
+        // a prompt's queries go to the matrix units
+        let asks = match self.kind {
+            RowKind::Prompt => UnitAnswer::Queries,
+            RowKind::Decode => UnitAnswer::Sums,
+        };
+        let sides = [
+            (q, wide::QUERY_ROWS, asks),
+            (k, wide::KEY, UnitAnswer::Sums),
+            (v, wide::VALUE, UnitAnswer::Sums),
+        ];
+        for (part, out, answer) in sides {
+            project.extend(self.through(part, [wide::INPUT_HALF, out], answer, self.rows()));
         }
         // the index keeps its exact products
         let asked = listed.then_some((own.gate, wide::INDEX_GATE));
@@ -851,7 +861,7 @@ impl<'s> Pass<'s> {
             let answer = UnitAnswer::read_by(banks[1]);
             ([wide::JOBS_HALF, wide::EXPERT_UP_HALF], answer)
         };
-        (0..TILE_JOBS.len())
+        (tallest(banks)..TILE_JOBS.len())
             .map(|height| {
                 build(move |set| {
                     let ([x, tiles, grids], [y]) = set.slots([x, wide::TILES, wide::GRIDS], [y])?;
