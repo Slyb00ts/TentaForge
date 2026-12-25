@@ -834,17 +834,22 @@ const RANGES: usize = 2 * ROUNDS * BINS * 4;
 const COUNTS: usize = RANGES + 16;
 const TILES: usize = COUNTS + 5 * SELECT_WAVES * 8;
 /// The most registers of a wave with the largest scores of tiles, 32 in each, and with the scores of two tiles in each. A
-/// walk takes [`LEAP`] at once.
+/// walk takes [`LEAP`] at once. The names of the first kind's tiles lie in as many registers behind them.
 const LEAP: usize = 4;
-const TOP_REGISTERS: usize = (NANO_WINDOW / SCORE_TILE).div_ceil(32 * SELECT_WAVES);
+const TOP_REGISTERS: usize = 32;
+/// The tiles whose largest scores the waves hold at once. A row that sees more whole tiles walks them in rounds.
+const TOP_TILES: usize = 32 * SELECT_WAVES * TOP_REGISTERS;
 const OWN_REGISTERS: usize = (NANO_CHOSEN_POSITIONS + 1)
     .div_ceil(2 * SELECT_WAVES)
     .next_multiple_of(LEAP);
 /// Places for the tiles of all waves.
 const SLOTS: usize = 2 * OWN_REGISTERS * SELECT_WAVES;
-/// The most positions of a seat.
-const NANO_WINDOW: usize = 1 << 18;
-const _: () = assert!(TOP_REGISTERS <= OWN_REGISTERS && TOP_REGISTERS.is_multiple_of(LEAP));
+const _: () = assert!(2 * TOP_REGISTERS <= OWN_REGISTERS && TOP_REGISTERS.is_multiple_of(LEAP));
+// A round has room for tiles behind those the ones before it kept, however many there are.
+const _: () = assert!(TOP_TILES > NANO_CHOSEN_POSITIONS);
+const _: () = assert!(NANO_CHOSEN_POSITIONS.is_multiple_of(32 * LEAP));
+// Between two rounds each lane clears eight bytes of the first walk's histograms.
+const _: () = assert!(ROUNDS * BINS * 4 == 32 * SELECT_WAVES * 8);
 
 fn barrier(out: &mut Source) {
     ops(
@@ -869,6 +874,12 @@ const TIES: u32 = 39;
 const SHARE: u32 = 36;
 const BANK: u32 = 37;
 const BOUND: u32 = 57;
+/// Those of a round over the tiles: the first tile no round has read, how many kept ones lie in front, how many tiles the
+/// round has, and what is between a place behind the kept ones and its tile.
+const UNREAD: u32 = 61;
+const FRONT: u32 = 62;
+const ROUND: u32 = 63;
+const AHEAD: u32 = 68;
 /// Vector registers: the lane, its place in a tile and the half it is in, one, four times the lane, and the scores.
 const LANE: u32 = 0;
 const PLACE: u32 = 1;
@@ -879,9 +890,20 @@ const HELD_SCORES: u32 = 44;
 
 /// `body` for each of the wave's registers, which are a multiple of [`LEAP`].
 fn over_held(out: &mut Source, name: &str, most: usize, body: impl Fn(&mut Source, u32, usize)) {
+    over(out, name, HELD, most, body);
+}
+
+/// `body` for as many of the wave's registers as the scalar register `count` says, a multiple of [`LEAP`] and not zero.
+fn over(
+    out: &mut Source,
+    name: &str,
+    count: u32,
+    most: usize,
+    body: impl Fn(&mut Source, u32, usize),
+) {
     for at in 0..most {
         if at > 0 && at % LEAP == 0 {
-            out.line(&format!("s_cmp_le_u32 s{HELD}, {at}"));
+            out.line(&format!("s_cmp_le_u32 s{count}, {at}"));
             out.line(&format!("s_cbranch_scc1 .L{name}"));
         }
         body(out, HELD_SCORES + at as u32, at);
@@ -889,16 +911,20 @@ fn over_held(out: &mut Source, name: &str, most: usize, body: impl Fn(&mut Sourc
     out.label(&format!(".L{name}"));
 }
 
-/// The number in `v` as a word that is the smaller the larger the number is. A lane without a number has all ones.
-fn ordered(out: &mut Source, v: u32) {
-    ops(
-        out,
-        &format!(
-            "v_xor_b32 v4, 0x7fffffff, v{v}
+/// The numbers in the wave's registers as words that are the smaller the larger the number is. A lane without a number has
+/// all ones.
+fn ordered(out: &mut Source, name: &str, most: usize) {
+    out.line("s_mov_b32 s40, 0x7fffffff");
+    over_held(out, name, most, |out, v, _| {
+        ops(
+            out,
+            &format!(
+                "v_xor_b32 v4, s40, v{v}
 v_cmp_gt_i32 vcc_lo, 0, v{v}
 v_cndmask_b32 v{v}, v4, v{v}, vcc_lo"
-        ),
-    );
+            ),
+        );
+    });
 }
 
 /// A wave's two counts to all waves, and the sums of those of the waves before it in their place. The sums over all waves
@@ -1176,7 +1202,8 @@ s_add_u32 s34, s34, s40"
 ///
 /// **It reads the scores of 2,048 tiles.** Of more whole tiles than that it takes those with the largest scores at their top,
 /// of equal ones the earlier. A position in another tile has as many before it as the row keeps, one in each of these. The
-/// tile the row's sight ends in is taken beside them. The waves hold what they read in their registers.
+/// tile the row's sight ends in is taken beside them. The waves hold what they read in their registers: the tops of 16,384
+/// tiles, and of more tiles in rounds, each of which has the 2,048 that the one before it took in front of the next ones.
 pub fn select() -> String {
     let mut out = Source::new(
         "nano_sparse_select_gfx1201_v1.s",
@@ -1273,37 +1300,75 @@ v_add_nc_u32 v4, {}, v4",
     ops(
         &mut out,
         &format!(
-            "s_add_u32 s{HELD}, s22, {}
+            "s_lshl_b32 s31, s18, 2
+s_add_u32 s58, s4, s31
+s_addc_u32 s59, s5, 0
+s_mov_b32 s{UNREAD}, 0
+s_mov_b32 s{FRONT}, 0"
+        ),
+    );
+    out.label(".Lwalk");
+    ops(
+        &mut out,
+        &format!(
+            "s_sub_u32 s{AHEAD}, s{UNREAD}, s{FRONT}
+s_sub_u32 s{ROUND}, s22, s{AHEAD}
+s_min_u32 s{ROUND}, s{ROUND}, {TOP_TILES}
+s_add_u32 s{HELD}, s{ROUND}, {}
 s_lshr_b32 s{HELD}, s{HELD}, {}
 s_lshl_b32 s{HELD}, s{HELD}, {}
 s_mul_i32 s{FIRST}, s{WAVE}, s{HELD}
 s_lshl_b32 s{FIRST}, s{FIRST}, 5
-s_lshl_b32 s31, s18, 2
-s_add_u32 s58, s4, s31
-s_addc_u32 s59, s5, 0
-v_add_nc_u32 v5, s{FIRST}, v{LANE}",
+v_add_nc_u32 v5, s{FIRST}, v{LANE}
+v_add_nc_u32 v6, s{AHEAD}, v5",
             32 * SELECT_WAVES * LEAP - 1,
             (32 * SELECT_WAVES * LEAP).trailing_zeros(),
             LEAP.trailing_zeros()
         ),
     );
+    let named = |v: u32| v + TOP_REGISTERS as u32;
+    over_held(&mut out, "tiles", TOP_REGISTERS, |out, v, at| {
+        let before = if at == 0 { 6 } else { named(v) - 1 };
+        let step = if at == 0 { 0 } else { 32 };
+        out.line(&format!("v_add_nc_u32 v{}, {step}, v{before}", named(v)));
+    });
+    out.comment("the kept tiles in front fill whole registers, a multiple of LEAP in each wave that has any");
+    ops(
+        &mut out,
+        &format!(
+            "s_cmp_le_u32 s{FRONT}, s{FIRST}
+s_cbranch_scc1 .Lnew
+s_sub_u32 s31, s{FRONT}, s{FIRST}
+s_lshr_b32 s31, s31, 5
+s_min_u32 s31, s31, s{HELD}
+v_lshlrev_b32 v4, 2, v5"
+        ),
+    );
+    over(&mut out, "fronts", 31, TOP_REGISTERS, |out, v, at| {
+        out.line(&format!(
+            "ds_load_b32 v{}, v4 offset:{}",
+            named(v),
+            TILES + 128 * at
+        ));
+    });
+    out.line("s_wait_dscnt 0x0");
+    out.label(".Lnew");
     over_held(&mut out, "tops", TOP_REGISTERS, |out, v, _| {
         ops(
             out,
             &format!(
                 "v_mov_b32 v{v}, -1
-v_lshlrev_b32 v4, 2, v5
-v_cmpx_gt_u32 s22, v5
+v_lshlrev_b32 v4, 2, v{}
+v_cmpx_gt_u32 s{ROUND}, v5
 global_load_dword v{v}, v4, s[58:59]
 s_mov_b32 exec_lo, -1
-v_add_nc_u32 v5, 32, v5"
+v_add_nc_u32 v5, 32, v5",
+                named(v)
             ),
         );
     });
     out.line("s_waitcnt vmcnt(0)");
-    over_held(&mut out, "topped", TOP_REGISTERS, |out, v, _| {
-        ordered(out, v)
-    });
+    ordered(&mut out, "topped", TOP_REGISTERS);
     sift(&mut out, "top", 0, TOP_REGISTERS);
     kept(&mut out, "top", 0, TOP_REGISTERS);
     behind(&mut out, 1, [34, 35]);
@@ -1315,15 +1380,38 @@ v_add_nc_u32 v5, 32, v5"
 s_mov_b32 exec_lo, vcc_lo
 v_mbcnt_lo_u32_b32 v4, vcc_lo, s34
 v_lshlrev_b32 v4, 2, v4
-v_add_nc_u32 v5, s{FIRST}, v{LANE}
-ds_store_b32 v4, v5 offset:{TILES}
+ds_store_b32 v4, v{} offset:{TILES}
 s_mov_b32 exec_lo, -1
 s_bcnt1_i32_b32 s46, vcc_lo
-s_add_u32 s34, s34, s46
-s_add_u32 s{FIRST}, s{FIRST}, 32"
+s_add_u32 s34, s34, s46",
+                named(v)
             ),
         );
     });
+    out.comment("a round over the next tiles finds no count of this one");
+    ops(
+        &mut out,
+        &format!(
+            "s_add_u32 s{UNREAD}, s{AHEAD}, s{ROUND}
+s_cmp_ge_u32 s{UNREAD}, s22
+s_cbranch_scc1 .Lwalked
+s_mov_b32 s{FRONT}, {NANO_CHOSEN_POSITIONS}
+s_mov_b32 s{NEED}, {NANO_CHOSEN_POSITIONS}
+s_lshl_b32 s31, s{WAVE}, 5
+v_or_b32 v4, s31, v{LANE}
+v_lshlrev_b32 v4, 3, v4
+v_mov_b32 v6, 0
+v_mov_b32 v7, 0
+ds_store_b64 v4, v[6:7]
+s_mov_b32 exec_lo, 1
+v_mov_b32 v4, 0
+ds_store_b64 v4, v[6:7] offset:{RANGES}
+s_mov_b32 exec_lo, -1"
+        ),
+    );
+    barrier(&mut out);
+    out.line("s_branch .Lwalk");
+    out.label(".Lwalked");
     out.comment("nothing the row keeps lies past the last tile's top, and the tile its sight ends in comes last");
     ops(
         &mut out,
@@ -1391,9 +1479,7 @@ s_cmp_lg_u32 s60, 0
 s_cbranch_scc1 .Lown_sifted"
         ),
     );
-    over_held(&mut out, "own_ordered", OWN_REGISTERS, |out, v, _| {
-        ordered(out, v)
-    });
+    ordered(&mut out, "own_ordered", OWN_REGISTERS);
     sift(&mut out, "own", 1, OWN_REGISTERS);
     unsound(&mut out);
     kept(&mut out, "own", 1, OWN_REGISTERS);

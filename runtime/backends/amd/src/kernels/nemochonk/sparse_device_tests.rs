@@ -15,7 +15,7 @@ use super::sparse::{
     SeatsSeen, Sought, normed, scored_words, turned,
 };
 use super::sparse_tests::{self, COLUMNS, codes, wide};
-use super::{QUERY_WORDS, STREAM_WORDS};
+use super::{NANO, QUERY_WORDS, STREAM_WORDS};
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
@@ -249,6 +249,9 @@ fn a_choice_has_the_positions_of_the_host() {
         (40, 32, 0, true),
         (2047, 7, 1, true),
         (17_000, 5, 3, true),
+        // more tiles than the choice holds at once, and the longest seat there is
+        (262_170, 7, 0, false),
+        (NANO.context - 1, 2, 0, false),
     ] {
         // A seat each stands wherever it stands.
         let behind = |row: usize| {
@@ -284,6 +287,104 @@ fn a_choice_has_the_positions_of_the_host() {
                 (stride, each, coded),
                 &(0..rows).map(behind).collect::<Vec<_>>(),
             );
+        }
+    }
+}
+
+/// The choice alone, over scores the host wrote, on both sides of every length at which it walks one round more: winners in
+/// each round, winners that a later round drives out, scores that are equal across the rounds, and one that is no number.
+#[test]
+#[ignore = "runs on a card"]
+fn a_choice_goes_over_a_long_row_in_rounds() {
+    // the tiles of the first round, and of each one behind it
+    const ROUNDS: [usize; 2] = [1 << 14, (1 << 14) - NANO_CHOSEN_POSITIONS];
+    let edges = (0..5).map(|more| (ROUNDS[0] + more * ROUNDS[1]) * SCORE_TILE);
+    let edges = edges.take_while(|edge| *edge < NANO.context);
+    let lengths = edges.flat_map(|edge| [edge, edge + 15, edge + SCORE_TILE, edge + 33]);
+    let visible = lengths.chain([NANO.context - 1, NANO.context]);
+    let visible = visible.collect::<Vec<_>>();
+    let (rows, stride) = (visible.len(), NANO.context);
+    let pitch = scored_words(stride);
+    let mut runner = runner();
+    let mut noise = Noise(0x4ed5);
+    let blocks = (0..(stride / BLOCK_POSITIONS) as u32).rev();
+    let blocks = blocks.collect::<Vec<_>>();
+    let named = on_card(&runner, &words_of(&blocks));
+    let entry = [0, named.va(), 0, 0];
+    let entry = on_card(&runner, &entry.map(u64::to_le_bytes).concat());
+    let seen = visible.iter().map(|&seen| seen as u32).collect::<Vec<_>>();
+    let seen = on_card(&runner, &words_of(&seen));
+    let mut plane_of = plane(&runner, rows * pitch * 4);
+    for kind in 0..6 {
+        let mut host = Vec::with_capacity(rows);
+        for (row, &visible) in visible.iter().enumerate() {
+            let score = |at: usize, noise: &mut Noise| match kind {
+                0 => noise.next() as u32 as f32 * 1e-6,
+                // a few values, so that the threshold has equals in every round
+                1 => (noise.next() % 700) as f32,
+                2 => 3.5,
+                3 => at as f32,
+                4 => (stride - at) as f32,
+                _ if at == visible * 3 / 4 => sparse_tests::NO_SCORE,
+                _ => noise.next() as u32 as f32 * 1e-6,
+            };
+            let own = (0..visible).map(|at| score(at, &mut noise));
+            let own = own.collect::<Vec<_>>();
+            // `max` passes over what is no number, and the scores' program does not
+            let top = |tile: &[f32]| {
+                let ill = tile.iter().copied().find(|score| score.is_nan());
+                ill.unwrap_or_else(|| tile.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)))
+            };
+            let tops = own.as_chunks::<SCORE_TILE>().0.iter().map(|tile| top(tile));
+            let tops = tops.collect::<Vec<_>>();
+            plane_of.write(row * pitch * 4, &bytes_of(&own)).unwrap();
+            let at = row * pitch + stride;
+            plane_of.write(at * 4, &bytes_of(&tops)).unwrap();
+            host.push(own);
+        }
+        let fault = on_card(&runner, &vec![0; 4 * rows]);
+        let chosen = Chosen::room(&runner, rows);
+        let choice = Choice {
+            index: 0,
+            entries: entry.va(),
+            seen: SeatsSeen::OneSeat,
+            sought: Sought::Rows {
+                queries: 0,
+                weights: 0,
+            },
+            scores: plane_of.va(),
+            stride,
+            visible: seen.va(),
+            lists: chosen.listed(),
+            fault: fault.va(),
+            rows,
+        };
+        let (_, select) = choice.packets(stride).unwrap();
+        runner.submit(&[select]).unwrap();
+        let faults = numbers(&mut runner, &fault, 4 * rows);
+        assert_eq!(faults, vec![u32::from(kind == 5); rows], "kind {kind}");
+        if kind == 5 {
+            continue;
+        }
+        let read_back = |runner: &mut DispatchRunner, rank: usize| {
+            let counts = numbers(runner, &chosen.counts[rank], rows * 4);
+            (
+                counts,
+                numbers(runner, &chosen.lists[rank], rows * LIST_BYTES),
+            )
+        };
+        let landed = [0, 1].map(|rank| read_back(&mut runner, rank));
+        for (row, scores) in host.iter().enumerate() {
+            let own = sparse_tests::choice(scores);
+            for (rank, (own, (counts, lists))) in own.iter().zip(&landed).enumerate() {
+                let what = format!("kind {kind}, {} positions, card {rank}", visible[row]);
+                let shape = CacheBlock::of(rank, 2);
+                let slots = own.iter().map(|&own| shape.slot(&blocks, own as usize));
+                let slots = slots.collect::<Option<Vec<_>>>().unwrap();
+                assert_eq!(counts[row] as usize, slots.len(), "{what}");
+                let card = &lists[row * NANO_CHOSEN_POSITIONS..][..slots.len()];
+                assert!(card == slots, "{what}: another list");
+            }
         }
     }
 }

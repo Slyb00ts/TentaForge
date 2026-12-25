@@ -163,6 +163,41 @@ fn a_queued_step_over_two_bit_types_is_the_step_alone() {
     queued_steps(SMALL_FILE);
 }
 
+/// The vocabulary rows of a round stand until the host has read them, also where the round behind it has ended before that.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_rounds_vocabulary_rows_outlast_the_next_round() {
+    let mut target = coded(UNIT_FILE, SEATS, 4096);
+    let rows = |tokens: &[u32]| {
+        let rows = tokens.iter().enumerate().map(|(seat, &token)| StepAsked {
+            seat,
+            token: StepToken::Given(token),
+            ask: StepAsk::Row,
+            left: None,
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let words = |answers: Vec<StepAnswer>| {
+        let words = answers.into_iter().map(|answer| match answer {
+            StepAnswer::Row(row) => row.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            _ => panic!("no vocabulary row"),
+        });
+        words.collect::<Vec<_>>()
+    };
+    let first = filled(&mut target);
+    let second = first.iter().map(|token| token + 5000).collect::<Vec<_>>();
+    let known = [&first, &second].map(|tokens| words(target.step(&rows(tokens)).unwrap()));
+    assert!(known[0] != known[1]);
+    filled(&mut target);
+    target.start(&rows(&first)).unwrap();
+    target.start(&rows(&second)).unwrap();
+    target.settle();
+    for (round, known) in known.iter().enumerate() {
+        let landed = words(target.finish().unwrap().0);
+        assert!(landed == *known, "round {round} has other rows");
+    }
+}
+
 /// The time of a round by its rows, one by one and with the next one queued. A diagnostic, not a benchmark: no server is
 /// involved.
 #[test]

@@ -160,8 +160,8 @@ pub(crate) fn admit_policy(policy: &Policy) -> AmdPluginResult<()> {
 /// What the engine computes under `plan`, and the answer to each of its entries.
 ///
 /// The cache pair has to be asked for and required, since no other precision of it exists here and a reader of FP8
-/// keys and values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a block of 32,
-/// and a step's read INT16 ones of the same blocks, each where the plan asks for it and the file allows it, which
+/// keys and values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a stretch of 128 columns,
+/// and a step's read INT16 ones, a scale a block of 32, each where the plan asks for it and the file allows it, which
 /// [`settled`] says once the file is priced (ADR-0050 amendments of 2026-12-23 on Nano's prompt units and on its 16-bit
 /// decode). The rest of the arithmetic is the model's own. A preferred entry for anything else falls back to it and says so.
 ///
@@ -249,7 +249,7 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
     Ok((precision, answers))
 }
 
-/// Whether an entry is the prompt's INT8 activations, a scale a block of 32.
+/// Whether an entry is the prompt's INT8 activations, a scale a stretch of 128 columns.
 fn codes_a_prompt(entry: &Role) -> bool {
     entry.role == role::PROMPT_ACTIVATION
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])

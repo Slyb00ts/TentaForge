@@ -184,12 +184,12 @@ pub(super) struct StepSources<'a> {
     pub(super) readout: &'a [ProductMatrix],
 }
 
-/// What the cards leave in host memory beside the picks, from the start of its buffer: a fault word a row of each bank, and
-/// the vocabulary rows.
+/// What the cards leave in host memory beside the picks, from the start of its buffer: each bank's fault words, one a row,
+/// and its vocabulary rows. The host may read those of a round while the next one ends.
 #[derive(Clone, Copy)]
 struct Left {
     faults: [usize; BANKS],
-    logits: usize,
+    logits: [usize; BANKS],
     bytes: u64,
 }
 
@@ -198,7 +198,8 @@ impl Left {
         let mut shelf = Shelf(0);
         let rows = StepPlanes::most(coded);
         let faults = [0; BANKS].map(|_| shelf.take(rows * 4) as usize);
-        let logits = shelf.take(rows.min(WHOLE_ROWS) * NANO.vocabulary * 4) as usize;
+        let whole = rows.min(WHOLE_ROWS) * NANO.vocabulary * 4;
+        let logits = [0; BANKS].map(|_| shelf.take(whole) as usize);
         Self {
             faults,
             logits,
@@ -647,7 +648,7 @@ impl Rounds {
         };
         let slot = self.scripted(kind, bound)?;
         self.room.picks.set_page(bank)?;
-        let mut asked = self.asked(rows)?;
+        let mut asked = self.asked(rows, bank)?;
         for (at, to, count) in left_runs(rows.iter().map(|row| row.left)) {
             let from = self.room.planes[0].hidden(at);
             asked.push(copied_quads(to, from, count * STREAM_WORDS / 4)?);
@@ -879,9 +880,9 @@ impl Rounds {
 
     /// The packets that leave the host what is asked of the rows of the bank whose page the picks name: beside each other,
     /// behind the vocabulary rows.
-    fn asked(&self, rows: &[NextToken]) -> io::Result<Vec<Dispatch>> {
+    fn asked(&self, rows: &[NextToken], bank: usize) -> io::Result<Vec<Dispatch>> {
         let near = self.room.planes[0].near;
-        let logits = self.room.host.buffer.va() + self.room.left.logits as u64;
+        let logits = self.room.host.buffer.va() + self.room.left.logits[bank] as u64;
         let page = self.room.picks.va();
         let mut whole = 0;
         let packets = rows.iter().enumerate().map(|(at, row)| {
@@ -989,7 +990,7 @@ impl Rounds {
         let mut whole = 0;
         let answers = asks.iter().enumerate().map(|(row, ask)| {
             // The vocabulary rows lie beside each other, also those of rows that met no number.
-            let place = left.logits + whole * NANO.vocabulary * 4;
+            let place = left.logits[bank] + whole * NANO.vocabulary * 4;
             whole += usize::from(matches!(ask, StepAsk::Row));
             if host.read_u32_volatile(left.faults[bank] + row * 4)? != 0 {
                 return Ok(StepAnswer::NoNumber);
