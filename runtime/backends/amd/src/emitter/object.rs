@@ -7,6 +7,7 @@
 use super::gemma4_program::Gemma4Kernel;
 use super::graph_program::GraphKernel;
 use super::hash::sha256;
+use super::nano_tower_program::NanoTowerKernel;
 use super::post_norm_program::PostNormKernel;
 use super::vits_program::VitsKernel;
 use super::whisper_program::WhisperKernel;
@@ -218,7 +219,10 @@ use super::{
     nano_step_embed_q6k_program, nano_step_embed_q8_program, nano_step_gather_program,
     nano_step_mix_program, nano_step_norm_program, nano_step_order_program,
     nano_step_rates_program, nano_step_route_program, nano_step_store_program,
-    nano_step_visit_program, nano_wide_tiles_program, nucleus_sampling_program,
+    nano_step_visit_program, nano_tower_attend_program, nano_tower_gate_program,
+    nano_tower_gelu_program, nano_tower_lines_program, nano_tower_merge_program,
+    nano_tower_norm_program, nano_tower_norm_rows_program, nano_tower_probe_program,
+    nano_tower_turn_program, nano_wide_tiles_program, nucleus_sampling_program,
     nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
     nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
     phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
@@ -2692,6 +2696,13 @@ pub(super) fn build_nano_book_product(emitter: Emitter) -> Result<NativeModule, 
 }
 pub(super) fn build_nano_product(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_product_spec())
+}
+/// One of the own programs of NemoChonk Nano's vision tower.
+pub(super) fn build_nano_tower(
+    emitter: Emitter,
+    kernel: NanoTowerKernel,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_tower_spec(kernel)?)
 }
 pub(super) fn build_nano_product_tiles(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_product_tiles_spec())
@@ -7201,6 +7212,114 @@ fn nano_book_product_spec() -> ModuleSpec {
         ..product
     }
 }
+/// The registers of each program are its highest one's granule, which `kernel-forge --check` holds to the source. The
+/// denormal modes are those of `nano_product_spec`.
+fn nano_tower_spec(kernel: NanoTowerKernel) -> Result<ModuleSpec, EmitterError> {
+    Ok(match kernel {
+        NanoTowerKernel::Norm => nano_tower_norm_spec(),
+        NanoTowerKernel::NormRows => nano_tower_norm_rows_spec(),
+        NanoTowerKernel::Turn => nano_tower_turn_spec(),
+        NanoTowerKernel::Attend => nano_tower_attend_spec(),
+        NanoTowerKernel::Gate => nano_tower_gate_spec(),
+        NanoTowerKernel::Gelu => nano_tower_gelu_spec(),
+        NanoTowerKernel::Merge => nano_tower_merge_spec(),
+        NanoTowerKernel::Lines => nano_tower_lines_spec(),
+        NanoTowerKernel::Probe => nano_tower_probe_spec(),
+        NanoTowerKernel::Quantize | NanoTowerKernel::Product | NanoTowerKernel::ExactProduct => {
+            return Err(EmitterError::ArtifactInvalid);
+        }
+    })
+}
+fn nano_tower_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-norm-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Norm.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: NanoTowerKernel::Norm.source_ir(),
+        program: nano_tower_norm_program().to_vec(),
+    }
+}
+fn nano_tower_norm_rows_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-norm-rows-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::NormRows.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: NanoTowerKernel::NormRows.source_ir(),
+        program: nano_tower_norm_rows_program().to_vec(),
+    }
+}
+fn nano_tower_turn_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-turn-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Turn.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: NanoTowerKernel::Turn.source_ir(),
+        program: nano_tower_turn_program().to_vec(),
+    }
+}
+fn nano_tower_attend_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-attend-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Attend.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: NanoTowerKernel::Attend.source_ir(),
+        program: nano_tower_attend_program().to_vec(),
+    }
+}
+fn nano_tower_gate_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-gate-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Gate.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0017,
+        source_bytes: NanoTowerKernel::Gate.source_ir(),
+        program: nano_tower_gate_program().to_vec(),
+    }
+}
+fn nano_tower_gelu_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-gelu-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Gelu.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0017,
+        source_bytes: NanoTowerKernel::Gelu.source_ir(),
+        program: nano_tower_gelu_program().to_vec(),
+    }
+}
+fn nano_tower_merge_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-merge-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Merge.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0017,
+        source_bytes: NanoTowerKernel::Merge.source_ir(),
+        program: nano_tower_merge_program().to_vec(),
+    }
+}
+fn nano_tower_lines_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-lines-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Lines.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0013,
+        source_bytes: NanoTowerKernel::Lines.source_ir(),
+        program: nano_tower_lines_program().to_vec(),
+    }
+}
+fn nano_tower_probe_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-tower-probe-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: NanoTowerKernel::Probe.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0005,
+        source_bytes: NanoTowerKernel::Probe.source_ir(),
+        program: nano_tower_probe_program().to_vec(),
+    }
+}
 /// Four matrix rows over eight token rows a wave, with v0 through v143 in eighteen granules.
 fn nano_product_tiles_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
@@ -9496,6 +9615,15 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-product-v1" => Ok(nano_product_spec()),
         "gfx1201-nano-grid-product-v1" => Ok(nano_grid_product_spec()),
         "gfx1201-nano-book-product-v1" => Ok(nano_book_product_spec()),
+        "gfx1201-nano-tower-norm-v1" => Ok(nano_tower_norm_spec()),
+        "gfx1201-nano-tower-norm-rows-v1" => Ok(nano_tower_norm_rows_spec()),
+        "gfx1201-nano-tower-turn-v1" => Ok(nano_tower_turn_spec()),
+        "gfx1201-nano-tower-attend-v1" => Ok(nano_tower_attend_spec()),
+        "gfx1201-nano-tower-gate-v1" => Ok(nano_tower_gate_spec()),
+        "gfx1201-nano-tower-gelu-v1" => Ok(nano_tower_gelu_spec()),
+        "gfx1201-nano-tower-merge-v1" => Ok(nano_tower_merge_spec()),
+        "gfx1201-nano-tower-lines-v1" => Ok(nano_tower_lines_spec()),
+        "gfx1201-nano-tower-probe-v1" => Ok(nano_tower_probe_spec()),
         "gfx1201-nano-product-tiles-v1" => Ok(nano_product_tiles_spec()),
         "gfx1201-nano-expert-tiles-v1" => Ok(nano_expert_tiles_spec()),
         "gfx1201-nano-wide-tiles-v1" => Ok(nano_wide_tiles_spec()),

@@ -24,6 +24,7 @@ use super::seats::RecordCopy;
 use super::target::{NemochonkTarget, PairCards};
 use super::{STREAM_WORDS, refused};
 use std::io;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 use tenta_schedule::nemochonk::prompt_cuts;
 
@@ -38,6 +39,49 @@ pub(crate) struct SeatPrompt<'a> {
 
 /// A row of the vocabulary for each run or row that asked for one and met no value that is no number.
 pub(crate) type VocabularyRows = Vec<Option<Vec<f32>>>;
+
+/// FP16 rows of the stream's width that a seat's prompt takes from position `first` on in place of its tokens' embeddings:
+/// a vision tower's.
+#[derive(Debug)]
+pub(super) struct PlacedRows {
+    pub(super) seat: usize,
+    pub(super) first: usize,
+    pub(super) rows: Vec<u16>,
+}
+
+/// An FP16 value in binary32, exactly. Without a branch, so that a loop over a row runs in vectors.
+const fn widened(bits: u16) -> f32 {
+    // the exponent's bias differs by 112, which a product carries over for the values below the smallest normal one too
+    let bias = f32::from_bits(0x7780_0000);
+    let magnitude = f32::from_bits(((bits & 0x7fff) as u32) << 13) * bias;
+    let beyond = if bits & 0x7c00 == 0x7c00 {
+        0x7f80_0000
+    } else {
+        0
+    };
+    f32::from_bits(magnitude.to_bits() | beyond | ((bits & 0x8000) as u32) << 16)
+}
+
+/// Writes the placed rows over the embeddings of a block, `rows`, whose `parts` are seats and positions one behind another.
+pub(super) fn overlay(placed: &[PlacedRows], parts: &[(usize, Range<usize>)], rows: &mut [f32]) {
+    let mut at = 0;
+    for (seat, positions) in parts {
+        for own in placed.iter().filter(|own| own.seat == *seat) {
+            let end = own.first + own.rows.len() / STREAM_WORDS;
+            let shared = positions.start.max(own.first)..positions.end.min(end);
+            if shared.is_empty() {
+                continue;
+            }
+            let from = &own.rows[(shared.start - own.first) * STREAM_WORDS..];
+            let to = &mut rows[(at + shared.start - positions.start) * STREAM_WORDS..];
+            let to = &mut to[..shared.len() * STREAM_WORDS];
+            for (to, &from) in to.iter_mut().zip(from) {
+                *to = widened(from);
+            }
+        }
+        at += positions.len();
+    }
+}
 
 /// A run of a call under way.
 #[derive(Debug)]
@@ -298,8 +342,12 @@ impl NemochonkTarget {
                         &run.tokens[part.first - run.first..][..part.rows]
                     });
                     let tokens = tokens.copied().collect::<Vec<_>>();
-                    let embeddings = self.embedding.rows(&team, &mut self.grid, &tokens)?;
                     let parts = parts.iter().map(|(_, part)| *part).collect::<Vec<_>>();
+                    let places = parts
+                        .iter()
+                        .map(|part| (part.seat, part.first..part.first + part.rows))
+                        .collect::<Vec<_>>();
+                    let embeddings = self.embedded(&team, &tokens, &places)?;
                     let units =
                         { self.units.as_mut() }.ok_or_else(|| refused("no matrix units"))?;
                     let bound = (self.layers.as_slice(), &self.tables);
@@ -417,6 +465,42 @@ impl NemochonkTarget {
         let rows = self.prompt_of(&[SeatPrompt { seat, tokens, last }], None, most)?;
         Ok(rows.and_then(|mut rows| rows.pop().flatten()))
     }
+}
+
+/// Every FP16 value widens to itself, and a block takes of the placed rows those of its own seats and positions.
+#[test]
+fn placed_rows_stand_where_their_seats_positions_do() {
+    for bits in 0..=u16::MAX {
+        let expected = crate::plugin::image_rows::half_to_f32(bits);
+        assert_eq!(widened(bits).to_bits(), expected.to_bits(), "{bits:#06x}");
+    }
+    let half = crate::kernels::whisper_runner::half_bits;
+    let placed = |seat, first, values: &[f32]| PlacedRows {
+        seat,
+        first,
+        rows: values
+            .iter()
+            .flat_map(|&value| vec![half(value); STREAM_WORDS])
+            .collect(),
+    };
+    let placed = [
+        placed(3, 4, &[1., 2., 3.]),
+        placed(5, 0, &[4.]),
+        placed(3, 9, &[5.]),
+    ];
+    // positions 5 to 9 of seat 3, then 0 to 2 of seat 5, then 0 to 1 of a seat with nothing placed
+    let parts = [(3, 5..10), (5, 0..3), (4, 0..2)];
+    let mut rows = vec![-1.; 10 * STREAM_WORDS];
+    overlay(&placed, &parts, &mut rows);
+    let firsts = rows.iter().step_by(STREAM_WORDS).copied();
+    assert_eq!(
+        firsts.collect::<Vec<_>>(),
+        [2., 3., -1., -1., 5., 4., -1., -1., -1., -1.]
+    );
+    assert!(
+        rows.chunks(STREAM_WORDS)
+            .all(|row| row.iter().all(|value| *value == row[0]))
+    );
 }
 
 #[test]

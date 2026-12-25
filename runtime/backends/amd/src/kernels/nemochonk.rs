@@ -62,6 +62,7 @@ mod sparse;
 mod step;
 mod tables;
 mod target;
+pub(crate) mod tower;
 
 #[cfg(test)]
 mod block_device_tests;

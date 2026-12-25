@@ -7,7 +7,7 @@
 
 #![cfg(any(
     all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "nvidia", target_os = "linux")
+    all(any(feature = "nvidia", feature = "amd"), target_os = "linux")
 ))]
 
 use std::io::{BufRead, BufReader};
@@ -40,6 +40,26 @@ const PAIRS: [([&str; 2], &[&str]); 1] = [(
     ],
     &["--backend", "nvidia", "--kv-cache", "fp8"],
 )];
+
+/// NemoChonk Nano as a tensor pair on two cards of 32 GB, its tower on the second.
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const AMD_PAIRS: [([&str; 2], &[&str]); 1] = [(
+    [
+        "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    ],
+    &[
+        "--backend",
+        "amd",
+        "--devices",
+        "0,1",
+        "--span",
+        "tensor",
+        "--kv-cache",
+        "fp8",
+    ],
+)];
+
 /// NemoChonk Nano cut by its layers over three cards of 24 GB, its tower on the first.
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const PAIRS: [([&str; 2], &[&str]); 1] = [(
@@ -100,7 +120,16 @@ fn started(pair: [&str; 2], options: &[&str]) -> String {
 #[test]
 #[ignore = "opens the machine's cards and loads whole models, one after the other"]
 fn a_text_model_and_its_tower_start_from_one_plan() {
-    for (pair, options) in PAIRS {
+    #[cfg(not(all(target_os = "linux", not(target_arch = "aarch64"))))]
+    let pairs = PAIRS;
+    // the driver of AMD's cards names the machine that has them
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    let pairs = if std::path::Path::new("/dev/kfd").exists() {
+        AMD_PAIRS
+    } else {
+        PAIRS
+    };
+    for (pair, options) in pairs {
         let said = started(pair, options);
         assert!(
             said.contains("tenta serve ready") && said.contains("tenta vision_tower attached=true"),
@@ -109,6 +138,8 @@ fn a_text_model_and_its_tower_start_from_one_plan() {
         let gaps: Vec<i64> = said
             .lines()
             .filter(|line| line.contains(" vram_parts "))
+            // the card without the tower holds more than its parts on AMD's pair, with a tower or without one
+            .filter(|line| !options.contains(&"amd") || !line.contains(" tower=0 "))
             .filter_map(|line| {
                 line.split_whitespace()
                     .find_map(|word| word.strip_prefix("gap="))

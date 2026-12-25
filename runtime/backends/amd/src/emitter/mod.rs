@@ -408,6 +408,16 @@ mod nano_step_rates;
 mod nano_step_route;
 mod nano_step_store;
 mod nano_step_visit;
+mod nano_tower_attend;
+mod nano_tower_gate;
+mod nano_tower_gelu;
+mod nano_tower_lines;
+mod nano_tower_merge;
+mod nano_tower_norm;
+mod nano_tower_norm_rows;
+mod nano_tower_probe;
+pub(crate) mod nano_tower_program;
+mod nano_tower_turn;
 mod nano_wide_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
@@ -893,6 +903,15 @@ pub enum Instruction {
     NanoGridProductProgram,
     NanoBookProductProgram,
     NanoProductTilesProgram,
+    NanoTowerNormProgram,
+    NanoTowerNormRowsProgram,
+    NanoTowerTurnProgram,
+    NanoTowerAttendProgram,
+    NanoTowerGateProgram,
+    NanoTowerGeluProgram,
+    NanoTowerMergeProgram,
+    NanoTowerLinesProgram,
+    NanoTowerProbeProgram,
     NanoExpertTilesProgram,
     NanoWideTilesProgram,
     NanoInt8QuantizeProgram,
@@ -9462,6 +9481,42 @@ impl Emitter {
                 output.extend_from_slice(&nano_product::program());
                 return Ok(());
             }
+            Instruction::NanoTowerNormProgram => {
+                output.extend_from_slice(&nano_tower_norm::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerNormRowsProgram => {
+                output.extend_from_slice(&nano_tower_norm_rows::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerTurnProgram => {
+                output.extend_from_slice(&nano_tower_turn::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerAttendProgram => {
+                output.extend_from_slice(&nano_tower_attend::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerGateProgram => {
+                output.extend_from_slice(&nano_tower_gate::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerGeluProgram => {
+                output.extend_from_slice(&nano_tower_gelu::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerMergeProgram => {
+                output.extend_from_slice(&nano_tower_merge::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerLinesProgram => {
+                output.extend_from_slice(&nano_tower_lines::program());
+                return Ok(());
+            }
+            Instruction::NanoTowerProbeProgram => {
+                output.extend_from_slice(&nano_tower_probe::program());
+                return Ok(());
+            }
             Instruction::NanoProductTilesProgram => {
                 output.extend_from_slice(&nano_product_tiles::program());
                 return Ok(());
@@ -11991,6 +12046,16 @@ impl Emitter {
     pub fn emit_nano_product(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product(self)
     }
+    /// One of the own programs of NemoChonk Nano's vision tower.
+    ///
+    /// # Errors
+    /// A program that is another list's.
+    pub(crate) fn emit_nano_tower(
+        self,
+        kernel: nano_tower_program::NanoTowerKernel,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_nano_tower(self, kernel)
+    }
     pub fn emit_nano_product_tiles(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product_tiles(self)
     }
@@ -14085,6 +14150,33 @@ fn nano_book_product_program() -> [Instruction; 1] {
 }
 fn nano_product_program() -> [Instruction; 1] {
     [Instruction::NanoProductProgram]
+}
+fn nano_tower_norm_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerNormProgram]
+}
+fn nano_tower_norm_rows_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerNormRowsProgram]
+}
+fn nano_tower_turn_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerTurnProgram]
+}
+fn nano_tower_attend_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerAttendProgram]
+}
+fn nano_tower_gate_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerGateProgram]
+}
+fn nano_tower_gelu_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerGeluProgram]
+}
+fn nano_tower_merge_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerMergeProgram]
+}
+fn nano_tower_lines_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerLinesProgram]
+}
+fn nano_tower_probe_program() -> [Instruction; 1] {
+    [Instruction::NanoTowerProbeProgram]
 }
 fn nano_product_tiles_program() -> [Instruction; 1] {
     [Instruction::NanoProductTilesProgram]

@@ -2816,7 +2816,7 @@ pub(crate) struct PluginHost {
     /// report's seats as held, until the tower is loaded and the card holds them itself.
     tower_plan: std::cell::Cell<Option<crate::backend::TowerSizing>>,
     /// **The card the vision tower loads on, when it is not the loading card** (TF-P02-136): the
-    /// first of a model over several cards, set before the tower is planned, so that card's
+    /// first or the last of a model over several cards, set before the tower is planned, so that card's
     /// reports alone count the tower and its row opens there. `None`: the card loads begin on.
     tower_ordinal: std::cell::Cell<Option<u64>>,
     /// **The ceiling over everything this server holds on each device** (`--vram`, owner
@@ -5154,9 +5154,10 @@ impl PluginHost {
         self.ordinal.set(ordinal);
     }
 
-    /// **Where the vision tower loads** (TF-P02-136): the first card of a model over several. Only
-    /// that card's reports count the planned tower, and its row opens there.
-    pub(crate) fn tower_on(&self, ordinal: u64) {
+    /// **Where the vision tower loads** (TF-P02-136): the first card of a model over several, or its last
+    /// ([`crate::backend::tower_on_the_last_card`]). Only that card's reports count the planned tower, and its row
+    /// opens there.
+    fn tower_on(&self, ordinal: u64) {
         self.tower_ordinal.set(Some(ordinal));
     }
 
@@ -7745,13 +7746,22 @@ impl PluginHost {
     /// ([`crate::backend::runs_tower`]) and, `over_layers`, whose rows a span of layers reads
     /// ([`crate::backend::pairs_a_tower_with_a_span`]), and from here every placement report of
     /// the loading card counts the tower's bytes ([`crate::backend::tower_sizing`]) at the report's
-    /// seats as held, so the slot count, the pool and the drafter leave it its room. **Every
+    /// seats as held, so the slot count, the pool and the drafter leave it its room. `cards` are those of a model over
+    /// several, one of which the tower takes. **Every
     /// refusal stops the command**: an operator who wrote `--mmproj` wants images.
-    pub(crate) fn plan_tower(&self, path: &Path, over_layers: bool) -> io::Result<PlannedTower> {
+    pub(crate) fn plan_tower(
+        &self,
+        path: &Path,
+        cards: &[u64],
+        over_layers: bool,
+    ) -> io::Result<PlannedTower> {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
+        if let Some(card) = cards.first() {
+            self.tower_on(*card);
+        }
         if !self.declares_on_card(
             self.tower_card_or_loading(),
             tenta_serving::plugin::CapabilityPredicate::TowerAttachment,
@@ -7786,6 +7796,11 @@ impl PluginHost {
                 io::ErrorKind::Unsupported,
                 tower_not_spanned(&name, artifact.profile(), self.chosen),
             ));
+        }
+        if let Some(card) = cards.last()
+            && crate::backend::tower_on_the_last_card(self.chosen, artifact.profile())
+        {
+            self.tower_on(*card);
         }
         let vision = artifact
             .vision()
@@ -11291,14 +11306,20 @@ mod tests {
     /// backend's.
     #[test]
     fn a_tower_no_engine_runs_is_refused_by_name() {
-        use crate::backend::{Backend, runs_tower};
+        use crate::backend::{Backend, runs_tower, tower_on_the_last_card};
         let nano = tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME;
         for backend in [Backend::Amd, Backend::Cpu] {
             assert!(runs_tower(
                 backend,
                 tenta_serving::vision_artifact::VISION_PROFILE
             ));
-            assert!(!runs_tower(backend, nano), "{}", backend.as_str());
+            let runs = matches!(backend, Backend::Amd);
+            assert_eq!(runs_tower(backend, nano), runs, "{}", backend.as_str());
+            assert_eq!(tower_on_the_last_card(backend, nano), runs);
+            assert!(!tower_on_the_last_card(
+                backend,
+                tenta_serving::vision_artifact::VISION_PROFILE
+            ));
             let said = super::tower_not_run("t.gguf", nano, backend);
             for part in ["--mmproj t.gguf", nano, backend.as_str()] {
                 assert!(said.contains(part), "{part}: {said}");

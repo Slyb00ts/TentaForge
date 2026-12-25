@@ -478,7 +478,7 @@ impl Host {
         }
     }
 
-    fn encode(
+    pub(super) fn encode(
         &mut self,
         resident: &Resident,
         slot: u32,
@@ -1017,11 +1017,17 @@ fn the_vision_tower_answers_image_windows_through_group_32() {
 /// **Mutation caught:** a segment that begins a block too late or runs one twice, a residual stream taken from the other
 /// seat's window, a stop that leaves its range with the seat, a seat given back whose window goes on.
 #[test]
-#[ignore = "opens /dev/kfd and needs the 931 MB Qwen 3.8 mmproj"]
+#[ignore = "opens /dev/kfd and needs the 931 MB Qwen 3.8 mmproj and NemoChonk Nano's of 1.2 GB"]
 fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
+    stops_leave_the_bits("mmproj-qwen38/mmproj-Qwen3.8-27B-BF16.gguf", 768, [768, 32]);
+    stops_leave_the_bits(NANO_TOWER, 588, [32 * 24 + 23, 8 * 4 + 3]);
+}
+
+/// The tower of the file `mmproj`, whose patches have `values` and which leaves `rows` of the two windows, stops and goes on.
+fn stops_leave_the_bits(mmproj: &str, values: u32, rows: [u64; 2]) {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let mmproj = tenta_test_models::path("mmproj-qwen38/mmproj-Qwen3.8-27B-BF16.gguf");
+    let mmproj = tenta_test_models::path(mmproj);
     let (artifact, file) =
         tenta_serving::vision_artifact::vision_artifact_from_path(&PathBuf::from(mmproj))
             .expect("the mmproj artifact");
@@ -1037,13 +1043,18 @@ fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
         64,
         |write| artifact.for_each_chunk(&file, write),
     );
-    let (own, other) = (synthetic_patches(64, 48), synthetic_patches(16, 8));
-    let window = FeatureWindowInput::image(64, 48, 768, &own);
-    let beside = FeatureWindowInput::image(16, 8, 768, &other);
+    let patches = |across: usize, down: usize| {
+        let mut own = synthetic_patches(across, down);
+        own.truncate(across * down * values as usize);
+        own
+    };
+    let (own, other) = (patches(64, 48), patches(16, 8));
+    let window = FeatureWindowInput::image(64, 48, values, &own);
+    let beside = FeatureWindowInput::image(16, 8, values, &other);
     let bits = |rows: Vec<f32>| rows.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-    assert_eq!(host.encode(&tower, 0, &window), Ok(768));
+    assert_eq!(host.encode(&tower, 0, &window), Ok(rows[0]));
     let whole = bits(seat_rows(&tower, 0));
-    assert_eq!(host.encode(&tower, 1, &beside), Ok(32));
+    assert_eq!(host.encode(&tower, 1, &beside), Ok(rows[1]));
     let whole_beside = bits(seat_rows(&tower, 1));
     let give_back = |host: &mut Host, slot: u32| {
         let seat = host.seat(&tower, slot);
@@ -1069,7 +1080,7 @@ fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
         calls
     };
     let mut taken = Vec::new();
-    for cut_ms in [1, 10, u16::MAX] {
+    for cut_ms in [1, 25, u16::MAX] {
         give_back(&mut host, 0);
         taken.push(segments(&mut host, cut_ms));
         assert!(
@@ -1091,7 +1102,7 @@ fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
             give_back(&mut host, 0);
         } else {
             give_back(&mut host, 1);
-            assert_eq!(host.encode(&tower, 1, &beside), Ok(32));
+            assert_eq!(host.encode(&tower, 1, &beside), Ok(rows[1]));
             assert!(
                 bits(seat_rows(&tower, 1)) == whole_beside,
                 "the window between"
@@ -1106,8 +1117,85 @@ fn a_window_stopped_at_its_blocks_ends_leaves_the_bits_of_a_whole_one() {
         taken.push(again);
     }
     println!(
-        "vision-stop grid=64x48 segments at 1 ms, 10 ms, whole, after a window between, after a drop: {taken:?}"
+        "vision-stop values={values} grid=64x48 segments at 1 ms, 25 ms, whole, after a window between, after a drop: {taken:?}"
     );
+    drop(host);
+    executor::reset();
+}
+
+/// NemoChonk Nano's vision tower as its file stores it.
+pub(super) const NANO_TOWER: &str = "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";
+
+/// A picture of smooth waves, or of the steps of print, as Nano's tower takes it: patches of 14 by 14 in raster order.
+pub(super) fn nano_patches(across: usize, down: usize, steps: bool) -> Vec<f32> {
+    (0..across * down * 588)
+        .map(|value| {
+            let (patch, own) = (value / 588, value % 588);
+            let x = (patch % across * 14 + own % 14) as f32;
+            let y = (patch / across * 14 + own % 196 / 14) as f32;
+            let wave = (x * 0.05 + (own / 196) as f32).sin() + (y * 0.031).cos();
+            if steps { wave.signum() * 1.7 } else { wave }
+        })
+        .collect()
+}
+
+/// **Nano's tower answers the CPU oracle's rows** from its `Q8_0` mmproj over the plugin's words: two pictures behind one
+/// another in one seat, wider than high and the other way round. The oracle's products are `f32`, so a row is held to a
+/// cosine, not to its bits. A picture's rows are the same bits behind any other picture; a side past the tower's is
+/// refused, and the seat stays as it was.
+///
+/// **Mutation caught:** a key turned by its column where its row stands, the merger's second line left out, a break row
+/// written behind the last line, a table of the picture before left on the card.
+#[test]
+#[ignore = "opens /dev/kfd and needs NemoChonk Nano's mmproj of 1.2 GB"]
+fn nanos_tower_answers_the_oracles_rows() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let path = tenta_test_models::path(NANO_TOWER);
+    let windows = [(16, 6, false), (6, 12, true)]
+        .map(|(across, down, steps)| (across, down, nano_patches(across, down, steps)));
+    let named = windows
+        .each_ref()
+        .map(|(across, down, patches)| (*across, *down, patches.as_slice()));
+    let oracle = tenta_vision_tower::nemochonk_rows(path, &named).expect("the oracle");
+    let (artifact, file) =
+        tenta_serving::vision_artifact::vision_artifact_from_path(&PathBuf::from(path))
+            .expect("the mmproj artifact");
+    let width = artifact.vision().expect("the block").projection as usize;
+    let mut host = Host::open();
+    let tower = host.load(
+        &artifact.manifest,
+        &artifact.load_snapshot().expect("the snapshot"),
+        artifact.metadata.shape.context as u64,
+        width as u64 * 4,
+        2,
+        64,
+        |write| artifact.for_each_chunk(&file, write),
+    );
+    let window = |own: usize| {
+        let (across, down, patches) = named[own];
+        FeatureWindowInput::image(across as u16, down as u16, 588, patches)
+    };
+    let rows = named.map(|(across, down, _)| across * down / 4 + down / 2 - 1);
+    for (own, left) in rows.into_iter().enumerate() {
+        assert_eq!(host.encode(&tower, 1, &window(own)), Ok(left as u64));
+    }
+    let mine = seat_rows(&tower, 1);
+    let worst = worst_cosine(&mine, &oracle.concat(), width);
+    println!("nano-tower rows={rows:?} worst cosine={worst:.6}");
+    assert!(worst >= 0.9999, "{worst}");
+    let bits = |rows: &[f32]| rows.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    let large = nano_patches(110, 110, true);
+    let whole = FeatureWindowInput::image(110, 110, 588, &large);
+    assert_eq!(host.encode(&tower, 0, &whole), Ok(3079));
+    let seat = host.seat(&tower, 0);
+    host.adapter.drop_cross(&seat).expect("the rows given back");
+    assert_eq!(host.encode(&tower, 0, &window(1)), Ok(rows[1] as u64));
+    assert!(bits(&seat_rows(&tower, 0)) == bits(&mine[rows[0] * width..]));
+    let wide = nano_patches(112, 2, false);
+    let past = FeatureWindowInput::image(112, 2, 588, &wide);
+    assert!(host.encode(&tower, 0, &past).is_err());
+    assert_eq!(seat_rows(&tower, 0).len(), rows[1] * width);
     drop(host);
     executor::reset();
 }

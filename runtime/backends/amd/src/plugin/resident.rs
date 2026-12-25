@@ -2612,16 +2612,25 @@ impl LoadedModel {
         if substitutes {
             self.unstage_image_feed(&saved, result.is_err());
         }
-        if result.is_ok()
-            && let Some(images) = self.images.as_mut()
-        {
-            for seat in &feed.seats {
-                if let Some(rows) = images.seats.get_mut(seat.slot as usize) {
-                    *rows = seat.plan.after;
-                }
-            }
+        if result.is_ok() {
+            self.consume_image_rows(&feed.seats);
         }
         result
+    }
+
+    /// Records the image rows that each of `written`, calls that ran, took from its tower seat.
+    pub(crate) fn consume_image_rows<'a>(
+        &mut self,
+        written: impl IntoIterator<Item = &'a super::image_rows::SeatFeed>,
+    ) {
+        let Some(images) = self.images.as_mut() else {
+            return;
+        };
+        for seat in written {
+            if let Some(rows) = images.seats.get_mut(seat.slot as usize) {
+                *rows = seat.plan.after;
+            }
+        }
     }
 
     /// The runs of `feed` appended and its rows staged on every card — one card's, or every rank of
@@ -2636,6 +2645,9 @@ impl LoadedModel {
         saved: &mut Vec<super::seat_cards::SavedRope>,
     ) -> AmdPluginResult<()> {
         let hidden = self.shape.hidden;
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            return pair.place_rows(feed, hidden);
+        }
         if self.member.is_some() || self.member_link.is_some() {
             return Err(AmdPluginRefusal::SpeechRefused(
                 "tower-on-a-group: image rows on a member of a tensor group across processes are \
@@ -2696,6 +2708,9 @@ impl LoadedModel {
     /// The staging cleared on every card; after a failure (`failed`) every card whose fold of a
     /// seat in `saved` did not move gets that seat's runs back.
     fn unstage_image_feed(&mut self, saved: &[super::seat_cards::SavedRope], failed: bool) {
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            pair.clear_rows();
+        }
         if let Some(mut cards) = image_row_cards(&mut self.engine, &mut self.stages) {
             super::seat_cards::unstage_image_rows_across(&mut cards, saved, failed);
         }
@@ -17983,7 +17998,9 @@ mod prefill_rows_failure_tests {
 #[cfg(test)]
 mod vision_word_refusal_tests {
     use super::vision_word_refusal;
-    use crate::kernels::vision_model::{ImageWindow, VisionSeat, VisionWordRefusal, admit_window};
+    use crate::kernels::vision_model::{
+        ImageWindow, VisionSeat, VisionWordRefusal, WindowFrame, admit_window,
+    };
     use crate::plugin::error::AmdPluginRefusal;
     use crate::plugin::reason::record_of;
     use tenta_device::plugin::repr::{FEATURE_WINDOW_FLAG_IMAGE_PATCHES, RefusalReasonRepr};
@@ -18009,8 +18026,7 @@ mod vision_word_refusal_tests {
         admit_window(
             &image,
             image.frames as usize * image.bins as usize,
-            768,
-            4096,
+            &WindowFrame::of_qwen(768, 4096),
             &seat,
         )
     }

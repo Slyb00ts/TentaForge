@@ -694,7 +694,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      released beside it, known by its projector (`qwen3vl_merger`: Qwen3-VL's,
                      profile qwen3vl-vision-tower; `pixtral`: NemoChonk Nano's, profile
                      nemochonk-vision-tower), loaded as a
-                     second, one-card model beside it (on the first card of --devices), with
+                     second, one-card model beside it (on the first card of --devices, and
+                     NemoChonk Nano's on the last on AMD), with
                      a seat for every slot, and paired with it by
                      attach_tower (ABI 38), so a chat request may carry `image_url` parts. A
                      backend that does not declare tower-attachment, or has no engine for that
@@ -5555,19 +5556,16 @@ fn refuse_a_tower_beside_what_it_cannot_pair(arguments: &Arguments) -> Result<()
     Ok(())
 }
 
-/// **The card a vision tower beside a model over several cards loads on** (TF-P02-136): the first
-/// card `--devices` names, which the model's load begins on: rank zero's of a tensor group, the one
-/// with the embeddings of a span of layers. `None` for a tower on the one card the model loads on
-/// (the host's own).
-fn tower_card(arguments: &Arguments) -> io::Result<Option<u64>> {
+/// **The cards a vision tower beside a model over several cards may load on** (TF-P02-136), the
+/// ones `--devices` names. It takes the first, which the model's load begins on: rank zero's of a
+/// tensor group, the one with the embeddings of a span of layers; or the last where the backend
+/// has it there ([`backend::tower_on_the_last_card`]). None for a tower on the one card the model
+/// loads on (the host's own).
+fn tower_cards(arguments: &Arguments) -> io::Result<Vec<u64>> {
     if arguments.mmproj.is_none() || arguments.devices.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    Ok(
-        backend::device_ordinals(arguments.backend, &arguments.devices)?
-            .first()
-            .copied(),
-    )
+    backend::device_ordinals(arguments.backend, &arguments.devices)
 }
 
 /// **The engine family a model runs on** (the host's word for which engine's decisions a model takes: its seats, its
@@ -10689,12 +10687,17 @@ fn span_cards(
                 (cached, granule),
             )?
         } else {
+            // a planned tower is off its card's free memory, and takes the room of a rank lighter than the busiest first
+            let cards =
+                tenta_serving::stages::beside_the_lighter_ranks(&devices, &held_weights, |rank| {
+                    host.planned_tower_on(ordinals[rank], seats as u64)
+                });
             tensor_pool(
                 &held_weights,
                 exchange,
                 cached,
                 (per_block, granule),
-                &devices,
+                &cards,
             )?
         };
         // **the pool within the table's reach** (ABI 74, as the one byte budget cuts a card's `P`): a rank's table
@@ -11314,16 +11317,17 @@ fn span_plan(
     let first = *order
         .first()
         .ok_or_else(|| io::Error::other("a span of no devices"))?;
-    // **A vision tower was counted on the card the load was expected to begin on** (TF-P02-136):
-    // a plan that begins the load elsewhere would leave it on a card that was not
-    // charged for it, so the start is refused by name rather than run over the wrong ledger.
-    if let Some(card) = host.tower_card().filter(|_| host.plans_a_tower())
-        && card != first
-    {
-        return Err(io::Error::other(format!(
-            "--mmproj: the span's plan begins the model on card {first}, and the vision tower was \
-             counted on card {card}, the first --devices card"
-        )));
+    // **A vision tower was counted on a card by its place among --devices** (TF-P02-136): a plan
+    // with another card in that place would leave it on a card that was not charged for it, so the
+    // start is refused by name rather than run over the wrong ledger.
+    if let Some(card) = host.tower_card().filter(|_| host.plans_a_tower()) {
+        let place = |cards: &[u64]| cards.iter().position(|own| *own == card);
+        if place(&order) != place(&ordinals) {
+            return Err(io::Error::other(format!(
+                "--mmproj: the vision tower was counted on card {card} of the --devices cards {ordinals:?}, \
+                 and the span's plan orders them {order:?}"
+            )));
+        }
     }
     host.span_on(first);
     println!(
@@ -14649,17 +14653,15 @@ fn execute_admitted_server(
     // **The vision tower, planned before the card is read** (TF-P02-136, `--mmproj`): refused by
     // name on a backend that pairs no tower or a file that is not one, and otherwise counted as
     // held by every report below at the seats each asks, so the count and the pool leave it room.
-    // Beside a model over several cards it is a one-card model on the first of them, counted there
+    // Beside a model over several cards it is a one-card model on one of them, counted there
     // alone: the split and the pool of the others are cut without it.
-    if let Some(card) = tower_card(arguments)? {
-        host.tower_on(card);
-    }
+    let tower_cards = tower_cards(arguments)?;
     let mut tower = arguments
         .mmproj
         .as_deref()
         .map(|path| {
             let over_layers = !arguments.devices.is_empty() && !arguments.tensor_span;
-            host.plan_tower(path, over_layers)
+            host.plan_tower(path, &tower_cards, over_layers)
         })
         .transpose()?;
     // **The pinned drafters, planned before the card is read** (TF-P02-021): every report below
@@ -36183,23 +36185,20 @@ mod ",
         ];
         let mut with = group.to_vec();
         with.extend_from_slice(&["--mmproj", "/m/t.gguf"]);
-        assert_eq!(tower_card(&parsed(&with)).expect("a card"), Some(1));
+        assert_eq!(tower_cards(&parsed(&with)).expect("cards")[0], 1);
         with.retain(|word| !matches!(*word, "--span" | "tensor"));
-        assert_eq!(tower_card(&parsed(&with)).expect("a card"), Some(1));
-        assert_eq!(tower_card(&parsed(&group)).expect("no tower"), None);
-        assert_eq!(
-            tower_card(&parsed(&[
-                "--backend",
-                "nvidia",
-                "--model",
-                "/dev/null",
-                "serve",
-                "--mmproj",
-                "/m/t.gguf"
-            ]))
-            .expect("one card"),
-            None
-        );
+        assert_eq!(tower_cards(&parsed(&with)).expect("cards")[0], 1);
+        assert!(tower_cards(&parsed(&group)).expect("no tower").is_empty());
+        let alone = parsed(&[
+            "--backend",
+            "nvidia",
+            "--model",
+            "/dev/null",
+            "serve",
+            "--mmproj",
+            "/m/t.gguf",
+        ]);
+        assert!(tower_cards(&alone).expect("one card").is_empty());
     }
 
     /// **The usage text names `--mmproj`** (TF-P02-136): the serve synopsis and the flag's entry.

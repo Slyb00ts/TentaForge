@@ -98,6 +98,15 @@ fn once(value: f64) -> u32 {
     (value as f32).to_bits()
 }
 
+/// The flags of the three sources in a selection's list, `1,0,1]`; one that is not written is not set.
+pub(crate) fn selected(list: &str) -> [bool; 3] {
+    let mut flags = list
+        .trim_end_matches(']')
+        .split(',')
+        .map(|flag| flag == "1");
+    std::array::from_fn(|_| flags.next() == Some(true))
+}
+
 /// A NaN made quiet, as an IEEE operation answers a NaN operand.
 fn quiet(word: u32) -> u32 {
     word | 0x0040_0000
@@ -456,6 +465,8 @@ impl Grid {
             let mut lane_map: Option<[usize; LANES]> = None;
             let mut high_half = false;
             let mut signed_bytes = (false, false);
+            // of the mixed operations: the half a source is read from, and whether it is a half at all
+            let (mut upper, mut is_half) = ([false; 3], [false; 3]);
             let rest = {
                 let mut kept = String::new();
                 for word in rest.split(' ') {
@@ -476,7 +487,10 @@ impl Grid {
                         }));
                     } else if word.starts_with("row_mask:") || word.starts_with("bank_mask:") {
                     } else if let Some(select) = word.strip_prefix("op_sel:[") {
-                        high_half = select.trim_end_matches(']').split(',').nth(2) == Some("1");
+                        upper = selected(select);
+                        high_half = upper[2];
+                    } else if let Some(select) = word.strip_prefix("op_sel_hi:[") {
+                        is_half = selected(select);
                     } else if let Some(signs) = word.strip_prefix("neg_lo:[") {
                         // `v_dot4_i32_iu8`'s signedness: the first two flags make its first and
                         // second sources signed bytes.
@@ -676,6 +690,51 @@ impl Grid {
                         }
                     }
                 }
+                // **`v_wmma_f32_16x16x16_f16`** in the same operand layout, sixteen bits an element, so an operand has four
+                // registers a lane. **A model, not the card's sum**: every sum is exact here and rounded once. The card adds four
+                // products at a time and cuts what lies far below the largest, so it answers this where a sum is exact in
+                // every order and lies within `2^-22` of the magnitudes added elsewhere (`nano_tower::instructions`).
+                "v_wmma_f32_16x16x16_f16" => {
+                    let [d, a, b, c] = [0, 1, 2, 3].map(|at: usize| registers(operands[at]).0);
+                    let element = |lane: usize, base: usize, at: usize| -> f64 {
+                        let word = wave.v[lane][base + at / 2] >> (16 * (at % 2));
+                        f64::from(super::lane::f16_to_f32(word as u16))
+                    };
+                    let result: Vec<[u32; 8]> = (0..LANES)
+                        .map(|lane| {
+                            std::array::from_fn(|r| {
+                                let row = 8 * (lane / 16) + r;
+                                let products = (0..16).map(|k| {
+                                    let far = 16 * (k / 8);
+                                    element(row + far, a, k % 8)
+                                        * element(lane % 16 + far, b, k % 8)
+                                });
+                                once(f64::from(f(wave.v[lane][c + r])) + products.sum::<f64>())
+                            })
+                        })
+                        .collect();
+                    for (lane, out) in result.iter().enumerate() {
+                        wave.v[lane][d..d + 8].copy_from_slice(out);
+                    }
+                }
+                // **A transposing load**: of every eight lanes, lane `i` answers half `i` of each lane's sixteen bytes.
+                "global_load_tr_b128" => {
+                    let (low, _) = registers(operands[0]);
+                    let given: Vec<[u32; 8]> = (0..LANES)
+                        .map(|lane| {
+                            let address = (wave.pair(operands[2]) as i64
+                                + i64::from(wave.read(operands[1], lane, wg))
+                                + offset) as u64;
+                            std::array::from_fn(|i| load(&self.memory, address + 2 * i as u64, 2))
+                        })
+                        .collect();
+                    for lane in 0..LANES {
+                        for r in 0..4 {
+                            let half = |at: usize| given[lane - lane % 8 + at][lane % 8];
+                            wave.v[lane][low + r] = half(2 * r) | (half(2 * r + 1) << 16);
+                        }
+                    }
+                }
                 // **`v_wmma_f32_16x16x16_fp8_fp8`** in the same operand layout (lane `l` byte `b` of
                 // the first operand is `A[l % 16][8 (l / 16) + b]`, of the second
                 // `B[8 (l / 16) + b][l % 16]`, accumulator register `r` of lane `l` is
@@ -847,6 +906,11 @@ impl Grid {
                         wave.pc = labels[operands[0]];
                     }
                 }
+                "s_cbranch_vccz" => {
+                    if wave.vcc == 0 {
+                        wave.pc = labels[operands[0]];
+                    }
+                }
                 "s_cbranch_execz" => {
                     if wave.exec == 0 {
                         wave.pc = labels[operands[0]];
@@ -878,6 +942,10 @@ impl Grid {
                             wave.read(operands[2], lane, wg),
                         );
                         let holds = match op {
+                            // the classes asked for here: a NaN of either kind, and plus infinity
+                            "v_cmp_class_f32" if b == 0x203 => {
+                                f(a).is_nan() || f(a) == f32::INFINITY
+                            }
                             "v_cmp_lt_u32" => a < b,
                             "v_cmp_gt_u32" => a > b,
                             "v_cmp_ge_u32" => a >= b,
@@ -1136,6 +1204,41 @@ impl Grid {
                             "v_min_num_f32" => number_extreme(first, source(2), false),
                             "v_maximum_f32" => propagating_extreme(first, source(2), true),
                             "v_minimum_f32" => propagating_extreme(first, source(2), false),
+                            "v_maximum3_f32" => {
+                                let two = propagating_extreme(first, source(2), true);
+                                propagating_extreme(two, source(3), true)
+                            }
+                            // the card answers this one or a neighbour of it, and takes what is below the normal
+                            // numbers as zero
+                            "v_rsq_f32" => {
+                                let normal = first & 0x7f80_0000 != 0;
+                                let taken = if normal { first } else { first & 0x8000_0000 };
+                                once(1.0 / f64::from(f(taken)).sqrt())
+                            }
+                            "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                                let [a, b, c] = [0, 1, 2].map(|at: usize| {
+                                    let word = source(at + 1);
+                                    if is_half[at] {
+                                        // a sign or a magnitude is the half's own, which the read above does not know
+                                        assert!(
+                                            operands[at + 1].starts_with('v'),
+                                            "a modifier on a half: {line}"
+                                        );
+                                        let word = word >> if upper[at] { 16 } else { 0 };
+                                        super::lane::f16_to_f32(word as u16)
+                                    } else {
+                                        f(word)
+                                    }
+                                });
+                                let sum = f64::from(a) * f64::from(b) + f64::from(c);
+                                let held = wave.v[lane][destination];
+                                let half = || u32::from(super::lane::f64_to_f16(sum));
+                                match op {
+                                    "v_fma_mix_f32" => once(sum),
+                                    "v_fma_mixlo_f16" => (held & 0xffff_0000) | half(),
+                                    _ => (held & 0xffff) | (half() << 16),
+                                }
+                            }
                             "v_med3_num_f32" => number_median(first, source(2), source(3)),
                             // two E4M3 codes into the low half, or the high one under op_sel
                             "v_cvt_pk_fp8_f32" => {

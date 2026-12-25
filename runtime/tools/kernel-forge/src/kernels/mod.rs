@@ -73,6 +73,7 @@ pub mod nano_recurrent;
 pub mod nano_rows;
 pub mod nano_sparse;
 pub mod nano_step;
+pub mod nano_tower;
 pub mod norm_row;
 pub mod phases;
 pub mod post_norm;

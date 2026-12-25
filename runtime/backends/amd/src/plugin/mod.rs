@@ -116,6 +116,8 @@ mod kv_budget_card_tests;
 #[cfg(test)]
 mod nano_card_tests;
 #[cfg(test)]
+mod nano_picture_card_tests;
+#[cfg(test)]
 mod one_budget_records_card_tests;
 #[cfg(test)]
 mod ordinary_busy_card_tests;

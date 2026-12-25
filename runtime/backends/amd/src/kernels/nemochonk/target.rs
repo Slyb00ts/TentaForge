@@ -17,7 +17,7 @@ use super::price::{
     OUTPUT, PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, copy_end,
     mapped_bytes, named, residual_vectors,
 };
-use super::prompt::{PromptCall, VocabularyRows};
+use super::prompt::{PlacedRows, PromptCall, VocabularyRows};
 use super::round::{NextToken, Rounds, StepAnswer, StepAsk, StepRoom, StepSources, StepToken};
 use super::script::{Joint, LedPlaces, finished};
 use super::seats::{CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
@@ -547,6 +547,7 @@ impl NemochonkUpload {
             retained: Retained::default(),
             held: vec![Held::default(); seats.shape().seats],
             seats,
+            placed: Vec::new(),
             stopped: None,
             failed: false,
         })
@@ -1806,6 +1807,8 @@ pub(crate) struct NemochonkTarget {
     retained: Retained,
     held: Vec<Held>,
     pub(super) seats: SeatRoom,
+    /// The rows that stand in a prompt where its tokens name an image, for the call that is being made.
+    placed: Vec<PlacedRows>,
     /// The prompt call that stopped behind a layer.
     pub(super) stopped: Option<PromptCall>,
     pub(super) failed: bool,
@@ -2074,6 +2077,38 @@ impl NemochonkTarget {
         Ok(())
     }
 
+    /// Whether a prompt runs in blocks of rows, where image rows can stand among the embeddings.
+    pub(crate) fn writes_rows(&self) -> bool {
+        self.units.is_some() || self.tiled
+    }
+
+    /// Places FP16 rows that a seat's prompt takes from position `first` on in the place of its tokens' embeddings.
+    pub(crate) fn place_rows(&mut self, seat: usize, first: usize, rows: &[u16]) {
+        self.placed.push(PlacedRows {
+            seat,
+            first,
+            rows: rows.to_vec(),
+        });
+    }
+
+    /// Drops every placed row. A call that stopped begins its next block with the ones placed for the call that goes on.
+    pub(crate) fn clear_rows(&mut self) {
+        self.placed.clear();
+    }
+
+    /// The rows a block starts from: the embeddings of its tokens, and the placed rows over them. `parts` are the seats and
+    /// positions of the tokens, in their order.
+    pub(super) fn embedded(
+        &mut self,
+        team: &Team,
+        tokens: &[u32],
+        parts: &[(usize, Range<usize>)],
+    ) -> io::Result<Vec<f32>> {
+        let mut rows = self.embedding.rows(team, &mut self.grid, tokens)?;
+        super::prompt::overlay(&self.placed, parts, &mut rows);
+        Ok(rows)
+    }
+
     /// One block of the exact products, which the host leads, at a position of a seat.
     pub(super) fn block(
         &mut self,
@@ -2082,8 +2117,8 @@ impl NemochonkTarget {
         tokens: &[u32],
         last: bool,
     ) -> io::Result<Option<Vec<f32>>> {
-        let embeddings = self.embedding.rows(team, &mut self.grid, tokens)?;
         let rows = tokens.len();
+        let embeddings = self.embedded(team, tokens, &[(seat.0, seat.1..seat.1 + rows)])?;
         self.retained.reserve(rows)?;
         for (rank, card) in self.grid.cards.iter_mut().enumerate() {
             let own = slice_positions(seat.1 + rows, rank, self.seats.cards());

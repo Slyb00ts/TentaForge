@@ -816,7 +816,7 @@ fn vision_word_refusals() -> Vec<(
     &'static str,
     crate::kernels::vision_model::VisionWordRefusal,
 )> {
-    use crate::kernels::vision_model::{ImageWindow, VisionSeat, admit_window};
+    use crate::kernels::vision_model::{ImageWindow, VisionSeat, WindowFrame, admit_window};
     use tenta_device::plugin::repr::FEATURE_WINDOW_FLAG_IMAGE_PATCHES;
     let window = |w: u16, h: u16| ImageWindow {
         flags: FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
@@ -835,8 +835,7 @@ fn vision_word_refusals() -> Vec<(
         admit_window(
             &image,
             image.frames as usize * image.bins as usize,
-            768,
-            4096,
+            &WindowFrame::of_qwen(768, 4096),
             &seat,
         )
         .expect_err("refused")

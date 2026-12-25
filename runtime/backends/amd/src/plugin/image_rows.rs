@@ -16,14 +16,19 @@
 //! row, as before (the text-only road is untouched).
 
 pub(crate) use tenta_schedule::image_rows::{
-    CallPlan, ImageCursor as SeatRows, QWEN35_IMAGE_PAD_TOKEN, WindowGrid, admit_step, plan_call,
+    CallPlan, ImageCursor as SeatRows, NEMOCHONK_IMAGE_PAD_TOKEN, QWEN35_IMAGE_PAD_TOKEN,
+    WindowGrid, admit_step, plan_call,
 };
 
 /// **The image placeholder of a model of `architecture`**, or `None` for a model that takes no image
 /// rows (ADR-0065 §4: the manifest's `image_embedding_token`, here a profile-level constant).
 #[must_use]
 pub(crate) fn image_embedding_token(architecture: &str) -> Option<u32> {
-    (architecture == "qwen35").then_some(QWEN35_IMAGE_PAD_TOKEN)
+    match architecture {
+        "qwen35" => Some(QWEN35_IMAGE_PAD_TOKEN),
+        "nemochonk" => Some(NEMOCHONK_IMAGE_PAD_TOKEN),
+        _ => None,
+    }
 }
 
 /// **One seat's part of an admitted prompt call**: its slot, the sequence index of the call's
@@ -69,7 +74,8 @@ pub(crate) struct TowerFacts {
 /// prompt call's image rows can reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextPlacement {
-    /// One whole model on one card: its one lookup takes the rows, wherever the tower is.
+    /// One whole model on one card: its one lookup takes the rows, wherever the tower is. So does
+    /// NemoChonk Nano over its cards, whose embeddings the host writes for the first one.
     OneCard,
     /// **A tensor group in this process** (ABI 23 group 25): every rank runs every layer and embeds
     /// the whole pass into its own replicated residual, so every rank takes the same rows. Taken
@@ -111,12 +117,12 @@ impl TextPlacement {
 }
 
 /// **What `attach_tower` reads of the first model** (ABI 38): its image placeholder, whether its
-/// engine is the mixed one, where its cards stand, its hidden width and seats, whether any seat
+/// engine writes image rows, where its cards stand, its hidden width and seats, whether any seat
 /// holds positions, and whether it already reads this very tower.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextFacts {
     pub image_token: Option<u32>,
-    pub mixed: bool,
+    pub writes_rows: bool,
     pub placement: TextPlacement,
     pub hidden: usize,
     pub seats: usize,
@@ -158,7 +164,7 @@ impl std::fmt::Display for AttachRefusal {
             Self::TextWithoutImages => write!(
                 f,
                 "{name}: the first model has no image placeholder (a model of the Qwen 3.5 family \
-                 on the mixed engine takes image rows)"
+                 on the mixed engine and NemoChonk Nano in blocks of rows take image rows)"
             ),
             Self::OnAGroup(TextPlacement::TensorGroup { .. }) => write!(
                 f,
@@ -209,7 +215,7 @@ pub(crate) fn admit_attachment(text: &TextFacts, tower: &TowerFacts) -> Result<(
     if !tower.is_tower {
         return Err(AttachRefusal::NotATower);
     }
-    if text.image_token.is_none() || !text.mixed {
+    if text.image_token.is_none() || !text.writes_rows {
         return Err(AttachRefusal::TextWithoutImages);
     }
     match text.placement {
@@ -285,7 +291,7 @@ mod tests {
     fn text() -> TextFacts {
         TextFacts {
             image_token: Some(QWEN35_IMAGE_PAD_TOKEN),
-            mixed: true,
+            writes_rows: true,
             placement: TextPlacement::OneCard,
             hidden: 5120,
             seats: 2,
@@ -322,7 +328,7 @@ mod tests {
         };
         assert_eq!(refusal(text(), not_a_tower), Some("tower-not-a-tower"));
         let dense = TextFacts {
-            mixed: false,
+            writes_rows: false,
             ..text()
         };
         assert_eq!(refusal(dense, tower()), Some("text-without-images"));
@@ -485,6 +491,7 @@ mod tests {
     #[test]
     fn only_the_qwen35_family_takes_image_rows() {
         assert_eq!(image_embedding_token("qwen35"), Some(248_056));
+        assert_eq!(image_embedding_token("nemochonk"), Some(10));
         assert_eq!(image_embedding_token("qwen3"), None);
         assert_eq!(image_embedding_token("llama"), None);
         assert_eq!(WindowGrid::of_patches(8, 6), WindowGrid { nx: 4, ny: 3 });

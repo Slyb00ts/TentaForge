@@ -136,6 +136,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
     if let Some(share) = dense_fp8_share(kernel) {
         return Some(share);
     }
+    // **NemoChonk Nano's vision tower**, the programs between its products.
+    if let Some(program) = kernels::nano_tower::source(kernel) {
+        return Some(program);
+    }
     // **Gemma 4's attention programs**: one emitter, a row of its table a shape.
     if let Some(program) = kernels::attention_flash_wide::gemma4_attention_program(kernel) {
         return Some((
@@ -1844,6 +1848,15 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-rows-join", "nano_rows_join"),
     ("nano-rows-mix", "nano_rows_mix"),
     ("nano-rows-fold", "nano_rows_fold"),
+    ("nano-tower-norm", "nano_tower_norm"),
+    ("nano-tower-norm-rows", "nano_tower_norm_rows"),
+    ("nano-tower-turn", "nano_tower_turn"),
+    ("nano-tower-attend", "nano_tower_attend"),
+    ("nano-tower-gate", "nano_tower_gate"),
+    ("nano-tower-gelu", "nano_tower_gelu"),
+    ("nano-tower-merge", "nano_tower_merge"),
+    ("nano-tower-lines", "nano_tower_lines"),
+    ("nano-tower-probe", "nano_tower_probe"),
     ("nano-step-route", "nano_step_route"),
     ("nano-step-rates", "nano_step_rates"),
     ("nano-step-store", "nano_step_store"),

@@ -533,6 +533,28 @@ pub fn tensor_pool(
     Ok(pool)
 }
 
+/// **A tensor group's cards as [`tensor_pool`] reads them where something else stands on one of them** (TF-P02-142, a
+/// vision tower): `beside(i)` bytes are off card `i`'s free memory, and [`tensor_pool`] charges that card the busiest rank's
+/// weights. What rank `i` holds less than the busiest is room on its own card, so those bytes count only past it. With
+/// nothing beside the ranks the cards are answered as they are.
+pub fn beside_the_lighter_ranks(
+    devices: &[StageDevice],
+    card_weights: &[u64],
+    beside: impl Fn(usize) -> u64,
+) -> Vec<StageDevice> {
+    let busiest = card_weights.iter().copied().max().unwrap_or(0);
+    let cards = devices.iter().enumerate();
+    cards
+        .map(|(rank, device)| {
+            let own = card_weights.get(rank).copied().unwrap_or(busiest);
+            StageDevice {
+                free: device.free.saturating_add(beside(rank).min(busiest - own)),
+                fixed: device.fixed,
+            }
+        })
+        .collect()
+}
+
 /// **Each card of a tensor group charged its own working set as the group moves it** (S24-12a
 /// review L3): `devices[i].fixed` is card `i`'s own report — its one-card working set and its
 /// headroom — and the backend's group answer was asked of the first card, so the group's
@@ -1680,6 +1702,36 @@ mod tests {
         }];
         tensor_card_fixed(&mut grown, 10, 125);
         assert_eq!(grown[0].fixed, 135);
+    }
+
+    /// **A tower on the lighter rank's card takes that rank's room first** (TF-P02-142): a pair of 29 and 26 with a tower of
+    /// 2 on its second card keeps the pool it has without one, a tower of 4 costs it what lies past the 3 the rank
+    /// leaves, and on the busiest rank's card every byte of it counts. A tower past the room of its card is refused by
+    /// name, before anything is placed, and a start without a tower reads its cards as they are.
+    ///
+    /// **Mutation.** Hand [`tensor_pool`] the cards as they are, credit the busiest rank's card, or credit a card more than
+    /// its rank leaves: this fails.
+    #[test]
+    fn a_tower_takes_the_room_its_lighter_rank_leaves() {
+        let weights = [29, 26];
+        let pool = |towers: [u64; 2]| {
+            let cards = towers.map(|tower| StageDevice {
+                free: 34 - tower,
+                fixed: 1,
+            });
+            let read = beside_the_lighter_ranks(&cards, &weights, |rank| towers[rank]);
+            assert_eq!(read == cards, towers[1] == 0);
+            tensor_pool(&weights, 0, 1, (1, 0), &read).map_err(|error| error.to_string())
+        };
+        assert_eq!(pool([0, 0]), Ok(4));
+        assert_eq!(pool([0, 2]), Ok(4));
+        assert_eq!(pool([0, 4]), Ok(3));
+        assert_eq!(pool([0, 6]), Ok(1));
+        assert_eq!(pool([2, 0]), Ok(2));
+        for past in [[0, 7], [0, 20], [4, 0]] {
+            let refused = pool(past).expect_err("a tower past its card");
+            assert!(refused.contains("no room for its shards"), "{refused}");
+        }
     }
 
     /// A half-precision cache and no diagnostic.

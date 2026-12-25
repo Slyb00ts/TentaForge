@@ -2694,6 +2694,15 @@ impl AmdBackend {
         } else if profile
             .name()
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
+            == tenta_execution_artifact::NEMOCHONK_VISION_PROFILE_NAME
+        {
+            // **NemoChonk Nano's vision tower** (ADR-0016 amendment of 2026-12-23): its file's `F32` tensors and `Q8_0`
+            // matrices as stored
+            let q8 = tenta_execution_artifact::VISION_Q8_ENCODING;
+            ((1 << 0) | (1 << q8), [0_u64; 8])
+        } else if profile
+            .name()
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
             == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
         {
             // **VoxCPM2** (profile kind 17, schedule class 6, ADR-0071): `F32` and `F16` planes as stored, the Q8 and
@@ -4921,14 +4930,23 @@ impl AmdBackend {
         };
         let text_facts = crate::plugin::image_rows::TextFacts {
             image_token: text_model.image_token,
-            mixed: matches!(text_model.engine, resident::ResidentEngine::Mixed(_)),
-            placement: crate::plugin::image_rows::TextPlacement::of(
-                text_model.member.is_some() || text_model.member_link.is_some(),
-                text_model.tensor,
-                text_model.stages.len(),
-                text_model.physical,
-                tower_model.physical,
-            ),
+            writes_rows: match &text_model.engine {
+                resident::ResidentEngine::Mixed(_) => true,
+                resident::ResidentEngine::Nano(pair) => pair.writes_rows(),
+                _ => false,
+            },
+            placement: match &text_model.engine {
+                resident::ResidentEngine::Nano(_) => {
+                    crate::plugin::image_rows::TextPlacement::OneCard
+                }
+                _ => crate::plugin::image_rows::TextPlacement::of(
+                    text_model.member.is_some() || text_model.member_link.is_some(),
+                    text_model.tensor,
+                    text_model.stages.len(),
+                    text_model.physical,
+                    tower_model.physical,
+                ),
+            },
             hidden: text_model.shape.hidden,
             seats: text_model.seats,
             holds_positions: text_model.holds_positions(),
@@ -4992,7 +5010,8 @@ impl AmdBackend {
     /// ADR-0065 §4): for each `(slot, first, tokens)` chunk, the call planned against the seat's
     /// consumed count and its tower seat's windows ([`crate::plugin::image_rows::plan_call`]) and
     /// the rows the plan takes, read from the tower seat's region now, under the lock. `None` for a
-    /// model with no tower attached, whose prompts embed as they always did.
+    /// model with no tower attached, whose prompts embed as they always did. A run's chunks name one seat again and
+    /// again: each is planned from where the one before it leaves the seat.
     ///
     /// # Errors
     /// `speech-rows-mismatch` by name, before any work: a chunk whose pads do not form the runs the
@@ -5015,21 +5034,19 @@ impl AmdBackend {
             .models
             .get(&images.tower)
             .and_then(resident::LoadedModel::vision_model);
-        let mut seats = Vec::with_capacity(calls.len());
+        let mut seats: Vec<SeatFeed> = Vec::with_capacity(calls.len());
         for (slot, first, tokens) in calls {
-            let held = images
-                .seats
-                .get(*slot as usize)
-                .copied()
-                .unwrap_or_default();
+            let before = seats.iter().rfind(|seat| seat.slot == *slot);
+            let held = match before {
+                Some(seat) => seat.plan.after,
+                None => images
+                    .seats
+                    .get(*slot as usize)
+                    .copied()
+                    .unwrap_or_default(),
+            };
             let windows: Vec<WindowGrid> = vision
-                .and_then(|vision| vision.seat(*slot as usize))
-                .map(|seat| {
-                    seat.windows
-                        .iter()
-                        .map(|(w, h)| WindowGrid::of_patches(*w, *h))
-                        .collect()
-                })
+                .map(|vision| vision.grids(*slot as usize))
                 .unwrap_or_default();
             let first = usize::try_from(*first)
                 .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position count"))?;
@@ -8586,8 +8603,8 @@ pub(crate) fn prefill_rows_unlocked(
 /// **ABI 72 group 48's `prefill_chunk_run`** (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): the admission
 /// `prefill_rows` makes, then the model's run of one seat's chunks ([`crate::plugin::resident::ResidentModel`]'s
 /// `prefill_chunk_run`), with the lock released across it ([`step_unlocked`]). Answers the chunks written whole and
-/// the run's answer. A call that carries image rows is refused before any effect: the host then runs its chunks one a
-/// word.
+/// the run's answer. NemoChonk Nano takes image rows in the blocks its chunks join to; of any other text model with a
+/// tower the call is refused before any effect: the host then runs its chunks one a word.
 pub(crate) fn prefill_chunk_run_unlocked(
     executable: ExecutableHandle,
     seat: &SeatContextRepr,
@@ -8595,8 +8612,9 @@ pub(crate) fn prefill_chunk_run_unlocked(
     rows: &mut [&mut [f32]],
 ) -> (u64, AmdPluginResult<()>) {
     let completed = std::cell::Cell::new(0_usize);
+    let feed = std::cell::RefCell::new(None);
     let raw = seat.model.0.raw;
-    let (result, _guard) = step_unlocked(
+    let (result, mut guard) = step_unlocked(
         raw,
         |state| {
             state.admit_step(executable, seat, GroupFunction::PrefillChunkRun)?;
@@ -8604,15 +8622,32 @@ pub(crate) fn prefill_chunk_run_unlocked(
                 .iter()
                 .map(|chunk| (chunk.slot, chunk.first, chunk.tokens.as_slice()))
                 .collect();
-            if state.image_feed(raw, &calls)?.is_some() {
+            let read = state.image_feed(raw, &calls)?;
+            let joins =
+                |model: &LoadedModel| matches!(model.engine, resident::ResidentEngine::Nano(_));
+            if read.is_some() && !state.models.get(&raw).is_some_and(joins) {
                 return Err(AmdPluginRefusal::MalformedStepPayload(
                     "a prompt chunk run carries image rows",
                 ));
             }
+            *feed.borrow_mut() = read;
             Ok(())
         },
-        |model| model.prefill_chunk_run(chunks, rows, &completed),
+        |model| {
+            let feed = feed.borrow();
+            let answer = model.with_image_feed(feed.as_ref(), |model| {
+                model.prefill_chunk_run(chunks, rows, &completed)
+            });
+            // the chunks written before a refusal stay written, and so do the rows they took
+            if let (Err(_), Some(feed)) = (&answer, feed.as_ref()) {
+                model.consume_image_rows(feed.seats.iter().take(completed.get()));
+            }
+            answer
+        },
     );
+    if feed.borrow().is_some() {
+        guard.mirror_attached(raw);
+    }
     (completed.get() as u64, result)
 }
 

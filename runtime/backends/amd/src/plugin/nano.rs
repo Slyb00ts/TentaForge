@@ -41,6 +41,7 @@ use crate::kernels::schedule::{
 use crate::kernels::working::CHUNK_TOKENS;
 use crate::memory::{MappedPool, PoolLedger, RetentionReport};
 use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, load_refusal};
+use crate::plugin::image_rows::ImageFeed;
 use crate::submit::{DeviceMemory, NativeContext};
 use std::collections::VecDeque;
 use std::io;
@@ -944,6 +945,38 @@ impl NanoResidentPair {
     pub(crate) fn retire(&mut self, seat: usize) -> AmdPluginResult<()> {
         let given = self.target.retire(seat);
         given.map(|_| ()).map_err(|error| self.refusal(&error))
+    }
+
+    /// Whether the target writes the image rows of a vision tower into a prompt.
+    pub(crate) fn writes_rows(&self) -> bool {
+        self.target.writes_rows()
+    }
+
+    /// Places the image rows of a prompt word, `hidden` values each, for the calls of [`Self::prompt`] until
+    /// [`Self::clear_rows`].
+    ///
+    /// # Errors
+    ///
+    /// A feed of fewer rows than its plan.
+    pub(crate) fn place_rows(&mut self, feed: &ImageFeed, hidden: usize) -> AmdPluginResult<()> {
+        for seat in &feed.seats {
+            let mut rows = seat.rows.as_slice();
+            for segment in &seat.plan.segments {
+                let own = rows.split_at_checked(segment.count * hidden);
+                let (own, behind) = own.ok_or(AmdPluginRefusal::MalformedStepPayload(
+                    "an image feed holds fewer rows than its plan",
+                ))?;
+                let first = seat.first + segment.offset;
+                self.target.place_rows(seat.slot as usize, first, own);
+                rows = behind;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the rows [`Self::place_rows`] placed.
+    pub(crate) fn clear_rows(&mut self) {
+        self.target.clear_rows();
     }
 
     /// Drops the prompt call that stopped, if the seat is one of its.
