@@ -1,0 +1,970 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "The weather of a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "The city's name"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ],
+       "description": "The scale"
+      },
+      "place": {
+       "type": "object",
+       "description": "Where it is",
+       "properties": {
+        "lat": {
+         "type": "number",
+         "description": "Latitude"
+        },
+        "lon": {
+         "type": "number",
+         "description": "Longitude"
+        }
+       },
+       "required": [
+        "lat",
+        "lon"
+       ]
+      },
+      "days": {
+       "type": "array",
+       "description": "The days asked about",
+       "items": {
+        "type": "object",
+        "properties": {
+         "day": {
+          "type": "integer",
+          "description": "Days from now"
+         },
+         "hours": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "day"
+        ]
+       }
+      },
+      "exact": {
+       "type": "boolean",
+       "nullable": true
+      }
+     },
+     "required": [
+      "city",
+      "place"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "now",
+    "description": "The time.",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "answers": {
+  "qwen3.8-27b": [
+   {
+    "case": "a thought and a call",
+    "text": "I need it.\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=place>\n{\"lat\": 52.4, \"lon\": -16.0}\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought, a sentence and a call",
+    "text": "I need it.\n</think>\n\nI look.\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=place>\n{\"lat\": 52.4, \"lon\": -16.0}\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "I need it.",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence and two calls",
+    "text": "\n</think>\n\nI look.\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=place>\n{\"lat\": 52.4, \"lon\": -16.0}\n</parameter>\n</function>\n\u0001</tool_call>\n\u0001<tool_call>\n<function=now>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ],
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence alone",
+    "text": "\n</think>\n\nIt is <so>: 2 < 3 [1].",
+    "reasoning": "",
+    "content": "It is <so>: 2 < 3 [1].",
+    "calls": []
+   },
+   {
+    "case": "quotes, breaks and letters",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nPoznań \"Old\\Town\"\n{North}, 東京\n</parameter>\n<parameter=place>\n{\"lat\": 1, \"lon\": 2}\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Poznań \\\"Old\\\\Town\\\"\\n{North}, 東京\",\"place\":{\"lat\": 1, \"lon\": 2}}"
+     ]
+    ]
+   },
+   {
+    "case": "every type",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\n12\n</parameter>\n<parameter=place>\n{\"lat\": -0.0015, \"lon\": 0}\n</parameter>\n<parameter=days>\n[{\"day\": 900719925474099312, \"hours\": []}, {\"day\": 1, \"hours\": [9, 12]}]\n</parameter>\n<parameter=exact>\nnull\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"12\",\"place\":{\"lat\": -0.0015, \"lon\": 0},\"days\":[{\"day\": 900719925474099312, \"hours\": []}, {\"day\": 1, \"hours\": [9, 12]}],\"exact\":null}"
+     ]
+    ]
+   },
+   {
+    "case": "a string of another type's words",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nnull\n</parameter>\n<parameter=place>\n{\"lat\": 1, \"lon\": 2}\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n<parameter=exact>\ntrue\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"null\",\"place\":{\"lat\": 1, \"lon\": 2},\"unit\":\"celsius\",\"exact\":true}"
+     ]
+    ]
+   },
+   {
+    "case": "a marker inside a string",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\na </tool_call> b\n</parameter>\n<parameter=place>\n{\"lat\": 1, \"lon\": 2}\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"a </tool_call> b\",\"place\":{\"lat\": 1, \"lon\": 2}}"
+     ]
+    ]
+   },
+   {
+    "case": "a required argument left out",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"unit\":\"celsius\"}"
+      ]
+     ],
+     "why": "the client checks its own schema"
+    }
+   },
+   {
+    "case": "an argument nobody declared",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=place>\n{\"lat\": 52.4, \"lon\": -16.0}\n</parameter>\n<parameter=wind>\ntrue\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0},\"wind\":true}"
+      ]
+     ],
+     "why": "the client checks its own schema"
+    }
+   },
+   {
+    "case": "a function nobody declared",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=launch>\n<parameter=x>\n1\n</parameter>\n</function>\n\u0001</tool_call>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "<tool_call>\n<function=launch>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+     "calls": [],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call cut short",
+    "text": "I need it.\n</think>\n\n\u0001<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=place>\n{\"lat\": 52.4, \"lon\": -16.0}\n</parameter>\n</function>\n\u0001",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ],
+    "own": {
+     "reasoning": "I need it.",
+     "content": "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=place>\n{\"lat\": 52.4, \"lon\": -16.0}\n</parameter>\n</function>\n",
+     "calls": [],
+     "why": "half a call is no call"
+    }
+   },
+   {
+    "case": "words behind a call",
+    "text": "\n</think>\n\n\u0001<tool_call>\n<function=now>\n</function>\n\u0001</tool_call>\nDone.",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "",
+     "content": "Done.",
+     "calls": [
+      [
+       "now",
+       "{}"
+      ]
+     ],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call inside the thought",
+    "text": "I try \u0001<tool_call>\n<function=now>\n</function>\n\u0001</tool_call> first.\n</think>\n\nDone.",
+    "reasoning": "I try ",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "I try <tool_call>\n<function=now>\n</function>\n</tool_call> first.",
+     "content": "Done.",
+     "calls": [],
+     "why": "a call in the thinking is thinking"
+    }
+   },
+   {
+    "case": "a call in a thought never closed",
+    "text": "I need it.\u0001<tool_call>\n<function=now>\n</function>\n\u0001</tool_call>",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought cut short",
+    "text": "I need",
+    "reasoning": "I need",
+    "content": "",
+    "calls": []
+   }
+  ],
+  "gemma-4-31b": [
+   {
+    "case": "a thought and a call",
+    "text": "<|channel>thought\nI need it.\n<channel|>\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>Oslo\u0001<|\"|>,place:{lat:52.4,lon:-16.0}}\u0001<tool_call|>",
+    "reasoning": "I need it.\n",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought, a sentence and a call",
+    "text": "<|channel>thought\nI need it.\n<channel|>I look.\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>Oslo\u0001<|\"|>,place:{lat:52.4,lon:-16.0}}\u0001<tool_call|>",
+    "reasoning": "I need it.\n",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence and two calls",
+    "text": "I look.\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>Oslo\u0001<|\"|>,place:{lat:52.4,lon:-16.0}}\u0001<tool_call|>\u0001<|tool_call>call:now{}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0}}"
+     ],
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence alone",
+    "text": "It is <so>: 2 < 3 [1].",
+    "reasoning": "",
+    "content": "It is <so>: 2 < 3 [1].",
+    "calls": []
+   },
+   {
+    "case": "quotes, breaks and letters",
+    "text": "\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>Poznań \"Old\\Town\"\n{North}, 東京\u0001<|\"|>,place:{lat:1,lon:2}}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Poznań \\\"Old\\\\Town\\\"\\n{North}, 東京\",\"place\":{\"lat\":1,\"lon\":2}}"
+     ]
+    ]
+   },
+   {
+    "case": "every type",
+    "text": "\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>12\u0001<|\"|>,place:{lat:-0.0015,lon:0},days:[{day:900719925474099312,hours:[]},{day:1,hours:[9,12]}],exact:null}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"city\":\"12\",\"place\":{\"lat\":-0.0015,\"lon\":0},\"days\":[{\"day\":900719925474099312,\"hours\":[]},{\"day\":1,\"hours\":[9,12]}],\"exact\":null}"
+      ]
+     ],
+     "why": "a valid call"
+    }
+   },
+   {
+    "case": "a string of another type's words",
+    "text": "\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>null\u0001<|\"|>,place:{lat:1,lon:2},unit:\u0001<|\"|>celsius\u0001<|\"|>,exact:true}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"city\":\"null\",\"place\":{\"lat\":1,\"lon\":2},\"unit\":\"celsius\",\"exact\":true}"
+      ]
+     ],
+     "why": "a valid call"
+    }
+   },
+   {
+    "case": "a marker inside a string",
+    "text": "\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>a <tool_call|> b\u0001<|\"|>,place:{lat:1,lon:2}}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"a <tool_call|> b\",\"place\":{\"lat\":1,\"lon\":2}}"
+     ]
+    ]
+   },
+   {
+    "case": "a required argument left out",
+    "text": "\u0001<|tool_call>call:get_weather{unit:\u0001<|\"|>celsius\u0001<|\"|>}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"unit\":\"celsius\"}"
+      ]
+     ],
+     "why": "the client checks its own schema"
+    }
+   },
+   {
+    "case": "an argument nobody declared",
+    "text": "\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>Oslo\u0001<|\"|>,place:{lat:52.4,lon:-16.0},wind:true}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0},\"wind\":true}"
+      ]
+     ],
+     "why": "the client checks its own schema"
+    }
+   },
+   {
+    "case": "a function nobody declared",
+    "text": "\u0001<|tool_call>call:launch{x:1}\u0001<tool_call|>",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "<|tool_call>call:launch{x:1}<tool_call|>",
+     "calls": [],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call cut short",
+    "text": "<|channel>thought\nI need it.\n<channel|>\u0001<|tool_call>call:get_weather{city:\u0001<|\"|>Oslo\u0001<|\"|>,place:{lat:52.4,lon:-16.0}}\u0001",
+    "reasoning": "I need it.\n",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0}}"
+     ]
+    ],
+    "own": {
+     "reasoning": "I need it.",
+     "content": "<|tool_call>call:get_weather{city:<|\"|>Oslo<|\"|>,place:{lat:52.4,lon:-16.0}}",
+     "calls": [],
+     "why": "half a call is no call"
+    }
+   },
+   {
+    "case": "words behind a call",
+    "text": "\u0001<|tool_call>call:now{}\u0001<tool_call|>\nDone.",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "",
+     "content": "Done.",
+     "calls": [
+      [
+       "now",
+       "{}"
+      ]
+     ],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call inside the thought",
+    "text": "<|channel>thought\nI try \u0001<|tool_call>call:now{}\u0001<tool_call|> first.\n<channel|>Done.",
+    "reasoning": "I try ",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "I try <|tool_call>call:now{}<tool_call|> first.",
+     "content": "Done.",
+     "calls": [],
+     "why": "a call in the thinking is thinking"
+    }
+   },
+   {
+    "case": "a call in a thought never closed",
+    "text": "<|channel>thought\nI need it.\u0001<|tool_call>call:now{}\u0001<tool_call|>",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought cut short",
+    "text": "<|channel>thought\nI need",
+    "reasoning": "I need",
+    "content": "",
+    "calls": []
+   }
+  ],
+  "nemochonk-nano": [
+   {
+    "case": "a thought and a call",
+    "text": "[THINK]I need it.[/THINK]\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}}",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought, a sentence and a call",
+    "text": "[THINK]I need it.[/THINK]I look.\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}}",
+    "reasoning": "I need it.",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence and two calls",
+    "text": "I look.\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}}\u0001[TOOL_CALLS]now\u0001[ARGS]{}",
+    "reasoning": "",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}}"
+     ],
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence alone",
+    "text": "It is <so>: 2 < 3 [1].",
+    "reasoning": "",
+    "content": "It is <so>: 2 < 3 [1].",
+    "calls": []
+   },
+   {
+    "case": "quotes, breaks and letters",
+    "text": "\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"Poznań \\\"Old\\\\Town\\\"\\n{North}, 東京\", \"place\": {\"lat\": 1, \"lon\": 2}}",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"Poznań \\\"Old\\\\Town\\\"\\n{North}, 東京\", \"place\": {\"lat\": 1, \"lon\": 2}}"
+     ]
+    ]
+   },
+   {
+    "case": "every type",
+    "text": "\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"12\", \"place\": {\"lat\": -0.0015, \"lon\": 0}, \"days\": [{\"day\": 900719925474099312, \"hours\": []}, {\"day\": 1, \"hours\": [9, 12]}], \"exact\": null}",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"12\", \"place\": {\"lat\": -0.0015, \"lon\": 0}, \"days\": [{\"day\": 900719925474099312, \"hours\": []}, {\"day\": 1, \"hours\": [9, 12]}], \"exact\": null}"
+     ]
+    ]
+   },
+   {
+    "case": "a string of another type's words",
+    "text": "\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"null\", \"place\": {\"lat\": 1, \"lon\": 2}, \"unit\": \"celsius\", \"exact\": true}",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"null\", \"place\": {\"lat\": 1, \"lon\": 2}, \"unit\": \"celsius\", \"exact\": true}"
+     ]
+    ]
+   },
+   {
+    "case": "a marker inside a string",
+    "text": "\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"a [ARGS] b\", \"place\": {\"lat\": 1, \"lon\": 2}}",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"a [ARGS] b\", \"place\": {\"lat\": 1, \"lon\": 2}}"
+     ]
+    ]
+   },
+   {
+    "case": "a required argument left out",
+    "text": "\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"unit\": \"celsius\"}",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"unit\": \"celsius\"}"
+     ]
+    ]
+   },
+   {
+    "case": "an argument nobody declared",
+    "text": "\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}, \"wind\": true}",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"lon\": -16.0}, \"wind\": true}"
+     ]
+    ]
+   },
+   {
+    "case": "a function nobody declared",
+    "text": "\u0001[TOOL_CALLS]launch\u0001[ARGS]{\"x\": 1}",
+    "reasoning": "",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "",
+     "content": "[TOOL_CALLS]launch[ARGS]{\"x\": 1}",
+     "calls": [],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call cut short",
+    "text": "[THINK]I need it.[/THINK]\u0001[TOOL_CALLS]get_weather\u0001[ARGS]{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"l",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"l"
+     ]
+    ],
+    "own": {
+     "reasoning": "I need it.",
+     "content": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"place\": {\"lat\": 52.4, \"l",
+     "calls": [],
+     "why": "half a call is no call"
+    }
+   },
+   {
+    "case": "words behind a call",
+    "text": "\u0001[TOOL_CALLS]now\u0001[ARGS]{}\nDone.",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "",
+     "content": "Done.",
+     "calls": [
+      [
+       "now",
+       "{}"
+      ]
+     ],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call inside the thought",
+    "text": "[THINK]I try \u0001[TOOL_CALLS]now\u0001[ARGS]{} first.[/THINK]Done.",
+    "reasoning": "I try ",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "I try [TOOL_CALLS]now[ARGS]{} first.",
+     "content": "Done.",
+     "calls": [],
+     "why": "a call in the thinking is thinking"
+    }
+   },
+   {
+    "case": "a call in a thought never closed",
+    "text": "[THINK]I need it.\u0001[TOOL_CALLS]now\u0001[ARGS]{}",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought cut short",
+    "text": "[THINK]I need",
+    "reasoning": "I need",
+    "content": "",
+    "calls": []
+   }
+  ],
+  "muse-glimmer-1.5-30b": [
+   {
+    "case": "a thought and a call",
+    "text": " to=self<|message|>I need it.<|eom|><|start|>assistant to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 52.4, \"lon\": -16.0}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a thought, a sentence and a call",
+    "text": " to=self<|message|>I need it.<|eom|><|start|>assistant to=commentary<|message|>I look.<|eom|><|start|>assistant to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 52.4, \"lon\": -16.0}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "I need it.",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence and two calls",
+    "text": " to=commentary<|message|>I look.<|eom|><|start|>assistant to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 52.4, \"lon\": -16.0}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=now\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "",
+    "content": "I look.",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}}"
+     ],
+     [
+      "now",
+      "{}"
+     ]
+    ]
+   },
+   {
+    "case": "a sentence alone",
+    "text": " to=user<|message|>It is <so>: 2 < 3 [1].",
+    "reasoning": "",
+    "content": "It is <so>: 2 < 3 [1].",
+    "calls": []
+   },
+   {
+    "case": "quotes, breaks and letters",
+    "text": " to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Poznań \"Old\\Town\"\n{North}, 東京</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 1, \"lon\": 2}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Poznań \\\"Old\\\\Town\\\"\\n{North}, 東京\",\"place\":{\"lat\": 1, \"lon\": 2}}"
+     ]
+    ]
+   },
+   {
+    "case": "every type",
+    "text": " to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">12</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": -0.0015, \"lon\": 0}</atem:parameter>\n<atem:parameter name=\"days\">[{\"day\": 900719925474099312, \"hours\": []}, {\"day\": 1, \"hours\": [9, 12]}]</atem:parameter>\n<atem:parameter name=\"exact\">null</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"12\",\"place\":{\"lat\": -0.0015, \"lon\": 0},\"days\":[{\"day\": 900719925474099312, \"hours\": []}, {\"day\": 1, \"hours\": [9, 12]}],\"exact\":null}"
+     ]
+    ]
+   },
+   {
+    "case": "a string of another type's words",
+    "text": " to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">null</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 1, \"lon\": 2}</atem:parameter>\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n<atem:parameter name=\"exact\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"null\",\"place\":{\"lat\": 1, \"lon\": 2},\"unit\":\"celsius\",\"exact\":true}"
+     ]
+    ]
+   },
+   {
+    "case": "a marker inside a string",
+    "text": " to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">a </atem:function_calls> b</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 1, \"lon\": 2}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"a </atem:function_calls> b\",\"place\":{\"lat\": 1, \"lon\": 2}}"
+     ]
+    ]
+   },
+   {
+    "case": "a required argument left out",
+    "text": " to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"unit\":\"celsius\"}"
+     ]
+    ]
+   },
+   {
+    "case": "an argument nobody declared",
+    "text": " to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 52.4, \"lon\": -16.0}</atem:parameter>\n<atem:parameter name=\"wind\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "refused": true,
+    "own": {
+     "reasoning": "",
+     "content": "",
+     "calls": [
+      [
+       "get_weather",
+       "{\"city\":\"Oslo\",\"place\":{\"lat\":52.4,\"lon\":-16.0},\"wind\":true}"
+      ]
+     ],
+     "why": "the client checks its own schema"
+    }
+   },
+   {
+    "case": "a function nobody declared",
+    "text": " to=launch\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"launch\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "refused": true,
+    "own": {
+     "reasoning": "",
+     "content": " to=launch<|message|><atem:function_calls>\n<atem:invoke name=\"launch\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+     "calls": [],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call cut short",
+    "text": " to=self<|message|>I need it.<|eom|><|start|>assistant to=get_weather\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 52.4, \"lon\": -16.0}</atem:parameter>\n</atem:invoke>\n</atem:f",
+    "reasoning": "I need it.",
+    "content": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Oslo\",\"place\":{\"lat\": 52.4, \"lon\": -16.0}"
+     ]
+    ],
+    "own": {
+     "reasoning": "I need it.",
+     "content": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"place\">{\"lat\": 52.4, \"lon\": -16.0}</atem:parameter>\n</atem:invoke>\n</atem:f",
+     "calls": [],
+     "why": "half a call is no call"
+    }
+   },
+   {
+    "case": "words behind a call",
+    "text": " to=now\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=user<|message|>Done.",
+    "reasoning": "",
+    "content": "",
+    "calls": [
+     [
+      "now",
+      "{}"
+     ]
+    ],
+    "own": {
+     "reasoning": "",
+     "content": "Done.",
+     "calls": [
+      [
+       "now",
+       "{}"
+      ]
+     ],
+     "why": "no text is lost"
+    }
+   },
+   {
+    "case": "a call inside the thought",
+    "text": " to=self<|message|>I try  to=now\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls> first.<|eom|><|start|>assistant to=user<|message|>Done.",
+    "reasoning": "I try  to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls> first.",
+    "content": "Done.",
+    "calls": []
+   },
+   {
+    "case": "a call in a thought never closed",
+    "text": " to=self<|message|>I need it. to=now\u0001<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+    "reasoning": "I need it. to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+    "content": "",
+    "calls": [],
+    "own": {
+     "reasoning": "I need it.",
+     "content": "",
+     "calls": [
+      [
+       "now",
+       "{}"
+      ]
+     ],
+     "why": "the answer ended with the call"
+    }
+   },
+   {
+    "case": "a thought cut short",
+    "text": " to=self<|message|>I need",
+    "reasoning": "I need",
+    "content": "",
+    "calls": []
+   }
+  ]
+ }
+}

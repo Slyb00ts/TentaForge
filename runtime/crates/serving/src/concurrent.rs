@@ -138,8 +138,7 @@ struct AdmittedSeat<R: FlowRuntime> {
     flight: InFlightGeneration<R>,
     context: SecurityContext,
     prompt: Vec<u32>,
-    reasoning_open: bool,
-    tool_schemas: crate::tool_calls::ToolSchemas,
+    splitter: crate::reasoning::AnswerSplitter,
 }
 
 /// One seated request: its slot, its lease, its flow and everything the scheduler scores it on.
@@ -181,15 +180,12 @@ struct Seat<R: FlowRuntime> {
     /// flight moves into `finish_generation`, and reading it back out afterwards would be reading
     /// from a value that is gone.
     prompt: Vec<u32>,
-    /// **The reasoning split of this seat's answer.** Without it the concurrent driver, which is the
+    /// **The division of this seat's answer as it is delivered.** Without it the concurrent driver, which is the
     /// road `tenta serve` takes, delivered a thinking model's thinking and reply as one field
     /// (found live on 2026-10-20: the single-request `generate` split, this driver did not).
     split: Option<crate::transport::SplitState>,
-    /// Whether the rendered prompt left the declared reasoning span open; the final division of the
-    /// whole answer needs it again.
-    reasoning_open: bool,
-    /// The functions the request declared, for finding calls in the finished answer.
-    tool_schemas: crate::tool_calls::ToolSchemas,
+    /// The same division before its first piece, for the finished answer.
+    splitter: crate::reasoning::AnswerSplitter,
     /// **How many prefill slices went to requests that arrived after this one since it last had one**, while
     /// its prompt is still being written: the starvation guard of
     /// [`ConcurrentServing::prefill_choice`].
@@ -1504,12 +1500,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     flight,
                     context,
                     prompt,
-                    reasoning_open,
-                    tool_schemas,
+                    splitter,
                 } = admitted;
-                let split = crate::transport::SplitState::new(
-                    self.entry.reasoning().splitter(reasoning_open),
-                );
+                let split = crate::transport::SplitState::new(splitter.clone());
                 self.seated.push(Seat {
                     work,
                     lease,
@@ -1520,8 +1513,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     granted_turns: 0,
                     prompt,
                     split: Some(split),
-                    reasoning_open,
-                    tool_schemas,
+                    splitter,
                     prefill_passed_over: 0,
                     arrived: request.arrived(),
                     swapped_at: None,
@@ -1628,8 +1620,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // because giving it back is a six-step lifecycle through a registry it does not hold a
         // handle to. So the refusals are caught here instead, and the lease goes back the same way
         // a finished seat's does.
-        let reasoning_open = prepared.reasoning_opened();
-        let tool_schemas = prepared.tool_schemas();
+        let splitter = self.entry.splitter_of(&prepared);
         let seated = self.seat_admitted(
             request, prepared, runtime, trace, identifier, slot, clock, &context,
         );
@@ -1659,8 +1650,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             flight,
             context,
             prompt,
-            reasoning_open,
-            tool_schemas,
+            splitter,
         })
     }
 
@@ -2046,11 +2036,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // as `&mut dyn OutputTransport` and the seat that holds it is borrowed for the same
             // call.
             let step = tenta_device::hot_trace::Span::start();
-            let state = seat.split.take().unwrap_or_else(|| {
-                crate::transport::SplitState::new(
-                    crate::reasoning::ReasoningSpan::none().splitter(false),
-                )
-            });
+            let state = seat
+                .split
+                .take()
+                .unwrap_or_else(|| crate::transport::SplitState::new(seat.splitter.clone()));
             let mut split =
                 crate::transport::SplittingTransport::resuming(seat.transport.as_mut(), state);
             // **Every fragment is stamped on the seat's timeline** as the entry's own loop stamps it
@@ -4773,24 +4762,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let mut timeline = seat.timeline.clone();
         let tenant = seat.context.tenant();
         let context = seat.context.id();
-        let held_at_the_end = seat
-            .split
-            .as_mut()
-            .map(crate::transport::SplitState::finish)
-            .unwrap_or_default();
-        let reasoning_open = seat.reasoning_open;
-        let tool_schemas = std::mem::take(&mut seat.tool_schemas);
         let finished = match seat.flight.close_generation() {
             Ok(()) => self
                 .entry
                 .finish_generation(seat.flight, runtime, clock, audit, &mut timeline)
                 .map(|mut answer| {
-                    self.entry.divide_answer(
-                        &mut answer,
-                        reasoning_open,
-                        held_at_the_end,
-                        &tool_schemas,
-                    );
+                    ServingEntry::divide_answer(&mut answer, seat.splitter);
                     answer
                 }),
             Err(refusal) => Err(refusal),
@@ -5424,9 +5401,10 @@ fn digest(domain: &str, value: u64) -> ServingResult<ContentHash> {
 /// the request commits what its stream still held in a flush, and that record goes to the client through the same
 /// splitting transport its steps' records take, the reasoning split resumed and suspended as a step's is.
 fn cap_the_seat<R: FlowRuntime>(seat: &mut Seat<R>, short: crate::ports::CapacityShort) {
-    let state = seat.split.take().unwrap_or_else(|| {
-        crate::transport::SplitState::new(crate::reasoning::ReasoningSpan::none().splitter(false))
-    });
+    let state = seat
+        .split
+        .take()
+        .unwrap_or_else(|| crate::transport::SplitState::new(seat.splitter.clone()));
     let mut split = crate::transport::SplittingTransport::resuming(seat.transport.as_mut(), state);
     {
         // stamped on the seat's timeline and timed as a step's fragments are (the review of 00a63877a, its Low 5)

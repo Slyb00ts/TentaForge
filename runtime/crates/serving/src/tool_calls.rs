@@ -1,97 +1,411 @@
 // =============================================================================
 // File: tool_calls.rs
-// Description: Function calls in a model's answer: found, parsed into OpenAI `tool_calls`, and
-//              split out of a stream as the text arrives.
-// Example: let mut filter = ToolCallStream::new(ToolSchemas::of(request.tools()));
+// Description: Function calls in a model's answer: the form the model's template has it write them in, found, parsed
+//              into OpenAI `tool_calls`, and split out of a stream as the text arrives.
+// Example: let calls = ToolSchemas::of(request.tools(), &template.call_format(), request.stop()).reader();
 // =============================================================================
 
-//! **What a model writes when it calls a function, and the two forms this build reads.**
+//! **What a model writes when it calls a function, and the forms this build reads** ([`CallForm`]).
 //!
-//! A chat template tells the model how to call a function; the model then writes that form into its
-//! answer, and the server's job is to turn it back into structure. The forms differ per model
-//! family, and this module reads exactly two, both wrapped in `<tool_call>…</tool_call>`:
+//! A chat template tells the model how to call a function; the model then writes that form into its answer, and the
+//! server's job is to turn it back into structure. **The form is the template's**, read off its source once when it is
+//! loaded ([`CallFormat::of_template`]) and never off the model's name: a fine-tune that brings another family's template
+//! calls in that family's form.
 //!
-//! * **Qwen3.5/3.8 XML** (`qwen38-27b-Q4_K_M.gguf`'s own template teaches it):
-//!   `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`.
-//!   A value is text; the declared type of the parameter in the request's schema decides whether
-//!   it stays a string or is read as JSON (an integer, a boolean, an array, an object).
-//! * **Hermes/Qwen2.5 JSON**: `<tool_call>\n{"name":"NAME","arguments":{…}}\n</tool_call>`
-//!   (`parameters` is accepted for `arguments`).
+//! ```text
+//! qwen          <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
+//!               or in the same block Hermes' {"name":"NAME","arguments":{…}}
+//! gemma         <|tool_call>call:NAME{KEY:<|"|>TEXT<|"|>,KEY:52.4,KEY:[…],KEY:{…}}<tool_call|>
+//! mistral       [TOOL_CALLS]NAME[ARGS]{JSON}, again for each call (NemoChonk Nano's template)
+//! muse-glimmer   to=NAME<|message|><atem:function_calls>\n<atem:invoke name="NAME">\n
+//!               <atem:parameter name="KEY">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>, a message a call
+//! ```
 //!
-//! **Not read:** Llama 3.x (`<|python_tag|>`), Mistral (`[TOOL_CALLS]`), Gemma, DeepSeek, GPT-OSS
-//! and every other family's spelling. Their calls are left in `content` untouched, which is the
-//! honest failure: nothing is invented and nothing is lost. A request declaring tools against such
-//! a model is not refused for it — the chat template decides that, by whether it reads `tools`.
+//! A template whose form is none of these leaves its calls in `content` untouched, which is the honest failure: nothing
+//! is invented and nothing is lost, and the start line says so.
 //!
-//! A call is accepted only for a function the request declared. A `<tool_call>` block naming
-//! anything else, or one that does not parse, stays in `content` as the text it was.
+//! **What counts as a call.** One for a function the request declared, whose arguments are whole and valid in the form.
+//! Everything else stays in `content` as the text it was. A marker the vocabulary holds as a token of its own counts only
+//! where the model wrote that token ([`CallFormat::with_tokens`]): a model that spells `[TOOL_CALLS]` out to talk about it
+//! wrote text, and a marker spelled inside an argument is part of the argument. One piece of answer text is one token's
+//! ([`tenta_request_runtime::dispatch::Delivery`]), so a marker that arrives whole in a piece is the token.
+//!
+//! **Types.** Gemma's and Mistral's forms carry their arguments' types; Qwen's XML and Muse Glimmer's write every value as
+//! text, and there the type the request declared decides whether it is a string or JSON ([`Declared`]). A number is handed on as the
+//! model wrote it, every digit.
 
+use std::cmp::Reverse;
 use tenta_core_types::held_suffix_offset;
+pub use tenta_request_runtime::dispatch::ParsedToolCall;
 use tenta_structured_output::json::{JsonValue, parse_json};
 use tenta_structured_output::limits::GrammarLimits;
 use tenta_templates::TemplateData;
 
-const OPEN: &str = "<tool_call>";
-const CLOSE: &str = "</tool_call>";
+/// Gemma's string delimiter.
+const GEMMA_QUOTE: &str = "<|\"|>";
 
-/// One call found in an answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedToolCall {
-    /// The function called.
-    pub name: String,
-    /// The arguments as one compact JSON object, ready to be the `arguments` string of the wire.
-    pub arguments: String,
+/// How deep Gemma's arguments may nest, the bound of every JSON document this server reads
+/// ([`GrammarLimits::strict`]).
+const MOST_NESTED: usize = 32;
+
+/// A form a model writes its function calls in; the module's table shows each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallForm {
+    Qwen,
+    Gemma,
+    Mistral,
+    MuseGlimmer,
 }
 
-/// The functions a request declared, with the declared type of each parameter.
+impl CallForm {
+    /// The form's name on the start line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen => "qwen",
+            Self::Gemma => "gemma",
+            Self::Mistral => "mistral",
+            Self::MuseGlimmer => "muse-glimmer",
+        }
+    }
+
+    /// The marker that opens a call.
+    const fn opener(self) -> &'static str {
+        match self {
+            Self::Qwen => "<tool_call>",
+            Self::Gemma => "<|tool_call>",
+            Self::Mistral => "[TOOL_CALLS]",
+            Self::MuseGlimmer => "<|message|>",
+        }
+    }
+
+    /// The marker behind which a call is whole; Mistral's form has none, its call ends with its JSON.
+    const fn closer(self) -> &'static str {
+        match self {
+            Self::Qwen => "</tool_call>",
+            Self::Gemma => "<tool_call|>",
+            Self::Mistral => "",
+            Self::MuseGlimmer => "</atem:function_calls>",
+        }
+    }
+
+    /// The markers a vocabulary may hold as tokens of their own.
+    const fn markers(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen => &["<tool_call>", "</tool_call>"],
+            Self::Gemma => &["<|tool_call>", "<tool_call|>", GEMMA_QUOTE],
+            Self::Mistral => &["[TOOL_CALLS]", "[ARGS]"],
+            Self::MuseGlimmer => &["<|message|>"],
+        }
+    }
+}
+
+/// How one model's calls are read: its form, and which of the form's markers its vocabulary holds as tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallFormat {
+    form: Option<CallForm>,
+    tokens: Vec<&'static str>,
+}
+
+impl CallFormat {
+    /// The form named, every marker read by its text.
+    #[must_use]
+    pub(crate) const fn of(form: CallForm) -> Self {
+        Self {
+            form: Some(form),
+            tokens: Vec::new(),
+        }
+    }
+
+    /// The form a chat template's source writes a call in, none where it is no form this build reads.
+    #[must_use]
+    pub fn of_template(source: &str) -> Self {
+        let holds = |words: &[&str]| words.iter().all(|word| source.contains(word));
+        let form = if holds(&["<|tool_call>call:"]) {
+            CallForm::Gemma
+        } else if holds(&["<atem:function_calls>", "<|message|>"]) {
+            CallForm::MuseGlimmer
+        } else if holds(&["[TOOL_CALLS]", "[ARGS]"]) && !holds(&["[CALL_ID]"]) {
+            CallForm::Mistral
+        } else if holds(&["<tool_call>", "<function="])
+            || holds(&["<tool_call>", "\"arguments\""])
+            || holds(&["<tool_call>", "\\\"arguments\\\""])
+        {
+            CallForm::Qwen
+        } else {
+            return Self::default();
+        };
+        Self::of(form)
+    }
+
+    /// The same, each marker `special` answers true for read as the vocabulary's token and never by its text.
+    #[must_use]
+    pub fn with_tokens(mut self, special: impl Fn(&str) -> bool) -> Self {
+        let markers = self.form.map_or(&[][..], CallForm::markers);
+        self.tokens = markers.iter().copied().filter(|m| special(m)).collect();
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn form(&self) -> Option<CallForm> {
+        self.form
+    }
+}
+
+/// What a declared parameter's schema lets its value be, as far as a form that writes every value as text asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Declared {
+    /// A string, or a string among others: the text is the value, but for `null` where the schema allows it.
+    Text { null: bool },
+    /// Never a string.
+    Value,
+    /// The schema does not say.
+    Unsaid,
+}
+
+impl Declared {
+    /// Reads one parameter's schema; `root` holds the definitions a `$ref` of it names.
+    fn of(schema: &TemplateData, root: &TemplateData) -> Self {
+        let mut kinds = Vec::new();
+        Self::kinds(schema, root, 8, &mut kinds);
+        if kinds.contains(&"string") {
+            Self::Text {
+                null: kinds.contains(&"null"),
+            }
+        } else if kinds.is_empty() {
+            Self::Unsaid
+        } else {
+            Self::Value
+        }
+    }
+
+    fn kinds<'s>(
+        schema: &'s TemplateData,
+        root: &'s TemplateData,
+        depth: usize,
+        kinds: &mut Vec<&'s str>,
+    ) {
+        let Some(depth) = depth.checked_sub(1) else {
+            return;
+        };
+        let kind_of = |value: &TemplateData| match value {
+            TemplateData::Text(_) => "string",
+            TemplateData::Null => "null",
+            _ => "value",
+        };
+        match schema.get("type") {
+            Some(TemplateData::Text(kind)) => kinds.push(kind),
+            Some(TemplateData::List(named)) => {
+                kinds.extend(named.iter().filter_map(TemplateData::as_text));
+            }
+            _ => {
+                kinds.extend(schema.get("const").map(kind_of));
+                if let Some(TemplateData::List(values)) = schema.get("enum") {
+                    kinds.extend(values.iter().map(kind_of));
+                }
+            }
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(TemplateData::List(parts)) = schema.get(key) {
+                for part in parts {
+                    Self::kinds(part, root, depth, kinds);
+                }
+            }
+        }
+        let named = schema
+            .get("$ref")
+            .and_then(TemplateData::as_text)
+            .and_then(|path| path.strip_prefix("#/"))
+            .and_then(|path| path.split('/').try_fold(root, |at, key| at.get(key)));
+        if let Some(named) = named {
+            Self::kinds(named, root, depth, kinds);
+        }
+    }
+
+    /// The value `text` stands for, as JSON. What is declared as no string is JSON, or Python's word for it (Qwen3.5's
+    /// own template writes `True` and `None` into its history); what is neither stays the text it is.
+    fn json(self, text: &str) -> String {
+        let word = text.trim();
+        match self {
+            Self::Text { null: true } if word == "null" => return word.to_owned(),
+            Self::Text { .. } => return json_string(text),
+            Self::Value | Self::Unsaid => {}
+        }
+        match (compact_json(word), self, word) {
+            (Some(json), _, _) if !json.starts_with('"') => json,
+            (_, Self::Value, "True") => "true".to_owned(),
+            (_, Self::Value, "False") => "false".to_owned(),
+            (_, Self::Value, "None") => "null".to_owned(),
+            _ => json_string(text),
+        }
+    }
+}
+
+/// `text` as a JSON string.
+fn json_string(text: &str) -> String {
+    JsonValue::String(text.to_owned()).to_compact_json()
+}
+
+/// `text`, one JSON document, without the blanks between its parts, every number and string as it was written; `None`
+/// where it is not one.
+fn compact_json(text: &str) -> Option<String> {
+    parse_json(text, &GrammarLimits::for_request_body(text.len() as u64)).ok()?;
+    let mut out = String::with_capacity(text.len());
+    let mut walk = JsonWalk::default();
+    for character in text.chars() {
+        let quoted = walk.quoted;
+        if character.is_ascii() {
+            walk.step(character as u8);
+        }
+        if quoted || !character.is_ascii_whitespace() {
+            out.push(character);
+        }
+    }
+    Some(out)
+}
+
+/// Where a walk over JSON text stands, a byte at a time; no byte of a longer character is one it reads.
+#[derive(Clone, Debug, Default)]
+struct JsonWalk {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl JsonWalk {
+    /// Steps over one byte; true where it closed the outermost object or array.
+    fn step(&mut self, byte: u8) -> bool {
+        if self.quoted {
+            self.quoted = self.escaped || byte != b'"';
+            self.escaped = !self.escaped && byte == b'\\';
+            return false;
+        }
+        match byte {
+            b'"' => self.quoted = true,
+            b'{' | b'[' => self.depth += 1,
+            b'}' | b']' => {
+                self.depth = self.depth.saturating_sub(1);
+                return self.depth == 0;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// The text of `document`'s member `key` as it was written; `document` is a valid JSON object.
+fn raw_member<'text>(document: &'text str, key: &str) -> Option<&'text str> {
+    let (mut walk, mut from, mut colon) = (JsonWalk::default(), 0, None);
+    for (at, byte) in document.bytes().enumerate() {
+        let outer = !walk.quoted && walk.depth == 1;
+        match byte {
+            b'{' if !walk.quoted && walk.depth == 0 => from = at + 1,
+            b':' if outer && colon.is_none() => colon = Some(at),
+            b',' | b'}' if outer => {
+                let name = colon.and_then(|colon| document.get(from..colon))?;
+                if parse_json(name.trim(), &GrammarLimits::strict())
+                    .ok()?
+                    .as_str()
+                    == Some(key)
+                {
+                    return document.get(colon? + 1..at).map(str::trim);
+                }
+                (from, colon) = (at + 1, None);
+            }
+            _ => {}
+        }
+        walk.step(byte);
+    }
+    None
+}
+
+/// The numbers of `document`, a valid JSON object, as they are written, in order.
+pub(crate) fn written_numbers(document: &str) -> Vec<&str> {
+    let (mut walk, mut from, mut numbers) = (JsonWalk::default(), None, Vec::new());
+    for (at, byte) in document.bytes().enumerate() {
+        let begins = !walk.quoted && matches!(byte, b'-' | b'0'..=b'9');
+        let goes_on = begins || !walk.quoted && matches!(byte, b'+' | b'.' | b'e' | b'E');
+        match from {
+            None if begins => from = Some(at),
+            Some(start) if !goes_on => {
+                numbers.extend(document.get(start..at));
+                from = None;
+            }
+            _ => {}
+        }
+        walk.step(byte);
+    }
+    numbers
+}
+
+/// The functions a request declared, with what each parameter's value may be, and the form its model calls them in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolSchemas {
-    functions: Vec<(String, Vec<(String, String)>)>,
+    format: CallFormat,
+    functions: Vec<(String, Vec<(String, Declared)>)>,
 }
 
 impl ToolSchemas {
     /// Reads the declarations (`{"type":"function","function":{"name","parameters":{"properties"}}}`).
+    ///
+    /// `stop` are the request's stop strings: text that could begin one is held back, so a marker whose end could begin
+    /// one arrives in two pieces, and such a marker is read by its text.
     #[must_use]
-    pub fn of(tools: &[TemplateData]) -> Self {
+    pub fn of(tools: &[TemplateData], format: &CallFormat, stop: &[String]) -> Self {
         let functions = tools
             .iter()
             .filter_map(|tool| {
                 let function = tool.get("function")?;
                 let name = function.get("name")?.as_text()?.to_owned();
-                let mut parameters = Vec::new();
-                if let Some(TemplateData::Map(properties)) =
-                    function.get("parameters").and_then(|p| p.get("properties"))
-                {
-                    for (key, schema) in properties {
-                        if let Some(kind) = schema.get("type").and_then(TemplateData::as_text) {
-                            parameters.push((key.clone(), kind.to_owned()));
-                        }
-                    }
-                }
+                let schema = function.get("parameters");
+                let parameters = match schema.and_then(|schema| schema.get("properties")) {
+                    Some(TemplateData::Map(properties)) => properties
+                        .iter()
+                        .map(|(key, own)| (key.clone(), Declared::of(own, schema.unwrap_or(own))))
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 Some((name, parameters))
             })
             .collect();
-        Self { functions }
+        let mut format = format.clone();
+        format
+            .tokens
+            .retain(|marker| held_suffix_offset(marker, stop) == marker.len());
+        Self { format, functions }
     }
 
-    /// Whether any function was declared.
+    /// The reader of one answer; none where the request declared no function or the model's form is not read.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.functions.is_empty()
+    pub fn reader(&self) -> Option<ToolCallStream> {
+        let form = self.format.form.filter(|_| !self.functions.is_empty())?;
+        let openers = match form {
+            CallForm::MuseGlimmer => self
+                .functions
+                .iter()
+                .flat_map(|(name, _)| {
+                    let header = format!("to={name}{}", form.opener());
+                    [format!(" {header}"), header]
+                })
+                .collect(),
+            _ => vec![form.opener().to_owned()],
+        };
+        Some(ToolCallStream {
+            schemas: self.clone(),
+            form,
+            openers,
+            text: String::new(),
+            tokens: Vec::new(),
+            open: None,
+        })
     }
 
-    fn declares(&self, name: &str) -> bool {
-        self.functions.iter().any(|(declared, _)| declared == name)
-    }
-
-    fn type_of(&self, function: &str, parameter: &str) -> Option<&str> {
+    /// The parameters of a declared function.
+    fn declared(&self, name: &str) -> Option<&[(String, Declared)]> {
         self.functions
             .iter()
-            .find(|(declared, _)| declared == function)?
-            .1
-            .iter()
-            .find(|(key, _)| key == parameter)
-            .map(|(_, kind)| kind.as_str())
+            .find(|(declared, _)| declared == name)
+            .map(|(_, parameters)| parameters.as_slice())
     }
 }
 
@@ -102,289 +416,465 @@ pub fn call_identifier(request: u64, index: usize) -> String {
     format!("call_{request}_{index}")
 }
 
-/// Parses the inside of one `<tool_call>` block.
-fn parse_block(body: &str, schemas: &ToolSchemas) -> Option<ParsedToolCall> {
-    let body = body.trim();
-    let limits = GrammarLimits::strict();
-    if body.starts_with('{') {
-        let document = parse_json(body, &limits).ok()?;
-        let name = document.get("name")?.as_str()?.to_owned();
-        if !schemas.declares(&name) {
-            return None;
-        }
-        let arguments = match document
-            .get("arguments")
-            .or_else(|| document.get("parameters"))
-        {
-            None | Some(JsonValue::Null) => JsonValue::Object(Vec::new()),
-            // Some models write the arguments as a string holding JSON.
-            Some(JsonValue::String(text)) => parse_json(text, &limits).ok()?,
-            Some(other) => other.clone(),
-        };
-        if !matches!(arguments, JsonValue::Object(_)) {
-            return None;
-        }
-        return Some(ParsedToolCall {
-            name,
-            arguments: arguments.to_compact_json(),
-        });
+/// The tags of a form that writes each argument between two of them.
+struct Tags {
+    parameter: &'static str,
+    named: &'static str,
+    close: &'static str,
+    end: &'static str,
+    /// Whether one newline behind the opening tag and one before the closing one are framing.
+    framed: bool,
+}
+
+const QWEN_TAGS: Tags = Tags {
+    parameter: "<parameter=",
+    named: ">",
+    close: "</parameter>",
+    end: "</function>",
+    framed: true,
+};
+
+const MUSE_TAGS: Tags = Tags {
+    parameter: "<atem:parameter name=\"",
+    named: "\">",
+    close: "</atem:parameter>",
+    end: "</atem:invoke>",
+    framed: false,
+};
+
+impl Tags {
+    /// Whether `body` ends inside a parameter's value: what stands there is the value's own text.
+    fn inside_a_value(&self, body: &str) -> bool {
+        let last = body.rfind(self.parameter);
+        last.is_some_and(|at| !body[at..].contains(self.close))
     }
-    let rest = body.strip_prefix("<function=")?;
-    let (name, mut rest) = rest.split_once('>')?;
-    let name = name.trim();
-    if !schemas.declares(name) {
-        return None;
-    }
-    let mut members = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("<parameter=") {
-            let (key, after) = after.split_once('>')?;
-            let (value, after) = after.split_once("</parameter>")?;
-            // One newline after the opener and one before the closer are framing.
-            let value = value.strip_prefix('\n').unwrap_or(value);
-            let value = value.strip_suffix('\n').unwrap_or(value);
-            members.push((
-                key.trim().to_owned(),
-                typed_value(value, schemas.type_of(name, key.trim())),
-            ));
+
+    /// The arguments written in `body`, which holds them and the function's closing tag and nothing behind it.
+    ///
+    /// A value ends at the closing tag behind which another parameter or the function's end stands, so a value that
+    /// holds the closing tag itself is read whole.
+    fn arguments(&self, body: &str, declared: &[(String, Declared)]) -> Option<String> {
+        let (mut rest, mut members) = (body.trim(), Vec::new());
+        while let Some(after) = rest.strip_prefix(self.parameter) {
+            let (key, after) = after.split_once(self.named)?;
+            let (mut value, after) = after
+                .match_indices(self.close)
+                .map(|(at, close)| (&after[..at], after[at + close.len()..].trim_start()))
+                .find(|(_, after)| {
+                    after.starts_with(self.parameter) || after.starts_with(self.end)
+                })?;
+            if self.framed {
+                value = value.strip_prefix('\n').unwrap_or(value);
+                value = value.strip_suffix('\n').unwrap_or(value);
+            }
+            let kind = declared
+                .iter()
+                .find(|(name, _)| name == key.trim())
+                .map_or(Declared::Unsaid, |(_, kind)| *kind);
+            members.push(format!("{}:{}", json_string(key.trim()), kind.json(value)));
             rest = after;
-        } else if rest.starts_with("</function>") {
-            break;
-        } else {
-            return None;
         }
-    }
-    Some(ParsedToolCall {
-        name: name.to_owned(),
-        arguments: JsonValue::Object(members).to_compact_json(),
-    })
-}
-
-/// A parameter's text as the value its declared type calls for. A `string` stays text; any other
-/// declared type is read as JSON and falls back to text if it is not; an undeclared type is read
-/// as JSON only when that yields something other than a string.
-fn typed_value(text: &str, declared: Option<&str>) -> JsonValue {
-    if declared == Some("string") {
-        return JsonValue::String(text.to_owned());
-    }
-    match parse_json(text.trim(), &GrammarLimits::strict()) {
-        Ok(JsonValue::String(_)) | Err(_) => JsonValue::String(text.to_owned()),
-        Ok(value) => value,
+        (rest == self.end).then(|| format!("{{{}}}", members.join(",")))
     }
 }
 
-/// One thing a stream filter hands over.
+/// One thing a reader hands over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamPiece {
     /// Reply text to deliver as it is.
     Content(String),
-    /// A call that just completed.
-    Call(ParsedToolCall),
+    /// A call that just completed, and the text it was written in.
+    Call(ParsedToolCall, String),
 }
 
-/// Takes the reply text of a stream piece by piece and separates the calls from it.
+/// Takes the reply text piece by piece, a token's text a piece, and separates the calls from it.
 ///
-/// Text that could still be the start of `<tool_call>` waits; text inside an open call waits for
-/// its closing tag, because a call is only meaningful whole. What waits and never resolves (a run
-/// cut off inside a call) comes back from [`Self::finish`] as reply text.
+/// Text that could still open a call waits; text inside an open call waits for its end, because a call is only
+/// meaningful whole. What waits and never resolves (a run cut off inside a call) comes back from [`Self::finish`] as
+/// reply text.
 #[derive(Clone, Debug)]
 pub struct ToolCallStream {
     schemas: ToolSchemas,
-    buffer: String,
-    inside: bool,
+    form: CallForm,
+    /// What opens a call, each ending in the form's opening marker.
+    openers: Vec<String>,
+    /// Text not handed over yet; an open call's begins with its opener.
+    text: String,
+    /// Where a marker that is a token of the vocabulary stands in [`Self::text`], in order.
+    tokens: Vec<(usize, &'static str)>,
+    open: Option<OpenCall>,
+}
+
+/// The call the text is inside of.
+#[derive(Clone, Debug, Default)]
+struct OpenCall {
+    /// How long its opener is.
+    opener: usize,
+    /// How far the text was searched for the call's end.
+    searched: usize,
+    json: JsonWalk,
+}
+
+/// What an open call's text is so far.
+enum Read {
+    /// Not whole yet.
+    More,
+    /// A call, whole up to this offset.
+    Call(ParsedToolCall, usize),
+    /// No call.
+    Text,
 }
 
 impl ToolCallStream {
-    #[must_use]
-    pub fn new(schemas: ToolSchemas) -> Self {
-        Self {
-            schemas,
-            buffer: String::new(),
-            inside: false,
-        }
-    }
-
     /// Adds reply text and returns what can be delivered now, in order.
-    pub fn push(&mut self, text: &str) -> Vec<StreamPiece> {
-        self.buffer.push_str(text);
+    pub fn push(&mut self, piece: &str) -> Vec<StreamPiece> {
+        let (start, known) = (self.text.len(), self.tokens.len());
+        for marker in &self.schemas.format.tokens {
+            let stands = piece.match_indices(marker);
+            self.tokens
+                .extend(stands.map(|(at, _)| (start + at, *marker)));
+        }
+        if let Some(found) = self.tokens.get_mut(known..) {
+            found.sort_unstable();
+        }
+        self.text.push_str(piece);
         let mut out = Vec::new();
         loop {
-            if self.inside {
-                let Some(end) = self.buffer.find(CLOSE) else {
-                    break;
+            let Some(mut open) = self.open.take() else {
+                let opener = self.next_opener();
+                let ready = opener.map_or_else(|| self.settled(), |(at, _)| at);
+                if ready > 0 {
+                    out.push(StreamPiece::Content(self.take(ready)));
+                }
+                let Some((_, opener)) = opener else {
+                    return out;
                 };
-                let body = self.buffer[..end].to_owned();
-                self.buffer.drain(..end + CLOSE.len());
-                self.inside = false;
-                match parse_block(&body, &self.schemas) {
-                    Some(call) => out.push(StreamPiece::Call(call)),
-                    None => out.push(StreamPiece::Content(format!("{OPEN}{body}{CLOSE}"))),
+                self.open = Some(OpenCall {
+                    opener,
+                    searched: opener,
+                    ..OpenCall::default()
+                });
+                continue;
+            };
+            match self.read(&mut open) {
+                Read::More => {
+                    self.open = Some(open);
+                    return out;
                 }
-            } else if let Some(start) = self.buffer.find(OPEN) {
-                if start > 0 {
-                    out.push(StreamPiece::Content(self.buffer[..start].to_owned()));
+                Read::Call(call, end) => {
+                    let written = self.take(end);
+                    out.push(StreamPiece::Call(call, written));
                 }
-                self.buffer.drain(..start + OPEN.len());
-                self.inside = true;
-            } else {
-                let safe = held_suffix_offset(&self.buffer, &[OPEN]);
-                if safe > 0 {
-                    out.push(StreamPiece::Content(self.buffer[..safe].to_owned()));
-                    self.buffer.drain(..safe);
-                }
-                break;
+                Read::Text => out.push(StreamPiece::Content(self.take(open.opener))),
             }
         }
-        out
     }
 
     /// Ends the stream: whatever was waiting is reply text.
     pub fn finish(&mut self) -> String {
-        let tail = std::mem::take(&mut self.buffer);
-        if self.inside {
-            self.inside = false;
-            format!("{OPEN}{tail}")
-        } else {
-            tail
+        self.open = None;
+        self.take(self.text.len())
+    }
+
+    /// Takes the text before `end` out.
+    fn take(&mut self, end: usize) -> String {
+        let rest = self.text.split_off(end);
+        self.tokens.retain_mut(|(at, _)| {
+            let stays = *at >= end;
+            *at = at.saturating_sub(end);
+            stays
+        });
+        std::mem::replace(&mut self.text, rest)
+    }
+
+    /// Whether the marker spelled at `at` is one: any spelling of it, but for a token of the vocabulary, which has to be
+    /// that token.
+    fn stands(&self, marker: &str, at: usize) -> bool {
+        let is_token = self.schemas.format.tokens.contains(&marker);
+        !is_token || self.tokens.binary_search(&(at, marker)).is_ok()
+    }
+
+    /// The first `marker` at or behind `from`.
+    fn find(&self, marker: &str, from: usize) -> Option<usize> {
+        let mut spelled = self.text.get(from..)?.match_indices(marker);
+        spelled
+            .find(|(at, _)| self.stands(marker, from + at))
+            .map(|(at, _)| from + at)
+    }
+
+    /// Where the next call opens, and how long its opener is.
+    fn next_opener(&self) -> Option<(usize, usize)> {
+        let marker = self.form.opener();
+        let of = |opener: &String| {
+            let before = opener.len() - marker.len();
+            let mut spelled = self.text.match_indices(opener.as_str());
+            spelled
+                .find(|(at, _)| self.stands(marker, at + before))
+                .map(|(at, _)| (at, opener.len()))
+        };
+        self.openers
+            .iter()
+            .filter_map(of)
+            .min_by_key(|(at, length)| (*at, Reverse(*length)))
+    }
+
+    /// How much of the text can open no call, whatever follows. An opener that is one token never begins in one piece and
+    /// ends in the next.
+    fn settled(&self) -> usize {
+        let tokens = &self.schemas.format.tokens;
+        let whole = |opener: &&String| tokens.contains(&opener.as_str());
+        let spelled: Vec<&String> = self.openers.iter().filter(|o| !whole(o)).collect();
+        held_suffix_offset(&self.text, &spelled)
+    }
+
+    /// Reads the open call as far as the text goes.
+    fn read(&self, open: &mut OpenCall) -> Read {
+        if self.form == CallForm::Mistral {
+            return self.read_mistral(open);
         }
+        let closer = self.form.closer();
+        if self.form == CallForm::MuseGlimmer {
+            let (said, block) = (
+                self.text[open.opener..].trim_start(),
+                "<atem:function_calls>",
+            );
+            if !said.starts_with(block) && !block.starts_with(said) {
+                return Read::Text;
+            }
+        }
+        let tags = match self.form {
+            CallForm::Qwen => Some(&QWEN_TAGS),
+            CallForm::MuseGlimmer => Some(&MUSE_TAGS),
+            CallForm::Gemma | CallForm::Mistral => None,
+        };
+        let (body, end) = loop {
+            let Some(end) = self.find(closer, open.searched) else {
+                let mut from = (self.text.len() + 1).saturating_sub(closer.len());
+                while !self.text.is_char_boundary(from) {
+                    from -= 1;
+                }
+                open.searched = open.searched.max(from);
+                return Read::More;
+            };
+            let body = &self.text[open.opener..end];
+            if !tags.is_some_and(|tags| tags.inside_a_value(body)) {
+                break (body, end);
+            }
+            open.searched = end + closer.len();
+        };
+        let call = match self.form {
+            CallForm::Gemma => self.gemma(open.opener, end),
+            CallForm::MuseGlimmer => self.muse(body),
+            CallForm::Qwen | CallForm::Mistral => self.qwen(body),
+        };
+        call.map_or(Read::Text, |call| Read::Call(call, end + closer.len()))
+    }
+
+    /// The inside of a `<tool_call>` block: Qwen's XML, or Hermes' JSON.
+    fn qwen(&self, body: &str) -> Option<ParsedToolCall> {
+        let body = body.trim();
+        if body.starts_with('{') {
+            let document = compact_json(body)?;
+            let name = raw_member(&document, "name")?;
+            let name = parse_json(name, &GrammarLimits::strict()).ok()?;
+            let name = name.as_str()?;
+            self.schemas.declared(name)?;
+            let written =
+                raw_member(&document, "arguments").or_else(|| raw_member(&document, "parameters"));
+            let arguments = match written {
+                None | Some("null") => "{}".to_owned(),
+                // some models write the arguments as a string holding JSON
+                Some(text) if text.starts_with('"') => {
+                    let limits = GrammarLimits::for_request_body(text.len() as u64);
+                    compact_json(parse_json(text, &limits).ok()?.as_str()?)?
+                }
+                Some(object) => object.to_owned(),
+            };
+            return arguments.starts_with('{').then(|| ParsedToolCall {
+                name: name.to_owned(),
+                arguments,
+            });
+        }
+        let (name, rest) = body.strip_prefix("<function=")?.split_once('>')?;
+        let name = name.trim();
+        Some(ParsedToolCall {
+            name: name.to_owned(),
+            arguments: QWEN_TAGS.arguments(rest, self.schemas.declared(name)?)?,
+        })
+    }
+
+    /// The body of a Muse Glimmer message to a function, up to the block's closing tag; the function it invokes is the
+    /// one the message is to.
+    fn muse(&self, body: &str) -> Option<ParsedToolCall> {
+        let to = self.text.trim_start().strip_prefix("to=")?;
+        let name = to.split_once(self.form.opener())?.0;
+        let body = body.trim_start().strip_prefix("<atem:function_calls>")?;
+        let body = body.trim_start().strip_prefix("<atem:invoke name=\"")?;
+        let rest = body.strip_prefix(name)?.strip_prefix("\">")?;
+        Some(ParsedToolCall {
+            name: name.to_owned(),
+            arguments: MUSE_TAGS.arguments(rest, self.schemas.declared(name)?)?,
+        })
+    }
+
+    /// `NAME[ARGS]{JSON}`: the call is whole where its JSON closes.
+    fn read_mistral(&self, open: &mut OpenCall) -> Read {
+        const ARGUMENTS: &str = "[ARGS]";
+        let said = &self.text[open.opener..];
+        let Some(end) = self.find(ARGUMENTS, open.opener) else {
+            let begins = |(name, _): &(String, _)| {
+                format!("{name}{ARGUMENTS}").starts_with(said.trim_start())
+            };
+            return if self.schemas.functions.iter().any(begins) {
+                Read::More
+            } else {
+                Read::Text
+            };
+        };
+        let name = self.text[open.opener..end].trim();
+        let written = &self.text[end + ARGUMENTS.len()..];
+        let from = self.text.len() - written.trim_start().len();
+        if self.schemas.declared(name).is_none() {
+            return Read::Text;
+        }
+        match self.text.as_bytes().get(from) {
+            None => return Read::More,
+            Some(b'{') => {}
+            Some(_) => return Read::Text,
+        }
+        open.searched = open.searched.max(from);
+        let unread = self.text.as_bytes().get(open.searched..);
+        for byte in unread.unwrap_or_default() {
+            open.searched += 1;
+            if open.json.step(*byte) {
+                let Some(arguments) = compact_json(&self.text[from..open.searched]) else {
+                    return Read::Text;
+                };
+                let name = name.to_owned();
+                return Read::Call(ParsedToolCall { name, arguments }, open.searched);
+            }
+        }
+        Read::More
+    }
+
+    /// `call:NAME{…}` between `from` and `end`.
+    fn gemma(&self, from: usize, end: usize) -> Option<ParsedToolCall> {
+        let body = self.text[from..end].trim_start().strip_prefix("call:")?;
+        let (name, _) = body.split_once('{')?;
+        let mut arguments = GemmaArguments {
+            call: self,
+            at: end - body.len() + name.len(),
+            end,
+            json: String::new(),
+        };
+        let name = name.trim();
+        self.schemas.declared(name)?;
+        arguments.value(MOST_NESTED)?;
+        arguments.blank();
+        (arguments.at == end).then(|| ParsedToolCall {
+            name: name.to_owned(),
+            arguments: arguments.json,
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Gemma's arguments, read into JSON: its strings stand between two [`GEMMA_QUOTE`]s and nothing in them is escaped, its
+/// keys stand bare (or quoted, where the model quotes one), and numbers, flags and `null` are JSON's.
+struct GemmaArguments<'call> {
+    call: &'call ToolCallStream,
+    at: usize,
+    end: usize,
+    json: String,
+}
 
-    /// A whole answer through the filter, the way the entry runs it.
-    fn parse_tool_calls(text: &str, schemas: &ToolSchemas) -> (String, Vec<ParsedToolCall>) {
-        if schemas.is_empty() {
-            return (text.to_owned(), Vec::new());
-        }
-        let mut stream = ToolCallStream::new(schemas.clone());
-        let mut content = String::new();
-        let mut calls = Vec::new();
-        for piece in stream.push(text) {
-            match piece {
-                StreamPiece::Content(text) => content.push_str(&text),
-                StreamPiece::Call(call) => calls.push(call),
-            }
-        }
-        content.push_str(&stream.finish());
-        if !calls.is_empty() {
-            content = content.trim().to_owned();
-        }
-        (content, calls)
+impl<'call> GemmaArguments<'call> {
+    fn rest(&self) -> &'call str {
+        &self.call.text[self.at..self.end]
     }
 
-    fn weather() -> ToolSchemas {
-        let property = |kind: &str| {
-            TemplateData::Map(vec![(
-                "type".to_owned(),
-                TemplateData::Text(kind.to_owned()),
-            )])
+    fn blank(&mut self) {
+        self.at = self.end - self.rest().trim_start().len();
+    }
+
+    fn takes(&mut self, word: &str) -> bool {
+        let stands = self.rest().starts_with(word);
+        if stands {
+            self.at += word.len();
+        }
+        stands
+    }
+
+    /// The text up to `close`, which is stepped over.
+    fn until(&mut self, close: &str) -> Option<&'call str> {
+        let end = self.call.find(close, self.at)?;
+        let text = self.call.text.get(self.at..end)?;
+        self.at = end + close.len();
+        (self.at <= self.end).then_some(text)
+    }
+
+    fn opens_text(&mut self) -> bool {
+        self.call.stands(GEMMA_QUOTE, self.at) && self.takes(GEMMA_QUOTE)
+    }
+
+    fn value(&mut self, depth: usize) -> Option<()> {
+        let depth = depth.checked_sub(1)?;
+        self.blank();
+        if self.opens_text() {
+            let text = self.until(GEMMA_QUOTE)?;
+            self.json.push_str(&json_string(text));
+            return Some(());
+        }
+        let (open, close) = match self.rest().as_bytes().first()? {
+            b'{' => ('{', '}'),
+            b'[' => ('[', ']'),
+            _ => return self.word(),
         };
-        let tool = TemplateData::Map(vec![
-            ("type".to_owned(), TemplateData::Text("function".to_owned())),
-            (
-                "function".to_owned(),
-                TemplateData::Map(vec![
-                    (
-                        "name".to_owned(),
-                        TemplateData::Text("get_weather".to_owned()),
-                    ),
-                    (
-                        "parameters".to_owned(),
-                        TemplateData::Map(vec![(
-                            "properties".to_owned(),
-                            TemplateData::Map(vec![
-                                ("city".to_owned(), property("string")),
-                                ("days".to_owned(), property("integer")),
-                                ("metric".to_owned(), property("boolean")),
-                            ]),
-                        )]),
-                    ),
-                ]),
-            ),
-        ]);
-        ToolSchemas::of(&[tool])
-    }
-
-    const QWEN_CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPoznań\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n</function>\n</tool_call>";
-
-    #[test]
-    fn a_qwen_xml_call_becomes_a_typed_json_object() {
-        let text = format!("Let me check.\n\n{QWEN_CALL}");
-        let (content, calls) = parse_tool_calls(&text, &weather());
-        assert_eq!(content, "Let me check.");
-        assert_eq!(
-            calls,
-            vec![ParsedToolCall {
-                name: "get_weather".to_owned(),
-                arguments: "{\"city\":\"Poznań\",\"days\":3,\"metric\":true}".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn a_hermes_json_call_is_read_and_arguments_may_be_a_string() {
-        let text = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n</tool_call>\
-                    <tool_call>{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\"}</tool_call>";
-        let (content, calls) = parse_tool_calls(text, &weather());
-        assert_eq!(content, "");
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].arguments, "{\"city\":\"Oslo\"}");
-        assert_eq!(calls[1].arguments, "{\"city\":\"Rome\"}");
-    }
-
-    #[test]
-    fn what_is_not_a_declared_call_stays_text() {
-        let unknown = "<tool_call>\n<function=launch>\n</function>\n</tool_call>";
-        let (content, calls) = parse_tool_calls(unknown, &weather());
-        assert!(calls.is_empty());
-        assert_eq!(content, unknown);
-        let cut = "answer <tool_call>\n<function=get_weather>";
-        assert_eq!(
-            parse_tool_calls(cut, &weather()),
-            (cut.to_owned(), Vec::new())
-        );
-        // No tools declared: nothing is searched.
-        assert_eq!(
-            parse_tool_calls(QWEN_CALL, &ToolSchemas::default()).1.len(),
-            0
-        );
-    }
-
-    #[test]
-    fn a_stream_delivers_text_then_the_call_whole_whatever_the_piece_boundaries() {
-        let text = format!("Checking.\n\n{QWEN_CALL}");
-        for size in [1, 2, 3, 7, 50, 1000] {
-            let mut stream = ToolCallStream::new(weather());
-            let mut content = String::new();
-            let mut calls = Vec::new();
-            let characters: Vec<char> = text.chars().collect();
-            for piece in characters.chunks(size) {
-                let piece: String = piece.iter().collect();
-                for event in stream.push(&piece) {
-                    match event {
-                        StreamPiece::Content(text) => content.push_str(&text),
-                        StreamPiece::Call(call) => calls.push(call),
-                    }
-                }
+        self.at += 1;
+        self.json.push(open);
+        self.blank();
+        let mut first = true;
+        while !self.rest().starts_with(close) {
+            if !first {
+                self.takes(",").then_some(())?;
+                self.json.push(',');
+                self.blank();
             }
-            content.push_str(&stream.finish());
-            assert_eq!(content.trim(), "Checking.", "size {size}");
-            assert_eq!(calls.len(), 1, "size {size}");
-            assert_eq!(calls[0].name, "get_weather");
+            first = false;
+            if open == '{' {
+                self.key()?;
+            }
+            self.value(depth)?;
+            self.blank();
         }
+        self.at += 1;
+        self.json.push(close);
+        Some(())
     }
 
-    #[test]
-    fn a_run_cut_inside_a_call_hands_the_text_back_as_reply() {
-        let mut stream = ToolCallStream::new(weather());
-        assert!(stream.push("<tool_call>\n<function=get_w").is_empty());
-        assert_eq!(stream.finish(), "<tool_call>\n<function=get_w");
-        let mut stream = ToolCallStream::new(weather());
-        assert!(stream.push("hi <tool_").len() == 1);
-        assert_eq!(stream.finish(), "<tool_");
+    fn key(&mut self) -> Option<()> {
+        let key = if self.opens_text() {
+            self.until(GEMMA_QUOTE)?
+        } else if self.takes("\"") {
+            self.until("\"")?
+        } else if self.takes("'") {
+            self.until("'")?
+        } else {
+            let bare = self.rest().split([':', '}']).next()?;
+            self.at += bare.len();
+            Some(bare.trim()).filter(|key| !key.is_empty())?
+        };
+        self.takes(":").then_some(())?;
+        self.json.push_str(&json_string(key));
+        self.json.push(':');
+        Some(())
+    }
+
+    /// A number, a flag or `null`.
+    fn word(&mut self) -> Option<()> {
+        let written = self.rest().split([',', ']', '}']).next()?;
+        self.at += written.len();
+        let word = compact_json(written.trim())?;
+        // any other JSON text begins with a quote
+        (!word.starts_with('"')).then(|| self.json.push_str(&word))
     }
 }

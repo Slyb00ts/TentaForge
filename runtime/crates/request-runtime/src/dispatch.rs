@@ -56,23 +56,30 @@ pub struct Delivery {
     /// marker is **removed**: an offset into text that no longer contains it is an index that goes
     /// wrong the first time somebody trusts it.
     reasoning: String,
+    /// The function calls that were complete with this delivery, in order: found in the reply by whoever divides it, and
+    /// taken out of [`Self::text`].
+    calls: Vec<ParsedToolCall>,
+}
+
+/// One function call found in an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    /// The function called.
+    pub name: String,
+    /// The arguments as one compact JSON object, ready to be the `arguments` string of the wire.
+    pub arguments: String,
 }
 
 impl Delivery {
     /// One delivery of ordinary text: no reasoning, which is the ordinary case.
     #[must_use]
     pub fn of(request: RequestId, sequence: OutputSequence, text: String) -> Self {
-        Self {
-            request,
-            sequence,
-            text,
-            reasoning: String::new(),
-        }
+        Self::split(request, sequence, String::new(), text, Vec::new())
     }
 
-    /// The same delivery, divided into the model's thinking and its reply.
+    /// The same delivery, divided into the model's thinking, its reply and the function calls it made.
     ///
-    /// Either half may be empty. Both empty is a real delivery and not an error: a step whose text
+    /// Any part may be empty. All empty is a real delivery and not an error: a step whose text
     /// was entirely the first half of a closing marker has nothing to hand over *yet*, and the
     /// sequence still has to be delivered so that a receiver's cursor and the outbox's agree.
     #[must_use]
@@ -81,12 +88,14 @@ impl Delivery {
         sequence: OutputSequence,
         reasoning: String,
         text: String,
+        calls: Vec<ParsedToolCall>,
     ) -> Self {
         Self {
             request,
             sequence,
             text,
             reasoning,
+            calls,
         }
     }
 
@@ -110,6 +119,12 @@ impl Delivery {
     #[must_use]
     pub fn reasoning(&self) -> &str {
         &self.reasoning
+    }
+
+    /// The function calls complete with this delivery, after its text.
+    #[must_use]
+    pub fn calls(&self) -> &[ParsedToolCall] {
+        &self.calls
     }
 
     /// The deduplication key, as a receiver holds it.

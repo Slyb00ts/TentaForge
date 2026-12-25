@@ -256,7 +256,7 @@ fn prepared_reading(
     Ok(Prepared {
         tokens: prepared.tokens().to_vec(),
         stable_prefix: prepared.stable_prefix_tokens(),
-        reasoning_open: prepared.reasoning_opened(),
+        reasoning_open: prepared.reasoning_open,
     })
 }
 

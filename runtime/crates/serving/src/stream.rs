@@ -65,11 +65,10 @@
 
 use crate::entry::ServingOutcome;
 use crate::error::{ServingRefusal, ServingResult};
-use crate::tool_calls::{StreamPiece, ToolCallStream, ToolSchemas};
 use crate::wire::{
     CHAT_STREAM_SENTINEL, ChatCompletion, WireDialect, write_chat_chunk, write_chat_final_chunk,
-    write_chat_refusal, write_chat_tool_call_chunk, write_chat_usage_chunk, write_encoder,
-    write_fragment, write_generation, write_refusal,
+    write_chat_refusal, write_chat_tail_calls, write_chat_tool_call_chunk, write_chat_usage_chunk,
+    write_encoder, write_fragment, write_generation, write_refusal,
 };
 use std::io::Write;
 use tenta_request_runtime::dispatch::{Delivery, DeliveryOutcome, OutputTransport};
@@ -199,8 +198,6 @@ pub struct EventStreamTransport<'wire, W: Write> {
     /// Kept so a test can assert the latch rather than infer it: a transport that kept trying
     /// would keep raising this after the break.
     writes: usize,
-    /// Separates function calls from the reply text, when the request declared functions.
-    tools: Option<ToolCallStream>,
     /// How many calls have been delivered, for each call's `index`.
     calls_sent: usize,
     /// Whether the request asked, in `stream_options`, for a closing frame with the usage.
@@ -216,16 +213,6 @@ impl<'wire, W: Write> EventStreamTransport<'wire, W> {
         self
     }
 
-    /// The same transport, delivering function calls the request's declarations allow as
-    /// `tool_calls` deltas instead of as reply text.
-    #[must_use]
-    pub fn finding_calls(mut self, schemas: ToolSchemas) -> Self {
-        if !schemas.is_empty() {
-            self.tools = Some(ToolCallStream::new(schemas));
-        }
-        self
-    }
-
     /// Wraps a sink, writing this server's own frames. Nothing is written until the first
     /// fragment, or until [`Self::finish`].
     pub fn over(sink: &'wire mut W, started: &'wire mut bool) -> Self {
@@ -238,7 +225,6 @@ impl<'wire, W: Write> EventStreamTransport<'wire, W> {
             started: HeadWritten::Borrowed(started),
             failure: None,
             writes: 0,
-            tools: None,
             calls_sent: 0,
             include_usage: false,
         }
@@ -264,7 +250,6 @@ impl<'wire, W: Write> EventStreamTransport<'wire, W> {
             started: HeadWritten::Borrowed(started),
             failure: None,
             writes: 0,
-            tools: None,
             calls_sent: 0,
             include_usage: false,
         }
@@ -292,7 +277,6 @@ impl<'wire, W: Write> EventStreamTransport<'wire, W> {
             started: HeadWritten::Shared(started),
             failure: None,
             writes: 0,
-            tools: None,
             calls_sent: 0,
             include_usage: false,
         }
@@ -442,19 +426,7 @@ impl<W: Write> OutputTransport for EventStreamTransport<'_, W> {
                 )
             }
             WireDialect::ChatCompletions => {
-                // Reply text is run through the call filter when the request declared functions:
-                // text goes out as content, a completed call as a `tool_calls` delta after it.
-                let mut text = delivery.text().to_owned();
-                let mut calls = Vec::new();
-                if let Some(filter) = self.tools.as_mut() {
-                    text.clear();
-                    for piece in filter.push(delivery.text()) {
-                        match piece {
-                            StreamPiece::Content(part) => text.push_str(&part),
-                            StreamPiece::Call(call) => calls.push(call),
-                        }
-                    }
-                }
+                // Reply text goes out as content, a completed call as a `tool_calls` delta after it.
                 let mut frame = format!(
                     "id: {}\ndata: {}\n\n",
                     delivery.sequence().get(),
@@ -463,12 +435,12 @@ impl<W: Write> OutputTransport for EventStreamTransport<'_, W> {
                         &self.model,
                         self.created,
                         delivery.reasoning(),
-                        &text,
+                        delivery.text(),
                         self.fragments == 0,
                         self.include_usage,
                     )
                 );
-                for call in calls {
+                for call in delivery.calls() {
                     frame.push_str(&format!(
                         "data: {}\n\n",
                         write_chat_tool_call_chunk(
@@ -476,7 +448,7 @@ impl<W: Write> OutputTransport for EventStreamTransport<'_, W> {
                             &self.model,
                             self.created,
                             self.calls_sent,
-                            &call,
+                            call,
                             self.include_usage,
                         )
                     ));
@@ -497,23 +469,21 @@ impl<W: Write> OutputTransport for EventStreamTransport<'_, W> {
     }
 }
 
-/// Writes a refusal into a stream whose head has already gone out.
-///
-/// The status is spent by then — `200 OK` was written when the first fragment left — so the class
-/// and the status the client would have been told arrive as an event carrying the identical body
-/// [`write_refusal`] renders for a non-streaming refusal. A client therefore reads the same object
-/// either way and finds out *which* refusal it was rather than being left at an unexplained EOF.
-/// What ends a chat-completions stream: the closing chunk, then the usage chunk when the request
-/// asked for one, then the sentinel. The one place the three are put together, for the transport's
-/// `finish` and for [`finish_seated`] alike.
+/// What ends a chat-completions stream: the calls only the answer's end gave, the closing chunk, then
+/// the usage chunk when the request asked for one, then the sentinel. The one place they are put
+/// together, for the transport's `finish` and for [`finish_seated`] alike.
 fn chat_closing(completion: &ChatCompletion<'_>, include_usage: bool) -> String {
     let usage = if include_usage {
         format!("data: {}\n\n", write_chat_usage_chunk(completion))
     } else {
         String::new()
     };
+    let calls: String = write_chat_tail_calls(completion, include_usage)
+        .iter()
+        .map(|call| format!("data: {call}\n\n"))
+        .collect();
     format!(
-        "data: {}\n\n{usage}{CHAT_STREAM_SENTINEL}",
+        "{calls}data: {}\n\n{usage}{CHAT_STREAM_SENTINEL}",
         write_chat_final_chunk(completion, include_usage)
     )
 }
@@ -586,6 +556,12 @@ pub fn finish_seated(
     sink.flush()
 }
 
+/// Writes a refusal into a stream whose head has already gone out.
+///
+/// The status is spent by then — `200 OK` was written when the first fragment left — so the class
+/// and the status the client would have been told arrive as an event carrying the identical body
+/// [`write_refusal`] renders for a non-streaming refusal. A client therefore reads the same object
+/// either way and finds out *which* refusal it was rather than being left at an unexplained EOF.
 pub fn write_error_event<W: Write>(
     sink: &mut W,
     refusal: &ServingRefusal,

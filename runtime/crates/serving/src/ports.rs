@@ -62,6 +62,8 @@ pub struct PromptTurn {
     pub tool_call_id: Option<String>,
     /// For an `assistant` turn, the function calls it made.
     pub tool_calls: Vec<tenta_templates::ToolCall>,
+    /// For an `assistant` turn, what the model thought before it answered, as this server's own answer carried it.
+    pub reasoning: Option<String>,
     /// The images this turn carries, each at a byte offset of [`Self::content`] (on a character
     /// boundary, in order). The bytes are the encoded file the client sent; the template writes
     /// the model's own markup where an image goes (ADR-0065 §6).
@@ -84,6 +86,7 @@ impl PromptTurn {
             tool_name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            reasoning: None,
             images: Vec::new(),
         }
     }
@@ -166,6 +169,11 @@ pub trait ChatTemplateRenderer {
         _context: &RenderContext<'_>,
     ) -> ServingResult<Option<PromptText>> {
         Ok(None)
+    }
+
+    /// How this template has the model write a function call: no form a renderer without a template knows.
+    fn call_format(&self) -> crate::tool_calls::CallFormat {
+        crate::tool_calls::CallFormat::default()
     }
 
     /// The version of the template this render used. Part of what step 3 pins.

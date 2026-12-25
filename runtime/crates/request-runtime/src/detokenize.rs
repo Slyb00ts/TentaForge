@@ -167,6 +167,16 @@ impl StopReason {
             Self::Cancelled => "a cancellation",
         }
     }
+
+    /// Whether the answer came to its end, the model's own or one the request named, where a budget and a cancellation cut
+    /// it.
+    #[must_use]
+    pub const fn is_an_end(&self) -> bool {
+        matches!(
+            self,
+            Self::StopString(_) | Self::EndOfSequence | Self::StopToken { .. }
+        )
+    }
 }
 
 impl fmt::Display for StopReason {

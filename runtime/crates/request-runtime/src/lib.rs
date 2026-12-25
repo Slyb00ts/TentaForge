@@ -104,7 +104,8 @@ pub use consumption::{AdmissionConsumption, ConsumedAdmission, ProcessLocalConsu
 pub use coordinator::StepCommitCoordinator;
 pub use detokenize::{StopReason, StreamingDetokenizer, TokenPiece};
 pub use dispatch::{
-    Delivery, DeliveryOutcome, OutboxDispatcher, OutputTransport, RecordingTransport,
+    Delivery, DeliveryOutcome, OutboxDispatcher, OutputTransport, ParsedToolCall,
+    RecordingTransport,
 };
 pub use durability::{
     ConsentOrigin, DurabilityDowngradeConsent, DurabilityTransitionCommit,

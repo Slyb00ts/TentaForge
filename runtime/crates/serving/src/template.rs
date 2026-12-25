@@ -48,6 +48,7 @@
 use crate::error::{ServingRefusal, ServingResult};
 use crate::model::AdmittedModel;
 use crate::ports::{ChatTemplateRenderer, PromptText, PromptTurn, RenderContext};
+use crate::tool_calls::{CallForm, CallFormat};
 use tenta_core_types::ContentHash;
 use tenta_processors::{AssertedBundleCoverage, Sandbox, SandboxBudget, SignedComponentRole};
 use tenta_templates::{
@@ -55,6 +56,7 @@ use tenta_templates::{
     Modality, ModalityInput, PromptOrigin, RenderOptions, RoleSet, TemplateData, TemplateDate,
     TemplateFormat, TemplateRefusal, TemplateVersion,
 };
+use tenta_tokenizer::TokenKind;
 
 /// The metadata key a GGUF file declares its conversation template under, and the name the template
 /// is covered by.
@@ -73,6 +75,8 @@ pub struct ModelDeclaredTemplate {
     coverage: AssertedBundleCoverage,
     sandbox: Sandbox,
     version: ContentHash,
+    /// The form the template has the model write a function call in, read off it once.
+    calls: CallFormat,
 }
 
 impl ModelDeclaredTemplate {
@@ -102,11 +106,31 @@ impl ModelDeclaredTemplate {
         let eos = model.token_spelling(contract.special_tokens.eos)?;
 
         // a release whose encoder is a program declares its format by name and no template (`tokenizer.chat_format`)
-        if !contract.chat_format.is_empty() {
+        let mut declared = if contract.chat_format.is_empty() {
+            Self::from_source(&contract.chat_template, &bos, &eos, model.model_version())?
+        } else {
             let format = TemplateFormat::require(&contract.chat_format).map_err(not_renderable)?;
-            return Self::of_format(format, "", &bos, &eos, model.model_version());
+            Self::of_format(format, "", &bos, &eos, model.model_version())?
+        };
+        let vocabulary = model.tokenizer()?.vocabulary();
+        declared.calls = declared.calls.with_tokens(|marker| {
+            vocabulary
+                .token_for(marker.as_bytes())
+                .and_then(|token| vocabulary.kind(token).ok())
+                .is_some_and(|kind| matches!(kind, TokenKind::Control | TokenKind::UserDefined))
+        });
+        Ok(declared)
+    }
+
+    /// What a request that declares functions gets of a call its model makes, for the start line: the form's name, `text`
+    /// where the template's form is none this build reads, `none` where the template reads no `tools`.
+    #[must_use]
+    pub fn tool_calls(&self) -> &'static str {
+        match self.calls.form() {
+            _ if !self.reads("tools") => "none",
+            Some(form) => form.as_str(),
+            None => "text",
         }
-        Self::from_source(&contract.chat_template, &bos, &eos, model.model_version())
     }
 
     /// **The reasoning markers and default effort of a declared format** (`tokenizer.chat_format`), what a Jinja
@@ -185,7 +209,13 @@ impl ModelDeclaredTemplate {
         )
         .map_err(|error| not_renderable(TemplateRefusal::Processor(Box::new(error))))?;
 
+        let calls = match format {
+            // the encoder's own form, `<tool_call>\n<function=…`
+            TemplateFormat::Qwen4Chat => CallFormat::of(CallForm::Qwen),
+            _ => CallFormat::of_template(source),
+        };
         let rendered = Self {
+            calls,
             template,
             coverage,
             // `SandboxBudget::strict` is the budget of step 4's probe: eight million steps, a megabyte of output
@@ -235,7 +265,11 @@ impl ModelDeclaredTemplate {
         let mut messages = Vec::with_capacity(turns.len());
         let mut inputs = Vec::new();
         for turn in turns {
-            let role = ChatRole::require(&turn.role).map_err(refused_the_conversation)?;
+            // `developer` is the chat API's later name of the system role, and every template is handed it as that
+            let role = match turn.role.as_str() {
+                "developer" => ChatRole::System,
+                role => ChatRole::require(role).map_err(refused_the_conversation)?,
+            };
             // The text is cut where each image stands, so a placeholder sits between the two
             // pieces and the template writes the model's own markup there (ADR-0065 §6.3).
             let mut segments = Vec::with_capacity(turn.images.len() * 2 + 1);
@@ -270,6 +304,7 @@ impl ModelDeclaredTemplate {
             let message = ChatMessage::new(role, segments, turn.tool_name.as_deref())
                 .and_then(|message| message.with_tool_call_id(turn.tool_call_id.clone()))
                 .and_then(|message| message.with_tool_calls(turn.tool_calls.clone()))
+                .and_then(|message| message.with_reasoning(turn.reasoning.clone()))
                 .map_err(refused_the_conversation)?;
             messages.push(message);
         }
@@ -340,6 +375,10 @@ impl ChatTemplateRenderer for ModelDeclaredTemplate {
     fn template_version(&self) -> ContentHash {
         self.version.clone()
     }
+
+    fn call_format(&self) -> CallFormat {
+        self.calls.clone()
+    }
 }
 
 impl ModelDeclaredTemplate {
@@ -399,6 +438,12 @@ impl ModelDeclaredTemplate {
         let sent = turns
             .iter()
             .map(|turn| turn.content.len() as u64)
+            .chain(
+                turns
+                    .iter()
+                    .flat_map(|turn| &turn.reasoning)
+                    .map(|text| text.len() as u64),
+            )
             .chain(calls.map(|call| call.arguments.text_bytes()))
             .chain(context.tools.iter().map(TemplateData::text_bytes))
             .fold(0_u64, u64::saturating_add);
@@ -406,6 +451,17 @@ impl ModelDeclaredTemplate {
         let rendered = self
             .template
             .render(&self.coverage, &conversation, options, &sandbox)
+            .map_err(|refusal| match refusal {
+                // a template that takes one system message, or none there, says so of a role the client never wrote
+                TemplateRefusal::TemplateRaised { message }
+                    if turns.iter().any(|turn| turn.role == "developer") =>
+                {
+                    TemplateRefusal::TemplateRaised {
+                        message: format!("{message} (a `developer` message is read as `system`)"),
+                    }
+                }
+                other => other,
+            })
             .map_err(refused_the_conversation)?;
         let mut prompt = PromptText::new();
         // the format's cuts, each where its encoder starts a piece (none for a Jinja template)
@@ -658,9 +714,8 @@ mod tests {
     /// Also pinned, as why the piece exists: on Qwen3.5 the prompt WITH its generation prompt is not a prefix of
     /// the next turn's (its empty think block is not rendered for an earlier assistant turn).
     ///
-    /// **Not covered, by name**: an assistant turn carrying REASONING CONTENT in the history. `PromptTurn` has no
-    /// field for it, so no request can send one; whoever adds that field adds its row here, since the Qwen
-    /// templates render an earlier turn's reasoning by where the last user query stands.
+    /// One row's assistant turn carries its reasoning: the Qwen templates render an earlier turn's by where the last
+    /// user query stands.
     #[test]
     fn a_following_turn_begins_with_this_turns_stable_prefix() {
         let bundle = || {
@@ -685,7 +740,7 @@ mod tests {
         let (rows, diverging, think_block_seen) = stable_prefix_rows(all);
         assert_eq!(
             (rows, diverging),
-            (38, 2),
+            (54, 2),
             "a template or a row left the table"
         );
         assert!(
@@ -721,6 +776,8 @@ mod tests {
         let mut two = one.clone();
         two.push(PromptTurn::of("assistant", "Paris."));
         two.push(PromptTurn::of("user", "And of Poland?"));
+        let mut thought = two.clone();
+        thought[2].reasoning = Some("France's capital.".to_owned());
         // an assistant turn that called a function, and the tool's result
         let mut called = one.clone();
         let mut calling = PromptTurn::of("assistant", "");
@@ -746,7 +803,11 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                let mut conversations = vec![("one turn", &one), ("two turns", &two)];
+                let mut conversations = vec![
+                    ("one turn", &one),
+                    ("two turns", &two),
+                    ("two turns, the first's reasoning sent back", &thought),
+                ];
                 if with_tools {
                     conversations.push(("a tool call and its result", &called));
                 }
@@ -1404,7 +1465,7 @@ mod tests {
 
         let again = ModelDeclaredTemplate::of(model).expect("the file's template");
         let (rows, diverging, _) = stable_prefix_rows(vec![("gemma-4-e2b", again)]);
-        assert_eq!((rows, diverging), (10, 0));
+        assert_eq!((rows, diverging), (14, 0));
     }
 
     fn markers() -> ReasoningSpan {

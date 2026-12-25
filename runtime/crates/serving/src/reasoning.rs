@@ -45,16 +45,22 @@
 //! ## A model of channels
 //!
 //! Muse Glimmer does not think inside one span. Its generation prompt ends with `<|start|>assistant`, and the model
-//! writes each message's own header: zero or more thinking messages ` to=self<|message|>…<|eom|>`, each followed by
-//! `<|start|>assistant`, then the reply's ` to=user<|message|>…` (the recipient may be left out: a bare `<|message|>`),
-//! ended by its `<|eot|>` stop. That is the declared pair (`to=self<|message|>`, `<|eom|><|start|>assistant`) with
-//! **reply headers** ([`MUSE_GLIMMER_REPLY_HEADERS`]): where the model's next words could open a message, the splitter
-//! decides again, so a further thinking message is thinking, a reply header is framing and dropped, and anything else
-//! is reply, whole. The form is declared by name ([`REASONING_SPEC_MUSE_GLIMMER`]), detected from the template's own
-//! source as `<think>` is, and only the model's output is read (ADR-0051).
+//! writes each message's own header: thinking messages ` to=self<|message|>…`, replies ` to=user<|message|>…` (the
+//! recipient may be left out: a bare `<|message|>`) or, beside function calls, ` to=commentary<|message|>…`, and a
+//! message to a function; `<|eom|><|start|>assistant` stands between two of them and the turn ends with its `<|eot|>`
+//! stop. Where a message opens, the splitter decides again: a thinking message is thinking, a reply's header is framing
+//! and dropped ([`MUSE_GLIMMER_REPLY_HEADERS`]), and anything else is reply, whole, which is where a function call is
+//! read ([`crate::tool_calls`]).
+//!
+//! Gemma 4 thinks in a channel, `<|channel>thought\n…\n<channel|>`, which its model opens itself, may leave empty and may
+//! open again behind its reply. Both forms are declared by name ([`REASONING_SPEC_MUSE_GLIMMER`],
+//! [`REASONING_SPEC_GEMMA`]), detected from the template's own source as `<think>` is, and only the model's output is read
+//! (ADR-0051).
 
 use crate::error::{ServingRefusal, ServingResult};
 use crate::ports::PromptText;
+use crate::tool_calls::{ParsedToolCall, StreamPiece, ToolCallStream};
+use std::sync::Arc;
 use tenta_core_types::{first_marker_match, held_suffix_offset};
 
 /// Which half of a thinking model's answer a piece of text belongs to.
@@ -79,14 +85,34 @@ impl ReasoningChannel {
 /// The reasoning span a deployment declares, or the declaration that there is none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReasoningSpan {
-    markers: Option<(String, String)>,
-    /// A model of channels' reply headers (empty for a span of one pair): where a message may open, one of these
-    /// begins the reply and is dropped.
-    replies: Vec<String>,
+    form: SpanForm,
+}
+
+/// How a model marks its thinking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum SpanForm {
+    #[default]
+    None,
+    /// One span between two markers, then the reply.
+    Pair { open: String, close: String },
+    /// Gemma's thought channel, which its reply may open again.
+    Gemma,
+    /// Muse Glimmer's messages, each opened by a header of its own.
+    MuseGlimmer,
 }
 
 /// What a declaration may be written as on a command line or in a configuration file.
 pub const REASONING_SPEC_NONE: &str = "none";
+
+/// **Gemma 4's thought channel, by name**: `<|channel>thought\n…\n<channel|>`. The newlines are the template's framing
+/// (its history writes them around a turn's reasoning), so they are no part of the thinking.
+pub const REASONING_SPEC_GEMMA: &str = "gemma";
+
+/// What opens Gemma's thinking.
+pub const GEMMA_THINKING_OPENER: &str = "<|channel>thought\n";
+
+/// What ends Gemma's thinking, with its newline and, where the model leaves that out, without.
+const GEMMA_THINKING_ENDS: [&str; 2] = ["\n<channel|>", "<channel|>"];
 
 /// **Muse Glimmer's channels, by name** (TF-P02-141): thinking messages `to=self<|message|>…<|eom|>`, each followed by
 /// `<|start|>assistant`, then the reply after one of [`MUSE_GLIMMER_REPLY_HEADERS`] (the release's template and
@@ -96,31 +122,39 @@ pub const REASONING_SPEC_MUSE_GLIMMER: &str = "muse-glimmer";
 /// Muse Glimmer's thinking message's header, written by the model after the generation prompt `<|start|>assistant`.
 pub const MUSE_GLIMMER_THINKING_HEADER: &str = "to=self<|message|>";
 
-/// What ends a Muse Glimmer thinking message and opens the next message (`<|eom|>` is not a stop).
+/// What ends a Muse Glimmer message and opens the next one (`<|eom|>` is not a stop).
 pub const MUSE_GLIMMER_NEXT_MESSAGE: &str = "<|eom|><|start|>assistant";
 
-/// Muse Glimmer's reply headers: the reply to the user, its recipient written or left out.
-pub const MUSE_GLIMMER_REPLY_HEADERS: [&str; 2] = ["to=user<|message|>", "<|message|>"];
+/// Muse Glimmer's reply headers: the reply to the user, its recipient written or left out, and what the model says
+/// beside its function calls.
+pub const MUSE_GLIMMER_REPLY_HEADERS: [&str; 3] = [
+    "to=user<|message|>",
+    "<|message|>",
+    "to=commentary<|message|>",
+];
 
 impl ReasoningSpan {
     /// No span: the answer is one field, which is what this build did before `TF-P02-022` round 3.
     #[must_use]
     pub const fn none() -> Self {
         Self {
-            markers: None,
-            replies: Vec::new(),
+            form: SpanForm::None,
+        }
+    }
+
+    /// **Gemma's thought channel** ([`REASONING_SPEC_GEMMA`]).
+    #[must_use]
+    pub const fn gemma() -> Self {
+        Self {
+            form: SpanForm::Gemma,
         }
     }
 
     /// **Muse Glimmer's channels** ([`REASONING_SPEC_MUSE_GLIMMER`]).
     #[must_use]
-    pub fn muse_glimmer() -> Self {
+    pub const fn muse_glimmer() -> Self {
         Self {
-            markers: Some((
-                MUSE_GLIMMER_THINKING_HEADER.to_owned(),
-                MUSE_GLIMMER_NEXT_MESSAGE.to_owned(),
-            )),
-            replies: MUSE_GLIMMER_REPLY_HEADERS.map(str::to_owned).to_vec(),
+            form: SpanForm::MuseGlimmer,
         }
     }
 
@@ -142,27 +176,29 @@ impl ReasoningSpan {
             });
         }
         Ok(Self {
-            markers: Some((open.to_owned(), close.to_owned())),
-            replies: Vec::new(),
+            form: SpanForm::Pair {
+                open: open.to_owned(),
+                close: close.to_owned(),
+            },
         })
     }
 
-    /// A declaration as an operator writes it: `none`, a form's name ([`REASONING_SPEC_MUSE_GLIMMER`]), or the two
-    /// markers separated by a comma.
+    /// A declaration as an operator writes it: `none`, a form's name ([`REASONING_SPEC_GEMMA`],
+    /// [`REASONING_SPEC_MUSE_GLIMMER`]), or the two markers separated by a comma.
     ///
     /// A comma is the separator because neither marker of any chat template in this tree contains
     /// one; a spec that needs one is a spec this build refuses rather than quotes its way around.
     pub fn parse(spec: &str) -> ServingResult<Self> {
-        if spec == REASONING_SPEC_NONE {
-            return Ok(Self::none());
-        }
-        if spec == REASONING_SPEC_MUSE_GLIMMER {
-            return Ok(Self::muse_glimmer());
+        match spec {
+            REASONING_SPEC_NONE => return Ok(Self::none()),
+            REASONING_SPEC_GEMMA => return Ok(Self::gemma()),
+            REASONING_SPEC_MUSE_GLIMMER => return Ok(Self::muse_glimmer()),
+            _ => {}
         }
         let mut halves = spec.split(',');
         let (Some(open), Some(close), None) = (halves.next(), halves.next(), halves.next()) else {
             return Err(ServingRefusal::ReasoningSpanRefused {
-                reason: "is neither `none`, `muse-glimmer` nor exactly two markers separated by one comma",
+                reason: "is neither `none`, `gemma`, `muse-glimmer` nor exactly two markers separated by one comma",
             });
         };
         Self::declared(open, close)
@@ -171,30 +207,28 @@ impl ReasoningSpan {
     /// Whether a deployment declared a span at all.
     #[must_use]
     pub const fn is_declared(&self) -> bool {
-        self.markers.is_some()
+        !matches!(self.form, SpanForm::None)
     }
 
     /// The opening marker, if one was declared.
     #[must_use]
     pub fn open(&self) -> Option<&str> {
-        self.markers.as_ref().map(|(open, _)| open.as_str())
-    }
-
-    /// The closing marker, if one was declared.
-    #[must_use]
-    pub fn close(&self) -> Option<&str> {
-        self.markers.as_ref().map(|(_, close)| close.as_str())
+        match &self.form {
+            SpanForm::None => None,
+            SpanForm::Pair { open, .. } => Some(open),
+            SpanForm::Gemma => Some(GEMMA_THINKING_OPENER),
+            SpanForm::MuseGlimmer => Some(MUSE_GLIMMER_THINKING_HEADER),
+        }
     }
 
     /// How this deployment writes its declaration back out.
     #[must_use]
     pub fn as_spec(&self) -> String {
-        if !self.replies.is_empty() {
-            return REASONING_SPEC_MUSE_GLIMMER.to_owned();
-        }
-        match &self.markers {
-            None => REASONING_SPEC_NONE.to_owned(),
-            Some((open, close)) => format!("{open},{close}"),
+        match &self.form {
+            SpanForm::None => REASONING_SPEC_NONE.to_owned(),
+            SpanForm::Pair { open, close } => format!("{open},{close}"),
+            SpanForm::Gemma => REASONING_SPEC_GEMMA.to_owned(),
+            SpanForm::MuseGlimmer => REASONING_SPEC_MUSE_GLIMMER.to_owned(),
         }
     }
 
@@ -210,7 +244,7 @@ impl ReasoningSpan {
     /// reasoning channel.
     #[must_use]
     pub fn opened_by(&self, prompt: &PromptText) -> bool {
-        let Some(open) = self.open() else {
+        let Some(open) = self.open().map(str::trim_end) else {
             return false;
         };
         let trimmed = prompt.as_str().trim_end();
@@ -225,56 +259,67 @@ impl ReasoningSpan {
             .any(|range| range.start < end && start < range.end)
     }
 
+    /// The markers the text being read may end at.
+    fn ends(&self, reading: Reading) -> Vec<&str> {
+        match (&self.form, reading) {
+            (SpanForm::Pair { close, .. }, _) => vec![close.as_str()],
+            (SpanForm::Gemma, Reading::Reasoning) => GEMMA_THINKING_ENDS.to_vec(),
+            // a stray end behind the thinking is markup too
+            (SpanForm::Gemma, _) => vec![GEMMA_THINKING_OPENER, GEMMA_THINKING_ENDS[1]],
+            (SpanForm::MuseGlimmer, _) => vec![MUSE_GLIMMER_NEXT_MESSAGE],
+            (SpanForm::None, _) => Vec::new(),
+        }
+    }
+
     /// A splitter for one request.
     ///
-    /// `opened` is [`Self::opened_by`] over the prompt that request actually sent. A splitter built
-    /// with `false` — or on a span nobody declared — puts everything on
-    /// [`ReasoningChannel::Content`] and holds nothing back.
+    /// `opened` is [`Self::opened_by`] over the prompt that request actually sent. A splitter on a span nobody declared
+    /// puts everything on [`ReasoningChannel::Content`] and holds nothing back. A declared span the prompt did not open
+    /// may still be opened by the model itself, whose first words are then the opener: until the first text that is not
+    /// blank says which, the splitter waits.
     #[must_use]
     pub fn splitter(&self, opened: bool) -> ReasoningSplitter {
         ReasoningSplitter {
-            close: if opened {
-                self.close().map(str::to_owned)
-            } else {
-                None
+            reading: match (self.is_declared(), opened) {
+                (false, _) => Reading::Rest,
+                (true, true) => Reading::Reasoning,
+                (true, false) => Reading::Opening,
             },
-            // A declared span the prompt did not open may still be opened by the model itself: it
-            // writes the opener as its first words. Until the first non-blank text says which, the
-            // splitter waits (`Self::deciding`).
-            deciding: if opened { None } else { self.markers.clone() },
-            next: if self.replies.is_empty() {
-                None
-            } else {
-                self.markers.clone()
-            },
-            replies: self.replies.clone(),
+            span: Arc::new(self.clone()),
+            replied: false,
             trim_next: false,
             held: String::new(),
         }
     }
 }
 
+/// What a splitter's next text is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    /// Words that may open the thinking or a message.
+    Opening,
+    /// Thinking, up to its end.
+    Reasoning,
+    /// Reply, behind which the model may think again.
+    Content,
+    /// Reply, to the end of the answer.
+    Rest,
+}
+
 /// One request's running split.
 ///
 /// It is fed the emitted text in order and answers, for each piece, how much of it is safe to hand
-/// over and on which channel. It never invents text and never reorders it: concatenating everything
-/// it returns, in order, yields the emitted text with the closing marker removed.
+/// over and on which channel. It never reorders it: concatenating everything it returns, in order,
+/// yields the emitted text with the markers removed, and a blank line between two replies.
 #[derive(Clone, Debug)]
 pub struct ReasoningSplitter {
-    /// The marker that ends the span, while the span is still open. `None` once it has closed, and
-    /// from the start when there is nothing to split.
-    close: Option<String>,
-    /// The declared pair, while the prompt did not open the span and the model has not yet said
-    /// whether it opens one itself. `None` once decided, and from the start for a split that is
-    /// open or has nothing declared.
-    deciding: Option<(String, String)>,
-    /// A model of channels' pair, decided again after every close: the next message may think again or reply.
-    next: Option<(String, String)>,
-    /// A model of channels' reply headers, dropped where the reply begins.
-    replies: Vec<String>,
+    span: Arc<ReasoningSpan>,
+    reading: Reading,
+    /// Whether reply text was handed over: a later message's reply begins a paragraph.
+    replied: bool,
     /// The reply's leading blank space is framing (`</think>\n\n`) and is dropped, across pieces.
     trim_next: bool,
-    /// Text that may still turn out to be the beginning of the closing marker.
+    /// Text that may still turn out to be the beginning of a marker.
     held: String,
 }
 
@@ -285,102 +330,89 @@ impl ReasoningSplitter {
     /// has not arrived. A caller writing one frame per committed step writes an empty one, which is
     /// what keeps the frame's sequence and the outbox's sequence the same number.
     pub fn push(&mut self, text: &str) -> Vec<(ReasoningChannel, String)> {
-        let mut text = text.to_owned();
-        if let Some((open, close)) = self.deciding.clone() {
-            self.held.push_str(&text);
-            let held = std::mem::take(&mut self.held);
-            let trimmed = held.trim_start();
-            if trimmed.is_empty() {
-                self.held = held;
-                return Vec::new();
-            }
-            if let Some(after) = trimmed.strip_prefix(open.as_str()) {
-                // The model opened the span itself: what follows is thinking.
-                self.deciding = None;
-                self.close = Some(close);
-                text = after.to_owned();
-            } else if let Some(after) = self
-                .replies
-                .iter()
-                .find_map(|header| trimmed.strip_prefix(header.as_str()))
-            {
-                // A model of channels opened its reply: the header is framing, what follows is reply, as written.
-                let after = after.to_owned();
-                self.deciding = None;
-                return if after.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![(ReasoningChannel::Content, after)]
-                };
-            } else if open.starts_with(trimmed)
-                || self
-                    .replies
-                    .iter()
-                    .any(|header| header.starts_with(trimmed))
-            {
-                self.held = held;
-                return Vec::new();
-            } else {
-                // Not an opener: the whole answer is a reply and nothing is divided.
-                self.deciding = None;
-                return vec![(ReasoningChannel::Content, held)];
-            }
-        }
-        let Some(close) = self.close.clone() else {
-            if self.trim_next {
-                text = text.trim_start().to_owned();
-                self.trim_next = text.is_empty();
-                if text.is_empty() {
-                    return Vec::new();
-                }
-            }
-            if text.is_empty() {
-                return Vec::new();
-            }
-            return vec![(ReasoningChannel::Content, text)];
-        };
-        self.held.push_str(&text);
-        let markers = [close.as_str()];
+        self.held.push_str(text);
         let mut out = Vec::new();
-        if let Some((at, _)) = first_marker_match(&self.held, &markers) {
-            // The span ends here. What is in front of the marker is thinking, the marker itself is
-            // framing and is dropped, and everything behind it is reply — including whatever arrived
-            // in this same piece.
-            let thinking = self.held.get(..at).unwrap_or_default().to_owned();
-            let rest = self
-                .held
-                .get(at.saturating_add(close.len())..)
-                .unwrap_or_default()
-                .to_owned();
-            self.held.clear();
-            self.close = None;
-            if !thinking.is_empty() {
-                out.push((ReasoningChannel::Reasoning, thinking));
-            }
-            if let Some(markers) = self.next.clone() {
-                // A model of channels: the next message may think again or reply, so it is decided again.
-                self.deciding = Some(markers);
-                out.extend(self.push(&rest));
+        loop {
+            let span = Arc::clone(&self.span);
+            let ends = match self.reading {
+                Reading::Opening => {
+                    if !self.open(&span) {
+                        return out;
+                    }
+                    continue;
+                }
+                Reading::Rest => Vec::new(),
+                reading => span.ends(reading),
+            };
+            let Some((at, which)) = first_marker_match(&self.held, &ends) else {
+                let settled = held_suffix_offset(&self.held, &ends);
+                self.hand_over(settled, &mut out);
                 return out;
-            }
-            let rest = rest.trim_start().to_owned();
-            if rest.is_empty() {
-                self.trim_next = true;
-            } else {
-                out.push((ReasoningChannel::Content, rest));
-            }
-            return out;
+            };
+            self.hand_over(at, &mut out);
+            self.held
+                .drain(..ends.get(which).map_or(0, |end| end.len()));
+            self.reading = match (&span.form, self.reading) {
+                (SpanForm::MuseGlimmer, _) => Reading::Opening,
+                (SpanForm::Gemma, Reading::Content) if which == 0 => Reading::Reasoning,
+                (SpanForm::Gemma, Reading::Reasoning) => {
+                    self.trim_next = true;
+                    Reading::Content
+                }
+                (SpanForm::Gemma, reading) => reading,
+                _ => {
+                    self.trim_next = true;
+                    Reading::Rest
+                }
+            };
         }
-        let hold_from = held_suffix_offset(&self.held, &markers);
-        let Some(safe) = self.held.get(..hold_from) else {
-            return out;
+    }
+
+    /// Reads what opens the text held, and drops it where it is framing; false while it cannot be told yet.
+    fn open(&mut self, span: &ReasoningSpan) -> bool {
+        let said = self.held.trim_start();
+        let open = span.open().unwrap_or_default();
+        let replies: &[&str] = match span.form {
+            SpanForm::MuseGlimmer => &MUSE_GLIMMER_REPLY_HEADERS,
+            _ => &[],
         };
-        let safe = safe.to_owned();
-        self.held.drain(..hold_from);
-        if !safe.is_empty() {
-            out.push((ReasoningChannel::Reasoning, safe));
+        if let Some(after) = said.strip_prefix(open) {
+            self.held = after.to_owned();
+            self.reading = Reading::Reasoning;
+        } else if let Some(after) = replies.iter().find_map(|reply| said.strip_prefix(reply)) {
+            let paragraph = if self.replied { "\n\n" } else { "" };
+            self.held = format!("{paragraph}{after}");
+            self.reading = Reading::Content;
+        } else if open.starts_with(said) || replies.iter().any(|reply| reply.starts_with(said)) {
+            return false;
+        } else {
+            // no opener: reply, whole, as a message to a function is
+            self.reading = match span.form {
+                SpanForm::Gemma | SpanForm::MuseGlimmer => Reading::Content,
+                SpanForm::None | SpanForm::Pair { .. } => Reading::Rest,
+            };
         }
-        out
+        true
+    }
+
+    /// Hands the held text before `end` over.
+    fn hand_over(&mut self, end: usize, out: &mut Vec<(ReasoningChannel, String)>) {
+        let rest = self.held.split_off(end);
+        let mut text = std::mem::replace(&mut self.held, rest);
+        if self.reading == Reading::Reasoning {
+            if !text.is_empty() {
+                out.push((ReasoningChannel::Reasoning, text));
+            }
+            return;
+        }
+        if self.trim_next {
+            text = text.trim_start().to_owned();
+            self.trim_next = text.is_empty();
+        }
+        if !text.is_empty() {
+            self.replied = true;
+            out.push((ReasoningChannel::Content, text));
+        }
     }
 
     /// Ends the split and returns whatever was being held back.
@@ -389,29 +421,143 @@ impl ReasoningSplitter {
     /// of the stream there is no later token that could make it anything else. It is handed over on
     /// the channel it was held on — a run cut off by its token budget in the middle of thinking
     /// produced thinking, and calling it a reply would be this module inventing a boundary the model
-    /// never wrote.
+    /// never wrote. Text held while it could still open the thinking was never inside it.
     pub fn finish(&mut self) -> Vec<(ReasoningChannel, String)> {
-        let tail = std::mem::take(&mut self.held);
-        if tail.is_empty() {
-            return Vec::new();
-        }
-        // Text held while still deciding whether the model opened a span was never inside one.
-        let channel = if self.deciding.take().is_some() {
-            ReasoningChannel::Content
-        } else {
-            ReasoningChannel::Reasoning
-        };
-        vec![(channel, tail)]
+        let mut out = Vec::new();
+        self.hand_over(self.held.len(), &mut out);
+        out
     }
 
     /// Whether the span is still open.
     #[must_use]
     pub const fn is_open(&self) -> bool {
-        self.close.is_some()
+        matches!(self.reading, Reading::Reasoning)
     }
 }
 
-/// One request's answer, split.
+/// One request's answer, divided as it arrives: the model's thinking, its reply and the function calls the reply makes.
+///
+/// One definition for the stream, which sends each piece's division, and for the single body, which joins the same
+/// pieces' divisions. A call written inside the thinking stays thinking, but for one the answer ends with: a model that
+/// ends its answer there has made the call without closing its thought.
+#[derive(Clone, Debug)]
+pub(crate) struct AnswerSplitter {
+    reasoning: ReasoningSplitter,
+    calls: Option<CallReaders>,
+}
+
+/// The readers of one answer's calls.
+#[derive(Clone, Debug)]
+struct CallReaders {
+    reply: ToolCallStream,
+    thought: ToolCallStream,
+    /// The calls the open thought ends with so far, and the text they were written in, held back until what follows says
+    /// whether they are thinking.
+    held: (Vec<ParsedToolCall>, String),
+}
+
+impl CallReaders {
+    /// Reads a piece of the thinking.
+    fn think(&mut self, text: &str, answer: &mut SplitAnswer) {
+        for piece in self.thought.push(text) {
+            let (calls, held) = &mut self.held;
+            match piece {
+                StreamPiece::Call(call, written) => {
+                    calls.push(call);
+                    held.push_str(&written);
+                }
+                StreamPiece::Content(blank) if !calls.is_empty() && blank.trim().is_empty() => {
+                    held.push_str(&blank);
+                }
+                StreamPiece::Content(more) => {
+                    calls.clear();
+                    answer.reasoning.push_str(&std::mem::take(held));
+                    answer.reasoning.push_str(&more);
+                }
+            }
+        }
+    }
+
+    /// Ends the thinking, where `acted` with the calls it ends with.
+    fn end_thought(&mut self, acted: bool, answer: &mut SplitAnswer) {
+        let rest = self.thought.finish();
+        let (calls, held) = std::mem::take(&mut self.held);
+        if acted && !calls.is_empty() && rest.trim().is_empty() {
+            answer.calls.extend(calls);
+        } else {
+            answer.reasoning.push_str(&held);
+            answer.reasoning.push_str(&rest);
+        }
+    }
+
+    /// Reads a piece of the reply.
+    fn reply(&mut self, text: &str, answer: &mut SplitAnswer) {
+        for piece in self.reply.push(text) {
+            match piece {
+                StreamPiece::Content(text) => answer.content.push_str(&text),
+                StreamPiece::Call(call, _) => answer.calls.push(call),
+            }
+        }
+    }
+}
+
+impl AnswerSplitter {
+    /// `calls` is the reader of the request's declared functions ([`crate::tool_calls::ToolSchemas::reader`]).
+    #[must_use]
+    pub fn new(reasoning: ReasoningSplitter, calls: Option<ToolCallStream>) -> Self {
+        let calls = calls.map(|reader| CallReaders {
+            reply: reader.clone(),
+            thought: reader,
+            held: (Vec::new(), String::new()),
+        });
+        Self { reasoning, calls }
+    }
+
+    /// Divides one piece of the answer, a token's text.
+    pub fn push(&mut self, piece: &str) -> SplitAnswer {
+        let divided = self.reasoning.push(piece);
+        let mut answer = self.read_calls(divided);
+        if let Some(calls) = self.calls.as_mut()
+            && !self.reasoning.is_open()
+        {
+            calls.end_thought(false, &mut answer);
+        }
+        answer
+    }
+
+    /// Ends the answer: what was held back is text, but for the calls an open thought ends with where the answer `ended`,
+    /// which a run cut by a budget or a cancellation did not
+    /// ([`is_an_end`](tenta_request_runtime::detokenize::StopReason::is_an_end)).
+    pub fn finish(&mut self, ended: bool) -> SplitAnswer {
+        let divided = self.reasoning.finish();
+        let mut answer = self.read_calls(divided);
+        if let Some(calls) = self.calls.as_mut() {
+            calls.end_thought(ended && self.reasoning.is_open(), &mut answer);
+            answer.content.push_str(&calls.reply.finish());
+        }
+        answer
+    }
+
+    fn read_calls(&mut self, divided: Vec<(ReasoningChannel, String)>) -> SplitAnswer {
+        let mut answer = SplitAnswer::default();
+        let Some(calls) = self.calls.as_mut() else {
+            answer.take(divided);
+            return answer;
+        };
+        for (channel, text) in divided {
+            match channel {
+                ReasoningChannel::Reasoning => calls.think(&text, &mut answer),
+                ReasoningChannel::Content => {
+                    calls.end_thought(false, &mut answer);
+                    calls.reply(&text, &mut answer);
+                }
+            }
+        }
+        answer
+    }
+}
+
+/// One request's answer, or a piece of it, split.
 ///
 /// Held as two strings rather than one string and an offset, because the closing marker is removed
 /// and an offset into text that no longer exists is the kind of index that goes wrong later.
@@ -419,9 +565,23 @@ impl ReasoningSplitter {
 pub struct SplitAnswer {
     reasoning: String,
     content: String,
+    calls: Vec<ParsedToolCall>,
 }
 
 impl SplitAnswer {
+    /// Adds what the next piece was divided into.
+    pub fn join(&mut self, next: Self) {
+        self.reasoning.push_str(&next.reasoning);
+        self.content.push_str(&next.content);
+        self.calls.extend(next.calls);
+    }
+
+    /// The thinking, the reply and the calls.
+    #[must_use]
+    pub fn into_parts(self) -> (String, String, Vec<ParsedToolCall>) {
+        (self.reasoning, self.content, self.calls)
+    }
+
     /// Accumulates one splitter's answers.
     pub fn take(&mut self, pieces: Vec<(ReasoningChannel, String)>) {
         for (channel, text) in pieces {
@@ -442,6 +602,12 @@ impl SplitAnswer {
     #[must_use]
     pub fn content(&self) -> &str {
         &self.content
+    }
+
+    /// The function calls the answer made, in order.
+    #[must_use]
+    pub fn calls(&self) -> &[ParsedToolCall] {
+        &self.calls
     }
 
     /// Whether anything landed on the reasoning channel.

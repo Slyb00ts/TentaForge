@@ -341,6 +341,7 @@ pub struct ChatMessage {
     tool_name: Option<String>,
     pub(crate) tool_call_id: Option<String>,
     tool_calls: Vec<ToolCall>,
+    reasoning: Option<String>,
 }
 
 impl ChatMessage {
@@ -374,7 +375,24 @@ impl ChatMessage {
             tool_name,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            reasoning: None,
         })
+    }
+
+    /// The same message carrying what an assistant turn thought before it answered. It is a client's text like the
+    /// content (ADR-0051), and whether it is written is the template's word. No other role thinks; one is refused.
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> TemplateResult<Self> {
+        if reasoning.is_some() && self.role != ChatRole::Assistant {
+            return Err(TemplateRefusal::ReasoningNotPermitted { role: self.role });
+        }
+        self.reasoning = reasoning;
+        Ok(self)
+    }
+
+    /// What this turn thought, where the history carries it.
+    #[must_use]
+    pub fn reasoning(&self) -> Option<&str> {
+        self.reasoning.as_deref()
     }
 
     /// The same message carrying the function calls an assistant turn made. Only an assistant turn
@@ -443,7 +461,8 @@ impl ChatMessage {
             .tool_name
             .as_ref()
             .map_or(0_u64, |name| name.len() as u64)
-            .saturating_add(self.tool_call_id.as_ref().map_or(0, |id| id.len() as u64));
+            .saturating_add(self.tool_call_id.as_ref().map_or(0, |id| id.len() as u64))
+            .saturating_add(self.reasoning.as_ref().map_or(0, |text| text.len() as u64));
         for segment in &self.content {
             total = total.checked_add(segment.byte_len()).ok_or(
                 TemplateRefusal::ConversationTooLarge {

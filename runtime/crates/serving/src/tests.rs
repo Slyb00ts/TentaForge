@@ -19437,6 +19437,7 @@ mod round_host_cost;
 mod speculation_gate;
 mod speculation_lanes;
 mod speculation_policy;
+mod tool_calls;
 mod tool_requests;
 mod tower_windows;
 

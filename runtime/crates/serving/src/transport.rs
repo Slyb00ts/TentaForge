@@ -22,7 +22,7 @@
 //! because of a filter.
 
 use crate::measure::EmissionTimeline;
-use crate::reasoning::{ReasoningChannel, ReasoningSplitter};
+use crate::reasoning::{AnswerSplitter, SplitAnswer};
 use std::time::Instant;
 use tenta_request_runtime::dispatch::{Delivery, DeliveryOutcome, OutputTransport};
 
@@ -57,8 +57,8 @@ impl OutputTransport for MeasuringTransport<'_> {
     }
 }
 
-/// A transport that divides each delivery into a thinking model's reasoning and its reply, and
-/// forwards one delivery carrying both halves.
+/// A transport that divides each delivery into a thinking model's reasoning, its reply and the function
+/// calls the reply makes, and forwards one delivery carrying them all.
 ///
 /// **One delivery in, one delivery out.** A fragment that straddles the closing marker becomes a
 /// single [`Delivery`] with text on both halves rather than two deliveries — two would repeat one
@@ -73,7 +73,7 @@ impl OutputTransport for MeasuringTransport<'_> {
 /// that divided its text differently.
 pub struct SplittingTransport<'wrapped> {
     inner: &'wrapped mut dyn OutputTransport,
-    splitter: ReasoningSplitter,
+    splitter: AnswerSplitter,
     /// Divisions computed but not yet known to have arrived.
     ///
     /// **The transport is at-least-once and the splitter is not idempotent.** A delivery re-offered
@@ -85,8 +85,8 @@ pub struct SplittingTransport<'wrapped> {
     /// Bounded by the un-acknowledged window rather than by the run: an entry is dropped the moment
     /// its delivery comes back `Delivered`, and the dispatcher stops offering at the first failure,
     /// so in an ordinary run this holds at most one division.
-    pending: Vec<(u64, String, String)>,
-    /// Whether a delivery with text in either half arrived ([`SplitState::has_given_text`]).
+    pending: Vec<(u64, SplitAnswer)>,
+    /// Whether a delivery that was not empty arrived ([`SplitState::has_given_text`]).
     given_text: bool,
 }
 
@@ -94,13 +94,13 @@ pub struct SplittingTransport<'wrapped> {
 /// seat's transport to a splitting wrapper for one turn at a time and takes the state back.
 #[derive(Debug)]
 pub(crate) struct SplitState {
-    splitter: ReasoningSplitter,
-    pending: Vec<(u64, String, String)>,
+    splitter: AnswerSplitter,
+    pending: Vec<(u64, SplitAnswer)>,
     given_text: bool,
 }
 
 impl SplitState {
-    pub(crate) const fn new(splitter: ReasoningSplitter) -> Self {
+    pub(crate) const fn new(splitter: AnswerSplitter) -> Self {
         Self {
             splitter,
             pending: Vec::new(),
@@ -108,20 +108,11 @@ impl SplitState {
         }
     }
 
-    /// **Whether the client was given any text yet**, reasoning or answer. A delivery with both halves empty is none: a
+    /// **Whether the client was given anything yet**, reasoning, answer or a call. A delivery with all three empty is none: a
     /// model that opens its reasoning with a marker of its own commits that marker first and gives its first text a step
     /// later.
     pub(crate) const fn has_given_text(&self) -> bool {
         self.given_text
-    }
-
-    /// Whatever the splitter was still holding when the run ended; see [`SplittingTransport::finish`].
-    pub(crate) fn finish(&mut self) -> String {
-        self.splitter
-            .finish()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect()
     }
 }
 
@@ -146,7 +137,10 @@ impl<'wrapped> SplittingTransport<'wrapped> {
     }
 
     #[must_use]
-    pub fn around(inner: &'wrapped mut dyn OutputTransport, splitter: ReasoningSplitter) -> Self {
+    pub(crate) fn around(
+        inner: &'wrapped mut dyn OutputTransport,
+        splitter: AnswerSplitter,
+    ) -> Self {
         Self {
             inner,
             splitter,
@@ -154,56 +148,33 @@ impl<'wrapped> SplittingTransport<'wrapped> {
             given_text: false,
         }
     }
-
-    /// Whatever the splitter was still holding when the run ended.
-    ///
-    /// Held text that never became the closing marker is text the model produced, and there is no
-    /// later token that could make it anything else. It has no sequence of its own — no commit
-    /// produced it as a fragment — so it is handed back to the entry, which puts it on the answer
-    /// and in the stream's closing frame rather than dropping it.
-    pub fn finish(&mut self) -> String {
-        self.splitter
-            .finish()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect()
-    }
 }
 
 impl OutputTransport for SplittingTransport<'_> {
     fn send(&mut self, delivery: &Delivery) -> DeliveryOutcome {
         let sequence = delivery.sequence().get();
-        let (reasoning, content) = match self
-            .pending
-            .iter()
-            .find(|(remembered, _, _)| *remembered == sequence)
-        {
-            Some((_, reasoning, content)) => (reasoning.clone(), content.clone()),
+        let remembered = self.pending.iter().find(|(known, _)| *known == sequence);
+        let divided = match remembered {
+            Some((_, divided)) => divided.clone(),
             None => {
-                let mut reasoning = String::new();
-                let mut content = String::new();
-                for (channel, text) in self.splitter.push(delivery.text()) {
-                    match channel {
-                        ReasoningChannel::Reasoning => reasoning.push_str(&text),
-                        ReasoningChannel::Content => content.push_str(&text),
-                    }
-                }
-                self.pending
-                    .push((sequence, reasoning.clone(), content.clone()));
-                (reasoning, content)
+                let divided = self.splitter.push(delivery.text());
+                self.pending.push((sequence, divided.clone()));
+                divided
             }
         };
-        let holds_text = !reasoning.is_empty() || !content.is_empty();
+        let holds_text = divided != SplitAnswer::default();
+        let (reasoning, content, calls) = divided.into_parts();
         let outcome = self.inner.send(&Delivery::split(
             delivery.request(),
             delivery.sequence(),
             reasoning,
             content,
+            calls,
         ));
         if outcome == DeliveryOutcome::Delivered {
             self.given_text |= holds_text;
             self.pending
-                .retain(|(remembered, _, _)| *remembered != sequence);
+                .retain(|(remembered, _)| *remembered != sequence);
         }
         outcome
     }

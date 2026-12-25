@@ -90,7 +90,6 @@ fn a_span_is_two_different_markers_or_it_is_refused() {
     );
     let span = ReasoningSpan::parse("<think>,</think>").expect("two markers parse");
     assert_eq!(span.open(), Some(OPEN));
-    assert_eq!(span.close(), Some(CLOSE));
     assert_eq!(span.as_spec(), "<think>,</think>");
 
     for spec in [
@@ -344,8 +343,10 @@ fn the_deliveries_and_the_answer_divide_the_run_the_same_way() {
 /// stream transport, becomes content frames, one `tool_calls` frame and nothing of the tag.
 #[test]
 fn a_stream_turns_a_split_call_into_one_tool_calls_delta() {
+    use crate::reasoning::AnswerSplitter;
     use crate::stream::EventStreamTransport;
-    use crate::tool_calls::ToolSchemas;
+    use crate::tool_calls::{CallForm, CallFormat, ToolSchemas};
+    use crate::transport::SplittingTransport;
     use tenta_core_types::RequestId;
     use tenta_request_runtime::OutputSequence;
     use tenta_request_runtime::dispatch::{Delivery, OutputTransport};
@@ -368,8 +369,10 @@ fn a_stream_turns_a_split_call_into_one_tool_calls_delta() {
         "call>",
     ];
     {
-        let mut transport = EventStreamTransport::chat_completions(&mut sink, &mut started, "m", 1)
-            .finding_calls(ToolSchemas::of(&[tool]));
+        let mut stream = EventStreamTransport::chat_completions(&mut sink, &mut started, "m", 1);
+        let calls = ToolSchemas::of(&[tool], &CallFormat::of(CallForm::Qwen), &[]).reader();
+        let splitter = AnswerSplitter::new(ReasoningSpan::none().splitter(false), calls);
+        let mut transport = SplittingTransport::around(&mut stream, splitter);
         for (at, piece) in pieces.iter().enumerate() {
             let delivery = Delivery::of(
                 RequestId::new(7).expect("request"),
@@ -502,4 +505,112 @@ fn muse_glimmer_s_thinking_messages_are_all_reasoning() {
     let tool = " to=special_function<|message|><atem:function_calls>";
     let split = glimmer_split(&[tool]);
     assert_eq!((split.reasoning(), split.content()), ("", tool));
+}
+
+/// **A reply before the calls, and a second reply behind them, are the reply**: Muse Glimmer says to `commentary` what it
+/// says beside its calls, and each message's header and end are framing; two replies stand a blank line apart.
+#[test]
+fn muse_glimmer_s_replies_beside_its_calls_are_content() {
+    let split = glimmer_split(&[
+        " to=self<|message|>A.<|eom|><|start|>assistant to=commentary<|message|>I look.<|eom|><|start|>assistant \
+         to=now<|message|>CALL<|eom|><|start|>assistant to=user<|message|>Done.",
+    ]);
+    assert_eq!(
+        (split.reasoning(), split.content()),
+        ("A.", "I look. to=now<|message|>CALL\n\nDone.")
+    );
+}
+
+/// What Gemma's thought channel divides `pieces` into, the channel open where `opened`.
+fn gemma_split(opened: bool, pieces: &[&str]) -> (String, String) {
+    let span = ReasoningSpan::parse(crate::reasoning::REASONING_SPEC_GEMMA).expect("the form");
+    let mut splitter = span.splitter(opened);
+    let mut answer = crate::reasoning::SplitAnswer::default();
+    for piece in pieces {
+        answer.take(splitter.push(piece));
+    }
+    answer.take(splitter.finish());
+    (answer.reasoning().to_owned(), answer.content().to_owned())
+}
+
+/// **Gemma's thought channel is divided from its reply**, whole and cut at every byte, whether the model opens it or the
+/// template did: the newlines the template writes around a thought are framing, an empty thought is none, the model may
+/// think again behind its first words, and an answer cut inside a thought is all thinking.
+///
+/// **Mutation caught:** the channel read as a pair of markers (its newlines stay in the reasoning, so an answer sent back
+/// renders two of each), or left undeclared, as it was until 2026-12-25: a client read `<|channel>thought` in the reply.
+#[test]
+fn gemma_s_thought_channel_divides_its_answer_at_every_cut() {
+    for (opened, answer, reasoning, content) in [
+        (
+            false,
+            "<|channel>thought\nTwo.\n\nBoth.\n<channel|>It is so.",
+            "Two.\n\nBoth.",
+            "It is so.",
+        ),
+        (
+            false,
+            "<|channel>thought\n<channel|>It is so.",
+            "",
+            "It is so.",
+        ),
+        (true, "Two.\n<channel|>It is so.", "Two.", "It is so."),
+        (true, "Two.<channel|>\n\nIt is so.", "Two.", "It is so."),
+        (false, "It is <so>, <|chan.", "", "It is <so>, <|chan."),
+        (
+            false,
+            "<|channel>thought\nOne.\n<channel|>First. <|channel>thought\nTwo.\n<channel|>Second.",
+            "One.Two.",
+            "First. Second.",
+        ),
+        (
+            false,
+            "<|channel>thought\nStill thinking\n<chan",
+            "Still thinking\n<chan",
+            "",
+        ),
+    ] {
+        let expected = (reasoning.to_owned(), content.to_owned());
+        assert_eq!(gemma_split(opened, &[answer]), expected, "{answer:?}");
+        for (at, _) in answer.char_indices().skip(1) {
+            let (head, tail) = answer.split_at(at);
+            assert_eq!(
+                gemma_split(opened, &[head, tail]),
+                expected,
+                "{answer:?} cut at {at}"
+            );
+        }
+        let characters: Vec<String> = answer.chars().map(String::from).collect();
+        let characters: Vec<&str> = characters.iter().map(String::as_str).collect();
+        assert_eq!(gemma_split(opened, &characters), expected, "{answer:?}");
+    }
+}
+
+/// **A call written inside the thinking stays thinking**, and the one behind it is a call; one in an answer that stops
+/// inside a call is text, on the frame that closes a stream as in the single body.
+#[test]
+fn a_call_inside_the_thinking_is_thinking() {
+    use crate::reasoning::{AnswerSplitter, SplitAnswer};
+    use crate::tool_calls::{CallForm, CallFormat, ToolSchemas};
+    use tenta_templates::TemplateData::{Map, Text};
+    let name = ("name".to_owned(), Text("now".to_owned()));
+    let tool = Map(vec![("function".to_owned(), Map(vec![name]))]);
+    let call = "<|tool_call>call:now{}<tool_call|>";
+    let schemas = ToolSchemas::of(&[tool], &CallFormat::of(CallForm::Gemma), &[]);
+    let mut splitter =
+        AnswerSplitter::new(ReasoningSpan::gemma().splitter(false), schemas.reader());
+    let mut answer = SplitAnswer::default();
+    for piece in [
+        "<|channel>thought\n",
+        call,
+        "\n<channel|>",
+        call,
+        "<|tool_call>call:n",
+    ] {
+        answer.join(splitter.push(piece));
+    }
+    let tail = splitter.finish(true);
+    assert_eq!(tail.content(), "<|tool_call>call:n");
+    assert_eq!((answer.reasoning(), answer.content()), (call, ""));
+    assert_eq!(answer.calls().len(), 1);
 }

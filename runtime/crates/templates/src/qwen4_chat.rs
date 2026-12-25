@@ -21,14 +21,14 @@
 //!   prose, each tool's schema as `json.dumps(tool, ensure_ascii=False)` a line, the call format's example;
 //! - a system or user turn: `<|im_start|><role>\n`, its text, `<|im_end|>\n`; a tool turn the same with `\n` before
 //!   `<|im_end|>`;
-//! - an assistant turn: `<|im_start|>assistant\n`, an empty think block `<think></think>` (the host's turns carry no
-//!   reasoning), its text with the outer whitespace of its first and last text stripped as Python strips it, each
+//! - an assistant turn: `<|im_start|>assistant\n`, its think block `<think>…</think>`, the turn's reasoning with its outer
+//!   whitespace stripped, or nothing (a turn that carries none; under `preserve_thinking=false` every turn before the last
+//!   user turn), its text with the outer whitespace of its first and last text stripped as Python strips it, each
 //!   call as `<tool_call>\n`, one data segment `<function=NAME>\n` and per argument `<parameter=KEY>\nVALUE\n</parameter>\n`
 //!   then `</function>\n`, and `</tool_call>`; then `<|im_end|>` and `\n`;
 //! - the generation prompt `<|im_start|>assistant\n` and `<think>`, and `</think>` too where the effort is `off`.
 //!
-//! **What the host cannot say, and so is not rendered:** a turn's reasoning (a prior turn's think block is empty;
-//! `preserve_thinking` is read and has nothing to drop), a tool result's call id (the encoder keeps a run of tool turns
+//! **What the host cannot say, and so is not rendered:** a tool result's call id (the encoder keeps a run of tool turns
 //! in order where it cannot match every one, as here), an image, video or audio part (refused by name: the model is
 //! served as text).
 
@@ -106,6 +106,8 @@ struct Turn<'a> {
     /// Each text part: the text and whether a client wrote it.
     texts: Vec<(&'a str, bool)>,
     calls: &'a [crate::chat::ToolCall],
+    /// What an assistant turn thought.
+    reasoning: &'a str,
 }
 
 fn raised(message: impl Into<String>) -> TemplateRefusal {
@@ -129,8 +131,19 @@ pub(crate) fn evaluate(
         role: ChatRole::System,
         texts: vec![(instruction.as_str(), false)],
         calls: &[],
+        reasoning: "",
     }];
-    for message in conversation.messages() {
+    // with `preserve_thinking=false` a turn before the last user turn loses its reasoning, as `normalize_messages` drops it
+    let drops = options
+        .variables
+        .iter()
+        .any(|(name, value)| name == "preserve_thinking" && *value == TemplateData::Bool(false));
+    let users = |message: &crate::chat::ChatMessage| message.role() == ChatRole::User;
+    let kept_from = match conversation.messages().iter().rposition(users) {
+        Some(last) if drops => last,
+        _ => 0,
+    };
+    for (index, message) in conversation.messages().iter().enumerate() {
         session.step()?;
         permitted.require(message.role())?;
         let mut texts = Vec::with_capacity(message.content().len());
@@ -149,6 +162,10 @@ pub(crate) fn evaluate(
             role: message.role(),
             texts,
             calls: message.tool_calls(),
+            reasoning: message
+                .reasoning()
+                .filter(|_| index >= kept_from)
+                .unwrap_or_default(),
         });
     }
     let tools = options
@@ -330,8 +347,8 @@ fn assistant(writer: &mut Writer<'_>, turn: &Turn<'_>) -> TemplateResult<()> {
             break;
         }
     }
-    // the host's turns carry no reasoning: the think block is empty
     writer.markup(THINK_OPEN)?;
+    writer.segment(&[(turn.reasoning.trim_matches(is_python_space), true)])?;
     writer.markup(THINK_CLOSE)?;
     for text in &texts {
         writer.segment(&[*text])?;

@@ -42,6 +42,7 @@ use crate::error::{ServingRefusal, ServingResult};
 use crate::image_input::{MAX_IMAGES_PER_REQUEST, bytes_of_image_url};
 use crate::ports::{PromptTurn, TurnImage};
 use crate::request::{ServiceClass, ServingRequest};
+use crate::tool_calls::written_numbers;
 use std::sync::LazyLock;
 use tenta_request_runtime::detokenize::StopReason;
 use tenta_request_runtime::intake::{GrammarDialect, PromptWindowPolicy, ResponseFormat};
@@ -327,6 +328,19 @@ fn read_turns(document: &JsonValue, limits: &GrammarLimits) -> ServingResult<Vec
         let mut turn = PromptTurn::of(role, &content);
         turn.images = images;
         turn.tool_calls = calls;
+        if role == "assistant" {
+            // the name this server's own answers carry a turn's thinking under ([`reasoning_field`])
+            turn.reasoning = match entry.get("reasoning_content") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(text)) => Some(text.clone()).filter(|text| !text.is_empty()),
+                Some(_) => {
+                    return Err(ServingRefusal::RequestFieldWrongType {
+                        field: "messages[].reasoning_content",
+                        expected: "a string",
+                    });
+                }
+            };
+        }
         if role == "tool" {
             turn.tool_call_id = entry
                 .get("tool_call_id")
@@ -389,7 +403,10 @@ fn read_tool_calls(
             Some(JsonValue::String(text)) if text.trim().is_empty() => {
                 tenta_templates::TemplateData::Map(Vec::new())
             }
-            Some(JsonValue::String(text)) => template_data(&parse_json(text, limits)?),
+            Some(JsonValue::String(text)) => {
+                let object = parse_json(text, limits)?;
+                numbered_data(&object, &mut written_numbers(text).into_iter())
+            }
             Some(object) => template_data(object),
         };
         if !matches!(arguments, tenta_templates::TemplateData::Map(_)) {
@@ -415,25 +432,47 @@ fn read_tool_calls(
 
 /// A JSON value as the structured value a chat template is given.
 fn template_data(value: &JsonValue) -> tenta_templates::TemplateData {
+    numbered_data(value, &mut std::iter::empty())
+}
+
+/// [`template_data`], its numbers read off `written`, the document's own spellings in its order, where the text is at
+/// hand: the digits of a long identifier in a call's arguments are the client's, past what an `f64` holds, and `16.0`
+/// stays a decimal, as `json.dumps` writes it again.
+fn numbered_data<'text>(
+    value: &JsonValue,
+    written: &mut impl Iterator<Item = &'text str>,
+) -> tenta_templates::TemplateData {
     use tenta_templates::TemplateData;
     match value {
         JsonValue::Null => TemplateData::Null,
         JsonValue::Bool(flag) => TemplateData::Bool(*flag),
         JsonValue::Number(number) => {
-            if value.is_integral() && number.abs() < 9.0e15 {
-                TemplateData::Integer(*number as i64)
-            } else {
-                TemplateData::Decimal(decimal(*number))
+            let whole = value.is_integral() && number.abs() < 9.0e15;
+            match written.next() {
+                Some(text) if !text.contains(['.', 'e', 'E']) => text.parse().map_or_else(
+                    |_| TemplateData::Decimal(text.to_owned()),
+                    TemplateData::Integer,
+                ),
+                Some(_) if whole => TemplateData::Decimal(format!("{number:.1}")),
+                None if whole => TemplateData::Integer(*number as i64),
+                _ => TemplateData::Decimal(decimal(*number)),
             }
         }
         JsonValue::String(text) => TemplateData::Text(text.clone()),
-        JsonValue::Array(items) => TemplateData::List(items.iter().map(template_data).collect()),
-        JsonValue::Object(members) => TemplateData::Map(
-            members
-                .iter()
-                .map(|(key, item)| (key.clone(), template_data(item)))
-                .collect(),
-        ),
+        JsonValue::Array(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                list.push(numbered_data(item, written));
+            }
+            TemplateData::List(list)
+        }
+        JsonValue::Object(members) => {
+            let mut map = Vec::with_capacity(members.len());
+            for (key, item) in members {
+                map.push((key.clone(), numbered_data(item, written)));
+            }
+            TemplateData::Map(map)
+        }
     }
 }
 
@@ -1578,6 +1617,8 @@ pub struct ChatCompletion<'answer> {
     reasoning_tail: &'answer str,
     /// The function calls the model made, when the request declared functions.
     tool_calls: &'answer [crate::tool_calls::ParsedToolCall],
+    /// How many of them, the last ones, no fragment of a stream carried.
+    calls_in_tail: usize,
     /// Reply text a stream was still holding at the end of the run.
     content_tail: &'answer str,
     prompt_tokens: usize,
@@ -1610,6 +1651,7 @@ impl<'answer> ChatCompletion<'answer> {
             reasoning: answer.reasoning(),
             reasoning_tail: answer.reasoning_tail(),
             tool_calls: answer.tool_calls(),
+            calls_in_tail: answer.calls_in_tail(),
             content_tail: answer.content_tail(),
             model,
             created,
@@ -1662,16 +1704,11 @@ impl<'answer> ChatCompletion<'answer> {
     pub fn finish_reason(&self) -> Option<&'static str> {
         match self.stop_reason? {
             // A run that ended on its own with function calls in it ends in `tool_calls`.
-            StopReason::EndOfSequence
-            | StopReason::StopToken { .. }
-            | StopReason::StopString(_)
-                if !self.tool_calls.is_empty() =>
-            {
-                Some("tool_calls")
-            }
-            StopReason::EndOfSequence
-            | StopReason::StopToken { .. }
-            | StopReason::StopString(_) => Some("stop"),
+            reason if reason.is_an_end() => Some(if self.tool_calls.is_empty() {
+                "stop"
+            } else {
+                "tool_calls"
+            }),
             StopReason::TokenBudget | StopReason::TimeBudget { .. } | StopReason::Cancelled => {
                 Some("length")
             }
@@ -1837,6 +1874,20 @@ pub fn write_chat_tool_call_chunk(
         tool_call_json(request, index, call, true),
         usage_slot(include_usage)
     )
+}
+
+/// The frames of the calls no fragment carried, which a stream sends before its closing frame.
+pub(crate) fn write_chat_tail_calls(
+    completion: &ChatCompletion<'_>,
+    include_usage: bool,
+) -> Vec<String> {
+    let calls = completion.tool_calls;
+    let sent = calls.len().saturating_sub(completion.calls_in_tail);
+    let frame = |(index, call)| {
+        let (request, model, created) = (completion.request, completion.model, completion.created);
+        write_chat_tool_call_chunk(request, model, created, index, call, include_usage)
+    };
+    calls.iter().enumerate().skip(sent).map(frame).collect()
 }
 
 /// `,"usage":null` on a frame of a stream that asked for its usage (`stream_options`), and nothing
@@ -2032,7 +2083,7 @@ pub fn write_chat_refusal(refusal: &ServingRefusal) -> String {
 }
 
 #[cfg(test)]
-mod tool_call_wire_tests {
+pub(crate) mod tool_call_wire_tests {
     use super::*;
     use crate::tool_calls::ParsedToolCall;
 
@@ -2043,8 +2094,10 @@ mod tool_call_wire_tests {
         }
     }
 
-    fn completion<'a>(
+    /// An answer of 9 tokens to a prompt of 5, thinking `reasoning` and saying `text` beside its `calls`.
+    pub(crate) fn completion<'a>(
         calls: &'a [ParsedToolCall],
+        reasoning: &'a str,
         text: &'a str,
         reason: &'a StopReason,
     ) -> ChatCompletion<'a> {
@@ -2053,9 +2106,10 @@ mod tool_call_wire_tests {
             model: "qwen",
             created: 100,
             text,
-            reasoning: "need weather",
+            reasoning,
             reasoning_tail: "",
             tool_calls: calls,
+            calls_in_tail: 0,
             content_tail: "",
             prompt_tokens: 5,
             generated_tokens: 9,
@@ -2070,7 +2124,12 @@ mod tool_call_wire_tests {
     #[test]
     fn a_single_body_carries_tool_calls_with_null_content_and_finish_reason_tool_calls() {
         let calls = [call(), call()];
-        let body = write_chat_completion(&completion(&calls, "", &StopReason::EndOfSequence));
+        let body = write_chat_completion(&completion(
+            &calls,
+            "need weather",
+            "",
+            &StopReason::EndOfSequence,
+        ));
         let choice = &body[body.find("\"choices\"").unwrap()..body.find(",\"usage\"").unwrap()];
         assert_eq!(
             choice,
@@ -2079,6 +2138,7 @@ mod tool_call_wire_tests {
         // Text before the call stays as content.
         let body = write_chat_completion(&completion(
             &calls[..1],
+            "need weather",
             "Checking.",
             &StopReason::EndOfSequence,
         ));
@@ -2087,10 +2147,20 @@ mod tool_call_wire_tests {
             "{body}"
         );
         // A run cut by its budget is `length` even if it holds a call.
-        let body = write_chat_completion(&completion(&calls[..1], "", &StopReason::TokenBudget));
+        let body = write_chat_completion(&completion(
+            &calls[..1],
+            "need weather",
+            "",
+            &StopReason::TokenBudget,
+        ));
         assert!(body.contains("\"finish_reason\":\"length\""), "{body}");
         // No calls: unchanged shape.
-        let body = write_chat_completion(&completion(&[], "hi", &StopReason::EndOfSequence));
+        let body = write_chat_completion(&completion(
+            &[],
+            "need weather",
+            "hi",
+            &StopReason::EndOfSequence,
+        ));
         assert!(
             body.contains("\"content\":\"hi\"}") && body.contains("\"finish_reason\":\"stop\"")
         );
@@ -2113,8 +2183,10 @@ mod tool_call_wire_tests {
             )
         );
         let calls = [call()];
-        let last =
-            write_chat_final_chunk(&completion(&calls, "", &StopReason::EndOfSequence), false);
+        let last = write_chat_final_chunk(
+            &completion(&calls, "need weather", "", &StopReason::EndOfSequence),
+            false,
+        );
         assert!(last.contains("\"finish_reason\":\"tool_calls\""), "{last}");
         // The id a stream gives a call is the id the single body gives it.
         assert!(frame.contains(&crate::tool_calls::call_identifier(7, 0)));

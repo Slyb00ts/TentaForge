@@ -375,9 +375,9 @@ pub use ports::{
 pub use producer::{ManifestProducer, ProducedManifest, ProducerPass, SequentialCause};
 pub use quota::{AdmissionHold, TenantGovernor, TenantQuota};
 pub use reasoning::{
-    MUSE_GLIMMER_NEXT_MESSAGE, MUSE_GLIMMER_REPLY_HEADERS, MUSE_GLIMMER_THINKING_HEADER,
-    REASONING_SPEC_MUSE_GLIMMER, REASONING_SPEC_NONE, ReasoningChannel, ReasoningSpan,
-    ReasoningSplitter, SplitAnswer,
+    GEMMA_THINKING_OPENER, MUSE_GLIMMER_NEXT_MESSAGE, MUSE_GLIMMER_REPLY_HEADERS,
+    MUSE_GLIMMER_THINKING_HEADER, REASONING_SPEC_GEMMA, REASONING_SPEC_MUSE_GLIMMER,
+    REASONING_SPEC_NONE, ReasoningChannel, ReasoningSpan, ReasoningSplitter, SplitAnswer,
 };
 pub use request::{ServiceClass, ServingRequest, ServingTrace};
 pub use sampling::{OrderedSampling, RowPeak, SharedVocabulary, scan_row};

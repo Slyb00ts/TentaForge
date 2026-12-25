@@ -1766,6 +1766,9 @@ pub(crate) struct DetectedDefaults {
     pub chat_template: bool,
     /// The `open,close` markers the template clearly declares.
     pub reasoning: Option<&'static str>,
+    /// What a request that declares functions gets of a call the model makes
+    /// (`tenta_serving::template::ModelDeclaredTemplate::tool_calls`): `None` where the model renders no chat template.
+    pub tool_calls: Option<&'static str>,
     /// The sampling defaults the file declares (`general.sampling.*`), applied under any request.
     pub sampling: tenta_serving::DeclaredSampling,
     /// The reasoning effort the chat template falls back to when a request names none, if the
@@ -1808,7 +1811,7 @@ pub(crate) fn template_effort_default(template: &str) -> Option<&'static str> {
 }
 
 /// The reasoning markers a chat template source clearly declares: both `<think>` and `</think>`
-/// spelled in it, Nano's `[THINK]` and `[/THINK]`, or Muse Glimmer's channels (its thinking message's header written whole after the assistant's
+/// spelled in it, Nano's `[THINK]` and `[/THINK]`, Gemma's thought channel (`tenta_serving::REASONING_SPEC_GEMMA`), or Muse Glimmer's channels (its thinking message's header written whole after the assistant's
 /// `<|start|>`, `tenta_serving::REASONING_SPEC_MUSE_GLIMMER`), else none. A pair merely present in a vocabulary is
 /// not a declaration.
 #[must_use]
@@ -1818,6 +1821,9 @@ pub(crate) fn reasoning_markers_of(template: &str) -> Option<&'static str> {
         tenta_serving::MUSE_GLIMMER_THINKING_HEADER
     )) {
         return Some(tenta_serving::REASONING_SPEC_MUSE_GLIMMER);
+    }
+    if template.contains(tenta_serving::GEMMA_THINKING_OPENER.trim_end()) {
+        return Some(tenta_serving::REASONING_SPEC_GEMMA);
     }
     if template.contains("[THINK]") && template.contains("[/THINK]") {
         return Some("[THINK],[/THINK]");
@@ -3681,6 +3687,9 @@ impl ServingPorts {
             ),
             DeclaredChatTemplate::None | DeclaredChatTemplate::Detected => None,
         };
+        detected.tool_calls = declared_template
+            .as_ref()
+            .map(ModelDeclaredTemplate::tool_calls);
         let reasoning = match detected.reasoning {
             Some(markers) => ReasoningSpan::parse(markers).map_err(refusal_as_io)?,
             None => ReasoningSpan::none(),

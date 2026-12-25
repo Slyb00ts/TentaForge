@@ -5648,6 +5648,10 @@ pub(crate) fn drafter_host_bytes(
             tenta_backend_amd::plugin::capability::nano_head_bytes(*image_bytes, seats)
                 .map(|[_card, host]| host),
         ),
+        #[cfg(any(
+            all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))
+        ))]
         (_, DrafterSizing::NanoMtp { .. }) => Some(Ok(0)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::Mtp { .. }) => Some(Ok(MTP_HOST_BYTES)),

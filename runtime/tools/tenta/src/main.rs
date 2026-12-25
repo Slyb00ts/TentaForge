@@ -5733,6 +5733,13 @@ fn serve_resident_groups(
     for (name, residents) in &mut groups {
         let choice = drafter_choice(name, arguments);
         println!("tenta defaults model={name} drafter={choice}");
+        // A template is the model's, so the first replica answers for all of them
+        if let Some(form) = residents
+            .first()
+            .and_then(|resident| resident.detected_defaults().tool_calls)
+        {
+            println!("{}", tool_calls_line(name, form));
+        }
         for resident in residents.iter_mut() {
             let (sampler, picks) = sampler_words(resident.detected_defaults().sampled_rows);
             resident.decided_start(sampler, picks, &choice);
@@ -5980,6 +5987,21 @@ fn requests_carry_text<'a>(
 ) -> bool {
     models.clone().any(|detected| detected.text_model)
         || models.clone().next().is_some() && models.into_iter().all(|detected| detected.tokenizes)
+}
+
+/// **What a client that declares functions gets of a call the model makes**, said at every start whatever flags were
+/// written, so an operator reads that calls stay text before a client does.
+fn tool_calls_line(name: &str, form: &str) -> String {
+    let meaning = match form {
+        "none" => {
+            " (the chat template reads no tools, so a request that declares functions is refused)"
+        }
+        "text" => {
+            " (the chat template writes calls in a form this build does not read: a call stays in the answer's text)"
+        }
+        _ => "",
+    };
+    format!("tenta defaults model={name} tool_calls={form} reason=chat-template{meaning}")
 }
 
 /// The startup lines that make default detection visible, one per decision.
@@ -24137,6 +24159,10 @@ mod tests {
                 Some("muse-glimmer"),
             ),
             ("{{- '<|start|>assistant to=user<|message|>' -}}", None),
+            (
+                "{{- '<|channel>thought\\n' + reasoning + '\\n<channel|>' -}}",
+                Some("gemma"),
+            ),
         ] {
             assert_eq!(serve::reasoning_markers_of(template), markers, "{template}");
         }
@@ -25109,6 +25135,7 @@ mod tests {
             tokenizes: true,
             chat_template: true,
             reasoning: Some("<think>,</think>"),
+            tool_calls: Some("qwen"),
             sampling: tenta_serving::DeclaredSampling {
                 temperature: Some(1.0),
                 top_p: Some(0.95),
@@ -25150,6 +25177,17 @@ mod tests {
             "tenta defaults model=emb reasoning=none reason=detected",
         ];
         assert_eq!(lines, expected);
+    }
+
+    /// The line that names the form of a model's calls says what a client gets where they are not divided from the text.
+    #[test]
+    fn the_tool_calls_line_says_when_calls_stay_text() {
+        assert_eq!(
+            tool_calls_line("m", "gemma"),
+            "tenta defaults model=m tool_calls=gemma reason=chat-template"
+        );
+        assert!(tool_calls_line("m", "text").contains("a call stays in the answer's text"));
+        assert!(tool_calls_line("m", "none").contains("is refused"));
     }
 
     /// The effort a template falls back to, read from the real Qwen3.8 template text and from the

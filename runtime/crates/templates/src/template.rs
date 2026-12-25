@@ -606,6 +606,13 @@ impl ConversationTemplate {
                 }
             }
             for (key, reason) in DECLARED_OPTIONAL_MESSAGE_KEYS {
+                if *key == "reasoning_content"
+                    && let Some(text) = message.reasoning()
+                {
+                    let written = Value::Text(text.to_owned(), Provenance::whole(text.len()));
+                    entries.push(((*key).to_owned(), written));
+                    continue;
+                }
                 if *key == "tool_calls" && !message.tool_calls().is_empty() {
                     let calls = message
                         .tool_calls()
@@ -797,13 +804,12 @@ const DECLARED_OPTIONAL_NAMES: &[(&str, &str)] = &[
 /// The per-message keys this build declares and does not supply.
 ///
 /// A message reaches this crate as [`crate::chat::ChatMessage`], which carries a role, content
-/// segments and — for a tool turn — a tool name. The two keys below are what a chat template asks
-/// of an assistant turn and this build has nowhere to hold.
+/// segments, for a tool turn a tool name and for an assistant turn its calls and its reasoning. The two keys below are
+/// what a chat template asks of an assistant turn: supplied where the turn carries them, declared and unset elsewhere.
 const DECLARED_OPTIONAL_MESSAGE_KEYS: &[(&str, &str)] = &[
     (
         "reasoning_content",
-        "a `ChatMessage` has no reasoning field — an assistant turn carries content segments and \
-         nothing else",
+        "this turn carries no reasoning (`ChatMessage::with_reasoning`)",
     ),
     (
         "tool_calls",

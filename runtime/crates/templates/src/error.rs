@@ -73,6 +73,10 @@ pub enum TemplateRefusal {
     ToolNameNotPermitted {
         role: ChatRole,
     },
+    /// Reasoning on a message whose role is not `assistant`.
+    ReasoningNotPermitted {
+        role: ChatRole,
+    },
     /// A tool name outside the canonical character set, or empty, or over-long.
     MalformedToolName,
     /// A conversation larger than one this crate will render.
@@ -268,6 +272,10 @@ impl fmt::Display for TemplateRefusal {
             Self::ToolNameNotPermitted { role } => write!(
                 formatter,
                 "a {role} message carries a tool name, which only a tool message has"
+            ),
+            Self::ReasoningNotPermitted { role } => write!(
+                formatter,
+                "a {role} message carries reasoning, which only an assistant message has"
             ),
             Self::MalformedToolName => formatter.write_str(
                 "the tool name is empty, over-long, or outside the canonical character set",

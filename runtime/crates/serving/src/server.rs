@@ -1051,7 +1051,6 @@ impl HttpServer {
                     &parsed.model,
                     created,
                 )
-                .finding_calls(crate::tool_calls::ToolSchemas::of(parsed.request.tools()))
                 .including_usage(parsed.include_usage),
             )
         } else {
@@ -1435,7 +1434,6 @@ impl HttpServer {
                 | WireDialect::Rerank { .. } => EventStreamTransport::over(stream, started),
                 WireDialect::ChatCompletions => {
                     EventStreamTransport::chat_completions(stream, started, &model, created)
-                        .finding_calls(crate::tool_calls::ToolSchemas::of(request.tools()))
                         .including_usage(include_usage)
                 }
             };

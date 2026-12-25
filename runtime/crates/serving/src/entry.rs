@@ -44,7 +44,7 @@ use crate::ports::{
     PromptText,
 };
 use crate::quota::{AdmissionHold, TenantGovernor};
-use crate::reasoning::{ReasoningSpan, SplitAnswer};
+use crate::reasoning::{AnswerSplitter, ReasoningSpan, SplitAnswer};
 use crate::request::{ServiceClass, ServingRequest, ServingTrace};
 use crate::tensor_frame::{FrameTensor, TensorFrame};
 use crate::transport::{MeasuringTransport, SplittingTransport};
@@ -84,6 +84,8 @@ pub struct ServingAnswer {
     /// divisions apply the same rule to the same characters, so the stream and the single body
     /// agree without one being derived from the other.
     reasoning: String,
+    /// The answer's pieces as they were emitted, a token's text each, until [`ServingEntry::divide_answer`] divides them.
+    pieces: Vec<String>,
     /// Whatever the streaming splitter was still holding when the run ended.
     ///
     /// A run cut off inside a partial closing marker leaves text that no sequence carried. It is in
@@ -93,6 +95,9 @@ pub struct ServingAnswer {
     /// The function calls found in the reply when the request declared functions; the reply text
     /// above is then what is left outside them.
     tool_calls: Vec<crate::tool_calls::ParsedToolCall>,
+    /// How many of them no fragment carried, because only the answer's end said that they are calls
+    /// (the thought they end was never closed).
+    calls_in_tail: usize,
     /// Reply text a stream was still holding when the run ended (a call cut off half way), which
     /// its closing frame carries because no fragment did.
     content_tail: String,
@@ -240,6 +245,13 @@ impl ServingAnswer {
     #[must_use]
     pub fn tool_calls(&self) -> &[crate::tool_calls::ParsedToolCall] {
         &self.tool_calls
+    }
+
+    /// How many of [`Self::tool_calls`], the last ones, no output sequence carried: a stream sends them before its closing
+    /// frame.
+    #[must_use]
+    pub const fn calls_in_tail(&self) -> usize {
+        self.calls_in_tail
     }
 
     /// Reply text held back by the tool-call filter at the end of the run.
@@ -1914,6 +1926,7 @@ impl ServingEntry {
         // generation request and genuinely does not happen for an encoder one — which is what the
         // trace then says.
         let template = ports.template()?;
+        let call_format = template.call_format();
         let prompt_encoder = ports.encoder()?;
         let preprocessing = PreprocessingVersions {
             template: template.template_version(),
@@ -2277,7 +2290,11 @@ impl ServingEntry {
             hold,
             reasoning_open,
             stable_prefix_tokens,
-            tool_schemas: crate::tool_calls::ToolSchemas::of(request.tools()),
+            tool_schemas: crate::tool_calls::ToolSchemas::of(
+                request.tools(),
+                &call_format,
+                request.stop(),
+            ),
             tokenize_wall,
             open_ended,
         })
@@ -2306,78 +2323,60 @@ impl ServingEntry {
         trace: ServingTrace,
     ) -> ServingResult<ServingAnswer> {
         let identifier = self.take_request_id()?;
-        let reasoning_open = prepared.reasoning_open;
-        let tool_schemas = prepared.tool_schemas.clone();
-        let splitter = self.reasoning.splitter(reasoning_open);
+        let splitter = self.splitter_of(&prepared);
         let mut flight =
             self.admit_generation(request, prepared, runtime, trace, identifier, SOLE_SLOT)?;
         // The division happens once, between the flow and whatever the caller handed in, so the
         // single body and the stream of the same run cannot divide it differently. The measuring
         // wrapper stays nearest the flow: what `ADR-0004` point 3 times is the instant the core
         // released a fragment, and dividing it afterwards does not move that instant.
-        let held_at_the_end;
         {
-            let mut split = SplittingTransport::around(transport, splitter);
-            {
-                let mut measured = MeasuringTransport::around(&mut split, timeline);
-                flight.begin_generation();
-                while flight.is_generating() {
-                    if flight.decode_step(&mut measured)? == StepProgress::Ended {
-                        break;
-                    }
+            let mut split = SplittingTransport::around(transport, splitter.clone());
+            let mut measured = MeasuringTransport::around(&mut split, timeline);
+            flight.begin_generation();
+            while flight.is_generating() {
+                if flight.decode_step(&mut measured)? == StepProgress::Ended {
+                    break;
                 }
-                flight.close_generation()?;
             }
-            held_at_the_end = split.finish();
+            flight.close_generation()?;
         }
         let mut answer = self.finish_generation(flight, runtime, clock, audit, timeline)?;
-        self.divide_answer(&mut answer, reasoning_open, held_at_the_end, &tool_schemas);
+        Self::divide_answer(&mut answer, splitter);
         Ok(answer)
     }
 
-    /// Divides a finished answer into thinking and reply. The one place that does it, called by the
+    /// The division of a request's answer, before its first piece: the span this deployment declares, open or not as the
+    /// prompt left it, and the functions the request declared.
+    pub(crate) fn splitter_of(&self, prepared: &PreparedRequest) -> AnswerSplitter {
+        AnswerSplitter::new(
+            self.reasoning.splitter(prepared.reasoning_open),
+            prepared.tool_schemas.reader(),
+        )
+    }
+
+    /// Divides a finished answer into thinking, reply and function calls. The one place that does it, called by the
     /// single-request path above and by the concurrent driver, so `tenta serve` and `tenta run`
     /// cannot divide differently.
     ///
-    /// The same rule over the same characters, applied once more to the whole of what the run
-    /// produced. A held tail is thinking here too — `ReasoningSplitter::finish` says why — so a run
-    /// that stopped before the model left its reasoning has an empty reply and says so, rather than
-    /// presenting half a thought as an answer.
-    pub(crate) fn divide_answer(
-        &self,
-        answer: &mut ServingAnswer,
-        reasoning_open: bool,
-        held_at_the_end: String,
-        tool_schemas: &crate::tool_calls::ToolSchemas,
-    ) {
-        answer.reasoning_tail = held_at_the_end;
-        let mut split = self.reasoning.splitter(reasoning_open);
+    /// The same rule over the same pieces the deliveries carried, from the same fresh `splitter`, so the single body and the
+    /// stream of one run find the same calls and leave the same text. A held tail is thinking where the run stopped before
+    /// the model left its reasoning, so such an answer has an empty reply and says so, rather than presenting half a
+    /// thought as an answer.
+    pub(crate) fn divide_answer(answer: &mut ServingAnswer, mut splitter: AnswerSplitter) {
         let mut divided = SplitAnswer::default();
-        divided.take(split.push(&answer.text));
-        divided.take(split.finish());
-        answer.reasoning = divided.reasoning().to_owned();
-        answer.text = divided.content().to_owned();
-        // Calls the model wrote in its reply, when the request declared functions.
-        // The same filter a stream runs, over the whole reply, so the single body and the stream
-        // of one run find the same calls and leave the same text.
-        if !tool_schemas.is_empty() {
-            let mut filter = crate::tool_calls::ToolCallStream::new(tool_schemas.clone());
-            let mut content = String::new();
-            let mut calls = Vec::new();
-            for piece in filter.push(&answer.text) {
-                match piece {
-                    crate::tool_calls::StreamPiece::Content(text) => content.push_str(&text),
-                    crate::tool_calls::StreamPiece::Call(call) => calls.push(call),
-                }
-            }
-            let tail = filter.finish();
-            content.push_str(&tail);
-            if !calls.is_empty() {
-                content = content.trim().to_owned();
-            }
-            answer.text = content;
-            answer.tool_calls = calls;
-            answer.content_tail = tail;
+        for piece in std::mem::take(&mut answer.pieces) {
+            divided.join(splitter.push(&piece));
+        }
+        let ended = answer.stop_reason().is_some_and(StopReason::is_an_end);
+        let tail = splitter.finish(ended);
+        answer.reasoning_tail = tail.reasoning().to_owned();
+        answer.content_tail = tail.content().to_owned();
+        answer.calls_in_tail = tail.calls().len();
+        divided.join(tail);
+        (answer.reasoning, answer.text, answer.tool_calls) = divided.into_parts();
+        if !answer.tool_calls.is_empty() {
+            answer.text = answer.text.trim().to_owned();
         }
     }
 
@@ -2602,12 +2601,11 @@ impl ServingEntry {
         let tokens = flow.generated().to_vec();
         trace.merge(flow.trace());
 
-        let text = flow
+        let pieces: Vec<String> = flow
             .committed_output()?
             .into_iter()
             .map(|(_, fragment)| fragment)
-            .collect::<Vec<_>>()
-            .join("");
+            .collect();
 
         // The quota is settled with what was actually generated, so a request that stopped early
         // does not spend a budget it never used.
@@ -2617,10 +2615,12 @@ impl ServingEntry {
         let answer = ServingAnswer {
             request: identifier,
             slot,
-            text,
+            text: pieces.concat(),
+            pieces,
             reasoning: String::new(),
             reasoning_tail: String::new(),
             tool_calls: Vec::new(),
+            calls_in_tail: 0,
             content_tail: String::new(),
             prompt_tokens,
             reused_prefix_tokens: flow.reusable_prefix(),
@@ -3375,7 +3375,7 @@ pub(crate) struct PreparedRequest {
     ///
     /// `false` for every encoder request and for every generation request of a deployment that
     /// declared no span.
-    reasoning_open: bool,
+    pub(crate) reasoning_open: bool,
     /// How many of the prompt's first tokens a following turn's prompt begins with ([`stable_prefix_of`]);
     /// `None` where it was not measured (nothing reads it, images, an encoder request) or the framing writes no
     /// generation prompt.
@@ -3395,20 +3395,10 @@ pub(crate) struct PreparedRequest {
 }
 
 impl PreparedRequest {
-    /// Whether the rendered prompt left the declared reasoning span open.
-    pub(crate) const fn reasoning_opened(&self) -> bool {
-        self.reasoning_open
-    }
-
     /// The prompt's stable prefix as the preparation read it.
     #[cfg(test)]
     pub(crate) const fn stable_prefix_tokens(&self) -> Option<usize> {
         self.stable_prefix_tokens
-    }
-
-    /// The functions this request declared.
-    pub(crate) fn tool_schemas(&self) -> crate::tool_calls::ToolSchemas {
-        self.tool_schemas.clone()
     }
 
     /// The security context steps 1 to 6 authenticated this request under.
