@@ -52,7 +52,7 @@ use crate::engine::graphs::{
     DecodeGraphSet, GraphWeights, graph_bytes_of_nodes, graphs_enabled, sm86_graph_bytes,
     sm121a_graph_bytes, warm_rows_of,
 };
-use crate::engine::{EngineLimits, fail};
+use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow, fail};
 use crate::kernel::Target;
 
 /// **The least reach of a decode pass, in pool blocks**: one chunk of the indexer's row scores
@@ -72,6 +72,46 @@ pub(crate) fn decode_reach(reached: usize, max_blocks: usize) -> usize {
         .next_power_of_two()
         .max(DECODE_REACH_FLOOR)
         .min(max_blocks)
+}
+
+/// **The pool blocks the furthest of `rows` reaches**, at most the seat table's `max_blocks`: what a decode pass's reach is
+/// read from, at its launch and where a chained round asks for its road.
+#[must_use]
+pub(crate) fn reached_blocks(rows: &[StepRow], max_blocks: usize) -> usize {
+    rows.iter()
+        .map(|row| (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1)
+        .max()
+        .unwrap_or(1)
+        .min(max_blocks)
+}
+
+/// **How a decode pass reaches the card.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeRoad {
+    /// One launch: its count's graph, recorded at its reach. The one road a round that waits on a host word may take
+    /// (`stream::chain`): the word is stored by the thread that queues the round, so whatever the round queues behind its
+    /// wait must fit the stream's queue whole, and no figure of that queue's depth is documented.
+    Replay,
+    /// One launch after a wait for the stream: a graph to record, or to retarget to its reach.
+    Record,
+    /// Every kernel on its own, more launches than the stream's queue holds: a count past the recorded ones, or graphs off.
+    Kernels,
+}
+
+/// **The road of a decode pass of `m` rows at `reach`**, `graph_rows` the most rows a graph is recorded of (zero with graphs
+/// off) and `recorded` the reach the graph of `m` rows stands at (`None` where it is not recorded).
+#[must_use]
+pub(crate) const fn decode_road(
+    m: u32,
+    graph_rows: u32,
+    recorded: Option<u32>,
+    reach: u32,
+) -> DecodeRoad {
+    match recorded {
+        _ if m == 0 || m > graph_rows => DecodeRoad::Kernels,
+        Some(at) if at == reach => DecodeRoad::Replay,
+        _ => DecodeRoad::Record,
+    }
 }
 
 /// **The decode row counts the engine records a graph of**: 1 to [`SLICED_DECODE_ROWS`], capped at the seats, the pass's
@@ -300,6 +340,19 @@ enum Graphs {
 }
 
 impl NvidiaStreamEngine {
+    /// **The road a decode pass of `rows` (one a seat) takes now** ([`decode_road`]).
+    pub(super) fn road_of(&self, rows: &[StepRow]) -> DecodeRoad {
+        let m = rows.len() as u32;
+        let graph_rows = if self.graph_set.enabled() {
+            self.graph_rows
+        } else {
+            0
+        };
+        let max_blocks = self.limits.max_blocks;
+        let reach = decode_reach(reached_blocks(rows, max_blocks), max_blocks) as u32;
+        decode_road(m, graph_rows, self.graph_set.recorded_grid(m), reach)
+    }
+
     /// **Queues a decode pass `s` with its head**: its recorded graph replayed, retargeted first where it was recorded at
     /// another reach, recorded at this step where it has none; its kernels directly where the count records none (graphs
     /// off, past [`decode_graph_rows`]) or the capture is skipped or declined.
@@ -363,7 +416,8 @@ impl NvidiaStreamEngine {
                 self.graphs_of(which).0.note_eager_step();
                 return self.launches(s, true);
             };
-            // no replay is in flight (every pass waits for its card), and the update is not made under one
+            // the update is not made under a replay in flight: a plain pass waited for its card, a chained round given its
+            // tokens is waited for here, and a round behind one in flight never comes here ([`DecodeRoad::Replay`])
             self.stream.synchronize().map_err(fail)?;
             // a refused update drops the graph, which records afresh below
             let _ = self.graphs_of(which).0.retarget(key, &template, reach);
@@ -605,6 +659,46 @@ mod tests {
                 reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK as usize >= reached.min(2_049) * 4
             );
         }
+    }
+
+    /// **A decode pass is one launch only where its own count's graph stands at its own reach**, over every count to the
+    /// widest pass, every recorded reach and graphs off: a chained round may wait on a host word on that road alone.
+    ///
+    /// **Mutation caught:** a count past the recorded ones answered as anything but its kernels (32 clients' first round
+    /// behind one in flight queued 1,250 launches behind the word its own thread was to store and never returned), a graph
+    /// at another reach or none taken for a replay (its record waits for the stream, which waits for the word).
+    #[test]
+    fn a_decode_pass_is_one_launch_only_where_its_graph_stands_at_its_reach() {
+        let recorded_rows = SLICED_DECODE_ROWS;
+        for graph_rows in [0, 4, recorded_rows] {
+            for m in 0..=crate::stream::STREAM_MAX_ROWS as u32 {
+                for reach in [64_u32, 128, 2_048] {
+                    for recorded in [None, Some(64), Some(128), Some(2_048)] {
+                        let road = decode_road(m, graph_rows, recorded, reach);
+                        let one = (1..=graph_rows).contains(&m);
+                        assert_eq!(
+                            road == DecodeRoad::Replay,
+                            one && recorded == Some(reach),
+                            "{m} rows of {graph_rows}, {recorded:?} against {reach}"
+                        );
+                        assert_eq!(road == DecodeRoad::Kernels, !one, "{m} of {graph_rows}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            decode_road(recorded_rows + 1, recorded_rows, Some(64), 64),
+            DecodeRoad::Kernels
+        );
+        let row = |position| StepRow {
+            slot: 0,
+            token: 0,
+            position,
+        };
+        assert_eq!(reached_blocks(&[row(0), row(1_023), row(15)], 2_048), 64);
+        assert_eq!(reached_blocks(&[row(1_024)], 2_048), 65);
+        assert_eq!(reached_blocks(&[row(40_000)], 2_048), 2_048);
+        assert_eq!(reached_blocks(&[], 2_048), 1);
     }
 
     /// **A verify pass has a graph key only where its runs are of one length and it holds at most [`VERIFY_GRAPH_ROWS`]

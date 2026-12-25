@@ -413,8 +413,7 @@ fn read_tool_calls(
     Ok(calls)
 }
 
-/// A JSON value as the structured value a chat template is given. A number with a fractional part
-/// is carried as its decimal text: the template language's number is an integer.
+/// A JSON value as the structured value a chat template is given.
 fn template_data(value: &JsonValue) -> tenta_templates::TemplateData {
     use tenta_templates::TemplateData;
     match value {
@@ -424,7 +423,7 @@ fn template_data(value: &JsonValue) -> tenta_templates::TemplateData {
             if value.is_integral() && number.abs() < 9.0e15 {
                 TemplateData::Integer(*number as i64)
             } else {
-                TemplateData::Text(number.to_string())
+                TemplateData::Decimal(decimal(*number))
             }
         }
         JsonValue::String(text) => TemplateData::Text(text.clone()),
@@ -435,6 +434,18 @@ fn template_data(value: &JsonValue) -> tenta_templates::TemplateData {
                 .map(|(key, item)| (key.clone(), template_data(item)))
                 .collect(),
         ),
+    }
+}
+
+/// `number` as Python's `json.dumps` writes it: the fewest digits that read back, and an exponent under a ten thousandth.
+fn decimal(number: f64) -> String {
+    if number.abs() >= 1e-4 {
+        return number.to_string();
+    }
+    let text = format!("{number:e}");
+    match text.split_once("e-") {
+        Some((digits, exponent)) => format!("{digits}e-{exponent:0>2}"),
+        None => text,
     }
 }
 
@@ -480,17 +491,50 @@ fn read_tools(document: &JsonValue) -> ServingResult<Vec<tenta_templates::Templa
         if entry.get("type").and_then(JsonValue::as_str) != Some("function") {
             return Err(wrong("objects of type \"function\""));
         }
-        let named = entry
-            .get("function")
-            .and_then(|function| function.get("name"))
-            .and_then(JsonValue::as_str)
-            .is_some_and(|name| !name.is_empty());
-        if !named {
+        let function = entry.get("function").filter(|function| {
+            let name = function.get("name").and_then(JsonValue::as_str);
+            name.is_some_and(|name| !name.is_empty())
+        });
+        let Some(function) = function else {
             return Err(wrong("declarations whose function has a name"));
-        }
-        tools.push(template_data(entry));
+        };
+        tools.push(declaration(entry, function));
     }
     Ok(tools)
+}
+
+/// **A function's declaration as every template is handed it**: its name, its description and its parameters in that
+/// order, then what else the client wrote. The last two are the client's to leave out, and a template may read them
+/// unasked (Gemma 4's reads the description), so they are empty where they are absent, as llama.cpp hands them on.
+fn declaration(entry: &JsonValue, function: &JsonValue) -> tenta_templates::TemplateData {
+    use tenta_templates::TemplateData;
+    fn beside(value: &JsonValue, named: &[&str]) -> Vec<(String, TemplateData)> {
+        let members = value.as_object().unwrap_or_default().iter();
+        members
+            .filter(|(key, _)| !named.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), template_data(value)))
+            .collect()
+    }
+    let or = |key, absent| match function.get(key) {
+        None | Some(JsonValue::Null) => absent,
+        Some(value) => template_data(value),
+    };
+    let empty = || TemplateData::Text(String::new());
+    let mut own = vec![
+        ("name".to_owned(), or("name", empty())),
+        ("description".to_owned(), or("description", empty())),
+        (
+            "parameters".to_owned(),
+            or("parameters", TemplateData::Map(Vec::new())),
+        ),
+    ];
+    own.extend(beside(function, &["name", "description", "parameters"]));
+    let mut whole = vec![
+        ("type".to_owned(), TemplateData::Text("function".to_owned())),
+        ("function".to_owned(), TemplateData::Map(own)),
+    ];
+    whole.extend(beside(entry, &["type", "function"]));
+    TemplateData::Map(whole)
 }
 
 /// `reasoning_effort` and `chat_template_kwargs` as the variables a chat template reads.

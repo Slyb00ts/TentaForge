@@ -148,8 +148,8 @@ impl StepEngine for NvidiaStreamEngine {
         true
     }
 
-    fn chains_behind(&self) -> bool {
-        NvidiaStreamEngine::chains_behind(self)
+    fn chains_behind(&self, rows: &[StepRow]) -> bool {
+        NvidiaStreamEngine::chains_behind(self, rows)
     }
 
     fn release_rows_behind(&mut self) {

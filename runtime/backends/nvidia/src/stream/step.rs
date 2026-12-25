@@ -311,12 +311,7 @@ impl NvidiaStreamEngine {
         // the stride it is given, a row reading no block past its own position. A wide pass's rows are one seat's, so its
         // table holds one piece's rows, every piece reading it from its first row.
         let max_blocks = self.limits.max_blocks;
-        let reached = rows
-            .iter()
-            .map(|row| (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1)
-            .max()
-            .unwrap_or(1)
-            .min(max_blocks);
+        let reached = super::graph::reached_blocks(rows, max_blocks);
         // a decode pass reads the table at its reach (a power of two of the furthest row's blocks, at least one chunk of
         // the indexer's row scores), the figure its graph is recorded at, so a replay and a plain step launch the same
         // arguments and the graph is retargeted only where the reach moves (`stream::graph`)

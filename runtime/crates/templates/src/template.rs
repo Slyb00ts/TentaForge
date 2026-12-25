@@ -643,7 +643,7 @@ impl ConversationTemplate {
                             ])
                         })
                         .collect();
-                    entries.push(((*key).to_owned(), Value::List(calls)));
+                    entries.push(((*key).to_owned(), Value::list(calls)));
                     continue;
                 }
                 entries.push(((*key).to_owned(), Value::Unset(reason)));
@@ -651,7 +651,7 @@ impl ConversationTemplate {
             messages.push(Value::template_map(entries));
         }
         let mut scope = vec![
-            ("messages".to_owned(), Value::List(messages)),
+            ("messages".to_owned(), Value::list(messages)),
             (
                 "bos_token".to_owned(),
                 Value::Text(self.bos_eos.bos().to_owned(), Provenance::none()),
@@ -704,7 +704,7 @@ impl ConversationTemplate {
             } else if *name == "tools" && !options.tools.is_empty() {
                 scope.push((
                     "tools".to_owned(),
-                    Value::List(options.tools.iter().map(Value::of).collect()),
+                    Value::list(options.tools.iter().map(Value::of).collect()),
                 ));
             } else if let Some((_, given)) = options.variables.iter().find(|(n, _)| n == name) {
                 scope.push(((*name).to_owned(), Value::of(given)));

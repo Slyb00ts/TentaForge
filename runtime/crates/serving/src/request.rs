@@ -227,7 +227,10 @@ impl fmt::Debug for GatheredPromptCell {
 
 /// Where a request keeps its decoded pictures while it waits. **A clone keeps none**, as it keeps no [`KeptPrompt`].
 #[derive(Debug, Default)]
-struct PicturesCell(std::sync::Mutex<Option<std::sync::Arc<crate::pictures::Pictures>>>);
+struct PicturesCell(std::sync::Mutex<Option<ReadPictures>>);
+
+/// A request's pictures as they were read, or why they cannot be.
+type ReadPictures = ServingResult<std::sync::Arc<crate::pictures::Pictures>>;
 
 impl Clone for PicturesCell {
     fn clone(&self) -> Self {
@@ -563,13 +566,13 @@ impl ServingRequest {
         self.arrived
     }
 
-    /// Its decoded pictures, once they were read and no seat has taken them.
-    pub(crate) fn pictures(&self) -> Option<std::sync::Arc<crate::pictures::Pictures>> {
+    /// Its decoded pictures, once they were read and no seat has taken them, or the refusal their reading met.
+    pub(crate) fn pictures(&self) -> Option<ReadPictures> {
         self.pictures_cell().clone()
     }
 
-    /// Keeps the pictures while the request waits.
-    pub(crate) fn keep_pictures(&self, own: std::sync::Arc<crate::pictures::Pictures>) {
+    /// Keeps the pictures, or their refusal, while the request waits.
+    pub(crate) fn keep_pictures(&self, own: ReadPictures) {
         *self.pictures_cell() = Some(own);
     }
 
@@ -578,9 +581,7 @@ impl ServingRequest {
         *self.pictures_cell() = None;
     }
 
-    fn pictures_cell(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<std::sync::Arc<crate::pictures::Pictures>>> {
+    fn pictures_cell(&self) -> std::sync::MutexGuard<'_, Option<ReadPictures>> {
         self.pictures
             .0
             .lock()
@@ -613,7 +614,8 @@ impl ServingRequest {
     }
 
     /// **The tokens its gatherer encoded this request's prompt into**, where `ports` are the ones that made them;
-    /// `None` where the caller encodes the prompt itself. What the replica router reads instead of a second encode.
+    /// `None` where the caller encodes the prompt itself. What the replica router reads instead of a second encode. A
+    /// picture is its one placeholder here, as in the router's own encode.
     #[must_use]
     pub fn gathered_tokens(&self, ports: &crate::ports::InstalledPorts<'_>) -> Option<&[u32]> {
         let (template, encoder) = (ports.template?, ports.encoder?);
@@ -622,9 +624,15 @@ impl ServingRequest {
             template: template.template_version(),
             tokenizer: encoder.tokenizer_version(),
         };
+        let made = gathered.made().as_ref().ok()?;
         gathered
             .made_by(template, encoder, &preprocessing)
-            .then(|| gathered.kept().tokens.as_slice())
+            .then_some(made.tokens.as_slice())
+    }
+
+    /// Whether a turn of this request carries a picture.
+    pub(crate) fn has_pictures(&self) -> bool {
+        self.turns.iter().any(|turn| !turn.images.is_empty())
     }
 
     /// The functions this request declares.

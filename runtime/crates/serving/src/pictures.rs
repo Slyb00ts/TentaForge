@@ -12,8 +12,8 @@
 //! **Who reads them.** A gatherer, for a request that arrives while the loop holds another
 //! ([`crate::keepalive::LoopHold`]) and whose credential the model's prompt maker takes: one request's pictures at a time,
 //! as one picture is already cut on several threads. The loop itself, for a request that found it idle, and for one whose
-//! pictures are more than the bound. A refusal is always the loop's to give: a gatherer that meets one leaves the request
-//! as it was.
+//! pictures are more than the bound. A refusal is the loop's to give, in its order; one a gatherer met rides with the
+//! request, so a broken picture is decoded once.
 //!
 //! **How long they are held.** With the request while it waits, then with its generation until the tower has read the last
 //! ([`Pictures`]). [`MAX_PICTURE_BYTES`] bounds the sum over a served model's requests, and the start counts it in host
@@ -85,8 +85,10 @@ impl PictureReader {
     /// # Errors
     /// Bytes that are no picture, or one the tower's processor refuses.
     pub fn of_request(&self, request: &ServingRequest) -> ServingResult<Option<Arc<Pictures>>> {
-        if let Some(own) = request.pictures().filter(|own| own.reader == self.reader) {
-            return Ok(Some(own));
+        match request.pictures() {
+            Some(Ok(own)) if own.reader == self.reader => return Ok(Some(own)),
+            Some(Err(refusal)) => return Err(refusal),
+            _ => {}
         }
         let Some(bytes) = self.bytes_of(request)? else {
             return Ok(None);
@@ -94,13 +96,13 @@ impl PictureReader {
         let hold = self.held.reserve(bytes);
         let own = Arc::new(self.cut(request, hold)?);
         if own.hold.is_some() {
-            request.keep_pictures(Arc::clone(&own));
+            request.keep_pictures(Ok(Arc::clone(&own)));
         }
         Ok(Some(own))
     }
 
     /// **Reads `request`'s pictures ahead of the loop** and leaves them with it, waiting for room in the bound until
-    /// `closing`. Pictures that would never fit and those that are refused are the loop's.
+    /// `closing`. Pictures that would never fit and those refused by their headers are the loop's.
     pub(crate) fn read_ahead(&self, request: &ServingRequest, closing: &AtomicBool) {
         let Ok(Some(bytes)) = self.bytes_of(request) else {
             return;
@@ -119,9 +121,7 @@ impl PictureReader {
             }
             std::thread::sleep(LOOK);
         };
-        if let Ok(own) = self.cut(request, Some(hold)) {
-            request.keep_pictures(Arc::new(own));
-        }
+        request.keep_pictures(self.cut(request, Some(hold)).map(Arc::new));
     }
 
     /// The bytes the pictures of `request` take once cut, by their headers alone; `None` for a request without one.

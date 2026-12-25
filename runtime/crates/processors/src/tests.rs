@@ -30,7 +30,7 @@ use crate::sampling::{
     SAMPLING_ORDER_SCHEMA_VERSION, SamplingContext, SamplingPhase, SamplingPipeline,
     SamplingPipelineBuilder, SamplingStage, SelectionMethod,
 };
-use crate::sandbox::{Sandbox, SandboxBudget};
+use crate::sandbox::{BYTES_COPIED_A_STEP, BYTES_READ_A_STEP, Sandbox, SandboxBudget};
 use crate::termination::{TerminationCause, TerminationPolicy, TerminationVerdict};
 use crate::transforms::{
     OutputTransformProgram, OutputTransformRegistry, OutputTransformSemantics,
@@ -1718,7 +1718,7 @@ fn a_processor_kind_this_build_does_not_know_is_refused() {
 #[test]
 fn a_sandbox_budget_of_zero_is_refused_and_a_bound_cannot_be_raised() {
     assert!(matches!(
-        SandboxBudget::new(0, 1, 1, Duration::from_micros(1), 1),
+        SandboxBudget::new(0, 1, 1),
         Err(ProcessorRefusal::SandboxBudgetRefused { subject: "steps" })
     ));
     assert!(matches!(
@@ -1731,18 +1731,18 @@ fn a_sandbox_budget_of_zero_is_refused_and_a_bound_cannot_be_raised() {
     assert!(strict.with_memory_bytes(strict.memory_bytes() + 1).is_err());
 }
 
-/// **A render's output and memory follow the client's content by a constant multiple, its steps and clock do not**
-/// (`SandboxBudget::for_content`): no content is `strict`; a megabyte of content may output two more and hold eight more.
+/// **A render's budget follows the client's content by a constant multiple** (`SandboxBudget::for_content`): no content
+/// is `strict`; a megabyte of content may output two more, hold eight more and take a step more a byte.
 ///
-/// **Mutation.** Raise the steps or the clock with the content, or drop the strict floor: this fails.
+/// **Mutation.** Leave the steps where they were, or drop the strict floor: this fails.
 #[test]
-fn a_render_budget_follows_the_content_and_keeps_the_steps_and_clock() {
+fn a_render_budget_follows_the_content() {
     let strict = SandboxBudget::strict();
     assert_eq!(SandboxBudget::for_content(0), strict);
     let big = SandboxBudget::for_content(1 << 20);
     assert_eq!(big.output_bytes(), strict.output_bytes() + (2 << 20));
     assert_eq!(big.memory_bytes(), strict.memory_bytes() + (8 << 20));
-    assert_eq!(big.steps(), strict.steps());
+    assert_eq!(big.steps(), strict.steps() + (1 << 20));
     assert_eq!(
         SandboxBudget::for_content(u64::MAX).memory_bytes(),
         u64::MAX,
@@ -1813,21 +1813,26 @@ fn a_sandboxed_evaluation_stops_inside_its_budget() {
     });
     assert!(outcome.is_ok());
 
-    // The wall clock.
-    let budget = SandboxBudget::strict()
-        .with_wall_clock(Duration::from_micros(1))
-        .expect("lowering is allowed");
-    let outcome = Sandbox::new(budget).run(|session| {
-        std::thread::sleep(Duration::from_millis(2));
+    // What a step costs beyond itself is spent too: the bytes copied, emitted, held and read.
+    let spent = Sandbox::new(SandboxBudget::strict())
+        .run(|session| {
+            session.copy(10 * BYTES_COPIED_A_STEP)?;
+            session.read(10 * BYTES_READ_A_STEP)?;
+            session.hold(10 * BYTES_COPIED_A_STEP)?;
+            session.emit(&"x".repeat(10 * BYTES_COPIED_A_STEP as usize))?;
+            session.copy(BYTES_COPIED_A_STEP - 1)?;
+            Ok(session.steps_left())
+        })
+        .expect("it stays inside the budget");
+    assert_eq!(spent.usage.steps, 40);
+    assert_eq!(spent.value, SandboxBudget::strict().steps() - 40);
+
+    // No clock bounds it: an evaluation the host held up for longer than it ever worked is not refused.
+    let outcome = Sandbox::new(SandboxBudget::strict()).run(|session| {
+        std::thread::sleep(Duration::from_millis(400));
         session.step()
     });
-    assert!(matches!(
-        outcome,
-        Err(ProcessorRefusal::SandboxDeadlineExceeded {
-            budget_micros: 1,
-            ..
-        })
-    ));
+    assert_eq!(outcome.expect("one step").usage.steps, 1);
 
     // A well-behaved evaluation reports what it spent.
     let outcome = Sandbox::new(SandboxBudget::strict())

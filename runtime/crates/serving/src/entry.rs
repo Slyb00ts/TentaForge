@@ -1771,6 +1771,36 @@ impl ServingEntry {
         })
     }
 
+    /// **The pictures of `request`, each one's placeholder in `tokens` written out to a pad for every row the tower will
+    /// answer** (ADR-0065 section 4), before the flow plan and the admission, so the promise and the reservation count
+    /// the rows. `None`, and `tokens` as they were, for a request without a picture.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::prepare_images`], and a vocabulary without the reader's pad or closing token.
+    fn place_images(
+        &self,
+        request: &ServingRequest,
+        encoder: &dyn crate::ports::PromptEncoder,
+        tokens: &mut Vec<u32>,
+    ) -> ServingResult<Option<std::sync::Arc<crate::pictures::Pictures>>> {
+        let Some((own, reader)) = self.prepare_images(request)? else {
+            return Ok(None);
+        };
+        let id = |spelling| {
+            encoder
+                .token_id_of(spelling)
+                .ok_or_else(|| ServingRefusal::ChatTemplateLacks {
+                    field: "image_url".to_owned(),
+                    reason: format!("the model's vocabulary has no {spelling}"),
+                })
+        };
+        let closing = reader.closing().map(id).transpose()?;
+        let rows: Vec<usize> = own.images.iter().map(|image| image.rows).collect();
+        *tokens = crate::image_input::expand_image_pads(tokens, id(reader.pad())?, closing, &rows)?;
+        Ok(Some(own))
+    }
+
     /// Every image of `request` in prompt order as the loaded tower reads it, and the reader, or neither where the
     /// request carries no image.
     ///
@@ -1786,7 +1816,7 @@ impl ServingEntry {
             crate::image_input::ImageReader,
         )>,
     > {
-        if request.turns().iter().all(|turn| turn.images.is_empty()) {
+        if !request.has_pictures() {
             return Ok(None);
         }
         let reader = self
@@ -1904,8 +1934,10 @@ impl ServingEntry {
         // the encode's wall where this request's prompt was made at an earlier preparation, or by its gatherer
         let mut kept_wall = None;
         // **whether the prompt's stable prefix is read** (a model whose snapshot store promises exact cuts on a grid
-        // finer than its prefill chunk: the end cut of a prompt's last chunk), asked of the runtime as it stands now
+        // finer than its prefill chunk: the end cut of a prompt's last chunk), asked of the runtime as it stands now;
+        // never of a prompt with images (a seat holding image rows publishes no prefix, and their pads move every count)
         let reads = request.service() == ServiceClass::Generation
+            && !request.has_pictures()
             && configuration
                 .hardware(ConfigKey::PrefillChunkTokens)
                 .ok()
@@ -1947,14 +1979,14 @@ impl ServingEntry {
                 // the kept tokens carry the pictures' pads
                 pictures = self.prepare_images(request)?.map(|own| own.0);
             }
-            // **the prompt its gatherer made**: rendered and tokenized off the loop by these very ports; the stable
-            // prefix is taken where this preparation reads it
+            // **the prompt its gatherer made**: rendered and tokenized off the loop by these very ports, or refused
+            // there as it would be here; the stable prefix is taken where this preparation reads it
             ServiceClass::Generation if gathered.is_some() => {
                 trace.entered(FlowStep::ApplyChatTemplate);
-                trace.entered(FlowStep::Tokenize);
                 tokenize_started = Instant::now();
                 if let Some(gathered) = gathered {
-                    let made = gathered.kept();
+                    let made = gathered.made().as_ref().map_err(Clone::clone)?;
+                    trace.entered(FlowStep::Tokenize);
                     tokens.clone_from(&made.tokens);
                     reasoning_open = made.reasoning_open;
                     stable_prefix_tokens = made.stable_prefix_tokens.filter(|_| reads);
@@ -1969,8 +2001,11 @@ impl ServingEntry {
                             );
                         }
                     }
+                    pictures = self.place_images(request, prompt_encoder, &mut tokens)?;
                     // kept as this preparation would have kept it: the gatherer's own where the figures agree
-                    request.keep_prompt(if stable_prefix_tokens == made.stable_prefix_tokens {
+                    let as_made =
+                        pictures.is_none() && stable_prefix_tokens == made.stable_prefix_tokens;
+                    request.keep_prompt(if as_made {
                         std::sync::Arc::clone(made)
                     } else {
                         std::sync::Arc::new(crate::request::KeptPrompt {
@@ -1986,9 +2021,6 @@ impl ServingEntry {
             }
             ServiceClass::Generation => {
                 trace.entered(FlowStep::ApplyChatTemplate);
-                // **the stable prefix, measured only where something reads it** and never for a prompt with images (a
-                // seat holding image rows publishes no prefix, and the pads' expansion below moves every count)
-                let measure = reads && request.turns().iter().all(|turn| turn.images.is_empty());
                 let model = request.model();
                 let said = &mut self.stable_prefix_unmeasured_said;
                 let made = make_prompt(
@@ -1996,7 +2028,7 @@ impl ServingEntry {
                     prompt_encoder,
                     &self.reasoning,
                     request,
-                    measure,
+                    reads,
                     &mut |note| say_stable_note(said, model, &note),
                 )?;
                 trace.entered(FlowStep::Tokenize);
@@ -2007,29 +2039,7 @@ impl ServingEntry {
                 tokenize_started = Instant::now()
                     .checked_sub(made.encoded)
                     .unwrap_or_else(Instant::now);
-                // ADR-0065 §4: the host decodes every image of the request in prompt order, and
-                // the one placeholder the template wrote for each becomes one pad per row the
-                // tower will answer. Done here, before the flow plan and the admission, so the
-                // promise and the reservation count the rows.
-                if let Some((own, reader)) = self.prepare_images(request)? {
-                    let id = |spelling| {
-                        prompt_encoder.token_id_of(spelling).ok_or_else(|| {
-                            ServingRefusal::ChatTemplateLacks {
-                                field: "image_url".to_owned(),
-                                reason: format!("the model's vocabulary has no {spelling}"),
-                            }
-                        })
-                    };
-                    let closing = reader.closing().map(id).transpose()?;
-                    let rows: Vec<usize> = own.images.iter().map(|image| image.rows).collect();
-                    tokens = crate::image_input::expand_image_pads(
-                        &tokens,
-                        id(reader.pad())?,
-                        closing,
-                        &rows,
-                    )?;
-                    pictures = Some(own);
-                }
+                pictures = self.place_images(request, prompt_encoder, &mut tokens)?;
                 request.keep_prompt(std::sync::Arc::new(crate::request::KeptPrompt {
                     preprocessing: preprocessing.clone(),
                     reasoning: self.reasoning.clone(),

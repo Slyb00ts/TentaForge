@@ -64,8 +64,8 @@
 //! dictionary's keys are text; a key written twice keeps its first place and its last value, as Python's); and
 //! the only callable things are the named functions below and the macros the template itself defined.
 //! `and` and `or` answer the operand that decided them, as Python does; `==` compares by value, never
-//! by whose bytes a text is. A subscript or an attribute of a key a map lacks is an unsupplied name (below), as
-//! Jinja's undefined: a test, a truth test or `default` may read it, nothing else. A slice reads a list by its items
+//! by whose bytes a text is. A subscript or an attribute of a key a map lacks, or of a text, a number, a flag or `none`,
+//! is Jinja's undefined (below). A slice reads a list by its items
 //! and text by its characters, as Python slices a `str`. A call
 //! whose callee is not a plain name — `a.b.c()` beyond the method set, or an expression that
 //! evaluates to something callable — does not parse.
@@ -95,6 +95,12 @@
 //! joining it, iterating it, indexing it, comparing it and taking an attribute of it are all
 //! refusals, exactly as before.
 //!
+//! **What the client's data lacks is read as Jinja reads it** ([`Value::is_undefined`]): a schema without a `type`, and an
+//! inline `if` without its `else`. It writes nothing, a text filter reads it as the empty text and it equals nothing but
+//! another. Refusing it refused a client's tool for a key every schema may leave out (Gemma 4's template, 2026-12-25).
+//! Iterating it, adding it to a text or asking it for a key is still refused by name. A text filter reads any other value
+//! as Python's `str()` writes it.
+//!
 //! A test is included because it is the one construct that cannot produce a prompt with a turn
 //! quietly missing: it yields a decision, not text, and the decision it yields is the one real
 //! Jinja yields for an undefined name — see [`Test::holds_for_unsupplied`]. Restricting it to
@@ -113,7 +119,9 @@
 //! Every loop in the tokenizer, the parser and the evaluator calls [`SandboxSession::step`]; every
 //! byte of output goes through [`SandboxSession::emit`] or, inside a macro, through
 //! [`SandboxSession::hold`] on a capture buffer; every value bound into a scope is charged to
-//! [`SandboxSession::hold`] and released when the scope pops. [`MAX_NESTING_DEPTH`] is checked
+//! [`SandboxSession::hold`] and released when the scope pops. **Whatever a step costs beyond itself is
+//! spent too**: the text it copies, the parts of a list or a map it walks ([`walk`]), the comparisons of a
+//! sort. So the steps bound the time, on a loaded host as on an idle one. [`MAX_NESTING_DEPTH`] is checked
 //! *before* recursing, so a template of ten thousand nested `for` blocks is
 //! [`TemplateRefusal::NestingTooDeep`] and not a stack overflow, and the same is true of
 //! [`MAX_EXPRESSION_DEPTH`] for parentheses and [`MAX_CALL_DEPTH`] for a macro that calls itself.
@@ -159,13 +167,26 @@ pub const MAX_MACROS: usize = 32;
 /// Gemma 4's template creates several a message (a tool response flag, the next non-tool turn's scan, one a tool
 /// call's arguments, one a model turn's thinking stripped): a chat of 512 messages, the most a conversation holds,
 /// renders under this bound and the memory budget (`SandboxBudget::for_content`), 128 rounds of a user turn, a tool
-/// call, its response and a model turn with thinking. The 250 ms wall clock binds first, since the template scans
-/// every later turn for each turn: some 350 turns with tool calls and 470 without on the AMD host's CPU.
+/// call, its response and a model turn with thinking.
 pub const MAX_NAMESPACES: usize = 4_096;
 
 /// The bytes one namespace is charged beside its entries': its slot in the store, so that a namespace with no
 /// entry still costs the memory budget something.
 pub const NAMESPACE_BYTES: u64 = 64;
+
+/// The deepest a list or a map may nest in another. Checked wherever a value is walked, which is before it is kept,
+/// so copying or dropping one cannot overflow the stack.
+pub const MAX_VALUE_DEPTH: u32 = 256;
+
+/// The entries of a map or a scope one step looks through.
+const ENTRIES_A_STEP: u64 = 16;
+
+/// The parts of a value one step walks, or copies from one list to another.
+const PARTS_A_STEP: u64 = 4;
+
+/// Why an inline `if` with no `else` that did not hold is unsupplied: Jinja's undefined, which `{{ }}` writes as nothing
+/// ([`Statement::Output`]).
+const NO_ELSE: &str = "an inline `if` with no `else` did not hold";
 
 /// The deepest a macro may call a macro. Checked before entering the body.
 pub const MAX_CALL_DEPTH: u32 = 8;
@@ -175,6 +196,9 @@ pub const MAX_CALL_ARGUMENTS: usize = 16;
 
 /// Why a subscript of a key a map lacks is unsupplied ([`Value::Unset`]).
 const MISSING_KEY: &str = "the map has no such key";
+
+/// Why a key of a text, a number, a flag or `none` is unsupplied: a schema's `additionalProperties` may be a map or `false`.
+const NO_KEYS: &str = "the value is no map, so it has no keys";
 
 /// The most integers one `range()` may answer. Gemma 4's template ranges over a conversation's turns.
 pub const MAX_RANGE: i64 = 1 << 16;
@@ -190,12 +214,15 @@ pub(crate) enum Value {
     /// along through every operation so the rendered prompt can say which of its bytes are content.
     Text(String, Provenance),
     Number(i64),
+    /// A client's number that is no integer, as JSON writes it: printed and compared, never computed with.
+    Decimal(String),
     Bool(bool),
-    List(Vec<Value>),
+    /// Shared: reading a list copies none of its items, so `messages[i].role` costs the same in a chat of any length.
+    List(Rc<Vec<Value>>),
     /// A map: each key with the byte ranges of it a client wrote (ADR-0051), and its value. A key
     /// the template or the environment named carries none; a key of request data
-    /// ([`Self::of`]) is the client's whole, so `items` and `tojson` keep it content.
-    Map(Vec<(String, Provenance, Value)>),
+    /// ([`Self::of`]) is the client's whole, so `items` and `tojson` keep it content. Shared, as a list is.
+    Map(Rc<Vec<(String, Provenance, Value)>>),
     /// Jinja's `none`, and the value of a key that exists and holds nothing.
     None,
     /// A name the environment declares and does not supply, carrying why it is not supplied.
@@ -215,10 +242,27 @@ pub(crate) enum Value {
     Clock(crate::TemplateDate),
 }
 
+/// What a value weighs, as [`walk`] measures it.
+struct ValueWeight {
+    bytes: u64,
+    parts: u64,
+    depth: u32,
+}
+
 impl Value {
+    /// A list of these items.
+    pub(crate) fn list(items: Vec<Value>) -> Self {
+        Self::List(Rc::new(items))
+    }
+
+    /// A map of these entries.
+    pub(crate) fn map(entries: Vec<(String, Provenance, Value)>) -> Self {
+        Self::Map(Rc::new(entries))
+    }
+
     /// A map whose every key the template or the environment named, none of it a client's.
     pub(crate) fn template_map(entries: Vec<(String, Value)>) -> Self {
-        Self::Map(
+        Self::map(
             entries
                 .into_iter()
                 .map(|(key, value)| (key, Provenance::none(), value))
@@ -232,10 +276,11 @@ impl Value {
         match data {
             TemplateData::Text(text) => Self::Text(text.clone(), Provenance::whole(text.len())),
             TemplateData::Integer(number) => Self::Number(*number),
+            TemplateData::Decimal(number) => Self::Decimal(number.clone()),
             TemplateData::Bool(flag) => Self::Bool(*flag),
             TemplateData::Null => Self::None,
-            TemplateData::List(items) => Self::List(items.iter().map(Self::of).collect()),
-            TemplateData::Map(entries) => Self::Map(
+            TemplateData::List(items) => Self::list(items.iter().map(Self::of).collect()),
+            TemplateData::Map(entries) => Self::map(
                 entries
                     .iter()
                     .map(|(key, value)| {
@@ -261,13 +306,15 @@ impl Value {
                     if first.len() != second.len() {
                         return false;
                     }
-                    pairs.extend(first.iter().zip(second));
+                    pairs.extend(first.iter().zip(second.iter()));
                 }
                 (Self::Map(first), Self::Map(second)) => {
                     if first.len() != second.len() {
                         return false;
                     }
-                    for ((key, _, held), (other_key, _, other_held)) in first.iter().zip(second) {
+                    for ((key, _, held), (other_key, _, other_held)) in
+                        first.iter().zip(second.iter())
+                    {
                         if key != other_key {
                             return false;
                         }
@@ -289,6 +336,7 @@ impl Value {
         match self {
             Self::Text(..) => "text",
             Self::Number(_) => "a number",
+            Self::Decimal(_) => "a decimal number",
             Self::Bool(_) => "a boolean",
             Self::List(_) => "a list",
             Self::Map(_) => "a map",
@@ -299,12 +347,40 @@ impl Value {
         }
     }
 
-    /// How many bytes this value holds, walked without recursion so a deep value cannot overflow
-    /// the stack while being measured.
+    /// **Whether this is Jinja's undefined**: a key the client's data lacks or an inline `if` without its `else`, which
+    /// writes as nothing and equals nothing but itself. A name the environment declares and does not supply is not.
+    fn is_undefined(&self) -> bool {
+        matches!(self, Self::Unset(NO_ELSE | MISSING_KEY | NO_KEYS))
+    }
+
+    /// How many bytes this value holds.
     fn byte_size(&self) -> u64 {
-        let mut total = 0_u64;
-        let mut stack = vec![self];
-        while let Some(value) = stack.pop() {
+        self.weight(u64::MAX).bytes
+    }
+
+    /// How many bytes copying this value copies: a text's, since a list and a map are shared.
+    fn text_size(&self) -> u64 {
+        match self {
+            Self::Text(text, provenance) => {
+                (text.len() as u64).saturating_add(provenance.byte_size())
+            }
+            _ => 0,
+        }
+    }
+
+    /// How many bytes this value holds, in how many parts and how deep, walked without recursion so a deep value cannot
+    /// overflow the stack while being measured, and no further than one part past `most_parts`: a shared list named
+    /// twice inside another, over and over, has more parts than any walk finishes.
+    fn weight(&self, most_parts: u64) -> ValueWeight {
+        let (mut total, mut parts, mut deepest) = (0_u64, 0_u64, 0_u32);
+        let mut stack = vec![(self, 0_u32)];
+        while let Some((value, depth)) = stack.pop() {
+            parts = parts.saturating_add(1);
+            deepest = deepest.max(depth);
+            if parts > most_parts {
+                break;
+            }
+            let inside = depth.saturating_add(1);
             match value {
                 Self::Text(text, provenance) => {
                     total = total
@@ -312,26 +388,35 @@ impl Value {
                         .saturating_add(provenance.byte_size());
                 }
                 Self::Number(_) => total = total.saturating_add(8),
+                Self::Decimal(number) => total = total.saturating_add(number.len() as u64),
                 Self::Bool(_) => total = total.saturating_add(1),
                 // A namespace's bytes are charged where the store holds them, not here, or a
                 // namespace passed around would be charged once per copy of the index.
                 Self::None | Self::Unset(_) | Self::Namespace(_) | Self::Clock(_) => {}
-                Self::List(items) => {
-                    for item in items {
-                        stack.push(item);
-                    }
-                }
+                Self::List(items) => stack.extend(items.iter().map(|item| (item, inside))),
                 Self::Map(entries) => {
-                    for (key, provenance, item) in entries {
+                    for (key, provenance, item) in entries.iter() {
                         total = total
                             .saturating_add(key.len() as u64)
                             .saturating_add(provenance.byte_size());
-                        stack.push(item);
+                        stack.push((item, inside));
                     }
                 }
             }
         }
-        total
+        ValueWeight {
+            bytes: total,
+            parts,
+            depth: deepest,
+        }
+    }
+
+    /// Whether this is a value without parts, whose keys Jinja reads as undefined.
+    const fn is_scalar(&self) -> bool {
+        matches!(
+            self,
+            Self::Text(..) | Self::Number(_) | Self::Decimal(_) | Self::Bool(_) | Self::None
+        )
     }
 
     /// Whether this value counts as true in a bare condition.
@@ -343,6 +428,7 @@ impl Value {
         match self {
             Self::Text(text, _) => !text.is_empty(),
             Self::Number(number) => *number != 0,
+            Self::Decimal(_) => true,
             Self::Bool(flag) => *flag,
             Self::List(items) => !items.is_empty(),
             Self::Map(entries) => !entries.is_empty(),
@@ -355,7 +441,7 @@ impl Value {
     ///
     /// A list, a map, a namespace and `none` have no rendering: printing a structure produces a
     /// shape nobody chose, and the template meant to index into it. An unsupplied optional name has
-    /// none either, and says which capability is missing instead.
+    /// none either, and says which capability is missing instead; a key the client's data lacks writes nothing.
     fn render(&self, path: &str) -> TemplateResult<String> {
         Ok(self.render_text(path)?.0)
     }
@@ -366,10 +452,9 @@ impl Value {
         match self {
             Self::Text(text, provenance) => Ok((text.clone(), provenance.clone())),
             Self::Number(number) => Ok((number.to_string(), Provenance::none())),
-            Self::Bool(flag) => Ok((
-                if *flag { "true" } else { "false" }.to_owned(),
-                Provenance::none(),
-            )),
+            Self::Decimal(number) => Ok((number.clone(), Provenance::none())),
+            Self::Bool(flag) => Ok((python_flag(*flag).to_owned(), Provenance::none())),
+            Self::Unset(_) if self.is_undefined() => Ok((String::new(), Provenance::none())),
             Self::Unset(reason) => Err(TemplateRefusal::OptionalNotSupplied {
                 path: path.to_owned(),
                 reason,
@@ -400,6 +485,60 @@ impl Value {
         }
     }
 
+    /// **This value as a text filter reads it**, Python's `str()`: [`Self::render_text`], and a list, a map and `none` as
+    /// Python writes them (`['string', 'null'] | upper`, a schema's list of types).
+    fn as_text(&self, path: &str) -> TemplateResult<(String, Provenance)> {
+        if !matches!(self, Self::List(_) | Self::Map(_) | Self::None) {
+            return self.render_text(path);
+        }
+        let mut text = String::new();
+        self.write_python(&mut text, path)?;
+        // the quotes move the bytes, as an escape does in [`Self::to_json`]
+        let provenance = if held_has_content(self) {
+            Provenance::whole(text.len())
+        } else {
+            Provenance::none()
+        };
+        Ok((text, provenance))
+    }
+
+    /// Python's `repr()` of this value.
+    fn write_python(&self, out: &mut String, path: &str) -> TemplateResult<()> {
+        match self {
+            Self::Text(text, _) => write_python_string(out, text),
+            Self::None => out.push_str("None"),
+            Self::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_python(out, path)?;
+                }
+                out.push(']');
+            }
+            Self::Map(entries) => {
+                out.push('{');
+                for (index, (key, _, item)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    write_python_string(out, key);
+                    out.push_str(": ");
+                    item.write_python(out, path)?;
+                }
+                out.push('}');
+            }
+            Self::Number(_)
+            | Self::Decimal(_)
+            | Self::Bool(_)
+            | Self::Unset(_)
+            | Self::Namespace(_)
+            | Self::Clock(_) => out.push_str(&self.render_text(path)?.0),
+        }
+        Ok(())
+    }
+
     /// This value written as JSON, for the `tojson` filter.
     fn to_json(&self, path: &str) -> TemplateResult<String> {
         let mut json = String::new();
@@ -411,6 +550,7 @@ impl Value {
         match self {
             Self::Text(text, _) => write_json_string(out, text),
             Self::Number(number) => out.push_str(&number.to_string()),
+            Self::Decimal(number) => out.push_str(number),
             Self::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
             Self::None => out.push_str("null"),
             Self::List(items) => {
@@ -1000,6 +1140,7 @@ pub(crate) fn evaluate(
     scope: &[(String, Value)],
     session: &mut SandboxSession,
 ) -> TemplateResult<Vec<Range<usize>>> {
+    session.read(source.len() as u64)?;
     let tokens = tokenize(source, session)?;
     let mut cursor = 0_usize;
     let statements = parse_block(&tokens, &mut cursor, 0, None, session)?;
@@ -1011,11 +1152,14 @@ pub(crate) fn evaluate(
         });
     }
     for (_, value) in scope {
-        session.hold(value.byte_size())?;
+        keep(session, value)?;
     }
     let mut machine = Machine {
         session,
-        scopes: vec![scope.to_vec()],
+        scopes: vec![LexicalScope {
+            names: scope.to_vec(),
+            ..LexicalScope::default()
+        }],
         macros: Vec::new(),
         namespaces: Vec::new(),
         capture: Vec::new(),
@@ -1024,6 +1168,63 @@ pub(crate) fn evaluate(
     };
     machine.execute(&statements, 0)?;
     Ok(machine.content.ranges().to_vec())
+}
+
+/// Spends the steps of reading `value` whole, its parts and every text in it.
+fn walk(session: &mut SandboxSession, value: &Value) -> TemplateResult<()> {
+    let weight = weighed(session, value)?;
+    session.read(weight.bytes)?;
+    Ok(())
+}
+
+/// Charges a value the evaluation binds: the memory it holds, and the look at its parts. Answers its bytes, for the
+/// release.
+fn keep(session: &mut SandboxSession, value: &Value) -> TemplateResult<u64> {
+    let weight = weighed(session, value)?;
+    session.hold(weight.bytes)?;
+    Ok(weight.bytes)
+}
+
+/// Charges a value the evaluation built and hands on: it has to fit the memory budget, and whatever binds it charges it.
+fn made(session: &mut SandboxSession, value: Value) -> TemplateResult<Value> {
+    let bytes = keep(session, &value)?;
+    session.release(bytes);
+    Ok(value)
+}
+
+/// What a value weighs, its parts spent, one nested past [`MAX_VALUE_DEPTH`] refused.
+fn weighed(session: &mut SandboxSession, value: &Value) -> TemplateResult<ValueWeight> {
+    let weight = value.weight(session.steps_left().saturating_mul(PARTS_A_STEP));
+    session.spend(weight.parts / PARTS_A_STEP)?;
+    if weight.depth > MAX_VALUE_DEPTH {
+        return Err(TemplateRefusal::NestingTooDeep {
+            depth: weight.depth,
+            allowed: MAX_VALUE_DEPTH,
+        });
+    }
+    Ok(weight)
+}
+
+/// Spends the steps of ordering a list: a walk of it for each round of comparisons.
+fn order(session: &mut SandboxSession, list: &Value) -> TemplateResult<()> {
+    let weight = weighed(session, list)?;
+    let rounds = u64::from(weight.parts.checked_ilog2().unwrap_or(0)).saturating_add(1);
+    session.spend(weight.parts.saturating_mul(rounds) / PARTS_A_STEP)?;
+    session.read(weight.bytes.saturating_mul(rounds))?;
+    Ok(())
+}
+
+/// The value `entries` holds under `name`, the look spent.
+fn entry<'e>(
+    session: &mut SandboxSession,
+    entries: &'e [(String, Provenance, Value)],
+    name: &str,
+) -> TemplateResult<Option<&'e Value>> {
+    session.spend(entries.len() as u64 / ENTRIES_A_STEP)?;
+    Ok(entries
+        .iter()
+        .find(|(held, _, _)| held == name)
+        .map(|(_, _, value)| value))
 }
 
 // ---- tokenizing ----------------------------------------------------------------------------------
@@ -1043,12 +1244,14 @@ fn tokenize(source: &str, session: &mut SandboxSession) -> TemplateResult<Vec<To
             at,
             reason: "stops in the middle of a character",
         })?;
-        let found = OPENERS
-            .iter()
-            .filter_map(|(open, close, kind)| {
-                rest.find(open).map(|offset| (offset, *open, *close, *kind))
-            })
-            .min_by_key(|(offset, _, _, _)| *offset);
+        // the first opener of any kind, so that a source without a comment is not read to its end at every tag
+        let found = rest.match_indices('{').find_map(|(offset, _)| {
+            let tag = rest.get(offset..)?;
+            OPENERS
+                .iter()
+                .find(|(open, _, _)| tag.starts_with(open))
+                .map(|(open, close, kind)| (offset, *open, *close, *kind))
+        });
         let Some((offset, open, close, kind)) = found else {
             if !rest.is_empty() {
                 tokens.push(Token {
@@ -1109,6 +1312,7 @@ fn tokenize(source: &str, session: &mut SandboxSession) -> TemplateResult<Vec<To
                 .get(..tag_at)
                 .and_then(|before| before.rfind('\n'))
                 .map_or(0, |newline| newline.saturating_add(1));
+            session.read(tag_at.saturating_sub(line_start) as u64)?;
             let indent = source.get(line_start..tag_at).unwrap_or_default();
             if !indent.is_empty() && indent.chars().all(|c| c == ' ' || c == '\t') {
                 strip_previous_indent(&mut tokens, indent.len());
@@ -2465,6 +2669,66 @@ fn expect_keyword(
 
 // ---- evaluating -----------------------------------------------------------------------------------
 
+/// One lexical scope.
+#[derive(Default)]
+struct LexicalScope {
+    /// The names bound in it, the latest binding last.
+    names: Vec<(String, Value)>,
+    /// The bytes charged for them, released when the scope ends.
+    held: u64,
+    /// The loop turn it is the scope of.
+    turn: Option<LoopTurn>,
+}
+
+/// A loop's turn: what `loop` answers in its body.
+struct LoopTurn {
+    index: usize,
+    items: Rc<Vec<Value>>,
+}
+
+impl LoopTurn {
+    /// `loop`, built where a template asks for it.
+    fn value(&self) -> Value {
+        let (index, length) = (self.index, self.items.len());
+        let previtem = index
+            .checked_sub(1)
+            .and_then(|before| self.items.get(before))
+            .cloned()
+            .unwrap_or(Value::Unset("the first iteration has no previous item"));
+        let nextitem = self
+            .items
+            .get(index.saturating_add(1))
+            .cloned()
+            .unwrap_or(Value::Unset("the last iteration has no next item"));
+        Value::template_map(vec![
+            ("index0".to_owned(), Value::Number(index as i64)),
+            (
+                "index".to_owned(),
+                Value::Number((index as i64).saturating_add(1)),
+            ),
+            ("first".to_owned(), Value::Bool(index == 0)),
+            (
+                "last".to_owned(),
+                Value::Bool(index.saturating_add(1) == length),
+            ),
+            ("length".to_owned(), Value::Number(length as i64)),
+            ("previtem".to_owned(), previtem),
+            ("nextitem".to_owned(), nextitem),
+        ])
+    }
+
+    /// The bytes of the two items beside this turn's that [`Self::value`] copies.
+    fn beside(&self) -> u64 {
+        let text = |item: Option<&Value>| item.map_or(0, Value::text_size);
+        text(
+            self.index
+                .checked_sub(1)
+                .and_then(|before| self.items.get(before)),
+        )
+        .saturating_add(text(self.items.get(self.index.saturating_add(1))))
+    }
+}
+
 /// The evaluation's mutable state.
 ///
 /// One struct rather than eight arguments, because the namespace store, the macro table and the
@@ -2473,7 +2737,7 @@ fn expect_keyword(
 struct Machine<'a> {
     session: &'a mut SandboxSession,
     /// Lexical scopes, innermost last. Frame 0 is the template's module scope.
-    scopes: Vec<Vec<(String, Value)>>,
+    scopes: Vec<LexicalScope>,
     macros: Vec<MacroDefinition>,
     /// The store [`Value::Namespace`] indexes into.
     namespaces: Vec<Vec<(String, Value)>>,
@@ -2534,14 +2798,10 @@ impl Machine<'_> {
                     let outcome = self.execute(body, depth.saturating_add(1));
                     let (captured, provenance) = self.capture.pop().unwrap_or_default();
                     outcome?;
-                    let frame = self
-                        .scopes
-                        .last_mut()
-                        .ok_or(TemplateRefusal::MalformedSource {
-                            at: 0,
-                            reason: "binds a name with no scope to bind it in",
-                        })?;
-                    frame.push((name.clone(), Value::Text(captured, provenance)));
+                    // the capture's bytes stay charged, now to the scope
+                    let captured = Value::Text(captured, provenance);
+                    let bytes = captured.text_size();
+                    self.bind(name, captured, bytes)?;
                 }
                 Statement::Macro(definition) => {
                     if self.macros.len() >= MAX_MACROS {
@@ -2588,21 +2848,32 @@ impl Machine<'_> {
         Ok(())
     }
 
+    /// Binds a name in the innermost scope, `bytes` already charged for it.
+    fn bind(&mut self, name: &str, value: Value, bytes: u64) -> TemplateResult<()> {
+        let scope = self
+            .scopes
+            .last_mut()
+            .ok_or(TemplateRefusal::MalformedSource {
+                at: 0,
+                reason: "binds a name with no scope to bind it in",
+            })?;
+        scope.names.push((name.to_owned(), value));
+        scope.held = scope.held.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Ends the innermost scope and gives back what its names held.
+    fn end_scope(&mut self) {
+        if let Some(scope) = self.scopes.pop() {
+            self.session.release(scope.held);
+        }
+    }
+
     fn execute_set(&mut self, target: &SetTarget, value: &Expression) -> TemplateResult<()> {
         let evaluated = self.eval(&value.root, &value.spelling)?;
-        self.session.hold(evaluated.byte_size())?;
+        let bytes = keep(self.session, &evaluated)?;
         match target {
-            SetTarget::Name(name) => {
-                let frame = self
-                    .scopes
-                    .last_mut()
-                    .ok_or(TemplateRefusal::MalformedSource {
-                        at: 0,
-                        reason: "binds a name with no scope to bind it in",
-                    })?;
-                frame.push((name.clone(), evaluated));
-                Ok(())
-            }
+            SetTarget::Name(name) => self.bind(name, evaluated, bytes),
             SetTarget::Attribute { object, attribute } => {
                 let holder = self.lookup(object, &value.spelling)?;
                 let Value::Namespace(index) = holder else {
@@ -2652,19 +2923,16 @@ impl Machine<'_> {
         // Each key is text carrying the key's own provenance: a key of request data stays the client's, as `items`
         // and `tojson` keep it. Unpacking two names over a map's keys is still refused below (a key is no pair).
         let value = match value {
-            Value::Map(entries) => {
-                let keys = Value::List(
-                    entries
-                        .into_iter()
-                        .map(|(key, provenance, _)| Value::Text(key, provenance))
-                        .collect(),
-                );
-                // the list of keys is a value this loop made: charged to the sandbox as `items` charges its list
-                self.session.hold(keys.byte_size())?;
-                keys
-            }
+            Value::Map(entries) => Value::list(
+                entries
+                    .iter()
+                    .map(|(key, provenance, _)| Value::Text(key.clone(), provenance.clone()))
+                    .collect(),
+            ),
             other => other,
         };
+        // the list stays alive as long as the loop does, and every turn's items are its own
+        let listed = keep(self.session, &value)?;
         let Value::List(items) = value else {
             return Err(TemplateRefusal::TypeMismatch {
                 path: iterable.spelling.clone(),
@@ -2674,51 +2942,27 @@ impl Machine<'_> {
         };
         let items = if let (Some(cond), [name]) = (predicate, names) {
             let mut kept = Vec::new();
-            for item in items {
+            for item in items.iter() {
                 self.session.step()?;
-                let size = item.byte_size();
-                self.session.hold(size)?;
-                self.scopes.push(vec![(name.clone(), item.clone())]);
+                self.session.copy(item.text_size())?;
+                self.scopes.push(LexicalScope {
+                    names: vec![(name.clone(), item.clone())],
+                    ..LexicalScope::default()
+                });
                 let result = self.eval(&cond.root, &cond.spelling);
-                self.scopes.pop();
-                self.session.release(size);
+                self.end_scope();
                 if result?.is_truthy() {
-                    kept.push(item);
+                    kept.push(item.clone());
                 }
             }
-            kept
+            Rc::new(kept)
         } else {
             items
         };
-        let length = items.len();
         for (index, item) in items.iter().enumerate() {
             self.session.step()?;
-            let previtem = match index.checked_sub(1).and_then(|before| items.get(before)) {
-                Some(before) => before.clone(),
-                None => Value::Unset("the first iteration has no previous item"),
-            };
-            let nextitem = match items.get(index.saturating_add(1)) {
-                Some(after) => after.clone(),
-                None => Value::Unset("the last iteration has no next item"),
-            };
-            let loop_value = Value::template_map(vec![
-                ("index0".to_owned(), Value::Number(index as i64)),
-                (
-                    "index".to_owned(),
-                    Value::Number((index as i64).saturating_add(1)),
-                ),
-                ("first".to_owned(), Value::Bool(index == 0)),
-                (
-                    "last".to_owned(),
-                    Value::Bool(index.saturating_add(1) == length),
-                ),
-                ("length".to_owned(), Value::Number(length as i64)),
-                ("previtem".to_owned(), previtem),
-                ("nextitem".to_owned(), nextitem),
-            ]);
-            let mut frame = vec![("loop".to_owned(), loop_value)];
-            match names {
-                [single] => frame.push((single.clone(), item.clone())),
+            let bound = match names {
+                [single] => vec![(single.clone(), item.clone())],
                 [first, second] => {
                     let Value::List(pair) = item else {
                         return Err(TemplateRefusal::TypeMismatch {
@@ -2734,8 +2978,7 @@ impl Machine<'_> {
                             found: "a list of another length",
                         });
                     };
-                    frame.push((first.clone(), key.clone()));
-                    frame.push((second.clone(), held.clone()));
+                    vec![(first.clone(), key.clone()), (second.clone(), held.clone())]
                 }
                 _ => {
                     return Err(TemplateRefusal::MalformedSource {
@@ -2743,26 +2986,40 @@ impl Machine<'_> {
                         reason: "unpacks a number of names this subset does not bind",
                     });
                 }
-            }
-            let charged: u64 = frame
+            };
+            // the texts of a turn are copies; a list or a map in it is the loop's own, charged above
+            let held = bound
                 .iter()
-                .map(|(_, value)| value.byte_size())
-                .fold(0_u64, |total, size| total.saturating_add(size));
-            self.session.hold(charged)?;
-            self.scopes.push(frame);
+                .map(|(_, value)| value.text_size())
+                .fold(0_u64, u64::saturating_add);
+            self.session.hold(held)?;
+            self.scopes.push(LexicalScope {
+                names: bound,
+                held,
+                turn: Some(LoopTurn {
+                    index,
+                    items: Rc::clone(&items),
+                }),
+            });
             let outcome = self.execute(body, depth.saturating_add(1));
-            self.scopes.pop();
-            self.session.release(charged);
+            self.end_scope();
             outcome?;
         }
+        self.session.release(listed);
         Ok(())
     }
 
     /// The value one name holds, searching the innermost scope outwards.
     fn lookup(&mut self, name: &str, spelling: &str) -> TemplateResult<Value> {
-        for frame in self.scopes.iter().rev() {
-            if let Some((_, value)) = frame.iter().rev().find(|(held, _)| held == name) {
+        for scope in self.scopes.iter().rev() {
+            self.session
+                .spend(scope.names.len() as u64 / ENTRIES_A_STEP)?;
+            if let Some((_, value)) = scope.names.iter().rev().find(|(held, _)| held == name) {
                 return Ok(value.clone());
+            }
+            if let (Some(turn), "loop") = (&scope.turn, name) {
+                self.session.copy(turn.beside())?;
+                return Ok(turn.value());
             }
         }
         // **The rule that did not move.** A name the environment does not hold is a refusal, and
@@ -2773,8 +3030,16 @@ impl Machine<'_> {
         })
     }
 
+    /// One node's value, its step spent and the text it answers, which is a copy. A list and a map are shared, and
+    /// spent where they are built or walked.
     fn eval(&mut self, node: &Node, spelling: &str) -> TemplateResult<Value> {
         self.session.step()?;
+        let value = self.eval_node(node, spelling)?;
+        self.session.copy(value.text_size())?;
+        Ok(value)
+    }
+
+    fn eval_node(&mut self, node: &Node, spelling: &str) -> TemplateResult<Value> {
         match node {
             Node::Text(text) => Ok(Value::Text(text.clone(), Provenance::none())),
             Node::Number(number) => Ok(Value::Number(*number)),
@@ -2786,7 +3051,7 @@ impl Machine<'_> {
                 for item in items {
                     values.push(self.eval(item, spelling)?);
                 }
-                Ok(Value::List(values))
+                Ok(Value::list(values))
             }
             Node::Map(written) => {
                 let mut entries: Vec<(String, Provenance, Value)> =
@@ -2806,7 +3071,7 @@ impl Machine<'_> {
                         None => entries.push((key, provenance, value)),
                     }
                 }
-                Ok(Value::Map(entries))
+                Ok(Value::map(entries))
             }
             Node::Attribute { base, name } => {
                 let value = self.eval(base, spelling)?;
@@ -2815,7 +3080,12 @@ impl Machine<'_> {
             Node::Index { base, key } => {
                 let value = self.eval(base, spelling)?;
                 let key = self.eval(key, spelling)?;
-                index_value(value.used(spelling)?, key.used(spelling)?, spelling)
+                index_value(
+                    self.session,
+                    value.used(spelling)?,
+                    key.used(spelling)?,
+                    spelling,
+                )
             }
             Node::Slice {
                 base,
@@ -2827,9 +3097,15 @@ impl Machine<'_> {
                 let start = self.eval_optional_index(start.as_deref(), spelling)?;
                 let stop = self.eval_optional_index(stop.as_deref(), spelling)?;
                 let step = self.eval_optional_index(step.as_deref(), spelling)?;
-                let sliced = slice_value(value.used(spelling)?, start, stop, step, spelling)?;
-                self.session.hold(sliced.byte_size())?;
-                Ok(sliced)
+                let sliced = slice_value(
+                    self.session,
+                    value.used(spelling)?,
+                    start,
+                    stop,
+                    step,
+                    spelling,
+                )?;
+                made(self.session, sliced)
             }
             Node::Filtered {
                 base,
@@ -2861,10 +3137,16 @@ impl Machine<'_> {
                 for argument in arguments {
                     evaluated.push(self.eval(argument, spelling)?);
                 }
-                let answer = apply_method(*method, value.used(spelling)?, &evaluated, spelling)?;
-                // the pairs `items()` builds are a value this call made: charged as the `items` filter charges them
-                if *method == Method::Items {
-                    self.session.hold(answer.byte_size())?;
+                let answer = apply_method(
+                    self.session,
+                    *method,
+                    value.used(spelling)?,
+                    &evaluated,
+                    spelling,
+                )?;
+                // the pairs `items()` builds and the pieces `split` cuts are values this call made
+                if matches!(method, Method::Items | Method::Split) {
+                    return made(self.session, answer);
                 }
                 Ok(answer)
             }
@@ -2927,13 +3209,9 @@ impl Machine<'_> {
                 }
                 match otherwise {
                     Some(branch) => self.eval(branch, spelling),
-                    // Jinja gives an inline `if` with no `else` an undefined value. There is no such
-                    // value here, and inventing one would be the hole this subset refuses to open.
-                    None => Err(TemplateRefusal::MalformedSource {
-                        at: 0,
-                        reason: "writes an inline `if` with no `else`, which has no value in this \
-                                 subset",
-                    }),
+                    // Jinja's undefined: `{{ }}` writes nothing for it, a test, a truth test and `default` may ask about
+                    // it, and any other use is refused by name (Gemma 4's template writes a comma this way)
+                    None => Ok(Value::Unset(NO_ELSE)),
                 }
             }
             Node::Binary { op, left, right } => self.eval_binary(*op, left, right, spelling),
@@ -2980,8 +3258,20 @@ impl Machine<'_> {
         }
         let left = self.eval(left, spelling)?;
         let right = self.eval(right, spelling)?;
-        let left = left.used(spelling)?;
-        let right = right.used(spelling)?;
+        if matches!(op, BinaryOp::Equals | BinaryOp::NotEquals)
+            && (left.is_undefined() || right.is_undefined())
+        {
+            let same = left.is_undefined() && right.is_undefined();
+            return Ok(Value::Bool(same == (op == BinaryOp::Equals)));
+        }
+        // `~` writes both sides as text, and an undefined one writes nothing
+        if op != BinaryOp::Join || !left.is_undefined() {
+            left.used(spelling)?;
+        }
+        if op != BinaryOp::Join || !right.is_undefined() {
+            right.used(spelling)?;
+        }
+        let (left, right) = (&left, &right);
         match op {
             BinaryOp::And | BinaryOp::Or => unreachable_binary(spelling),
             BinaryOp::Add => match (left, right) {
@@ -3004,12 +3294,11 @@ impl Machine<'_> {
                 (Value::List(first), Value::List(second)) => {
                     // the first list's items, then the second's, as Python joins two lists
                     // held while it is built and released, as the text join is: a `set` charges what it binds
-                    let bytes = first
-                        .iter()
-                        .chain(second)
-                        .fold(0_u64, |sum, item| sum.saturating_add(item.byte_size()));
-                    self.session.hold(bytes)?;
-                    let joined = Value::List(first.iter().chain(second).cloned().collect());
+                    let bytes =
+                        keep(self.session, left)?.saturating_add(keep(self.session, right)?);
+                    let items = (first.len() as u64).saturating_add(second.len() as u64);
+                    self.session.spend(items / PARTS_A_STEP)?;
+                    let joined = Value::list(first.iter().chain(second.iter()).cloned().collect());
                     self.session.release(bytes);
                     Ok(joined)
                 }
@@ -3051,8 +3340,16 @@ impl Machine<'_> {
                 self.session.release(bytes);
                 Ok(Value::Text(joined, provenance))
             }
-            BinaryOp::Equals => Ok(Value::Bool(left.same(right))),
-            BinaryOp::NotEquals => Ok(Value::Bool(!left.same(right))),
+            BinaryOp::Equals | BinaryOp::NotEquals => {
+                // two texts were spent where they were answered; two lists or two maps are walked here
+                if matches!(
+                    (left, right),
+                    (Value::List(_), Value::List(_)) | (Value::Map(_), Value::Map(_))
+                ) {
+                    walk(self.session, left)?;
+                }
+                Ok(Value::Bool(left.same(right) == (op == BinaryOp::Equals)))
+            }
             BinaryOp::Less
             | BinaryOp::Greater
             | BinaryOp::LessOrEqual
@@ -3079,8 +3376,8 @@ impl Machine<'_> {
                     _ => ordering.is_ge(),
                 }))
             }
-            BinaryOp::In => Ok(Value::Bool(contains(right, left, spelling)?)),
-            BinaryOp::NotIn => Ok(Value::Bool(!contains(right, left, spelling)?)),
+            BinaryOp::In => Ok(Value::Bool(contains(self.session, right, left, spelling)?)),
+            BinaryOp::NotIn => Ok(Value::Bool(!contains(self.session, right, left, spelling)?)),
         }
     }
 
@@ -3088,12 +3385,10 @@ impl Machine<'_> {
         self.session.step()?;
         match value.used(spelling)? {
             // **a key a map lacks is unsupplied**, as its subscript is (`index_value`) and as Jinja's `a.b` answers:
-            // Muse Glimmer's template asks `tool.type is defined` of every tool; any use but a test, a truth test or
-            // `default` still refuses by name
-            Value::Map(entries) => Ok(entries
-                .iter()
-                .find(|(key, _, _)| key == name)
-                .map_or(Value::Unset(MISSING_KEY), |(_, _, held)| held.clone())),
+            // Muse Glimmer's template asks `tool.type is defined` of every tool
+            Value::Map(entries) => Ok(entry(self.session, entries, name)?
+                .cloned()
+                .unwrap_or(Value::Unset(MISSING_KEY))),
             Value::Namespace(index) => {
                 let entries =
                     self.namespaces
@@ -3110,6 +3405,7 @@ impl Machine<'_> {
                         path: format!("{spelling} — the namespace attribute `{name}`"),
                     })
             }
+            scalar if scalar.is_scalar() => Ok(Value::Unset(NO_KEYS)),
             other => Err(TemplateRefusal::TypeMismatch {
                 path: spelling.to_owned(),
                 expected: "a map or a namespace, which a dotted path needs",
@@ -3145,11 +3441,20 @@ impl Machine<'_> {
                 held => held,
             });
         }
-        let value = value.used(spelling)?.clone();
+        // a text filter reads what the client's data lacks as the empty text, as Jinja's undefined writes itself
+        let reads_text = matches!(
+            filter,
+            Filter::String | Filter::Trim | Filter::Upper | Filter::Lower
+        );
+        if !(reads_text && value.is_undefined()) {
+            value.used(spelling)?;
+        }
+        self.session.read(value.text_size())?;
         match (filter, value) {
             (Filter::Safe, held) => Ok(held),
             (Filter::List, Value::List(items)) => Ok(Value::List(items)),
             (Filter::Sort, Value::List(items)) => {
+                order(self.session, &Value::List(Rc::clone(&items)))?;
                 let attribute = match keyword(keywords, "attribute", spelling)? {
                     None => None,
                     Some(Value::Text(name, _)) => Some(name.as_str()),
@@ -3163,7 +3468,7 @@ impl Machine<'_> {
                 };
                 let case_sensitive = case_sensitive(keywords, spelling)?;
                 let mut keyed = Vec::with_capacity(items.len());
-                for item in items {
+                for item in Rc::unwrap_or_clone(items) {
                     let key = match (attribute, &item) {
                         (None, held) => held,
                         (Some(name), Value::Map(entries)) => entries
@@ -3212,22 +3517,18 @@ impl Machine<'_> {
                 }
                 // stable, as Python's sort
                 keyed.sort_by(|(first, _), (second, _)| first.cmp(second));
-                let sorted = Value::List(keyed.into_iter().map(|(_, item)| item).collect());
-                self.session.hold(sorted.byte_size())?;
-                Ok(sorted)
+                let sorted = Value::list(keyed.into_iter().map(|(_, item)| item).collect());
+                made(self.session, sorted)
             }
-            (Filter::DictSort, Value::Map(mut entries)) => {
-                entries.sort_by_cached_key(|(key, _, _)| key.to_lowercase());
-                let pairs = Value::List(
-                    entries
-                        .into_iter()
-                        .map(|(key, provenance, held)| {
-                            Value::List(vec![Value::Text(key, provenance), held])
-                        })
-                        .collect(),
-                );
-                self.session.hold(pairs.byte_size())?;
-                Ok(pairs)
+            (Filter::DictSort, held @ Value::Map(_)) => {
+                order(self.session, &held)?;
+                let mut keyed: Vec<(String, Value)> = pairs_of(held)
+                    .into_iter()
+                    .map(|pair| (first_text(&pair).to_lowercase(), pair))
+                    .collect();
+                keyed.sort_by(|(first, _), (second, _)| first.cmp(second));
+                let pairs = Value::list(keyed.into_iter().map(|(_, pair)| pair).collect());
+                made(self.session, pairs)
             }
             (Filter::Map, Value::List(items)) => {
                 if let Some(key) = keyword(keywords, "attribute", spelling)? {
@@ -3243,10 +3544,10 @@ impl Machine<'_> {
                             name: "map(attribute=…)".into(),
                         });
                     }
-                    // Move the existing field and its provenance. Avoid
+                    // The existing field and its provenance. Avoid
                     // dereferencing namespace aliases or amplifying a value.
                     let mut mapped = Vec::with_capacity(items.len());
-                    for item in items {
+                    for item in items.iter() {
                         self.session.step()?;
                         let Value::Map(fields) = item else {
                             return Err(TemplateRefusal::TypeMismatch {
@@ -3255,14 +3556,13 @@ impl Machine<'_> {
                                 found: item.kind(),
                             });
                         };
-                        mapped.push(
-                            fields
-                                .into_iter()
-                                .find(|(k, _, _)| k == name)
-                                .map_or(Value::Unset(MISSING_KEY), |(_, _, field)| field),
-                        );
+                        let field = entry(self.session, fields, name)?
+                            .cloned()
+                            .unwrap_or(Value::Unset(MISSING_KEY));
+                        self.session.copy(field.text_size())?;
+                        mapped.push(field);
                     }
-                    return Ok(Value::List(mapped));
+                    return Ok(Value::list(mapped));
                 }
                 let named = match arguments.first() {
                     Some(Value::Text(name, _)) => Filter::parse(name)?,
@@ -3282,16 +3582,17 @@ impl Machine<'_> {
                     });
                 }
                 let mut mapped = Vec::with_capacity(items.len());
-                for item in items {
-                    mapped.push(self.apply_filter(named, item, &[], &[], spelling)?);
+                for item in items.iter() {
+                    mapped.push(self.apply_filter(named, item.clone(), &[], &[], spelling)?);
                 }
-                Ok(Value::List(mapped))
+                Ok(Value::list(mapped))
             }
             (Filter::Unique, Value::List(items)) => {
+                order(self.session, &Value::List(Rc::clone(&items)))?;
                 let case_sensitive = case_sensitive(keywords, spelling)?;
                 let mut seen = std::collections::BTreeSet::new();
                 let mut kept = Vec::new();
-                for item in items {
+                for item in Rc::unwrap_or_clone(items) {
                     self.session.step()?;
                     let key = match &item {
                         Value::None => UniqueKey::None,
@@ -3311,9 +3612,7 @@ impl Machine<'_> {
                         kept.push(item);
                     }
                 }
-                let unique = Value::List(kept);
-                self.session.hold(unique.byte_size())?;
-                Ok(unique)
+                made(self.session, Value::list(kept))
             }
             (Filter::Join, Value::List(items)) => {
                 let (separator, separator_from) = match arguments.first() {
@@ -3322,18 +3621,19 @@ impl Machine<'_> {
                 };
                 let mut joined = String::new();
                 let mut provenance = Provenance::none();
+                // held while it is built and released, as `~` is: a `set` charges what it binds
                 for (index, item) in items.iter().enumerate() {
                     self.session.step()?;
                     if index > 0 {
+                        self.session.hold(separator.len() as u64)?;
                         provenance.append(&separator_from, joined.len());
                         joined.push_str(&separator);
                     }
                     let (text, from) = item.used(spelling)?.render_text(spelling)?;
+                    self.session.hold(text.len() as u64)?;
                     provenance.append(&from, joined.len());
                     joined.push_str(&text);
                 }
-                // held while it is built and released, as `~` is: a `set` charges what it binds
-                self.session.hold(joined.len() as u64)?;
                 self.session.release(joined.len() as u64);
                 Ok(Value::Text(joined, provenance))
             }
@@ -3365,6 +3665,9 @@ impl Machine<'_> {
                     self.session.step()?;
                     occurrences.push(at);
                 }
+                // each occurrence reads the text's client ranges
+                self.session
+                    .read((occurrences.len() as u64).saturating_mul(provenance.byte_size()))?;
                 let length = (text.len() as u64).saturating_add(
                     (occurrences.len() as u64)
                         .saturating_mul(new.len() as u64)
@@ -3412,14 +3715,17 @@ impl Machine<'_> {
                 found: other.kind(),
             }),
             (Filter::String, held) => {
-                let (text, provenance) = held.render_text(spelling)?;
-                Ok(Value::Text(text, provenance))
+                walk(self.session, &held)?;
+                let (text, provenance) = held.as_text(spelling)?;
+                made(self.session, Value::Text(text, provenance))
             }
             // Escaping moves bytes, so the encoding is a client's as a whole if any text inside the
             // value was: conservative, and the safe direction (see `crate::provenance`).
             (Filter::ToJson, held) => {
+                walk(self.session, &held)?;
                 let json = held.to_json(spelling)?;
                 self.session.hold(json.len() as u64)?;
+                self.session.release(json.len() as u64);
                 let provenance = if held_has_content(&held) {
                     Provenance::whole(json.len())
                 } else {
@@ -3427,16 +3733,8 @@ impl Machine<'_> {
                 };
                 Ok(Value::Text(json, provenance))
             }
-            (Filter::Items, Value::Map(entries)) => {
-                let pairs: Vec<Value> = entries
-                    .into_iter()
-                    .map(|(key, provenance, held)| {
-                        Value::List(vec![Value::Text(key, provenance), held])
-                    })
-                    .collect();
-                let list = Value::List(pairs);
-                self.session.hold(list.byte_size())?;
-                Ok(list)
+            (Filter::Items, held @ Value::Map(_)) => {
+                made(self.session, Value::list(pairs_of(held)))
             }
             // Rust's white space, which is Python's `str.isspace` less U+001C..U+001F; the
             // `.strip()` method below removes those four as well. Left as it was deliberately:
@@ -3465,12 +3763,10 @@ impl Machine<'_> {
             }
             (Filter::Length, Value::List(items)) => Ok(Value::Number(items.len() as i64)),
             (Filter::Length, Value::Map(entries)) => Ok(Value::Number(entries.len() as i64)),
-            (Filter::Trim | Filter::Upper | Filter::Lower, other) => {
-                Err(TemplateRefusal::TypeMismatch {
-                    path: spelling.to_owned(),
-                    expected: "text, which this filter needs",
-                    found: other.kind(),
-                })
+            // a client's own value may be another kind than the text the template expects: a schema's `type` is a list
+            (Filter::Trim | Filter::Upper | Filter::Lower, held) => {
+                let text = self.apply_filter(Filter::String, held, &[], &[], spelling)?;
+                self.apply_filter(filter, text, arguments, keywords, spelling)
             }
             (Filter::Items, other) => Err(TemplateRefusal::TypeMismatch {
                 path: spelling.to_owned(),
@@ -3514,11 +3810,11 @@ impl Machine<'_> {
                         reason: "creates more namespaces than this subset holds",
                     });
                 }
-                let charged: u64 = entries
-                    .iter()
-                    .map(|(key, value)| (key.len() as u64).saturating_add(value.byte_size()))
-                    .fold(NAMESPACE_BYTES, |total, size| total.saturating_add(size));
-                self.session.hold(charged)?;
+                self.session.hold(NAMESPACE_BYTES)?;
+                for (key, value) in &entries {
+                    self.session.hold(key.len() as u64)?;
+                    keep(self.session, value)?;
+                }
                 self.namespaces.push(entries);
                 Ok(Value::Namespace(self.namespaces.len().saturating_sub(1)))
             }
@@ -3633,15 +3929,14 @@ impl Machine<'_> {
                         reason: "calls `range` past the integers this subset answers",
                     });
                 }
-                let list = Value::List(
+                let list = Value::list(
                     (0..count)
                         .map(|index| {
                             Value::Number(start.saturating_add(index.saturating_mul(step)))
                         })
                         .collect(),
                 );
-                self.session.hold(list.byte_size())?;
-                Ok(list)
+                made(self.session, list)
             }
             None => self.call_macro(name, arguments, spelling),
         }
@@ -3707,18 +4002,24 @@ impl Machine<'_> {
             }
         }
 
-        let charged: u64 = bound
-            .iter()
-            .map(|(key, value)| (key.len() as u64).saturating_add(value.byte_size()))
-            .fold(0_u64, |total, size| total.saturating_add(size));
-        self.session.hold(charged)?;
+        let mut charged = 0_u64;
+        for (key, value) in &bound {
+            self.session.hold(key.len() as u64)?;
+            charged = charged
+                .saturating_add(key.len() as u64)
+                .saturating_add(keep(self.session, value)?);
+        }
 
         // **A macro sees the module scope and its own parameters, and not the caller's locals.**
         // That is Jinja's rule and it is the one that keeps a macro from reading a name the caller
         // happened to have. The caller's frames are set aside rather than copied, because frame 0
         // holds the whole conversation.
-        let saved: Vec<Vec<(String, Value)>> = self.scopes.drain(1..).collect();
-        self.scopes.push(bound);
+        let saved: Vec<LexicalScope> = self.scopes.drain(1..).collect();
+        self.scopes.push(LexicalScope {
+            names: bound,
+            held: charged,
+            turn: None,
+        });
         self.capture.push((String::new(), Provenance::none()));
         self.call_depth = self.call_depth.saturating_add(1);
 
@@ -3726,15 +4027,12 @@ impl Machine<'_> {
 
         self.call_depth = self.call_depth.saturating_sub(1);
         let (captured, provenance) = self.capture.pop().unwrap_or_default();
-        self.scopes.truncate(1);
+        self.end_scope();
         self.scopes.extend(saved);
-        self.session.release(charged);
+        // what the body wrote was charged as it was written; from here it is a value like any other
         self.session
             .release((captured.len() as u64).saturating_add(provenance.byte_size()));
         outcome?;
-
-        self.session
-            .hold((captured.len() as u64).saturating_add(provenance.byte_size()))?;
         Ok(Value::Text(captured, provenance))
     }
 }
@@ -3778,13 +4076,24 @@ fn unreachable_binary(spelling: &str) -> TemplateResult<Value> {
 
 /// `needle in haystack`. A key the map declares and does not supply ([`Value::Unset`]) is not in it, as a Python
 /// dictionary that lacks the key answers (Qwen4-35B-A3B's template asks `'reasoning_content' in message`).
-fn contains(haystack: &Value, needle: &Value, spelling: &str) -> TemplateResult<bool> {
+fn contains(
+    session: &mut SandboxSession,
+    haystack: &Value,
+    needle: &Value,
+    spelling: &str,
+) -> TemplateResult<bool> {
     match (haystack, needle) {
-        (Value::Map(entries), Value::Text(key, _)) => Ok(entries
-            .iter()
-            .any(|(held, _, value)| held == key && !matches!(value, Value::Unset(_)))),
-        (Value::Text(text, _), Value::Text(part, _)) => Ok(text.contains(part.as_str())),
-        (Value::List(items), _) => Ok(items.iter().any(|item| item.same(needle))),
+        (Value::Map(entries), Value::Text(key, _)) => Ok(
+            entry(session, entries, key)?.is_some_and(|value| !matches!(value, Value::Unset(_)))
+        ),
+        (Value::Text(text, _), Value::Text(part, _)) => {
+            session.read(text.len() as u64)?;
+            Ok(text.contains(part.as_str()))
+        }
+        (Value::List(items), _) => {
+            walk(session, haystack)?;
+            Ok(items.iter().any(|item| item.same(needle)))
+        }
         (Value::Map(_) | Value::Text(..), other) => Err(TemplateRefusal::TypeMismatch {
             path: spelling.to_owned(),
             expected: "text on the left of `in`, which is what a map key and a substring are",
@@ -3798,16 +4107,49 @@ fn contains(haystack: &Value, needle: &Value, spelling: &str) -> TemplateResult<
     }
 }
 
+/// A flag as Python writes it.
+const fn python_flag(flag: bool) -> &'static str {
+    if flag { "True" } else { "False" }
+}
+
+/// Python's `repr()` of a text: in single quotes, in double ones where it holds a single quote and no double one.
+fn write_python_string(out: &mut String, text: &str) {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    out.push(quote);
+    for character in text.chars() {
+        match character {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            _ if character == quote => out.extend(['\\', quote]),
+            _ if character.is_ascii_control() => {
+                out.push_str(&format!("\\x{:02x}", u32::from(character)));
+            }
+            _ => out.push(character),
+        }
+    }
+    out.push(quote);
+}
+
 /// `base[key]`, by quoted key on a map or by integer position on a list.
-fn index_value(base: &Value, key: &Value, spelling: &str) -> TemplateResult<Value> {
+fn index_value(
+    session: &mut SandboxSession,
+    base: &Value,
+    key: &Value,
+    spelling: &str,
+) -> TemplateResult<Value> {
     match (base, key) {
         // **a key a map lacks is unsupplied, never a refusal by itself**: request data (a tool's schema) names the
         // keys it has, and a template asks `value['description']` of each before it writes it, as Jinja's undefined
-        // answers; anything but a test, a truth test or `default` still refuses by name
-        (Value::Map(entries), Value::Text(name, _)) => Ok(entries
-            .iter()
-            .find(|(held, _, _)| held == name)
-            .map_or(Value::Unset(MISSING_KEY), |(_, _, value)| value.clone())),
+        // answers ([`Value::is_undefined`])
+        (Value::Map(entries), Value::Text(name, _)) => Ok(entry(session, entries, name)?
+            .cloned()
+            .unwrap_or(Value::Unset(MISSING_KEY))),
         (Value::List(items), Value::Number(position)) => {
             let resolved = resolve_position(*position, items.len()).ok_or(
                 TemplateRefusal::IndexOutOfRange {
@@ -3828,6 +4170,7 @@ fn index_value(base: &Value, key: &Value, spelling: &str) -> TemplateResult<Valu
             expected: "a quoted key for a map and an integer for a list",
             found: other.kind(),
         }),
+        (scalar, Value::Text(..)) if scalar.is_scalar() => Ok(Value::Unset(NO_KEYS)),
         (other, _) => Err(TemplateRefusal::TypeMismatch {
             path: spelling.to_owned(),
             expected: "a map or a list, which is what a subscript reads",
@@ -3855,6 +4198,7 @@ fn resolve_position(position: i64, length: usize) -> Option<usize> {
 /// Lists only. Slicing text would be a second set of bounds rules for a value a prompt writes out
 /// verbatim, and no template a model file declares asks for it.
 fn slice_value(
+    session: &mut SandboxSession,
     base: &Value,
     start: Option<i64>,
     stop: Option<i64>,
@@ -3864,7 +4208,13 @@ fn slice_value(
     // **text is sliced by its characters**, as Python slices a `str` (Muse Glimmer's template cuts the closing brace
     // off a schema's JSON with `[:-1]`); each character kept keeps its own provenance
     let characters: Vec<(usize, char)> = match base {
-        Value::Text(text, _) => text.char_indices().collect(),
+        Value::Text(text, provenance) => {
+            // a character is a dozen times the work of a byte copied, and reads the text's client ranges
+            session.read(
+                (text.len() as u64).saturating_mul(provenance.byte_size().saturating_add(16)),
+            )?;
+            text.char_indices().collect()
+        }
         _ => Vec::new(),
     };
     let length = match base {
@@ -3937,7 +4287,7 @@ fn slice_value(
             }
             Ok(Value::Text(sliced, sliced_from))
         }
-        Value::List(items) => Ok(Value::List(
+        Value::List(items) => Ok(Value::list(
             positions
                 .into_iter()
                 .filter_map(|index| items.get(index).cloned())
@@ -3948,6 +4298,7 @@ fn slice_value(
 }
 
 fn apply_method(
+    session: &mut SandboxSession,
     method: Method,
     value: &Value,
     arguments: &[Value],
@@ -3968,10 +4319,8 @@ fn apply_method(
                 found: "other arguments",
             });
         };
-        return Ok(entries
-            .iter()
-            .find(|(held, _, _)| held == key)
-            .map(|(_, _, held)| held.clone())
+        return Ok(entry(session, entries, key)?
+            .cloned()
             .unwrap_or_else(|| arguments.get(1).cloned().unwrap_or(Value::None)));
     }
     if method == Method::Strftime {
@@ -3982,24 +4331,14 @@ fn apply_method(
         });
     }
     if method == Method::Items {
-        let (Value::Map(entries), true) = (value, arguments.is_empty()) else {
+        let (Value::Map(_), true) = (value, arguments.is_empty()) else {
             return Err(TemplateRefusal::TypeMismatch {
                 path: spelling.to_owned(),
                 expected: "a map and no argument, which `items()` reads",
                 found: value.kind(),
             });
         };
-        return Ok(Value::List(
-            entries
-                .iter()
-                .map(|(key, provenance, held)| {
-                    Value::List(vec![
-                        Value::Text(key.clone(), provenance.clone()),
-                        held.clone(),
-                    ])
-                })
-                .collect(),
-        ));
+        return Ok(Value::list(pairs_of(value.clone())));
     }
     let Value::Text(text, provenance) = value else {
         return Err(TemplateRefusal::TypeMismatch {
@@ -4031,6 +4370,13 @@ fn apply_method(
             });
         }
     };
+    // a text method goes through its text, `strip` looking each character up in the set it was given
+    let set = if optional {
+        part.map_or(1, str::len)
+    } else {
+        1
+    };
+    session.read((text.len() as u64).saturating_mul(set as u64))?;
     // Whitespace as Python's `str.strip()` reads it with no argument: `str.isspace`, which is
     // Unicode's white space and the four separators U+001C..U+001F that Rust's is not.
     //
@@ -4069,17 +4415,41 @@ fn apply_method(
             let mut pieces = Vec::new();
             let mut start = 0_usize;
             for piece in text.split(separator) {
+                session.step()?;
+                session.read(provenance.byte_size())?;
                 let end = start.saturating_add(piece.len());
                 pieces.push(Value::Text(piece.to_owned(), provenance.within(start, end)));
                 start = end.saturating_add(separator.len());
             }
-            Value::List(pieces)
+            Value::list(pieces)
         }
         Method::Strip => stripped(part, true, true),
         Method::LeftStrip => stripped(part, true, false),
         Method::RightStrip => stripped(part, false, true),
         Method::Get | Method::Items | Method::Strftime => unreachable_binary(spelling)?,
     })
+}
+
+/// A map's entries as the pairs `items` and `dictsort` answer; nothing for any other value.
+fn pairs_of(value: Value) -> Vec<Value> {
+    let Value::Map(entries) = value else {
+        return Vec::new();
+    };
+    Rc::unwrap_or_clone(entries)
+        .into_iter()
+        .map(|(key, provenance, held)| Value::list(vec![Value::Text(key, provenance), held]))
+        .collect()
+}
+
+/// The key of a pair [`pairs_of`] made.
+fn first_text(pair: &Value) -> &str {
+    match pair {
+        Value::List(items) => match items.first() {
+            Some(Value::Text(text, _)) => text,
+            _ => "",
+        },
+        _ => "",
+    }
 }
 
 /// Whether any text anywhere inside a value carries a client byte.
@@ -4094,7 +4464,7 @@ fn held_has_content(value: &Value) -> bool {
             }
             Value::List(items) => stack.extend(items.iter()),
             Value::Map(entries) => {
-                for (_, key, item) in entries {
+                for (_, key, item) in entries.iter() {
                     if !key.is_empty() {
                         return true;
                     }
@@ -4102,6 +4472,7 @@ fn held_has_content(value: &Value) -> bool {
                 }
             }
             Value::Number(_)
+            | Value::Decimal(_)
             | Value::Bool(_)
             | Value::None
             | Value::Unset(_)

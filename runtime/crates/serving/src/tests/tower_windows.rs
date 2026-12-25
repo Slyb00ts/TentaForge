@@ -45,11 +45,11 @@ fn picture() -> Vec<u8> {
 
 /// The byte the template marks a picture with, and the id the encoder reads there: no other byte is encoded to it.
 const MARK: char = '\u{1}';
-const PAD: u32 = 11;
+pub(super) const PAD: u32 = 11;
 
 /// `role:`, a mark a picture, the text and a line's end.
 #[derive(Debug)]
-struct PictureTemplate;
+pub(super) struct PictureTemplate;
 
 impl ChatTemplateRenderer for PictureTemplate {
     fn render(&self, turns: &[PromptTurn]) -> ServingResult<PromptText> {
@@ -73,7 +73,7 @@ impl ChatTemplateRenderer for PictureTemplate {
 
 /// A token a byte, and the pad at a picture's mark.
 #[derive(Debug)]
-struct PictureEncoder;
+pub(super) struct PictureEncoder;
 
 impl PromptEncoder for PictureEncoder {
     fn encode(&self, prompt: &PromptText) -> ServingResult<Vec<u32>> {

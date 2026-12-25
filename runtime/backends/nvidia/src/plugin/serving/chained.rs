@@ -279,9 +279,9 @@ impl<E: StepEngine> ServedModel<E> {
             ));
         }
         // **a side-reading round that reads the previous picks takes its side rows behind it** (ABI 79): every step reads
-        // one, on an engine that waits for them; any other such round is given its tokens (a declined enqueue runs that
-        // road on the host)
-        let behind = asks.iter().any(|ask| ask.previous) && self.engine.chains_behind();
+        // one, on an engine that waits for them and whose round is a fixed few calls behind that wait; any other such round
+        // is given its tokens (a declined enqueue runs that road on the host)
+        let behind = asks.iter().any(|ask| ask.previous) && self.engine.chains_behind(&rows);
         if asks.iter().any(|ask| ask.previous)
             && self.engine.reads_side_rows()
             && (!behind || !asks.iter().all(|ask| ask.previous))

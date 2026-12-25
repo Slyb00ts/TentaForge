@@ -293,7 +293,8 @@ pub struct HostCopyLimits {
     /// The most bytes one batch carries, `None` for no cap ([`CopyQueue::max_batch_bytes`]): a
     /// memcpy device has no host copy queue a batch could hold up, so the same figure everywhere.
     pub max_batch_bytes: Option<u64>,
-    /// How long the queue may move nothing with copies in flight before it is lost.
+    /// How long the queue may move nothing with copies in flight before it is lost: far past what a disk that other
+    /// processes keep busy holds one write for (seconds), because a lost queue takes its tier with it.
     pub stall_is_loss: Duration,
 }
 

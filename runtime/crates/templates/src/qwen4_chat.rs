@@ -404,6 +404,7 @@ fn write_json(out: &mut String, value: &TemplateData) {
     match value {
         TemplateData::Text(text) => write_json_string(out, text),
         TemplateData::Integer(number) => out.push_str(&number.to_string()),
+        TemplateData::Decimal(number) => out.push_str(number),
         TemplateData::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
         TemplateData::Null => out.push_str("null"),
         TemplateData::List(items) => {

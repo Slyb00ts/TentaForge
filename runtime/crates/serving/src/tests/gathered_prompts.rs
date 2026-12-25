@@ -458,8 +458,8 @@ fn a_prompt_made_by_other_ports_is_made_again_on_the_loop() {
 /// refuses, an unknown model, a template's refusal and a tokenizer's are answered over a gathered request as over
 /// one the loop read, and a well-formed request is answered with the same text.
 ///
-/// **Mutation.** Attach a refusal met while making the prompt to the request, or let the gatherer's prompt skip
-/// the credential: the refused credential's rows answer the template's refusal and fail here.
+/// **Mutation.** Give a refusal met while making the prompt before the credential is checked, or let the gatherer's
+/// prompt skip the credential: the refused credential's rows answer the template's refusal and fail here.
 #[test]
 fn refusals_come_in_the_loops_order() {
     // the second composition's tokenizer refuses the long chat and takes the short turn
@@ -552,6 +552,62 @@ fn refusals_come_in_the_loops_order() {
             }
         }
     }
+}
+
+/// [`FixtureTemplate`], saying on which thread each rendering ran.
+#[derive(Debug)]
+struct Rendering {
+    inner: FixtureTemplate,
+    on: Arc<Mutex<Vec<ThreadId>>>,
+}
+
+impl ChatTemplateRenderer for Rendering {
+    fn render(&self, turns: &[PromptTurn]) -> ServingResult<PromptText> {
+        self.on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::thread::current().id());
+        self.inner.render(turns)
+    }
+
+    fn template_version(&self) -> ContentHash {
+        self.inner.template_version()
+    }
+}
+
+/// **A conversation its template refuses is rendered once, by the gatherer**: a template that spends its whole budget
+/// before it is stopped would otherwise spend it again on the loop, with every decoding client waiting.
+///
+/// **Mutation.** Drop the refusal the making met: the loop renders here.
+#[test]
+fn a_refusal_met_off_the_loop_costs_the_loop_no_rendering() {
+    let on = Arc::new(Mutex::new(Vec::new()));
+    let template = Rendering {
+        inner: FixtureTemplate::opening("assistant:"),
+        on: Arc::clone(&on),
+    };
+    let ports = Ports::of(template, 11);
+    let makers = PromptMakers::of(vec![(MODEL.to_owned(), ports.maker(ReasoningSpan::none()))]);
+    let bytes = Road::ChatCompletions.bytes(
+        SECRET,
+        MODEL,
+        r#"[{"role":"narrator","content":"Once"}]"#,
+        "",
+    );
+    let ahead = std::thread::scope(|scope| {
+        let gatherer = scope.spawn(|| gathered(&bytes, &makers));
+        gatherer.join().expect("the gatherer").expect("read")
+    });
+    let refusal = prepared(&mut World::new(), &ports, &ahead).expect_err("an unknown role");
+    let here = std::thread::current().id();
+    {
+        let on = on.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(on.len(), 1);
+        assert!(!on.contains(&here), "the loop rendered a refused prompt");
+    }
+    let loop_read = gathered(&bytes, &PromptMakers::none()).expect("read");
+    let own = prepared(&mut World::new(), &ports, &loop_read).expect_err("an unknown role");
+    assert_eq!(refusal, own);
 }
 
 /// **Two models, each request made with its own model's template and tokenizer**, chosen by the `model` field; a
@@ -1020,65 +1076,4 @@ fn a_maker_that_reads_no_stable_prefix_measures_none() {
         .expect("prepared");
     assert_eq!(read, on_the_loop);
     assert!(read.stable_prefix.is_some());
-}
-
-/// The fixture's template, whose rendering without the generation prompt is cut by the sandbox's wall clock: what a
-/// loaded gatherer's measurement meets.
-struct ClockCut(FixtureTemplate);
-
-impl ChatTemplateRenderer for ClockCut {
-    fn render(&self, turns: &[PromptTurn]) -> ServingResult<PromptText> {
-        self.0.render(turns)
-    }
-
-    fn render_without_generation_prompt(
-        &self,
-        _turns: &[PromptTurn],
-        _context: &crate::ports::RenderContext<'_>,
-    ) -> ServingResult<Option<PromptText>> {
-        Err(ServingRefusal::ChatTemplateRefusedTheConversation(
-            Box::new(tenta_templates::TemplateRefusal::Processor(Box::new(
-                tenta_processors::ProcessorRefusal::SandboxDeadlineExceeded {
-                    elapsed_micros: 250_001,
-                    budget_micros: 250_000,
-                },
-            ))),
-        ))
-    }
-
-    fn template_version(&self) -> ContentHash {
-        self.0.template_version()
-    }
-}
-
-/// **A measurement the template's wall clock cut is no figure the loop takes**: the gatherer's prompt carries no
-/// figure and no note, a preparation that reads the figure makes the prompt itself (so the figure never depends on
-/// the gatherers' load), and one that does not read it takes the gathered prompt.
-///
-/// **Mutation.** Carry the clock's refusal as a `NotMeasured` note and take the prompt: the loop encodes nothing where
-/// it reads the figure and this fails.
-#[test]
-fn a_measurement_the_clock_cut_is_made_again_on_the_loop() {
-    let ports = Ports::of(ClockCut(FixtureTemplate::opening("assistant:")), 11);
-    let makers = PromptMakers::of(vec![(MODEL.to_owned(), ports.maker(ReasoningSpan::none()))]);
-    let bytes = Road::ChatCompletions.bytes(SECRET, MODEL, A_CHAT, "");
-    let ahead = gathered(&bytes, &makers).expect("read");
-    assert!(ahead.gathered_tokens(&ports.installed()).is_some());
-    let made_ahead = ports.encoder.encodes();
-    let _unread =
-        prepared_reading(&mut World::new(), &ports.installed(), &ahead, false).expect("prepared");
-    assert_eq!(
-        ports.encoder.encodes(),
-        made_ahead,
-        "the loop encoded a prompt it could take"
-    );
-    // another request: a preparation keeps the prompt it took on its request, as one put back to its queue
-    let ahead = gathered(&bytes, &makers).expect("read");
-    let made_ahead = ports.encoder.encodes();
-    let _read =
-        prepared_reading(&mut World::new(), &ports.installed(), &ahead, true).expect("prepared");
-    assert!(
-        ports.encoder.encodes() > made_ahead,
-        "the loop took a figure the clock cut"
-    );
 }

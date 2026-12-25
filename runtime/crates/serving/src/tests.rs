@@ -19312,6 +19312,22 @@ fn the_two_chat_template_refusals_answer_the_side_that_can_fix_them() {
     assert_eq!(the_files_fault.http_status(), 500);
     assert_eq!(the_requests_fault.http_status(), 400);
 
+    // A conversation whose rendering took more work than its budget holds is the caller's to shorten, and is told so.
+    let too_much_work = ServingRefusal::ChatTemplateRefusedTheConversation(Box::new(
+        tenta_templates::TemplateRefusal::Processor(Box::new(
+            tenta_processors::ProcessorRefusal::SandboxStepsExhausted {
+                spent: 8_000_001,
+                budget: 8_000_000,
+            },
+        )),
+    ));
+    assert_eq!(too_much_work.http_status(), 400);
+    assert_eq!(
+        too_much_work.to_string(),
+        "the chat template refused this conversation: rendering it takes more than the 8000000 steps of work it is \
+         allowed"
+    );
+
     // And each says which of the two happened, because "the chat template refused" alone would
     // leave an operator reading the model file and a client reading its own body for the same line.
     assert!(
@@ -19421,6 +19437,7 @@ mod round_host_cost;
 mod speculation_gate;
 mod speculation_lanes;
 mod speculation_policy;
+mod tool_requests;
 mod tower_windows;
 
 // ---- TF-P02-079: cross-encoder reranking, Matryoshka truncation, the encoder wire shapes ------

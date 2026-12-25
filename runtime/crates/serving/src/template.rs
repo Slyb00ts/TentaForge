@@ -188,13 +188,11 @@ impl ModelDeclaredTemplate {
         let rendered = Self {
             template,
             coverage,
-            // `SandboxBudget::strict` is the budget this crate declares for step 4's probe: a million
-            // steps, a megabyte of output, eight megabytes held and 250 ms of wall clock, with the
-            // clock read every 4 096 steps. A request renders under `SandboxBudget::for_content`, the
-            // same budget with output and memory raised by a constant multiple of the content the
-            // client sent (so a message the window holds renders), its steps and clock unchanged, so
-            // an 8 952-byte template with loops and macros still cannot hold a serving thread past a
-            // quarter of a second whatever it does.
+            // `SandboxBudget::strict` is the budget of step 4's probe: eight million steps, a megabyte of output
+            // and eight megabytes held. A request renders under `SandboxBudget::for_content`, the same budget raised
+            // by a constant multiple of the content the client sent, so a message the window holds renders. A step is
+            // work, never time: a template that does not end is refused, and one that does is never refused because
+            // the host was busy.
             sandbox: Sandbox::new(SandboxBudget::strict()),
             version,
         };
@@ -395,14 +393,16 @@ impl ModelDeclaredTemplate {
         // today's UTC date, which a template reads through `strftime_now` where the request names no `current_date` of
         // its own (the coordinator's word of 2026-12-19: the date as `transformers` and llama.cpp write it)
         .with_today(TemplateDate::today());
-        // the budget follows the content the client sent (a message the window holds renders): `SandboxBudget::for_content`
-        let content_bytes = turns
+        // the budget follows what the client sent, its calls' arguments and its tools as its messages' content (a
+        // request the window holds renders), and nothing else: `SandboxBudget::for_content`
+        let calls = turns.iter().flat_map(|turn| &turn.tool_calls);
+        let sent = turns
             .iter()
-            .map(|turn| turn.content.len())
-            .fold(0_usize, usize::saturating_add);
-        let sandbox = Sandbox::new(SandboxBudget::for_content(
-            u64::try_from(content_bytes).unwrap_or(u64::MAX),
-        ));
+            .map(|turn| turn.content.len() as u64)
+            .chain(calls.map(|call| call.arguments.text_bytes()))
+            .chain(context.tools.iter().map(TemplateData::text_bytes))
+            .fold(0_u64, u64::saturating_add);
+        let sandbox = Sandbox::new(SandboxBudget::for_content(sent));
         let rendered = self
             .template
             .render(&self.coverage, &conversation, options, &sandbox)
@@ -549,6 +549,72 @@ mod tests {
             ],
         ),
     ];
+
+    /// **Every declared template renders the longest conversation there is**: 512 messages with tool calls and their
+    /// results, seven hundred kilobytes of text. Past some 400 of them the quarter of a second of wall clock refused it.
+    #[test]
+    fn every_declared_template_renders_the_longest_conversation() {
+        let bundle = || {
+            ContentHash::new(
+                tenta_core_types::SchemaId::new("test-bundle", 1).expect("schema"),
+                [7; 32],
+            )
+        };
+        let mut templates = vec![("qwen3.8-27b", qwen38())];
+        for (name, source, bos, eos, _) in DECLARED {
+            let template = ModelDeclaredTemplate::from_source(source, bos, eos, bundle())
+                .expect("the declared template renders");
+            templates.push((name, template));
+        }
+        let said = "what was the weather? ".repeat(90);
+        let mut turns = Vec::new();
+        for round in 0..128 {
+            turns.push(PromptTurn::of("user", &said));
+            let mut calling = PromptTurn::of("assistant", "");
+            calling.tool_calls = vec![tenta_templates::ToolCall {
+                id: format!("call-{round}"),
+                name: "get_weather".to_owned(),
+                arguments: TemplateData::Map(vec![(
+                    "city".to_owned(),
+                    TemplateData::Text("Poznan".to_owned()),
+                )]),
+            }];
+            turns.push(calling);
+            let mut result = PromptTurn::of("tool", &said);
+            result.tool_name = Some("get_weather".to_owned());
+            turns.push(result);
+            turns.push(PromptTurn::of("assistant", &said));
+        }
+        turns.pop();
+        assert_eq!(turns.len(), 511);
+        for (name, template) in templates {
+            let prompt = template
+                .render_with(&turns, &RenderContext::default())
+                .unwrap_or_else(|refusal| panic!("{name}: {refusal}"));
+            assert!(prompt.as_str().len() > 128 * said.len(), "{name}");
+        }
+    }
+
+    /// **A long call has room as a long message has**: the text a model wrote into a file is the arguments of a turn whose
+    /// content is empty, and the budget follows it too.
+    ///
+    /// **Mutation.** Count the messages' content alone: past a megabyte of arguments the output is refused.
+    #[test]
+    fn a_long_call_renders_under_the_budget_of_what_was_sent() {
+        let text = "x".repeat(3 << 20);
+        let mut calling = PromptTurn::of("assistant", "");
+        calling.tool_calls = vec![tenta_templates::ToolCall {
+            id: "call-1".to_owned(),
+            name: "write_file".to_owned(),
+            arguments: TemplateData::Map(vec![(
+                "text".to_owned(),
+                TemplateData::Text(text.clone()),
+            )]),
+        }];
+        let turns = [PromptTurn::of("user", "Write it."), calling];
+        let prompt = qwen38().render(&turns).expect("a long call renders");
+        assert!(prompt.as_str().contains(&text));
+    }
 
     /// **Qwen4-35B-A3B's template renders a long conversation under the content's budget**: it grows its message list
     /// one `order.messages + [message]` at a time, so a join or a replaced namespace value left charged would make the
@@ -1228,45 +1294,6 @@ mod tests {
         }
     }
 
-    /// Renders `turns` under [`SandboxBudget::for_content`]'s output and memory budgets with no step or clock bound, so
-    /// a refusal is the memory budget's, the output's or the subset's own bounds'.
-    fn render_without_the_clock(
-        template: &ModelDeclaredTemplate,
-        turns: &[PromptTurn],
-    ) -> Result<(), tenta_templates::TemplateRefusal> {
-        let content: u64 = turns.iter().map(|turn| turn.content.len() as u64).sum();
-        let budget = SandboxBudget::new(
-            u64::MAX / 2,
-            (1 << 20) + 2 * content,
-            (8 << 20) + 8 * content,
-            std::time::Duration::from_secs(600),
-            4_096,
-        )
-        .expect("a budget");
-        let messages: Vec<ChatMessage> = turns
-            .iter()
-            .map(|turn| {
-                ChatMessage::new(
-                    ChatRole::parse(&turn.role).expect("a role"),
-                    vec![MessageSegment::text(&turn.content)],
-                    turn.tool_name.as_deref(),
-                )
-                .and_then(|message| message.with_tool_calls(turn.tool_calls.clone()))
-                .expect("a message")
-            })
-            .collect();
-        let conversation = Conversation::new(messages).expect("a conversation");
-        template
-            .template
-            .render(
-                &template.coverage,
-                &conversation,
-                RenderOptions::continuing(),
-                &Sandbox::new(budget),
-            )
-            .map(|_| ())
-    }
-
     /// **Gemma 4 E2B's own template, read from its file** (ignored: it reads the file; the template is the model
     /// vendor's and is not copied into the tree): thinking off as the owner decided (the template's own default),
     /// the pinned conversations render as llama.cpp ee467158's `/apply-template` renders them with
@@ -1360,9 +1387,8 @@ mod tests {
         assert!(!rendered.contains("The tool said twelve"), "{rendered}");
         assert!(rendered.ends_with("<|turn>model\n"), "{rendered}");
 
-        // the longest chat a conversation holds, 512 messages (128 rounds), under the memory budget and the namespace
-        // bound: the 250 ms wall clock aside (the template scans every later turn for each turn, so its work grows as
-        // the square of the turns; it refused past some 350 turns with tool calls and 470 without on the AMD host)
+        // the longest chat a conversation holds, 512 messages (128 rounds), whose work grows as the square of the turns:
+        // the template scans every later turn for each turn
         let mut longest = Vec::new();
         for round in 0..128 {
             longest.extend(
@@ -1372,9 +1398,9 @@ mod tests {
             );
         }
         assert_eq!(longest.len(), 512);
-        render_without_the_clock(&template, &longest).unwrap_or_else(|refusal| {
-            panic!("512 messages under the budget and the bound: {refusal}")
-        });
+        template
+            .render_with(&longest, &RenderContext::default())
+            .unwrap_or_else(|refusal| panic!("512 messages under the budget: {refusal}"));
 
         let again = ModelDeclaredTemplate::of(model).expect("the file's template");
         let (rows, diverging, _) = stable_prefix_rows(vec![("gemma-4-e2b", again)]);

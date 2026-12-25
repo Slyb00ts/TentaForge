@@ -1,7 +1,7 @@
 // =============================================================================
 // File: sandbox.rs
 // Description: The only place an untrusted template or processor runs: a metered session with a
-//              step, output, memory and wall-clock budget, and no host access at all.
+//              step, output and memory budget, and no host access at all.
 // Example: let output = Sandbox::new(budget)?.run(|session| evaluator.step(session))?;
 // =============================================================================
 
@@ -16,14 +16,22 @@
 //! - the evaluator that consumes a template is a pure function of a value environment and a
 //!   [`SandboxSession`]; it has no file, network, clock, environment or process primitive, because
 //!   none is reachable from the types it is given;
-//! - every loop and every expansion in it spends from [`SandboxSession::step`], so an evaluation
-//!   stops after a number of steps declared before the template was read;
+//! - every loop and every expansion in it spends from [`SandboxSession::step`], and every text it copies or
+//!   goes through from [`SandboxSession::copy`] and [`SandboxSession::read`], so an evaluation stops after an
+//!   amount of work declared before the template was read;
 //! - every byte it appends goes through [`SandboxSession::emit`], so the output cannot grow past a
 //!   declared size;
 //! - every value it keeps alive is charged to [`SandboxSession::hold`], so the memory it holds
-//!   cannot grow past a declared size;
-//! - the wall clock is checked on a declared step interval, so a step that is individually slow
-//!   still stops inside the declared time.
+//!   cannot grow past a declared size.
+//!
+//! ## Why no clock bounds it
+//!
+//! A clock counts what the rest of the host does. Under a quarter of a second of wall clock a server beside a
+//! compiler refused its own model's template at the start (840 ms for work of a few), and a request there would have
+//! been refused the same way. The steps are the bound on time: a step is one node evaluated, one loop turn,
+//! [`BYTES_READ_A_STEP`] bytes of a text gone through or [`BYTES_COPIED_A_STEP`] copied, some tens of nanoseconds each,
+//! so the same conversation spends the same steps on every machine, idle or loaded, and a template that never ends
+//! still ends.
 //!
 //! ## What it is not
 //!
@@ -42,7 +50,13 @@
 //! that the type cannot be forged.
 
 use crate::error::{ProcessorRefusal, ProcessorResult};
-use std::time::{Duration, Instant};
+
+/// The bytes of a text an evaluation copies whole for one step.
+pub const BYTES_COPIED_A_STEP: u64 = 1_024;
+
+/// The bytes of a text an evaluation goes through a character at a time (a search, a change of case, an escape) for
+/// one step.
+pub const BYTES_READ_A_STEP: u64 = 64;
 
 /// What one sandboxed evaluation may spend.
 ///
@@ -53,11 +67,6 @@ pub struct SandboxBudget {
     steps: u64,
     output_bytes: u64,
     memory_bytes: u64,
-    wall_clock_micros: u64,
-    /// How many steps pass between two readings of the clock. Reading it every step is measurable
-    /// overhead on a host path that runs per request; never reading it lets one slow step run for
-    /// ever.
-    clock_interval: u64,
 }
 
 impl SandboxBudget {
@@ -65,52 +74,38 @@ impl SandboxBudget {
     #[must_use]
     pub const fn strict() -> Self {
         Self {
-            steps: 1_000_000,
+            steps: 8_000_000,
             output_bytes: 1 << 20,
             memory_bytes: 8 << 20,
-            wall_clock_micros: 250_000,
-            clock_interval: 4_096,
         }
     }
 
     /// **[`Self::strict`] for a render of `content_bytes` of the client's own content** (the 3090's 2026-11-16 finding: a
     /// 1,000,000-character message a 262,144-position window holds was refused because the template's 8 MiB held and 1 MiB of
     /// output are fixed): the output may be the content twice over and a megabyte, the memory held the content eight times
-    /// over and eight megabytes, so the work a template does stays a constant multiple of what the client sent (which the
-    /// receive path and the window already bound); steps and the wall clock are [`Self::strict`]'s.
+    /// over and eight megabytes, the steps one more a byte ([`BYTES_READ_A_STEP`] readings of the whole content), so the work a
+    /// template does stays a constant multiple of what the client sent (which the receive path and the window already
+    /// bound).
     #[must_use]
     pub const fn for_content(content_bytes: u64) -> Self {
         let strict = Self::strict();
         Self {
+            steps: strict.steps.saturating_add(content_bytes),
             output_bytes: strict
                 .output_bytes
                 .saturating_add(content_bytes.saturating_mul(2)),
             memory_bytes: strict
                 .memory_bytes
                 .saturating_add(content_bytes.saturating_mul(8)),
-            ..strict
         }
     }
 
     /// A budget with every field named, refusing zero in any of them.
-    pub fn new(
-        steps: u64,
-        output_bytes: u64,
-        memory_bytes: u64,
-        wall_clock: Duration,
-        clock_interval: u64,
-    ) -> ProcessorResult<Self> {
-        let wall_clock_micros = u64::try_from(wall_clock.as_micros()).map_err(|_| {
-            ProcessorRefusal::BudgetOverflow {
-                subject: "the sandbox wall-clock budget",
-            }
-        })?;
+    pub fn new(steps: u64, output_bytes: u64, memory_bytes: u64) -> ProcessorResult<Self> {
         for (value, subject) in [
             (steps, "steps"),
             (output_bytes, "output bytes"),
             (memory_bytes, "memory bytes"),
-            (wall_clock_micros, "wall-clock time"),
-            (clock_interval, "the clock interval"),
         ] {
             if value == 0 {
                 return Err(ProcessorRefusal::SandboxBudgetRefused { subject });
@@ -120,8 +115,6 @@ impl SandboxBudget {
             steps,
             output_bytes,
             memory_bytes,
-            wall_clock_micros,
-            clock_interval,
         })
     }
 
@@ -157,24 +150,6 @@ impl SandboxBudget {
         Ok(self)
     }
 
-    /// The same budget with the wall-clock allowance lowered, and the clock read every step so a
-    /// deadline test does not depend on how fast the machine is between two readings.
-    pub fn with_wall_clock(mut self, wall_clock: Duration) -> ProcessorResult<Self> {
-        let micros = u64::try_from(wall_clock.as_micros()).map_err(|_| {
-            ProcessorRefusal::BudgetOverflow {
-                subject: "the sandbox wall-clock budget",
-            }
-        })?;
-        if micros == 0 || micros > Self::strict().wall_clock_micros {
-            return Err(ProcessorRefusal::SandboxBudgetRefused {
-                subject: "wall-clock time",
-            });
-        }
-        self.wall_clock_micros = micros;
-        self.clock_interval = 1;
-        Ok(self)
-    }
-
     #[must_use]
     pub const fn steps(&self) -> u64 {
         self.steps
@@ -189,11 +164,6 @@ impl SandboxBudget {
     pub const fn memory_bytes(&self) -> u64 {
         self.memory_bytes
     }
-
-    #[must_use]
-    pub const fn wall_clock_micros(&self) -> u64 {
-        self.wall_clock_micros
-    }
 }
 
 /// What one sandboxed evaluation actually spent.
@@ -202,7 +172,6 @@ pub struct SandboxUsage {
     pub steps: u64,
     pub output_bytes: u64,
     pub peak_memory_bytes: u64,
-    pub elapsed_micros: u64,
 }
 
 /// The metered session an evaluation is handed.
@@ -213,37 +182,37 @@ pub struct SandboxUsage {
 #[derive(Debug)]
 pub struct SandboxSession {
     budget: SandboxBudget,
-    started: Instant,
     steps: u64,
     output: String,
     held: u64,
     peak_held: u64,
-    /// Steps since the clock was last read.
-    since_clock: u64,
 }
 
 impl SandboxSession {
     pub(crate) fn new(budget: SandboxBudget) -> Self {
         Self {
             budget,
-            started: Instant::now(),
             steps: 0,
             output: String::new(),
             held: 0,
             peak_held: 0,
-            since_clock: 0,
         }
     }
 
-    /// Spends one step, checking the step budget and — on the declared interval — the clock.
+    /// Spends one step.
     ///
     /// Every loop of every evaluator calls it. An evaluator that looped without calling it would be
     /// an evaluator that can run for ever, which is why the evaluator in `tenta-templates` has no
     /// loop that does not.
     pub fn step(&mut self) -> ProcessorResult<()> {
+        self.spend(1)
+    }
+
+    /// Spends the steps of an operation whose work is known before it runs: a value's parts walked, a list sorted.
+    pub fn spend(&mut self, steps: u64) -> ProcessorResult<()> {
         self.steps = self
             .steps
-            .checked_add(1)
+            .checked_add(steps)
             .ok_or(ProcessorRefusal::BudgetOverflow {
                 subject: "the sandbox step counter",
             })?;
@@ -253,16 +222,29 @@ impl SandboxSession {
                 budget: self.budget.steps,
             });
         }
-        self.since_clock = self.since_clock.saturating_add(1);
-        if self.since_clock >= self.budget.clock_interval {
-            self.since_clock = 0;
-            self.check_deadline()?;
-        }
         Ok(())
+    }
+
+    /// The steps the budget still holds.
+    #[must_use]
+    pub const fn steps_left(&self) -> u64 {
+        self.budget.steps.saturating_sub(self.steps)
+    }
+
+    /// Spends the steps of `bytes` copied, one for every whole [`BYTES_COPIED_A_STEP`]: a shorter copy is part of the
+    /// step that makes it.
+    pub fn copy(&mut self, bytes: u64) -> ProcessorResult<()> {
+        self.spend(bytes / BYTES_COPIED_A_STEP)
+    }
+
+    /// Spends the steps of `bytes` gone through a character at a time, one for every whole [`BYTES_READ_A_STEP`].
+    pub fn read(&mut self, bytes: u64) -> ProcessorResult<()> {
+        self.spend(bytes / BYTES_READ_A_STEP)
     }
 
     /// Appends output, checking the output budget before the bytes are kept.
     pub fn emit(&mut self, text: &str) -> ProcessorResult<()> {
+        self.copy(text.len() as u64)?;
         let produced = (self.output.len() as u64)
             .checked_add(text.len() as u64)
             .ok_or(ProcessorRefusal::BudgetOverflow {
@@ -278,8 +260,9 @@ impl SandboxSession {
         Ok(())
     }
 
-    /// Charges bytes an evaluation is about to keep alive, before it keeps them.
+    /// Charges bytes an evaluation is about to keep alive, before it keeps them, and the copy that makes them.
     pub fn hold(&mut self, bytes: u64) -> ProcessorResult<()> {
+        self.copy(bytes)?;
         let held = self
             .held
             .checked_add(bytes)
@@ -303,18 +286,6 @@ impl SandboxSession {
         self.held = self.held.saturating_sub(bytes);
     }
 
-    /// Checks the wall clock now, whatever the interval says.
-    pub fn check_deadline(&self) -> ProcessorResult<()> {
-        let elapsed = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        if elapsed > self.budget.wall_clock_micros {
-            return Err(ProcessorRefusal::SandboxDeadlineExceeded {
-                elapsed_micros: elapsed,
-                budget_micros: self.budget.wall_clock_micros,
-            });
-        }
-        Ok(())
-    }
-
     /// What the evaluation has emitted so far.
     #[must_use]
     pub fn output(&self) -> &str {
@@ -328,7 +299,6 @@ impl SandboxSession {
             steps: self.steps,
             output_bytes: self.output.len() as u64,
             peak_memory_bytes: self.peak_held,
-            elapsed_micros: u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
         }
     }
 
@@ -373,7 +343,6 @@ impl Sandbox {
     {
         let mut session = SandboxSession::new(self.budget);
         let value = evaluation(&mut session)?;
-        session.check_deadline()?;
         let usage = session.usage();
         Ok(SandboxOutcome {
             value,

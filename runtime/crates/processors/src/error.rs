@@ -185,7 +185,7 @@ pub enum ProcessorRefusal {
     },
 
     // ---- the sandbox --------------------------------------------------------------------------
-    /// A sandboxed evaluation that ran past its step budget.
+    /// A sandboxed evaluation that needs more work than its step budget holds ([`crate::sandbox::SandboxSession::step`]).
     SandboxStepsExhausted {
         spent: u64,
         budget: u64,
@@ -199,11 +199,6 @@ pub enum ProcessorRefusal {
     SandboxMemoryExhausted {
         held: u64,
         budget: u64,
-    },
-    /// A sandboxed evaluation that ran past its wall-clock deadline.
-    SandboxDeadlineExceeded {
-        elapsed_micros: u64,
-        budget_micros: u64,
     },
     /// A budget of zero. An evaluation that may take no steps can only fail.
     SandboxBudgetRefused {
@@ -376,9 +371,9 @@ impl fmt::Display for ProcessorRefusal {
             Self::DuplicateProcessor { name } => {
                 write!(formatter, "processor `{name}` is declared twice")
             }
-            Self::SandboxStepsExhausted { spent, budget } => write!(
+            Self::SandboxStepsExhausted { budget, .. } => write!(
                 formatter,
-                "the sandboxed evaluation took {spent} steps of a budget of {budget} and stopped"
+                "rendering it takes more than the {budget} steps of work it is allowed"
             ),
             Self::SandboxOutputExhausted { produced, budget } => write!(
                 formatter,
@@ -387,13 +382,6 @@ impl fmt::Display for ProcessorRefusal {
             Self::SandboxMemoryExhausted { held, budget } => write!(
                 formatter,
                 "the sandboxed evaluation held {held} bytes of a budget of {budget}"
-            ),
-            Self::SandboxDeadlineExceeded {
-                elapsed_micros,
-                budget_micros,
-            } => write!(
-                formatter,
-                "the sandboxed evaluation ran {elapsed_micros}us of a budget of {budget_micros}us"
             ),
             Self::SandboxBudgetRefused { subject } => write!(
                 formatter,

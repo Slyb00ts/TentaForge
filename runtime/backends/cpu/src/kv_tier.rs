@@ -73,11 +73,6 @@ const CPU_STREAM_WINDOW_BYTES: u64 = 32 << 20;
 /// ([`CpuKvTier::resident_bytes`]); a run of blocks longer is cut into copies of it by the shared plan.
 const CPU_TIER_COPY_BYTES: u64 = 1 << 20;
 
-/// **How long the tier's copy queue may move nothing with copies in flight before it is lost** (the queue's
-/// `stall_is_loss`): one copy is at most [`CPU_TIER_COPY_BYTES`], a second of disk at 1 MiB/s, far under any drive's
-/// worst write; twice that for the batch queued behind it ([`CPU_COPY_BATCHES`]).
-const CPU_TIER_STALL: Duration = Duration::from_secs(2);
-
 /// **The asks of the write's word one step makes at most** ([`CpuKvTier::write_ready`]): one that spills a block for
 /// the fill's room, one that plans the fill, one that reads it landed.
 const WRITE_TURNS: usize = 3;
@@ -419,7 +414,6 @@ impl CpuKvTier {
             places,
             HostCopyLimits {
                 copy_bytes_most: CPU_TIER_COPY_BYTES,
-                stall_is_loss: CPU_TIER_STALL,
                 ..HostCopyLimits::default()
             },
             &card,

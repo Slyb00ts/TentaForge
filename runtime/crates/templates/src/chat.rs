@@ -267,12 +267,14 @@ impl MessageSegment {
 }
 
 /// A structured value a request supplies to a template: a tool declaration, a tool call's
-/// arguments, a template variable. JSON's shape, with integers only: a fractional number is carried
-/// as its decimal text, because the template language's number type is an integer.
+/// arguments, a template variable. JSON's shape. The template language computes with integers
+/// only, so any other number is carried as JSON writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateData {
     Text(String),
     Integer(i64),
+    /// A number that is no integer, as JSON writes it: a template prints it and never computes with it.
+    Decimal(String),
     Bool(bool),
     Null,
     List(Vec<TemplateData>),
@@ -280,6 +282,27 @@ pub enum TemplateData {
 }
 
 impl TemplateData {
+    /// How many bytes of text this holds, the keys of its maps and what a number or a flag is written with included.
+    #[must_use]
+    pub fn text_bytes(&self) -> u64 {
+        let (mut total, mut parts) = (0_u64, vec![self]);
+        while let Some(part) = parts.pop() {
+            total = total.saturating_add(match part {
+                Self::Text(text) | Self::Decimal(text) => text.len() as u64,
+                Self::Integer(_) | Self::Bool(_) | Self::Null => 8,
+                Self::List(items) => {
+                    parts.extend(items);
+                    0
+                }
+                Self::Map(entries) => {
+                    parts.extend(entries.iter().map(|(_, value)| value));
+                    entries.iter().map(|(key, _)| key.len() as u64).sum()
+                }
+            });
+        }
+        total
+    }
+
     /// The member of a map under `key`.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Self> {
@@ -676,7 +699,7 @@ pub(crate) fn message_content(
             }
         });
     }
-    Ok(Value::List(parts))
+    Ok(Value::list(parts))
 }
 
 /// The text one message's content becomes, with each placeholder replaced by its modality marker.

@@ -7,6 +7,7 @@
 
 use crate::chat::{
     ChatMessage, ChatRole, Conversation, MessageSegment, Modality, ModalityInput, RoleSet,
+    TemplateData,
 };
 use crate::error::TemplateRefusal;
 use crate::jinja::MAX_NAMESPACES;
@@ -15,7 +16,6 @@ use crate::template::{
     ConversationTemplate, PromptOrigin, RenderOptions, RenderedPrompt, TemplateFormat,
     TemplateVersion,
 };
-use std::time::Duration;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_processors::{
     AssertedBundleCoverage, ProcessorRefusal, Sandbox, SandboxBudget, SignedComponentRole,
@@ -261,35 +261,233 @@ fn template_evaluation_is_sandboxed() {
         processor_refusal(&refusal),
         ProcessorRefusal::SandboxMemoryExhausted { budget: 1, .. }
     ));
+}
 
-    // And the wall clock stops a template that would otherwise finish. The conversation is long
-    // enough that the evaluation cannot possibly complete inside a microsecond, and lowering the
-    // wall clock sets the clock interval to one so the deadline is checked on every step.
-    let many = Conversation::new(
-        (0..200)
-            .map(|_| {
-                ChatMessage::user(vec![MessageSegment::text("aaaaaaaaaa")]).expect("a user turn")
-            })
-            .collect(),
+/// Two loops of 65,536 turns in each other around `body`: four billion turns, which no budget waits for.
+fn endless(before: &str, body: &str) -> String {
+    format!(
+        "{before}{{% for a in range(65536) %}}{{% for b in range(65536) %}}{body}{{% endfor %}}{{% endfor %}}"
     )
-    .expect("a two-hundred-turn conversation");
-    let deadline = SandboxBudget::strict()
-        .with_wall_clock(Duration::from_micros(1))
-        .expect("lowering the wall clock");
-    let refusal = render(
-        &template,
-        &coverage,
-        &many,
-        RenderOptions::plain(),
-        deadline,
-    )
-    .expect_err("a microsecond is not enough for two hundred turns");
-    assert!(matches!(
-        processor_refusal(&refusal),
-        ProcessorRefusal::SandboxDeadlineExceeded {
-            budget_micros: 1,
-            ..
+}
+
+/// `ns.t`, a text of 64 KiB the template made, and `l`, a list of 65,536 numbers.
+const LARGE: &str = "{% set ns = namespace(t='abcdefgh') %}{% for i in range(13) %}\
+     {% set ns.t = ns.t + ns.t %}{% endfor %}{% set l = range(65536) %}";
+
+/// **A template that never ends is stopped by the work it did**, whatever it spends its turns on, and the refusal is the
+/// step budget's: no clock is read, so the same template stops at the same step on every host.
+///
+/// **Mutation, `jinja.rs`: delete the `step` at the head of a loop's turn.** The empty loops never end.
+#[test]
+fn a_template_that_never_ends_is_stopped_by_its_work() {
+    let budget = SandboxBudget::strict()
+        .with_steps(300_000)
+        .expect("lowering steps");
+    for body in [
+        "",
+        "{% if loop.last %}{% endif %}",
+        "{% set x = {'a': 1, 'b': 2} %}",
+        "{% set x = 'a' + 'b' %}",
+        "{% set x = ns.t | upper %}",
+        "{% set x = ns.t.split('a') %}",
+        "{% set x = l + l %}",
+        "{% set x = l | sort %}",
+    ] {
+        let template = jinja_template(&endless(LARGE, body), BosEosPolicy::none());
+        let refusal = render(
+            &template,
+            &coverage_for(&[&template]),
+            &two_turns(),
+            RenderOptions::plain(),
+            budget,
+        )
+        .expect_err("four billion turns");
+        assert!(
+            matches!(
+                processor_refusal(&refusal),
+                ProcessorRefusal::SandboxStepsExhausted {
+                    budget: 300_000,
+                    ..
+                }
+            ),
+            "{body}: {refusal}"
+        );
+    }
+}
+
+/// **What a construct costs beyond its own step is spent**: a text copied or gone through, a list walked, joined or
+/// ordered. The step budget bounds the time only because of it: ten turns over 64 KiB are not ten steps.
+///
+/// **Mutation, `jinja.rs`: delete any one of the `read`, `copy`, `walk`, `keep` or `order` calls a row names.** Its row
+/// spends less than the row's least.
+#[test]
+fn a_step_that_does_more_work_spends_more_steps() {
+    const TEXT: u64 = 64 * 1024;
+    const ITEMS: u64 = 65_536;
+    let spent = |body: &str| {
+        let source = format!("{LARGE}{{% for i in range(10) %}}{body}{{% endfor %}}");
+        let template = jinja_template(&source, BosEosPolicy::none());
+        render(
+            &template,
+            &coverage_for(&[&template]),
+            &two_turns(),
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .unwrap_or_else(|refusal| panic!("{body}: {refusal}"))
+        .usage
+        .steps
+    };
+    let nothing = spent("");
+    for (body, least) in [
+        ("{% set x = ns.t %}", TEXT / 1_024),
+        ("{% set x = ns.t | upper %}", TEXT / 64),
+        ("{% set x = ns.t | tojson %}", TEXT / 64),
+        ("{% set x = ns.t.strip('xyz') %}", 3 * TEXT / 64),
+        ("{% set x = ns.t.split('a') %}", TEXT / 8),
+        ("{% set x = ns.t[1:] %}", TEXT / 4),
+        ("{% if 'zz' in ns.t %}{% endif %}", TEXT / 64),
+        ("{% set x = range(65536) %}", ITEMS / 4),
+        ("{% if 70000 in l %}{% endif %}", ITEMS / 4),
+        ("{% if l == l %}{% endif %}", ITEMS / 4),
+        ("{% set x = l + l %}", ITEMS),
+        ("{% set x = l | sort %}", 16 * ITEMS / 4),
+        ("{% set x = l | unique %}", 16 * ITEMS / 4),
+        ("{% set x = l | tojson %}", ITEMS / 4),
+    ] {
+        let more = spent(body).saturating_sub(nothing);
+        assert!(more >= 10 * least, "{body}: {more} steps for ten turns");
+    }
+}
+
+/// **A heavy template renders on a host whose every processor is taken, in the steps it takes on an idle one.** The
+/// template has the shape of the heaviest one served (a chat of 512 messages in which every turn scans every later one);
+/// it was refused past a quarter of a second of wall clock.
+///
+/// **Mutation, `sandbox.rs`: refuse an evaluation by the time it took.** The loaded render is refused.
+#[test]
+fn a_heavy_template_renders_on_a_loaded_host_in_the_same_steps() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let source = "{%- for message in messages -%}\
+        {%- set idx = loop.index0 -%}\
+        {%- set run = namespace(open=true, n=0) -%}\
+        {%- for m in messages[idx:] -%}\
+        {%- if m.role != message.role -%}{%- set run.open = false -%}{%- endif -%}\
+        {%- if run.open and m.content is string and m.content -%}{%- set run.n = run.n + 1 -%}{%- endif -%}\
+        {%- endfor -%}\
+        {{ message.role }}:{{ message.content }}:{{ run.n }};\
+        {%- endfor -%}";
+    let template = jinja_template(source, BosEosPolicy::none());
+    let coverage = coverage_for(&[&template]);
+    let turns = (0..512)
+        .map(|turn| {
+            let text = vec![MessageSegment::text(&format!("turn {turn}"))];
+            if turn % 2 == 0 {
+                ChatMessage::user(text)
+            } else {
+                ChatMessage::assistant(text)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .expect("512 turns");
+    let conversation = Conversation::new(turns).expect("the longest conversation");
+    let rendered = || {
+        render(
+            &template,
+            &coverage,
+            &conversation,
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .expect("the longest conversation renders")
+    };
+    let idle = rendered();
+    let done = AtomicBool::new(false);
+    let loaded = std::thread::scope(|scope| {
+        for _ in 0..2 * std::thread::available_parallelism().map_or(4, usize::from) {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
         }
+        let loaded = rendered();
+        done.store(true, Ordering::Relaxed);
+        loaded
+    });
+    assert_eq!(loaded.text, idle.text);
+    assert_eq!(loaded.usage, idle.usage);
+    assert!(
+        idle.usage.steps < SandboxBudget::strict().steps() / 2,
+        "{:?}",
+        idle.usage
+    );
+}
+
+/// **What a scope bound is given back when the scope ends**, and a value nothing binds when it is used: a loop over a
+/// large text or list holds one turn's copies, never the sum of its turns' (a chat of 512 messages was charged 276 MB by
+/// a template that held 4).
+///
+/// **Mutation, `jinja.rs`: end a scope without the release.** The copies of the first turns fill the budget.
+#[test]
+fn a_scope_gives_back_what_it_held() {
+    let text = "x".repeat(200_000);
+    let conversation = Conversation::new(vec![
+        ChatMessage::user(vec![MessageSegment::text(&text)]).expect("a user turn"),
+    ])
+    .expect("a conversation");
+    let source = "{% macro twice(a) %}{{ a }}{{ a }}{% endmacro %}\
+        {% for i in range(40) %}{% set x = messages[0].content %}{% set y = twice(x) %}\
+        {% set z %}{{ x }}{% endset %}{% set l = range(65536) %}{% set s = x[1:] %}{% endfor %}done";
+    let template = jinja_template(source, BosEosPolicy::none());
+    let rendered = render(
+        &template,
+        &coverage_for(&[&template]),
+        &conversation,
+        RenderOptions::plain(),
+        SandboxBudget::for_content(200_000 * 8),
+    )
+    .expect("one turn's copies at a time");
+    assert_eq!(rendered.text, "done");
+    assert!(
+        rendered.usage.peak_memory_bytes < 4 << 20,
+        "{:?}",
+        rendered.usage
+    );
+}
+
+/// **A list nested in itself past the bound is refused by its depth**, not by the stack that would copy or drop it, and
+/// one that doubles at every turn by the parts a walk of it finds.
+///
+/// **Mutation, `jinja.rs`: delete the depth check of `weighed`.** The nesting ends in the step budget; with the walk
+/// unbounded the doubling does not end.
+#[test]
+fn a_value_nested_or_doubled_without_end_is_refused() {
+    let one = |value: &str| {
+        let source = endless(
+            "{% set ns = namespace(a=[none]) %}",
+            &format!("{{% set ns.a = {value} %}}"),
+        );
+        let template = jinja_template(&source, BosEosPolicy::none());
+        render(
+            &template,
+            &coverage_for(&[&template]),
+            &two_turns(),
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .expect_err("a value without end")
+    };
+    assert_eq!(
+        one("[ns.a]"),
+        TemplateRefusal::NestingTooDeep {
+            depth: crate::jinja::MAX_VALUE_DEPTH + 1,
+            allowed: crate::jinja::MAX_VALUE_DEPTH,
+        }
+    );
+    assert!(matches!(
+        processor_refusal(&one("[ns.a, ns.a]")),
+        ProcessorRefusal::SandboxStepsExhausted { .. }
     ));
 }
 
@@ -423,6 +621,62 @@ fn undefined_variable_is_refused_rather_than_rendered_as_nothing() {
             path: "nowhere".to_owned()
         }
     );
+}
+
+/// **A schema is the client's, and what it leaves out or writes in another kind is read as Jinja reads it**: a missing key
+/// writes nothing, is the empty text to a filter and equals no text; a flag has no keys; a text filter reads a list, a flag
+/// and `none` as Python writes them. Each row's text is Jinja2 3.1's.
+///
+/// **Mutations.** Refuse an undefined's `upper`, or a flag's key: the tools of a client's own schema are refused.
+#[test]
+fn what_a_schema_leaves_out_is_read_as_jinja_reads_it() {
+    let text = |value: &str| TemplateData::Text(value.to_owned());
+    let schema = TemplateData::Map(vec![
+        (
+            "kinds".to_owned(),
+            TemplateData::List(vec![text("string"), text("it's"), TemplateData::Null]),
+        ),
+        ("closed".to_owned(), TemplateData::Bool(false)),
+        ("least".to_owned(), TemplateData::Decimal("0.25".to_owned())),
+        ("nothing".to_owned(), TemplateData::Null),
+        (
+            "map".to_owned(),
+            TemplateData::Map(vec![("a\n".to_owned(), TemplateData::Integer(1))]),
+        ),
+    ]);
+    for (expression, expected) in [
+        ("s['type'] | upper", ""),
+        ("s.type | lower | trim", ""),
+        ("s['type']", ""),
+        ("'<' ~ s.type ~ '>'", "<>"),
+        ("s['type'] == 'string'", "False"),
+        ("s['type'] != 'string'", "True"),
+        ("s['type'] == s['format']", "True"),
+        ("'a' if s.type | upper == 'STRING' else 'b'", "b"),
+        ("s['closed']['description']", ""),
+        ("s.closed.description is defined", "False"),
+        ("s.nothing.description", ""),
+        ("s.least['type'] | upper", ""),
+        ("s['kinds'] | upper", "['STRING', \"IT'S\", NONE]"),
+        ("s.map | string", "{'a\\n': 1}"),
+        ("s.closed | string", "False"),
+        ("s.closed", "False"),
+        ("s.nothing | string", "None"),
+        ("s.least", "0.25"),
+        ("s.least | tojson", "0.25"),
+        ("s.map | tojson", "{\"a\\n\": 1}"),
+    ] {
+        let source = format!("{{% set s = tools[0] %}}{{{{ {expression} }}}}");
+        let template = jinja_template(&source, BosEosPolicy::none());
+        let rendered = render(
+            &template,
+            &coverage_for(&[&template]),
+            &two_turns(),
+            RenderOptions::plain().with_tools(vec![schema.clone()]),
+            SandboxBudget::strict(),
+        );
+        assert_eq!(rendered.expect(expression).text, expected, "{expression}");
+    }
 }
 
 #[test]
@@ -1400,11 +1654,11 @@ fn every_construct_qwens_template_needs_is_evaluated() {
             "{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}\
              {%- for m in messages %}{%- set ns.multi_step_tool = false %}{%- endfor %}\
              {{ ns.multi_step_tool }}/{{ ns.last_query_index }}",
-            "false/1",
+            "False/1",
         ),
         (
             "{{- 'x'.startswith('x') }}{{ 'x'.endswith('y') }}",
-            "truefalse",
+            "TrueFalse",
         ),
         // `qwen36-27b-NVFP4`'s template reads a turn's reasoning out of its content with these
         // (TF-P02-068 phase C item 3); Python's semantics, including the kept empty pieces.
@@ -1495,13 +1749,22 @@ fn every_construct_gemma4s_template_needs_is_evaluated() {
         ),
         (
             "{{- messages[0].get('role') }}|{{ messages[0].get('reasoning') is none }}|{{ messages[0].get('x', 'd') }}",
-            "system|true|d",
+            "system|True|d",
         ),
         (
             "{%- if messages[0]['nothing'] %}x{%- else %}absent{%- endif %}",
             "absent",
         ),
         ("{{- messages[0].get('name') or 'unknown' }}", "unknown"),
+        (
+            // the comma between a tool's required parameters: an inline `if` without an `else`
+            "{%- for r in ['a', 'b'] -%}<{{- r -}}>{{- ',' if not loop.last -}}{%- endfor -%}",
+            "<a>,<b>",
+        ),
+        (
+            "{%- set x = 'a' if false -%}{%- if x %}x{%- else %}none{%- endif %}{{ x is defined }}",
+            "noneFalse",
+        ),
         (
             "{%- if messages[0]['role'] == 'system' %}eq{%- endif %}",
             "eq",
@@ -1560,7 +1823,7 @@ fn every_construct_qwen4s_template_added_is_evaluated() {
         ("{%- generation -%}x{{ 'y' }}{%- endgeneration %}", "xy"),
         (
             "{{- 'role' in messages[0] }}{{ 'reasoning_content' in messages[0] }}",
-            "truefalse",
+            "TrueFalse",
         ),
     ];
     for (fragment, expected) in WRITTEN {
@@ -1634,7 +1897,7 @@ fn every_construct_muse_glimmers_template_added_is_evaluated() {
             "{{- false is sameas false }}{{ 0 is sameas false }}{{ none is sameas none }}\
              {{ messages[0].missing is sameas false }}{{ messages[0].missing is not sameas false }}\
              {{ true is sameas(true) }}{{ 'false' is sameas false }}",
-            "truefalsetruefalsetruetruefalse",
+            "TrueFalseTrueFalseTrueTrueFalse",
         ),
         (
             "{%- for k, v in {'a': 1, 'b': 'x'}.items() -%}{{ k }}={{ v }};{%- endfor -%}",
@@ -1913,10 +2176,16 @@ fn namespaces_are_bounded_and_a_long_chat_fits() {
     .expect("a list of namespaces walked");
     assert_eq!(walked.text, "12");
 
-    // a range of 65,536 numbers in each of 256 iterations: some 134 MB if each were not charged, past the 8 MiB
-    // budget at the 17th
+    // a range of 65,536 numbers in each of 64 iterations: given back where nothing keeps it, past the 8 MiB budget at
+    // the 16th where a list does
+    let rendered = render_plain(
+        "{%- for i in range(64) -%}{%- if range(65536) | length -%}{%- endif -%}{%- endfor -%}done",
+        &two_turns(),
+    )
+    .expect("one range at a time");
+    assert_eq!(rendered.text, "done");
     let refusal = render_plain(
-        "{%- for i in range(256) -%}{%- if range(65536) | length -%}{%- endif -%}{%- endfor -%}",
+        "{%- set ns = namespace(l=[]) -%}{%- for i in range(64) -%}{%- set ns.l = ns.l + [range(65536)] -%}{%- endfor -%}",
         &two_turns(),
     )
     .expect_err("nested ranges past the memory budget");
@@ -2280,7 +2549,7 @@ fn a_namespace_attribute_survives_the_loop_that_assigned_it() {
         )
     };
 
-    assert_eq!(one(&surviving).expect("renders").text, "true");
+    assert_eq!(one(&surviving).expect("renders").text, "True");
     assert!(
         matches!(
             one(&not_a_namespace)
@@ -2892,7 +3161,7 @@ fn filtered_loops_keep_optional_names_and_map_access_bounded() {
     );
     assert!(matches!(
         apply("{% for x in messages if false %}{{ x }}{% endfor %}"),
-        Err(TemplateRefusal::MalformedSource { .. })
+        Err(TemplateRefusal::OptionalNotSupplied { .. })
     ));
     assert_eq!(
         apply("{% for x in messages if true %}{{ x.role }}{% endfor %}").unwrap(),
@@ -2906,6 +3175,10 @@ fn filtered_loops_keep_optional_names_and_map_access_bounded() {
         apply("{% if json_schema_unknown is defined %}x{% endif %}"),
         Err(TemplateRefusal::UnknownVariable { .. })
     ));
+    assert_eq!(
+        apply("{% set x = 'a' if false %}<{{ x | upper }}>").unwrap(),
+        "<>"
+    );
     for source in [
         "{{ messages | map('upper',attribute='content') }}",
         "{{ messages | map(attribute='unknown.field') }}",
@@ -2915,6 +3188,9 @@ fn filtered_loops_keep_optional_names_and_map_access_bounded() {
         "{{ json_schema }}",
         "{{ response_format }}",
         "{{ undeclared is defined }}",
+        "{{ 'a' + ('b' if false) }}",
+        "{% set x = 'a' if false %}{{ x | length }}",
+        "{% set x = 'a' if false %}{% for y in x %}{{ y }}{% endfor %}",
     ] {
         assert!(apply(source).is_err(), "{source}");
     }

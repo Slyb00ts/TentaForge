@@ -1029,10 +1029,11 @@ pub(crate) trait StepEngine {
     fn reads_side_rows(&self) -> bool {
         false
     }
-    /// **Whether a chained round of this engine may read its tokens from the round before** (ABI 79, `side-rows-behind`):
-    /// its side rows land behind it by [`Self::stage_side_rows_behind`]. A side-reading engine that answers `false` is
-    /// given every token.
-    fn chains_behind(&self) -> bool {
+    /// **Whether a chained round of `rows` may read its tokens from the round before** (ABI 79, `side-rows-behind`): its
+    /// side rows land behind it by [`Self::stage_side_rows_behind`]. A side-reading engine that answers `false` is given
+    /// every token of the round. An engine answers `true` only for a round whose calls behind the host word are a fixed
+    /// few: the thread that queues them stores the word.
+    fn chains_behind(&self, _rows: &[StepRow]) -> bool {
         false
     }
     /// **Lets a round that waits for its side rows run on whatever its page holds** (its ticket is being abandoned: its

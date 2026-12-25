@@ -23,6 +23,13 @@
 //! the wait. The stage word (`stage_side_rows_behind`, given the picks the host collected) embeds each token, writes the
 //! page and stores the word, releasing the pass. The pass, its launches and its rows are the given round's: only when
 //! the token-dependent words land moves. A round whose rows never land is released at its collect and fails.
+//!
+//! **What stands behind the wait is one recorded graph and a fixed few calls**, never a pass's kernels: the serving
+//! thread that queues them is the one that stores the word, a stream's queue holds fewer launches than one pass makes, and
+//! a launch that finds it full waits inside the driver for the card, which waits for the word. So a round goes behind only
+//! where its count's graph stands at its reach ([`NvidiaStreamEngine::chains_behind`]); any other round is given its
+//! tokens. Behind the wait stand the two copies of its page, the graph, the pick, the picks' copy and the closing event;
+//! the drafter's append, a launch or more a drafter layer, is queued once the word is stored.
 
 use std::sync::PoisonError;
 
@@ -33,6 +40,7 @@ use crate::emitter::kernels::greedy_pick;
 use crate::engine::{CardStepFlight, ChainPlan, EngineError, StepRow, fail};
 use crate::row_staging::RowStaging;
 
+use super::graph::DecodeRoad;
 use super::step::RoutedStreamPass;
 use super::{NvidiaStreamEngine, R};
 
@@ -187,27 +195,19 @@ impl NvidiaStreamEngine {
         !self.verify_pending()
     }
 
-    /// **Whether a round behind one in flight may read its tokens from that round's picks** (ABI 79): the card waits on
-    /// a host word.
-    pub(crate) fn chains_behind(&self) -> bool {
-        self.chains() && self.chain_memory().turn.is_some()
+    /// **Whether a decode round of `rows` behind one in flight may read its tokens from that round's picks** (ABI 79): the
+    /// card waits on a host word, and the round is one recorded graph ([`DecodeRoad::Replay`]). A round of any other road is
+    /// given its tokens.
+    pub(crate) fn chains_behind(&self, rows: &[StepRow]) -> bool {
+        self.chains()
+            && self.chain_memory().turn.is_some()
+            && self.road_of(rows) == DecodeRoad::Replay
     }
 
     /// **Whether queueing a decode round of `rows` behind one in flight would make the host wait for the card**: a decode
     /// graph of its rows not recorded yet, or recorded at another reach (a capture or a retarget waits for the stream).
     pub(crate) fn chain_drains(&self, rows: &[StepRow]) -> bool {
-        let m = rows.len() as u32;
-        if !self.graph_set.enabled() || m > self.graph_rows {
-            return false;
-        }
-        let reached = rows
-            .iter()
-            .map(|row| (row.position / crate::engine::CUDA_POOL_BLOCK_POSITIONS) as usize + 1)
-            .max()
-            .unwrap_or(1)
-            .min(self.limits.max_blocks);
-        let reach = super::graph::decode_reach(reached, self.limits.max_blocks) as u32;
-        self.graph_set.recorded_grid(m) != Some(reach)
+        self.road_of(rows) == DecodeRoad::Record
     }
 
     /// **Queues a greedy decode round of `rows` (one row a seat) and returns without waiting**: its row words uploaded in
@@ -245,10 +245,11 @@ impl NvidiaStreamEngine {
                 ));
             }
         };
-        if behind && !self.chains_behind() {
-            return Err(EngineError(
-                "this card waits on no host word: a round is given its tokens".into(),
-            ));
+        if behind && !self.chains_behind(rows) {
+            return Err(EngineError(format!(
+                "a round of {} rows is not one recorded graph behind a host word: it is given its tokens",
+                rows.len()
+            )));
         }
         // a round behind waits for the one before it to be staged (the host stages it before it enqueues the next)
         if behind
@@ -302,8 +303,13 @@ impl NvidiaStreamEngine {
             self.queue_picks(shape.m as usize, slot)?;
             self.last_per_seat = 1;
             self.last_seats = shape.m as usize;
-            // the drafter appends the round's rows behind it, through its own staging, its seats' steps noted chained
-            self.drafter_follow(rows, true)
+            // the drafter appends the round's rows behind it, through its own staging, its seats' steps noted chained; a
+            // round that waits for its rows is followed once they are staged ([`Self::chain_stage_behind`])
+            if behind {
+                Ok(())
+            } else {
+                self.drafter_follow(rows, true)
+            }
         })();
         self.staged_puts.set(false);
         self.behind_rows.set(false);
@@ -409,13 +415,13 @@ impl NvidiaStreamEngine {
     /// record answered as no token by the host's book), `rows` their n-gram rows, `None` for a round none of whose rows
     /// takes one (every key `None`, `ChainedRounds::behind_takes_no_row`: no stage crosses for it, and every row reads
     /// token zero's rows). Each token is embedded into the round's page beside its n-gram rows, and the word is stored.
-    /// Admitted whole before any effect.
+    /// Admitted whole before any effect. The drafter's append of the round's rows is queued behind it then.
     ///
     /// # Errors
     /// No round waiting, keys that are not its rows (by seat and position), side rows of another shape or missing a key,
     /// a token past the word table, or a driver refusal.
     pub(crate) fn chain_stage_behind(
-        &self,
+        &mut self,
         keys: &[Option<SideRowKey>],
         rows: Option<&StepSideRows>,
     ) -> R<()> {
@@ -493,7 +499,8 @@ impl NvidiaStreamEngine {
         if let Some(waiting) = turn.waiting.as_mut() {
             waiting.staged = true;
         }
-        Ok(())
+        drop(side);
+        self.drafter_follow(&waiting_rows, true)
     }
 
     /// **Waits for the round of `flight` and answers its pick records** from pick slot `slot`. A round still waiting for

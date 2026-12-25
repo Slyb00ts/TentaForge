@@ -2923,11 +2923,11 @@ impl StepEngine for NvidiaResidentEngine {
         )
     }
 
-    fn chains_behind(&self) -> bool {
+    fn chains_behind(&self, rows: &[StepRow]) -> bool {
         match self {
-            Self::Stream(engine) => StepEngine::chains_behind(&**engine),
-            Self::StreamSpan(engine) => StepEngine::chains_behind(&**engine),
-            Self::StreamGroup(engine) => StepEngine::chains_behind(&engine.engine),
+            Self::Stream(engine) => StepEngine::chains_behind(&**engine, rows),
+            Self::StreamSpan(engine) => StepEngine::chains_behind(&**engine, rows),
+            Self::StreamGroup(engine) => StepEngine::chains_behind(&engine.engine, rows),
             _ => false,
         }
     }
