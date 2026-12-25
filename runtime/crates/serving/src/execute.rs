@@ -29606,6 +29606,16 @@ impl ExecutorFlowRuntime {
             .unwrap_or(false)
     }
 
+    /// Whether a request is live on a seat other than `slot`'s.
+    fn another_is_active(&self, slot: RequestSlotId) -> bool {
+        self.active.try_borrow().is_ok_and(|seats| {
+            seats
+                .iter()
+                .enumerate()
+                .any(|(seat, live)| *live && seat != slot.get() as usize)
+        })
+    }
+
     /// The next use stamp: strictly larger than every one handed out before (on a shared device, by any of its models).
     fn next_use(&self) -> u64 {
         if let Some(room) = &self.device_room {
@@ -30709,8 +30719,21 @@ impl ExecutorFlowRuntime {
             // that close the gap, least recently used first, are given back now, each one whose image a tier below
             // already holds as at its demotion's landing and each one with no lower copy dropped; a seating never waits
             // for an export, a spill or a move in flight while the cache alone closes its gap
+            //
+            // **and only where it closes** (decision 7 holds here too; the 3090's writers of 2026-12-25: a promise short of what
+            // a live prompt held emptied the cache at each ask, waited for that prompt all the same, and every next turn
+            // came back cold): the cache, the idle seats and the room on its way short of the gap give nothing while
+            // another request is live, whose end makes the room; with none live nothing else ever would, so what is
+            // cached goes
             if room_for == RoomFor::Request {
-                let instant = self.reclaimable_at_once(self.cached_room(gap, room_for));
+                let cached = self.cached_room(gap, room_for);
+                let left = gap.saturating_sub(self.demotions_coming());
+                let closes = !matches!(room_plan(left, cached.clone(), &idle), RoomPlan::Refuse);
+                let instant = if closes || !self.another_is_active(slot) {
+                    self.reclaimable_at_once(cached)
+                } else {
+                    Vec::new()
+                };
                 if !instant.is_empty() {
                     self.reclaim_cached(&instant, "reserve")?;
                     continue;

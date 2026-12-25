@@ -3284,32 +3284,96 @@ impl<E: StepEngine> ServedModel<E> {
             .hold_promised_records(Some(account), self)
     }
 
+    /// **Holds the standing promises, making the room their records lack** (a writer's prompt on a 3090 of 2026-12-25 waited
+    /// 47 s with 1,064 of the card's 1,280 backed blocks free: the hold for the state pages lacked 15 MB, the free blocks
+    /// lay scattered below a held one, and the promise was refused where the step that maps those pages would have moved
+    /// it): the drafter's spare rings go back first, then the pool is compacted as a step's record compacts it
+    /// ([`Self::record_room`]), and only where the blocks kept on the card leave no such room is it short.
+    ///
     /// **A fresh promise the hold refuses for its verify records alone runs undrafted** (the series review's H1, the
     /// coordinator's rule of 2026-12-12): its shadow is struck from the records the hold states and the hold is asked
     /// again; where that holds, the seat's drafter is left out (its texts at `T = 0` are the drafted ones), else its
-    /// drafting mark is restored and `short` answered. Only a seat promised afresh in this call, never the pool
-    /// warm-up's (it measures its draft and verify passes), and only a seat that still drafts.
-    fn hold_undrafted(
+    /// drafting mark is restored. Only a seat promised afresh in this call, never the pool warm-up's (it measures its draft
+    /// and verify passes), and only a seat that still drafts.
+    ///
+    /// Answers `None` where the hold stands, else what [`Self::hold_compacting`] answered last.
+    ///
+    /// # Errors
+    /// As [`Self::cut_moving`].
+    fn hold_making_room(
         &mut self,
         seat: usize,
-        short: tenta_cache::one_budget::Shortfall,
-    ) -> Result<(), tenta_cache::one_budget::Shortfall> {
-        if self.fresh_promise != Some(seat)
+    ) -> NvidiaResult<Option<(tenta_cache::one_budget::Shortfall, usize)>> {
+        if self.hold_promises().is_ok() {
+            return Ok(None);
+        }
+        let _ = self.give_back_spares();
+        let short = self.hold_compacting()?;
+        if short.is_none()
+            || self.fresh_promise != Some(seat)
             || self.warm_up_seat == Some(seat)
             || tenta_pool_runtime::RecordDemand::verify_records_of(&*self, seat) == 0
         {
-            return Err(short);
+            return Ok(short);
         }
         self.engine.state_draft(seat, false);
-        if self.hold_promises().is_err() {
+        let undrafted = self.hold_compacting()?;
+        if undrafted.is_some() {
             self.engine.state_draft(seat, true);
-            return Err(short);
+            return Ok(undrafted);
         }
         self.engine.drafter_leave_out(seat, true);
         eprintln!(
             "tenta-backend-nvidia drafter_left_out seat={seat} reason=its-verify-records-lack-the-hold"
         );
-        Ok(())
+        Ok(None)
+    }
+
+    /// **The standing promises' hold, over a pool compacted for it** ([`Self::hold_promises`]): where the budget lacks the
+    /// hold's bytes and the blocks kept on the card fit the extents that would be left without them, those blocks move
+    /// below and the extents go back ([`Self::record_room`]). `None` where the hold stands; else the ledger's shortfall and
+    /// the card blocks that must go before such a compaction makes the room ([`Self::blocks_in_the_way`]), nothing moved.
+    ///
+    /// # Errors
+    /// As [`Self::cut_moving`].
+    fn hold_compacting(
+        &mut self,
+    ) -> NvidiaResult<Option<(tenta_cache::one_budget::Shortfall, usize)>> {
+        let Err(short) = self.hold_promises() else {
+            return Ok(None);
+        };
+        // (the whole hold, not its rise: the budget's free bytes a give is counted from leave out other workspaces' holds
+        // alone, never this one's)
+        let wanted = self.seats.shared().with_stored_hold(
+            tenta_pool_runtime::RecordDemand::records_still_wanted(&*self, None, false),
+        );
+        let in_the_way = self.blocks_in_the_way(wanted);
+        if in_the_way > 0 {
+            return Ok(Some((short, in_the_way)));
+        }
+        self.record_room(wanted)?;
+        Ok(self.hold_promises().err().map(|short| (short, 0)))
+    }
+
+    /// **The card blocks that must go before the pool can give back what `map` bytes of records lack**: those kept on the
+    /// card ([`Self::blocks_kept_on_card`]) past the extents such a give leaves; zero where a compaction alone makes the
+    /// room, and for a pool not backed in extents.
+    fn blocks_in_the_way(&mut self, map: u64) -> usize {
+        let (Some(extents), Some(floor)) = (self.seats.shared().extents, self.give_floor(map))
+        else {
+            return 0;
+        };
+        self.blocks_kept_on_card()
+            .saturating_sub(extents.limit(floor))
+    }
+
+    /// **The extents left once the top ones covering `map` bytes beside the budget's free bytes are given back** (the floor
+    /// the cut's own give reads, `Give::For`: the scratch block's extent is never one it unmaps); `None` for a pool cut at
+    /// its size.
+    fn give_floor(&mut self, map: u64) -> Option<usize> {
+        let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
+        let (arena, _, _) = tenta_pool_runtime::SpillDevice::split_mut(&mut device);
+        pool.give_floor(&*arena, map)
     }
 
     /// **Whether another workspace shares this one's card budget** (under one byte budget with an account).
@@ -3686,12 +3750,7 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // the spills that landed are the room's first
         tenta_pool_runtime::SeatPool::advance_spill_jobs(self)?;
-        let floor = {
-            let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
-            let (arena, _, _) = tenta_pool_runtime::SpillDevice::split_mut(&mut device);
-            pool.give_floor(&*arena, map)
-        };
-        let Some(floor) = floor else {
+        let Some(floor) = self.give_floor(map) else {
             return Ok(None);
         };
         // the spill's count is the shared road's (`card_room_for`: the blocks past what the card keeps, the road's own
@@ -3754,12 +3813,7 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(None);
         }
         tenta_pool_runtime::SeatPool::advance_spill_jobs(self)?;
-        let floor = {
-            let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
-            let (arena, _, _) = tenta_pool_runtime::SpillDevice::split_mut(&mut device);
-            pool.give_floor(&*arena, map)
-        };
-        let Some(floor) = floor else {
+        let Some(floor) = self.give_floor(map) else {
             return Ok(None);
         };
         let count = kept.saturating_sub(extents.limit(floor));
@@ -3792,13 +3846,7 @@ impl<E: StepEngine> ServedModel<E> {
         if tenta_pool_runtime::budget_free(self.account()) >= map {
             return Ok(None);
         }
-        // the floor the cut's own give reads (`Give::For`): the scratch block's extent is never one it unmaps
-        let floor = {
-            let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
-            let (arena, _, _) = tenta_pool_runtime::SpillDevice::split_mut(&mut device);
-            pool.give_floor(&*arena, map)
-        };
-        let Some(floor) = floor else {
+        let Some(floor) = self.give_floor(map) else {
             return Ok(None);
         };
         let target = extents.extents_for(in_use).max(floor);
@@ -4287,28 +4335,26 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // **The promise is held in the device's ledger** (the memory plan's A12, the Mac's point 1): the bytes of the blocks
         // promised and not yet held are no other workspace's to map, so a promised growth never comes back short because
-        // another model on the card mapped first; a hold the ledger refuses takes the promise back and answers the shortfall
-        // (spare drafter rings give their records back first: a hold they alone refuse is no shortfall)
+        // another model on the card mapped first; a hold the ledger refuses once its room was made
+        // ([`Self::hold_making_room`]) takes the promise back and answers the shortfall: beside the budget's free bytes in
+        // blocks, the blocks that must go before the pool can give the hold's bytes back, so the host gives a cached prefix
+        // only where that closes the gap
         if shortfall.is_none()
-            && let Err(short) = self
-                .hold_promises()
-                .or_else(|short| {
-                    if self.give_back_spares() {
-                        self.hold_promises()
-                    } else {
-                        Err(short)
-                    }
-                })
-                .or_else(|short| self.hold_undrafted(seat, short))
+            && let Some((short, in_the_way)) = self.hold_making_room(seat)?
         {
             let block = self.seats.block();
             self.seats.reserve(seat, before * block)?;
             let block = self.seats.block_bytes().max(1);
             rings_short = None;
-            shortfall = Some((
-                usize::try_from(short.asked.div_ceil(block)).unwrap_or(usize::MAX),
-                usize::try_from(short.free / block).unwrap_or(usize::MAX),
-            ));
+            let room = usize::try_from(short.free / block).unwrap_or(usize::MAX);
+            let wanted = if in_the_way > 0 {
+                room.saturating_add(in_the_way)
+            } else {
+                usize::try_from(short.asked.div_ceil(block))
+                    .unwrap_or(usize::MAX)
+                    .max(room.saturating_add(1))
+            };
+            shortfall = Some((wanted, room));
         }
         // the rings' shortfall stands only for a shortfall the rings decided, less the blocks the limit gained since (the
         // recurrent pages and the idle seats' drafter rings given back above raise it, the streaming rings unchanged)
@@ -9192,6 +9238,60 @@ mod tests {
         );
         assert_eq!(served.seats().blocks_of(1, 2).expect("seat 1"), vec![0, 1]);
         assert_eq!(arenas_of(&served).mapped_in_every_arena(), vec![0, 2]);
+    }
+
+    /// **A promise takes its state page's room from the scattered free blocks before it is refused** (the 3090's writers of
+    /// 2026-12-25: refused for 15 MB with 1,064 of 1,280 backed blocks free, and nothing but a seat's end changed it): two
+    /// extents backed under a budget of 8 blocks and half a page, seat 1's two blocks high (4 and 5) once seat 0's went
+    /// back; seat 0's promise of 2 blocks, whose page lacks half its bytes, moves 4 and 5 to 0 and 1, gives extent 1 back
+    /// and is granted. Where seat 1 holds 5 blocks, those and the 2 promised pass the one extent left by 3: the promise is
+    /// refused, the answer names those 3 past the room and nothing moves; cut to 2 blocks, the same promise is granted.
+    /// **Mutation caught:** the compaction left out (the first promise is refused), or the page's bytes answered as blocks
+    /// (the host is told a gap no freed block closes).
+    #[test]
+    fn a_promise_takes_its_pages_room_from_scattered_free_blocks() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let page = FakeEngine::default().state_page_bytes();
+        let backed = |held: usize| {
+            let mut served = served_on_one_budget(&ledger, (10, 8), 8 * block + page / 2, page);
+            assert_eq!(
+                tenta_pool_runtime::back_kv(&mut served, 8),
+                Ok(tenta_pool_runtime::Backing::Backed)
+            );
+            served
+                .seats
+                .map_and_row(0, (8 - held).min(4) * 16)
+                .expect("seat 0's blocks");
+            served
+                .seats
+                .map_and_row(1, held * 16)
+                .expect("seat 1's blocks");
+            served.seats.release(0).expect("seat 0's blocks back");
+            served
+        };
+        let mut served = backed(2);
+        assert_eq!(served.seats().blocks_of(1, 2).expect("seat 1"), vec![4, 5]);
+        assert_eq!(served.reserve_seat(0, 2 * 16).expect("asked").granted, 1);
+        assert_eq!(served.seats().blocks_of(1, 2).expect("seat 1"), vec![0, 1]);
+        assert_eq!(arenas_of(&served).mapped_in_every_arena(), vec![0, 2]);
+        drop(served);
+
+        let mut served = backed(5);
+        let stood = served.seats().blocks_of(1, 5).expect("seat 1");
+        let answer = served.reserve_seat(0, 2 * 16).expect("asked");
+        assert_eq!(
+            (
+                answer.granted,
+                answer.blocks_wanted - answer.blocks_available
+            ),
+            (0, 3),
+            "the blocks that must go, not the page's bytes"
+        );
+        assert_eq!(served.seats().blocks_of(1, 5).expect("seat 1"), stood);
+        assert_eq!(served.seats().promised_blocks(0), 0, "nothing promised");
+        served.seats.truncate(1, 2 * 16).expect("seat 1 cut");
+        assert_eq!(served.reserve_seat(0, 2 * 16).expect("asked").granted, 1);
     }
 
     /// **A drafter ring's room on a pool in extents is given back by the shared `give_back_kv_for`, and a take with no room

@@ -28850,6 +28850,68 @@ fn a_prompt_nobody_came_back_for_is_dropped_for_a_request_at_once() {
     );
 }
 
+/// **A gap the cache cannot close leaves it standing while another request is live** (ADR-0052 decision 7 at the instant
+/// reclaim; the 3090's writers of 2026-12-25, whose every cached prompt was dropped for a promise that waited for a live
+/// prompt all the same): with a first prompt cached and a second request live, a longer third finds a card whose cache and
+/// idle seat free less than it lacks: it is told to wait and the first prompt's prefix stands; once the second has ended
+/// the same request is answered, the prefix given back for it then.
+///
+/// **Mutation.** Reclaim whatever the gap (`closes` always true): the prefix is dropped at the refused ask.
+#[test]
+fn a_gap_the_cache_cannot_close_leaves_it_standing_beside_a_live_request() {
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 64], vec![0; 64]])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.moves_async = true;
+    let mut world = ConcurrentWorld::over(steps.transferring()).expect("a two-seat world");
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let (handle, ..) = share_words(&world, "publish")[0];
+    world
+        .seat(&unrelated_generation())
+        .expect("the second request is live");
+    {
+        // the card holds what stands and what the live request is promised, and nothing more
+        let mut steps = world.steps.borrow_mut();
+        let owed: usize = steps
+            .promised
+            .iter()
+            .zip(&steps.held)
+            .map(|(promised, held)| promised.saturating_sub(*held))
+            .sum();
+        steps.budget = Some(steps.pool_used() + owed);
+    }
+    let longer = ServingRequest::generation(
+        credential(),
+        MODEL,
+        vec![PromptTurn::of("user", &"Zdanie ".repeat(120))],
+    );
+    let dropped = |world: &ConcurrentWorld| {
+        share_words(world, "drop")
+            .iter()
+            .any(|(gone, ..)| *gone == handle)
+    };
+    let refused = world.seat(&longer);
+    assert!(
+        matches!(refused, Err(ServingRefusal::KvPoolExhausted { .. })),
+        "{refused:?}"
+    );
+    assert!(
+        !dropped(&world),
+        "the cache was emptied for a gap it could not close"
+    );
+    assert_eq!(run_all(&mut world, 4096).len(), 1, "the live request ends");
+    world
+        .steps
+        .borrow_mut()
+        .refill(vec![0, SCRIPT_END_OF_SEQUENCE]);
+    run_one(&mut world, &longer).expect("the longer request is answered once its room can be made");
+    assert!(
+        dropped(&world),
+        "nothing had to go, so this test says nothing of the gap"
+    );
+}
+
 /// **A prefix copied below at the quiet pass keeps its card blocks, and a request short of room reclaims them at once**
 /// (ADR-0052 amendment of 2026-12-11): with no seat live, a boundary enqueues a copy of a prefix somebody came back for;
 /// its landing keeps the image in the memory tier and gives nothing back, so the same prompt asked again attaches on the
