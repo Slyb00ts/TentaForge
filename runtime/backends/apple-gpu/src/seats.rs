@@ -1388,7 +1388,7 @@ impl SeatPool {
 
     /// Whether limiting the pool to `limit` blocks would break a seat's promise.
     fn limit_breaks_promises(&self, limit: usize) -> bool {
-        let mut trial = self.map().clone();
+        let mut trial = self.map().trial_copy([]);
         trial.limit_blocks(limit.min(trial.pool_blocks())).is_err()
     }
 
@@ -1569,7 +1569,9 @@ impl SeatPool {
         if crate::placement::admit_batch_capacity(self.map(), reaches).is_ok() {
             return None;
         }
-        let mut trial = self.map().clone();
+        let mut trial = self
+            .map()
+            .trial_copy(reaches.iter().map(|&(_, reach)| reach));
         let range = trial.pool_blocks();
         trial.limit_blocks(range).ok()?;
         for &(seat, positions) in reaches {
@@ -2021,12 +2023,15 @@ impl SeatPool {
         given: &[usize],
         reaches: &[(usize, usize)],
     ) -> AppleResult<()> {
-        let mut trial = self.map().clone();
+        let reaches = self.region_reaches(reaches);
+        let mut trial = self
+            .map()
+            .trial_copy(reaches.iter().map(|&(_, reach)| reach));
         let given = self.given_regions(given)?;
         for &region in &given {
             trial.truncate_and_row(region, 0).map_err(refused)?;
         }
-        for (region, positions) in self.region_reaches(reaches) {
+        for (region, positions) in reaches {
             trial.map_and_row(region, positions).map_err(refused)?;
         }
         Ok(())
@@ -2044,14 +2049,16 @@ impl SeatPool {
         given: &[usize],
         reaches: &[(usize, usize)],
     ) -> AppleResult<usize> {
-        let mut trial = self.map().clone();
+        let reaches = self.region_reaches(reaches);
+        let mut trial = self
+            .map()
+            .trial_copy(reaches.iter().map(|&(_, reach)| reach));
         let given = self.given_regions(given)?;
         for &region in &given {
             trial.truncate_and_row(region, 0).map_err(refused)?;
         }
         let block = self.paging().block_positions() as usize;
-        let wanted: usize = self
-            .region_reaches(reaches)
+        let wanted: usize = reaches
             .into_iter()
             .map(|(region, reach)| {
                 reach
@@ -2074,7 +2081,7 @@ impl SeatPool {
             grows |= positions.div_ceil(block) > map.held(seat).map_err(refused)?;
         }
         if grows {
-            let mut trial = map.clone();
+            let mut trial = map.trial_copy(reaches.iter().map(|&(_, reach)| reach));
             for &(seat, positions) in reaches {
                 if let Err(refusal) = trial.map_through(seat, positions) {
                     return Err(self.claim_refusal(seat, positions, refusal));

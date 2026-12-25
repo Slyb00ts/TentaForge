@@ -808,6 +808,106 @@ fn admission_binding_is_single_use() {
     assert_eq!(store.writes(), writes, "the refusal wrote nothing");
 }
 
+/// **A consumed token's record leaves the machine, and nothing accepts the token again.**
+///
+/// The replicas carry every field of the real token, its log index too, so no comparison of fields
+/// can refuse them.
+#[test]
+#[cfg(unix)]
+fn a_consumed_admission_leaves_the_machine_and_is_refused_everywhere() {
+    let machine = authority(1, 1);
+    let kind = AuthorizedOperationKind::StepCommit;
+    let mut store = durable(AuthoritativeStore::StepCommitStore, "consumed-leaves");
+    let mut elsewhere = durable(AuthoritativeStore::StepCommitStore, "consumed-leaves-other");
+    let replica_of = |claims: &crate::admission::AdmissionClaims| {
+        AdmissionBinding::issued(
+            claims.authority_domain_id().clone(),
+            claims.id(),
+            claims.linearization_index(),
+            claims.attempt(),
+            claims.idempotency_key().clone(),
+            claims.operation(),
+            claims.subject(),
+            claims.payload_hash().clone(),
+            claims.policy_version(),
+            claims.revocation_epoch(),
+            claims.expires_at(),
+            None,
+        )
+    };
+
+    // Two tokens stay open while a hundred are issued and spent around them.
+    let open = admit(&machine, 1, 1, kind, 1, "open");
+    let revoked = admit(&machine, 1, 1, kind, 2, "revoked");
+    let mut spent = Vec::new();
+    for raw in 3..103 {
+        let token = admit(&machine, 1, 1, kind, raw, "body");
+        let (claims, intent) = (token.claims(), intent_for(&token, None));
+        store
+            .consume(token, intent.clone(), &machine, &clock())
+            .expect("the first use");
+        spent.push((claims, intent));
+    }
+    assert_eq!(
+        machine.issued_admissions(),
+        2,
+        "the open tokens' records alone"
+    );
+    assert!(machine.abandoned_admissions().is_empty());
+
+    for (claims, intent) in &spent {
+        let admission = claims.id().get();
+        assert_eq!(
+            store
+                .consume(replica_of(claims), intent.clone(), &machine, &clock())
+                .err(),
+            Some(SecurityRefusal::AdmissionAlreadyConsumed { admission })
+        );
+        // Another store of the same machine holds no consumption of it: the machine refuses there.
+        assert_eq!(
+            elsewhere
+                .consume(replica_of(claims), intent.clone(), &machine, &clock())
+                .err(),
+            Some(SecurityRefusal::UnknownAdmission { admission })
+        );
+        assert_eq!(
+            machine
+                .authorize_consumption(&clock(), claims.clone())
+                .err(),
+            Some(SecurityRefusal::UnknownAdmission { admission })
+        );
+    }
+    assert_eq!(elsewhere.writes(), 0, "no refusal wrote anything");
+
+    // A refused consumption lets nothing go: the token's record is there for the next check.
+    let wrong = intent_for(&admit(&machine, 1, 1, kind, 200, "another"), None);
+    let (open_claims, open_intent) = (open.claims(), intent_for(&open, None));
+    let held = machine.issued_admissions();
+    assert!(store.consume(open, wrong, &machine, &clock()).is_err());
+    assert_eq!(machine.issued_admissions(), held);
+
+    // A revocation refuses the tokens that are still open, and goes on refusing the spent ones.
+    let (claims, intent) = (revoked.claims(), intent_for(&revoked, None));
+    machine.revoke(context_id(1)).expect("a revocation");
+    assert!(matches!(
+        store.consume(revoked, intent.clone(), &machine, &clock()),
+        Err(SecurityRefusal::Revoked { .. })
+    ));
+    for (claims, intent) in [(&claims, &intent), (&open_claims, &open_intent)] {
+        assert!(matches!(
+            elsewhere.consume(replica_of(claims), intent.clone(), &machine, &clock()),
+            Err(SecurityRefusal::Revoked { .. })
+        ));
+    }
+    let (claims, intent) = &spent[0];
+    assert!(
+        elsewhere
+            .consume(replica_of(claims), intent.clone(), &machine, &clock())
+            .is_err()
+    );
+    assert_eq!(elsewhere.writes(), 0);
+}
+
 #[test]
 fn admission_binding_is_not_cloneable() {
     // The compilation that must fail is the doctest on `tenta_security`'s module documentation and

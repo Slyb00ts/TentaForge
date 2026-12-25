@@ -1005,8 +1005,7 @@ impl NvidiaSeatPool {
     /// since the room road makes room before its mapping, never inside a trial.
     ///
     /// **One growing seat that no spill is tried for is counted on the table itself** ([`one_growth`]): the trial's
-    /// answer, with no copy of a table that holds every seat's whole window (8 MB at 128 seats of 262,144 positions,
-    /// copied and dropped at every prompt chunk).
+    /// answer, with no copy at all.
     pub(crate) fn admit_batch(&self, reaches: &[(usize, usize)]) -> NvidiaResult<()> {
         if self.lanes() > 1 {
             return self.admit_lane_batch(&self.decode_runs(reaches));
@@ -1131,7 +1130,18 @@ impl NvidiaSeatPool {
     /// **[`Self::admit_lane_batch`]'s trial**: every seat's restart and mapping in turn, on a copy of the table and of the
     /// seats' lanes.
     fn trial_lane_batch(&self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
-        let mut trial = self.map().clone();
+        let trial = self
+            .map()
+            .trial_copy(runs.iter().map(|&(_, _, reach)| reach));
+        self.lane_batch_tried_on(trial, runs)
+    }
+
+    /// [`Self::trial_lane_batch`] on `trial`, a copy of the table.
+    fn lane_batch_tried_on(
+        &self,
+        mut trial: BlockTable,
+        runs: &[(usize, usize, usize)],
+    ) -> NvidiaResult<()> {
         let mut lanes = self.pool.lanes.clone();
         let mut lacking = 0usize;
         for &(seat, first, positions) in runs {
@@ -1178,7 +1188,18 @@ impl NvidiaSeatPool {
     /// **[`Self::admit_batch`]'s trial of a batch that grows**: every seat's spill trial and mapping in turn, on a copy of
     /// the table.
     fn trial_batch(&self, reaches: &[(usize, usize)]) -> NvidiaResult<()> {
-        let mut trial = self.map().clone();
+        let trial = self
+            .map()
+            .trial_copy(reaches.iter().map(|&(_, reach)| reach));
+        self.batch_tried_on(trial, reaches)
+    }
+
+    /// [`Self::trial_batch`] on `trial`, a copy of the table.
+    fn batch_tried_on(
+        &self,
+        mut trial: BlockTable,
+        reaches: &[(usize, usize)],
+    ) -> NvidiaResult<()> {
         // the blocks the batch lacks: what the refused seats want together, less the room the trial leaves the
         // least-placed of them once every seat is asked (the seats after a refused one map into room it wanted)
         let mut refused_seats = Vec::new();
@@ -1273,7 +1294,9 @@ impl NvidiaSeatPool {
         if self.card_spills {
             return Ok(true);
         }
-        let mut trial = self.map().clone();
+        let mut trial = self
+            .map()
+            .trial_copy(reaches.iter().map(|&(_, reach)| reach));
         for &(seat, positions) in reaches {
             self.trial_spill(&mut trial, seat, positions)?;
             trial.map_through(seat, positions).map_err(refused)?;
@@ -1457,7 +1480,7 @@ impl NvidiaSeatPool {
 
     /// **[`Self::image_blocks_short`]'s trial**: the claim's mapping of `room` on a copy of the table, the blocks it lacks.
     fn trial_image_claim(&self, room: &[(usize, usize)]) -> NvidiaResult<usize> {
-        let mut trial = self.map().clone();
+        let mut trial = self.map().trial_copy(room.iter().map(|&(_, reach)| reach));
         match trial.map_and_rows(room) {
             Ok(_) => Ok(0),
             Err(CapacityRefusal::PoolExhausted { wanted, .. }) => Ok(wanted.max(1)),
@@ -2551,10 +2574,11 @@ pub(crate) mod tests {
     /// reach, so tables run from empty to full; a third with no store, a third with a host store of 6 slots, keep 2,
     /// quantum 2, a third with that store and its spills on the shared room road), and on
     /// each a drawn batch of one to four seats, each at a drawn reach of any position up to its window's end, unaligned
-    /// to the block. Every batch is answered by [`NvidiaSeatPool::admit_batch`] exactly as by
-    /// [`NvidiaSeatPool::trial_batch`]; a batch of one growing seat is counted on the table ([`one_growth`]) except where
-    /// a store stands behind a growth past the card's free blocks (a spill would be tried), where it never is. Full
-    /// tables, reaches at the window's end, spill candidates, counted admissions and counted refusals all occur.
+    /// to the block. Every batch is answered by [`NvidiaSeatPool::admit_batch`] exactly as by its trial on a whole copy of
+    /// the table ([`NvidiaSeatPool::batch_tried_on`]); a batch of one growing seat is counted on the table
+    /// ([`one_growth`]) except where a store stands behind a growth past the card's free blocks (a spill would be tried),
+    /// where it never is. Full tables, reaches at the window's end, spill candidates, counted admissions and counted
+    /// refusals all occur.
     /// **Mutation.** Take the counted road where a spill would be tried (the store test left out of [`one_growth`]):
     /// this fails.
     #[test]
@@ -2615,7 +2639,7 @@ pub(crate) mod tests {
             let answer = pool.admit_batch(&batch);
             assert_eq!(
                 answer,
-                pool.trial_batch(&batch),
+                pool.batch_tried_on(pool.map().clone(), &batch),
                 "table {table}, batch {batch:?}"
             );
             let growing: Vec<(usize, usize)> = batch
@@ -2934,8 +2958,8 @@ pub(crate) mod tests {
     /// committed, so rings drop their heads and the free list takes the dropped blocks back), and on each a drawn batch of
     /// one to four seats, each from where it stands (from zero, a restart, one time in six) to a drawn reach up to a ring
     /// window past it, or to its window's end. Every batch is answered by [`NvidiaSeatPool::admit_runs`] exactly as by
-    /// [`NvidiaSeatPool::trial_lane_batch`], and a batch that restarts no seat is counted on the table
-    /// ([`lane_batch_counted`]), never tried. Counted admissions, counted refusals and restarts all occur. **Mutation.**
+    /// its trial on a whole copy ([`NvidiaSeatPool::lane_batch_tried_on`]), and a batch that restarts no seat is counted on
+    /// the table ([`lane_batch_counted`]), never tried. Counted admissions, counted refusals and restarts all occur. **Mutation.**
     /// Leave a mapped lane's overdraw off the other lanes' room, count a refused seat's lanes as mapped, or read the first
     /// lane's room without the seat's other lanes' promises: this fails.
     #[test]
@@ -2995,7 +3019,7 @@ pub(crate) mod tests {
             let answer = pool.admit_runs(&runs);
             assert_eq!(
                 answer,
-                pool.trial_lane_batch(&runs),
+                pool.lane_batch_tried_on(pool.map().clone(), &runs),
                 "table {table}, runs {runs:?}"
             );
             if runs

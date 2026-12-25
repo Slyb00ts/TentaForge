@@ -476,8 +476,10 @@ impl OperationStore {
         }
         self.consumed
             .insert(AdmissionIdentity::new(domain, id), intent);
-        // The token was spent here, so dropping it is not an abandonment.
+        // The token was spent here, so dropping it is not an abandonment, and the machine need not
+        // hold its record any longer.
         admission.settle();
+        authority.let_go_consumed(admission.id());
         Ok(live)
     }
 

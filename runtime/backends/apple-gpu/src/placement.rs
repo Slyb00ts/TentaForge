@@ -59,7 +59,7 @@ pub(crate) fn admit_batch_capacity(
         grows |= positions.div_ceil(block) > map.held(seat).map_err(refused)?;
     }
     if grows {
-        let mut trial = map.clone();
+        let mut trial = map.trial_copy(reaches.iter().map(|&(_, reach)| reach));
         for &(seat, positions) in reaches {
             trial.map_through(seat, positions).map_err(refused)?;
         }
@@ -103,7 +103,7 @@ pub(crate) fn batch_room(
     reaches: &[(usize, usize)],
 ) -> BatchRoom {
     use tenta_cache::capacity::CapacityRefusal;
-    let mut trial = map.clone();
+    let mut trial = map.trial_copy(reaches.iter().map(|&(_, reach)| reach));
     for &(seat, positions) in reaches {
         match trial.map_through(seat, positions) {
             Ok(_) => {}

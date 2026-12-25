@@ -4695,3 +4695,172 @@ fn a_pool_hands_out_its_lowest_free_block_first() {
     table.map_through(3, block).expect("one block");
     assert_eq!(table.mapped(3, 0).expect("a block"), Some(0));
 }
+
+/// **A trial on [`BlockTable::trial_copy`] answers as the same trial on a whole copy, and leaves the table alone**: over
+/// 6,000 tables drawn from a fixed seed, six regions of eight blocks on 6 to 24 card blocks. A table is promised, mapped,
+/// published, attached, cut, released and its rings moved on by 40 drawn steps; a quarter each have no store, a store,
+/// deep slots behind it with a staged region, and a store that is the tier. On each the same drawn trial runs on both
+/// copies: give-backs and spills first, then one to four growths. Every answer agrees, the refusal and its figures
+/// included, and so does every count and every held block after each step. Refusals, a growth refused only because the
+/// one before it took the last blocks, shared blocks, rings, spills and reaches past the window all occur.
+///
+/// **Mutation.** Cut the rows by the held blocks alone, without the reaches: this fails. Copy a row two entries short of
+/// its end: this fails. Hold `entry_index` to the window instead of the row: the last check fails.
+#[test]
+fn a_trial_copy_answers_as_a_whole_copy_over_generated_tables() {
+    use crate::capacity::BlockTable;
+
+    const REGIONS: usize = 6;
+    const BLOCK: usize = 16;
+    const WINDOW: usize = 8 * BLOCK;
+    let mut seed = 0x51ab_c0de_9e37_79b9_u64;
+    let mut draw = |below: usize| -> usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let geometry = CacheGeometry::new(WINDOW, REGIONS, 8, BLOCK).expect("a geometry");
+    let figures = |table: &BlockTable| {
+        let regions: Vec<_> = (0..REGIONS)
+            .map(|region| {
+                let held = table.held(region).expect("a region");
+                let blocks: Vec<_> = (0..held).map(|at| table.mapped(region, at)).collect();
+                let room = (table.room_for(region), table.promised(region));
+                (held, room, table.frozen_positions(region), blocks)
+            })
+            .collect();
+        let free = (table.free_blocks(), table.store_free(), table.deep_free());
+        let ends = (table.held_extent(), table.rows_in_the_store());
+        (regions, free, ends)
+    };
+    let (mut admitted, mut refused, mut outrun, mut past) = (0, 0, 0, 0);
+    let (mut shared, mut rings, mut spilled) = (0, 0, 0);
+    for number in 0..6000 {
+        let mut table = BlockTable::pooled(geometry, 6 + draw(19)).expect("a pool");
+        if number % 4 > 0 {
+            table.add_store(4 + draw(8)).expect("a store");
+        }
+        if number % 4 == 2 {
+            table.add_deep_store(12).expect("deep slots");
+            table.set_stage_window(4 + draw(8)).expect("a window");
+        }
+        if number % 4 == 3 {
+            let card = table.pool_blocks();
+            table
+                .hold_the_store_for_one_region(card, 2)
+                .expect("the tier");
+        }
+        let ringed = draw(2) == 0;
+        if ringed {
+            for region in [1, 4] {
+                table.hold_ring_on_card(region).expect("a ring");
+            }
+        }
+        let mut handles: Vec<Vec<u32>> = Vec::new();
+        // (a step the table refuses leaves it as it was)
+        for _ in 0..40 {
+            let (region, reach) = (draw(REGIONS), draw(WINDOW + 1));
+            let held = table.held(region).expect("a region");
+            match draw(10) {
+                0 | 1 => drop(table.reserve(region, reach)),
+                2..=4 => drop(table.map_through(region, reach)),
+                5 if held > 0 => handles.extend(table.share(region, 1 + draw(held)).ok()),
+                6 if held == 0 && !handles.is_empty() => {
+                    drop(table.adopt(region, &handles[draw(handles.len())]));
+                }
+                7 if ringed && held > 1 => {
+                    let _ = table.note_ring_advance(region, draw(4));
+                    drop(table.drop_head(region, 1 + draw(held - 1)));
+                }
+                8 => drop(table.truncate(region, reach)),
+                9 if draw(3) == 0 => drop(table.release(region)),
+                _ => drop(table.spill(region, 1, held)),
+            }
+        }
+        shared += usize::from(
+            handles
+                .iter()
+                .flatten()
+                .any(|&block| table.holders(block) > 1),
+        );
+        rings += usize::from(ringed);
+        let before = table.clone();
+        let reaches: Vec<(usize, usize)> = (0..1 + draw(4))
+            .map(|_| (draw(REGIONS), draw(WINDOW + BLOCK / 2)))
+            .collect();
+        let mut whole = table.clone();
+        let mut cut = table.trial_copy(reaches.iter().map(|&(_, reach)| reach));
+        assert_eq!(figures(&whole), figures(&cut), "table {number}, the copy");
+        if draw(4) == 0 {
+            let region = draw(REGIONS);
+            let answer = |table: &mut BlockTable| {
+                let given = table.truncate_and_row(region, 0);
+                given.map(|(_, blocks)| blocks)
+            };
+            assert_eq!(answer(&mut whole), answer(&mut cut), "table {number}");
+        }
+        if draw(3) == 0 {
+            let order: Vec<_> = (0..REGIONS)
+                .map(|region| (region, table.held(region).expect("a region")))
+                .collect();
+            let count = 1 + draw(3);
+            let answer = |table: &mut BlockTable| {
+                let moved = table.spill_in_order(&order, count)?;
+                // (a cut row is not the device's to read, so the moves are compared, not the rows to send)
+                let moves = moved.into_iter().flat_map(|(_, moves)| moves);
+                Ok::<_, CapacityRefusal>(moves.collect::<Vec<_>>())
+            };
+            let moved = answer(&mut whole);
+            assert_eq!(moved, answer(&mut cut), "table {number}");
+            spilled += usize::from(moved.is_ok_and(|moves| !moves.is_empty()));
+        }
+        let mut grown = false;
+        for &(region, reach) in &reaches {
+            let alone = whole.free_blocks() < table.free_blocks() && grown;
+            let answer = whole.map_through(region, reach);
+            assert_eq!(
+                answer,
+                cut.map_through(region, reach),
+                "table {number}, {reaches:?}"
+            );
+            assert_eq!(
+                figures(&whole),
+                figures(&cut),
+                "table {number}, {reaches:?}"
+            );
+            match answer {
+                Ok(moved) => (admitted, grown) = (admitted + 1, grown || moved),
+                Err(CapacityRefusal::PoolExhausted { .. }) => {
+                    refused += 1;
+                    outrun +=
+                        usize::from(alone && table.clone().map_through(region, reach).is_ok());
+                }
+                Err(_) => past += 1,
+            }
+        }
+        assert!(table == before, "table {number} moved under its trial");
+    }
+    assert!(
+        [admitted, refused, outrun, past, shared, rings, spilled]
+            .iter()
+            .all(|count| *count > 100),
+        "admitted {admitted}, refused {refused} (after a neighbour {outrun}), past the window {past}, shared {shared}, \
+         rings {rings}, spilled {spilled}"
+    );
+    // on a whole table the row's length is the window's bound `entry_index` held before there was a cut
+    let whole = BlockTable::pooled(geometry, 24).expect("a pool");
+    let identity = BlockTable::identity(geometry).expect("an identity table");
+    for table in [&whole, &identity] {
+        assert_eq!(
+            table.row_entries(),
+            WINDOW / BLOCK + BlockTable::SLACK_ENTRIES
+        );
+    }
+    // a growth past the cut is refused, never written into the next region's row
+    let mut cut = whole.trial_copy([BLOCK]);
+    assert!(matches!(
+        cut.map_through(0, 4 * BLOCK),
+        Err(CapacityRefusal::PositionOutsideCache { .. })
+    ));
+}

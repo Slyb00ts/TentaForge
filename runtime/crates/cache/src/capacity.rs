@@ -1559,6 +1559,75 @@ impl BlockTable {
         self.high_water
     }
 
+    /// **A copy of the table for a trial**, which maps no region past the positions of `reaches`: every count, holder,
+    /// promise and plan, and the rows cut to the blocks they hold or are to hold. What a trial answers on it is what it
+    /// answers on a whole copy, by the same code: an entry past a row's end names nothing (`row_ends`), and one past the
+    /// cut is refused ([`Self::entry_index`]). Its rows are shorter than a device's, so none is ever sent. **Name in
+    /// `reaches` every position the trial reads, not only those it maps**: past the cut a whole copy answers `UNMAPPED`
+    /// and this one a refusal.
+    ///
+    /// A whole copy holds every region's window, 32 MB at 128 seats of 1,048,576 positions, and each decode round in which
+    /// two seats grow made one: 3 ms, and 28 ms once the allocator had to take its pages from the system
+    /// (`evidence/TF-P02-142/a-trial-copies-no-window-20261225.md`).
+    #[must_use]
+    pub fn trial_copy(&self, reaches: impl IntoIterator<Item = usize>) -> Self {
+        let block = self.geometry.block_positions();
+        let reach = reaches.into_iter().max().unwrap_or(0).div_ceil(block);
+        let row_entries = self
+            .row_ends
+            .iter()
+            .copied()
+            .fold(reach.saturating_add(Self::SLACK_ENTRIES), usize::max)
+            .min(self.row_entries);
+        let mut entries = vec![UNMAPPED; self.row_ends.len() * row_entries];
+        let rows = self.entries.chunks(self.row_entries).zip(&self.row_ends);
+        for (cut, (row, &end)) in entries.chunks_mut(row_entries).zip(rows) {
+            for (slot, entry) in cut.iter_mut().zip(row).take(end) {
+                *slot = *entry;
+            }
+        }
+        Self {
+            geometry: self.geometry,
+            entries,
+            row_entries,
+            free: self.free.clone(),
+            free_unordered: self.free_unordered,
+            run_grain: self.run_grain,
+            filled: self.filled.clone(),
+            row_ends: self.row_ends.clone(),
+            reserved: self.reserved.clone(),
+            refs: self.refs.clone(),
+            frozen: self.frozen.clone(),
+            high_water: self.high_water,
+            limit: self.limit,
+            store_free: self.store_free.clone(),
+            store_refs: self.store_refs.clone(),
+            spill_frozen: self.spill_frozen,
+            spill_floor: self.spill_floor,
+            renamed: self.renamed.clone(),
+            store_unordered: self.store_unordered,
+            store_base: self.store_base,
+            store_slots: self.store_slots,
+            deep_slots: self.deep_slots,
+            deep: self.deep.clone(),
+            stage_window: self.stage_window,
+            staged: self.staged.clone(),
+            store_is_the_tier: self.store_is_the_tier,
+            card_only: self.card_only,
+            past_card: self.past_card.clone(),
+            cache_refused: self.cache_refused,
+            tier_card_blocks: self.tier_card_blocks,
+            tier_floor_blocks: self.tier_floor_blocks,
+            tiered: self.tiered,
+            tiered_writes: self.tiered_writes,
+            spills: self.spills.clone(),
+            fills: self.fills.clone(),
+            mirrors: self.mirrors.clone(),
+            rings: self.rings.clone(),
+            ring_advance: self.ring_advance.clone(),
+        }
+    }
+
     /// How many physical blocks are still unspent, below [`Self::block_limit`].
     #[must_use]
     pub fn free_blocks(&self) -> usize {
@@ -5658,7 +5727,7 @@ impl BlockTable {
     /// Where one entry of the table sits, refusing a region or a block outside the geometry.
     fn entry_index(&self, region: usize, block: usize) -> CapacityResult<usize> {
         let region = self.geometry.region(region)?;
-        if block > self.blocks_per_region() {
+        if block >= self.row_entries {
             return Err(CapacityRefusal::PositionOutsideCache {
                 position: block,
                 positions: self.blocks_per_region(),

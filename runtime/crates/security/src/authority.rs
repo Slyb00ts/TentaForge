@@ -77,6 +77,9 @@ struct ContextRecord {
 /// handed out a token and kept nothing could not say afterwards which tokens it issued, so a
 /// replica of a spent token — or one carrying an index the counter never produced — would be
 /// indistinguishable from the real thing to everything except the store that already consumed it.
+///
+/// The record goes once a store has consumed the token. The machine then answers for that identity
+/// as for one it never issued, so a replica of a spent token is refused by every store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedAdmission {
     authority_domain_id: AuthorityDomainId,
@@ -265,7 +268,8 @@ struct AuthorityInner {
     authority_domain_id: AuthorityDomainId,
     installation_identity: [u8; 32],
     contexts: BTreeMap<u64, ContextRecord>,
-    /// Every admission this machine issued, written at the same point the index is taken.
+    /// Every admission this machine issued and no store has consumed, written at the same point the
+    /// index is taken.
     issued: BTreeMap<u64, IssuedAdmission>,
     /// The one counter both admissions and revocations take an index from.
     next_index: u64,
@@ -877,7 +881,8 @@ impl AuthorizationStateMachine {
     /// every contract takes it by value, so a contract here that borrowed one would be the one
     /// exception the rule cannot afford. And the answer is read out of what the machine wrote at
     /// the linearization point rather than out of the caller's copy: an identity this machine never
-    /// issued is refused instead of being measured.
+    /// issued is refused instead of being measured. So is one a store has consumed, whose record is
+    /// gone: it is `UnknownAdmission` here, whichever side of a revocation it stood on.
     pub fn linearized_before_revocation(&self, admission: WorkAdmissionId) -> SecurityResult<bool> {
         let inner = self.lock()?;
         let issued = inner.issued_admission(admission)?;
@@ -889,10 +894,33 @@ impl AuthorizationStateMachine {
             .any(|(revoked, revoked_at)| *revoked == context && *revoked_at < index))
     }
 
-    /// What this machine wrote down when it issued one token.
+    /// Drops the record of a token a store has just consumed.
+    ///
+    /// A server issues a token for every step and every streamed fragment, so records kept past
+    /// their use grow with everything it ever answered. Only [`crate::OperationStore::consume`]
+    /// calls it, once its journal and its own table hold the consumption: the store refuses the
+    /// identity as consumed, and this machine refuses it as unknown wherever else it is presented.
+    /// A number is never issued twice, so the identity cannot come back. A ledger keeps its record.
+    ///
+    /// It answers nothing: the consumption is already written, and no failure here may turn it into a
+    /// refusal. Where the machine cannot be locked the consumption still stands and the record stays.
+    pub(crate) fn let_go_consumed(&self, admission: WorkAdmissionId) {
+        if let Ok(mut inner) = self.lock() {
+            inner.issued.remove(&admission.get());
+        }
+    }
+
+    /// What this machine wrote down when it issued one token. `UnknownAdmission` for an identity it
+    /// never issued, and for one a store has consumed: its record is gone.
     pub fn issued(&self, admission: WorkAdmissionId) -> SecurityResult<IssuedAdmission> {
         let inner = self.lock()?;
         inner.issued_admission(admission).cloned()
+    }
+
+    /// How many tokens this machine holds a record of.
+    #[cfg(test)]
+    pub(crate) fn issued_admissions(&self) -> usize {
+        self.lock().map_or(0, |inner| inner.issued.len())
     }
 
     /// The tokens this machine issued that were dropped without ever being consumed.
