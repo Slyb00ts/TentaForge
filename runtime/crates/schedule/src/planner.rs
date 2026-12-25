@@ -440,9 +440,10 @@ impl PieceCost {
     }
 }
 
-/// **The most rows a pool of rings reads as a decode run** (`tenta_pool_runtime::RING_CHAIN`): such a run lowers its seat's
-/// ring promise to what a decoder needs, so a prompt cut that short in its middle would have to ask the promise back at
-/// its next run, and a full pool refuses it.
+/// **The most rows of a decode run** (`tenta_pool_runtime::RING_CHAIN`). No piece of a prompt is as short, nor leaves as little
+/// of its chunk: the served cells of the pieces were measured so. The rule came from pools of rings, which read a run by its
+/// rows and gave a half-written prompt's room away behind one that short; a run says what it writes now
+/// (`tenta_pool_runtime::RunKind`), so no pool needs the rule any more.
 pub const DECODE_RUN_ROWS: usize = 16;
 
 /// **How a backend takes a chunk that a mixed round cuts** ([`MixedRounds::piece`]), measured on the architecture.
@@ -2997,7 +2998,7 @@ mod tests {
         assert_eq!(
             piece(&[chunk(100, 1_024), long], 1_000, 128),
             Some(vec![(0, 100)]),
-            "a tail whole: a piece of the 28 rows left would read as a decode run"
+            "a tail whole: a piece of the 28 rows left would be as short as a decode run"
         );
         assert_eq!(
             piece(&[chunk(60, 1_024), long], 1_000, 128),

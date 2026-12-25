@@ -66,6 +66,16 @@ pub struct SeatLanes {
     leans: Vec<bool>,
 }
 
+/// **What a run of one seat writes**, as the pass that maps it says it ([`SeatLanes::word_of_run`]). Its rows do not say it: a
+/// prompt that starts behind a cached prefix off its chunk grid opens with a run as short as a decoder's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    /// Rows of a prompt, however few.
+    Prompt,
+    /// A decode row, a verify run or a chained round's row: the seat's prompt is written.
+    Decode,
+}
+
 /// **What [`SeatLanes::image_runs`] answers**: the rows a claim mapped (to send, in lane order; none for a read) and the
 /// image's `(first physical block, count)` runs, lane by lane from each lane's head.
 pub type ImageRuns = (Vec<MappedRow>, Vec<(u32, usize)>);
@@ -674,16 +684,18 @@ impl SeatLanes {
             .unwrap_or(self.word_rows)
     }
 
-    /// **A run of `rows` rows of `seat` is about to be mapped: its rings are promised for its word** (2026-12-07, the
-    /// 32-client note's lever). A seat's rings are cut for its prompt word (decision 4: 81 blocks of a window of 1,024 at
-    /// a word of 256), but a decoding seat's ring holds at most the decode bound ([`Self::decode_ring`], 67: a run marks at
-    /// its own first row, so the ring holds two decode words past the window) once its head dropped, so the rest of the
-    /// promise was dead room no other seat could be promised: about 14 % of a Gemma 4 31B seat. A decode run (at most
-    /// [`Self::decode_word`] rows) lowers the promise once every ring of the seat holds no more than the decode bound (its
-    /// head dropped there: a ring above it would ask a new block past its promise before its next drop); a prompt run of
-    /// a seat promised for the decode word asks its prompt word's promise back first, and a prompt run wider than its
-    /// prompt word raises that word to the run's ([`Self::run_word`]), the table's refusal (`BUSY`, the pool short)
-    /// leaving the seat's words as they were. A lowering refused (it asks no new block) leaves the promise. Nothing on a
+    /// **A run of `rows` rows of `seat` is about to be mapped, a prompt's or a decoder's (`kind`): its rings are promised for
+    /// its word** (2026-12-07, the 32-client note's lever). A seat's rings are cut for its prompt word (decision 4: 81 blocks
+    /// of a window of 1,024 at a word of 256), but a decoding seat's ring holds at most the decode bound
+    /// ([`Self::decode_ring`], 67: a run marks at its own first row, so the ring holds two decode words past the window) once
+    /// its head dropped, so the rest of the promise was dead room no other seat could be promised: about 14 % of a Gemma 4
+    /// 31B seat. A decode run (at most [`Self::decode_word`] rows) lowers the promise once every ring of the seat holds no
+    /// more than the decode bound (its head dropped there: a ring above it would ask a new block past its promise before its
+    /// next drop); a prompt run of a seat promised for the decode word asks its prompt word's promise back first, and a
+    /// prompt run wider than its prompt word raises that word to the run's ([`Self::run_word`]), the table's refusal (`BUSY`,
+    /// the pool short) leaving the seat's words as they were. **A prompt run of at most [`Self::decode_word`] rows leaves the
+    /// promise as it stands**, whichever word it is for: every word holds such a run, and room given away in the middle of a
+    /// prompt is not there for its next chunk. A lowering refused (it asks no new block) leaves the promise. Nothing on a
     /// pool with no ring.
     ///
     /// # Errors
@@ -694,14 +706,19 @@ impl SeatLanes {
         table: &mut BlockTable,
         seat: usize,
         rows: usize,
+        kind: RunKind,
     ) -> CapacityResult<()> {
         self.check(seat)?;
         let decode = self.decode_word();
-        // (a decode run: the seat's prompt is written, so it leans on the pass scratch no more)
-        if rows <= decode
-            && let Some(lean) = self.leans.get_mut(seat)
-        {
-            *lean = false;
+        match kind {
+            RunKind::Prompt if rows <= decode => return Ok(()),
+            RunKind::Prompt => {}
+            // (the seat's prompt is written, so it leans on the pass scratch no more)
+            RunKind::Decode => {
+                if let Some(lean) = self.leans.get_mut(seat) {
+                    *lean = false;
+                }
+            }
         }
         let Some(word) = self.words.get(seat).copied() else {
             return Ok(());
@@ -773,7 +790,7 @@ impl SeatLanes {
             .inspect_err(|_| set(self, before))
     }
 
-    /// **One pass's runs `(seat, rows)` are about to be mapped: each seat's rings are promised for its word**
+    /// **One pass's runs `(seat, rows, kind)` are about to be mapped: each seat's rings are promised for its word**
     /// ([`Self::word_of_run`]), as one: the raises are asked first and a refused one puts the seats this pass raised back
     /// to their words (each held no more than its earlier promise when it was raised, and nothing was mapped since), so a
     /// refusal leaves every seat's words and promise as they were; the lowerings, never refused, follow.
@@ -784,15 +801,15 @@ impl SeatLanes {
     pub fn words_of_runs(
         &mut self,
         table: &mut BlockTable,
-        runs: &[(usize, usize)],
+        runs: &[(usize, usize, RunKind)],
     ) -> CapacityResult<()> {
         let decode = self.decode_word();
         let mut raised = Vec::new();
-        let raises = runs.iter().filter(|&&(_, rows)| rows > decode);
-        let rest = runs.iter().filter(|&&(_, rows)| rows <= decode);
-        for &(seat, rows) in raises.chain(rest) {
+        let raises = runs.iter().filter(|&&(_, rows, _)| rows > decode);
+        let rest = runs.iter().filter(|&&(_, rows, _)| rows <= decode);
+        for &(seat, rows, kind) in raises.chain(rest) {
             let before = (self.words.get(seat).copied(), self.prompt_word(seat));
-            if let Err(refusal) = self.word_of_run(table, seat, rows) {
+            if let Err(refusal) = self.word_of_run(table, seat, rows, kind) {
                 for &(seat, (word, prompt)) in raised.iter().rev() {
                     self.word_again(table, seat, word, prompt)?;
                 }

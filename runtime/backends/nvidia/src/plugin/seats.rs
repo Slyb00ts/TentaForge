@@ -39,7 +39,10 @@ use tenta_device::plugin::repr::{
 use tenta_pool_runtime::ArenaGeometry;
 use tenta_pool_runtime::SeatPool;
 use tenta_pool_runtime::transfer::LaneLayout;
-use tenta_pool_runtime::{KvLanes, LaneMark, RingMarks, SeatLanes};
+use tenta_pool_runtime::{KvLanes, LaneMark, RingMarks, RunKind, SeatLanes};
+
+/// **One seat's run of a pass**: the seat, its first position, the position behind its last and whether it writes a prompt.
+pub(crate) type RoomRun = (usize, usize, usize, RunKind);
 
 /// Positions in one pool block, as the table counts them.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -1032,25 +1035,25 @@ impl NvidiaSeatPool {
         self.trial_batch(reaches)
     }
 
-    /// **Promises each seat of `runs` (`(seat, first, reach)`) its rings for its run's word** (the shared
-    /// `SeatLanes::words_of_runs`, AMD's mechanism of 3c2d4c1a5): a run of at most the decode word lowers a seat's ring
-    /// promise to the decode bound once its rings' heads dropped there, a wider run (a prompt chunk) asks the prompt word's
-    /// promise back. Asked before a batch's blocks are counted, so a decoding seat leaves its dead ring room to the other
-    /// seats. A raise the table refuses is the batch's ordinary `BUSY` ([`NvidiaRefusal::PoolBlocksShort`]) with the word
-    /// as it was; a lowering is never refused. Nothing on a pool of one lane.
+    /// **Promises each seat of `runs` (`(seat, first, reach, kind)`) its rings for its run's word** (the shared
+    /// `SeatLanes::words_of_runs`, AMD's mechanism of 3c2d4c1a5): a decode run lowers a seat's ring promise to the decode
+    /// bound once its rings' heads dropped there, a prompt run wider than the decode word asks the prompt word's promise
+    /// back. Asked before a batch's blocks are counted, so a decoding seat leaves its dead ring room to the other seats. A
+    /// raise the table refuses is the batch's ordinary `BUSY` ([`NvidiaRefusal::PoolBlocksShort`]) with the word as it was;
+    /// a lowering is never refused. Nothing on a pool of one lane.
     ///
     /// # Errors
     /// A seat outside the workspace; a raised promise the pool cannot give now.
-    pub(crate) fn word_runs(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+    pub(crate) fn word_runs(&mut self, runs: &[RoomRun]) -> NvidiaResult<()> {
         if self.lanes() <= 1 {
             return Ok(());
         }
-        for &(seat, _, _) in runs {
+        for &(seat, ..) in runs {
             self.admit(seat)?;
         }
-        let words: Vec<(usize, usize)> = runs
+        let words: Vec<(usize, usize, RunKind)> = runs
             .iter()
-            .map(|&(seat, first, reach)| (seat, reach.saturating_sub(first)))
+            .map(|&(seat, first, reach, kind)| (seat, reach.saturating_sub(first), kind))
             .collect();
         let worded = {
             let (table, lanes) = self.table_and_lanes();

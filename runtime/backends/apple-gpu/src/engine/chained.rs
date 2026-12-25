@@ -24,6 +24,7 @@ use crate::device::{MetalBuffer, MetalDevice, MetalEvent, MetalInFlight};
 use crate::kernels::CHAIN_SOURCE_GIVEN;
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
+use tenta_pool_runtime::RunKind;
 
 /// The lanes a model's rounds take in turn: a lane a round the shared book holds live.
 pub(crate) const CHAIN_LANES: usize = crate::executor::APPLE_TICKET_LIMITS.chained;
@@ -425,10 +426,10 @@ impl DenseEngine {
             self.pool.step_at(seat, position)?;
         }
         let tokens: Vec<[u32; 1]> = steps.iter().map(|step| [step.2]).collect();
-        let runs: Vec<(usize, &[u32])> = steps
+        let runs: Vec<(usize, &[u32], RunKind)> = steps
             .iter()
             .zip(&tokens)
-            .map(|(step, token)| (step.0, token.as_slice()))
+            .map(|(step, token)| (step.0, token.as_slice(), RunKind::Decode))
             .collect();
         let picked = vec![Pick::Greedy; steps.len()];
         let started = Instant::now();

@@ -18,6 +18,7 @@ use crate::refusal::{AppleRefusal, AppleResult};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 use std::time::Duration;
+use tenta_pool_runtime::RunKind;
 use tenta_schedule::image_rows::{
     CallPlan, ImageCursor, NEMOCHONK_IMAGE_PAD_TOKEN, WindowGrid, plan_call,
 };
@@ -115,6 +116,7 @@ fn call(
                 } else {
                     Pick::Nothing
                 },
+                kind: RunKind::Prompt,
             });
         let runs = runs.collect::<Vec<_>>();
         engine.set_prompt_rows(true);

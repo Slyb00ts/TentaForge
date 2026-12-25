@@ -174,7 +174,7 @@ pub use relocate::{
 pub use renumber::{CutMoves, RelocationRule};
 pub use room_road::{ExtentAim, RoomHost, spill_answer, spill_room_bytes, spill_word_keep};
 pub use seat_lanes::{
-    ImageRuns, LaneMark, RequestBlocks, Rewound, SeatLanes, lane_reach, promise_backed,
+    ImageRuns, LaneMark, RequestBlocks, Rewound, RunKind, SeatLanes, lane_reach, promise_backed,
     ring_blocks, seat_at_the_widest_word, tiled_entries, tiled_lanes,
 };
 pub use seat_pool::{

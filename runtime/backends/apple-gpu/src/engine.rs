@@ -43,6 +43,7 @@ use crate::pass_scratch::PassScratch;
 pub(crate) use crate::platform::{PassAnswers, Pick};
 pub(crate) use picks::{PickBuffers, encode_picks, read_answers, stage_picks};
 
+use tenta_pool_runtime::RunKind;
 use tenta_pool_runtime::weights::{StagingSlots, StreamStep, WeightStream};
 use tenta_schedule::dense::{DensePlan, dense_plan};
 use tenta_schedule::plane::{Kind, Plane};
@@ -1803,7 +1804,7 @@ impl DenseEngine {
             match self.gemma4_pass(
                 device,
                 arena,
-                &[(seat, piece)],
+                &[(seat, piece, RunKind::Prompt)],
                 false,
                 &[Pick::Nothing],
                 Some(&round),
@@ -1973,7 +1974,18 @@ impl DenseEngine {
         tokens: &[u32],
         pick: Pick,
     ) -> AppleResult<PassAnswers> {
-        self.run_pass(device, arena, &[(seat, tokens)], false, &[pick])
+        let kind = self.lone_run_kind(tokens.len());
+        self.run_pass(device, arena, &[(seat, tokens, kind)], false, &[pick])
+    }
+
+    /// **What a lone run of `rows` rows writes**: a prompt where the host marked it so ([`Self::set_prompt_rows`]) or its word
+    /// carries more than one token, else a decode row (AMD reads the same word so).
+    const fn lone_run_kind(&self, rows: usize) -> RunKind {
+        if self.prompt_rows || rows > 1 {
+            RunKind::Prompt
+        } else {
+            RunKind::Decode
+        }
     }
 
     /// **Admits a pass's runs and maps their blocks**, whatever the program: each run's seat admitted, its rows inside
@@ -1983,12 +1995,12 @@ impl DenseEngine {
     fn admit_pass(
         &mut self,
         device: &MetalDevice,
-        runs: &[(usize, &[u32])],
+        runs: &[(usize, &[u32], RunKind)],
     ) -> AppleResult<(Vec<PassRun>, Vec<u32>)> {
         let capacity = self.pool.window();
         let mut infos: Vec<PassRun> = Vec::with_capacity(runs.len());
         let mut count = 0_usize;
-        for &(seat, run_tokens) in runs {
+        for &(seat, run_tokens, _) in runs {
             self.pool.admit(seat)?;
             let first = self.pool.held(seat);
             if run_tokens.is_empty()
@@ -2026,12 +2038,14 @@ impl DenseEngine {
         // run lowers the promise once the rings' heads dropped there, a prompt chunk asks the prompt word's back, before
         // any block is written, backed or mapped; a refused raise is an ordinary `BUSY` that changed no seat's word (a
         // pipelined prompt's seat keeps the pipeline's wide word)
-        let worded: Vec<(usize, usize)> =
-            infos.iter().map(|info| (info.seat, info.count)).collect();
+        let worded: Vec<(usize, usize, RunKind)> = runs
+            .iter()
+            .map(|&(seat, tokens, kind)| (seat, tokens.len(), kind))
+            .collect();
         self.pool.ring_runs(&worded)?;
         let tokens: Vec<u32> = runs
             .iter()
-            .flat_map(|&(_, run_tokens)| run_tokens.iter().copied())
+            .flat_map(|&(_, run_tokens, _)| run_tokens.iter().copied())
             .collect();
         // **The seats' blocks are mapped through every position this pass writes**, and their rows
         // sent, before any command buffer is encoded: refused, with nothing more mapped, when the
@@ -2096,7 +2110,7 @@ impl DenseEngine {
         &mut self,
         device: &MetalDevice,
         arena: &ArenaView<'_>,
-        runs: &[(usize, &[u32])],
+        runs: &[(usize, &[u32], RunKind)],
         verify: bool,
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
@@ -2919,10 +2933,10 @@ impl DenseEngine {
             self.pool.step_at(seat, first)?;
         }
         let tokens: Vec<[u32; 1]> = steps.iter().map(|step| [step.2]).collect();
-        let runs: Vec<(usize, &[u32])> = steps
+        let runs: Vec<(usize, &[u32], RunKind)> = steps
             .iter()
             .zip(&tokens)
-            .map(|(step, token)| (step.0, token.as_slice()))
+            .map(|(step, token)| (step.0, token.as_slice(), RunKind::Decode))
             .collect();
         self.run_pass(device, arena, &runs, false, picked)
     }
@@ -3026,7 +3040,10 @@ impl DenseEngine {
         for run in runs {
             self.pool.step_at(run.seat, run.first)?;
         }
-        let passes: Vec<(usize, &[u32])> = runs.iter().map(|run| (run.seat, run.tokens)).collect();
+        let passes: Vec<(usize, &[u32], RunKind)> = runs
+            .iter()
+            .map(|run| (run.seat, run.tokens, run.kind))
+            .collect();
         let picked: Vec<Pick> = runs.iter().map(|run| run.pick).collect();
         self.run_pass(device, arena, &passes, false, &picked)
     }
@@ -3057,9 +3074,9 @@ impl DenseEngine {
                 ));
             }
         }
-        let passes: Vec<(usize, &[u32])> = runs
+        let passes: Vec<(usize, &[u32], RunKind)> = runs
             .iter()
-            .map(|&(seat, _, tokens)| (seat, tokens))
+            .map(|&(seat, _, tokens)| (seat, tokens, RunKind::Decode))
             .collect();
         let logits = self.run_pass(device, arena, &passes, true, picked)?;
         for &(seat, first, tokens) in runs {
@@ -3142,7 +3159,13 @@ impl DenseEngine {
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
         self.check_verify(seat, first, tokens)?;
-        let logits = self.run_pass(device, arena, &[(seat, tokens)], true, picked)?;
+        let logits = self.run_pass(
+            device,
+            arena,
+            &[(seat, tokens, RunKind::Decode)],
+            true,
+            picked,
+        )?;
         if let Some(slot) = self.pending.get_mut(seat) {
             *slot = Some((first, tokens.len()));
         }

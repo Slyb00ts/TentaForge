@@ -54,7 +54,7 @@ use tenta_execution_artifact::{
     Gemma4Metadata, MUSE_GLIMMER_FULL_ATTENTION, MUSE_GLIMMER_PAIRS_INTERLEAVED, MUSE_GLIMMER_Q4_K,
     ResidentMetadata,
 };
-use tenta_pool_runtime::{KvRows, RowPlace};
+use tenta_pool_runtime::{KvRows, RowPlace, RunKind};
 use tenta_schedule::plane::{Kind, Plane};
 use tenta_schedule::rotary::{PerLayerScales, divided_frequencies, half_frequencies};
 
@@ -892,9 +892,9 @@ impl DenseEngine {
         for &(seat, first, _) in runs {
             self.pool.step_at(seat, first)?;
         }
-        let runs: Vec<(usize, &[u32])> = runs
+        let runs: Vec<(usize, &[u32], RunKind)> = runs
             .iter()
-            .map(|&(seat, _, tokens)| (seat, tokens))
+            .map(|&(seat, _, tokens)| (seat, tokens, self.lone_run_kind(tokens.len())))
             .collect();
         self.run_gemma4_pass(device, arena, &runs, false, picked)
     }
@@ -926,7 +926,7 @@ impl DenseEngine {
         &mut self,
         device: &MetalDevice,
         arena: &ArenaView<'_>,
-        runs: &[(usize, &[u32])],
+        runs: &[(usize, &[u32], RunKind)],
         verify: bool,
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
@@ -947,7 +947,7 @@ impl DenseEngine {
         &mut self,
         device: &MetalDevice,
         arena: &ArenaView<'_>,
-        runs: &[(usize, &[u32])],
+        runs: &[(usize, &[u32], RunKind)],
         verify: bool,
         picked: &[Pick],
         chain: Option<&super::chained::ChainRound>,

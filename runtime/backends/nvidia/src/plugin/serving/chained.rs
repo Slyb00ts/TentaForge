@@ -27,9 +27,11 @@ use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
 use crate::engine::{CardStepFlight, ChainPlan, StepRow};
 use crate::plugin::async_step::{NVIDIA_TICKET_LIMITS, NvidiaTickets};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::seats::RoomRun;
 use std::io;
 use std::time::Duration;
 use tenta_device::plugin::repr::{CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr};
+use tenta_pool_runtime::RunKind;
 use tenta_pool_runtime::tickets::{ChainedAsk, ChainedPick, ChainedRounds, StepPoll, TicketKey};
 
 /// **What the card holds of a chained round**: its pass, the pick slot its pick kernel writes, and when its enqueue
@@ -297,7 +299,12 @@ impl<E: StepEngine> ServedModel<E> {
         // stands, and the host collects them and asks again unchained
         if self.chained.rounds.is_live() {
             // (a chained row is a decode run: its seat's rings at the decode bound once their heads dropped there)
-            let runs = self.seats.decode_runs(&reaches);
+            let runs: Vec<RoomRun> = self
+                .seats
+                .decode_runs(&reaches)
+                .into_iter()
+                .map(|(seat, first, reach)| (seat, first, reach, RunKind::Decode))
+                .collect();
             self.seats.word_runs(&runs).map_err(pool)?;
             self.seats.admit_batch(&reaches).map_err(pool)?;
         } else {

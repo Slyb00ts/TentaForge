@@ -19033,6 +19033,15 @@ struct BusyAsk {
     seats_given: bool,
 }
 
+/// **What this model's cache last gave a seat for, within the standing want** ([`ExecutorFlowRuntime::cache_gives_again`]):
+/// when, the blocks the seat held and the blocks it was short of.
+#[derive(Clone, Copy, Debug)]
+struct CacheGive {
+    at: std::time::Instant,
+    held: usize,
+    left: usize,
+}
+
 /// **The longest one want stands on the room road**: under pressure that never lets up something of the model asks
 /// within [`BUSY_ASK_STANDS`] for ever, and its one give would be the last; past this a shortfall still standing is given
 /// for once more.
@@ -21585,6 +21594,8 @@ pub struct ExecutorFlowRuntime {
     import_awaited: RefCell<std::collections::BTreeMap<u32, std::time::Instant>>,
     /// What the room road has done for the shortfall a step refused for room stands on ([`BusyAsk`]).
     busy_ask: std::cell::Cell<Option<BusyAsk>>,
+    /// What the cache gave for the want that stands, by seat ([`CacheGive`]).
+    cache_gives: std::cell::RefCell<std::collections::BTreeMap<u32, CacheGive>>,
     /// **What a seat refused for a pool was short of, read where the refusal happened** ([`Self::note_seat_short`]):
     /// the pool, when, and the reading; taken once by [`Self::give_room_for_a_seat`] within
     /// [`SEAT_SHORT_NOTED_FOR`].
@@ -22485,6 +22496,7 @@ impl ExecutorFlowRuntime {
             prompts_writing: std::cell::Cell::new(false),
             import_awaited: RefCell::new(std::collections::BTreeMap::new()),
             busy_ask: std::cell::Cell::new(None),
+            cache_gives: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             seat_short_noted: std::cell::Cell::new(None),
             idle_demotion: Cell::new(crate::prefix_tiers::IdleDemotion {
                 to_ram: None,
@@ -26386,8 +26398,8 @@ impl ExecutorFlowRuntime {
         Ok(spilled)
     }
 
-    /// **Moves every export in flight's enqueue, and every prefix spill's ask, `by` into the past**, for a test of
-    /// `ROOM_MOVE_PATIENCE`.
+    /// **Moves every export in flight's enqueue, every prefix spill's ask and every give of the cache `by` into the past**,
+    /// for a test of `ROOM_MOVE_PATIENCE` or [`BUSY_WANT_AGAIN`].
     #[cfg(test)]
     pub(crate) fn age_demotions_for_test(&self, by: std::time::Duration) {
         if let Ok(mut since) = self.demotions_since.try_borrow_mut() {
@@ -26398,6 +26410,11 @@ impl ExecutorFlowRuntime {
         if let Ok(mut spills) = self.prefix_spills.try_borrow_mut() {
             for spill in spills.values_mut() {
                 spill.asked = spill.asked.checked_sub(by).unwrap_or(spill.asked);
+            }
+        }
+        if let Ok(mut gives) = self.cache_gives.try_borrow_mut() {
+            for give in gives.values_mut() {
+                give.at = give.at.checked_sub(by).unwrap_or(give.at);
             }
         }
     }
@@ -32132,6 +32149,28 @@ impl ExecutorFlowRuntime {
         self.seat_short_said.get()
     }
 
+    /// **Whether the cache gives again for a want it gave for** (the 3090's two-turn talks of 2026-12-25: a step short of 61
+    /// blocks was given for once, was then short of 13, and the road answered `Nothing` beside 1,280 blocks of cached
+    /// prefixes for as long as the want stood, longer than the patience a waiting prompt is ended at): never while a give
+    /// is on its way, so landed gives are counted; then for a seat it gave nothing for yet, for one that wrote on since or
+    /// is short of less, and for the same step short of as much only [`BUSY_WANT_AGAIN`] later, so one short step does not
+    /// empty the cache. `(held, left)`: the blocks the seat holds and is short of; `coming` the blocks on their way.
+    fn cache_gives_again(
+        &self,
+        slot: RequestSlotId,
+        (held, left): (usize, usize),
+        coming: usize,
+    ) -> bool {
+        coming == 0
+            && self.cache_gives.try_borrow().is_ok_and(|gives| {
+                gives.get(&slot.get()).is_none_or(|last| {
+                    held != last.held
+                        || left < last.left
+                        || self.room_now().saturating_duration_since(last.at) >= BUSY_WANT_AGAIN
+                })
+            })
+    }
+
     /// **The room road for what a step, a prompt chunk or a seating was short of**: what it answers, and whether
     /// something of this model's own was given now.
     fn room_for_a_shortfall(
@@ -32156,6 +32195,9 @@ impl ExecutorFlowRuntime {
                 && now.saturating_duration_since(ask.began) < BUSY_ASK_LONGEST
         });
         let fresh = standing.is_none();
+        if fresh && let Ok(mut gives) = self.cache_gives.try_borrow_mut() {
+            gives.clear();
+        }
         let mut ask = standing.unwrap_or(BusyAsk {
             began: now,
             last: now,
@@ -32229,14 +32271,24 @@ impl ExecutorFlowRuntime {
             }
         }
         // a verify lane is cured by no cached prefix either (the review of ce8c968ee)
+        let held = self
+            .executor
+            .try_borrow()
+            .map_or(0, |executor| executor.held_blocks_now(slot));
+        let spent = ask.cache_given
+            && (records || !self.cache_gives_again(slot, (held, left.unwrap_or(0)), coming));
         if !gave
             && !lane
             && !record_coming
-            && let Some(left) = left.filter(|left| *left > 0 && !ask.cache_given)
+            && let Some(left) = left.filter(|left| *left > 0 && !spent)
             && self.give_cached_room_for_a_busy_step(left)
         {
             ask.cache_given = true;
             gave = true;
+            if let Ok(mut gives) = self.cache_gives.try_borrow_mut() {
+                let at = self.room_now();
+                gives.insert(slot.get(), CacheGive { at, held, left });
+            }
         }
         // then this model's idle seats that hold blocks are taken back (parked where a tier keeps them), once a
         // shortfall too: as many as close what is left where the amount is known, one where it is not. **For a

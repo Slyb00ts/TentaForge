@@ -64,7 +64,7 @@ use crate::engine::{
 use crate::plugin::error::{AfterEffect, NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::DraftShape;
-use crate::plugin::seats::NvidiaSeatPool;
+use crate::plugin::seats::{NvidiaSeatPool, RoomRun};
 use pool_views::room_constants;
 use tenta_device::plugin::repr::{
     BatchedStepRepr, GreedyPickRepr, PlacementReportRepr, PrefixHoldingRepr, PrefixShareRepr,
@@ -74,6 +74,7 @@ use tenta_device::plugin::repr::{
     SeatSupplyRepr, SnapshotStoreRepr, WorkspacePolicyRepr,
 };
 use tenta_execution_artifact::{DFlashEncoding, DFlashShape, NanoMtpHead};
+use tenta_pool_runtime::RunKind;
 
 /// **An asynchronous snapshot copy in flight** ([`StepEngine::snapshot_slot_async`]): the event one card recorded
 /// after its copies, a span's by layers, one event a stage in stage order, or a tensor group's, one event a rank.
@@ -5450,21 +5451,28 @@ impl<E: StepEngine> ServedModel<E> {
     /// left, whose prefill chunk found no free block with nothing else in flight; the host answered 500.)
     pub(crate) fn admit_blocks(&mut self, reaches: &[(usize, usize)]) -> NvidiaResult<()> {
         // a decode step writes from where its seat stands (a step at zero from zero), a verify run too
-        let runs = self.seats.decode_runs(reaches);
+        let runs: Vec<RoomRun> = self
+            .seats
+            .decode_runs(reaches)
+            .into_iter()
+            .map(|(seat, first, reach)| (seat, first, reach, RunKind::Decode))
+            .collect();
         self.admit_blocks_from(&runs)
     }
 
-    /// **[`Self::admit_blocks`] for runs whose first positions are named** (`(seat, first, reach)`: a prompt chunk may start
-    /// a seat again at zero), so the shared room road spills no block of a seat its own step rewrites, and a pool of ring
-    /// lanes counts a seat its step starts again from its heads at zero ([`NvidiaSeatPool::admit_runs`]).
+    /// **[`Self::admit_blocks`] for runs whose first positions and kinds are named** (a prompt chunk may start a seat again at
+    /// zero, and may be one row long), so the shared room road spills no block of a seat its own step rewrites, and a pool of
+    /// ring lanes counts a seat its step starts again from its heads at zero ([`NvidiaSeatPool::admit_runs`]).
     ///
     /// # Errors
     /// As [`Self::admit_blocks`].
-    pub(crate) fn admit_blocks_from(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
-        // a seat's step of one row is past its prompt: it stages nothing more
-        for &(seat, first, reach) in runs {
-            if reach <= first + 1 {
-                self.staging_prompts.remove(&seat);
+    pub(crate) fn admit_blocks_from(&mut self, runs: &[RoomRun]) -> NvidiaResult<()> {
+        let decode_row =
+            |&(_, first, reach, kind): &RoomRun| kind == RunKind::Decode && reach <= first + 1;
+        // a seat's decode row is past its prompt: it stages nothing more
+        for run in runs {
+            if decode_row(run) {
+                self.staging_prompts.remove(&run.0);
             }
         }
         // **a word of decode rows alone gives the pass scratch's spare back where a seat's row maps a store slot**: no
@@ -5472,7 +5480,7 @@ impl<E: StepEngine> ServedModel<E> {
         // come back to (Qwen4-35B-A3B's 32K on one 3090 decoded 100 t/s reading 1,536 stored blocks in place beside the
         // 726 MB spare, where 126.7 without the store). A prompt's words between its runs keep it, so no run maps it again
         if !runs.is_empty()
-            && runs.iter().all(|&(_, first, reach)| reach <= first + 1)
+            && runs.iter().all(decode_row)
             && self.pass_scratch_spare_bytes() > 0
             && self.seats.rows_in_the_store()
         {
@@ -5481,8 +5489,14 @@ impl<E: StepEngine> ServedModel<E> {
         if self.seats.card_spills() {
             return self.admit_room(runs);
         }
-        let reaches: Vec<(usize, usize)> =
-            runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
+        let reaches: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(seat, _, reach, _)| (seat, reach))
+            .collect();
+        let rows: Vec<(usize, usize, usize)> = runs
+            .iter()
+            .map(|&(seat, first, reach, _)| (seat, first, reach))
+            .collect();
         if self.budget.is_some() && self.seats.batch_outgrows_free(&reaches)? {
             let _ = self.engine.trim_state_pages();
         }
@@ -5490,7 +5504,7 @@ impl<E: StepEngine> ServedModel<E> {
         // decode bound), so the batch is counted against the promises its runs keep; asked again with the batch, unchanged
         // where it was answered
         let ask = |seats: &mut crate::plugin::seats::NvidiaSeatPool| {
-            seats.word_runs(runs).and_then(|()| seats.admit_runs(runs))
+            seats.word_runs(runs).and_then(|()| seats.admit_runs(&rows))
         };
         let answer = match ask(&mut self.seats) {
             // a growth the free blocks hold that other seats' promises refuse
@@ -5545,10 +5559,12 @@ impl<E: StepEngine> ServedModel<E> {
     /// # Errors
     /// A seat or a reach outside the window, the store's pages refused, the room short, or the device's refusal of a
     /// backing, a drain, a copy or a row.
-    fn admit_room(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+    fn admit_room(&mut self, runs: &[RoomRun]) -> NvidiaResult<()> {
         self.refuse_a_staged_seat(runs.iter().map(|&(seat, ..)| seat))?;
-        let reaches: Vec<(usize, usize)> =
-            runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
+        let reaches: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(seat, _, reach, _)| (seat, reach))
+            .collect();
         for &(seat, reach) in &reaches {
             self.seats.admit(seat)?;
             if reach > self.seats.window() {
@@ -5564,12 +5580,14 @@ impl<E: StepEngine> ServedModel<E> {
         // quantum on its own growth, ADR-0069 §3's one rule), every member of the batch named with the position its step
         // writes from, so no seat's room spills a block another member is about to write (the shared keep tail of every
         // member's write range: a chunk wider than a keep tail, mapped in an earlier turn, keeps its whole write range)
-        let members: Vec<usize> = runs.iter().map(|&(seat, _, _)| seat).collect();
+        let members: Vec<usize> = runs.iter().map(|&(seat, ..)| seat).collect();
         self.rise_for_pass(&members)?;
         let extents = room_constants(self.seats.spill_rule()).extents;
-        let writes: Vec<(usize, usize)> =
-            runs.iter().map(|&(seat, first, _)| (seat, first)).collect();
-        for &(seat, first, reach) in runs {
+        let writes: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(seat, first, ..)| (seat, first))
+            .collect();
+        for &(seat, first, reach, _) in runs {
             self.card_room(seat, first, reach, &writes)?;
             // each of the seat's regions through its own reach (a seat of ring lanes: every lane from its own first
             // position, `SeatLanes::lane_regions`; one lane: the seat itself)
@@ -5809,7 +5827,13 @@ impl<E: StepEngine> ServedModel<E> {
             let restarted: &[usize] = if first == 0 { &[seat] } else { &[] };
             self.precheck_images(&passes, restarted, false)?;
         }
-        self.admit_blocks_from(&[(seat, first, reach)])?;
+        // (this word's lone token is a decoder's, more are a prompt's, as AMD reads the same word)
+        let kind = if tokens.len() == 1 {
+            RunKind::Decode
+        } else {
+            RunKind::Prompt
+        };
+        self.admit_blocks_from(&[(seat, first, reach, kind)])?;
         self.admit_state_pages(&[(seat, reach)])?;
         // a prompt that spills into the store streams: its rings are made, or it is answered `records-short need=ring`
         // with nothing written (the lone prefill word had stepped a streamed seat with no ring made, a device loss)

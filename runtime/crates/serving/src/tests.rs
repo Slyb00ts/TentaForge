@@ -28274,6 +28274,65 @@ fn a_steps_ask_and_a_seatings_ask_of_one_model_are_one_want() {
     );
 }
 
+/// **The cache gives again once its give has landed, what is short and no more** (the 3090's two-turn talks of 2026-12-25):
+/// four cached prefixes nobody holds, each closing a gap of two blocks by itself, and a live seat whose step stays short.
+/// The first ask drops one prefix. The same step short of as much is given nothing more until a second has passed; short
+/// of less it is given for at once, and so is another step of the seat. Only an empty cache says that nothing can free
+/// room.
+///
+/// **Mutation.** Give the cache once a want: the step short of less is answered `Nothing` with three prefixes cached.
+/// Give it at every ask: the asks of the same step drop them all.
+#[test]
+fn the_cache_gives_again_what_a_step_is_short_of_and_no_more() {
+    use crate::ports::BusyRoom;
+    let steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    let mut world = ConcurrentWorld::over(steps).expect("a world");
+    for word in ["Raz ", "Dwa ", "Trzy ", "Cztery "] {
+        let content = word.repeat(120);
+        let turns = vec![PromptTurn::of("user", &content)];
+        run_one(
+            &mut world,
+            &ServingRequest::generation(credential(), MODEL, turns),
+        )
+        .expect("the request is answered");
+    }
+    let published = share_words(&world, "publish");
+    assert_eq!(published.len(), 4, "four prefixes: {published:?}");
+    world.runtime.hold_room_clock_for_test();
+    world
+        .seat(&unrelated_generation())
+        .expect("a request is seated beside the cached prefixes");
+    let slot = world.serving.in_flight_slots()[0].1;
+    let ask = |world: &ConcurrentWorld, blocks: u64| {
+        world.steps.borrow_mut().busy_short_bytes = Some(blocks * 64);
+        let room = crate::ports::FlowRuntime::room_for_a_busy_step(&world.runtime, slot);
+        let given = cache_given(world)
+            .iter()
+            .filter(|(handle, ..)| published.iter().any(|(cached, ..)| cached == handle))
+            .count();
+        (room, given)
+    };
+    assert_eq!(ask(&world, 2), (BusyRoom::MayCome, 1), "the first ask");
+    for _ in 0..20 {
+        assert_eq!(ask(&world, 2), (BusyRoom::Nothing, 1), "the same step");
+    }
+    assert_eq!(ask(&world, 1), (BusyRoom::MayCome, 2), "short of less");
+    assert_eq!(ask(&world, 1), (BusyRoom::Nothing, 2), "and no more");
+    world.advance().expect("the seat writes a chunk");
+    assert_eq!(ask(&world, 2), (BusyRoom::MayCome, 3), "another step");
+    assert_eq!(ask(&world, 2), (BusyRoom::Nothing, 3), "and no more");
+    world
+        .runtime
+        .age_demotions_for_test(std::time::Duration::from_secs(1));
+    assert_eq!(ask(&world, 2), (BusyRoom::MayCome, 4), "a second later");
+    world
+        .runtime
+        .age_demotions_for_test(std::time::Duration::from_secs(1));
+    assert_eq!(ask(&world, 2), (BusyRoom::Nothing, 4), "an empty cache");
+}
+
 /// **What a refused seat was short of is read where the refusal happened, once** (the shared refusal rule's
 /// assessment of 2026-11-19: a seat image's import answered exhausted released its seat before the record was read,
 /// and a backend's release may write a record of its own over it): the reading noted at the refusal is the one the
@@ -28384,6 +28443,60 @@ fn seats_that_all_wait_end_one_by_one_the_most_recently_admitted_first() {
         vec![younger, older],
         "not the most recently admitted first"
     );
+}
+
+/// **Of half-written prompts that all wait for room the oldest wins** (the coordinator's word of 2026-12-25): four prompts
+/// seated in one turn, every chunk refused with nothing that can free room, end one by one from the last seated, each as a
+/// pool that freed no block, and the first, which finds room once it is alone, is written whole and answered.
+///
+/// **Mutation.** End the seat that waited longest (`youngest_waiting` read over the seats before a seat instead of those
+/// behind it): the first prompt is the first to end.
+#[test]
+fn of_half_written_prompts_that_all_wait_the_oldest_wins() {
+    let steps = ScriptedSteps::new(Vec::new()).holding(vec![vec![0, 1, 6]; 4]);
+    let mut world = ConcurrentWorld::over(steps).expect("a four-seat world");
+    world
+        .serving
+        .set_lone_busy_patience(std::time::Duration::from_millis(60));
+    let seated: Vec<_> = (0..4)
+        .map(|_| world.seat(&generation()).expect("seated"))
+        .collect();
+    world.steps.borrow_mut().short_prefills_of = (0..4).collect();
+    let mut ended = Vec::new();
+    let mut answers = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while world.serving.in_flight() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting prompts held each other to the drain's bound"
+        );
+        if world.serving.in_flight() == 1 {
+            // alone on the pool, it has all of it
+            world.steps.borrow_mut().short_prefills_of.clear();
+        }
+        if world.advance().expect("a turn") == Turn::Idle {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        ended.extend(world.serving.take_failures());
+        answers.extend(world.serving.take_answers());
+    }
+    ended.extend(world.serving.take_failures());
+    answers.extend(world.serving.take_answers());
+    let answered: Vec<_> = answers.iter().map(|answer| answer.request()).collect();
+    assert_eq!(
+        answered,
+        seated[..1],
+        "the oldest prompt was not the one answered: {ended:?}"
+    );
+    for (request, refusal) in &ended {
+        assert!(
+            matches!(refusal, ServingRefusal::KvPoolDrainBound { .. }),
+            "{request:?} ended otherwise: {refusal:?}"
+        );
+    }
+    let ended: Vec<_> = ended.iter().map(|(request, _)| *request).collect();
+    let youngest_first: Vec<_> = seated[1..].iter().rev().copied().collect();
+    assert_eq!(ended, youngest_first, "not the last seated first");
 }
 
 /// **A chunk that commits ends its seat's wait** (the review of c7cb7cf4b: only a step cleared it, so a long prompt

@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 use super::{ServedModel, StepEngine, engine_failed, index};
 use crate::engine::{MixedRun, StepRow};
 use crate::plugin::error::{AfterEffect, NvidiaRefusal, NvidiaResult};
+use crate::plugin::seats::RoomRun;
 use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_pool_runtime::RunKind;
 
 /// Where a deciding chunk's answer goes: its row into destination `n` of `rows`, or its greedy pick into record `n`
 /// of `answers`.
@@ -197,6 +199,7 @@ impl<E: StepEngine> ServedModel<E> {
         let mut seats = Vec::with_capacity(chunks.len());
         let mut reaches = Vec::with_capacity(chunks.len());
         let mut runs = Vec::with_capacity(chunks.len());
+        let mut kinds = Vec::with_capacity(chunks.len());
         // a prompt chunk of a recurrent model starts on a group origin (refused by name before anything moves)
         let mut origins = Vec::with_capacity(chunks.len());
         for chunk in chunks {
@@ -214,6 +217,11 @@ impl<E: StepEngine> ServedModel<E> {
             seats.push(seat);
             reaches.push((seat, first + chunk.tokens.len()));
             runs.push((seat, first, first + chunk.tokens.len()));
+            kinds.push(if chunk.decode_row {
+                RunKind::Decode
+            } else {
+                RunKind::Prompt
+            });
         }
         if self.images.is_some() {
             for chunk in chunks {
@@ -233,7 +241,12 @@ impl<E: StepEngine> ServedModel<E> {
             }
         }
         // the pool must hold every chunk before any runs
-        self.admit_blocks_from(&runs)?;
+        let kinded: Vec<RoomRun> = runs
+            .iter()
+            .zip(kinds)
+            .map(|(&(seat, first, reach), kind)| (seat, first, reach, kind))
+            .collect();
+        self.admit_blocks_from(&kinded)?;
         self.admit_state_pages(&reaches)?;
         self.admit_rings(&runs)?;
 

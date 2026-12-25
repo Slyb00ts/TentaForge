@@ -27,6 +27,7 @@ use super::prefill::{PrefillChunkIn, rows_partial};
 use super::{ServedModel, StepEngine, index};
 use crate::engine::StepRow;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use tenta_pool_runtime::RunKind;
 
 /// **The most a wide pass waits inside its run for the spills that make its room to land**: a pass's spill is at most
 /// its own blocks past the keep tail (128 blocks of 327,680 bytes for Qwen4-35B-A3B's 2,048-row word, under 2 ms at
@@ -250,7 +251,12 @@ impl<E: StepEngine> ServedModel<E> {
             let restarted: &[usize] = if first == 0 { &[seat] } else { &[] };
             self.precheck_images(&[&rows], restarted, false)?;
         }
-        self.admit_blocks_from(&[(seat, first, first + self.room_reach(chunks, tokens.len()))])?;
+        self.admit_blocks_from(&[(
+            seat,
+            first,
+            first + self.room_reach(chunks, tokens.len()),
+            RunKind::Prompt,
+        )])?;
         self.admit_state_pages(&[(seat, reach)])?;
         self.admit_rings(&[(seat, first, reach)])
     }

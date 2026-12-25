@@ -9,13 +9,14 @@
 
 use tenta_pool_runtime::{
     DeviceErrors, PassScratchWords, PoolRecords, PoolRefusal, RecordAsk, RecordCaps, RecordDevice,
-    RecordMapped, RecordResize, RecordRule, RecordSlot, Short, TakeOutcome,
+    RecordMapped, RecordResize, RecordRule, RecordSlot, RunKind, Short, TakeOutcome,
 };
 
 use super::{ServedModel, StepEngine};
 use crate::engine::EngineError;
 use crate::engine::staged_reads::StagingCut;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::seats::RoomRun;
 
 /// **The cuts a staged prompt's windows are tried at, least cut first**: a head group stages the stored history again, so
 /// more groups are taken only where `P` lacks the records of fewer, and half the windows (at least two launches' parts,
@@ -257,9 +258,9 @@ impl<E: StepEngine> ServedModel<E> {
         if !self.seats.card_spills() || writes.is_empty() {
             return Ok(true);
         }
-        let runs: Vec<(usize, usize, usize)> = writes
+        let runs: Vec<RoomRun> = writes
             .iter()
-            .map(|&(seat, first)| (seat, first, first + rows))
+            .map(|&(seat, first)| (seat, first, first + rows, RunKind::Prompt))
             .collect();
         match self.admit_blocks_from(&runs) {
             Ok(()) => Ok(true),

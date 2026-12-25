@@ -1715,6 +1715,11 @@ impl AppleBackend {
                         tokens: &chunk.tokens,
                         images: picture.as_ref(),
                         pick,
+                        kind: if chunk.decode_row {
+                            tenta_pool_runtime::RunKind::Decode
+                        } else {
+                            tenta_pool_runtime::RunKind::Prompt
+                        },
                     });
                 }
                 engine

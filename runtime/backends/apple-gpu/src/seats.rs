@@ -23,6 +23,7 @@ use crate::placement::SeatPlan;
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::KvPaging;
 use tenta_cache::capacity::{BlockTable, CacheGeometry};
+use tenta_pool_runtime::RunKind;
 
 /// **A pool's cache buffers `old`, each cut for the `bytes` beside it in blocks of its last figure, with the blocks of
 /// `moves` in their new places.** Done between command buffers, so nothing reads either set; the caller puts the new ones in
@@ -2693,10 +2694,10 @@ impl SeatPool {
         let _none = self.rings.completed(completed, false);
     }
 
-    /// **Each run `(seat, rows)` of a pass has its seat's rings promised for the run's word** (the shared
-    /// `SeatLanes::words_of_runs`, AMD's mechanism of 3c2d4c1a5, NVIDIA's `word_runs`): a run of at most the decode word
-    /// (a decode row, a verify run, a chained round's row) lowers a seat's ring promise to the decode bound once its
-    /// rings' heads dropped there, a wider run (a prompt chunk) asks the prompt word's promise back. Asked for every run
+    /// **Each run `(seat, rows, kind)` of a pass has its seat's rings promised for the run's word** (the shared
+    /// `SeatLanes::words_of_runs`, AMD's mechanism of 3c2d4c1a5, NVIDIA's `word_runs`): a decode run (a decode row, a verify
+    /// run, a chained round's row) lowers a seat's ring promise to the decode bound once its rings' heads dropped there, a
+    /// prompt run wider than the decode word asks the prompt word's promise back. Asked for every run
     /// of a pass before any block is written, backed or mapped (`DenseEngine::admit_pass`, which every pass and chained
     /// round goes through), so a decoding seat leaves its dead ring room to the other seats. A raise the table refuses
     /// is the pass's ordinary `BUSY` ([`AppleRefusal::RoomShort`]) with every seat's words and promise as they were; a
@@ -2711,14 +2712,14 @@ impl SeatPool {
     ///
     /// # Errors
     /// A raised promise the pool cannot give now (`BUSY`), or the table's refusal of a seat, by name.
-    pub(crate) fn ring_runs(&mut self, runs: &[(usize, usize)]) -> AppleResult<()> {
+    pub(crate) fn ring_runs(&mut self, runs: &[(usize, usize, RunKind)]) -> AppleResult<()> {
         if self.pipelined.is_none() {
             return self.lane_words(runs);
         }
-        let runs: Vec<(usize, usize)> = runs
+        let runs: Vec<(usize, usize, RunKind)> = runs
             .iter()
             .copied()
-            .filter(|&(seat, _)| Some(seat) != self.pipelined)
+            .filter(|&(seat, ..)| Some(seat) != self.pipelined)
             .collect();
         self.lane_words(&runs)
     }
@@ -2731,7 +2732,7 @@ impl SeatPool {
     /// # Errors
     /// The pool short of the raised promise, by name.
     pub(crate) fn ring_pipeline(&mut self, seat: usize, rows: usize) -> AppleResult<()> {
-        self.lane_words(&[(seat, rows)])?;
+        self.lane_words(&[(seat, rows, RunKind::Prompt)])?;
         if self.laned() {
             self.pipelined = Some(seat);
         }
@@ -2743,13 +2744,13 @@ impl SeatPool {
     /// lowers), and the seat asked by [`Self::ring_runs`] again.
     pub(crate) fn ring_pipeline_ended(&mut self, seat: usize, rows: usize) {
         self.pipelined = None;
-        let _ = self.lane_words(&[(seat, rows)]);
+        let _ = self.lane_words(&[(seat, rows, RunKind::Prompt)]);
     }
 
     /// **`SeatLanes::words_of_runs` over `runs`**, every run's seat's grants written again: a refused raise is the
     /// table's `PoolExhausted` answered as the pool's ordinary `BUSY` ([`Self::claim_refusal`]), every other refusal by
     /// name. Nothing on a pool of one lane or for no run.
-    fn lane_words(&mut self, runs: &[(usize, usize)]) -> AppleResult<()> {
+    fn lane_words(&mut self, runs: &[(usize, usize, RunKind)]) -> AppleResult<()> {
         if !self.laned() || runs.is_empty() {
             return Ok(());
         }
@@ -2760,13 +2761,13 @@ impl SeatPool {
         match worded {
             Ok(()) => {}
             Err(refusal @ tenta_cache::CapacityRefusal::PoolExhausted { .. }) => {
-                let (seat, rows) = runs[0];
+                let (seat, rows, _) = runs[0];
                 let region = self.shared().lanes.region(seat, 0);
                 return Err(self.claim_refusal(region, rows, refusal));
             }
             Err(refusal) => return Err(refused(refusal)),
         }
-        for &(seat, _) in runs {
+        for &(seat, ..) in runs {
             self.sync_grants(seat);
         }
         Ok(())

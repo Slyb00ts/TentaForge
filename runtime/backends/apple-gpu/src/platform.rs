@@ -50,6 +50,8 @@ pub(crate) struct PackedPrompt<'t> {
     pub(crate) tokens: &'t [u32],
     pub(crate) images: Option<&'t ImageCall<'t>>,
     pub(crate) pick: Pick,
+    /// A chunk of its seat's prompt, or a decode row that rides the pass.
+    pub(crate) kind: tenta_pool_runtime::RunKind,
 }
 
 /// **What a pass answers for one of its rows**: its logits, its greedy pick

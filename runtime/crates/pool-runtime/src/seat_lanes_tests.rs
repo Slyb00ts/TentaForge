@@ -5,8 +5,8 @@
 // =============================================================================
 
 use super::{
-    RequestBlocks, Rewound, SeatLanes, promise_backed, ring_blocks, seat_at_the_widest_word,
-    tiled_entries,
+    RequestBlocks, Rewound, RunKind, SeatLanes, promise_backed, ring_blocks,
+    seat_at_the_widest_word, tiled_entries,
 };
 use crate::KvRows;
 use tenta_cache::capacity::UNMAPPED;
@@ -1360,7 +1360,12 @@ fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     // ring within its promise once mapped
     let step =
         |lanes: &mut SeatLanes, table: &mut BlockTable, first: usize, rows: usize, every: bool| {
-            lanes.word_of_run(table, 0, rows).expect("the word");
+            let kind = if rows <= crate::RING_CHAIN {
+                RunKind::Decode
+            } else {
+                RunKind::Prompt
+            };
+            lanes.word_of_run(table, 0, rows, kind).expect("the word");
             lanes.map_and_rows(table, 0, first + rows).expect("mapped");
             for lane in 0..21 {
                 let region = lanes.region(0, lane);
@@ -1378,7 +1383,9 @@ fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     // a prompt piece mapped and not yet committed holds its ring past the decode bound: a decode run keeps the promise
     lanes.map_and_rows(&mut table, 0, 1_536).expect("mapped");
     assert!(table.held(lanes.region(0, ring)).expect("held") > decode_ring);
-    lanes.word_of_run(&mut table, 0, 1).expect("the word");
+    lanes
+        .word_of_run(&mut table, 0, 1, RunKind::Decode)
+        .expect("the word");
     assert_eq!(promised(&lanes, &table, ring), prompt_ring);
     let mark = lanes.mark(0, 1_536, 1_536);
     lanes.commit(&mut table, mark).expect("committed");
@@ -1406,10 +1413,14 @@ fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     step(&mut lanes, &mut table, position, crate::RING_CHAIN, true);
     assert_eq!(promised(&lanes, &table, ring), decode_ring);
     // a prompt run asks the prompt word's promise back
-    lanes.word_of_run(&mut table, 0, 256).expect("raised");
+    lanes
+        .word_of_run(&mut table, 0, 256, RunKind::Prompt)
+        .expect("raised");
     assert_eq!(promised(&lanes, &table, ring), prompt_ring);
     // a release forgets the decode word: the next request is promised for its prompt
-    lanes.word_of_run(&mut table, 0, 1).expect("the word");
+    lanes
+        .word_of_run(&mut table, 0, 1, RunKind::Decode)
+        .expect("the word");
     assert_eq!(promised(&lanes, &table, ring), decode_ring);
     lanes.release(&mut table, 0).expect("released");
     lanes.reserve(&mut table, 0, total).expect("promised");
@@ -1426,6 +1437,145 @@ fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     assert_eq!(rewound, Rewound::Kept);
     assert_eq!(promised(&lanes, &table, ring), prompt_ring);
     assert_eq!(promised(&lanes, &table, full), full_promise);
+}
+
+/// **A prompt that starts off its chunk grid keeps the ring room it was promised**, on a full pool with a request waiting:
+/// the 12B's seat takes a cached prefix that ends 1, 9 or 16 rows below the grid, so its first run is that short. A run that
+/// short reads as a decode run by its rows alone; it is a prompt's, so the waiting request finds no room before the prompt is
+/// written, and every later chunk has its rings. The first decode run gives the room away.
+///
+/// **Mutation (run).** Take the kind out of `SeatLanes::word_of_run` (a run of at most 16 rows is a decode run, as before
+/// 2026-12-25): the waiting request takes the room behind the first run and the next chunk is refused.
+#[test]
+fn a_prompt_that_starts_off_its_grid_keeps_its_ring_room() {
+    const PROMPT: usize = 2_304;
+    for short in [1, 9, crate::RING_CHAIN] {
+        let prefix = 1_280 - short;
+        let mut lanes = gemma(2, 3, 256);
+        let mut table = table(&lanes, 8_192, 4_096);
+        // the prefix as a request before wrote it, its handle attached to the prompt's seat
+        lanes.reserve(&mut table, 0, prefix).expect("promised");
+        for end in [256, 512, 768, 1_024, prefix] {
+            lanes.map_and_rows(&mut table, 0, end).expect("mapped");
+            let mark = lanes.mark(0, end, end);
+            lanes.commit(&mut table, mark).expect("committed");
+        }
+        let handle = lanes.share_lanes(&mut table, 0, prefix).expect("shared");
+        lanes.release(&mut table, 0).expect("released");
+        lanes.reserve(&mut table, 1, PROMPT).expect("promised");
+        lanes
+            .adopt_lanes(&mut table, 1, prefix, &handle)
+            .expect("adopted");
+        // (a full pool's cache lets the prefix go: the seat alone holds it)
+        table.unshare(&handle).expect("let go");
+        let waiting = |lanes: &SeatLanes, table: &BlockTable| {
+            lanes.reserve(&mut table.clone(), 2, 128).is_ok()
+        };
+        // the widest pool the waiting request does not fit
+        let full = (table.held_extent()..=table.pool_blocks())
+            .take_while(|&blocks| {
+                let mut table = table.clone();
+                table.limit_blocks(blocks).is_err() || !waiting(&lanes, &table)
+            })
+            .last()
+            .expect("a full pool");
+        table.limit_blocks(full).expect("limited");
+        let mut first = prefix;
+        while first < PROMPT {
+            let rows = 256 - first % 256;
+            lanes
+                .word_of_run(&mut table, 1, rows, RunKind::Prompt)
+                .unwrap_or_else(|refusal| panic!("{rows} rows at {first}: {refusal}"));
+            assert!(
+                !waiting(&lanes, &table),
+                "the queue took a half-written prompt's room behind {rows} rows at {first}"
+            );
+            first += rows;
+            lanes.map_and_rows(&mut table, 1, first).expect("mapped");
+            let mark = lanes.mark(1, first, first);
+            lanes.commit(&mut table, mark).expect("committed");
+        }
+        lanes
+            .word_of_run(&mut table, 1, 1, RunKind::Decode)
+            .expect("lowered");
+        assert!(waiting(&lanes, &table), "a decoder's rings leave the room");
+    }
+}
+
+/// **The oldest half-written prompt always wins**: six prompts wait in line for a pool that holds one of them and at
+/// most a block less than two, each behind a cached prefix that ends 1 to 16 rows below its chunk grid, and the line is
+/// asked again behind every run, as the server asks it. No run of a seated prompt is ever refused, whoever else is
+/// seated, and the prompts are written in the order they came: a promise once made covers the whole prompt, so no prompt
+/// waits for room another half-written one holds.
+///
+/// **Mutation (run).** Take the kind out of `SeatLanes::word_of_run`: the second prompt is seated in the room the first gives
+/// away behind its short run, and the first is refused its next chunk.
+#[test]
+fn the_oldest_half_written_prompt_always_wins() {
+    const PROMPTS: usize = 6;
+    const PROMPT: usize = 2_304;
+    const DECODED: usize = 48;
+    let short = [16, 1, 9, 16, 4, 12];
+    let lanes = gemma(2, PROMPTS, 256);
+    let mut one = table(&lanes, 8_192, 8_192);
+    lanes
+        .reserve(&mut one, 0, PROMPT + DECODED)
+        .expect("promised");
+    let alone = one.promised_unmapped();
+    // (from a pool of exactly one prompt to one a block short of two)
+    for pool in [alone, alone + alone / 2, 2 * alone - 1] {
+        let mut lanes = gemma(2, PROMPTS, 256);
+        let mut table = table(&lanes, 8_192, pool);
+        let mut written: Vec<Option<usize>> = vec![None; PROMPTS];
+        let (mut seated, mut finished) = (0, Vec::new());
+        while finished.len() < PROMPTS {
+            // the line: the first in it is seated as soon as the pool promises it, and nobody passes it
+            while seated < PROMPTS && lanes.reserve(&mut table, seated, PROMPT + DECODED).is_ok() {
+                let prefix = 1_280 - short[seated];
+                for end in [256, 512, 768, 1_024, prefix] {
+                    lanes.map_and_rows(&mut table, seated, end).expect("mapped");
+                    let mark = lanes.mark(seated, end, end);
+                    lanes.commit(&mut table, mark).expect("committed");
+                }
+                written[seated] = Some(prefix);
+                seated += 1;
+            }
+            // a round: every seated request makes its next run
+            for (seat, at) in written.iter_mut().enumerate().take(seated) {
+                let Some(first) = *at else {
+                    continue;
+                };
+                let (rows, kind) = if first < PROMPT {
+                    (256 - first % 256, RunKind::Prompt)
+                } else {
+                    (1, RunKind::Decode)
+                };
+                lanes
+                    .word_of_run(&mut table, seat, rows, kind)
+                    .unwrap_or_else(|refusal| {
+                        panic!("prompt {seat} waits at {first} of {seated} seated: {refusal}")
+                    });
+                lanes
+                    .map_and_rows(&mut table, seat, first + rows)
+                    .unwrap_or_else(|refusal| {
+                        panic!("prompt {seat} finds no block at {first}: {refusal}")
+                    });
+                let mark = lanes.mark(seat, first + rows, first + rows);
+                lanes.commit(&mut table, mark).expect("committed");
+                *at = Some(first + rows);
+                if first + rows == PROMPT + DECODED {
+                    lanes.release(&mut table, seat).expect("released");
+                    *at = None;
+                    finished.push(seat);
+                }
+            }
+        }
+        assert_eq!(
+            finished,
+            (0..PROMPTS).collect::<Vec<_>>(),
+            "of {pool} blocks"
+        );
+    }
 }
 
 /// **One pass's words are asked as one** (`SeatLanes::words_of_runs`): where two decoding seats both start a prompt run
@@ -1447,14 +1597,18 @@ fn a_passs_words_are_asked_as_one() {
     for seat in 0..2 {
         lanes.reserve(&mut table, seat, total).expect("promised");
         for chunk in 0..6 {
-            lanes.word_of_run(&mut table, seat, 256).expect("the word");
+            lanes
+                .word_of_run(&mut table, seat, 256, RunKind::Prompt)
+                .expect("the word");
             lanes
                 .map_and_rows(&mut table, seat, (chunk + 1) * 256)
                 .expect("mapped");
             let mark = lanes.mark(seat, (chunk + 1) * 256, (chunk + 1) * 256);
             lanes.commit(&mut table, mark).expect("committed");
         }
-        lanes.word_of_run(&mut table, seat, 1).expect("lowered");
+        lanes
+            .word_of_run(&mut table, seat, 1, RunKind::Decode)
+            .expect("lowered");
     }
     // the least pool that holds one seat's raise
     let extent = table.held_extent();
@@ -1462,18 +1616,25 @@ fn a_passs_words_are_asked_as_one() {
         .find(|&limit| {
             let (mut table, mut lanes) = (table.clone(), lanes.clone());
             table.limit_blocks(limit).is_ok()
-                && lanes.words_of_runs(&mut table, &[(0, 256)]).is_ok()
+                && lanes
+                    .words_of_runs(&mut table, &[(0, 256, RunKind::Prompt)])
+                    .is_ok()
         })
         .expect("one raise fits");
     table.limit_blocks(limit).expect("limited");
     let (before_table, before_lanes) = (table.clone(), lanes.clone());
-    for runs in [[(1, 1), (0, 256), (1, 256)], [(1, 256), (0, 1), (0, 256)]] {
+    let row = |seat| (seat, 1, RunKind::Decode);
+    let chunk = |seat| (seat, 256, RunKind::Prompt);
+    for runs in [[row(1), chunk(0), chunk(1)], [chunk(1), row(0), chunk(0)]] {
         let both = lanes.words_of_runs(&mut table, &runs);
         assert!(both.is_err(), "two raises past the pool");
         assert_eq!((&table, &lanes), (&before_table, &before_lanes), "{runs:?}");
     }
     lanes
-        .words_of_runs(&mut table, &[(1, 1), (0, 256)])
+        .words_of_runs(
+            &mut table,
+            &[(1, 1, RunKind::Decode), (0, 256, RunKind::Prompt)],
+        )
         .expect("one raise beside a decode row");
 }
 
@@ -1603,7 +1764,9 @@ fn a_wide_word_promises_its_rings_for_its_run_alone() {
     };
     let mut first = 0;
     for rows in [256, 512, 512, 256, 256] {
-        lanes.word_of_run(&mut table, 0, rows).expect("the word");
+        lanes
+            .word_of_run(&mut table, 0, rows, RunKind::Prompt)
+            .expect("the word");
         let bound = if rows == 512 { wide_ring } else { prompt_ring };
         assert_eq!(
             promised(&lanes, &table),
@@ -1651,7 +1814,9 @@ fn a_wide_run_raises_a_seats_rings_past_its_own_word_for_that_run_alone() {
         .expect("a ring");
     let mut first = 0;
     for (rows, bound, prompt) in [(1_024, wide_ring, 256), (256, floor_ring, 256)] {
-        lanes.word_of_run(&mut table, 0, rows).expect("the word");
+        lanes
+            .word_of_run(&mut table, 0, rows, RunKind::Prompt)
+            .expect("the word");
         assert_eq!(
             (
                 table.promised(lanes.region(0, ring)).expect("promised"),
@@ -1667,7 +1832,9 @@ fn a_wide_run_raises_a_seats_rings_past_its_own_word_for_that_run_alone() {
         lanes.commit(&mut table, mark).expect("committed");
         first += rows;
     }
-    lanes.word_of_run(&mut table, 0, 512).expect("raised");
+    lanes
+        .word_of_run(&mut table, 0, 512, RunKind::Prompt)
+        .expect("raised");
     assert_eq!(
         lanes.prompt_word(0),
         512,
@@ -1741,14 +1908,18 @@ fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
     // a run wider than its seat's word raises the word through the table: refused where the pool is short, nothing
     // changed
     let refused = (table.clone(), lanes.clone());
-    assert!(lanes.words_of_runs(&mut table, &[(1, 1_024)]).is_err());
+    assert!(
+        lanes
+            .words_of_runs(&mut table, &[(1, 1_024, RunKind::Prompt)])
+            .is_err()
+    );
     assert_eq!((&table, &lanes), (&refused.0, &refused.1));
     // the words hold through their prompt runs, each run within its seat's word
     for (seat, word) in [(0, 1_024), (1, 256)] {
         let mut first = 0;
         while first < prompt {
             lanes
-                .words_of_runs(&mut table, &[(seat, word)])
+                .words_of_runs(&mut table, &[(seat, word, RunKind::Prompt)])
                 .expect("the word");
             assert_eq!(lanes.prompt_word(seat), word);
             lanes
@@ -1777,7 +1948,7 @@ fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
     );
     // and with the first seat's room back, the raise is given
     lanes
-        .words_of_runs(&mut table, &[(1, 1_024)])
+        .words_of_runs(&mut table, &[(1, 1_024, RunKind::Prompt)])
         .expect("raised");
     assert_eq!(lanes.prompt_word(1), 1_024);
 }
@@ -1806,10 +1977,12 @@ fn a_seat_leans_on_the_pass_scratch_from_a_wide_seating_to_its_first_decode_run(
         lanes.reserve(&mut table, seat, 2_304).expect("promised");
     }
     lanes
-        .word_of_run(&mut table, 0, 1_024)
+        .word_of_run(&mut table, 0, 1_024, RunKind::Prompt)
         .expect("a prompt run");
     assert!(lanes.leans(0), "a prompt run keeps the lean");
-    lanes.word_of_run(&mut table, 0, 1).expect("a decode run");
+    lanes
+        .word_of_run(&mut table, 0, 1, RunKind::Decode)
+        .expect("a decode run");
     assert!(!lanes.leans(0), "a decode run ends it");
     assert_eq!(lanes.wide_scratch_word(), Some(512));
     lanes.release(&mut table, 1).expect("released");

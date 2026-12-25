@@ -396,7 +396,7 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 /// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
 /// one of a backend's [`BackendRules`].
 pub use tenta_schedule::DELTA_GROUP_TOKENS;
-// a piece of a prompt is never as short as the run a pool of rings reads as a decode run
+// a piece of a prompt is never as short as a decode run
 const _: () = assert!(tenta_schedule::planner::DECODE_RUN_ROWS == tenta_pool_runtime::RING_CHAIN);
 pub use tenta_schedule::planner::{
     BackendRules, CHUNK_RUN_MOST_TOKENS, CUT_PROMPT_PAST, CUT_SHARE_PERCENT, DRAFTER_VERIFY_TABLE,

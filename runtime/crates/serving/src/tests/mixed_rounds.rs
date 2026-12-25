@@ -571,16 +571,16 @@ fn a_round_carries_a_piece_of_a_chunk_and_no_answer_changes() {
 
 /// **A prompt written in pieces keeps the ring room it was promised, on a full pool with a request waiting**: the lanes of
 /// Gemma 4 31B, every count of decode rows beside the pieces, and the pieces of a GB10, an RTX 3090 and an M5 Max. A pool of
-/// rings reads a run of at most 16 rows as a decode run and gives back what a decoder does not need, so no piece may be that
-/// short and none may leave so little of its chunk: the waiting request would take the room, and the prompt's next piece
-/// would be refused behind it.
+/// rings gives back what a decoder does not need behind a decode run; behind a piece the waiting request would take the room, and
+/// the prompt's next piece would be refused.
 ///
-/// **Mutation (run).** Let a piece leave 16 rows of its chunk (`DECODE_RUN_ROWS + 1` taken from `Piece::of_chunk`): 240 of 256
-/// rows are written beside 16 decode rows, and the last 16 give the room away.
+/// **Mutation.** Read a run by its rows again (`RunKind` taken out of `SeatLanes::word_of_run`) and let a piece leave 16 rows of
+/// its chunk (`DECODE_RUN_ROWS + 1` taken from `Piece::of_chunk`): 240 of 256 rows are written beside 16 decode rows, and the
+/// last 16 give the room away.
 #[test]
 fn a_prompt_in_pieces_gives_no_ring_room_to_the_queue() {
     use tenta_cache::{BlockTable, CacheGeometry};
-    use tenta_pool_runtime::{KvRows, SeatLanes};
+    use tenta_pool_runtime::{KvRows, RunKind, SeatLanes};
     use tenta_schedule::planner::{ChunkReady, Piece, pack_mixed};
     const BLOCK: usize = 16;
     const PROMPT: usize = 2_048;
@@ -630,7 +630,9 @@ fn a_prompt_in_pieces_gives_no_ring_room_to_the_queue() {
                     panic!("no piece of {ready:?} beside {riders} decode rows");
                 };
                 let end = at + rows;
-                lanes.word_of_run(&mut table, 0, rows).expect("its room");
+                lanes
+                    .word_of_run(&mut table, 0, rows, RunKind::Prompt)
+                    .expect("its room");
                 lanes.map_and_rows(&mut table, 0, end).expect("mapped");
                 let mark = lanes.mark(0, end, end);
                 lanes.commit(&mut table, mark).expect("committed");

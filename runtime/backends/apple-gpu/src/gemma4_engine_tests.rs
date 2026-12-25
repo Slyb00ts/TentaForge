@@ -27,6 +27,7 @@ use crate::refusal::AppleRefusal;
 use std::sync::OnceLock;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
+use tenta_pool_runtime::RunKind;
 use tenta_reference::muse_glimmer::{
     ORACLE_STEPS, ORACLE_SYSTEM, ORACLE_TURNS, QUALITY_EXACT_SPREAD, QUALITY_INT8_RATIO,
     QUALITY_ORACLE_EXACT_NLL, QUALITY_TEXTS,
@@ -1141,6 +1142,11 @@ fn packed_passes_answer_each_seats_own_rows(image: &Image, rides: bool) {
                     tokens: &prompts[seat][first..first + rows],
                     images: None,
                     pick: if answers { Pick::Logits } else { Pick::Nothing },
+                    kind: if seat < CHUNKS.len() {
+                        RunKind::Prompt
+                    } else {
+                        RunKind::Decode
+                    },
                 },
             )
             .collect();
@@ -1270,6 +1276,7 @@ fn a_drafted_packed_pass_feeds_each_seats_drafter() {
             tokens: &prompts[seat][first..first + rows],
             images: None,
             pick: Pick::Logits,
+            kind: RunKind::Prompt,
         })
         .collect();
     engine.set_prompt_rows(true);

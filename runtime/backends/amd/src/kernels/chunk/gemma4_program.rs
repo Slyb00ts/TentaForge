@@ -1123,11 +1123,23 @@ impl NativePrefillEngine {
         }
         // **a decoding seat's rings are promised at the decode word** (`SeatLanes::words_of_runs`): a decode run lowers
         // the promise once the rings' heads dropped there, a prompt run asks the prompt word's back; a refusal is an
-        // ordinary `BUSY` that changed no seat's word
+        // ordinary `BUSY` that changed no seat's word. A step is a prompt word's or a decoder's, never both: the program is
+        // told which before the step ([`Self::gemma4_prefill_span`])
         if self.pool.lanes.lanes() > 1 {
-            let worded: Vec<(usize, usize)> = runs
+            let kind = match &self.program {
+                ProgramPart::Gemma4(part)
+                    if part
+                        .engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.prompt_word) =>
+                {
+                    tenta_pool_runtime::RunKind::Prompt
+                }
+                _ => tenta_pool_runtime::RunKind::Decode,
+            };
+            let worded: Vec<(usize, usize, tenta_pool_runtime::RunKind)> = runs
                 .iter()
-                .map(|&(seat, tokens, ..)| (seat.index(), tokens.len()))
+                .map(|&(seat, tokens, ..)| (seat.index(), tokens.len(), kind))
                 .collect();
             let refused = {
                 let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
@@ -1137,7 +1149,9 @@ impl NativePrefillEngine {
                 lanes.words_of_runs(table, &worded).err()
             };
             if let Some(refusal) = refused {
-                let (seat, rows) = worded.first().copied().unwrap_or((0, 0));
+                let (seat, rows) = worded
+                    .first()
+                    .map_or((0, 0), |&(seat, rows, _)| (seat, rows));
                 let region = self.pool.lanes.region(seat, 0);
                 return Err(self.mapping_refusal(region, rows, refusal));
             }
@@ -1667,7 +1681,9 @@ impl NativePrefillEngine {
         let tenta_cache::kv_table::KvTable::Whole(table) = table else {
             return false;
         };
-        lanes.word_of_run(table, seat, rows).is_ok()
+        lanes
+            .word_of_run(table, seat, rows, tenta_pool_runtime::RunKind::Prompt)
+            .is_ok()
     }
 
     /// **[`Self::prefill_span`] for Gemma 4**: the prompt `tokens` at `base` of the selected seat as one step of the
