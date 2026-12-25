@@ -7227,7 +7227,7 @@ fn executor_flow(
     std::rc::Rc<std::cell::RefCell<ScriptedSteps>>,
 ) {
     let steps = std::rc::Rc::new(std::cell::RefCell::new(ScriptedSteps::new(script)));
-    let (flow, _runtime) = executor_flow_over(&steps, suppress, prompt, max_tokens, 1.0, false);
+    let (flow, _runtime) = executor_flow_over(&steps, suppress, prompt, max_tokens, 0.0, false);
     (flow, steps)
 }
 
@@ -7391,7 +7391,7 @@ fn speculation_commits_the_same_greedy_tokens_and_runs_the_same_steps() {
             SPECULATION_SCRIPT,
             SPECULATION_PROMPT,
             max_tokens,
-            1.0,
+            0.0,
             false,
             true,
         );
@@ -7399,7 +7399,7 @@ fn speculation_commits_the_same_greedy_tokens_and_runs_the_same_steps() {
             SPECULATION_SCRIPT,
             SPECULATION_PROMPT,
             max_tokens,
-            1.0,
+            0.0,
             true,
             true,
         );
@@ -7424,7 +7424,7 @@ fn speculation_commits_the_same_greedy_tokens_and_runs_the_same_steps() {
 #[test]
 fn speculation_skips_a_recurrent_model() {
     let (_, _, recurrent) =
-        speculation_run(SPECULATION_SCRIPT, SPECULATION_PROMPT, 14, 1.0, true, false);
+        speculation_run(SPECULATION_SCRIPT, SPECULATION_PROMPT, 14, 0.0, true, false);
     assert_eq!(
         recurrent.expect("speculation was on").verify_steps,
         0,
@@ -7490,7 +7490,7 @@ fn speculation_run_with(
 ) {
     let steps = std::rc::Rc::new(std::cell::RefCell::new(ScriptedSteps::new(script.to_vec())));
     let mut runtime = scripted_runtime(&steps, None, speculating, false);
-    let mut flow = open_scripted_flow(&mut runtime, 0, 1, prompt, 14, 1.0, format, stop);
+    let mut flow = open_scripted_flow(&mut runtime, 0, 1, prompt, 14, 0.0, format, stop);
     flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
         .expect("a plan variant");
     flow.prefill().expect("the prompt runs");
@@ -7604,7 +7604,7 @@ fn two_live_requests(
             u64::from(slot) + 1,
             SPECULATION_PROMPT,
             14,
-            1.0,
+            0.0,
             text.clone(),
             Vec::new(),
         );
@@ -7664,7 +7664,7 @@ fn speculation_is_skipped_while_a_batch_may_form_and_kept_for_one_stream() {
         1,
         SPECULATION_PROMPT,
         14,
-        1.0,
+        0.0,
         tenta_request_runtime::intake::ResponseFormat::Text,
         Vec::new(),
     );
@@ -9564,7 +9564,7 @@ fn a_scanned_row_selects_what_the_greedy_program_selects() {
             .map(|token| ((token * 7_919) % 1_009) as f32)
             .collect(),
     );
-    for (temperature, top_p) in [(1.0, 1.0), (0.0, 0.5), (0.7, 0.9)] {
+    for (temperature, top_p) in [(1.0, 1.0), (0.0, 1.0), (0.0, 0.5), (0.7, 0.9)] {
         for values in &rows {
             let parameters = sampling_parameters(temperature, top_p, 5);
             let mut own = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
@@ -9632,11 +9632,11 @@ fn constraint_vocabulary(pieces: Vec<&str>) -> SharedVocabulary {
     ))
 }
 
-/// Parameters that ask for a shape, with the identity sampling pair.
+/// Parameters that ask for a shape, greedily.
 fn constrained_parameters(
     format: tenta_request_runtime::intake::ResponseFormat,
 ) -> GenerationParameters {
-    let mut parameters = sampling_parameters(1.0, 1.0, 7);
+    let mut parameters = sampling_parameters(0.0, 1.0, 7);
     parameters.response_format = format;
     parameters
 }
@@ -9671,8 +9671,8 @@ fn a_constrained_greedy_request_answers_inside_the_constraint() {
     )
     .expect("a pattern this build compiles");
     let mut unconstrained =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 7), None, false, 0.0)
-            .expect("the identity pair is the greedy program");
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.0, 1.0, 7), None, false, 0.0)
+            .expect("temperature zero is the greedy program");
     assert_eq!(constrained.response_format(), "regex");
     assert_eq!(unconstrained.response_format(), "text");
 
@@ -9801,8 +9801,8 @@ fn a_temperature_stops_the_answer_being_the_argmax() {
     const POSITIONS: u64 = 16;
 
     let mut greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 7), None, false, 0.0)
-            .expect("the identity pair is the greedy program");
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.0, 1.0, 7), None, false, 0.0)
+            .expect("temperature zero is the greedy program");
     let mut sampled =
         OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 7), None, false, 0.0)
             .expect("a temperature of one half is a program this build runs");
@@ -9888,17 +9888,17 @@ fn the_temperature_value_decides_how_often_the_peak_wins() {
     );
 }
 
-/// **The default did not move.** The identity pair installs no stage, draws nothing, leaves the
+/// **The greedy answer did not move.** Temperature zero installs no stage, draws nothing, leaves the
 /// row bit-for-bit as the backend produced it, and answers the row's own peak.
 ///
 /// The last two are what the frozen-token control depends on: a program that rewrote the row would
 /// make `RequestFlow`'s suppression check read numbers the backend never produced, and a program
 /// that answered anything but the peak would move a model's answer.
 #[test]
-fn the_identity_pair_is_the_greedy_program_and_leaves_the_row_alone() {
+fn temperature_zero_is_the_greedy_program_and_leaves_the_row_alone() {
     let mut greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 0), None, false, 0.0)
-            .expect("the identity pair");
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.0, 1.0, 0), None, false, 0.0)
+            .expect("temperature zero");
     assert_eq!(greedy.program_name(), "greedy");
     assert!(greedy.stages().is_empty(), "no stage is installed");
     for peak in 0..8_u32 {
@@ -10032,8 +10032,8 @@ fn the_two_greedy_programs_select_the_same_token() {
     rows.push(vec![-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]);
 
     let mut greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 0), None, false, 0.0)
-            .expect("the identity pair");
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.0, 1.0, 0), None, false, 0.0)
+            .expect("temperature zero");
     for (index, row) in rows.iter().enumerate() {
         let (token, _, _) = apply_at(&mut greedy, index as u64, row.clone());
         let mut values = tenta_processors::Logits::new(size, row.clone()).expect("a processor row");
@@ -10116,6 +10116,125 @@ fn a_nan_never_wins_the_scan_and_a_row_of_nan_is_refused() {
     assert_eq!((suppressed.token, suppressed.candidates), (0, 0));
 }
 
+/// **Greedy is temperature zero or a bound of one, and nothing else**, over what the model's file declares and what the
+/// request names, served through the entry: a request that writes temperature one draws, with nucleus one written beside
+/// it or not; a value the request names wins over the file's; a nucleus or a bound named without a temperature draws at
+/// one; and what nobody named is the one default ([`crate::sampling::UNNAMED_TEMPERATURE_MILLI`]). Speculation reads the
+/// same rule, so a request must be recognised as greedy exactly where its program is.
+///
+/// **Mutation.** Let the identity pair install the greedy program, or answer an unnamed temperature by a level of the
+/// configuration: the first or the third row fails.
+#[test]
+fn greedy_is_temperature_zero_or_a_bound_of_one_and_nothing_else() {
+    use crate::config::ConfigKey::{TemperatureMilli, TopK, TopPMilli};
+    let unnamed = crate::sampling::UNNAMED_TEMPERATURE_MILLI;
+    let file: &[(ConfigKey, u64)] = &[(TemperatureMilli, 1000), (TopPMilli, 950), (TopK, 20)];
+    #[allow(clippy::type_complexity)]
+    let cases: [(
+        &[(ConfigKey, u64)],
+        &[(ConfigKey, u64)],
+        (u64, u64, u32),
+        bool,
+    ); 12] = [
+        (&[], &[(TemperatureMilli, 1000)], (1000, 1000, 0), false),
+        (
+            &[],
+            &[(TemperatureMilli, 1000), (TopPMilli, 1000)],
+            (1000, 1000, 0),
+            false,
+        ),
+        (&[], &[], (unnamed, 1000, 0), unnamed == 0),
+        (&[], &[(TemperatureMilli, 0)], (0, 1000, 0), true),
+        (&[], &[(TopK, 1)], (1000, 1000, 1), true),
+        (&[], &[(TopPMilli, 900)], (1000, 900, 0), false),
+        (&[], &[(TopK, 20)], (1000, 1000, 20), false),
+        (file, &[], (1000, 950, 20), false),
+        (file, &[(TemperatureMilli, 0)], (0, 950, 20), true),
+        (
+            file,
+            &[(TopPMilli, 1000), (TopK, 0)],
+            (1000, 1000, 0),
+            false,
+        ),
+        (&[(TemperatureMilli, 1000)], &[], (1000, 1000, 0), false),
+        (&[(TopPMilli, 950)], &[], (1000, 950, 0), false),
+    ];
+    for (declared, named, want, greedy) in cases {
+        let mut world = World::new();
+        world.entry = ServingEntry::new(
+            AuthenticationGate::new().expect("a gate"),
+            crate::fixture::configuration_declaring(4, declared).expect("a configuration"),
+            TenantGovernor::new().with(tenant(), quota().expect("a fixture quota")),
+        );
+        let mut request = generation();
+        for (key, value) in named {
+            request = request.overriding(*key, *value);
+        }
+        world.serve(&request).expect("a served request");
+        let handed = world.runtime.handed();
+        let parameters = &handed.last().expect("one flow was opened").parameters;
+        let milli = |value: f32| (f64::from(value) * 1000.0).round() as u64;
+        assert_eq!(
+            (
+                milli(parameters.temperature),
+                milli(parameters.top_p),
+                parameters.top_k
+            ),
+            want,
+            "the file declares {declared:?}, the request names {named:?}"
+        );
+        assert_eq!(
+            OrderedSampling::is_greedy(parameters),
+            greedy,
+            "the file declares {declared:?}, the request names {named:?}"
+        );
+        for device in [false, true] {
+            let program = OrderedSampling::for_request_drawing(parameters, None, device, 0.0)
+                .expect("a program");
+            assert_eq!(
+                program.program_name() == "greedy",
+                greedy,
+                "the file declares {declared:?}, the request names {named:?}"
+            );
+        }
+    }
+}
+
+/// **Temperature one with nucleus one draws from the row's own distribution**: over a row whose tokens are equally
+/// likely the draws cover all of them and are not the argmax's, a seed repeats its draws and another seed draws others,
+/// by the host's pipeline and by the device's definition alike.
+///
+/// **Mutation.** Answer the pair with the greedy program: every draw is token zero.
+#[test]
+fn temperature_one_with_nucleus_one_draws_and_a_seed_repeats_it() {
+    let row = vec![0.5_f32; 8];
+    for device in [false, true] {
+        let drawn = |seed: u64| -> Vec<u32> {
+            let mut program = OrderedSampling::for_request_drawing(
+                &sampling_parameters(1.0, 1.0, seed),
+                None,
+                device,
+                0.0,
+            )
+            .expect("a program that draws");
+            (0..64)
+                .map(|position| apply_at(&mut program, position, row.clone()).0)
+                .collect()
+        };
+        let first = drawn(7);
+        let mut seen = first.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, (0..8).collect::<Vec<u32>>(), "device {device}");
+        assert_eq!(first, drawn(7), "device {device}: the seed did not repeat");
+        assert_ne!(
+            first,
+            drawn(8),
+            "device {device}: another seed drew the same"
+        );
+    }
+}
+
 /// **The order of the stages is chapter 21's order and it is a contract, not a preference.**
 ///
 /// Two halves, and the second is the one that makes the first mean something. The first asserts
@@ -10123,29 +10242,6 @@ fn a_nan_never_wins_the_scan_and_a_row_of_nan_is_refused() {
 /// way round: `SamplingPipelineBuilder::finish` refuses temperature *after* nucleus, so a change
 /// that swapped the two lines in `sampling.rs` produces a refusal at request time rather than a
 /// different answer nobody notices.
-/// A temperature of zero is the greedy program whatever the nucleus says, and so is the identity
-/// pair; any other pair is sampled. Speculation drafts for a greedy request without a shadow
-/// sampler, so a `temperature: 0` request must be recognised (it answered at plain-decode speed
-/// when only the identity pair was).
-#[test]
-fn a_temperature_of_zero_is_greedy_and_so_is_the_identity_pair() {
-    assert!(OrderedSampling::is_greedy(&sampling_parameters(
-        0.0, 0.95, 0
-    )));
-    assert!(OrderedSampling::is_greedy(&sampling_parameters(
-        0.0, 1.0, 0
-    )));
-    assert!(OrderedSampling::is_greedy(&sampling_parameters(
-        1.0, 1.0, 0
-    )));
-    assert!(!OrderedSampling::is_greedy(&sampling_parameters(
-        1.0, 0.95, 0
-    )));
-    assert!(!OrderedSampling::is_greedy(&sampling_parameters(
-        0.7, 1.0, 0
-    )));
-}
-
 #[test]
 fn the_sampling_stages_are_installed_in_chapter_21_order() {
     let sampled =
@@ -13190,7 +13286,7 @@ fn a_recurrent_seat_speculates_through_the_verify_word_only() {
             }
             let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
             let (mut flow, runtime) =
-                executor_flow_over(&steps, None, SPECULATION_PROMPT, 14, 1.0, speculating);
+                executor_flow_over(&steps, None, SPECULATION_PROMPT, 14, 0.0, speculating);
             flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
                 .expect("a plan variant");
             flow.prefill().expect("the prompt runs");
@@ -17817,7 +17913,7 @@ fn a_request_ended_over_a_prepared_step_releases_its_seat() {
         .holding_batches()
         .folding();
     let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-    let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, false);
+    let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, false);
     flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
         .expect("a plan variant");
     flow.prefill().expect("the prompt runs");
@@ -17888,7 +17984,7 @@ fn an_entry_no_step_asks_for_is_dropped_and_reported_where_the_seat_cannot_rewin
         let hold = |prepared: &mut PreparedRows| match kind {
             "pick" => prepared.hold_pick(step(0, 10, 5), pick(3)),
             "row" => prepared.hold(step(0, 10, 5), vec![0.0; 2]),
-            _ => prepared.hold_sampled(step(0, 10, 5), sampled),
+            _ => prepared.hold_pick(step(0, 10, 5), sampled),
         };
         // asked for: held, the batch is not run again
         hold(&mut prepared);
@@ -17914,7 +18010,7 @@ fn an_entry_no_step_asks_for_is_dropped_and_reported_where_the_seat_cannot_rewin
         match kind {
             "pick" => assert!(prepared.take_pick(seat, 9, 5).is_none()),
             "row" => assert!(prepared.take(seat, 9, 5).is_none()),
-            _ => assert!(prepared.take_sampled(seat, 9, 5).is_none()),
+            _ => assert!(prepared.take_pick(seat, 9, 5).is_none()),
         }
         assert_eq!(prepared.take_dropped_ahead(), vec![seat], "{kind}");
         // replaced untaken by another batch's entry: reported
@@ -18894,14 +18990,10 @@ mod the_row_by_the_long_road {
     }
 
     impl TheLongRoad {
-        /// `None` where the parameters are the identity pair, which installs the greedy program —
-        /// untouched by the change and compared by its own two tests.
-        pub fn for_request(parameters: &GenerationParameters) -> Option<Self> {
+        /// The program of parameters that draw.
+        pub fn for_request(parameters: &GenerationParameters) -> Self {
             let temperature_milli = to_milli(parameters.temperature);
             let top_p_milli = to_milli(parameters.top_p);
-            if temperature_milli == IDENTITY_MILLI && top_p_milli == IDENTITY_MILLI {
-                return None;
-            }
             let mut builder = SamplingPipelineBuilder::current().expect("the declared ordering");
             if temperature_milli != IDENTITY_MILLI {
                 builder = builder.then(
@@ -18915,11 +19007,11 @@ mod the_row_by_the_long_road {
                 .then(SamplingStage::selection(SelectionMethod::Seeded).expect("a selection"))
                 .finish()
                 .expect("a pipeline");
-            Some(Self {
+            Self {
                 pipeline,
                 rng: LogicalRng::root(parameters.seed),
                 limits: GrammarLimits::strict(),
-            })
+            }
         }
 
         /// `apply`'s sampled arm, with both copies of the row where they were.
@@ -19042,16 +19134,10 @@ fn the_moved_row_answers_what_the_copied_row_answered() {
     for (name, row) in rows_that_separate_two_roads() {
         for temperature in [0.05_f32, 0.7, 1.0, 3.5] {
             for mass in [0.000_000_001_f32, 0.1, 0.5, 0.9, 1.0] {
-                if temperature == 1.0 && mass == 1.0 {
-                    // The identity pair is the greedy program, which this change does not touch
-                    // and which has its own two tests.
-                    continue;
-                }
                 for seed in [0_u64, 7, 9001] {
                     position += 1;
                     let parameters = sampling_parameters(temperature, mass, seed);
-                    let mut long = the_row_by_the_long_road::TheLongRoad::for_request(&parameters)
-                        .expect("a sampled program");
+                    let mut long = the_row_by_the_long_road::TheLongRoad::for_request(&parameters);
                     let mut short =
                         OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
                             .expect("a sampled program");
@@ -19094,7 +19180,7 @@ fn the_moved_row_answers_what_the_copied_row_answered() {
             }
         }
     }
-    assert_eq!(compared, 456, "the sweep did not run the cases it claims");
+    assert_eq!(compared, 480, "the sweep did not run the cases it claims");
     assert!(
         drawn_below_the_peak > 50,
         "only {drawn_below_the_peak} of {compared} cases drew something other than the row's own \
@@ -19123,8 +19209,7 @@ fn a_row_the_layer_refuses_is_refused_by_both_roads() {
         ("NaN before +inf", vec![f32::NAN, f32::INFINITY, 0.5, 0.25]),
         ("+inf before NaN", vec![f32::INFINITY, f32::NAN, 0.5, 0.25]),
     ] {
-        let mut long = the_row_by_the_long_road::TheLongRoad::for_request(&parameters)
-            .expect("a sampled program");
+        let mut long = the_row_by_the_long_road::TheLongRoad::for_request(&parameters);
         let mut short = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
             .expect("a sampled program");
         let mut by_the_long_road = StepLogits::of(row.clone()).expect("a row");
@@ -22081,7 +22166,7 @@ fn a_drafter_models_blocks_answer_as_speculation_off() {
             .verifying()
             .drafting(3);
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -22144,7 +22229,7 @@ fn a_recurrence_beside_the_drafter_replaces_its_block_and_answers_as_speculation
             .verifying()
             .drafting(3);
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 30, 1.0, speculating);
+        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 30, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -22192,7 +22277,7 @@ fn a_seat_without_a_drafter_ring_answers_as_a_seat_that_never_drafted() {
             executor = executor.ringless();
         }
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -22280,7 +22365,7 @@ fn the_adaptive_verify_width_is_priced_at_the_prompt_and_the_generation() {
             .pricing_verify_width(vec![16, 8], cost);
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
         let prompt = vec![5_u32; prompt_length];
-        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 40, 1.0, speculating);
+        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 40, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -22342,7 +22427,7 @@ fn a_lookup_copy_beside_the_drafter_fills_a_whole_run() {
             .pricing_rows(0.0)
             .drafting(3);
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 64, 1.0, speculating);
+        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 64, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -26801,7 +26886,7 @@ fn a_seat_holding_a_prepared_pick_takes_its_plain_step_and_never_verifies_over_i
             executor.short_steps = 1;
         }
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -26884,7 +26969,7 @@ fn a_step_refused_after_a_verify_that_answered_no_row_waits_and_the_text_is_its_
             executor.short_steps = 1;
         }
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -26947,7 +27032,7 @@ fn a_verify_refused_before_it_ran_is_settled_and_never_replayed() {
             executor.verify_answers_nothing = 1;
         }
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -26989,7 +27074,7 @@ fn the_rows_a_refused_verify_was_walked_by_are_never_asked_again() {
             .folding();
         executor.verify_answers_nothing = refused;
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, _runtime) = executor_flow_over(&steps, None, &prompt, 14, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -34060,8 +34145,8 @@ fn a_predicate_is_declared_by_its_mask_not_its_index() {
 /// (ADR-0063): over ties, suppressed tokens, `NaN`, signed zeros and a lone peak at either end, the
 /// pick the device rule gives (`GreedyPickRepr::of_row`, the independent definition) selects the
 /// same token and counts the same candidates as the row; a row with no number refuses on both; and
-/// a program that reads the row (sampled, or a non-identity pair) declares no argmax and refuses a
-/// pick.
+/// a program that reads the row (a sampled one, temperature one with nucleus one included) declares no
+/// argmax and refuses a pick.
 ///
 /// **Mutation.** Take the highest token of a tie in `select_largest`'s pick arm, or let a sampled
 /// program apply a pick: the tie row differs or the refusal assertion fails.
@@ -34097,7 +34182,7 @@ fn a_device_pick_selects_what_the_greedy_program_selects_from_its_row() {
         )
         .expect("a pick")
     };
-    let parameters = sampling_parameters(1.0, 1.0, 5);
+    let parameters = sampling_parameters(0.0, 1.0, 5);
     for values in &rows {
         let mut from_row =
             OrderedSampling::for_request_drawing(&parameters, None, false, 0.0).expect("a program");
@@ -34121,13 +34206,11 @@ fn a_device_pick_selects_what_the_greedy_program_selects_from_its_row() {
         );
         assert_eq!(answered.is_err(), expected.is_err(), "row {values:?}");
     }
-    for (temperature, top_p) in [(0.7, 0.9), (0.0, 0.5)] {
+    for (temperature, top_p) in [(0.7, 0.9), (1.0, 1.0)] {
         let parameters = sampling_parameters(temperature, top_p, 5);
         let mut program =
             OrderedSampling::for_request_drawing(&parameters, None, false, 0.0).expect("a program");
-        if program.selects_row_argmax() {
-            continue;
-        }
+        assert!(!program.selects_row_argmax());
         let mut pick = pick_of(&rows[3]);
         let input = SelectionInput::new(request, 3, &[0, 1], &[], &[]);
         assert!(

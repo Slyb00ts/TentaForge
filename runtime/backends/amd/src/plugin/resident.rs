@@ -1433,16 +1433,13 @@ fn complete_chained_on(
     stages: &mut [ResidentEngine],
 ) -> io::Result<(Vec<tenta_pool_runtime::ChainedPick>, std::time::Duration)> {
     use tenta_pool_runtime::ChainedPick;
-    let greedy = |records: Vec<tenta_device::plugin::repr::GreedyPickRepr>| -> Vec<ChainedPick> {
-        records.into_iter().map(ChainedPick::Greedy).collect()
-    };
     let complete = |engine: &mut ResidentEngine| match engine {
         ResidentEngine::Mixed(engine) => engine
             .complete_chained()
-            .map(|answer| (greedy(answer.records), answer.elapsed)),
+            .map(|answer| (answer.records, answer.elapsed)),
         ResidentEngine::Dense(engine) if !engine.runs_gemma4() => engine
             .bielik_complete_chained()
-            .map(|answer| (greedy(answer.records), answer.elapsed)),
+            .map(|answer| (answer.records, answer.elapsed)),
         ResidentEngine::Dense(engine) => {
             engine.gemma4_complete_chained().map(|(records, elapsed)| {
                 let picks = records
@@ -1553,13 +1550,17 @@ impl LoadedModel {
             && matches!(&self.engine, ResidentEngine::Dense(engine) if !engine.runs_gemma4())
     }
 
-    /// **Whether this model's chained steps may answer sampled picks** (ABI 70): Gemma 4's program and NemoChonk Nano's
-    /// pair, whose wave draws a row on the card where the vocabulary is within the sampled pick program's reach (as its
-    /// unchained step does, `gemma4_answers`). The mixed engine and a tensor group chain greedy picks only.
+    /// **Whether this model's chained steps may answer sampled picks** (ABI 70): every engine that chains a step
+    /// ([`Self::chains_steps`]) draws a row on the card where the vocabulary is within the sampled pick program's reach.
     pub(crate) fn chains_sampled(&self) -> bool {
         self.chains_steps()
-            && (self.chains_gemma4() || self.chains_nano())
             && self.vocabulary <= crate::kernels::schedule::SAMPLED_PICK_MOST_ELEMENTS
+    }
+
+    /// Whether this model's engine draws a row under a soft cap on the card (ABI 71): Gemma 4's program and Nano's pair.
+    fn caps_on_card(&self) -> bool {
+        matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4())
+            || matches!(&self.engine, ResidentEngine::Nano(_))
     }
 
     /// **Whether this model is Gemma 4's program whole on one card** (ABI 44 group 41): the dense engine's Gemma 4
@@ -1626,8 +1627,15 @@ impl LoadedModel {
             return Err(AmdPluginRefusal::MalformedStruct("SamplingParamsRepr"));
         }
         // **the model's answer for good** (ABI 70): an engine that draws no chained sampled pick says
-        // so once the round is admitted, before any wait, and the host asks this model no more
-        if draws.iter().any(Option::is_some) && !self.chains_sampled() {
+        // so once the round is admitted, before any wait, and the host asks this model no more. A soft cap is the
+        // model's own word, one for all its rows, so an engine that caps none on the card answers for good too
+        let capped = draws
+            .iter()
+            .flatten()
+            .any(|params| tenta_device::plugin::repr::any_soft_cap(std::slice::from_ref(params)));
+        if draws.iter().any(Option::is_some)
+            && (!self.chains_sampled() || capped && !self.caps_on_card())
+        {
             return Err(AmdPluginRefusal::ChainedPicksAbsent);
         }
         if !self.chains_steps() {
@@ -1712,7 +1720,7 @@ impl LoadedModel {
         let behind = matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.reads_side_rows())
             && asks.iter().any(|ask| ask.previous);
         if self.chains_on_the_group() {
-            self.tensor_enqueue_chained(&tokens, &streams, &sources, behind)?;
+            self.tensor_enqueue_chained(&tokens, &streams, &sources, draws, behind)?;
             self.chained.start(key, word, planned, Ok(()));
             if behind {
                 // every rank's pass waits at its turn until its rows are staged
@@ -1722,10 +1730,10 @@ impl LoadedModel {
         }
         let submitted = match &mut self.engine {
             ResidentEngine::Mixed(engine) => {
-                engine.decode_chained_submit(&tokens, &streams, &sources, behind)
+                engine.decode_chained_submit(&tokens, &streams, &sources, draws, behind)
             }
             ResidentEngine::Dense(engine) if !engine.runs_gemma4() => {
-                engine.bielik_chained_submit(&tokens, &streams, &sources)
+                engine.bielik_chained_submit(&tokens, &streams, &sources, draws)
             }
             ResidentEngine::Dense(engine) => {
                 let draws: Vec<RowDraw> = draws

@@ -7874,20 +7874,22 @@ impl NativePrefillEngine {
         norm_weight: &[f32],
         head: Plane,
     ) -> io::Result<usize> {
-        let plan = self.output_head_plan(norm_weight, head, None)?;
+        let plan = self.output_head_plan(norm_weight, head, None, &[])?;
         self.submit(&plan)?;
         Ok(self.streams)
     }
 
     /// **[`Self::run_output_head_batch_dispatch`]'s plan**: the final norm, the head's product, and for an unchained
     /// pass each real row copied out of the aperture and scanned into page zero, its word armed by the host. A chained
-    /// pass's (`chained` its selection page, ABI 44 group 41) copies nothing out and scans each row with its record
-    /// (`F32ArgmaxPick`, the same word) into its own page, which its `ChainIds` armed on the card.
+    /// pass's (`chained` its selection page, ABI 44 group 41) copies nothing out and picks each row with its record
+    /// (`F32ArgmaxPick`, the same word, or `F32SampledPick` under the row's `draws`) into its own page, which its
+    /// `ChainIds` armed on the card.
     fn output_head_plan(
         &mut self,
         norm_weight: &[f32],
         head: Plane,
         chained: Option<usize>,
+        draws: &[Option<tenta_device::plugin::repr::SamplingParamsRepr>],
     ) -> io::Result<Vec<Dispatch>> {
         if norm_weight.len() != HIDDEN || head.columns != HIDDEN || head.rows > MAX_VOCABULARY {
             return Err(io::Error::new(
@@ -7945,7 +7947,7 @@ impl NativePrefillEngine {
                 .map(|words| words.mask(logits, count, head.rows)),
         );
         if let Some(page) = chained {
-            plan.extend(self.chained_scans(page, logits, head.rows, real)?);
+            plan.extend(self.chained_scans(page, logits, head.rows, real, draws)?);
             return Ok(plan);
         }
         // **The rows the host is about to read, moved out of the aperture by the card.**

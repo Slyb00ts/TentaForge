@@ -6061,7 +6061,8 @@ fn detected_default_lines<'a>(
         if declared.is_empty() {
             lines.push(format!(
                 "tenta defaults model={name} sampling=none reason=detected (the file declares no \
-                 general.sampling.*; requests sample at temperature 1.0, top_p 1.0 unless they say otherwise)"
+                 general.sampling.*; {})",
+                tenta_serving::unnamed_sampling()
             ));
         } else {
             let mut parts = Vec::new();
@@ -9117,10 +9118,9 @@ fn run_through_the_entry(
 
 /// What this run asks chapter 21's transforms for, validated.
 ///
-/// **With none of the three flags written this is `RequestedSampling::none()`, byte for byte the
-/// request this binary made before they existed** — the configuration hierarchy answers `1000` and
-/// `1000`, the core installs the greedy program, and the frozen answers of `ADR-0002` are the same
-/// answers. That is asserted rather than described:
+/// **With none of the three flags written this is `RequestedSampling::none()`**: the model file's own
+/// sampling answers, and where it declares none the command sends temperature zero, the core installs
+/// the greedy program, and the frozen answers of `ADR-0002` are the same answers. That is asserted rather than described:
 /// `serve::tests::no_flags_is_the_request_this_binary_has_always_made`.
 fn sampling_of(arguments: &Arguments) -> io::Result<serve::RequestedSampling> {
     serve::RequestedSampling::declared(
@@ -25226,7 +25226,7 @@ mod tests {
             "tenta defaults model=qwen27 stop_tokens=<|im_end|>(eos,248046) reason=detected",
             "tenta defaults model=plain chat_template=none reason=detected",
             "tenta defaults model=plain reasoning=none reason=detected",
-            "tenta defaults model=plain sampling=none reason=detected (the file declares no general.sampling.*; requests sample at temperature 1.0, top_p 1.0 unless they say otherwise)",
+            "tenta defaults model=plain sampling=none reason=detected (the file declares no general.sampling.*; a request that names no temperature, top_p or top_k is answered greedily, as at temperature 0)",
             "tenta defaults model=plain sampler=device picks=host reason=default backend-lacks=sampled-rows (SampledPickRepr::of_row computed on the host from each row; --sampler host draws by the host pipeline)",
             "tenta defaults model=emb chat_template=none reason=detected",
             "tenta defaults model=emb reasoning=none reason=detected",

@@ -541,6 +541,8 @@ pub struct HandedFlow {
     pub authority: Arc<AuthorizationStateMachine>,
     /// The horizon step 8 decided for this request, as it arrived at the flow.
     pub authorization_horizon_seconds: u64,
+    /// The generation parameters the entry resolved for this request.
+    pub parameters: GenerationParameters,
 }
 
 impl Default for FixtureRuntime {
@@ -638,6 +640,7 @@ impl FlowRuntime for FixtureRuntime {
         self.handed.push(HandedFlow {
             authority: Arc::clone(&authority),
             authorization_horizon_seconds: plan.authorization_horizon_seconds,
+            parameters: plan.accepted.parameters().clone(),
         });
         let setup = FlowSetup {
             // `ephemeral()` and not `new()`: the step commit store is where a flow's admission
@@ -723,7 +726,7 @@ pub fn flow_plan(
         security_context()?,
         GenerationParameters {
             max_tokens: 4,
-            temperature: 1.0,
+            temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
             stop: Vec::new(),
@@ -936,14 +939,28 @@ pub fn configuration() -> ServingResult<ServingConfiguration> {
 /// [`configuration`] with the concrete model's `max_tokens` (which a request that names none
 /// generates up to) set to `ceiling`, for a test of requests that run longer than four tokens.
 pub fn configuration_with_ceiling(ceiling: u64) -> ServingResult<ServingConfiguration> {
+    // the scripted answers of this fixture are its rows' peaks
+    configuration_declaring(ceiling, &[(ConfigKey::TemperatureMilli, 0)])
+}
+
+/// [`configuration_with_ceiling`] of a model whose file declares `sampling`, and no other sampling.
+pub fn configuration_declaring(
+    ceiling: u64,
+    sampling: &[(ConfigKey, u64)],
+) -> ServingResult<ServingConfiguration> {
+    let mut concrete = LevelDraft::at(ModelLevel::ConcreteModel);
+    for (key, value) in sampling {
+        concrete = concrete.set(
+            *key,
+            *value,
+            ConfigProvenance::File {
+                path: "config/fixture-model.toml".to_owned(),
+            },
+        );
+    }
     let model = Hierarchy::of(vec![
         LevelDraft::at(ModelLevel::GlobalGenerationDefaults)
             .set(ConfigKey::MaxTokens, 16, ConfigProvenance::CompiledDefault)
-            .set(
-                ConfigKey::TemperatureMilli,
-                1000,
-                ConfigProvenance::CompiledDefault,
-            )
             .set(
                 ConfigKey::TopPMilli,
                 1000,
@@ -983,7 +1000,7 @@ pub fn configuration_with_ceiling(ceiling: u64) -> ServingResult<ServingConfigur
                 },
             )
             .seal()?,
-        LevelDraft::at(ModelLevel::ConcreteModel)
+        concrete
             .set(
                 ConfigKey::MaxTokens,
                 ceiling,

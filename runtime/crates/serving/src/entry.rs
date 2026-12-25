@@ -1909,12 +1909,19 @@ impl ServingEntry {
             ServiceClass::Embedding | ServiceClass::Reranking => 0,
             ServiceClass::TensorGraph => return Err(NOT_TEXT),
         };
-        let temperature = configuration.model(ConfigKey::TemperatureMilli)?.value();
         let top_p = configuration.model(ConfigKey::TopPMilli)?.value();
         // a composition that names no top-k bound sets none
         let top_k = match configuration.model(ConfigKey::TopK) {
             Ok(value) => value.value(),
             Err(ServingRefusal::ConfigurationValueMissing { .. }) => 0,
+            Err(other) => return Err(other),
+        };
+        // a temperature nobody named, neither the request nor the model's file, is the one default's
+        let temperature = match configuration.model(ConfigKey::TemperatureMilli) {
+            Ok(value) => value.value(),
+            Err(ServingRefusal::ConfigurationValueMissing { .. }) => {
+                crate::sampling::unnamed_temperature_milli(top_p, top_k)
+            }
             Err(other) => return Err(other),
         };
 

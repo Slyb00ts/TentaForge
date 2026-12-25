@@ -8517,12 +8517,11 @@ fn greedy_and_sampled_seats_chain_as_one_round_and_answer_the_unchained_picks() 
 /// **Seats that rewind keep a chained round a prompt chunk settles and answer the picks of the unchained road, greedy
 /// and sampled with a seed** (ADR-0062 amendment of 2026-12-05 on the chained pick kept beside a prompt chunk): two
 /// greedy seats and one seat drawing on the device ride the chain in batched rounds while another seat's prompt is
-/// written a chunk every third round, which settles the round in flight. The greedy seats' steps are adopted (held, not
-/// cut back) and answered from their picks by the next round, which enqueues the round after behind them; the drawing
-/// seat's step is cut back and run again. Twice, right after a chunk, a greedy seat takes a step the chain did not
-/// assume (another token at its position), once in a batch and once as its own word: its adopted step is dropped and
-/// the seat cut back. Every pick, value and draw equals the unchained road's, and no position of the other greedy seat
-/// is stepped twice.
+/// written a chunk every third round, which settles the round in flight. The three seats' steps are adopted (held, not
+/// cut back), the drawn one like the greedy ones, and answered from their picks by the next round, which enqueues the
+/// round after behind them. Twice, right after a chunk, a greedy seat takes a step the chain did not assume (another
+/// token at its position), once in a batch and once as its own word: its adopted step is dropped and the seat cut back.
+/// Every pick, value and draw equals the unchained road's, and no position of the other two seats is stepped twice.
 ///
 /// **Mutation caught.** Answering a step from the adopted pick of another token (a dropped pick taken, in the batch's
 /// `still_held` or the seat's own `take_pick`) changes that seat's picks and fails the equality; settling beside the
@@ -8574,13 +8573,8 @@ fn seats_that_rewind_keep_a_round_a_prompt_chunk_settles_and_answer_the_unchaine
                 if chained {
                     assert_eq!(executor.chain_in_flight(), None, "the chunk settled it");
                     assert!(
-                        executor.holds_prepared_pick(slots[0])
-                            && executor.holds_prepared_pick(slots[2]),
-                        "round {round}: the greedy seats' steps were adopted"
-                    );
-                    assert!(
-                        !executor.holds_prepared_pick(slots[1]),
-                        "round {round}: the drawing seat's step was cut back"
+                        slots.iter().all(|slot| executor.holds_prepared_pick(*slot)),
+                        "round {round}: a seat's step was not adopted"
                     );
                 }
             }
@@ -8629,20 +8623,22 @@ fn seats_that_rewind_keep_a_round_a_prompt_chunk_settles_and_answer_the_unchaine
             }
         }
         if chained {
-            let positions: Vec<u64> = fixture::batched_steps()
-                .iter()
-                .flatten()
-                .filter(|(at, _, _)| *at == slots[2].get())
-                .map(|(_, _, position)| *position)
-                .collect();
-            let mut unique = positions.clone();
-            unique.sort_unstable();
-            unique.dedup();
-            assert_eq!(
-                unique.len(),
-                positions.len(),
-                "an adopted step was run again: {positions:?}"
-            );
+            for seat in &slots[1..] {
+                let positions: Vec<u64> = fixture::batched_steps()
+                    .iter()
+                    .flatten()
+                    .filter(|(at, _, _)| *at == seat.get())
+                    .map(|(_, _, position)| *position)
+                    .collect();
+                let mut unique = positions.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                assert_eq!(
+                    unique.len(),
+                    positions.len(),
+                    "an adopted step of seat {seat:?} was run again: {positions:?}"
+                );
+            }
         }
         for slot in slots {
             executor.release_seat(slot).expect("released");
@@ -8722,8 +8718,8 @@ fn take_round_checked(
 
 /// **Seats that rewind holding adopted steps** (ADR-0062 amendment of 2026-12-05, the chained pick kept beside a
 /// prompt chunk): seats 0 and 2 take the argmax, seat 1 draws with a seed, and all three ride the chain over two
-/// batched rounds; then seat 3's prompt chunk settles the round in flight, so seats 0 and 2 hold their adopted steps
-/// and seat 1 was cut back. Answers the fixture, the executor and the three seats' next steps.
+/// batched rounds; then seat 3's prompt chunk settles the round in flight, so all three hold their adopted steps, the
+/// drawn one like the greedy ones. Answers the fixture, the executor and the three seats' next steps.
 fn adopted_beside_a_chunk(
     vocab: u32,
 ) -> (
@@ -8759,26 +8755,27 @@ fn adopted_beside_a_chunk(
         .prefill(slots[3], &[1, 2], 0, false)
         .expect("another seat's prompt chunk");
     assert!(
-        executor.holds_prepared_pick(slots[0])
-            && executor.holds_prepared_pick(slots[2])
-            && !executor.holds_prepared_pick(slots[1]),
-        "the greedy seats' steps were adopted beside the chunk"
+        slots[..3]
+            .iter()
+            .all(|slot| executor.holds_prepared_pick(*slot)),
+        "the three seats' steps were adopted beside the chunk"
     );
     (fixture, executor, steps)
 }
 
 /// **A round whose fresh ticket is refused `BUSY` beside adopted steps runs no batch over them** (ADR-0062 amendment of
-/// 2026-12-05 on the chained pick kept beside a prompt chunk, decision 4): the drawing seat's own ticket is refused, so
-/// the round is not chained; the adopted steps are still
-/// held for the steps that ask for them, nothing is dispatched, and each seat takes its step on its own word. Every
-/// pick is the oracle's.
+/// 2026-12-05 on the chained pick kept beside a prompt chunk, decision 4): the drawing seat takes a step the chain did not
+/// assume (another token), so it needs a ticket of its own, which is refused, and the round is not chained; the other
+/// adopted steps are still held for the steps that ask for them, nothing is dispatched, and each seat takes its step on
+/// its own word. Every pick is the oracle's.
 ///
 /// **Mutation caught.** Skipping `still_held` after a declined chain on seats that rewind: a plain batch is
 /// dispatched over the adopted seats' positions.
 #[test]
 fn a_refused_fresh_ticket_beside_adopted_steps_runs_no_batch_over_them() {
     let vocab = 8_u32;
-    let (mut fixture, mut executor, steps) = adopted_beside_a_chunk(vocab);
+    let (mut fixture, mut executor, mut steps) = adopted_beside_a_chunk(vocab);
+    steps[1].token = (steps[1].token + 1) % vocab;
     let dispatched = fixture::batched_steps().len();
     fixture::chained_enqueue_is_busy(true);
     let prepared = executor
@@ -9174,6 +9171,25 @@ fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
     }
 }
 
+/// The token a step on a marked seat answers, its sampled pick where the seat `draws`.
+fn picked_token(
+    executor: &mut AdapterModelStepExecutor,
+    step: &crate::execute::BatchedStep,
+    draws: bool,
+) -> u32 {
+    use crate::execute::DecodedRow;
+    let answered = if draws {
+        executor.decode_sampled(step.slot, step.token, step.position)
+    } else {
+        executor.decode_greedy(step.slot, step.token, step.position)
+    };
+    match answered.expect("a step") {
+        DecodedRow::Pick(pick) if !draws => pick.token,
+        DecodedRow::Sampled(pick) if draws => pick.token,
+        other => panic!("a marked seat was answered {other:?}"),
+    }
+}
+
 /// **A round a prompt's call follows chains nothing ahead where the chained step would be cut back, and lands what it
 /// chains where it is kept** (ADR-0062 amendments of 2026-12-06 and 2026-12-07): two greedy seats through the chained
 /// adapter for six rounds, each round told that a prompt's call the seats do not ride comes next (`NextCall::Prompt`, a
@@ -9195,13 +9211,13 @@ fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
 /// hold their next step adopted and the third fails.
 #[test]
 fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
-    use crate::execute::{BatchedStep, DecodedRow};
+    use crate::execute::BatchedStep;
     use tenta_schedule::planner::NextCall;
     let vocab = 8_u32;
     let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
     // every round's chain positions after its batch and after each step, whether every seat holds an adopted step
     // after the round, and every pick
-    let run = |rewinds: bool, lone_row: bool, first: NextCall, next: NextCall| {
+    let run = |rewinds: bool, lone_row: bool, draws: bool, first: NextCall, next: NextCall| {
         let (mut fixture, mut executor, _binding) =
             create_model_bound_executor_with_seats(vocab, 4);
         executor.set_chained_greedy(true);
@@ -9209,7 +9225,11 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
         executor.set_lone_row_ordered(lone_row);
         for slot in slots {
             executor.reserve_seat(slot, 64).expect("seat reserved");
-            executor.select_row_argmax(slot, true);
+            if draws && slot == slots[1] {
+                executor.select_sampled_picks(slot, Some(adopted_drawing()));
+            } else {
+                executor.select_row_argmax(slot, true);
+            }
             executor.open_request(slot, false);
         }
         let mut state = [(2_u32, 4_u64), (5, 9)];
@@ -9228,15 +9248,10 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
             executor.decode_batched(&steps).expect("the batch");
             let mut seen = vec![executor.chain_in_flight()];
             for (at, step) in steps.iter().enumerate() {
-                let DecodedRow::Pick(pick) = executor
-                    .decode_greedy(step.slot, step.token, step.position)
-                    .expect("a greedy step")
-                else {
-                    panic!("a marked seat was answered no pick");
-                };
+                let token = picked_token(&mut executor, step, draws && at == 1);
                 seen.push(executor.chain_in_flight());
-                picks.push(pick.token);
-                state[at] = (pick.token, step.position + 1);
+                picks.push(token);
+                state[at] = (token, step.position + 1);
             }
             chained.push(seen);
             adopted.push(slots.iter().all(|slot| executor.holds_adopted(*slot)));
@@ -9250,38 +9265,45 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
     let chains = |rounds: &[Vec<Option<u64>>]| rounds.iter().flatten().any(Option::is_some);
     let every_round_chains =
         |rounds: &[Vec<Option<u64>>]| rounds.iter().all(|round| round.iter().any(Option::is_some));
-    let (_, _, plain_picks) = run(true, true, NextCall::Decode, NextCall::Decode);
-    let (cut, cut_adopted, cut_picks) = run(true, true, NextCall::Prompt, NextCall::Prompt);
+    let (_, _, plain_picks) = run(true, true, false, NextCall::Decode, NextCall::Decode);
+    let (cut, cut_adopted, cut_picks) = run(true, true, false, NextCall::Prompt, NextCall::Prompt);
     assert!(
         !chains(&cut) && !cut_adopted.iter().any(|held| *held),
         "a round a prompt's call follows chained on a lone-row plan: {cut:?}, adopted {cut_adopted:?}"
     );
     assert_eq!(cut_picks, plain_picks, "a pick moved on the lone-row plan");
-    for (rewinds, lone_row) in [(true, false), (false, true), (false, false)] {
-        let (decode, _, decode_picks) = run(rewinds, lone_row, NextCall::Decode, NextCall::Decode);
+    for (rewinds, lone_row, draws) in [
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let (decode, _, decode_picks) =
+            run(rewinds, lone_row, draws, NextCall::Decode, NextCall::Decode);
         let (kept, kept_adopted, kept_picks) =
-            run(rewinds, lone_row, NextCall::Decode, NextCall::Prompt);
+            run(rewinds, lone_row, draws, NextCall::Decode, NextCall::Prompt);
         assert!(
             every_round_chains(&decode)
                 && !chains(&kept[1..])
                 && kept_adopted[1..].iter().all(|held| *held),
             "a round whose chained step is kept beside a prompt did not land it adopted (rewinds {rewinds}, lone row \
-             {lone_row}): {kept:?}, adopted {kept_adopted:?}, against {decode:?}"
+             {lone_row}, draws {draws}): {kept:?}, adopted {kept_adopted:?}, against {decode:?}"
         );
         assert_eq!(
             kept_picks, decode_picks,
-            "a pick moved (rewinds {rewinds}, lone row {lone_row})"
+            "a pick moved (rewinds {rewinds}, lone row {lone_row}, draws {draws})"
         );
         let (beside, beside_adopted, beside_picks) =
-            run(rewinds, lone_row, NextCall::Prompt, NextCall::Prompt);
+            run(rewinds, lone_row, draws, NextCall::Prompt, NextCall::Prompt);
         assert!(
             !chains(&beside) && !beside_adopted.iter().any(|held| *held),
-            "a chain started before a prompt's call (rewinds {rewinds}, lone row {lone_row}): {beside:?}, adopted \
+            "a chain started before a prompt's call (rewinds {rewinds}, lone row {lone_row}, draws {draws}): {beside:?}, adopted \
              {beside_adopted:?}"
         );
         assert_eq!(
             beside_picks, decode_picks,
-            "a pick moved beside prompts (rewinds {rewinds}, lone row {lone_row})"
+            "a pick moved beside prompts (rewinds {rewinds}, lone row {lone_row}, draws {draws})"
         );
     }
 }
@@ -9291,14 +9313,14 @@ fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
 /// its step after adopted; a third seat joins at the fourth round. That round runs the joiner's step and the others'
 /// next steps in one call: the joiner is answered, the others hold their next steps adopted, nothing is in flight.
 /// Three decode rounds follow (`NextCall::Decode`, the joiner catching up). On seats that rewind and on seats that
-/// cannot, every pick is the unchained road's.
+/// cannot, with greedy seats alone and with the joiner and one of the others drawing, every pick is the unchained road's.
 ///
 /// **Mutation (run).** Run the joiner's step at the others' position (`ahead` of one for every row): its picks move and
 /// the last assertion fails. Adopt the folded picks before the round's own are held (no `landed`, adopted at once):
 /// holding them drops the adopted steps and the second assertion fails.
 #[test]
 fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
-    use crate::execute::{BatchedStep, DecodedRow};
+    use crate::execute::BatchedStep;
     use tenta_schedule::planner::NextCall;
     let vocab = 8_u32;
     let slots = [
@@ -9306,14 +9328,18 @@ fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
         RequestSlotId::new(1),
         RequestSlotId::new(2),
     ];
-    let run = |chain: bool, rewinds: bool| {
+    let run = |chain: bool, rewinds: bool, draws: bool| {
         let (mut fixture, mut executor, _binding) =
             create_model_bound_executor_with_seats(vocab, 4);
         executor.set_chained_greedy(chain);
         executor.set_rewinds(rewinds);
         for slot in slots {
             executor.reserve_seat(slot, 64).expect("seat reserved");
-            executor.select_row_argmax(slot, true);
+            if draws && slot != slots[0] {
+                executor.select_sampled_picks(slot, Some(adopted_drawing()));
+            } else {
+                executor.select_row_argmax(slot, true);
+            }
         }
         let mut state = [(2_u32, 4_u64), (5, 9), (7, 20)];
         let (mut picks, mut after_fold) = (Vec::new(), None);
@@ -9340,14 +9366,9 @@ fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
                 .collect();
             executor.decode_batched(&steps).expect("the batch");
             for (at, step) in steps.iter().enumerate() {
-                let DecodedRow::Pick(pick) = executor
-                    .decode_greedy(step.slot, step.token, step.position)
-                    .expect("a greedy step")
-                else {
-                    panic!("a marked seat was answered no pick");
-                };
-                picks.push(pick.token);
-                state[at] = (pick.token, step.position + 1);
+                let token = picked_token(&mut executor, step, draws && at != 0);
+                picks.push(token);
+                state[at] = (token, step.position + 1);
             }
             if round == 3 {
                 after_fold = Some((
@@ -9362,15 +9383,18 @@ fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
         fixture.shutdown();
         (picks, after_fold)
     };
-    for rewinds in [true, false] {
-        let (plain, _) = run(false, rewinds);
-        let (folded, after_fold) = run(true, rewinds);
+    for (rewinds, draws) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (plain, _) = run(false, rewinds, draws);
+        let (folded, after_fold) = run(true, rewinds, draws);
         assert_eq!(
             after_fold,
             Some((None, [true, true, false])),
-            "the fold round did not land the others' steps adopted beside the joiner (rewinds {rewinds})"
+            "the fold round did not land the others' steps adopted beside the joiner (rewinds {rewinds}, draws {draws})"
         );
-        assert_eq!(folded, plain, "a pick moved (rewinds {rewinds})");
+        assert_eq!(
+            folded, plain,
+            "a pick moved (rewinds {rewinds}, draws {draws})"
+        );
     }
 }
 
@@ -9379,24 +9403,35 @@ fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
 /// (`reserve_seat` to zero) while the round after is in flight. The first seat then holds its step adopted, nothing is in
 /// flight, and its picks over six more rounds are the unchained road's.
 ///
+/// Greedy seats, and seats that draw: a sampled pick is kept as a greedy one.
+///
 /// **Mutation (run).** Settle the round with `CutBack` at a promise given back: the first seat holds nothing adopted
 /// and the first assertion fails.
 #[test]
 fn a_promise_given_back_keeps_the_rounds_other_steps() {
-    use crate::execute::{BatchedStep, DecodedRow};
+    use crate::execute::BatchedStep;
     let vocab = 8_u32;
     let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
-    let run = |chain: bool| {
+    let run = |chain: bool, draws: bool| {
         let (mut fixture, mut executor, _binding) =
             create_model_bound_executor_with_seats(vocab, 4);
         executor.set_chained_greedy(chain);
         executor.set_rewinds(true);
         for slot in slots {
             executor.reserve_seat(slot, 64).expect("seat reserved");
-            executor.select_row_argmax(slot, true);
+            if draws {
+                executor.select_sampled_picks(slot, Some(adopted_drawing()));
+            } else {
+                executor.select_row_argmax(slot, true);
+            }
             executor.open_request(slot, false);
         }
-        let mut state = [(2_u32, 4_u64), (5, 9)];
+        // (the fixture's rows are hashed bits: from these starts no drawn step meets a row without a number)
+        let mut state = if draws {
+            [(3_u32, 8_u64), (1, 5)]
+        } else {
+            [(2, 4), (5, 9)]
+        };
         let (mut picks, mut after_end) = (Vec::new(), None);
         for round in 0..9 {
             let width = if round < 3 { 2 } else { 1 };
@@ -9411,14 +9446,9 @@ fn a_promise_given_back_keeps_the_rounds_other_steps() {
                 .collect();
             executor.decode_batched(&steps).expect("the batch");
             for (at, step) in steps.iter().enumerate() {
-                let DecodedRow::Pick(pick) = executor
-                    .decode_greedy(step.slot, step.token, step.position)
-                    .expect("a greedy step")
-                else {
-                    panic!("a marked seat was answered no pick");
-                };
-                picks.push(pick.token);
-                state[at] = (pick.token, step.position + 1);
+                let token = picked_token(&mut executor, step, draws);
+                picks.push(token);
+                state[at] = (token, step.position + 1);
             }
             if round == 2 {
                 executor
@@ -9433,25 +9463,28 @@ fn a_promise_given_back_keeps_the_rounds_other_steps() {
         fixture.shutdown();
         (picks, after_end)
     };
-    let (plain, _) = run(false);
-    let (chained, after_end) = run(true);
-    assert_eq!(
-        after_end,
-        Some((None, true)),
-        "a promise given back did not keep the other seat's step adopted"
-    );
-    assert_eq!(chained, plain, "a pick moved");
+    for draws in [false, true] {
+        let (plain, _) = run(false, draws);
+        let (chained, after_end) = run(true, draws);
+        assert_eq!(
+            after_end,
+            Some((None, true)),
+            "a promise given back did not keep the other seat's step adopted (draws {draws})"
+        );
+        assert_eq!(chained, plain, "a pick moved (draws {draws})");
+    }
 }
 
 /// **A round that a growing promise follows takes the round in flight and starts none behind it, so no pass is thrown
 /// away** (ADR-0062 amendment of 2026-12-25, on a promise that grows): three seats that rewind ride the chain, greedy
 /// ones, with one that draws, and under a plan that orders a lone decode row. Behind each round told `NextCall::Grows` a
-/// seat's promise is topped up. No step is in flight then, every pick is the unchained road's, no seat is cut back, and
-/// the tickets count one pass a round and the one ahead of the last. The third seat joins in such a round: it runs its
+/// seat's promise is topped up. No step is in flight then, every pick is the unchained road's, and the device ran one
+/// pass a round and the one ahead of the last: the tickets count them. The third seat joins in such a round: it runs its
 /// own ticket, and under the lone-row plan the whole round runs the ordinary road, the one case that throws a pass away.
 ///
-/// **Mutations (run).** Read `NextCall::Grows` as `NextCall::Decode` in `chain_rides`: a step is in flight at the top-up.
-/// Hand `ChainRide::Off` for `ChainRide::Lands`: the round in flight is cut back, every seat of it.
+/// **Mutation (run).** Read `NextCall::Grows` as `NextCall::Decode` in `chain_rides`: a step is in flight at the top-up,
+/// and every one costs a ticket more. Hand `ChainRide::Off` for `ChainRide::Lands`: the round in flight is cut back, a
+/// ticket more again.
 #[test]
 fn a_round_a_growing_promise_follows_throws_no_pass_away() {
     use crate::execute::{BatchedStep, DecodedRow, SampledSeat};

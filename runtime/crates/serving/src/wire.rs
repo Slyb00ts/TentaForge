@@ -859,13 +859,10 @@ fn read_count(value: &JsonValue, field: &'static str) -> ServingResult<u64> {
 ///
 /// **`highest` is an argument since 2026-08-26, and the reason is a layering one.** It was `1.0`
 /// for every field, which is right for a nucleus mass — a probability mass greater than one is not
-/// a mass — and wrong for a temperature: `1.0` is not a property of temperature, it is *this
-/// deployment's* hard security limit, which the configuration hierarchy already holds and already
-/// refuses against by name. The reader was enforcing a second copy of it, and answering "your
-/// request is malformed" to a request that was exactly well formed and merely hotter than this
-/// server runs. The bound here is now the one the **shape** defines and nothing else; what a
-/// deployment will run is `HardSecurityLimits`' answer, and `OverrideExceedsSecurityLimit` names
-/// the limit it compared.
+/// a mass — and wrong for a temperature. The bound here is the one the **shape** defines and nothing
+/// else; what a deployment will run is `HardSecurityLimits`' answer, and
+/// `OverrideExceedsSecurityLimit` names the limit it compared. `tenta` runs what the shape names
+/// ([`TEMPERATURE_MILLI_MOST`]).
 /// A request's `temperature`, a JSON number, read by [`temperature_milli`].
 fn read_temperature(value: &JsonValue) -> ServingResult<u64> {
     let JsonValue::Number(number) = value else {
@@ -1477,6 +1474,9 @@ pub const CHAT_COMPLETIONS_FIELDS: &[&str] = &[
 /// "your request is malformed" to a request that is exactly well formed and merely too hot for
 /// this server.
 const TEMPERATURE_CEILING: f64 = 2.0;
+
+/// [`TEMPERATURE_CEILING`] in the thousandths `ConfigKey::TemperatureMilli` carries: the hottest request `tenta` answers.
+pub const TEMPERATURE_MILLI_MOST: u64 = (TEMPERATURE_CEILING * 1000.0) as u64;
 
 /// One chat-completions request, read.
 ///

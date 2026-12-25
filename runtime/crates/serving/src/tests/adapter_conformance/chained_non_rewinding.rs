@@ -891,7 +891,7 @@ fn an_open_drops_the_slots_picks_and_adopted_ones_are_never_dropped_silently() {
     assert_eq!(prepared.still_held(&[step(0, 1, 5)]), Some(2));
     assert_eq!(
         prepared.take_pick(RequestSlotId::new(0), 1, 5),
-        Some(pick(2))
+        Some(pick(2).into())
     );
     assert!(
         prepared.holds_adopted(RequestSlotId::new(0)),
@@ -899,7 +899,7 @@ fn an_open_drops_the_slots_picks_and_adopted_ones_are_never_dropped_silently() {
     );
     assert_eq!(
         prepared.take_pick(RequestSlotId::new(0), 2, 6),
-        Some(pick(3))
+        Some(pick(3).into())
     );
     assert!(prepared.take_dropped_ahead().is_empty());
 

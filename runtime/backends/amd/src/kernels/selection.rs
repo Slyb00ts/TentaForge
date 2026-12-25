@@ -200,6 +200,39 @@ impl SelectionBuffer {
         })
     }
 
+    /// **Chained stream `stream`'s record of its pick's kind** (ABI 44 group 41, ABI 70), greedy or drawn
+    /// (`sampled`), held to its own admission and to `token`, the word the pass selected.
+    pub fn chained_pick(
+        &self,
+        stream: usize,
+        sampled: bool,
+        vocabulary: u32,
+        token: usize,
+    ) -> io::Result<tenta_pool_runtime::ChainedPick> {
+        use tenta_pool_runtime::ChainedPick;
+        let (record, admitted, named) = if sampled {
+            let record = self.sampled(stream)?;
+            (
+                ChainedPick::Sampled(record),
+                record.admit(vocabulary).is_ok(),
+                record.token,
+            )
+        } else {
+            let record = self.pick(stream)?;
+            (
+                ChainedPick::Greedy(record),
+                record.admit(vocabulary).is_ok(),
+                record.token,
+            )
+        };
+        if !admitted || named as usize != token {
+            return Err(super::chunk::SelectionUnconfirmed::error(format!(
+                "chained stream {stream}'s pick record {record:?} does not admit or does not name the selection {token}"
+            )));
+        }
+        Ok(record)
+    }
+
     /// **Where stream `stream`'s greedy pick record goes** (ADR-0063): the `F32ArgmaxPick`
     /// program's fourth argument, sixteen bytes a stream after the selection words, in the same
     /// host page. `None` past [`PICK_RECORDS`] streams.

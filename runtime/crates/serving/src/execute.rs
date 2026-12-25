@@ -1020,11 +1020,9 @@ pub struct PreparedRows {
     rows: Vec<(BatchedStep, Vec<f32>)>,
     /// The device picks a batched step answered in place of a row for the seats it was marked for
     /// (ADR-0063); a slot holds a row or a pick, never both, and beside an ordinary pick at most
-    /// the adopted pick of the step after it (ABI 44, [`Self::adopt_pick`]).
+    /// the adopted pick of the step after it (ABI 44, [`Self::adopt_pick`]). A seat marked to draw on the device holds
+    /// its sampled picks here too (ABI 45 group 42).
     picks: Vec<HeldPick>,
-    /// **The device's sampled picks a batched step answered in place of a row** (ABI 45 group 42),
-    /// for the seats marked to draw on the device; a slot holds a row, a pick or a sampled pick.
-    sampled: Vec<(BatchedStep, SampledRowPick)>,
     /// **The seats an adopted pick was dropped from without its step being taken** (ABI 44 group
     /// 41, a seat that cannot rewind): each stands one position past what its request knows, so
     /// the executor poisons it ([`Self::take_dropped_ahead`]).
@@ -1051,7 +1049,7 @@ pub struct PreparedRows {
 #[derive(Clone, Copy, Debug)]
 struct HeldPick {
     step: BatchedStep,
-    pick: RowPick,
+    pick: ChainPick,
     /// **Whether the pick is a chained step's, adopted on a seat that cannot rewind**
     /// ([`PreparedRows::adopt_pick`]): the step already ran, so its seat stands one position past
     /// what its request knows until the request takes exactly this step.
@@ -1069,7 +1067,6 @@ impl PreparedRows {
         Self {
             rows: Vec::new(),
             picks: Vec::new(),
-            sampled: Vec::new(),
             dropped_ahead: Vec::new(),
             cut_back: Vec::new(),
             spare: Vec::new(),
@@ -1104,7 +1101,6 @@ impl PreparedRows {
     pub fn holds_any(&self, slot: RequestSlotId) -> bool {
         self.rows.iter().any(|(held, _)| held.slot == slot)
             || self.picks.iter().any(|held| held.step.slot == slot)
-            || self.sampled.iter().any(|(held, _)| held.slot == slot)
     }
 
     /// Records `slot` as a seat standing ahead of its request where the seats cannot rewind: an entry of any kind
@@ -1192,12 +1188,11 @@ impl PreparedRows {
             .filter(|step| {
                 !self.rows.iter().any(|(held, _)| held == step)
                     && !self.picks.iter().any(|held| held.step == *step)
-                    && !self.sampled.iter().any(|(held, _)| held == step)
             })
             .collect()
     }
 
-    fn adopted_for(&self, step: &BatchedStep) -> Option<RowPick> {
+    fn adopted_for(&self, step: &BatchedStep) -> Option<ChainPick> {
         self.picks
             .iter()
             .find(|held| held.ahead && held.step == *step)
@@ -1277,47 +1272,8 @@ impl PreparedRows {
                 self.note_dropped(&held);
             }
         }
-        let mut index = 0;
-        while let Some((held, _)) = self.sampled.get(index).copied() {
-            if steps.contains(&held) {
-                index += 1;
-            } else {
-                self.sampled.swap_remove(index);
-                self.note_slot_dropped(held.slot);
-            }
-        }
-        let held = self.rows.len() + self.picks.len() + self.sampled.len();
+        let held = self.rows.len() + self.picks.len();
         (held > 0).then_some(held)
-    }
-
-    /// **The sampled pick prepared for exactly this step, taken — or nothing** (ABI 45 group 42);
-    /// the slot's sampled pick is removed whether or not it matched, as [`Self::take`] removes a row.
-    pub fn take_sampled(
-        &mut self,
-        slot: RequestSlotId,
-        token: u32,
-        position: u64,
-    ) -> Option<SampledRowPick> {
-        let index = self
-            .sampled
-            .iter()
-            .position(|(held, _)| held.slot == slot)?;
-        let (held, pick) = self.sampled.swap_remove(index);
-        if held.token == token && held.position == position {
-            Some(pick)
-        } else {
-            self.note_slot_dropped(slot);
-            None
-        }
-    }
-
-    /// Holds the device's sampled `pick` for `step`, replacing whatever the slot held.
-    pub fn hold_sampled(&mut self, step: BatchedStep, pick: SampledRowPick) {
-        self.replace_slot(step.slot);
-        self.sampled.push((step, pick));
-        self.widest_held = self
-            .widest_held
-            .max(self.rows.len() + self.picks.len() + self.sampled.len());
     }
 
     /// **The row prepared for exactly this step, taken — or nothing.**
@@ -1341,7 +1297,6 @@ impl PreparedRows {
     /// starts from. An adopted pick goes with it unreported: the seat is released or cut with it.
     pub fn drop_slot(&mut self, slot: RequestSlotId) {
         self.picks.retain(|held| held.step.slot != slot);
-        self.sampled.retain(|(held, _)| held.slot != slot);
         if let Some(index) = self.rows.iter().position(|(held, _)| held.slot == slot) {
             let (_, row) = self.rows.swap_remove(index);
             self.stash(row);
@@ -1372,7 +1327,12 @@ impl PreparedRows {
     /// of exactly the step after the one taken whose token is the taken pick's: the chained step
     /// that already ran behind it (ABI 44). An adopted pick removed unmatched leaves its seat ahead
     /// and is reported by [`Self::take_dropped_ahead`].
-    pub fn take_pick(&mut self, slot: RequestSlotId, token: u32, position: u64) -> Option<RowPick> {
+    pub fn take_pick(
+        &mut self,
+        slot: RequestSlotId,
+        token: u32,
+        position: u64,
+    ) -> Option<ChainPick> {
         let step = BatchedStep {
             slot,
             token,
@@ -1404,31 +1364,30 @@ impl PreparedRows {
     #[must_use]
     pub fn holds_pick(&self, slot: RequestSlotId) -> bool {
         self.picks.iter().any(|held| held.step.slot == slot)
-            || self.sampled.iter().any(|(held, _)| held.slot == slot)
     }
 
-    /// Holds the device's `pick` for `step`, replacing whatever the slot held.
-    pub fn hold_pick(&mut self, step: BatchedStep, pick: RowPick) {
-        self.hold_pick_as(step, pick, false, false);
+    /// Holds the device's `pick` for `step`, greedy or sampled, replacing whatever the slot held.
+    pub fn hold_pick(&mut self, step: BatchedStep, pick: impl Into<ChainPick>) {
+        self.hold_pick_as(step, pick.into(), false, false);
     }
 
     /// **Holds the pick of a chained step the seat already ran** (ABI 44 group 41, a seat that
     /// cannot rewind): `step` is the step the request takes next, the pick is that step's answer,
     /// and the seat stands one position past it until the request takes exactly `step`.
-    pub fn adopt_pick(&mut self, step: BatchedStep, pick: RowPick) {
-        self.hold_pick_as(step, pick, true, false);
+    pub fn adopt_pick(&mut self, step: BatchedStep, pick: impl Into<ChainPick>) {
+        self.hold_pick_as(step, pick.into(), true, false);
     }
 
     /// **[`Self::adopt_pick`] for a seat of a chained round of several seats**: its step takes the pick and rides no
     /// chain of its own ([`Self::adopted_alone`]).
-    pub fn adopt_round_pick(&mut self, step: BatchedStep, pick: RowPick) {
-        self.hold_pick_as(step, pick, true, true);
+    pub fn adopt_round_pick(&mut self, step: BatchedStep, pick: impl Into<ChainPick>) {
+        self.hold_pick_as(step, pick.into(), true, true);
     }
 
     /// An ordinary pick replaces whatever the slot held (an adopted pick it replaces is reported:
     /// its seat stands ahead); an adopted pick replaces only the slot's adopted pick and keeps the
     /// ordinary pick of the step before it, which the request has still to take.
-    fn hold_pick_as(&mut self, step: BatchedStep, pick: RowPick, ahead: bool, together: bool) {
+    fn hold_pick_as(&mut self, step: BatchedStep, pick: ChainPick, ahead: bool, together: bool) {
         if ahead {
             self.picks
                 .retain(|held| !(held.ahead && held.step.slot == step.slot));
@@ -1504,13 +1463,13 @@ impl PreparedRows {
     /// How many rows are held.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.rows.len() + self.picks.len() + self.sampled.len()
+        self.rows.len() + self.picks.len()
     }
 
     /// Whether no row is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.picks.is_empty() && self.sampled.is_empty()
+        self.rows.is_empty() && self.picks.is_empty()
     }
 
     /// The slots a row is held for, in the order they were held.
@@ -1519,7 +1478,6 @@ impl PreparedRows {
             .iter()
             .map(|(held, _)| held.slot)
             .chain(self.picks.iter().map(|held| held.step.slot))
-            .chain(self.sampled.iter().map(|(held, _)| held.slot))
     }
 }
 
@@ -3612,11 +3570,23 @@ struct ChainEntry {
     sampled: bool,
 }
 
-/// **A chained step's pick, of its step's kind** (ABI 44's greedy pick, ABI 70's sampled pick).
+/// **A device pick, of its step's kind** (ABI 44's greedy pick, ABI 70's sampled pick).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ChainPick {
+pub enum ChainPick {
     Greedy(RowPick),
     Sampled(SampledRowPick),
+}
+
+impl From<RowPick> for ChainPick {
+    fn from(pick: RowPick) -> Self {
+        Self::Greedy(pick)
+    }
+}
+
+impl From<SampledRowPick> for ChainPick {
+    fn from(pick: SampledRowPick) -> Self {
+        Self::Sampled(pick)
+    }
 }
 
 impl ChainPick {
@@ -3634,6 +3604,18 @@ impl ChainPick {
             Self::Sampled(pick) => pick.token,
         }
     }
+
+    /// The token the pick names, `None` for no token.
+    fn chosen(&self) -> Option<u32> {
+        Some(self.token()).filter(|token| *token != GreedyPickRepr::NONE_TOKEN)
+    }
+
+    /// The pick of a row that was not answered: no token.
+    const NONE: Self = Self::Greedy(RowPick {
+        token: GreedyPickRepr::NONE_TOKEN,
+        candidates: 0,
+        value: f32::NAN,
+    });
 }
 
 /// **What settling a chained round does with a seat that rewinds** ([`AdapterModelStepExecutor::settle_chain`]); a
@@ -3643,7 +3625,7 @@ enum RewindingSettle {
     /// Every seat is cut back to where its request stands: what every word but a prompt chunk does.
     CutBack,
     /// **A prompt chunk of the named seat runs beside the round** (ADR-0062 amendment of 2026-12-05 on the chained pick
-    /// kept beside a prompt chunk): every greedy step whose pick is a token is adopted, as on a seat that cannot
+    /// kept beside a prompt chunk): every step whose pick is a token is adopted, as on a seat that cannot
     /// rewind, so the device's work on it is kept for the round after the chunk; the named seat's own step (a request
     /// that ended on the seat the chunk now writes) and every other step are cut back. **A plan that orders a lone
     /// decode row** (`lone-decode-row`, role 23) adopts nothing: every step is cut back, as [`Self::CutBack`] does,
@@ -3652,7 +3634,7 @@ enum RewindingSettle {
     AdoptBeside(RequestSlotId),
     /// **The round settles itself before a prompt's call** ([`AdapterModelStepExecutor::chain_round`] where the driver
     /// stated [`tenta_schedule::planner::NextCall::Prompt`]): [`Self::AdoptBeside`] with no seat of its own, so every
-    /// greedy step whose pick is a token is adopted and the round's device time is spent inside the round, where the
+    /// step whose pick is a token is adopted and the round's device time is spent inside the round, where the
     /// driver's decode gap prices it, not inside the prompt's first call.
     AdoptAll,
 }
@@ -3676,19 +3658,6 @@ fn chained_step(step: &BatchedStep, source: u32, token: u32, ahead: u64) -> Chai
         position: step.position + ahead,
         token_source: source,
         reserved: 0,
-    }
-}
-
-/// **The greedy pick a seat that cannot rewind adopts** ([`AdapterModelStepExecutor::settle_chain`]): such a seat
-/// rides the chain only greedy, so a sampled pick is never adopted and answers no token.
-fn adopted_pick(pick: &ChainPick) -> RowPick {
-    match pick {
-        ChainPick::Greedy(pick) => *pick,
-        ChainPick::Sampled(_) => RowPick {
-            token: GreedyPickRepr::NONE_TOKEN,
-            candidates: 0,
-            value: f32::NAN,
-        },
     }
 }
 
@@ -3884,7 +3853,7 @@ pub struct AdapterModelStepExecutor {
     /// **Adopted picks that left with a swapped-out seat** (ABI 44 group 41, a seat that cannot
     /// rewind), by parked handle: the seat was parked one position past its request, with the
     /// step's pick, and the pick is held again when the seat comes back.
-    parked_ahead: Vec<(u64, BatchedStep, RowPick)>,
+    parked_ahead: Vec<(u64, BatchedStep, ChainPick)>,
     /// Whether the backend declares `speculative-verify` (ABI 20 group 22), read once at
     /// construction off its capability blob.
     verify_offered: bool,
@@ -4948,12 +4917,10 @@ impl AdapterModelStepExecutor {
         });
         if built.side_rows.get_mut().is_some() {
             // **The host knows every token it stages**: a chained round is given its tokens, each the pick the host has
-            // just collected ([`Self::side_chain_round`]), never one the device reads from the pass before; no sampled
-            // chain for such a model; a chunk run stages its chunks' rows as one payload and commits each seat's record
-            // through the chunks it wrote (`stage_run_side_rows`); a verify word stages its runs' rows and each seat's
-            // record advances by the rows its commit kept (`stage_verify_side_rows`, ADR-0013 amendment's note of
-            // 2026-12-09)
-            built.chained_sampled_offered = Some(false);
+            // just collected ([`Self::side_chain_round`]), never one the device reads from the pass before; a chunk
+            // run stages its chunks' rows as one payload and commits each seat's record through the chunks it wrote
+            // (`stage_run_side_rows`); a verify word stages its runs' rows and each seat's record advances by the rows
+            // its commit kept (`stage_verify_side_rows`, ADR-0013 amendment's note of 2026-12-09)
             built.verify_offered =
                 side_reading_model_verifies(built.verify_offered, built.verify_lanes);
             // **ABI 79**: where the device declares it, the round after is enqueued reading the picks on the device and
@@ -5724,20 +5691,18 @@ impl AdapterModelStepExecutor {
     /// **Whether every step of `steps` may ride the chain** (ABI 44): each seat picks on the device,
     /// on a backend that offers groups 33 and 41, with no async-ticket road in the way. A seat picks
     /// on the device when it is marked for the argmax, or when it draws on the device and the backend
-    /// offers group 42 and the chained sampled picks (ABI 70) on a model whose seats rewind; any
-    /// other seat in the round and the round runs the ordinary road. A seat that rewinds has a step
+    /// offers group 42 and the chained sampled picks (ABI 70; a model whose engine draws none says so
+    /// once); any other seat in the round and the round runs the ordinary road. A seat that rewinds has a step
     /// it did not take cut back off it; a seat that cannot rewind keeps the step and its pick instead
     /// ([`Self::settle_chain`]), so it rides only when its request does not draft (a verify run would
-    /// start at the position the kept step already folded), and only greedy: a kept sampled pick is
-    /// not adopted.
+    /// start at the position the kept step already folded).
     fn chain_ready(&self, steps: &[BatchedStep]) -> ChainRide {
         // a probe the load's move asked for drafts first ([`Self::probe_now`])
         if self.probe_now > 0 {
             return ChainRide::Off;
         }
-        let sampled_rides = self.rewinds
-            && self.sampled_offered != Some(false)
-            && self.chained_sampled_offered != Some(false);
+        let sampled_rides =
+            self.sampled_offered != Some(false) && self.chained_sampled_offered != Some(false);
         // the planner's rule ([`tenta_schedule::planner::chain_rides`]) over what this adapter knows of the round
         tenta_schedule::planner::chain_rides(tenta_schedule::planner::ChainAsk {
             chained: self.chained_greedy,
@@ -5756,16 +5721,22 @@ impl AdapterModelStepExecutor {
             }),
             next_call: self.next_call,
             // a seat that cannot rewind keeps its chained step beside a prompt's chunk, and so does one that rewinds
-            // unless the plan orders a lone decode row ([`RewindingSettle::AdoptBeside`]) or its pick is a sampled one,
-            // which is not adopted ([`adopted_pick`])
-            kept_beside_a_prompt: !(self.rewinds
-                && (self.lone_row_ordered || steps.iter().any(|step| self.chain_draws(step.slot)))),
+            // unless the plan orders a lone decode row ([`RewindingSettle::AdoptBeside`])
+            kept_beside_a_prompt: !(self.rewinds && self.lone_row_ordered),
         })
     }
 
     /// Whether the step on `slot` answers its sampled pick in a chained round (ABI 70): its request draws on the device.
     fn chain_draws(&self, slot: RequestSlotId) -> bool {
         self.sampled_seat(slot).is_some()
+    }
+
+    /// [`Self::chain_draws`] of each step, in order.
+    fn steps_draw<'a>(&self, steps: impl IntoIterator<Item = &'a BatchedStep>) -> Vec<bool> {
+        steps
+            .into_iter()
+            .map(|step| self.chain_draws(step.slot))
+            .collect()
     }
 
     /// Whether the request on `slot` was opened as one that does not draft.
@@ -6009,7 +5980,7 @@ impl AdapterModelStepExecutor {
     ///
     /// **On seats that rewind** the round is discarded as if it had never run: its picks are
     /// dropped (never output, never counted, never settled) and every seat is cut back to where the
-    /// core knows it stands. **Beside a prompt chunk** ([`RewindingSettle::AdoptBeside`]) a greedy step whose pick
+    /// core knows it stands. **Beside a prompt chunk** ([`RewindingSettle::AdoptBeside`]) a step whose pick
     /// is a token is adopted instead, as below: the chunk took the device between two rounds, and the round it
     /// settles is the one the decoding seats take next (not where the plan orders a lone decode row, role 23). An
     /// adopted step a request does not take is cut back where it is dropped ([`Self::settle_dropped_ahead`]), before
@@ -6090,14 +6061,14 @@ impl AdapterModelStepExecutor {
             };
             let (kept, cut): (Vec<_>, Vec<_>) = entries
                 .iter()
-                .zip(picks.iter().map(adopted_pick))
+                .zip(picks)
                 .map(|(entry, pick)| (*entry, pick))
                 .partition(|(entry, pick)| {
                     Some(entry.slot) != prompt
                         && entry.token != GreedyPickRepr::NONE_TOKEN
                         && pick.chosen().is_some()
                 });
-            let (kept, kept_picks): (Vec<ChainEntry>, Vec<RowPick>) = kept.into_iter().unzip();
+            let (kept, kept_picks): (Vec<ChainEntry>, Vec<ChainPick>) = kept.into_iter().unzip();
             self.adopt_entries(&kept, &kept_picks);
             let cut: Vec<ChainEntry> = cut.into_iter().map(|(entry, _)| entry).collect();
             self.rewind_entries(&cut);
@@ -6105,8 +6076,6 @@ impl AdapterModelStepExecutor {
         }
         match picks {
             Ok(picks) => {
-                // a seat that cannot rewind rides only greedy ([`Self::chain_ready`])
-                let picks: Vec<RowPick> = picks.iter().map(adopted_pick).collect();
                 self.adopt_entries(entries, &picks);
             }
             Err(_) => {
@@ -6127,7 +6096,7 @@ impl AdapterModelStepExecutor {
     /// **An entry whose token is no token** (its step read a pick that was no token, the no-token
     /// rows amendment of 2026-11-06) ran with an undefined state: that seat alone is poisoned, its
     /// request having ended on the pick that is no token, and the seat is released with it.
-    fn adopt_entries(&mut self, entries: &[ChainEntry], picks: &[RowPick]) {
+    fn adopt_entries(&mut self, entries: &[ChainEntry], picks: &[ChainPick]) {
         for (entry, pick) in entries.iter().zip(picks) {
             if entry.token == GreedyPickRepr::NONE_TOKEN {
                 self.forget_slot(entry.slot);
@@ -6228,7 +6197,7 @@ impl AdapterModelStepExecutor {
         }
     }
 
-    /// **One greedy round through the chain of a model whose steps read side rows** (ABI 44 beside ABI 78): every
+    /// **One round through the chain of a model whose steps read side rows** (ABI 44 beside ABI 78): every
     /// call is given its tokens, since the host stages each row's side rows by its token. The live round (enqueued
     /// by the word before, given the picks that word collected) is this round's steps: it is collected first; a seat
     /// with no step in flight (one that has just left its prompt) is staged, enqueued and collected next, alone and
@@ -6246,7 +6215,7 @@ impl AdapterModelStepExecutor {
         #[derive(Clone, Copy, PartialEq)]
         enum Source {
             Live(usize),
-            Adopted(RowPick),
+            Adopted(ChainPick),
             Fresh,
         }
         let Some(first) = steps.first() else {
@@ -6268,7 +6237,7 @@ impl AdapterModelStepExecutor {
                     if entry.token == step.token
                         && entry.position == step.position
                         && entry.token != GreedyPickRepr::NONE_TOKEN
-                        && !entry.sampled =>
+                        && entry.sampled == self.chain_draws(step.slot) =>
                 {
                     Some(Source::Live(index))
                 }
@@ -6299,8 +6268,8 @@ impl AdapterModelStepExecutor {
                 .iter()
                 .map(|step| chained_step(step, CHAINED_TOKEN_PREVIOUS_PICK, 0, 1))
                 .collect();
-            let no_draws = vec![false; calls.len()];
-            match self.enqueue_chained_call(&seat, &calls, &no_draws) {
+            let draws = self.steps_draw(steps);
+            match self.enqueue_chained_call(&seat, &calls, &draws) {
                 Ok(Some(next)) => {
                     let indices: Vec<usize> = taken
                         .iter()
@@ -6404,13 +6373,13 @@ impl AdapterModelStepExecutor {
                 .iter()
                 .map(|step| chained_step(step, CHAINED_TOKEN_GIVEN, step.token, 0))
                 .collect();
-            let no_draws = vec![false; calls.len()];
+            let draws = self.steps_draw(fresh.iter().copied());
             // declined with no effect: nothing is in flight and the adopted picks are still held
-            let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &no_draws)? else {
+            let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &draws)? else {
                 return Ok(None);
             };
             self.commit_side_rows(side);
-            match self.collect_chained(ticket, &no_draws, &|index: usize| {
+            match self.collect_chained(ticket, &draws, &|index: usize| {
                 fresh.get(index).map_or((u32::MAX, u64::MAX), |step| {
                     (step.slot.get(), step.position)
                 })
@@ -6441,7 +6410,7 @@ impl AdapterModelStepExecutor {
         for source in &taken {
             let pick = match source {
                 Source::Live(index) => live_picks.get(*index).copied(),
-                Source::Adopted(pick) => Some(ChainPick::Greedy(*pick)),
+                Source::Adopted(pick) => Some(*pick),
                 Source::Fresh => next_fresh.next().copied(),
             };
             let Some(pick) = pick else {
@@ -6463,7 +6432,7 @@ impl AdapterModelStepExecutor {
         }
         // the live round's seats this round does not offer: adopted where they cannot rewind, cut back otherwise
         if let Some(live) = &live {
-            let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<RowPick>) = live
+            let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<ChainPick>) = live
                 .entries
                 .iter()
                 .enumerate()
@@ -6471,14 +6440,7 @@ impl AdapterModelStepExecutor {
                 .map(|(index, entry)| {
                     (
                         *entry,
-                        live_picks.get(index).map_or(
-                            RowPick {
-                                token: GreedyPickRepr::NONE_TOKEN,
-                                candidates: 0,
-                                value: f32::NAN,
-                            },
-                            adopted_pick,
-                        ),
+                        live_picks.get(index).copied().unwrap_or(ChainPick::NONE),
                     )
                 })
                 .unzip();
@@ -6509,19 +6471,20 @@ impl AdapterModelStepExecutor {
                 .iter()
                 .map(|(step, token)| chained_step(step, CHAINED_TOKEN_GIVEN, *token, 1))
                 .collect();
-            let no_draws = vec![false; calls.len()];
+            let draws = self.steps_draw(after.iter().map(|(step, _)| *step));
             // declined: nothing is in flight, and the next round runs its steps as fresh ones
-            if let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &no_draws)? {
+            if let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &draws)? {
                 self.commit_side_rows(side);
                 self.chained = Some(ChainLive {
                     ticket,
                     entries: after
                         .iter()
-                        .map(|(step, token)| ChainEntry {
+                        .zip(&draws)
+                        .map(|((step, token), draws)| ChainEntry {
                             slot: step.slot,
                             position: step.position + 1,
                             token: *token,
-                            sampled: false,
+                            sampled: *draws,
                         })
                         .collect(),
                 });
@@ -6553,7 +6516,7 @@ impl AdapterModelStepExecutor {
         started: std::time::Instant,
     ) -> ServingResult<Vec<ChainPick>> {
         let subject = "dispatching a batched decode";
-        let no_draws = vec![false; steps.len()];
+        let draws = self.steps_draw(steps);
         let next_entry = |index: usize| {
             steps.get(index).map_or((u32::MAX, u64::MAX), |step| {
                 (step.slot.get(), step.position + 1)
@@ -6581,7 +6544,7 @@ impl AdapterModelStepExecutor {
                     ),
                 };
                 // the round after read picks that were never written: collected and discarded
-                let _ = self.collect_chained(next, &no_draws, &next_entry);
+                let _ = self.collect_chained(next, &draws, &next_entry);
                 let seats: Vec<RequestSlotId> = steps
                     .iter()
                     .map(|step| step.slot)
@@ -6603,7 +6566,7 @@ impl AdapterModelStepExecutor {
             .map(|index| live_picks.get(*index).copied())
             .collect();
         let Some(picks) = picks.filter(|picks| picks.len() == steps.len()) else {
-            let _ = self.collect_chained(next, &no_draws, &next_entry);
+            let _ = self.collect_chained(next, &draws, &next_entry);
             self.poison_entries(
                 steps.iter().map(|step| step.slot),
                 "a chained round the backend refused part-way",
@@ -6614,7 +6577,7 @@ impl AdapterModelStepExecutor {
             ));
         };
         // the live round's seats this round does not offer: adopted where they cannot rewind, cut back otherwise
-        let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<RowPick>) = live
+        let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<ChainPick>) = live
             .entries
             .iter()
             .enumerate()
@@ -6622,14 +6585,7 @@ impl AdapterModelStepExecutor {
             .map(|(index, entry)| {
                 (
                     *entry,
-                    live_picks.get(index).map_or(
-                        RowPick {
-                            token: GreedyPickRepr::NONE_TOKEN,
-                            candidates: 0,
-                            value: f32::NAN,
-                        },
-                        adopted_pick,
-                    ),
+                    live_picks.get(index).copied().unwrap_or(ChainPick::NONE),
                 )
             })
             .unzip();
@@ -6656,7 +6612,7 @@ impl AdapterModelStepExecutor {
             // Its steps ran on the device behind picks that are no token (a pick with no candidate chained its word there,
             // the review of `9edf74d9b`), and no live round records them, so every seat of the round is poisoned here, as a
             // seat behind a live entry that is no token is when the round settles, until its release
-            let _ = self.collect_chained(next, &no_draws, &next_entry);
+            let _ = self.collect_chained(next, &draws, &next_entry);
             self.poison_entries(
                 steps.iter().map(|step| step.slot),
                 "a chained step behind a pick that is no token",
@@ -6669,7 +6625,7 @@ impl AdapterModelStepExecutor {
                     Some(next)
                 }
                 Err(refused) => {
-                    let _ = self.collect_chained(next, &no_draws, &next_entry);
+                    let _ = self.collect_chained(next, &draws, &next_entry);
                     self.poison_entries(
                         steps.iter().map(|step| step.slot),
                         "a chained round the backend refused part-way",
@@ -6688,11 +6644,12 @@ impl AdapterModelStepExecutor {
                 entries: steps
                     .iter()
                     .zip(&picks)
-                    .map(|(step, pick)| ChainEntry {
+                    .zip(&draws)
+                    .map(|((step, pick), draws)| ChainEntry {
                         slot: step.slot,
                         position: step.position + 1,
                         token: pick.token(),
-                        sampled: false,
+                        sampled: *draws,
                     })
                     .collect(),
             });
@@ -6705,7 +6662,7 @@ impl AdapterModelStepExecutor {
         Ok(picks)
     }
 
-    /// **One greedy round through the chain** (ABI 44): the seats the live round already runs for
+    /// **One round through the chain** (ABI 44): the seats the live round already runs for
     /// (same seat, token and position) are taken from it, the seats whose step a settled round
     /// adopted (a seat that cannot rewind, [`Self::settle_chain`]) are answered by the adopted pick,
     /// the others (a seat that has just left its prompt) start their own ticket, and the round
@@ -6734,7 +6691,7 @@ impl AdapterModelStepExecutor {
             /// The live round's entry of this index.
             Live(usize),
             /// The pick a settled round adopted for exactly this step.
-            Adopted(RowPick),
+            Adopted(ChainPick),
             /// A ticket of its own, given the step's token.
             Fresh,
         }
@@ -6825,25 +6782,25 @@ impl AdapterModelStepExecutor {
             && taken
                 .iter()
                 .any(|source| matches!(source, Source::Adopted(_)))
-            && !draws.iter().any(|draws| *draws)
         {
             let ahead = |source: &Source| u64::from(matches!(source, Source::Adopted(_)));
             let calls: Vec<ChainedStepRepr> = steps
                 .iter()
                 .zip(&taken)
                 .map(|(step, source)| match source {
-                    Source::Adopted(pick) => chained_step(step, CHAINED_TOKEN_GIVEN, pick.token, 1),
+                    Source::Adopted(pick) => {
+                        chained_step(step, CHAINED_TOKEN_GIVEN, pick.token(), 1)
+                    }
                     Source::Live(_) | Source::Fresh => {
                         chained_step(step, CHAINED_TOKEN_GIVEN, step.token, 0)
                     }
                 })
                 .collect();
-            let no_draws = vec![false; steps.len()];
-            let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &no_draws)? else {
+            let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &draws)? else {
                 // declined with no effect: the adopted picks are still held and the ordinary road reads them
                 return Ok(None);
             };
-            let collected = self.collect_chained(ticket, &no_draws, &|index: usize| {
+            let collected = self.collect_chained(ticket, &draws, &|index: usize| {
                 steps
                     .get(index)
                     .zip(taken.get(index))
@@ -6876,15 +6833,17 @@ impl AdapterModelStepExecutor {
             };
             let mut picks: Vec<ChainPick> = Vec::with_capacity(steps.len());
             let (mut entries, mut ahead_picks) = (Vec::new(), Vec::new());
-            for ((step, source), pick) in steps.iter().zip(&taken).zip(collected) {
+            for (((step, source), draws), pick) in
+                steps.iter().zip(&taken).zip(&draws).zip(collected)
+            {
                 if let Source::Adopted(adopted) = source {
                     self.prepared.consume_adopted(step);
-                    picks.push(ChainPick::Greedy(*adopted));
+                    picks.push(*adopted);
                     entries.push(ChainEntry {
                         slot: step.slot,
                         position: step.position + 1,
-                        token: adopted.token,
-                        sampled: false,
+                        token: adopted.token(),
+                        sampled: *draws,
                     });
                     ahead_picks.push(pick);
                 } else {
@@ -6922,7 +6881,7 @@ impl AdapterModelStepExecutor {
             .iter()
             .zip(&taken)
             .map(|(step, source)| match source {
-                Source::Adopted(pick) => chained_step(step, CHAINED_TOKEN_GIVEN, pick.token, 1),
+                Source::Adopted(pick) => chained_step(step, CHAINED_TOKEN_GIVEN, pick.token(), 1),
                 Source::Live(_) | Source::Fresh => {
                     chained_step(step, CHAINED_TOKEN_PREVIOUS_PICK, 0, 1)
                 }
@@ -7046,7 +7005,7 @@ impl AdapterModelStepExecutor {
         for source in &taken {
             let pick = match source {
                 Source::Live(index) => live_picks.get(*index).copied(),
-                Source::Adopted(pick) => Some(ChainPick::Greedy(*pick)),
+                Source::Adopted(pick) => Some(*pick),
                 Source::Fresh => next_fresh.next().copied(),
             };
             let Some(pick) = pick else {
@@ -7070,7 +7029,7 @@ impl AdapterModelStepExecutor {
         // Seats the live round ran that this round does not offer: collected above, cut back now
         // (no live ticket of theirs stands), or adopted where they cannot rewind.
         if let Some(live) = &live {
-            let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<RowPick>) = live
+            let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<ChainPick>) = live
                 .entries
                 .iter()
                 .enumerate()
@@ -7078,14 +7037,7 @@ impl AdapterModelStepExecutor {
                 .map(|(index, entry)| {
                     (
                         *entry,
-                        live_picks.get(index).map_or(
-                            RowPick {
-                                token: GreedyPickRepr::NONE_TOKEN,
-                                candidates: 0,
-                                value: f32::NAN,
-                            },
-                            adopted_pick,
-                        ),
+                        live_picks.get(index).copied().unwrap_or(ChainPick::NONE),
                     )
                 })
                 .unzip();
@@ -7292,7 +7244,7 @@ impl AdapterModelStepExecutor {
                     if let Some(pick) = next_sampled.next()
                         && present(index)
                     {
-                        self.prepared.hold_sampled(
+                        self.prepared.hold_pick(
                             *step,
                             SampledRowPick {
                                 token: pick.token,
@@ -7612,15 +7564,14 @@ impl AdapterModelStepExecutor {
     }
 
     /// Hands the executor side rows to stage (ABI 78), which an executor built without an admitted model cannot read
-    /// from a file: the rules the bind applies to such a model follow (no sampled chain; a verify only where the plan
-    /// answered verify lanes, [`side_reading_model_verifies`]).
+    /// from a file: the rule the bind applies to such a model follows (a verify only where the plan answered verify lanes,
+    /// [`side_reading_model_verifies`]).
     #[cfg(test)]
     pub(crate) fn set_side_rows_for_test(
         &mut self,
         side: tenta_pool_runtime::side_rows::NgramSideRows,
     ) {
         *self.side_rows.get_mut() = Some(Ok(side));
-        self.chained_sampled_offered = Some(false);
         self.verify_offered = side_reading_model_verifies(self.verify_offered, self.verify_lanes);
     }
 
@@ -9973,13 +9924,16 @@ impl AdapterModelStepExecutor {
     /// committed by the step that takes it. The pick reaches the core through
     /// [`ModelStepExecutor::decode_greedy`], which commits the step: nothing about it is counted
     /// or settled before.
-    fn deliver_pick(&mut self, slot: RequestSlotId, pick: RowPick) -> Vec<f32> {
+    fn deliver_pick(&mut self, slot: RequestSlotId, pick: ChainPick) -> Vec<f32> {
         self.last_slot = Some(slot);
         if let Some(index) = self.commit_owed.iter().position(|owed| *owed == slot) {
             self.commit_owed.swap_remove(index);
             self.defer_commit(slot, 1);
         }
-        self.delivered_pick = Some(pick);
+        match pick {
+            ChainPick::Greedy(pick) => self.delivered_pick = Some(pick),
+            ChainPick::Sampled(pick) => self.delivered_sampled = Some(pick),
+        }
         Vec::new()
     }
 
@@ -10021,16 +9975,6 @@ impl AdapterModelStepExecutor {
         let rechain = self.prepared.adopted_alone(&step) && ride == ChainRide::Ahead;
         if !rechain && let Some(pick) = self.prepared.take_pick(slot, token, position) {
             return Ok(self.deliver_pick(slot, pick));
-        }
-        // **A sampled pick a batched step drew for exactly this step** (ABI 45 group 42)
-        if let Some(pick) = self.prepared.take_sampled(slot, token, position) {
-            self.last_slot = Some(slot);
-            if let Some(index) = self.commit_owed.iter().position(|owed| *owed == slot) {
-                self.commit_owed.swap_remove(index);
-                self.defer_commit(slot, 1);
-            }
-            self.delivered_sampled = Some(pick);
-            return Ok(Vec::new());
         }
         self.settle_dropped_ahead();
         if let Some(row) = self.prepared.take(slot, token, position) {
@@ -11209,7 +11153,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 };
                 match mine.into_iter().next() {
                     Some(DecodedRow::Pick(pick)) => self.prepared.hold_pick(step, pick),
-                    Some(DecodedRow::Sampled(pick)) => self.prepared.hold_sampled(step, pick),
+                    Some(DecodedRow::Sampled(pick)) => self.prepared.hold_pick(step, pick),
                     Some(DecodedRow::Row(row)) => self.prepared.hold(step, row),
                     None => self.prepared.hold(step, Vec::new()),
                 }
@@ -13321,10 +13265,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             && let Some(picks) = self.chain_round(steps, ride)?
         {
             for (step, pick) in steps.iter().zip(picks) {
-                match pick {
-                    ChainPick::Greedy(pick) => self.prepared.hold_pick(*step, pick),
-                    ChainPick::Sampled(pick) => self.prepared.hold_sampled(*step, pick),
-                }
+                self.prepared.hold_pick(*step, pick);
             }
             self.land_before_a_prompt();
             return Ok(steps.len());

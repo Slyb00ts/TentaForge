@@ -1,6 +1,6 @@
 // =============================================================================
 // File: chained_side_rows.rs
-// Description: ABI 44 group 41 (chained greedy steps) beside ABI 78 group 50 (step side rows): a model whose steps
+// Description: ABI 44 group 41 (chained steps, greedy or drawn) beside ABI 78 group 50 (step side rows): a model whose steps
 //              read side rows chains each round given the picks the host has just collected, its side rows staged
 //              before every call; a prompt chunk run (ABI 72) reads the side rows of the chunks after it ahead while it
 //              runs. Fixture only, no card.
@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::execute::DecodedRow;
-use tenta_device::plugin::repr::{GreedyPickRepr, SideRowKey};
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SideRowKey};
 use tenta_pool_runtime::side_rows::NgramSideRows;
 use tenta_request_runtime::sample::RowPick;
 
@@ -206,6 +206,102 @@ fn a_side_reading_model_chains_given_its_picks_and_answers_the_unchained_picks()
         runs[0], runs[2],
         "the picks chained behind are the unchained picks"
     );
+}
+
+/// **A client that draws rides a side-reading model's chain as a greedy one does** (ABI 70 beside ABI 78 and 79): two
+/// seats, one drawing and one greedy, over thirty rounds of the pair, the drawing seat alone and the greedy one alone.
+/// Every pick is the unchained road's, the round after is in flight behind every chained round, and the model is never
+/// read as one that draws nothing in the chain.
+///
+/// **Mutation caught.** A drawing seat's live entry refused (`!entry.sampled`): the round settles and no round is in
+/// flight; the round after enqueued with no draw, given its tokens or reading them on the device: its picks are greedy
+/// ones.
+#[test]
+fn a_side_reading_round_that_draws_chains_and_answers_the_unchained_picks() {
+    use crate::execute::SampledSeat;
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    let drawing_with = |seed: u64| SampledSeat {
+        draw: tenta_request_runtime::sample::DeviceDraw {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            soft_cap: 0.0,
+            seed,
+        },
+        offset: 0,
+    };
+    // a seed whose twenty draws meet no row of the fixture with a `NaN` in it: such a row draws no token and ends the seat
+    let drawing = (0..100_000)
+        .map(drawing_with)
+        .find(|drawing| {
+            let mut token = 3;
+            (0..20).all(|position| {
+                let row = expected_row(VOCAB, slots[0].get(), token, position);
+                token = SampledPickRepr::of_row(&row, &drawing.params(position)).token;
+                token != SampledPickRepr::NONE_TOKEN
+            })
+        })
+        .expect("a seed of twenty tokens");
+    let mut runs = Vec::new();
+    for (chained, behind) in [(false, false), (true, false), (true, true)] {
+        let (fixture, mut executor) = side_reading(2, chained, behind);
+        for slot in slots {
+            executor.open_request(slot, false);
+        }
+        executor.select_sampled_picks(slots[0], Some(drawing));
+        executor.select_row_argmax(slots[1], true);
+        let mut state = [(3_u32, 0_u64), (4_u32, 0_u64)];
+        let mut run = Vec::new();
+        let mut rode = 0;
+        for round in 0..30_usize {
+            // rounds of both, then of the drawing seat alone, then of the greedy one alone
+            let named: &[usize] = match round / 10 {
+                0 => &[0, 1],
+                1 => &[0],
+                _ => &[1],
+            };
+            let steps: Vec<BatchedStep> = named
+                .iter()
+                .map(|seat| BatchedStep {
+                    slot: slots[*seat],
+                    token: state[*seat].0,
+                    position: state[*seat].1,
+                })
+                .collect();
+            if steps.len() > 1 {
+                executor.decode_batched(&steps).expect("the batch");
+            }
+            for (seat, step) in named.iter().zip(&steps) {
+                let token = if *seat == 0 {
+                    match executor
+                        .decode_sampled(step.slot, step.token, step.position)
+                        .expect("a drawn step")
+                    {
+                        DecodedRow::Sampled(pick) => {
+                            run.push((pick.token, pick.candidates, pick.draws));
+                            pick.token
+                        }
+                        other => panic!("a drawing seat was answered {other:?}"),
+                    }
+                } else {
+                    let pick = greedy(&mut executor, step.slot, step.token, step.position);
+                    run.push((pick.token, pick.candidates, pick.value.to_bits()));
+                    pick.token
+                };
+                state[*seat] = (token, step.position + 1);
+            }
+            rode += usize::from(executor.chain_in_flight().is_some());
+        }
+        assert_eq!(rode, if chained { 30 } else { 0 }, "rounds with one behind");
+        if chained {
+            assert_eq!(executor.chained_sampled_discovery(), Some(true));
+        }
+        runs.push(run);
+        drop(executor);
+        drop(fixture);
+    }
+    assert_eq!(runs[0], runs[1], "the chained picks, given their tokens");
+    assert_eq!(runs[0], runs[2], "the picks chained behind");
 }
 
 /// **A side-reading round of a pick with no candidate stages the keys of the seats whose picks choose a token, and a

@@ -29,24 +29,22 @@
 //! [`OrderedSampling::for_request`] reads the request's own `temperature` and `top_p` and installs
 //! one of two programs:
 //!
-//! - **The greedy program**, when both are the identity. No narrowing stage is installed, nothing
-//!   is drawn, and the terminal selection is the largest logit of the untouched row with ties going
-//!   to the lower token identifier. This is what `tenta run` asks for — its configuration writes
-//!   `temperature-milli = 1000` and `top-p-milli = 1000` and overrides neither — and it is the
-//!   program the three frozen answers of `ADR-0002` were taken through. It must stay identical to
-//!   the bit, so it is written as the same single in-place scan it has always been.
-//! - **The sampled program**, for every other pair. It is a real
+//! - **The greedy program**, at temperature zero or under a `top_k` of one, and nowhere else. No
+//!   narrowing stage is installed, nothing is drawn, and the terminal selection is the largest logit
+//!   of the untouched row with ties going to the lower token identifier. This is what `tenta run`
+//!   asks for of a model whose file declares no sampling: it sends temperature zero. It is the
+//!   program the three frozen answers of `ADR-0002` were taken through, so it is written as the same
+//!   single in-place scan it has always been.
+//! - **The sampled program**, for every other request. It is a real
 //!   [`tenta_processors::SamplingPipeline`]: a temperature stage where the temperature is not one,
 //!   a nucleus stage where the mass is not one, and a *seeded* selection that draws from the
 //!   surviving distribution using the request's own seed. A request that asks for a temperature
 //!   now gets one applied instead of a refusal.
 //!
-//! **What this build spells "greedy", said plainly.** Temperature one with nucleus one is, in the
-//! common convention, sampling from the full distribution rather than taking the argmax. This build
-//! answers it greedily, because that pair is what the frozen-token control runs under and moving it
-//! would move a model's answer. The consequence is named rather than hidden: there is today no way
-//! to ask this engine for a full-distribution draw at temperature exactly one. Asking for `0.999`
-//! gets a draw; asking for `1.0` gets the argmax.
+//! **Temperature one with nucleus one is a draw from the model's whole distribution**, as OpenAI and
+//! vLLM read it. Until 2026-12-25 this build answered that pair greedily, so a request that asked for
+//! `1.0` got the argmax and one that asked for `0.999` a draw. What a request gets that names no
+//! temperature, of a model whose file declares none, is one value: [`UNNAMED_TEMPERATURE_MILLI`].
 //!
 //! ## Why the greedy program does not go through the pipeline
 //!
@@ -107,6 +105,35 @@ use tenta_structured_output::{
 /// round trip through `milli_to_unit` is compared against the number that was written rather than
 /// against a float literal that a rounding difference could miss.
 const IDENTITY_MILLI: i64 = 1_000;
+
+/// **The temperature of a request that names no sampling at all, of a model whose file declares none**, in thousandths:
+/// the one place this default is written. Zero, the greedy pick.
+pub const UNNAMED_TEMPERATURE_MILLI: u64 = 0;
+
+/// **The temperature where neither the request nor the model's file names one** ([`UNNAMED_TEMPERATURE_MILLI`]). A
+/// nucleus or a bound that somebody named asks for a draw, so beside one the temperature is one: the draw is of the
+/// model's own distribution, narrowed.
+#[must_use]
+pub const fn unnamed_temperature_milli(top_p_milli: u64, top_k: u64) -> u64 {
+    if top_p_milli == IDENTITY_MILLI.unsigned_abs() && top_k == 0 {
+        UNNAMED_TEMPERATURE_MILLI
+    } else {
+        IDENTITY_MILLI.unsigned_abs()
+    }
+}
+
+/// What a request that names no sampling gets of a model whose file declares none, in the words of the start line.
+#[must_use]
+pub fn unnamed_sampling() -> String {
+    if UNNAMED_TEMPERATURE_MILLI == 0 {
+        "a request that names no temperature, top_p or top_k is answered greedily, as at temperature 0".to_owned()
+    } else {
+        format!(
+            "a request that names no temperature is drawn at temperature {}",
+            UNNAMED_TEMPERATURE_MILLI as f64 / 1000.0
+        )
+    }
+}
 
 /// The admitted model's vocabulary, shared rather than copied.
 ///
@@ -343,7 +370,7 @@ impl OrderedSampling {
     /// rather than restated: a temperature that is not a finite non-negative number and a nucleus
     /// mass outside `(0, 1]` are refused there, and this function has no clamp and no fallback. An
     /// unknown configuration is an error and never a quiet descent to greedy — the greedy program
-    /// is reached by asking for it, which is what the identity pair is.
+    /// is reached by asking for it, with a temperature of zero or a bound of one.
     pub fn for_request(
         parameters: &GenerationParameters,
         vocabulary: Option<&SharedVocabulary>,
@@ -447,8 +474,8 @@ impl OrderedSampling {
         })
     }
 
-    /// **Whether these parameters install the greedy program**: temperature zero, or the
-    /// identity pair, the rule [`Self::for_request`] decides by. Read by speculation (TF-P02-021), which drafts only where
+    /// **Whether these parameters install the greedy program**: temperature zero or a top-k bound of one, nothing else
+    /// (temperature one with nucleus one draws), the rule [`Self::for_request`] decides by. Read by speculation (TF-P02-021), which drafts only where
     /// the committed token is the row's own argmax, so it cannot disagree with the program choice.
     #[must_use]
     pub fn is_greedy(parameters: &GenerationParameters) -> bool {
@@ -458,11 +485,7 @@ impl OrderedSampling {
         // asked for `temperature: 0` answered at plain-decode speed until this arm).
         // **A top-k bound of one is the argmax too**: the one token it keeps is the row's largest,
         // the lower index among equals, under every program.
-        to_milli(parameters.temperature) == 0
-            || parameters.top_k == 1
-            || (to_milli(parameters.temperature) == IDENTITY_MILLI
-                && to_milli(parameters.top_p) == IDENTITY_MILLI
-                && parameters.top_k == 0)
+        to_milli(parameters.temperature) == 0 || parameters.top_k == 1
     }
 
     /// **The token step 19 will select from `logits` at generation position `position`**, asked

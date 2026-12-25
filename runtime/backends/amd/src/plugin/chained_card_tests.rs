@@ -1,6 +1,6 @@
 // =============================================================================
 // File: chained_card_tests.rs
-// Description: ABI 44 group 41 (chained greedy rounds) on one card: over a schedule where seats join, leave and are reused, every pick of a chained round equals the unchained step_greedy pick of a twin seat holding the same tokens, alone and in batches; a row behind a pick that was no token answers the no-token record and leaves the other rows bit-equal; a collect while the next round runs answers the same picks; every BUSY case has no effect.
+// Description: ABI 44 group 41 (chained greedy rounds) and ABI 70 (chained sampled picks) on one card and on a group: over a schedule where seats join, leave and are reused, every pick of a chained round equals the unchained step_greedy or step_sampled pick of a twin seat holding the same tokens, alone and in batches; a row behind a pick that was no token answers the no-token record and leaves the other rows bit-equal; a collect while the next round runs answers the same picks; every BUSY case has no effect.
 // Example: cargo test --release -p tenta-backend-amd --lib plugin::chained_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -17,7 +17,8 @@ use std::time::Duration;
 use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
     BatchedStepRepr, CHAINED_TOKEN_GIVEN, CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr,
-    GreedyPickRepr, VerifyRunInput,
+    GreedyPickRepr, SAMPLED_KIND_GREEDY, SAMPLED_KIND_SAMPLED, SampledPickRepr, SamplingParamsRepr,
+    VerifyRunInput,
 };
 use tenta_device::plugin::status::Status;
 
@@ -196,7 +197,8 @@ fn chained_matches_unchained(
 
 /// [`chained_matches_unchained`] where a round the engine answers an ordinary `BUSY` behind the round on the card (a
 /// seat with a ring drains its chain once a block, Gemma 4's) is taken as the host takes it, when `drains`: the round on
-/// the card collected first (its picks held as every other), then the round enqueued again with every token given.
+/// the card collected first (its picks held as every other), then the round enqueued again with every token given; and a
+/// round refused with none on the card (a rank whose lanes take a new block) is an ordinary step.
 fn chained_matches_unchained_draining(
     host: &mut Host,
     text: &Resident,
@@ -225,7 +227,7 @@ fn chained_matches_unchained_draining(
     // the chained road: enqueue, then collect the round before, nothing else between
     let mut live: Option<(u64, usize)> = None;
     let mut compared = 0_usize;
-    let mut drained = 0_usize;
+    let (mut drained, mut plain) = (0_usize, 0_usize);
     for (round, pairs) in plan.iter().enumerate() {
         let steps_of = |behind: Option<&Vec<u32>>, ch_next: &[u32]| -> Vec<ChainedStepRepr> {
             pairs
@@ -246,21 +248,38 @@ fn chained_matches_unchained_draining(
         let ticket = 1_000 + round as u64;
         if drains {
             let seat = host.seat(text, 0);
-            if host
-                .adapter
-                .enqueue_step_greedy(text.executable, &seat, &steps, ticket)
-                .is_err()
-            {
-                let (before, index) = live.take().expect("a round refused with none on the card");
-                let carried = &plan[index];
-                let picks = collect(host, text, before, carried.len());
-                for ((pair, pick), want) in carried.iter().zip(&picks).zip(&expected[index]) {
-                    assert_eq!(pick, want, "round {index} pair {pair}: the chained pick");
-                    ch_next[*pair as usize] = pick.token;
-                    compared += 1;
+            let refused = |host: &mut Host, steps: &[ChainedStepRepr]| {
+                host.adapter
+                    .enqueue_step_greedy(text.executable, &seat, steps, ticket)
+                    .is_err()
+            };
+            if refused(host, &steps) {
+                if let Some((before, index)) = live.take() {
+                    let carried = &plan[index];
+                    let picks = collect(host, text, before, carried.len());
+                    for ((pair, pick), want) in carried.iter().zip(&picks).zip(&expected[index]) {
+                        assert_eq!(pick, want, "round {index} pair {pair}: the chained pick");
+                        ch_next[*pair as usize] = pick.token;
+                        compared += 1;
+                    }
+                    drained += 1;
                 }
-                drained += 1;
-                enqueue(host, text, &steps_of(None, &ch_next), ticket);
+                if refused(host, &steps_of(None, &ch_next)) {
+                    let steps: Vec<BatchedStepRepr> = pairs
+                        .iter()
+                        .map(|&pair| {
+                            step(pair + side, ch_next[pair as usize], ch_at[pair as usize])
+                        })
+                        .collect();
+                    let picks = unchained(host, text, &steps);
+                    assert_eq!(picks, expected[round], "round {round}, an ordinary step");
+                    for (pair, pick) in pairs.iter().zip(&picks) {
+                        ch_next[*pair as usize] = pick.token;
+                        ch_at[*pair as usize] += 1;
+                    }
+                    plain += 1;
+                    continue;
+                }
             }
         } else {
             enqueue(host, text, &steps, ticket);
@@ -309,9 +328,295 @@ fn chained_matches_unchained_draining(
         "the step after the chained rounds"
     );
     println!(
-        "chained-picks rounds={} picks_compared={compared} side={side} drained={drained}",
+        "chained-picks rounds={} picks_compared={compared} side={side} drained={drained} plain={plain}",
         plan.len()
     );
+    assert!(
+        plain * 4 <= plan.len(),
+        "{plain} rounds of {} were chained nowhere",
+        plan.len()
+    );
+}
+
+/// The kind and the parameters of `pair`'s step at `position` in a round of drawing and greedy seats: every pair but each
+/// third draws, under its own temperature, nucleus and seed.
+fn drawn(pair: u32, position: u64, soft_cap: f32) -> (u8, SamplingParamsRepr) {
+    if pair % 3 == 2 {
+        return (SAMPLED_KIND_GREEDY, SamplingParamsRepr::default());
+    }
+    let params = SamplingParamsRepr {
+        temperature: 0.7 + pair as f32 * 0.1,
+        top_p: if pair.is_multiple_of(2) { 0.95 } else { 1.0 },
+        top_k: if pair == 4 { 40 } else { 0 },
+        soft_cap,
+        seed: 0x5eed + u64::from(pair),
+        position,
+    };
+    (SAMPLED_KIND_SAMPLED, params)
+}
+
+/// A round's records of either kind, back in the order of its steps: each step's token and its record's other words.
+fn in_step_order(
+    kinds: &[u8],
+    greedy: &[GreedyPickRepr],
+    sampled: &[SampledPickRepr],
+) -> Vec<(u32, u32, u32, u8)> {
+    let (mut greedy, mut sampled) = (greedy.iter(), sampled.iter());
+    kinds
+        .iter()
+        .map(|kind| {
+            if *kind == SAMPLED_KIND_SAMPLED {
+                let pick = sampled.next().expect("a sampled record a sampled step");
+                (pick.token, pick.candidates, pick.draws, *kind)
+            } else {
+                let pick = greedy.next().expect("a greedy record a greedy step");
+                (pick.token, pick.candidates, pick.value, *kind)
+            }
+        })
+        .collect()
+}
+
+/// **A chained round of drawing and greedy seats answers `step_sampled`'s records** (ABI 70), over `plan`: the
+/// unchained road first, then the chained one a round behind on the card, a drawing seat's token read on the card by the
+/// round after. A round the engine answers an ordinary `BUSY` is taken as the host takes it: the one before collected,
+/// then the round given its tokens (`drained`), or, refused with none on the card, an ordinary step (`plain`); at least
+/// half of the rounds must ride behind another.
+fn drawn_matches_unchained(
+    host: &mut Host,
+    text: &Resident,
+    side: u32,
+    plan: &[Vec<u32>],
+    (mut next, mut at): (Vec<u32>, Vec<u64>),
+    soft_cap: f32,
+) {
+    let (mut ch_next, mut ch_at) = (next.clone(), at.clone());
+    let split = |pairs: &[u32], at: &[u64]| -> (Vec<u8>, Vec<SamplingParamsRepr>) {
+        pairs
+            .iter()
+            .map(|&pair| drawn(pair, at[pair as usize], soft_cap))
+            .unzip()
+    };
+    let count = |kinds: &[u8], kind: u8| kinds.iter().filter(|held| **held == kind).count();
+    // the ordinary step of `pairs`, `shift` seats on: its records in the steps' order
+    let ordinary = |host: &mut Host, pairs: &[u32], shift: u32, held: &[u32], at: &[u64]| {
+        let steps: Vec<BatchedStepRepr> = pairs
+            .iter()
+            .map(|&pair| step(pair + shift, held[pair as usize], at[pair as usize]))
+            .collect();
+        let (kinds, params) = split(pairs, at);
+        let mut greedy = vec![GreedyPickRepr::default(); count(&kinds, SAMPLED_KIND_GREEDY)];
+        let mut sampled = vec![SampledPickRepr::default(); count(&kinds, SAMPLED_KIND_SAMPLED)];
+        let mut marks = vec![0_u8; steps.len()];
+        let seat = host.seat(text, 0);
+        let mut rows: Vec<&mut [f32]> = Vec::new();
+        let answered = host
+            .adapter
+            .step_sampled(
+                text.executable,
+                &seat,
+                &steps,
+                &kinds,
+                &params,
+                &mut rows,
+                &mut greedy,
+                &mut sampled,
+                &mut marks,
+            )
+            .expect("step_sampled");
+        assert_eq!(answered, steps.len() as u64);
+        in_step_order(&kinds, &greedy, &sampled)
+    };
+    let mut expected = Vec::with_capacity(plan.len());
+    for pairs in plan {
+        let picks = ordinary(host, pairs, 0, &next, &at);
+        for (pair, pick) in pairs.iter().zip(&picks) {
+            next[*pair as usize] = pick.0;
+            at[*pair as usize] += 1;
+        }
+        expected.push(picks);
+    }
+    let enqueue =
+        |host: &mut Host, steps: &[ChainedStepRepr], pairs: &[u32], at: &[u64], ticket| {
+            let (kinds, params) = split(pairs, at);
+            let seat = host.seat(text, 0);
+            host.adapter
+                .enqueue_step_picks(text.executable, &seat, steps, &kinds, &params, ticket)
+        };
+    let collect = |host: &mut Host, ticket: u64, round: usize, held: &mut [u32]| {
+        let pairs = &plan[round];
+        let (kinds, _) = split(pairs, &vec![0; side as usize]);
+        let mut greedy = vec![GreedyPickRepr::default(); count(&kinds, SAMPLED_KIND_GREEDY)];
+        let mut sampled = vec![SampledPickRepr::default(); count(&kinds, SAMPLED_KIND_SAMPLED)];
+        let written = host
+            .adapter
+            .collect_step_picks(text.executable, ticket, &mut greedy, &mut sampled)
+            .unwrap_or_else(|refusal| panic!("ticket {ticket} collected: {refusal:?}"));
+        assert_eq!(written, pairs.len() as u64);
+        let picks = in_step_order(&kinds, &greedy, &sampled);
+        assert_eq!(picks, expected[round], "round {round} of pairs {pairs:?}");
+        for (pair, pick) in pairs.iter().zip(&picks) {
+            held[*pair as usize] = pick.0;
+        }
+    };
+    let mut live: Option<(u64, usize)> = None;
+    let (mut behind, mut drained, mut plain) = (0_usize, 0_usize, 0_usize);
+    for (round, pairs) in plan.iter().enumerate() {
+        let steps_of = |carried: &[u32], held: &[u32]| -> Vec<ChainedStepRepr> {
+            pairs
+                .iter()
+                .map(|&pair| {
+                    let (token, position) = (held[pair as usize], ch_at[pair as usize]);
+                    chained(pair + side, token, position, carried.contains(&pair))
+                })
+                .collect()
+        };
+        let ticket = 5_000 + round as u64;
+        let carried = live.map_or(&[][..], |(_, before)| plan[before].as_slice());
+        let steps = steps_of(carried, &ch_next);
+        if enqueue(host, &steps, pairs, &ch_at, ticket).is_err() {
+            if let Some((before, index)) = live.take() {
+                collect(host, before, index, &mut ch_next);
+                drained += 1;
+            }
+            let steps = steps_of(&[], &ch_next);
+            if let Err(refusal) = enqueue(host, &steps, pairs, &ch_at, ticket) {
+                let reason = host.adapter.refusal_reason(host.device);
+                let picks = ordinary(host, pairs, side, &ch_next, &ch_at);
+                assert_eq!(
+                    picks, expected[round],
+                    "round {round}, an ordinary step after {refusal:?}: {reason:?}"
+                );
+                for (pair, pick) in pairs.iter().zip(&picks) {
+                    ch_next[*pair as usize] = pick.0;
+                    ch_at[*pair as usize] += 1;
+                }
+                plain += 1;
+                continue;
+            }
+        }
+        for &pair in pairs {
+            ch_at[pair as usize] += 1;
+        }
+        if let Some((before, index)) = live.take() {
+            collect(host, before, index, &mut ch_next);
+            behind += 1;
+        }
+        live = Some((ticket, round));
+    }
+    if let Some((before, index)) = live.take() {
+        collect(host, before, index, &mut ch_next);
+    }
+    assert_eq!((&ch_at, &ch_next), (&at, &next), "both roads stand alike");
+    assert!(
+        behind * 2 >= plan.len(),
+        "{behind} rounds rode behind another"
+    );
+    // the state the chained rounds left: one more unchained step on both sides
+    let all = |shift: u32| -> Vec<BatchedStepRepr> {
+        (0..side)
+            .map(|pair| step(pair + shift, next[pair as usize], at[pair as usize]))
+            .collect()
+    };
+    assert_eq!(
+        unchained(host, text, &all(0)),
+        unchained(host, text, &all(side)),
+        "the step after the chained rounds"
+    );
+    println!(
+        "drawn-in-the-chain rounds={} behind={behind} drained={drained} plain={plain} side={side}",
+        plan.len()
+    );
+}
+
+/// [`drawn_matches_unchained`] on a file of the mixed engine: one card (`ranks` one) or the pair.
+fn drawn_run(qwen: &std::path::Path, ranks: usize, sizes: &[usize], rounds: usize) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let side = 8;
+    let context = (rounds as u64 + 128).next_multiple_of(256);
+    let room = rounds as u64 + 16;
+    let (mut host, text, vocabulary, prompts) = open_model(qwen, 2 * side, context, ranks);
+    let stood = twins(&mut host, &text, &prompts, side, room, vocabulary);
+    let plan = schedule(side, sizes, rounds);
+    drawn_matches_unchained(&mut host, &text, side, &plan, stood, 0.0);
+}
+
+/// **Drawn picks in the chain of the mixed engine**: Qwen3.5 0.8B and the 27B, 100 rounds over 8 pairs, two of three
+/// drawing, batches of 1, 2, 3 and 8.
+///
+/// **Mutation caught.** The chained pass planned with no draw (`sampled_streams` left empty): the records are greedy ones.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf and the 19 GB Qwen 3.8 Q4_K_M file"]
+fn chained_drawn_picks_are_the_unchained_picks_on_one_card() {
+    drawn_run(&qwen_small(), 1, &[1, 2, 3, 8], 100);
+    drawn_run(&qwen38(), 1, &[1, 2, 3, 8], 100);
+}
+
+/// **Drawn picks in the chain of the pair**: every rank draws from its own copy of the row and reads its own word.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs the 19 GB Qwen 3.8 Q4_K_M file"]
+fn chained_drawn_picks_are_the_unchained_picks_on_the_tensor_pair() {
+    drawn_run(&qwen38(), 2, &[1, 2, 3, 8], 100);
+}
+
+/// **Drawn picks in the chain of the dense Llama-family program** (Bielik 7B on card 1): the unchained road draws them on
+/// the host from the row, the chain on the card.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and needs bielik-7b-Q4_K_M.gguf"]
+fn chained_drawn_picks_are_the_unchained_picks_of_the_dense_program_on_card_1() {
+    let bielik = path(
+        "TENTA_DENSE",
+        tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"),
+    );
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let (side, rounds) = (8, 100);
+    let mut host = Host::open_card(crate::discovery::Device::Second);
+    let (text, vocabulary, prompts) = load_qwen_file(&mut host, &bielik, 2 * side, 256);
+    let stood = twins(
+        &mut host,
+        &text,
+        &prompts,
+        side,
+        rounds as u64 + 16,
+        vocabulary,
+    );
+    let plan = schedule(side, &[1, 2, 3, 8], rounds);
+    drawn_matches_unchained(&mut host, &text, side, &plan, stood, 0.0);
+}
+
+/// **Drawn picks in the chain of a Gemma 4 pair**, each rank capping the row and drawing on its own card (E2B).
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs gemma-4-E2B_q4_0-it.gguf"]
+fn chained_drawn_picks_are_the_unchained_picks_of_a_gemma4_e2b_pair() {
+    let file = std::path::PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let (side, rounds) = (8, 100);
+    let mut host = Host::open_pair();
+    // (the host hands a soft cap only to a device it has heard declare it)
+    let _ = host
+        .adapter
+        .capabilities(host.device)
+        .expect("its capabilities");
+    let (text, vocabulary, prompts) = super::exchange_bf16_card_tests::try_load_gemma4_spanning(
+        &mut host,
+        &file,
+        2 * side,
+        512,
+        true,
+    )
+    .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let stood = twins(
+        &mut host,
+        &text,
+        &prompts,
+        side,
+        rounds as u64 + 16,
+        vocabulary,
+    );
+    let plan = schedule(side, &[1, 2, 3, 8], rounds);
+    drawn_matches_unchained(&mut host, &text, side, &plan, stood, 30.0);
 }
 
 /// `qwen` loaded over `seats` seats of `context` positions, on one card or as the in-process

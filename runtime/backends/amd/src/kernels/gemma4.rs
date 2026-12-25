@@ -6750,6 +6750,17 @@ impl Gemma4Engine {
             self.end_wave(staged)?;
             return Ok(Vec::new());
         }
+        // **a chained rank's exchanges are made even here**, behind the last layer (a sliced layer's merge cuts one more, so
+        // a pass may cut an odd count of them): one segment ends without an exchange's copies, at `3L`, the bank's last.
+        // Not behind the picks: the pass's last segment would hold no dispatch
+        if chain.is_some()
+            && self.slicing.is_some()
+            && let Some(mut frame) = self.frame.take()
+        {
+            let even = frame.even_cuts(self, 3 * self.layers.len());
+            self.frame = Some(frame);
+            even?;
+        }
         if !cut {
             let kept = s(&self.scratch.kept);
             for (to, (_, row)) in deciding.iter().enumerate() {
@@ -6932,11 +6943,6 @@ impl Gemma4Engine {
             // a chained pass is submitted by its caller, and its picks are read at its collect
             // ([`Self::complete_chained`]); a rank's last segment is marked in its lane, gated on the last exchange
             if let Some(mut frame) = self.frame.take() {
-                // (a sliced layer's merge cuts one exchange more: a pass of an odd count of them cuts an empty one at
-                // `3L`, the bank's last)
-                if self.slicing.is_some() {
-                    frame.even_cuts(self, 3 * self.layers.len())?;
-                }
                 frame.finish_chained(self, &[])?;
             }
             return Ok(Vec::new());

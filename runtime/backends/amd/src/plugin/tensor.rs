@@ -2609,8 +2609,10 @@ impl LoadedModel {
         tokens: &[u32],
         streams: &[BatchStream],
         sources: &[u32],
+        draws: &[Option<tenta_device::plugin::repr::SamplingParamsRepr>],
         behind: bool,
     ) -> AmdPluginResult<()> {
+        use crate::kernels::gemma4::RowDraw;
         use crate::kernels::schedule::ChainRefused;
         self.admit_unfenced()?;
         // a seat's clearing a rank's card has already run refuses no round: every rank settles it before any
@@ -2649,9 +2651,11 @@ impl LoadedModel {
                 )));
             }
         }
-        // (a Gemma 4 group's picks are greedy: `chains_sampled` is one card's)
-        let draws = vec![crate::kernels::gemma4::RowDraw::Greedy; tokens.len()];
-        let draws = draws.as_slice();
+        // every rank draws from its own copy of the row, the same bits and the same parameters
+        let gemma4_draws: Vec<RowDraw> = draws
+            .iter()
+            .map(|draw| draw.map_or(RowDraw::Greedy, RowDraw::Sampled))
+            .collect();
         if self.rehearses() {
             let rows: Vec<(usize, usize)> = streams
                 .iter()
@@ -2661,7 +2665,9 @@ impl LoadedModel {
                 std::iter::once(&mut self.engine).chain(self.stages.iter_mut()),
                 &rows,
                 &[],
-                |_, engine| match engine.decode_chained_submit(tokens, streams, sources, behind) {
+                |_, engine| match engine
+                    .decode_chained_submit(tokens, streams, sources, draws, behind)
+                {
                     Ok(()) => Ok(()),
                     Err(ChainRefused::Refused(error) | ChainRefused::Failed(error)) => Err(error),
                 },
@@ -2674,7 +2680,7 @@ impl LoadedModel {
         let word = |engine: &mut ResidentEngine| -> io::Result<()> {
             match engine {
                 ResidentEngine::Mixed(engine) => {
-                    match engine.decode_chained_submit(tokens, streams, sources, behind) {
+                    match engine.decode_chained_submit(tokens, streams, sources, draws, behind) {
                         Ok(()) => Ok(()),
                         Err(ChainRefused::Refused(error)) => Err(io::Error::new(
                             io::ErrorKind::ResourceBusy,
@@ -2684,7 +2690,7 @@ impl LoadedModel {
                     }
                 }
                 ResidentEngine::Dense(engine) if engine.runs_gemma4() => {
-                    match engine.gemma4_chained_submit(tokens, streams, sources, draws) {
+                    match engine.gemma4_chained_submit(tokens, streams, sources, &gemma4_draws) {
                         Ok(()) => Ok(()),
                         Err(ChainRefused::Refused(error)) => Err(io::Error::new(
                             io::ErrorKind::ResourceBusy,

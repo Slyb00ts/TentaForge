@@ -385,7 +385,7 @@ pub use reasoning::{
     REASONING_SPEC_NONE, ReasoningChannel, ReasoningSpan, ReasoningSplitter, SplitAnswer,
 };
 pub use request::{ServiceClass, ServingRequest, ServingTrace};
-pub use sampling::{OrderedSampling, RowPeak, SharedVocabulary, scan_row};
+pub use sampling::{OrderedSampling, RowPeak, SharedVocabulary, scan_row, unnamed_sampling};
 pub use server::{
     Accepted, Arrived, CHAT_COMPLETIONS_ROUTE, GraphRoutes, HttpServer, SERVE_ROUTE, STATS_ROUTE,
     TENSORS_ROUTE, answered_graph_routes, answered_routes,

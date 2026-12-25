@@ -1,7 +1,7 @@
 // =============================================================================
 // File: bielik_chain.rs
-// Description: The chained greedy step of the dense engine's Llama-family program (ABI 44 group 41): the layers, the final norm, the head and each row's pick in one pass, queued on the card behind the pass still running, its rows' tokens read on the card from that pass's picks (ChainIds), and collected while the next one runs.
-// Example: engine.bielik_chained_submit(&tokens, &streams, &sources)?; let answer = engine.bielik_complete_chained()?;
+// Description: The chained step of the dense engine's Llama-family program (ABI 44 group 41): the layers, the final norm, the head and each row's pick in one pass, queued on the card behind the pass still running, its rows' tokens read on the card from that pass's picks (ChainIds), and collected while the next one runs.
+// Example: engine.bielik_chained_submit(&tokens, &streams, &sources, &draws)?; let answer = engine.bielik_complete_chained()?;
 // =============================================================================
 
 use super::*;
@@ -9,6 +9,7 @@ use crate::kernels::schedule::{
     CHAIN_ROWS, CHAIN_SOURCE_NONE, ChainRefused, ChainedAnswer, chain_ids_dispatch,
 };
 use crate::kernels::selection::{PICK_RECORDS, SELECTION_PAGES};
+use tenta_device::plugin::repr::SamplingParamsRepr;
 
 /// Bytes of one chained lane's token area in `token_ids`: [`CHAIN_ROWS`] ids, then as many sources (the row of the
 /// pass before whose pick a row reads, or [`CHAIN_SOURCE_NONE`]).
@@ -43,7 +44,8 @@ pub(super) struct DenseChainedPass {
     submitted: crate::kernels::qwen::SubmittedPlan,
     plan: Vec<Dispatch>,
     lane: usize,
-    rows: usize,
+    /// One a row: the parameters its pick was drawn under (ABI 70), `None` a greedy pick.
+    draws: Vec<Option<SamplingParamsRepr>>,
     vocabulary: usize,
     failed: Option<(io::ErrorKind, String)>,
 }
@@ -58,14 +60,16 @@ impl NativePrefillEngine {
     }
 
     /// **A chained pass's scans** (ABI 44 group 41): each real row's `F32ArgmaxPick` into selection page `page`, its
-    /// word and record beside it. The word is `F32Argmax`'s, so a row answers the unchained step's token; the first scan
-    /// waits for the head's product, the last for the scans between, which run together.
+    /// word and record beside it, or its `F32SampledPick` where `draws` names the row's parameters (ABI 70). The word is
+    /// `F32Argmax`'s, or `SampledPickRepr::of_row`'s, so a row answers the unchained step's token; the first scan waits
+    /// for the head's product, the last for the scans between, which run together.
     pub(super) fn chained_scans(
         &mut self,
         page: usize,
         logits: u64,
         vocabulary: usize,
         real: usize,
+        draws: &[Option<SamplingParamsRepr>],
     ) -> io::Result<Vec<Dispatch>> {
         let selection = &mut self.program.bielik_mut()?.working.selection;
         selection.set_page(page)?;
@@ -77,16 +81,25 @@ impl NativePrefillEngine {
                         "a chained row past the selection page's records",
                     )
                 })?;
+                let word = selection.va() + (stream * 4) as u64;
+                let row = logits + (stream * vocabulary * 4) as u64;
+                let (program, arguments) = match draws.get(stream) {
+                    Some(Some(params)) => (
+                        Program::F32SampledPick,
+                        super::super::qwen::sampled_pick_arguments(
+                            word, row, vocabulary, record, params,
+                        ),
+                    ),
+                    _ => (
+                        Program::F32ArgmaxPick,
+                        super::super::qwen::argmax_pick_arguments(word, row, vocabulary, record),
+                    ),
+                };
                 Ok(Dispatch {
-                    program: Program::F32ArgmaxPick,
+                    program,
                     workgroups: 1,
                     barrier: stream == 0 || stream + 1 == real,
-                    arguments: super::super::qwen::argmax_pick_arguments(
-                        selection.va() + (stream * 4) as u64,
-                        logits + (stream * vocabulary * 4) as u64,
-                        vocabulary,
-                        record,
-                    ),
+                    arguments,
                 })
             })
             .collect();
@@ -151,7 +164,8 @@ impl NativePrefillEngine {
 
     /// **Queues a greedy decode step of the Llama-family program behind the chained passes on the card** (ABI 44 group
     /// 41): `tokens[i]` on `streams[i]`, whose `sources[i]` is the row of the pass before it whose pick the row reads
-    /// (`ChainIds` writes it into the row's id on the card) or [`CHAIN_SOURCE_NONE`] for the row's own token. The
+    /// (`ChainIds` writes it into the row's id on the card) or [`CHAIN_SOURCE_NONE`] for the row's own token, and whose
+    /// `draws[i]` are the parameters its token is drawn under on the card (ABI 70; `None` its greedy pick). The
     /// unchained step's admission, layers and head ([`Self::decode_batch`], then the head's pick), in one pass with
     /// `ChainIds` in front of it, on the runner's argument lane and the selection page after the newest pass's; the
     /// records are read by [`Self::bielik_complete_chained`].
@@ -164,21 +178,26 @@ impl NativePrefillEngine {
         tokens: &[u32],
         streams: &[BatchStream],
         sources: &[u32],
+        draws: &[Option<SamplingParamsRepr>],
     ) -> Result<(), ChainRefused> {
         let refused = |kind: io::ErrorKind, reason: &str| {
             ChainRefused::Refused(io::Error::new(kind, reason.to_owned()))
         };
-        if tokens.len() != streams.len() || sources.len() != streams.len() || tokens.is_empty() {
+        if tokens.len() != streams.len()
+            || sources.len() != streams.len()
+            || draws.len() != streams.len()
+            || tokens.is_empty()
+        {
             return Err(refused(
                 io::ErrorKind::InvalidInput,
-                "a chained step carries one token, one stream and one source a row",
+                "a chained step carries one token, one stream, one source and one draw a row",
             ));
         }
         if let Some(reason) = self.bielik_chain_refusal(streams) {
             return Err(refused(io::ErrorKind::ResourceBusy, reason));
         }
         let (previous, lane) = match self.program.bielik().map(|part| part.chained.back()) {
-            Ok(Some(pass)) => (pass.rows, (pass.lane + 1) % SELECTION_PAGES),
+            Ok(Some(pass)) => (pass.draws.len(), (pass.lane + 1) % SELECTION_PAGES),
             _ => (0, 0),
         };
         if sources
@@ -213,7 +232,7 @@ impl NativePrefillEngine {
             )
             .and_then(|mut planned| {
                 let head =
-                    self.output_head_plan(&resident.output_norm, resident.head, Some(lane))?;
+                    self.output_head_plan(&resident.output_norm, resident.head, Some(lane), draws)?;
                 planned.plan.extend(head);
                 Ok(planned)
             });
@@ -283,7 +302,7 @@ impl NativePrefillEngine {
                 submitted,
                 plan,
                 lane,
-                rows: tokens.len(),
+                draws: draws.to_vec(),
                 vocabulary,
                 failed: None,
             });
@@ -342,20 +361,17 @@ impl NativePrefillEngine {
             .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
         let part = self.program.bielik_mut()?;
         part.working.selection.set_page(pass.lane)?;
-        let read = (0..pass.rows)
-            .map(|stream| {
+        let read = pass
+            .draws
+            .iter()
+            .enumerate()
+            .map(|(stream, draw)| {
                 let token = part.working.selection.token(
                     stream,
                     ScannedRow::new(&part.logits, stream * vocabulary * 4, vocabulary),
                 )?;
-                let record = part.working.selection.pick(stream)?;
-                if record.admit(width).is_err() || record.token != token {
-                    return Err(SelectionUnconfirmed::error(format!(
-                        "chained stream {stream}'s pick record {record:?} does not admit or does not name the \
-                         selection {token}"
-                    )));
-                }
-                Ok(record)
+                let selection = &part.working.selection;
+                selection.chained_pick(stream, draw.is_some(), width, token as usize)
             })
             .collect::<io::Result<Vec<_>>>();
         part.working.selection.set_page(0)?;

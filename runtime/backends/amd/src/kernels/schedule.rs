@@ -8369,6 +8369,8 @@ struct ChainedPass {
     slot_cuts: usize,
     page: usize,
     picks: Vec<(usize, usize)>,
+    /// Row by row, the parameters its pick was drawn under on the card (ABI 70); `None` a greedy pick.
+    draws: Vec<Option<StreamDraw>>,
     folds: Vec<(usize, usize)>,
     failed: Option<(io::ErrorKind, String)>,
     /// **A pass that waits on the card for its side rows** (ABI 79): its rows' count while its turn to the host is
@@ -8428,11 +8430,11 @@ pub(crate) enum ChainRefused {
     Failed(io::Error),
 }
 
-/// **A collected chained greedy pass**: one record a row in the order its steps were given, and the
-/// time from its doorbell to its collect.
+/// **A collected chained pass**: one record a row, of its pick's kind, in the order its steps were given,
+/// and the time from its doorbell to its collect.
 #[derive(Debug)]
 pub(crate) struct ChainedAnswer {
-    pub records: Vec<tenta_device::plugin::repr::GreedyPickRepr>,
+    pub records: Vec<tenta_pool_runtime::ChainedPick>,
     pub elapsed: Duration,
 }
 
@@ -18054,7 +18056,8 @@ impl ScheduleEngine {
     /// whose pick the row reads (`ChainIds` writes it into the row's id on the card) or
     /// [`CHAIN_SOURCE_NONE`] for a row whose token is `tokens[i]`. The same admission, the same pass
     /// and the same programs as [`Self::decode_batch_answers`] with every row a pick — one row runs
-    /// the single step's pass, several the batched step's — with `ChainIds` in front of it. The
+    /// the single step's pass, several the batched step's — with `ChainIds` in front of it. A row with
+    /// `draws[i]` draws its token under those parameters (ABI 70), any other answers its greedy pick. The
     /// seats' folds move at the submission, so a step behind it is admitted where this one leaves
     /// its seat; the records are read by [`Self::complete_chained`].
     ///
@@ -18065,16 +18068,25 @@ impl ScheduleEngine {
         tokens: &[u32],
         streams: &[BatchStream],
         sources: &[u32],
+        draws: &[Option<tenta_device::plugin::repr::SamplingParamsRepr>],
         behind: bool,
     ) -> Result<(), ChainRefused> {
         let busy = |reason: &'static str| {
             ChainRefused::Refused(refused(io::ErrorKind::ResourceBusy, reason))
         };
-        if tokens.len() != streams.len() || sources.len() != streams.len() {
+        if tokens.len() != streams.len()
+            || sources.len() != streams.len()
+            || draws.len() != streams.len()
+        {
             return Err(ChainRefused::Refused(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a chained step carries one token, one stream and one source a row",
+                "a chained step carries one token, one stream, one source and one draw a row",
             )));
+        }
+        if self.argmax_rows > SAMPLED_PICK_MOST_ELEMENTS && draws.iter().any(Option::is_some) {
+            return Err(busy(
+                "the sampled pick program draws from rows of at most 262,144 tokens",
+            ));
         }
         // a plan left behind the queue that the card has already run (a seat's clearing) is settled first:
         // only one still running keeps the step unchained. A settle that fails is a wait that failed on this
@@ -18112,6 +18124,16 @@ impl ScheduleEngine {
         } else {
             Vec::new()
         };
+        // (every card draws from its own copy of the row: the pass behind reads the token from its own card's page)
+        self.sampled_streams = draws
+            .iter()
+            .map(|draw| {
+                draw.map(|params| StreamDraw {
+                    params,
+                    proposal: None,
+                })
+            })
+            .collect();
         self.leaves_rows = !answers && tokens.len() > 1;
         self.behind_next = behind;
         let ran = self.chained_pass(tokens, streams);
@@ -18141,8 +18163,10 @@ impl ScheduleEngine {
     /// admission and pass, which admit a chained pass behind another ([`Self::admit_pass_room`]).
     fn chained_pass(&mut self, tokens: &[u32], streams: &[BatchStream]) -> io::Result<()> {
         if let ([token], [stream]) = (tokens, streams) {
-            // a step planned ahead was given its token; one whose rows land behind it is planned here
+            // a step planned ahead was given its token; one whose rows land behind it is planned here, and so is one that
+            // draws (a step is planned ahead with a greedy scan)
             if !self.behind_next
+                && self.sampled_streams.iter().all(Option::is_none)
                 && let Some(published) = self.submit_prebuilt(*token, *stream)
             {
                 return published;
@@ -18174,6 +18198,7 @@ impl ScheduleEngine {
             return;
         };
         if self.stream.is_none()
+            || front.draws.iter().any(Option::is_some)
             || self.chained.len() != 1
             || self.tensor.is_some()
             || self.stage.is_some()
@@ -18331,6 +18356,7 @@ impl ScheduleEngine {
             slot_cuts: 0,
             page,
             picks: vec![(seat, position)],
+            draws: vec![None],
             folds: built.folds,
             failed: None,
             behind: None,
@@ -18418,6 +18444,7 @@ impl ScheduleEngine {
         }
         self.working.core.selection.set_page(pass.page)?;
         self.pick_streams = vec![true; pass.picks.len()];
+        self.sampled_streams.clone_from(&pass.draws);
         let words = self.read_selection(&pass.picks);
         self.pick_streams.clear();
         self.sampled_streams.clear();
@@ -18426,14 +18453,13 @@ impl ScheduleEngine {
             .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
         let mut records = Vec::with_capacity(words.len());
         for (stream, token) in words.iter().enumerate() {
-            let record = self.working.core.selection.pick(stream)?;
-            if record.admit(vocabulary).is_err() || record.token as usize != *token {
-                return Err(SelectionUnconfirmed::error(format!(
-                    "chained stream {stream}'s pick record {record:?} does not admit or does not \
-                     name the selection {token}"
-                )));
-            }
-            records.push(record);
+            let sampled = pass.draws.get(stream).is_some_and(Option::is_some);
+            records.push(
+                self.working
+                    .core
+                    .selection
+                    .chained_pick(stream, sampled, vocabulary, *token)?,
+            );
         }
         Ok(ChainedAnswer {
             records,
@@ -25067,6 +25093,7 @@ impl ScheduleEngine {
                     .iter()
                     .map(|row| (pass.seat(*row), pass.position(*row)))
                     .collect(),
+                draws: self.sampled_streams.clone(),
                 folds,
                 failed: None,
                 behind: behind.then_some(real),

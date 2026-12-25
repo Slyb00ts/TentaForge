@@ -288,9 +288,10 @@ impl Selection {
 /// Three `Option`s and a seed rather than three numbers, because "not overridden" and "overridden
 /// to the value the default happens to hold" are different requests and only one of them is what
 /// `tenta run` makes. A field left unset does not reach `ServingRequest::overriding` at all, so the
-/// configuration hierarchy answers it — and that is the identity pair, which the core answers
-/// greedily. **Every shipped command of this binary passes [`Self::none`]**, so the default answer
-/// is the argmax it has always been and the three frozen answers of `ADR-0002` cannot move.
+/// model file's own `general.sampling.*` answer it. **Where the file declares none, a one-shot command
+/// (`run`, `bench`, `gate`) that names none either sends temperature zero** ([`Self::temperature_of`]),
+/// so its answer is the argmax and the three frozen answers of `ADR-0002` cannot move, whatever a
+/// server answers a request that names nothing.
 /// `Clone` and not `Copy` since the response format joined it: a schema, a pattern or a grammar is
 /// a document, and a document is not a value that copies for free.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -324,6 +325,21 @@ impl RequestedSampling {
             seed: 0,
             response_format: ResponseFormat::Text,
         }
+    }
+
+    /// **The temperature a one-shot command sends**, in thousandths: the one the operator wrote, and zero (greedy)
+    /// where neither the command line nor the model's file names a temperature or narrows the distribution. `None`
+    /// leaves it to the file, or to the draw a nucleus or a bound asks for
+    /// (`tenta_serving::sampling::unnamed_temperature_milli`).
+    fn temperature_of(&self, file: &tenta_serving::DeclaredSampling) -> Option<u64> {
+        let file = FileSampling::of(file);
+        let narrows = self
+            .top_p_milli
+            .or(file.top_p_milli)
+            .is_some_and(|mass| mass != 1_000)
+            || file.top_k.is_some();
+        self.temperature_milli
+            .or((file.temperature_milli.is_none() && !narrows).then_some(0))
     }
 
     /// **What an operator asked for on the command line, validated fail-closed.**
@@ -388,9 +404,10 @@ impl RequestedSampling {
             Some(word) => {
                 if temperature_milli.is_none() && top_p_milli.is_none() {
                     return Err(refused(
-                        "--seed on its own changes nothing: with neither --temperature nor --top-p \
-                         the core installs the greedy program, which draws nothing and reads no \
-                         seed. Ask for a temperature or a nucleus mass, or drop the seed",
+                        "--seed on its own is refused: with neither --temperature nor --top-p the \
+                         run takes the model file's own sampling, and where the file declares none it \
+                         is greedy, draws nothing and reads no seed. Ask for a temperature or a \
+                         nucleus mass, or drop the seed",
                     ));
                 }
                 word.trim().parse::<u64>().map_err(|_| {
@@ -539,11 +556,11 @@ fn thousandths(word: &str, flag: &str) -> io::Result<u64> {
 /// `GenerationParameters`, and every request through `ServingEntry::serve` was answered greedily
 /// whatever it asked for. The engine now samples; a request asking for a temperature gets one.
 ///
-/// **The default is unmoved and has to be.** `tenta run` writes `temperature-milli = 1000` and
-/// `top-p-milli = 1000` at the global level and overrides neither, and the core answers that pair
-/// with the greedy program: the largest logit of the untouched row, ties to the lower token. That
-/// is the same arithmetic, in the same order, as the code this decorator replaced — the three
-/// frozen answers of `ADR-0002` are not permitted to move and this change does not move them.
+/// **The default is unmoved and has to be.** `tenta run` of a model whose file declares no sampling
+/// sends temperature zero ([`RequestedSampling::temperature_of`]), and the core answers that with
+/// the greedy program: the largest logit of the untouched row, ties to the lower token. That is the
+/// same arithmetic, in the same order, as the code this decorator replaced — the three frozen
+/// answers of `ADR-0002` are not permitted to move and this change does not move them.
 #[derive(Debug)]
 pub struct OrderedTransforms {
     program: Selection,
@@ -2125,6 +2142,32 @@ impl DeclaredChatTemplate {
     }
 }
 
+/// The model file's own sampling numbers a request can take as its defaults, in the units of the configuration: a
+/// number out of a sampler's range is left out, never clamped.
+struct FileSampling {
+    temperature_milli: Option<u64>,
+    top_p_milli: Option<u64>,
+    /// **The model's declared top-k is the default bound** (owner decision of 2026-11-10): a whole number from one to
+    /// `TOP_K_MOST`; zero, or anything past it, sets none.
+    top_k: Option<u64>,
+}
+
+impl FileSampling {
+    fn of(declared: &tenta_serving::DeclaredSampling) -> Self {
+        let milli = |value: f64| (value * 1000.0).round() as u64;
+        Self {
+            temperature_milli: declared
+                .temperature
+                .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
+                .map(milli),
+            top_p_milli: declared.top_p.filter(|p| *p > 0.0 && *p <= 1.0).map(milli),
+            top_k: declared
+                .top_k
+                .filter(|k| (1..=tenta_serving::wire::TOP_K_MOST).contains(k)),
+        }
+    }
+}
+
 /// The three hierarchies this binary answers a request under.
 ///
 /// Every value carries a source. **`max-tokens` and `context-window-tokens` are deliberately not
@@ -2146,24 +2189,17 @@ fn configuration(
         ordinal_of(framing.framing()),
         framing.provenance(),
     );
-    if let Some(temperature) = sampling
-        .temperature
-        .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
-    {
+    let file = FileSampling::of(sampling);
+    if let Some(temperature) = file.temperature_milli {
         concrete = concrete.set(
             ConfigKey::TemperatureMilli,
-            (temperature * 1000.0).round() as u64,
+            temperature,
             ConfigProvenance::File {
                 path: "the model file's general.sampling.temp".to_owned(),
             },
         );
     }
-    // **The model's declared top-k is the default bound** (owner decision of 2026-11-10): a whole
-    // number from one to `TOP_K_MOST`; zero, or anything past it, sets none.
-    if let Some(top_k) = sampling
-        .top_k
-        .filter(|k| (1..=tenta_serving::wire::TOP_K_MOST).contains(k))
-    {
+    if let Some(top_k) = file.top_k {
         concrete = concrete.set(
             ConfigKey::TopK,
             top_k,
@@ -2172,22 +2208,19 @@ fn configuration(
             },
         );
     }
-    if let Some(top_p) = sampling.top_p.filter(|p| *p > 0.0 && *p <= 1.0) {
+    if let Some(top_p) = file.top_p_milli {
         concrete = concrete.set(
             ConfigKey::TopPMilli,
-            (top_p * 1000.0).round() as u64,
+            top_p,
             ConfigProvenance::File {
                 path: "the model file's general.sampling.top_p".to_owned(),
             },
         );
     }
+    // No temperature is written here: one that neither the request nor the model's file names is the entry's to answer
+    // (`tenta_serving::sampling::unnamed_temperature_milli`), the one place that default is written.
     let model = Hierarchy::of(vec![
         LevelDraft::at(ModelLevel::GlobalGenerationDefaults)
-            .set(
-                ConfigKey::TemperatureMilli,
-                1000,
-                ConfigProvenance::CompiledDefault,
-            )
             .set(
                 ConfigKey::TopPMilli,
                 1000,
@@ -2319,7 +2352,11 @@ fn configuration(
             ConfigKey::MaxConcurrentRequests,
             MAX_SEATS_THIS_DEPLOYMENT_ALLOWS,
         )
-        .at_most(ConfigKey::TemperatureMilli, 1000)
+        // what the request's own shape admits: a client's 1.5 is drawn, not refused
+        .at_most(
+            ConfigKey::TemperatureMilli,
+            tenta_serving::wire::TEMPERATURE_MILLI_MOST,
+        )
         .at_most(ConfigKey::TopPMilli, 1000)
         .at_most(ConfigKey::TopK, tenta_serving::wire::TOP_K_MOST)
         .at_most(ConfigKey::ContextWindowTokens, 131_072)
@@ -4719,10 +4756,10 @@ fn serve_pass(
     .with_seed(sampling.seed)
     .with_response_format(sampling.response_format.clone());
     // The two keys that decide which of chapter 21's programs the core installs, written only when
-    // the caller asked for them. An unconditional `overriding` here would make every request an
+    // the caller asked for them, or where nobody named a sampling and the command answers greedily. An unconditional `overriding` here would make every request an
     // overriding request and would put this binary's idea of the default above the configuration
     // hierarchy's, which is the level `ARCH-CONFIG` gives the answer to.
-    if let Some(milli) = sampling.temperature_milli {
+    if let Some(milli) = sampling.temperature_of(&ports_bag.sampling) {
         request = request.overriding(ConfigKey::TemperatureMilli, milli);
     }
     if let Some(milli) = sampling.top_p_milli {
@@ -7340,7 +7377,7 @@ impl ServingHost {
                     reason: "was already answering".to_owned(),
                 })?;
         let clock = &model.resident.ports.clock;
-        let request = ServingRequest::generation(
+        let mut request = ServingRequest::generation(
             model.resident.ports.operator.presented(),
             model.name.as_str(),
             vec![PromptTurn::of("user", content)],
@@ -7350,6 +7387,12 @@ impl ServingHost {
             ConfigKey::ContextWindowTokens,
             u64::try_from(model.context_window).unwrap_or(u64::MAX),
         );
+        // a corpus is served as the one-shot commands are: greedily where neither it nor the file names a sampling
+        if let Some(milli) =
+            RequestedSampling::none().temperature_of(&model.resident.ports.sampling)
+        {
+            request = request.overriding(ConfigKey::TemperatureMilli, milli);
+        }
         serving.seat(
             &request,
             &ports,
@@ -11684,8 +11727,9 @@ pub(crate) mod tests {
     /// request greedily or not at all. The stage now exists, in the core, and the assertion is on
     /// **which stages the program installed** rather than on a refusal.
     ///
-    /// The identity pair still installs nothing, and that half is load-bearing: it is what
-    /// `tenta run` asks for and what the three frozen answers of `ADR-0002` were taken through.
+    /// Temperature zero installs nothing, and that half is load-bearing: it is what `tenta run` asks
+    /// for of a file that declares no sampling and what the three frozen answers of `ADR-0002` were
+    /// taken through. Temperature one with nucleus one draws, as any other pair above zero does.
     #[test]
     fn a_request_that_asks_for_a_temperature_gets_a_stage_rather_than_a_refusal() {
         let peaks = Rc::new(RefCell::new(Vec::new()));
@@ -11702,15 +11746,19 @@ pub(crate) mod tests {
         };
         let greedy = OrderedTransforms::for_request(
             Selection::Greedy,
-            &identity,
+            &GenerationParameters {
+                temperature: 0.0,
+                ..identity.clone()
+            },
             Rc::clone(&peaks),
             None,
             0.0,
         )
-        .expect("the identity pair is the greedy program");
+        .expect("temperature zero is the greedy program");
         assert_eq!(greedy.program_name(), "greedy");
 
         for (field, parameters, stages) in [
+            ("temperature one", identity.clone(), 0),
             (
                 "temperature",
                 GenerationParameters {
@@ -13589,7 +13637,7 @@ pub(crate) mod tests {
             (None, Some("1.001"), None, "is not a nucleus mass"),
             (None, Some("2"), None, "is not a nucleus mass"),
             (None, Some("-0.5"), None, "it is negative"),
-            (None, None, Some("7"), "--seed on its own changes nothing"),
+            (None, None, Some("7"), "--seed on its own is refused"),
             (Some("0.7"), None, Some("-1"), "is not a seed"),
             (Some("0.7"), None, Some("many"), "is not a seed"),
         ] {
@@ -13684,12 +13732,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// **A one-shot command that names no sampling, of a model whose file declares none, sends temperature zero**, so
+    /// `run`, `bench` and `gate` stay greedy there whatever a server answers a request that names nothing; a file's
+    /// temperature, a nucleus or a bound is left to answer, and a written temperature is sent as written.
+    ///
+    /// **Mutation.** Send zero beside a file that declares a temperature, or nothing where nobody named one: the row
+    /// differs.
+    #[test]
+    fn a_one_shot_command_sends_temperature_zero_where_nobody_names_a_sampling() {
+        let file = |temperature, top_p, top_k| tenta_serving::DeclaredSampling {
+            temperature,
+            top_p,
+            top_k,
+            ..tenta_serving::DeclaredSampling::default()
+        };
+        let none = file(None, None, None);
+        for (temperature, top_p, declared, want) in [
+            (None, None, none, Some(0)),
+            (None, Some("1"), none, Some(0)),
+            (None, Some("0.9"), none, None),
+            (Some("1"), None, none, Some(1000)),
+            (Some("0"), None, none, Some(0)),
+            (None, None, file(Some(1.0), None, None), None),
+            (None, None, file(None, Some(0.95), None), None),
+            (None, None, file(None, None, Some(20)), None),
+            (None, None, file(Some(9.0), Some(0.0), Some(0)), Some(0)),
+            (
+                Some("0"),
+                None,
+                file(Some(1.0), Some(0.95), Some(20)),
+                Some(0),
+            ),
+        ] {
+            assert_eq!(
+                RequestedSampling::declared(temperature, top_p, None, None)
+                    .expect("a legal pair")
+                    .temperature_of(&declared),
+                want,
+                "--temperature {temperature:?} --top-p {top_p:?} over {declared:?}"
+            );
+        }
+    }
+
     /// **With none of the three flags written, the request is the one this binary has always
     /// made.**
     ///
     /// This is the line the frozen-token control stands on. `RequestedSampling::none()` overrides
-    /// neither key, so the configuration hierarchy answers `1000` and `1000` and the core installs
-    /// the greedy program — and a run over the scripted executor commits the script's own peaks,
+    /// neither key, the command sends temperature zero for a file that declares no sampling and the
+    /// core installs the greedy program — and a run over the scripted executor commits the script's own peaks,
     /// which is the argmax the three frozen answers of `ADR-0002` were taken with.
     #[test]
     fn no_flags_is_the_request_this_binary_has_always_made() {
@@ -18487,12 +18577,16 @@ mod stage3_s4_tests {
     fn the_files_sampling_numbers_are_the_defaults_and_out_of_range_ones_are_not() {
         let cases = [
             // qwen38-27b-Q4_K_M.gguf's header: temp 1.0, top_p 0.95, top_k 20.
-            (Some(1.0), Some(0.95), 1000, 950),
-            (Some(0.7), Some(0.8), 700, 800),
-            (Some(0.0), None, 0, 1000),
-            (None, None, 1000, 1000),
-            (Some(9.0), Some(0.0), 1000, 1000),
-            (Some(f64::NAN), Some(1.5), 1000, 1000),
+            (Some(1.0), Some(0.95), Some(1000), 950),
+            (Some(0.7), Some(0.8), Some(700), 800),
+            (Some(0.0), None, Some(0), 1000),
+            // hotter than one, as far as a request may ask
+            (Some(1.5), Some(1.0), Some(1500), 1000),
+            (Some(2.0), None, Some(2000), 1000),
+            // none is written where the file names none: the entry answers it
+            (None, None, None, 1000),
+            (Some(9.0), Some(0.0), None, 1000),
+            (Some(f64::NAN), Some(1.5), None, 1000),
         ];
         for (temperature, top_p, want_temperature, want_top_p) in cases {
             let declared = tenta_serving::DeclaredSampling {
@@ -18510,7 +18604,10 @@ mod stage3_s4_tests {
             .expect("a configuration");
             let value = |key| resolved.model(key).expect("resolved").value();
             assert_eq!(
-                value(tenta_serving::ConfigKey::TemperatureMilli),
+                resolved
+                    .model(tenta_serving::ConfigKey::TemperatureMilli)
+                    .ok()
+                    .map(|named| named.value()),
                 want_temperature,
                 "{declared:?}"
             );
