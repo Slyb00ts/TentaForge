@@ -176,6 +176,12 @@ pub trait ChatTemplateRenderer {
         crate::tool_calls::CallFormat::default()
     }
 
+    /// Whether a request with this context asks for no thinking of a template that has nothing to say so by: the server then
+    /// ends the thought, or begins the reply, at the prompt's end.
+    fn closes_the_thought(&self, _context: &RenderContext<'_>) -> bool {
+        false
+    }
+
     /// The version of the template this render used. Part of what step 3 pins.
     fn template_version(&self) -> ContentHash;
 }

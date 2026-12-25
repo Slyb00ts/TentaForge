@@ -141,6 +141,7 @@ pub mod dflash;
 mod draft_refusals;
 pub mod drain;
 pub mod dspine;
+pub(crate) mod effort;
 pub mod encode;
 pub mod encoder_model;
 pub mod encoding;

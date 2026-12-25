@@ -755,6 +755,134 @@ fn a_demanded_call_is_made_in_every_form() {
     }
 }
 
+/// **An answer asked for without thinking begins behind an empty thought where the template has no word and no switch for
+/// it**, the template at the least it knows; a thought the model begins all the same is told apart from its answer, a
+/// demanded call finds one empty thought before it, and any other word leaves the thought to the model.
+///
+/// **Mutation.** The thought not closed: the prompt ends at the bar. Closed for every word: `medium` finds one.
+#[test]
+fn no_thinking_is_an_empty_thought_where_a_template_has_nothing_to_say_so_by() {
+    const SOURCE: &str = "{% set effort = reasoning_effort | default('high', true) %}\
+        {% if effort not in ['low', 'high', 'max'] %}{{ raise_exception('low, high or max') }}{% endif %}\
+        {{ messages[0].content }}{% if tools %}[TOOL_CALLS][ARGS]{% endif %} {{ effort }}|";
+    const WORDS: &[&str] = &["yes", "[THINK]", "hm", "[/THINK]", "{}", "<eos>"];
+    let template =
+        ModelDeclaredTemplate::from_source(SOURCE, "<s>", "</s>", bundle()).expect("it renders");
+    let tool =
+        r#","tools":[{"type":"function","function":{"name":"now"}}],"tool_choice":"required""#;
+    for (word, more, script, ends, reasoning, text) in [
+        ("none", "", vec![0, 5], "x low|[THINK][/THINK]", "", "yes"),
+        (
+            "none",
+            "",
+            vec![1, 2, 3, 0, 5],
+            "x low|[THINK][/THINK]",
+            "hm",
+            "yes",
+        ),
+        ("medium", "", vec![1, 2, 3, 0, 5], "x high|", "hm", "yes"),
+        (
+            "none",
+            tool,
+            vec![4, 5],
+            "low|[THINK][/THINK][TOOL_CALLS]now[ARGS]",
+            "",
+            "",
+        ),
+    ] {
+        let body = format!(
+            r#"{{"model":"{MODEL}","max_tokens":32,"messages":[{{"role":"user","content":"x"}}],
+            "reasoning_effort":"{word}"{more}}}"#
+        );
+        let span = ReasoningSpan::parse("[THINK],[/THINK]").expect("a span");
+        let mut world = World::new().declaring_reasoning(span);
+        world.runtime = FixtureRuntime::spelling(WORDS, script);
+        let encoder = Spelled {
+            words: WORDS,
+            prompts: std::cell::RefCell::default(),
+        };
+        let (served, said) = streamed(&mut world, &template, &encoder, &body);
+        let ServingOutcome::Generated(answer) = &served else {
+            panic!("a generation request");
+        };
+        let prompts = encoder.prompts.borrow();
+        let prompt = prompts.first().expect("a prompt").as_str();
+        assert!(prompt.ends_with(ends), "{word}{more}: {prompt}");
+        assert_eq!(
+            (answer.reasoning(), answer.text()),
+            (reasoning, text),
+            "{word}{more}"
+        );
+        assert_eq!(
+            (said.thinking.as_str(), said.reply.as_str()),
+            (reasoning, text)
+        );
+        assert_eq!(answer.tool_calls().len(), usize::from(!more.is_empty()));
+    }
+}
+
+/// **Muse Glimmer's reply is begun by the server where no thinking is asked for**: its model addresses every message, its
+/// thoughts too, and addressed a thought first in 120 of 120 answers that only named the least effort. Beside a declared
+/// function the model addresses its message itself, since it may call the function there.
+///
+/// **Mutation.** The header left out of the prompt: it ends at the assistant. Not handed to the reader: nothing changes in
+/// the text here, but a reply that begins with a header of its own would lose it.
+#[test]
+fn no_thinking_begins_muse_glimmers_reply_to_the_user() {
+    const WORDS: &[&str] = &[
+        "Oslo",
+        "<|message|>",
+        " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>",
+        "<eos>",
+    ];
+    let source = include_str!("../testdata/muse-glimmer-1.5-30b.chat_template.jinja");
+    let template =
+        ModelDeclaredTemplate::from_source(source, "<s>", "<|eot|>", bundle()).expect("it renders");
+    let tool = r#","tools":[{"type":"function","function":{"name":"now"}}]"#;
+    let begun = "<|start|>assistant to=user<|message|>";
+    for (word, more, script, ends, reasoning, text) in [
+        ("none", "", vec![0, 3], begun, "", "Oslo"),
+        ("none", "", vec![1, 0, 3], begun, "", "<|message|>Oslo"),
+        (
+            "none",
+            tool,
+            vec![2, 0, 3],
+            "<|start|>assistant",
+            "hm",
+            "Oslo",
+        ),
+        ("low", "", vec![2, 0, 3], "<|start|>assistant", "hm", "Oslo"),
+    ] {
+        let body = format!(
+            r#"{{"model":"{MODEL}","max_tokens":32,"messages":[{{"role":"user","content":"x"}}],
+            "reasoning_effort":"{word}"{more}}}"#
+        );
+        let mut world = World::new().declaring_reasoning(ReasoningSpan::muse_glimmer());
+        world.runtime = FixtureRuntime::spelling(WORDS, script);
+        let encoder = Spelled {
+            words: WORDS,
+            prompts: std::cell::RefCell::default(),
+        };
+        let (served, said) = streamed(&mut world, &template, &encoder, &body);
+        let ServingOutcome::Generated(answer) = &served else {
+            panic!("a generation request");
+        };
+        let prompts = encoder.prompts.borrow();
+        let prompt = prompts.first().expect("a prompt").as_str();
+        assert!(prompt.ends_with(ends), "{word}{more}: {prompt}");
+        assert_eq!(
+            (answer.reasoning(), answer.text()),
+            (reasoning, text),
+            "{word}{more}"
+        );
+        assert_eq!(
+            (said.thinking.as_str(), said.reply.as_str()),
+            (reasoning, text)
+        );
+        assert!(prompt.contains("Reasoning strength: 8."), "{prompt}");
+    }
+}
+
 /// **A demanded call that is no whole call stays the text it is**, its beginning included: cut by its budget, and calling
 /// a function nobody declared.
 #[test]

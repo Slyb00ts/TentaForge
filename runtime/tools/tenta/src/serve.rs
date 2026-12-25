@@ -1770,6 +1770,10 @@ pub(crate) struct DetectedDefaults {
     /// What a request that declares functions gets of a call the model makes
     /// (`tenta_serving::template::ModelDeclaredTemplate::tool_calls`): `None` where the model renders no chat template.
     pub tool_calls: Option<&'static str>,
+    /// What each word a request names as `reasoning_effort` becomes there
+    /// (`tenta_serving::template::ModelDeclaredTemplate::efforts`): `None` where the model renders no chat template or
+    /// does not think.
+    pub efforts: Option<String>,
     /// The sampling defaults the file declares (`general.sampling.*`), applied under any request.
     pub sampling: tenta_serving::DeclaredSampling,
     /// The reasoning effort the chat template falls back to when a request names none, if the
@@ -3700,6 +3704,11 @@ impl ServingPorts {
         detected.tool_calls = declared_template
             .as_ref()
             .map(ModelDeclaredTemplate::tool_calls);
+        // of a model that thinks: what a word becomes says nothing of one that does not
+        detected.efforts = declared_template
+            .as_ref()
+            .filter(|_| detected.reasoning.is_some())
+            .map(ModelDeclaredTemplate::efforts);
         let reasoning = match detected.reasoning {
             Some(markers) => ReasoningSpan::parse(markers).map_err(refusal_as_io)?,
             None => ReasoningSpan::none(),

@@ -45,6 +45,7 @@
 //! produced the template or that anybody signed it. When `TF-P02-023` lands, the coverage comes
 //! from a verified envelope and this constructor takes it as an argument instead of asserting it.
 
+use crate::effort::{EFFORT, Efforts, SWITCH};
 use crate::error::{ServingRefusal, ServingResult};
 use crate::model::AdmittedModel;
 use crate::ports::{ChatTemplateRenderer, PromptText, PromptTurn, RenderContext};
@@ -77,6 +78,8 @@ pub struct ModelDeclaredTemplate {
     version: ContentHash,
     /// The form the template has the model write a function call in, read off it once.
     calls: CallFormat,
+    /// What it makes of the reasoning effort a client names, read off it once.
+    efforts: Efforts,
 }
 
 impl ModelDeclaredTemplate {
@@ -131,6 +134,12 @@ impl ModelDeclaredTemplate {
             Some(form) => form.as_str(),
             None => "text",
         }
+    }
+
+    /// What each word a client names as `reasoning_effort` becomes here, for the start line.
+    #[must_use]
+    pub fn efforts(&self) -> String {
+        self.efforts.line()
     }
 
     /// **The reasoning markers and default effort of a declared format** (`tokenizer.chat_format`), what a Jinja
@@ -214,8 +223,9 @@ impl ModelDeclaredTemplate {
             TemplateFormat::Qwen4Chat => CallFormat::of(CallForm::Qwen),
             _ => CallFormat::of_template(source),
         };
-        let rendered = Self {
+        let mut rendered = Self {
             calls,
+            efforts: Efforts::default(),
             template,
             coverage,
             // `SandboxBudget::strict` is the budget of step 4's probe: eight million steps, a megabyte of output
@@ -226,7 +236,12 @@ impl ModelDeclaredTemplate {
             sandbox: Sandbox::new(SandboxBudget::strict()),
             version,
         };
-        rendered.probe()?;
+        rendered.probe(&[]).map_err(not_renderable)?;
+        rendered.efforts = Efforts::of(
+            |name| rendered.reads(name),
+            |word| rendered.quotes(word),
+            |word| rendered.probe_with_effort(word),
+        );
         Ok(rendered)
     }
 
@@ -238,20 +253,31 @@ impl ModelDeclaredTemplate {
 
     /// Renders one probe conversation, so a template this build cannot evaluate is refused at
     /// composition rather than at the first request.
-    fn probe(&self) -> ServingResult<()> {
-        let probe = Conversation::new(vec![
-            ChatMessage::user(vec![MessageSegment::text("probe")]).map_err(not_renderable)?,
-        ])
-        .map_err(not_renderable)?;
-        self.template
-            .render(
-                &self.coverage,
-                &probe,
-                RenderOptions::continuing(),
-                &self.sandbox,
-            )
-            .map_err(not_renderable)?;
-        Ok(())
+    fn probe(&self, variables: &[(String, TemplateData)]) -> Result<String, TemplateRefusal> {
+        let turn = ChatMessage::user(vec![MessageSegment::text("probe")])?;
+        let probe = Conversation::new(vec![turn])?;
+        let options = RenderOptions::continuing().with_variables(variables.to_vec());
+        let rendered = self
+            .template
+            .render(&self.coverage, &probe, options, &self.sandbox)?;
+        Ok(rendered.text)
+    }
+
+    /// The probe with `word` as the request's effort, its thinking on; `None` where the template refuses the word.
+    fn probe_with_effort(&self, word: &str) -> Option<String> {
+        let mut variables = vec![(EFFORT.to_owned(), TemplateData::Text(word.to_owned()))];
+        if self.reads(SWITCH) {
+            variables.push((SWITCH.to_owned(), TemplateData::Bool(true)));
+        }
+        self.probe(&variables).ok()
+    }
+
+    /// Whether the template's text names `word` as a string.
+    fn quotes(&self, word: &str) -> bool {
+        let source = self.template.source();
+        ['\'', '"']
+            .iter()
+            .any(|mark| source.contains(&format!("{mark}{word}{mark}")))
     }
 
     /// The conversation `tenta-templates` renders, built from the turns the request carried.
@@ -379,6 +405,10 @@ impl ChatTemplateRenderer for ModelDeclaredTemplate {
     fn call_format(&self) -> CallFormat {
         self.calls.clone()
     }
+
+    fn closes_the_thought(&self, context: &RenderContext<'_>) -> bool {
+        self.efforts.closes_the_thought(context.variables)
+    }
 }
 
 impl ModelDeclaredTemplate {
@@ -396,7 +426,11 @@ impl ModelDeclaredTemplate {
                     .to_owned(),
             });
         }
-        for (name, _) in context.variables {
+        let mut variables = context.variables.to_vec();
+        self.efforts.told(&mut variables, |word| {
+            self.reads(EFFORT) && self.quotes(word) && self.probe_with_effort(word).is_some()
+        })?;
+        for (name, _) in &variables {
             if !self.reads(name) {
                 return Err(ServingRefusal::ChatTemplateLacks {
                     field: name.clone(),
@@ -412,7 +446,6 @@ impl ModelDeclaredTemplate {
                     .to_owned(),
             });
         }
-        let mut variables = context.variables.to_vec();
         // The template numbers pictures ("Picture 1: ") only when told to; a request that did not
         // say so gets no numbering, the same default its authors' own renderer has.
         if !inputs.is_empty()
@@ -1206,8 +1239,8 @@ mod tests {
     /// strength, control spellings in a system and a user turn, a tool call (text, integer, boolean, list, map and an
     /// escaped text argument) with its result and an answer, two calls beside commentary and a tool with no
     /// parameters, namespaced and deferred tools under both deferred renderings (`sameas`, `unique` and `sort` by code
-    /// point), and no generation prompt. The effort the template does not offer is refused with the template's own
-    /// message, where `transformers` raises it. Every turn's content a client wrote lies inside the prompt's content,
+    /// point), and no generation prompt. The effort the template does not offer is refused before the template is
+    /// asked, and the template itself raises the message `transformers` gives. Every turn's content a client wrote lies inside the prompt's content,
     /// its control spellings escaped by the template and still content, never markup.
     ///
     /// **Mutations.** `tojson` with compact separators: every tool row differs. `sort` ignoring `case_sensitive`: the
@@ -1248,12 +1281,14 @@ mod tests {
                 Err(message) => {
                     let refusal = prompt.expect_err(&chat.name);
                     assert!(
-                        matches!(
-                            &refusal,
-                            ServingRefusal::ChatTemplateRefusedTheConversation(raised)
-                                if matches!(raised.as_ref(), TemplateRefusal::TemplateRaised { message: told } if told == message)
-                        ),
+                        matches!(&refusal, ServingRefusal::ChatTemplateLacks { field, .. } if field == EFFORT),
                         "{}: {refusal:?}",
+                        chat.name
+                    );
+                    let raised = template.probe(&chat.variables).expect_err(&chat.name);
+                    assert!(
+                        matches!(&raised, TemplateRefusal::TemplateRaised { message: told } if told == message),
+                        "{}: {raised:?}",
                         chat.name
                     );
                     continue;
@@ -1765,7 +1800,7 @@ mod tests {
         .expect("a plain template");
         for (body, field, wording) in [
             (format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],{TOOLS}}}"#), "tools", "no tool support"),
-            (r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"low"}"#.to_owned(), "reasoning_effort", "never reads `reasoning_effort`"),
+            (r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"loud"}"#.to_owned(), "reasoning_effort", "is no reasoning effort"),
             (r#"{"model":"m","messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"enable_thinking":false}}"#.to_owned(), "enable_thinking", "never reads `enable_thinking`"),
         ] {
             let request = chat(&body);

@@ -778,8 +778,15 @@ never ended so: a call of theirs can be that long and right.
 with `tool_calls`, and `tool`), `tools` (a template that never reads them is refused with a 400
 saying so) with `tool_choice` `auto`, `none`, `required` or a declared function's name,
 `reasoning_effort` and `chat_template_kwargs` (e.g. enable_thinking false) for the template
-variables the model's template reads, and the sampling fields. A thinking model's answer comes back
-with `reasoning_content` apart from `content`, and a function call it writes in its template's form
+variables the model's template reads, and the sampling fields. `reasoning_effort` is `none`,
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max` for every model: a word its template does not
+know becomes the nearest it knows, the higher of two as near; `none` switches thinking off, and where
+the template has no switch the server begins the answer behind the thought itself (beside declared
+functions Muse Glimmer may still think first); a template with a switch alone thinks at every other
+word; and a model without thinking answers as it would without the field. The start line
+`reasoning_efforts=` says what each word becomes. Any other word is refused with a 400. A thinking
+model's answer comes back with `reasoning_content` apart from `content`, and a function call it
+writes in its template's form
 (Qwen's, Hermes', Gemma's, Mistral's or Muse Glimmer's; the start line names it) comes back as
 `tool_calls` with `finish_reason` `tool_calls`; streaming delivers each call whole in one
 `delta.tool_calls` frame. A call the request demands (`required`, or a function's name) is made
@@ -5746,11 +5753,16 @@ fn serve_resident_groups(
         let choice = drafter_choice(name, arguments);
         println!("tenta defaults model={name} drafter={choice}");
         // A template is the model's, so the first replica answers for all of them
-        if let Some(form) = residents
-            .first()
-            .and_then(|resident| resident.detected_defaults().tool_calls)
-        {
-            println!("{}", tool_calls_line(name, form));
+        if let Some(first) = residents.first() {
+            let detected = first.detected_defaults();
+            if let Some(form) = detected.tool_calls {
+                println!("{}", tool_calls_line(name, form));
+            }
+            if let Some(efforts) = &detected.efforts {
+                println!(
+                    "tenta defaults model={name} reasoning_efforts={efforts} reason=chat-template"
+                );
+            }
         }
         for resident in residents.iter_mut() {
             let (sampler, picks) = sampler_words(resident.detected_defaults().sampled_rows);
@@ -6110,7 +6122,7 @@ fn detected_default_lines<'a>(
         if let Some(effort) = detected.reasoning_effort {
             lines.push(format!(
                 "tenta defaults model={name} reasoning_effort={effort} reason=chat-template-default \
-                 (send reasoning_effort, or chat_template_kwargs {{\"enable_thinking\":false}}, to change it)"
+                 (send reasoning_effort to change it, `none` for no thinking)"
             ));
         }
         if !detected.stops.is_empty() {
@@ -25149,6 +25161,7 @@ mod tests {
             chat_template: true,
             reasoning: Some("<think>,</think>"),
             tool_calls: Some("qwen"),
+            efforts: None,
             sampling: tenta_serving::DeclaredSampling {
                 temperature: Some(1.0),
                 top_p: Some(0.95),
@@ -25180,7 +25193,7 @@ mod tests {
             "tenta defaults model=qwen27 sampling=temperature=1.00,top_p=0.95,top_k=20 reason=detected (a request's own values win)",
             "tenta defaults model=qwen27 sampler=device picks=device reason=default (SampledPickRepr::of_row; --sampler host draws by the host pipeline)",
             "tenta defaults model=qwen27 max_output_tokens=131072 reason=detected (half the served window; a request's max_tokens above it is refused)",
-            "tenta defaults model=qwen27 reasoning_effort=xhigh reason=chat-template-default (send reasoning_effort, or chat_template_kwargs {\"enable_thinking\":false}, to change it)",
+            "tenta defaults model=qwen27 reasoning_effort=xhigh reason=chat-template-default (send reasoning_effort to change it, `none` for no thinking)",
             "tenta defaults model=qwen27 stop_tokens=<|im_end|>(eos,248046) reason=detected",
             "tenta defaults model=plain chat_template=none reason=detected",
             "tenta defaults model=plain reasoning=none reason=detected",

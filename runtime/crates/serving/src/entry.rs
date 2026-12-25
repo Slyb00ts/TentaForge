@@ -2254,11 +2254,11 @@ impl ServingEntry {
         // answer ends where the model goes on to a thought about it, and one that is to stand alone where it goes on to
         // another call
         let mut stop_tokens = self.stop_tokens.clone();
-        let mut call_opening = PromptText::new();
+        let mut answer_opening = PromptText::new();
+        open_answer(template, &self.reasoning, request, &mut answer_opening)?;
         let mut call_opening_tokens = 0;
         if let Some(forced) = request.forced_call() {
-            call_format.open(forced, &mut call_opening)?;
-            call_opening_tokens = prompt_encoder.encode(&call_opening)?.len();
+            call_opening_tokens = prompt_encoder.encode(&answer_opening)?.len();
             let thought = { self.reasoning.marker() }
                 .and_then(|marker| prompt_encoder.token_id_of(marker))
                 .filter(|thought| !stop_tokens.contains(thought));
@@ -2319,7 +2319,7 @@ impl ServingEntry {
             hold,
             reasoning_open,
             stable_prefix_tokens,
-            call_opening,
+            answer_opening,
             call_opening_tokens,
             tool_schemas: crate::tool_calls::ToolSchemas::of(
                 request.tools(),
@@ -2384,7 +2384,7 @@ impl ServingEntry {
             self.reasoning.splitter(prepared.reasoning_open),
             prepared.tool_schemas.reader(),
         )
-        .behind(&prepared.call_opening)
+        .behind(&prepared.answer_opening)
     }
 
     /// Divides a finished answer into thinking, reply and function calls. The one place that does it, called by the
@@ -3181,6 +3181,24 @@ fn say_stable_note(said: &mut std::collections::BTreeSet<String>, model: &str, n
     }
 }
 
+/// **What `request`'s prompt writes of its answer**, added to `prompt`: the call it demands; or, where it asks for no
+/// thinking and the template has nothing to say so by, the header of a reply ([`crate::reasoning::ReasoningSpan::reply_opening`]).
+/// Beside declared functions no reply is begun: the model names a function in that very place.
+fn open_answer(
+    template: &dyn crate::ports::ChatTemplateRenderer,
+    reasoning: &crate::reasoning::ReasoningSpan,
+    request: &ServingRequest,
+    prompt: &mut PromptText,
+) -> ServingResult<()> {
+    if let Some(forced) = request.forced_call() {
+        return template.call_format().open(forced, prompt);
+    }
+    if request.tools().is_empty() && template.closes_the_thought(&request.render_context()) {
+        prompt.push_markup(&reasoning.reply_opening());
+    }
+    Ok(())
+}
+
 /// **Steps 4 and 5 of a generation request**: `request`'s conversation rendered by `template`, whether it leaves
 /// `reasoning` open, its encoding by `encoder` and, where `measure`, its stable prefix ([`stable_prefix_of`]), each
 /// refusal met while measuring handed to `noted`. One function for the loop's preparation and a gatherer's
@@ -3193,17 +3211,19 @@ pub(crate) fn make_prompt(
     measure: bool,
     noted: &mut dyn FnMut(StableNote),
 ) -> ServingResult<MadePrompt> {
-    let mut rendered = template.render_with(request.turns(), &request.render_context())?;
+    let context = request.render_context();
+    let mut rendered = template.render_with(request.turns(), &context)?;
     // Measured rather than assumed: a declared span divides this request's answer only if the prompt this request
     // actually sent ends inside one. A template that wrote no opener — `--chat-template none`, a completion, a model
     // that does not think — is not divided, and the reply is whole.
     let mut reasoning_open = reasoning.opened_by(&rendered);
-    if let Some(forced) = request.forced_call() {
-        // the call is made without thinking: no thought is open before it
+    if request.forced_call().is_some() || template.closes_the_thought(&context) {
+        // a demanded call is made without thinking, and so is an answer whose template has no other way to say it: no
+        // thought is open before it
         rendered.push_markup(&reasoning.closing(&rendered));
         reasoning_open = false;
-        template.call_format().open(forced, &mut rendered)?;
     }
+    open_answer(template, reasoning, request, &mut rendered)?;
     let encode_started = Instant::now();
     let tokens = encoder.encode(&rendered)?;
     let encoded = encode_started.elapsed();
@@ -3218,7 +3238,6 @@ pub(crate) fn make_prompt(
         // back than that step needs; the price of being right when a user turn follows. A plain chat (its last turn
         // a user's) pays nothing more. A third rendering the template refuses (some refuse a user turn after a user
         // turn's place, or an empty one) leaves the plain one alone.
-        let context = request.render_context();
         let follow_up = request
             .turns()
             .last()
@@ -3420,9 +3439,9 @@ pub(crate) struct PreparedRequest {
     /// `None` where it was not measured (nothing reads it, images, an encoder request) or the framing writes no
     /// generation prompt.
     stable_prefix_tokens: Option<usize>,
-    /// The beginning of the call this request demands, which its prompt ends in; empty where it demands none.
-    call_opening: PromptText,
-    /// How many tokens that beginning is.
+    /// The beginning of the answer that this request's prompt ends in ([`open_answer`]); empty for most.
+    answer_opening: PromptText,
+    /// How many tokens of a demanded call that is.
     call_opening_tokens: usize,
     /// The functions this request declared, for finding calls in its answer; empty when it
     /// declared none.

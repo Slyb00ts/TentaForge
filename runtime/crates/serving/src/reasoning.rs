@@ -296,6 +296,16 @@ impl ReasoningSpan {
         }
     }
 
+    /// What begins an answer without thinking where the model addresses each message, its thoughts too (Muse Glimmer): the
+    /// reply's header, behind which there is no thought to begin. Empty elsewhere.
+    #[must_use]
+    pub fn reply_opening(&self) -> String {
+        match (&self.form, MUSE_GLIMMER_REPLY_HEADERS) {
+            (SpanForm::MuseGlimmer, [to_user, ..]) => format!(" {to_user}"),
+            _ => String::new(),
+        }
+    }
+
     /// The markers the text being read may end at.
     fn ends(&self, reading: Reading) -> Vec<&str> {
         match (&self.form, reading) {
@@ -557,7 +567,7 @@ impl AnswerSplitter {
     }
 
     /// The same splitter behind `opening`, the beginning of the answer that its prompt already wrote (a call the request
-    /// demands, [`crate::tool_calls::CallFormat::open`]).
+    /// demands, [`crate::tool_calls::CallFormat::open`], or a reply's header, [`ReasoningSpan::reply_opening`]).
     #[must_use]
     pub fn behind(mut self, opening: &PromptText) -> Self {
         let (text, mut at) = (opening.as_str(), 0);

@@ -402,6 +402,55 @@ fn reasoning_is_read_from_an_assistants_turn_alone() {
     );
 }
 
+/// What each word a client names as its effort becomes where a template has only a switch.
+const SWITCHED: &str = "none:off,minimal:on,low:on,medium:on,high:on,xhigh:on,max:on";
+/// The same where it knows neither a word nor a switch.
+const NEITHER: &str = "none:no-thought,minimal:nothing,low:nothing,medium:nothing,high:nothing,xhigh:nothing,max:nothing";
+
+/// `template` makes `becomes` of the words clients send, renders a request with each, and refuses a word nobody defines.
+fn takes_every_effort(name: &str, template: &ModelDeclaredTemplate, becomes: &str) {
+    assert_eq!(template.efforts(), becomes, "{name}");
+    let rendered = |word: &str| {
+        let request = carried(&format!(
+            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"x"}}],"reasoning_effort":"{word}"}}"#
+        ))
+        .expect("a request");
+        template.render_with(request.turns(), &request.render_context())
+    };
+    for word in [
+        "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ] {
+        assert!(rendered(word).is_ok(), "{name} refuses `{word}`");
+    }
+    let refusal = rendered("loud").expect_err("a word nobody defines");
+    assert_eq!(refusal.http_status(), 400, "{name}");
+}
+
+/// **Every word a client names as its effort is answered on every template carried here**, by what the template knows: its
+/// words by the nearest, the higher of two as near, `none` by its switch.
+///
+/// **Mutation.** The template asked for the client's own word: five of the six refuse one of the seven.
+#[test]
+fn every_template_takes_every_effort_a_client_names() {
+    for (name, source, bos, eos) in CARRIED {
+        let becomes = match name {
+            "qwen3.5-0.8b" => SWITCHED,
+            "qwen3.8-27b" => {
+                "none:off,minimal:low,low:low,medium:medium,high:xhigh,xhigh:xhigh,max:xhigh"
+            }
+            "qwen4-35b-a3b" => {
+                "none:off,minimal:low,low:low,medium:high,high:high,xhigh:xhigh,max:xhigh"
+            }
+            "muse-glimmer-1.5-30b" => {
+                "none:no-thought,minimal:low,low:low,medium:medium,high:high,xhigh:xhigh,max:xhigh"
+            }
+            _ => NEITHER,
+        };
+        let template = ModelDeclaredTemplate::from_source(source, bos, eos, bundle());
+        takes_every_effort(name, &template.expect("the template renders"), becomes);
+    }
+}
+
 /// [`every_template_renders_a_full_tool_request_as_llama_cpp`] and [`an_answer_sent_back_renders_as_llama_cpp`], for the
 /// templates read from their models' files.
 #[test]
@@ -432,6 +481,12 @@ fn the_templates_of_model_files_render_a_full_tool_request_as_llama_cpp() {
             "</s>"
         };
         differences_met.extend(round_trip_differences(name, &template, end));
+        let becomes = if name.starts_with("gemma") {
+            SWITCHED
+        } else {
+            "none:no-thought,minimal:low,low:low,medium:high,high:high,xhigh:max,max:max"
+        };
+        takes_every_effort(name, &template, becomes);
     }
     assert!(
         differences_met.is_empty(),
