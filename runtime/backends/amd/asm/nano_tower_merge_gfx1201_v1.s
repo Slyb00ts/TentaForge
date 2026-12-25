@@ -52,21 +52,27 @@
         global_load_dwordx4 v[72:75], v3, s[4:5] offset:32
         global_load_dwordx4 v[76:79], v3, s[4:5] offset:48
         s_add_u32 s24, s19, 1
+        s_wait_alu 0xfffe
         s_mul_i32 s25, s24, 8192
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s25, v1
         global_load_dwordx4 v[80:83], v3, s[4:5] offset:0
         global_load_dwordx4 v[84:87], v3, s[4:5] offset:16
         global_load_dwordx4 v[88:91], v3, s[4:5] offset:32
         global_load_dwordx4 v[92:95], v3, s[4:5] offset:48
         s_add_u32 s24, s19, s20
+        s_wait_alu 0xfffe
         s_mul_i32 s25, s24, 8192
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s25, v1
         global_load_dwordx4 v[96:99], v3, s[4:5] offset:0
         global_load_dwordx4 v[100:103], v3, s[4:5] offset:16
         global_load_dwordx4 v[104:107], v3, s[4:5] offset:32
         global_load_dwordx4 v[108:111], v3, s[4:5] offset:48
         s_add_u32 s24, s24, 1
+        s_wait_alu 0xfffe
         s_mul_i32 s25, s24, 8192
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s25, v1
         global_load_dwordx4 v[112:115], v3, s[4:5] offset:0
         global_load_dwordx4 v[116:119], v3, s[4:5] offset:16

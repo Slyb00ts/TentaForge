@@ -120,6 +120,7 @@
         v_bfe_u32 v182, v180, 2, 1
         v_lshl_add_u32 v181, v182, 6, v181
         v_cmp_gt_u32 vcc_lo, 2304, v180
+        s_wait_alu 0xfffd
         v_cndmask_b32 v180, v180, v181, vcc_lo
 .Lrow_read1:
         v_lshrrev_b32 v181, s24, v180
@@ -157,12 +158,14 @@
         s_mov_b32 s21, 0
         // **The contraction cut in two**: this wave's slice begins at its share of the steps; the shared sums take 8192 bytes of local memory and the second slice's totals 8192 more
         s_lshr_b32 s22, s10, 1
+        s_wait_alu 0xfffe
         s_mul_i32 s37, s36, s22
         s_mul_i32 s38, s37, s26
         v_add_u32 v169, s38, v169
         v_add_u32 v170, s38, v170
         v_add_u32 v171, s38, v171
         s_lshl_b32 s39, s37, 13
+        s_wait_alu 0xfffe
         v_add_u32 v172, s39, v172
         v_add_u32 v173, s39, v173
         // **Every unit's loads are issued one unit ahead**: the next unit's (a half's codes with its first, the
@@ -726,6 +729,7 @@
         v_add_u32 v170, s26, v170
         v_add_u32 v171, s26, v171
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s22
         s_cbranch_scc0 .Llast
         global_load_dwordx4 v[8:11], v169, s[6:7] offset:16
@@ -888,8 +892,11 @@
         // the slice's sums parts: this wave's pairs out, the barrier, the whole step's in
         s_and_b32 s28, s21, 1
         s_lshl_b32 s29, s36, 1
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, 2048
+        s_wait_alu 0xfffe
         v_add_u32 v177, s29, v175
         v_add_u32 v176, s29, v174
         ds_store_b32 v177, v156 offset:0
@@ -1093,8 +1100,11 @@
         // the slice's sums parts: this wave's pairs out, the barrier, the whole step's in
         s_and_b32 s28, s21, 1
         s_lshl_b32 s29, s36, 1
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, 2048
+        s_wait_alu 0xfffe
         v_add_u32 v177, s29, v175
         v_add_u32 v176, s29, v174
         ds_store_b32 v177, v156 offset:0

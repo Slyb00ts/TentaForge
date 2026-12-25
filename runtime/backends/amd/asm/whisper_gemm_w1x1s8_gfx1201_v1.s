@@ -46,6 +46,7 @@
         v_sub_u32 v6, v7, v6
         v_cmp_ge_u32 vcc_lo, v6, s23
         v_mov_b32 v7, s23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, 0, v7, vcc_lo
         v_sub_u32 v6, v6, v7
         v_mov_b32 v7, 1
@@ -127,7 +128,9 @@
         s_add_u32 s6, s6, 256
         s_addc_u32 s7, s7, 0
 .Lstep_a:
+        s_wait_alu 0xfffe
         s_sub_u32 s34, s34, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s34, 0
         s_cbranch_scc1 .Llast_a
         global_load_dwordx4 v[80:83], v144, s[4:5] offset:0
@@ -160,6 +163,7 @@
         v_wmma_f32_16x16x16_f16 v[8:15], v[40:43], v[72:75], v[8:15]
         v_wmma_f32_16x16x16_f16 v[8:15], v[44:47], v[76:79], v[8:15]
         s_sub_u32 s34, s34, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s34, 0
         s_cbranch_scc1 .Llast_b
         global_load_dwordx4 v[16:19], v144, s[4:5] offset:0
@@ -225,6 +229,7 @@
         v_cmp_gt_u32 vcc_lo, s16, v146
         v_cmp_gt_u32 s40, s17, v147
         s_and_b32 vcc_lo, vcc_lo, s40
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s41, vcc_lo
         s_cbranch_execz .Lskip_0_0
         s_cmp_eq_u64 s[10:11], 0
@@ -261,6 +266,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v8, v8, v161
         v_mul_f32 v8, 0.5, v8
@@ -279,6 +285,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v9, v9, v161
         v_mul_f32 v9, 0.5, v9
@@ -297,6 +304,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v10, v10, v161
         v_mul_f32 v10, 0.5, v10
@@ -315,6 +323,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v11, v11, v161
         v_mul_f32 v11, 0.5, v11
@@ -333,6 +342,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v12
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v12, v12, v161
         v_mul_f32 v12, 0.5, v12
@@ -351,6 +361,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v13
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v13, v13, v161
         v_mul_f32 v13, 0.5, v13
@@ -369,6 +380,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v14, v14, v161
         v_mul_f32 v14, 0.5, v14
@@ -387,6 +399,7 @@
         v_rcp_f32 v160, v159
         v_sub_f32 v161, 2.0, v160
         v_cmp_gt_f32 vcc_lo, 0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, v161, v160, vcc_lo
         v_mul_f32 v15, v15, v161
         v_mul_f32 v15, 0.5, v15

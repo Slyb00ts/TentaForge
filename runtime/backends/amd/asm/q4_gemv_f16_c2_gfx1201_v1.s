@@ -28,6 +28,7 @@
         s_mul_i32 s14, ttmp9, 32
         v_add_u32 v5, s14, v9
         s_mul_i32 s15, s10, 4608
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s15
         v_mul_lo_u32 v6, ttmp9, v6
         v_mul_u32_u24 v9, 144, v9
@@ -430,7 +431,9 @@
         v_fma_f32 v120, v55, -v34, v120
         v_fmac_f32 v120, v54, v10
         v_fma_f32 v120, v56, -v35, v120
+        s_wait_alu 0xfffe
         s_add_u32 s16, s16, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s18
         s_cbranch_scc1 .Ltriple
 .Ltail:
@@ -438,6 +441,7 @@
         s_sub_u32 s19, s10, s19
         s_mov_b32 s16, 0
 .Lone:
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s19
         s_cbranch_scc0 .Ldone
         global_load_dwordx4 v[30:33], v6, s[6:7]

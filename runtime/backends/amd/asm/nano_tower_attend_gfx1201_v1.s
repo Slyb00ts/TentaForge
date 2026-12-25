@@ -199,6 +199,7 @@
         v_mul_f32 v174, s14, v174
         v_mul_f32 v175, s14, v175
         // a key past the last patch has no share, and only the last tile has any
+        s_wait_alu 0xfffe
         s_add_u32 s30, s29, 16
         s_cmp_le_u32 s30, s12
         s_cbranch_scc1 .Lall_more0
@@ -206,27 +207,35 @@
         v_lshl_add_u32 v3, v3, 3, s29
         v_add_nc_u32 v4, 0, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v168, 0xff800000, v168, vcc_lo
         v_add_nc_u32 v4, 1, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v169, 0xff800000, v169, vcc_lo
         v_add_nc_u32 v4, 2, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v170, 0xff800000, v170, vcc_lo
         v_add_nc_u32 v4, 3, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v171, 0xff800000, v171, vcc_lo
         v_add_nc_u32 v4, 4, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v172, 0xff800000, v172, vcc_lo
         v_add_nc_u32 v4, 5, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v173, 0xff800000, v173, vcc_lo
         v_add_nc_u32 v4, 6, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v174, 0xff800000, v174, vcc_lo
         v_add_nc_u32 v4, 7, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v175, 0xff800000, v175, vcc_lo
 .Lall_more0:
         v_max_num_f32 v246, v168, v169
@@ -405,6 +414,7 @@
         v_mul_f32 v174, s14, v174
         v_mul_f32 v175, s14, v175
         // a key past the last patch has no share, and only the last tile has any
+        s_wait_alu 0xfffe
         s_add_u32 s30, s29, 16
         s_cmp_le_u32 s30, s12
         s_cbranch_scc1 .Lall_more1
@@ -412,27 +422,35 @@
         v_lshl_add_u32 v3, v3, 3, s29
         v_add_nc_u32 v4, 0, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v168, 0xff800000, v168, vcc_lo
         v_add_nc_u32 v4, 1, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v169, 0xff800000, v169, vcc_lo
         v_add_nc_u32 v4, 2, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v170, 0xff800000, v170, vcc_lo
         v_add_nc_u32 v4, 3, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v171, 0xff800000, v171, vcc_lo
         v_add_nc_u32 v4, 4, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v172, 0xff800000, v172, vcc_lo
         v_add_nc_u32 v4, 5, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v173, 0xff800000, v173, vcc_lo
         v_add_nc_u32 v4, 6, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v174, 0xff800000, v174, vcc_lo
         v_add_nc_u32 v4, 7, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v175, 0xff800000, v175, vcc_lo
 .Lall_more1:
         v_max_num_f32 v246, v168, v169
@@ -591,6 +609,7 @@
         v_mul_f32 v174, s14, v174
         v_mul_f32 v175, s14, v175
         // a key past the last patch has no share, and only the last tile has any
+        s_wait_alu 0xfffe
         s_add_u32 s30, s29, 16
         s_cmp_le_u32 s30, s12
         s_cbranch_scc1 .Lall_last0
@@ -598,27 +617,35 @@
         v_lshl_add_u32 v3, v3, 3, s29
         v_add_nc_u32 v4, 0, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v168, 0xff800000, v168, vcc_lo
         v_add_nc_u32 v4, 1, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v169, 0xff800000, v169, vcc_lo
         v_add_nc_u32 v4, 2, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v170, 0xff800000, v170, vcc_lo
         v_add_nc_u32 v4, 3, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v171, 0xff800000, v171, vcc_lo
         v_add_nc_u32 v4, 4, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v172, 0xff800000, v172, vcc_lo
         v_add_nc_u32 v4, 5, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v173, 0xff800000, v173, vcc_lo
         v_add_nc_u32 v4, 6, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v174, 0xff800000, v174, vcc_lo
         v_add_nc_u32 v4, 7, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v175, 0xff800000, v175, vcc_lo
 .Lall_last0:
         v_max_num_f32 v246, v168, v169
@@ -777,6 +804,7 @@
         v_mul_f32 v174, s14, v174
         v_mul_f32 v175, s14, v175
         // a key past the last patch has no share, and only the last tile has any
+        s_wait_alu 0xfffe
         s_add_u32 s30, s29, 16
         s_cmp_le_u32 s30, s12
         s_cbranch_scc1 .Lall_last1
@@ -784,27 +812,35 @@
         v_lshl_add_u32 v3, v3, 3, s29
         v_add_nc_u32 v4, 0, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v168, 0xff800000, v168, vcc_lo
         v_add_nc_u32 v4, 1, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v169, 0xff800000, v169, vcc_lo
         v_add_nc_u32 v4, 2, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v170, 0xff800000, v170, vcc_lo
         v_add_nc_u32 v4, 3, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v171, 0xff800000, v171, vcc_lo
         v_add_nc_u32 v4, 4, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v172, 0xff800000, v172, vcc_lo
         v_add_nc_u32 v4, 5, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v173, 0xff800000, v173, vcc_lo
         v_add_nc_u32 v4, 6, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v174, 0xff800000, v174, vcc_lo
         v_add_nc_u32 v4, 7, v3
         v_cmp_gt_u32 vcc_lo, s12, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v175, 0xff800000, v175, vcc_lo
 .Lall_last1:
         v_max_num_f32 v246, v168, v169
@@ -943,9 +979,11 @@
         v_cmp_gt_u32 s20, s12, v3
         s_mul_i32 s18, s17, 69632
         s_mul_hi_u32 s19, s17, 69632
+        s_wait_alu 0xfffe
         s_add_u32 s10, s10, s18
         s_addc_u32 s11, s11, s19
         s_mul_i32 s18, s16, 4352
+        s_wait_alu 0xfffe
         s_add_u32 s10, s10, s18
         s_addc_u32 s11, s11, 0
         v_mov_b32 v6, v1
@@ -1038,6 +1076,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -1050,12 +1089,14 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
         v_cndmask_b32_e64 v10, v10, 0, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
         v_dual_mul_f32 v176, v176, v16 :: v_dual_mul_f32 v177, v177, v17
@@ -1077,6 +1118,7 @@
         v_perm_b32 v28, v177, v176, 0x0c0c0501
         v_perm_b32 v29, v179, v178, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v181, v180, 0x0c0c0501
         v_perm_b32 v29, v183, v182, 0x05010c0c
@@ -1136,6 +1178,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -1148,11 +1191,13 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0, s22
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
@@ -1175,6 +1220,7 @@
         v_perm_b32 v28, v193, v192, 0x0c0c0501
         v_perm_b32 v29, v195, v194, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v197, v196, 0x0c0c0501
         v_perm_b32 v29, v199, v198, 0x05010c0c
@@ -1234,6 +1280,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -1246,11 +1293,13 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0, s22
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
@@ -1273,6 +1322,7 @@
         v_perm_b32 v28, v209, v208, 0x0c0c0501
         v_perm_b32 v29, v211, v210, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v213, v212, 0x0c0c0501
         v_perm_b32 v29, v215, v214, 0x05010c0c
@@ -1332,6 +1382,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -1344,11 +1395,13 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0, s22
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
@@ -1371,6 +1424,7 @@
         v_perm_b32 v28, v225, v224, 0x0c0c0501
         v_perm_b32 v29, v227, v226, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v229, v228, 0x0c0c0501
         v_perm_b32 v29, v231, v230, 0x05010c0c

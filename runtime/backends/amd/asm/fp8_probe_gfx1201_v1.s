@@ -41,6 +41,7 @@
         v_add_u32 v3, 0x80, v3
         v_add_u32 v8, 0x80, v8
         s_add_u32 s10, s10, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s10, s9
         s_cbranch_scc1 .Lround
         s_endpgm

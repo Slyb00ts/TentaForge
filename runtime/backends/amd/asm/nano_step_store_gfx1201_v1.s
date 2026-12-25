@@ -886,6 +886,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[8:9], v[10:11], v[8:9]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[8:9], v[60:61], v[10:11], v[8:9]
         v_cvt_f64_f32 v[12:13], v33
@@ -905,6 +906,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[8:9], v[10:11], v[8:9]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[8:9], v[60:61], v[10:11], v[8:9]
         v_cvt_f64_f32 v[12:13], v34
@@ -924,6 +926,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[8:9], v[10:11], v[8:9]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[8:9], v[60:61], v[10:11], v[8:9]
         v_cvt_f64_f32 v[12:13], v35
@@ -968,6 +971,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v192, 24, v192
         v_and_b32 v192, 0x80, v192
@@ -982,6 +986,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v193, 24, v193
         v_and_b32 v193, 0x80, v193
@@ -996,6 +1001,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v194, 24, v194
         v_and_b32 v194, 0x80, v194
@@ -1010,6 +1016,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v195, 24, v195
         v_and_b32 v195, 0x80, v195
@@ -1028,6 +1035,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v196, 24, v196
         v_and_b32 v196, 0x80, v196
@@ -1042,6 +1050,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v197, 24, v197
         v_and_b32 v197, 0x80, v197
@@ -1056,6 +1065,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v198, 24, v198
         v_and_b32 v198, 0x80, v198
@@ -1070,6 +1080,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v199, 24, v199
         v_and_b32 v199, 0x80, v199
@@ -1088,6 +1099,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v200, 24, v200
         v_and_b32 v200, 0x80, v200
@@ -1102,6 +1114,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v201, 24, v201
         v_and_b32 v201, 0x80, v201
@@ -1116,6 +1129,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v202, 24, v202
         v_and_b32 v202, 0x80, v202
@@ -1130,6 +1144,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v203, 24, v203
         v_and_b32 v203, 0x80, v203
@@ -1148,6 +1163,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v204, 24, v204
         v_and_b32 v204, 0x80, v204
@@ -1162,6 +1178,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v205, 24, v205
         v_and_b32 v205, 0x80, v205
@@ -1176,6 +1193,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v206, 24, v206
         v_and_b32 v206, 0x80, v206
@@ -1190,6 +1208,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v207, 24, v207
         v_and_b32 v207, 0x80, v207
@@ -1208,6 +1227,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v208, 24, v208
         v_and_b32 v208, 0x80, v208
@@ -1222,6 +1242,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v209, 24, v209
         v_and_b32 v209, 0x80, v209
@@ -1236,6 +1257,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v210, 24, v210
         v_and_b32 v210, 0x80, v210
@@ -1250,6 +1272,7 @@
         v_bfe_u32 v9, v8, 20, 1
         v_add3_u32 v9, v9, v8, 0x7ffff
         v_lshrrev_b32 v9, 20, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v10, vcc_lo
         v_lshrrev_b32 v211, 24, v211
         v_and_b32 v211, 0x80, v211

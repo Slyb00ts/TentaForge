@@ -22,6 +22,7 @@
         s_wait_kmcnt 0x0
         s_mul_hi_u32 s18, s15, s10
         s_mul_i32 s19, s15, s10
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, s17
         s_addc_u32 s18, s18, 0
         s_add_u32 s6, s6, s19

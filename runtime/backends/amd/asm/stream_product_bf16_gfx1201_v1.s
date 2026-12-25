@@ -51,36 +51,53 @@
         v_lshlrev_b32 v9, 5, v1
         // token 0 of the sub-tile, the last token standing in past T
         s_add_u32 s30, s23, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s30, s30, s13
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 2
+        s_wait_alu 0xfffe
         v_add_u32 v3, s30, v9
         v_mov_b32 v10, 0
         // token 1 of the sub-tile, the last token standing in past T
         s_add_u32 s30, s23, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s30, s30, s13
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 2
+        s_wait_alu 0xfffe
         v_add_u32 v4, s30, v9
         v_mov_b32 v11, 0
         // token 2 of the sub-tile, the last token standing in past T
         s_add_u32 s30, s23, 2
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s30, s30, s13
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 2
+        s_wait_alu 0xfffe
         v_add_u32 v5, s30, v9
         v_mov_b32 v12, 0
         // token 3 of the sub-tile, the last token standing in past T
         s_add_u32 s30, s23, 3
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s30, s30, s13
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 2
+        s_wait_alu 0xfffe
         v_add_u32 v6, s30, v9
         v_mov_b32 v13, 0
         s_mov_b32 s27, 0
         // two steps in flight while two remain (their products added in step order), then one
 .Lp_step:
         s_add_u32 s30, s27, 2
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s30, s26
         s_cbranch_scc1 .Lp_single
         global_load_dwordx4 v[20:23], v2, s[24:25] offset:0
@@ -307,9 +324,11 @@
         v_add_u32 v9, s21, v9
         v_lshlrev_b32 v9, 2, v9
         global_store_dword v9, v14, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_add_u32 s23, s23, 4
         s_add_u32 s30, s22, 16
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s23, s30
         s_cbranch_scc1 .Lp_sub
 .Lp_end:

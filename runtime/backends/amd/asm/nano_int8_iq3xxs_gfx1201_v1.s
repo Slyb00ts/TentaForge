@@ -1499,7 +1499,9 @@
         v_dual_fmac_f32 v78, v94, v5 :: v_dual_fmac_f32 v79, v95, v5
         s_sub_u32 s42, 4608, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 4608
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
@@ -1699,7 +1701,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 98, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 98
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s42, v1
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0
@@ -2411,7 +2415,9 @@
         v_dual_fmac_f32 v62, v94, v5 :: v_dual_fmac_f32 v63, v95, v5
         s_sub_u32 s42, 4608, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 4608
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
@@ -2801,7 +2807,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 98, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 98
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s42, v1
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0
@@ -3341,7 +3349,9 @@
         v_dual_fmac_f32 v54, v86, v5 :: v_dual_fmac_f32 v55, v87, v5
         s_sub_u32 s42, 4608, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 4608
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
@@ -3638,7 +3648,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 98, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 98
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s42, v1
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0
@@ -3759,6 +3771,7 @@
         s_cbranch_scc1 .Ldone
         v_add_nc_u32 v6, 9, v6
         s_mul_i32 s28, s17, 9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v5, s28, v5
         v_cmpx_gt_u32 s49, v6
         global_store_dword v5, v32, s[8:9] offset:0
@@ -3810,6 +3823,7 @@
         s_cbranch_scc1 .Ldone
         v_add_nc_u32 v6, 9, v6
         s_mul_i32 s28, s17, 9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v5, s28, v5
         v_cmpx_gt_u32 s49, v6
         global_store_dword v5, v40, s[8:9] offset:0

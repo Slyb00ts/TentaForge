@@ -88,6 +88,7 @@
         v_rcp_f32 v20, v18
         s_nop 1
         v_mul_f32 v2, v20, v2
+        s_wait_alu 0xfffe
         v_med3_num_f32 v2, v2, s24, s23
         v_mul_f32 v3, v20, v3
         v_med3_num_f32 v3, v3, s24, s23
@@ -151,17 +152,23 @@
         v_cvt_pk_fp8_f32 v25, v16, v17 op_sel:[0,0,1]
         // keys, position-major: block + p * row + head * 256 + lane * 8
         s_mul_i32 s25, s19, 1024
+        s_wait_alu 0xfffe
         s_add_u32 s25, s18, s25
         s_mul_i32 s26, s21, 256
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, s26
         v_lshlrev_b32 v26, 3, v0
+        s_wait_alu 0xfffe
         v_add_u32 v26, s25, v26
         global_store_dwordx2 v26, v[22:23], s[4:5]
         // values, transposed: block + head * 4096 + (lane * 8 + i) * 16 + p
         s_mul_i32 s25, s21, 4096
+        s_wait_alu 0xfffe
         s_add_u32 s25, s18, s25
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, s19
         v_lshlrev_b32 v27, 7, v0
+        s_wait_alu 0xfffe
         v_add_u32 v27, s25, v27
         v_lshrrev_b32 v28, 8, v24
         v_lshrrev_b32 v29, 8, v25
@@ -175,10 +182,14 @@
         global_store_d16_hi_b8 v27, v29, s[6:7] offset:112
         // the two scales, from lane zero: block + 16 * row + head * 64 + p * 4
         s_mul_i32 s25, s21, 64
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, 16384
         s_lshl_b32 s26, s19, 2
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, s26
+        s_wait_alu 0xfffe
         s_add_u32 s25, s18, s25
+        s_wait_alu 0xfffe
         v_mov_b32 v30, s25
         v_cmp_eq_u32_e32 vcc_lo, 0, v0
         s_and_saveexec_b32 s27, vcc_lo

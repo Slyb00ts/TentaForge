@@ -163,12 +163,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v24
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v24, v38, v39
         v_mul_f32 v35, v34, |v25|
@@ -181,12 +184,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v25
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v25, v38, v39
         v_mul_f32 v35, v34, |v26|
@@ -199,12 +205,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v26
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v26, v38, v39
         v_mul_f32 v35, v34, |v27|
@@ -217,12 +226,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v27
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v27, v38, v39
         v_mul_f32 v35, v34, |v28|
@@ -235,12 +247,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v28
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v28, v38, v39
         v_mul_f32 v35, v34, |v29|
@@ -253,12 +268,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v29
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v29, v38, v39
         v_mul_f32 v35, v34, |v30|
@@ -271,12 +289,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v30
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v30, v38, v39
         v_mul_f32 v35, v34, |v31|
@@ -289,12 +310,15 @@
         v_add_f32 v38, v38, v38
         v_minimum_f32 v38, 0x40c00000, v38
         v_cmp_gt_f32 vcc_lo, 4.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v37, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v38, v36, vcc_lo
         v_mul_f32 v38, v33, v38
         v_and_b32 v39, 0x80000000, v31
         v_cmp_neq_f32 vcc_lo, 0, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_or_b32 v31, v38, v39
         // narrowed exactly in the plain tile's slots: (0, 2), (1, 3), (4, 6), (5, 7)

@@ -40,11 +40,15 @@
         v_cmp_eq_u32_e64 s26, -1, v2
         v_cmp_ge_f32_e64 s27, v5, v3
         s_and_b32 s26, s26, s27
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, vcc_lo
+        s_wait_alu 0xfffe
         v_cndmask_b32 v3, v3, v5, s26
         v_cndmask_b32 v2, v2, v6, s26
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s21
         s_add_u32 s20, s20, 32
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s20, s9
         s_cbranch_scc1 .Lscan
         // the lanes folded in order: s22 = the value, s23 = the index
@@ -54,6 +58,7 @@
 .Lfold:
         v_readlane_b32 s25, v3, s24
         v_readlane_b32 s28, v2, s24
+        s_wait_alu 0xf1ff
         v_cmp_gt_f32_e64 s26, s25, s22
         v_cmp_eq_f32_e64 s27, s25, s22
         s_cmp_lg_u32 s26, 0
@@ -68,6 +73,7 @@
         s_cselect_b32 s22, s25, s22
         s_cselect_b32 s23, s28, s23
         s_add_u32 s24, s24, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s24, 32
         s_cbranch_scc1 .Lfold
         // the result of row s12: the value (4 bytes) or the token as int64 (8 bytes)

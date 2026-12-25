@@ -73,6 +73,7 @@
         // the prologue: W(0), W(1), A(0), W(2), in the order the loop's waits count on
         s_mov_b32 s21, 0
         s_mov_b32 s31, 1
+        s_wait_alu 0xfffe
         s_min_u32 s29, s21, s28
         s_mul_i32 s29, s29, s26
         v_add_u32 v46, s29, v37
@@ -83,7 +84,9 @@
         global_load_dwordx4 v[62:65], v47, s[6:7] offset:40
         global_load_dwordx4 v[66:69], v47, s[6:7] offset:56
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[70:71], v46, s[6:7]
@@ -111,8 +114,11 @@
         global_load_dwordx4 v[180:183], v48, s[8:9] offset:7168
         global_load_dwordx4 v[184:187], v48, s[8:9] offset:7680
         s_mov_b32 s31, 2
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[88:89], v46, s[6:7]
@@ -123,8 +129,11 @@
 .Lsuperblock:
         // step t = s21 + 0: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[188:191], v48, s[8:9] offset:0
         global_load_dwordx4 v[192:195], v48, s[8:9] offset:512
@@ -143,8 +152,11 @@
         global_load_dwordx4 v[244:247], v48, s[8:9] offset:7168
         global_load_dwordx4 v[248:251], v48, s[8:9] offset:7680
         s_add_u32 s31, s21, 3
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[106:107], v46, s[6:7]
@@ -155,6 +167,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end0
 .Lstep_body0:
@@ -514,8 +527,11 @@
 .Lstep_end0:
         // step t = s21 + 1: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 2
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[124:127], v48, s[8:9] offset:0
         global_load_dwordx4 v[128:131], v48, s[8:9] offset:512
@@ -534,8 +550,11 @@
         global_load_dwordx4 v[180:183], v48, s[8:9] offset:7168
         global_load_dwordx4 v[184:187], v48, s[8:9] offset:7680
         s_add_u32 s31, s21, 4
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[52:53], v46, s[6:7]
@@ -546,6 +565,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end1
 .Lstep_body1:
@@ -905,8 +925,11 @@
 .Lstep_end1:
         // step t = s21 + 2: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 3
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[188:191], v48, s[8:9] offset:0
         global_load_dwordx4 v[192:195], v48, s[8:9] offset:512
@@ -925,8 +948,11 @@
         global_load_dwordx4 v[244:247], v48, s[8:9] offset:7168
         global_load_dwordx4 v[248:251], v48, s[8:9] offset:7680
         s_add_u32 s31, s21, 5
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[70:71], v46, s[6:7]
@@ -937,6 +963,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 2
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end2
 .Lstep_body2:
@@ -1296,8 +1323,11 @@
 .Lstep_end2:
         // step t = s21 + 3: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 4
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[124:127], v48, s[8:9] offset:0
         global_load_dwordx4 v[128:131], v48, s[8:9] offset:512
@@ -1316,8 +1346,11 @@
         global_load_dwordx4 v[180:183], v48, s[8:9] offset:7168
         global_load_dwordx4 v[184:187], v48, s[8:9] offset:7680
         s_add_u32 s31, s21, 6
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[88:89], v46, s[6:7]
@@ -1328,6 +1361,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 3
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end3
 .Lstep_body3:
@@ -1686,6 +1720,7 @@
         v_wmma_f32_16x16x16_f16 v[12:19], v[4:7], v[248:251], v[12:19]
 .Lstep_end3:
         s_add_u32 s21, s21, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // the loads still out past the last step are clamped re-reads; let them land
@@ -1903,10 +1938,13 @@
         v_cmp_gt_f32 vcc_lo, 4.0, v63
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
+        s_wait_alu 0xfffe
         v_and_b32 v67, s21, v10
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v10, v66, v67
         v_mul_f32 v63, v62, |v11|
@@ -1919,12 +1957,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v11
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v11, v66, v67
         v_mul_f32 v63, v62, |v12|
@@ -1937,12 +1978,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v12
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v12, v66, v67
         v_mul_f32 v63, v62, |v13|
@@ -1955,12 +1999,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v13
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v13, v66, v67
         v_mul_f32 v63, v62, |v14|
@@ -1973,12 +2020,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v14
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v14, v66, v67
         v_mul_f32 v63, v62, |v15|
@@ -1991,12 +2041,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v15
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v15, v66, v67
         v_mul_f32 v63, v62, |v16|
@@ -2009,12 +2062,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v16
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v16, v66, v67
         v_mul_f32 v63, v62, |v17|
@@ -2027,12 +2083,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v17
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v17, v66, v67
         v_mul_f32 v63, v62, |v18|
@@ -2045,12 +2104,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v18
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v18, v66, v67
         v_mul_f32 v63, v62, |v19|
@@ -2063,12 +2125,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v19
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v19, v66, v67
         v_mul_f32 v63, v62, |v20|
@@ -2081,12 +2146,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v20
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v20, v66, v67
         v_mul_f32 v63, v62, |v21|
@@ -2099,12 +2167,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v21
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v21, v66, v67
         v_mul_f32 v63, v62, |v22|
@@ -2117,12 +2188,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v22
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v22, v66, v67
         v_mul_f32 v63, v62, |v23|
@@ -2135,12 +2209,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v23
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v23, v66, v67
         v_mul_f32 v63, v62, |v24|
@@ -2153,12 +2230,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v24
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v24, v66, v67
         v_mul_f32 v63, v62, |v25|
@@ -2171,12 +2251,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v25
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v25, v66, v67
         // narrowed and packed in the lane order the products read: 0 2, 1 3, 4 6, 5 7

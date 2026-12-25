@@ -23,6 +23,7 @@
         s_mov_b32 s19, 0
 .Lelement:
         s_lshl_b32 s21, s19, 2
+        s_wait_alu 0xfffe
         v_add_u32 v2, s21, v1
         v_add_u32 v3, s13, v2
         v_mov_b32 v4, 0

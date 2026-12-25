@@ -1557,6 +1557,7 @@
         s_addc_u32 s9, s9, 0
         s_add_u32 s10, s10, 512
         s_addc_u32 s11, s11, 0
+        s_wait_alu 0xfffe
         s_add_u32 s12, s12, s43
         s_addc_u32 s13, s13, 0
         s_sub_u32 s47, s47, 1
@@ -3134,6 +3135,7 @@
         s_addc_u32 s9, s9, 0
         s_add_u32 s10, s10, 512
         s_addc_u32 s11, s11, 0
+        s_wait_alu 0xfffe
         s_add_u32 s12, s12, s43
         s_addc_u32 s13, s13, 0
         s_sub_u32 s47, s47, 1
@@ -3174,8 +3176,10 @@
         v_fma_f32 v11, -v9, v8, v7
         v_cmp_ge_f32 vcc_lo, 0, v11
         v_fma_f32 v11, -v10, v8, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v9, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v10, vcc_lo
         v_mov_b32 v7, 1.0
         v_div_scale_f32 v9, null, v8, v8, v7
@@ -3188,6 +3192,7 @@
         v_fma_f32 v13, v9, v12, v11
         v_fmac_f32 v12, v13, v10
         v_fmac_f32 v11, v9, v12
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v9, v11, v10, v12
         v_div_fixup_f32 v5, v9, v8, v7
         global_load_dwordx4 v[80:83], v2, s[48:49] offset:0
@@ -3426,6 +3431,7 @@
         v_fma_f32 v12, v8, v11, v10
         v_fmac_f32 v11, v12, v9
         v_fmac_f32 v10, v8, v11
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v8, v10, v9, v11
         v_div_fixup_f32 v7, v8, v6, v15
         v_add_f32 v7, 0x3727c5ac, v7
@@ -3435,8 +3441,10 @@
         v_fma_f32 v11, -v9, v8, v7
         v_cmp_ge_f32 vcc_lo, 0, v11
         v_fma_f32 v11, -v10, v8, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v9, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v10, vcc_lo
         v_mov_b32 v7, 1.0
         v_div_scale_f32 v9, null, v8, v8, v7
@@ -3449,6 +3457,7 @@
         v_fma_f32 v13, v9, v12, v11
         v_fmac_f32 v12, v13, v10
         v_fmac_f32 v11, v9, v12
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v9, v11, v10, v12
         v_div_fixup_f32 v5, v9, v8, v7
         global_load_dwordx4 v[80:83], v2, s[50:51] offset:0

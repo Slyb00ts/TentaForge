@@ -67,6 +67,7 @@
         v_sub_u32 v6, v4, v6
         v_cmp_ge_u32 vcc_lo, v6, s96
         v_mov_b32 v4, s96
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, 0, v4, vcc_lo
         v_sub_u32 v6, v6, v4
         v_mov_b32 v4, 1
@@ -83,6 +84,7 @@
         // the slice's first position, and the farthest reach of this tile's rows
         s_lshl_b32 s26, s39, s51
         s_lshl_b32 s52, 1, s51
+        s_wait_alu 0xfffe
         s_add_u32 s24, s21, 15
         v_mov_b32 v4, s24
         v_cvt_f32_u32 v5, 6
@@ -97,6 +99,7 @@
         v_sub_u32 v6, v4, v6
         v_cmp_ge_u32 vcc_lo, v6, 6
         v_mov_b32 v4, 6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, 0, v4, vcc_lo
         v_sub_u32 v6, v6, v4
         v_mov_b32 v4, 1
@@ -105,12 +108,16 @@
         v_readfirstlane_b32 s24, v5
         s_sub_u32 s17, s16, 1
         s_min_u32 s24, s24, s17
+        s_wait_alu 0xfffe
         s_add_u32 s24, s24, s14
+        s_wait_alu 0xfffe
         s_add_u32 s24, s24, 1
         s_add_u32 s25, s26, s52
+        s_wait_alu 0xfffe
         s_min_u32 s25, s25, s24
         // a wave past the run's last tile reaches nothing: it copies and meets the barriers
         s_cmp_lt_u32 s30, s36
+        s_wait_alu 0xfffe
         s_cselect_b32 s25, s25, s26
         // the workgroup's reach: its last real tile's, which every wave computes alike
         s_sub_u32 s102, s30, s97
@@ -132,6 +139,7 @@
         v_sub_u32 v6, v4, v6
         v_cmp_ge_u32 vcc_lo, v6, 6
         v_mov_b32 v4, 6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, 0, v4, vcc_lo
         v_sub_u32 v6, v6, v4
         v_mov_b32 v4, 1
@@ -139,9 +147,12 @@
         v_add_u32 v5, v5, v4
         v_readfirstlane_b32 s102, v5
         s_min_u32 s102, s102, s17
+        s_wait_alu 0xfffe
         s_add_u32 s102, s102, s14
+        s_wait_alu 0xfffe
         s_add_u32 s102, s102, 1
         s_add_u32 s103, s26, s52
+        s_wait_alu 0xfffe
         s_min_u32 s99, s103, s102
         // the workgroup's reach as a position, for the value image's last tile
         s_mov_b32 s105, s99
@@ -152,11 +163,13 @@
 .Lreached:
         // key tiles: this wave's walk ends at s25, the workgroup's at s99, from s27
         s_add_u32 s25, s25, 15
+        s_wait_alu 0xfffe
         s_lshr_b32 s25, s25, 4
         s_add_u32 s99, s99, 15
         s_lshr_b32 s99, s99, 4
         s_lshr_b32 s27, s26, 4
         // whether this wave walks any key tile, and so stores any partial
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s25, s27
         s_cselect_b32 s98, 1, 0
         // this lane's query: its row of the run and its head among the six
@@ -174,6 +187,7 @@
         v_sub_u32 v250, v251, v250
         v_cmp_ge_u32 vcc_lo, v250, 6
         v_mov_b32 v251, 6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v251, 0, v251, vcc_lo
         v_sub_u32 v250, v250, v251
         v_mov_b32 v251, 1
@@ -437,10 +451,12 @@
         v_lshrrev_b32 v248, 4, v0
         v_and_b32 v249, 15, v0
         v_mul_lo_u32 v232, s35, v248
+        s_wait_alu 0xfffe
         v_add_u32 v232, s22, v232
         v_lshlrev_b32 v250, 4, v249
         v_add_u32 v232, v250, v232
         s_mul_i32 s103, s35, 12
+        s_wait_alu 0xfffe
         v_add_u32 v233, s103, v232
         v_mul_u32_u24 v242, 0x210, v248
         v_lshlrev_b32 v250, 5, v249
@@ -464,6 +480,7 @@
         // a block in bytes, 16 * row + row / 4, and this head's scales in it
         s_lshl_b32 s44, s35, 4
         s_lshr_b32 s46, s35, 2
+        s_wait_alu 0xfffe
         s_add_u32 s44, s44, s46
         s_lshl_b32 s53, s35, 4
         s_lshl_b32 s46, s31, 6
@@ -605,6 +622,7 @@
         s_lshl_b32 s42, s42, 2
         s_load_dword s101, s[40:41], s42
         s_wait_kmcnt 0x0
+        s_wait_alu 0xfffe
         s_mul_i32 s101, s101, s44
         s_add_u32 s60, s8, s101
         s_addc_u32 s61, s9, 0
@@ -694,49 +712,65 @@
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 1, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v208, s2, v208
         s_cmp_lt_u32 2, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 3, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v209, s2, v209
         s_cmp_lt_u32 4, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 5, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v210, s2, v210
         s_cmp_lt_u32 6, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 7, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v211, s2, v211
         s_cmp_lt_u32 8, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 9, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v212, s2, v212
         s_cmp_lt_u32 10, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 11, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v213, s2, v213
         s_cmp_lt_u32 12, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 13, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v214, s2, v214
         s_cmp_lt_u32 14, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 15, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v215, s2, v215
 .Lunitinside0:
         ds_store_b128 v243, v[208:211] offset:0
@@ -766,49 +800,65 @@
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 1, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v208, s2, v208
         s_cmp_lt_u32 2, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 3, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v209, s2, v209
         s_cmp_lt_u32 4, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 5, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v210, s2, v210
         s_cmp_lt_u32 6, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 7, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v211, s2, v211
         s_cmp_lt_u32 8, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 9, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v212, s2, v212
         s_cmp_lt_u32 10, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 11, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v213, s2, v213
         s_cmp_lt_u32 12, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 13, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v214, s2, v214
         s_cmp_lt_u32 14, s55
         s_cselect_b32 s2, 0xffff, 0
         s_cmp_lt_u32 15, s55
         s_cselect_b32 s3, 0xffff0000, 0
+        s_wait_alu 0xfffe
         s_or_b32 s2, s2, s3
+        s_wait_alu 0xfffe
         v_and_b32 v215, s2, v215
 .Lunitinside1:
         ds_store_b128 v243, v[208:211] offset:6144
@@ -816,6 +866,7 @@
         s_mov_b32 exec_lo, -1
         // the next tile's keys on their way while the scores are formed
         s_add_u32 s102, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s102, s99
         s_cbranch_scc0 .Lkeysissued
         s_add_u32 s104, s26, 16
@@ -929,27 +980,35 @@
         v_add_u32 v248, s26, v245
         v_add_u32 v249, 0, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v200, v247, v200, vcc_lo
         v_add_u32 v249, 1, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v201, v247, v201, vcc_lo
         v_add_u32 v249, 2, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v202, v247, v202, vcc_lo
         v_add_u32 v249, 3, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v203, v247, v203, vcc_lo
         v_add_u32 v249, 4, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v204, v247, v204, vcc_lo
         v_add_u32 v249, 5, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v205, v247, v205, vcc_lo
         v_add_u32 v249, 6, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v206, v247, v206, vcc_lo
         v_add_u32 v249, 7, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v207, v247, v207, vcc_lo
         // row maximum: eight registers of this lane, then the other half of the wave
         v_max3_f32 v248, v200, v201, v202
@@ -1037,27 +1096,35 @@
         v_add_u32 v249, s26, v245
         v_add_u32 v250, 0, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v200, 0, v200, vcc_lo
         v_add_u32 v250, 1, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v201, 0, v201, vcc_lo
         v_add_u32 v250, 2, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v202, 0, v202, vcc_lo
         v_add_u32 v250, 3, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v203, 0, v203, vcc_lo
         v_add_u32 v250, 4, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v204, 0, v204, vcc_lo
         v_add_u32 v250, 5, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v205, 0, v205, vcc_lo
         v_add_u32 v250, 6, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v206, 0, v206, vcc_lo
         v_add_u32 v250, 7, v249
         v_cmp_le_u32_e32 vcc_lo, v250, v246
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v207, 0, v207, vcc_lo
         v_cvt_f16_f32 v208, v200
         v_cvt_f16_f32 v209, v201
@@ -1078,6 +1145,7 @@
         s_barrier_wait -1
         // the next tile's keys into the image, its values and scales on their way
         s_add_u32 s102, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s102, s99
         s_cbranch_scc0 .Lvaluesissued
         s_wait_loadcnt 0x0
@@ -1312,6 +1380,7 @@
 .Lsummed:
         s_add_u32 s26, s26, 16
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s99
         s_cbranch_scc1 .Lkeytile
         // a wave that walked no key tile stores nothing
@@ -1332,6 +1401,7 @@
         v_sub_u32 v250, v251, v250
         v_cmp_ge_u32 vcc_lo, v250, 6
         v_mov_b32 v251, 6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v251, 0, v251, vcc_lo
         v_sub_u32 v250, v250, v251
         v_mov_b32 v251, 1
@@ -1343,6 +1413,7 @@
         s_cbranch_execz .Ldone
         s_lshl_b32 s45, s39, s51
         v_add_u32 v251, s14, v249
+        s_wait_alu 0xfffe
         v_cmp_ge_u32_e64 vcc_lo, v251, s45
         s_and_b32 exec_lo, exec_lo, vcc_lo
         s_cbranch_execz .Ldone
@@ -1351,6 +1422,7 @@
         s_mul_i32 s46, s15, 6
         v_mul_lo_u32 v251, s46, v249
         s_mul_i32 s47, s31, 6
+        s_wait_alu 0xfffe
         v_add_u32 v251, s47, v251
         v_add_u32 v251, v250, v251
         v_add_u32 v251, s38, v251
@@ -1362,6 +1434,7 @@
         s_and_saveexec_b32 s49, vcc_lo
         global_store_dword v252, v240, s[12:13]
         global_store_dword v252, v241, s[12:13] offset:4
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s49
         // its record: the accumulator over the total, the weights' 2^12 taken back, in half
         // precision, eight dimensions a lane a dimension tile

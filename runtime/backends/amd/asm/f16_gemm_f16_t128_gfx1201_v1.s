@@ -187,14 +187,20 @@
         v_mov_b32 v71, 0
         // the first slice's chunks into registers
         s_mov_b32 s21, 0
+        s_wait_alu 0xfffe
         s_lshr_b32 s24, s21, 2
+        s_wait_alu 0xfffe
         s_mul_i32 s24, s24, s26
         s_and_b32 s29, s21, 3
+        s_wait_alu 0xfffe
         s_lshl_b32 s29, s29, 7
+        s_wait_alu 0xfffe
         s_add_u32 s24, s24, s29
+        s_wait_alu 0xfffe
         s_add_u32 s40, s6, s24
         s_addc_u32 s41, s7, 0
         s_lshl_b32 s24, s21, 11
+        s_wait_alu 0xfffe
         s_add_u32 s42, s8, s24
         s_addc_u32 s43, s9, 0
         global_load_dwordx4 v[176:179], v208, s[40:41]
@@ -224,16 +230,22 @@
         s_barrier_wait -1
         // the next slice's chunks load while this one computes
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s28
         s_cbranch_scc0 .Lstaged
         s_lshr_b32 s24, s21, 2
+        s_wait_alu 0xfffe
         s_mul_i32 s24, s24, s26
         s_and_b32 s29, s21, 3
+        s_wait_alu 0xfffe
         s_lshl_b32 s29, s29, 7
+        s_wait_alu 0xfffe
         s_add_u32 s24, s24, s29
+        s_wait_alu 0xfffe
         s_add_u32 s40, s6, s24
         s_addc_u32 s41, s7, 0
         s_lshl_b32 s24, s21, 11
+        s_wait_alu 0xfffe
         s_add_u32 s42, s8, s24
         s_addc_u32 s43, s9, 0
         global_load_dwordx4 v[176:179], v208, s[40:41]
@@ -418,6 +430,7 @@
         s_lshl_b32 s19, s15, 7
         v_lshrrev_b32 v227, 2, v2
         v_lshlrev_b32 v227, 6, v227
+        s_wait_alu 0xfffe
         v_add_u32 v227, s19, v227
         v_add_u32 v227, v3, v227
         v_add_u32 v228, 0, v227

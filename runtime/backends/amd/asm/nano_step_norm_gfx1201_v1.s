@@ -109,16 +109,23 @@
         v_lshl_add_u32 v28, v16, 3, v28
         v_bfe_u32 v16, v3, 3, 1
         v_lshl_add_u32 v28, v16, 8, v28
+        s_wait_alu 0xfffe
         s_lshl_b32 s25, s24, 4
+        s_wait_alu 0xfffe
         v_add_nc_u32 v28, s25, v28
         s_lshl_b32 s25, s24, 2
+        s_wait_alu 0xfffe
         v_add_nc_u32 v29, s25, v29
         // the tile of the row, and the head's two blocks in it
         s_lshr_b32 s24, s20, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s24, s24, s18
         s_add_u32 s25, s15, s21
+        s_wait_alu 0xfffe
         s_mul_i32 s25, s25, 2176
+        s_wait_alu 0xfffe
         s_add_u32 s24, s24, s25
+        s_wait_alu 0xfffe
         s_add_u32 s16, s16, s24
         s_addc_u32 s17, s17, 0
         v_maximum_f32 v18, |v8|, |v9|
@@ -149,11 +156,13 @@
         v_fma_f32 v24, v20, v23, v22
         v_fmac_f32 v23, v24, v21
         v_fmac_f32 v22, v20, v23
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v20, v22, v21, v23
         v_div_fixup_f32 v17, v20, v18, v19
         v_cmp_class_f32 s24, v18, 0x203
         v_cmp_gt_f32 s25, 0x0d800000, v18
         s_or_b32 vcc_lo, s24, s25
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v16, v16, 0, s25
         v_cndmask_b32_e64 v16, v16, 0x7fc00000, s24
         v_mul_f32 v8, v8, v17
@@ -164,6 +173,7 @@
         v_perm_b32 v26, v9, v8, 0x0c0c0400
         v_xor_b32 v26, 0x80808080, v26
         v_mov_b32 v19, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v19, vcc_lo
         v_cndmask_b32 v26, v26, v19, vcc_lo
         global_store_short v28, v24, s[16:17] offset:64

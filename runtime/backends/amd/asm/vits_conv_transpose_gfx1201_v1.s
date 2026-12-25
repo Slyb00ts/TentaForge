@@ -50,6 +50,7 @@
         v_add_nc_u32 v4, 32, v3
         s_sub_u32 s49, s39, s18
         v_mul_lo_u32 v1, v3, s17
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s49, v1
         v_mul_lo_u32 v2, v4, s17
         v_add_nc_u32 v2, s49, v2
@@ -151,15 +152,19 @@
         s_cbranch_scc0 .Lpair_sloped
         v_mul_f32 v10, s22, v7
         v_cmp_le_f32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v10, v7, vcc_lo
         v_mul_f32 v10, s22, v8
         v_cmp_le_f32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v10, v8, vcc_lo
         v_mul_f32 v10, s22, v51
         v_cmp_le_f32 vcc_lo, 0, v51
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, v10, v51, vcc_lo
         v_mul_f32 v10, s22, v52
         v_cmp_le_f32 vcc_lo, 0, v52
+        s_wait_alu 0xfffd
         v_cndmask_b32 v52, v10, v52, vcc_lo
 .Lpair_sloped:
         v_mul_f32 v10, s64, v7
@@ -260,9 +265,11 @@
         s_cbranch_scc0 .Lone_sloped
         v_mul_f32 v10, s22, v7
         v_cmp_le_f32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v10, v7, vcc_lo
         v_mul_f32 v10, s22, v8
         v_cmp_le_f32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v10, v8, vcc_lo
 .Lone_sloped:
         v_mul_f32 v10, s64, v7
@@ -360,6 +367,7 @@
         v_lshlrev_b32 v13, 2, v2
         s_cmp_le_u32 s41, 0
         s_cbranch_scc1 .Ldone
+        s_wait_alu 0xfffe
         v_cmp_gt_u32 vcc_lo, s17, v1
         s_and_saveexec_b32 s47, vcc_lo
         s_cbranch_execz .Lstored0_1

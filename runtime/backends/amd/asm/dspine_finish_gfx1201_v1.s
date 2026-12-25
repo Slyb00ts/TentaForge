@@ -22,7 +22,9 @@
         v_add_u32 v1, s16, v1
         s_mov_b32 s17, 0
 .Lpass:
+        s_wait_alu 0xfffe
         s_lshl_b32 s18, s17, 2
+        s_wait_alu 0xfffe
         v_add_u32 v2, s18, v1
         global_load_dwordx4 v[4:7], v2, s[4:5]
         global_load_dwordx4 v[8:11], v2, s[6:7]
@@ -34,6 +36,7 @@
         v_fmac_f32 v7, s15, v11
         global_store_dwordx4 v2, v[4:7], s[4:5]
         s_add_u32 s17, s17, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s17, s10
         s_cbranch_scc1 .Lpass
         s_wait_loadcnt 0x0

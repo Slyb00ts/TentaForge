@@ -34,34 +34,42 @@
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v10, v3, s[8:9]
         s_mul_i32 s26, s49, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v11, v3, s[8:9]
         s_mul_i32 s26, s50, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v12, v3, s[8:9]
         s_mul_i32 s26, s51, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v13, v3, s[8:9]
         s_mul_i32 s26, s52, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v14, v3, s[8:9]
         s_mul_i32 s26, s53, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v15, v3, s[8:9]
         s_mul_i32 s26, s54, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v16, v3, s[8:9]
         s_mul_i32 s26, s55, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v17, v3, s[8:9]
         s_mul_i32 s26, s17, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s26, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v4, v3, s[6:7]

@@ -20,6 +20,7 @@
         s_lshl_b32 s14, 4, s9
         v_add_nc_u32 v1, 0, v0
         v_lshlrev_b32 v1, 2, v1
+        s_wait_alu 0xfffe
         v_lshrrev_b32 v2, s11, v1
         v_lshlrev_b32 v2, s11, v2
         v_lshrrev_b32 v3, s8, v1

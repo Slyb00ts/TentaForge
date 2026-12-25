@@ -35,6 +35,7 @@
         global_load_dword v2, v2, s[8:9]
         v_add_nc_u32 v3, 32, v1
         v_cmp_gt_u32 s21, s18, v3
+        s_wait_alu 0xf1ff
         v_cndmask_b32 v3, 0, v3, s21
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v3, v3, s[8:9]
@@ -1284,8 +1285,10 @@
         s_add_u32 s4, s4, 4096
         s_addc_u32 s5, s5, 0
         v_add_co_u32 v44, vcc_lo, 64, v44
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v45, vcc_lo, 0, v45, vcc_lo
         v_add_co_u32 v46, vcc_lo, 64, v46
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, 0, v47, vcc_lo
         s_sub_u32 s22, s22, 1
         s_cmp_lg_u32 s22, 0

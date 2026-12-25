@@ -29,6 +29,7 @@
         v_cmp_gt_u32_e32 vcc_lo, s15, v5
         v_cndmask_b32_e64 v5, 0, v5, vcc_lo
         global_store_dword v1, v5, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         // arm this pass's page: a stream's word, and its record's reserved word
         v_cmp_gt_u32_e32 vcc_lo, s14, v0
@@ -38,6 +39,7 @@
         v_lshlrev_b32 v7, 4, v0
         v_add_u32 v7, 0x80c, v7
         global_store_dword v7, v6, s[10:11]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0

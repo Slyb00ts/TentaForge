@@ -16,18 +16,25 @@
         v_lshrrev_b32 v34, 28, \val
         v_and_b32 v34, 8, v34
         v_cmp_lt_f32 vcc_lo, v26, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v27, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v28, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v29, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v30, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v31, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v32, v35
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v34, vcc_lo, v34, 0, vcc_lo
         v_lshl_or_b32 \dst, v34, \shift, \dst
 .endm
@@ -90,6 +97,7 @@
         // A block whose scale is zero holds nothing, so it stores nothing — not even the sign of a
         // zero, which would otherwise survive as a code the decoder reads back as minus nothing.
         v_cmp_lt_f32 vcc_lo, 0, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v24, 0, v24, vcc_lo
         v_cndmask_b32 v25, 0, v25, vcc_lo
         global_store_dwordx2 v2, v[24:25], \dst

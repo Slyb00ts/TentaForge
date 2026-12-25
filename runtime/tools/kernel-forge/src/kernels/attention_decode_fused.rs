@@ -10,7 +10,6 @@ use super::attention_decode::{
 };
 use crate::asm::native_waits;
 use std::io;
-use std::path::Path;
 
 const BASE: &str = "attention_decode_gfx1201_v3.s";
 
@@ -27,8 +26,8 @@ fn rotate(low: u32, high: u32, cosine: u32, sine: u32, a: u32, b: u32) -> Vec<St
     ]
 }
 
-pub fn write(directory: &Path) -> io::Result<String> {
-    transform(&std::fs::read_to_string(directory.join(BASE))?, WHOLE)
+pub fn write() -> io::Result<String> {
+    transform(&super::attention_decode::write_at(WHOLE), WHOLE)
 }
 
 /// **The fused program over the dense engine's FP8 cache** (ADR-0050 amendment of 2026-11-27): the

@@ -129,28 +129,40 @@
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:0
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:0
         s_mov_b32 s30, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:512
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:512
         s_mov_b32 s30, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:1024
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:1024
 .Lsteps:
         // step s21 + 0, group 0: ask for the group 3 ahead and the next step's weights, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:1536
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:1536
         s_add_u32 s31, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v141, s29, v132
         v_add_u32 v142, s29, v133
         global_load_dwordx2 v[82:83], v141, s[6:7]
@@ -161,6 +173,7 @@
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_0
         s_cmp_eq_u32 s29, s52
@@ -353,14 +366,18 @@
 .Lskip0_0:
         // step s21 + 0, group 1: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:2048
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:2048
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_1
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -387,14 +404,18 @@
 .Lskip0_1:
         // step s21 + 0, group 2: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:2560
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:2560
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_2
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -421,14 +442,18 @@
 .Lskip0_2:
         // step s21 + 0, group 3: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:3072
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:3072
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_3
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -455,14 +480,18 @@
 .Lskip0_3:
         // step s21 + 0, group 4: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:3584
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:3584
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_4
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[100:103], v[32:39]
@@ -489,14 +518,18 @@
 .Lskip0_4:
         // step s21 + 0, group 5: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:4096
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:4096
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_5
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -523,14 +556,18 @@
 .Lskip0_5:
         // step s21 + 0, group 6: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:4608
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:4608
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_6
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -557,14 +594,18 @@
 .Lskip0_6:
         // step s21 + 0, group 7: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:5120
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:5120
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_7
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -591,14 +632,18 @@
 .Lskip0_7:
         // step s21 + 0, group 8: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:5632
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:5632
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_8
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[100:103], v[32:39]
@@ -625,14 +670,18 @@
 .Lskip0_8:
         // step s21 + 0, group 9: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:6144
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:6144
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_9
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -659,14 +708,18 @@
 .Lskip0_9:
         // step s21 + 0, group 10: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:6656
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:6656
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_10
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -693,14 +746,18 @@
 .Lskip0_10:
         // step s21 + 0, group 11: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:7168
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:7168
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_11
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -727,14 +784,18 @@
 .Lskip0_11:
         // step s21 + 0, group 12: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 0
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:7680
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:7680
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_12
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[100:103], v[32:39]
@@ -761,14 +822,18 @@
 .Lskip0_12:
         // step s21 + 0, group 13: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:0
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:0
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_13
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -795,14 +860,18 @@
 .Lskip0_13:
         // step s21 + 0, group 14: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:512
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:512
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_14
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -829,14 +898,18 @@
 .Lskip0_14:
         // step s21 + 0, group 15: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:1024
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:1024
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip0_15
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -844,14 +917,20 @@
 .Lskip0_15:
         // step s21 + 1, group 0: ask for the group 3 ahead and the next step's weights, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:1536
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:1536
         s_add_u32 s31, s21, 2
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v141, s29, v132
         v_add_u32 v142, s29, v133
         global_load_dwordx2 v[64:65], v141, s[6:7]
@@ -862,6 +941,7 @@
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_0
         s_cmp_eq_u32 s29, s52
@@ -1054,14 +1134,18 @@
 .Lskip1_0:
         // step s21 + 1, group 1: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:2048
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:2048
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_1
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -1088,14 +1172,18 @@
 .Lskip1_1:
         // step s21 + 1, group 2: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:2560
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:2560
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_2
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -1122,14 +1210,18 @@
 .Lskip1_2:
         // step s21 + 1, group 3: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:3072
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:3072
         s_wait_loadcnt 0xb
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_3
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -1156,14 +1248,18 @@
 .Lskip1_3:
         // step s21 + 1, group 4: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:3584
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:3584
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_4
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[100:103], v[32:39]
@@ -1190,14 +1286,18 @@
 .Lskip1_4:
         // step s21 + 1, group 5: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:4096
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:4096
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_5
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -1224,14 +1324,18 @@
 .Lskip1_5:
         // step s21 + 1, group 6: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:4608
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:4608
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_6
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -1258,14 +1362,18 @@
 .Lskip1_6:
         // step s21 + 1, group 7: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:5120
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:5120
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_7
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -1292,14 +1400,18 @@
 .Lskip1_7:
         // step s21 + 1, group 8: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:5632
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:5632
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_8
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[100:103], v[32:39]
@@ -1326,14 +1438,18 @@
 .Lskip1_8:
         // step s21 + 1, group 9: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:6144
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:6144
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_9
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -1360,14 +1476,18 @@
 .Lskip1_9:
         // step s21 + 1, group 10: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:6656
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:6656
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_10
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -1394,14 +1514,18 @@
 .Lskip1_10:
         // step s21 + 1, group 11: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:7168
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:7168
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_11
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -1428,14 +1552,18 @@
 .Lskip1_11:
         // step s21 + 1, group 12: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[124:127], v143, s[60:61] offset:7680
         global_load_dwordx4 v[128:131], v143, s[62:63] offset:7680
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_12
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[100:103], v[32:39]
@@ -1462,14 +1590,18 @@
 .Lskip1_12:
         // step s21 + 1, group 13: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 2
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[100:103], v143, s[60:61] offset:0
         global_load_dwordx4 v[104:107], v143, s[62:63] offset:0
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_13
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[108:111], v[32:39]
@@ -1496,14 +1628,18 @@
 .Lskip1_13:
         // step s21 + 1, group 14: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 2
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[108:111], v143, s[60:61] offset:512
         global_load_dwordx4 v[112:115], v143, s[62:63] offset:512
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_14
         v_wmma_f32_16x16x16_f16 v[32:39], v[8:11], v[116:119], v[32:39]
@@ -1530,14 +1666,18 @@
 .Lskip1_14:
         // step s21 + 1, group 15: ask for the group 3 ahead, then wait for this one
         s_add_u32 s30, s21, 2
+        s_wait_alu 0xfffe
         s_min_u32 s30, s30, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 13
+        s_wait_alu 0xfffe
         v_add_u32 v143, s30, v134
         global_load_dwordx4 v[116:119], v143, s[60:61] offset:1024
         global_load_dwordx4 v[120:123], v143, s[62:63] offset:1024
         s_wait_loadcnt 0x6
         // a step past the row's last is asked for (clamped) and not summed
         s_add_u32 s29, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s10
         s_cbranch_scc1 .Lskip1_15
         v_wmma_f32_16x16x16_f16 v[32:39], v[12:15], v[124:127], v[32:39]
@@ -1805,33 +1945,40 @@
         v_bfe_u32 v65, v33, 16, 1
         v_add3_u32 v65, v33, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v33, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v32, v65, v64, 0x7060302
         v_bfe_u32 v64, v34, 16, 1
         v_add3_u32 v64, v34, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v34, v34
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v35, 16, 1
         v_add3_u32 v65, v35, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v35, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v33, v65, v64, 0x7060302
         v_bfe_u32 v64, v36, 16, 1
         v_add3_u32 v64, v36, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v36, v36
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v37, 16, 1
         v_add3_u32 v65, v37, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v37, v37
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v34, v65, v64, 0x7060302
         v_bfe_u32 v64, v38, 16, 1
         v_add3_u32 v64, v38, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v38, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v39, 16, 1
         v_add3_u32 v65, v39, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v39, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v35, v65, v64, 0x7060302
         v_lshrrev_b32 v137, 1, v137
@@ -1847,37 +1994,45 @@
         v_bfe_u32 v64, v40, 16, 1
         v_add3_u32 v64, v40, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v40, v40
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v41, 16, 1
         v_add3_u32 v65, v41, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v41, v41
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v40, v65, v64, 0x7060302
         v_bfe_u32 v64, v42, 16, 1
         v_add3_u32 v64, v42, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v42, v42
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v43, 16, 1
         v_add3_u32 v65, v43, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v43, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v41, v65, v64, 0x7060302
         v_bfe_u32 v64, v44, 16, 1
         v_add3_u32 v64, v44, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v44, v44
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v45, 16, 1
         v_add3_u32 v65, v45, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v45, v45
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v42, v65, v64, 0x7060302
         v_bfe_u32 v64, v46, 16, 1
         v_add3_u32 v64, v46, v64, 0x7fff
         v_cmp_u_f32 vcc_lo, v46, v46
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v64, v64, 0x7fc00000, vcc_lo
         v_bfe_u32 v65, v47, 16, 1
         v_add3_u32 v65, v47, v65, 0x7fff
         v_cmp_u_f32 vcc_lo, v47, v47
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v65, v65, 0x7fc00000, vcc_lo
         v_perm_b32 v43, v65, v64, 0x7060302
         v_lshrrev_b32 v137, 1, v137

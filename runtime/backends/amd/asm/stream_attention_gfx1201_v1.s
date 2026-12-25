@@ -41,7 +41,9 @@
         s_cmp_ge_u32 1, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 1
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -50,7 +52,9 @@
         s_cmp_ge_u32 2, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -59,7 +63,9 @@
         s_cmp_ge_u32 3, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 3
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -68,7 +74,9 @@
         s_cmp_ge_u32 4, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 4
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -77,7 +85,9 @@
         s_cmp_ge_u32 5, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 5
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -86,7 +96,9 @@
         s_cmp_ge_u32 6, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 6
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -95,7 +107,9 @@
         s_cmp_ge_u32 7, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 7
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -104,7 +118,9 @@
         s_cmp_ge_u32 8, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 8
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -113,7 +129,9 @@
         s_cmp_ge_u32 9, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 9
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -122,7 +140,9 @@
         s_cmp_ge_u32 10, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 10
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -131,7 +151,9 @@
         s_cmp_ge_u32 11, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 11
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -140,7 +162,9 @@
         s_cmp_ge_u32 12, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 12
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -149,7 +173,9 @@
         s_cmp_ge_u32 13, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 13
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -158,7 +184,9 @@
         s_cmp_ge_u32 14, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 14
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -167,7 +195,9 @@
         s_cmp_ge_u32 15, s13
         s_cbranch_scc1 .La_qdone
         s_mul_i32 s29, s15, 15
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s29
+        s_wait_alu 0xfffe
         v_add_u32 v1, s29, v0
         v_lshlrev_b32 v1, 2, v1
         global_load_dword v2, v1, s[6:7]
@@ -233,6 +263,7 @@
         v_mov_b32 v4, 0
         s_mov_b32 s32, 0
 .La_chunk:
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s32, s27
         s_cbranch_scc1 .La_final
         v_add_u32 v7, s32, v0
@@ -2765,7 +2796,9 @@
         v_mul_f32 v161, s16, v161
         v_mul_f32 v162, s16, v162
         v_mul_f32 v163, s16, v163
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v148, 0xff800000, v148, vcc_lo
         v_cndmask_b32_e64 v149, 0xff800000, v149, vcc_lo
         v_cndmask_b32_e64 v150, 0xff800000, v150, vcc_lo
@@ -5430,8 +5463,11 @@
         s_add_u32 s35, s35, 1
         s_min_u32 s35, s35, 256
         s_add_u32 s36, s26, s32
+        s_wait_alu 0xfffe
         s_mul_i32 s36, s36, s18
+        s_wait_alu 0xfffe
         s_add_u32 s36, s36, s31
+        s_wait_alu 0xfffe
         v_add_u32 v17, s36, v0
         v_lshlrev_b32 v17, 1, v17
         v_mov_b32 v18, 32768
@@ -5440,7 +5476,9 @@
         // while the position before adds its own (banks v180.. and v28..), positions in ascending order
         s_lshl_b32 s40, s39, 3
 .La_pv8:
+        s_wait_alu 0xfffe
         s_add_u32 s36, s37, 8
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s36, s35
         s_cbranch_scc1 .La_pv
         v_mov_b32 v12, v17
@@ -5912,6 +5950,7 @@
         s_add_u32 s37, s37, 8
         s_branch .La_pv8
 .La_pv:
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s37, s35
         s_cbranch_scc0 .La_chunkdone
         global_load_u16 v20, v17, s[8:9]
@@ -5984,16 +6023,21 @@
 .La_final:
         // out[row][(kv head · G + h) · 256 + d] = acc_h / total_h
         s_mul_i32 s38, s21, s12
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, s13
         s_mul_i32 s40, s22, s13
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s40
         s_cmp_ge_u32 0, s13
         s_cbranch_scc1 .La_out
         v_rcp_f32 v132, v132
         s_nop 1
         v_mul_f32 v100, v100, v132
+        s_wait_alu 0xfffe
         s_add_u32 s41, s38, 0
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v100, s[4:5]
@@ -6003,7 +6047,9 @@
         s_nop 1
         v_mul_f32 v101, v101, v133
         s_add_u32 s41, s38, 1
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v101, s[4:5]
@@ -6013,7 +6059,9 @@
         s_nop 1
         v_mul_f32 v102, v102, v134
         s_add_u32 s41, s38, 2
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v102, s[4:5]
@@ -6023,7 +6071,9 @@
         s_nop 1
         v_mul_f32 v103, v103, v135
         s_add_u32 s41, s38, 3
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v103, s[4:5]
@@ -6033,7 +6083,9 @@
         s_nop 1
         v_mul_f32 v104, v104, v136
         s_add_u32 s41, s38, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v104, s[4:5]
@@ -6043,7 +6095,9 @@
         s_nop 1
         v_mul_f32 v105, v105, v137
         s_add_u32 s41, s38, 5
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v105, s[4:5]
@@ -6053,7 +6107,9 @@
         s_nop 1
         v_mul_f32 v106, v106, v138
         s_add_u32 s41, s38, 6
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v106, s[4:5]
@@ -6063,7 +6119,9 @@
         s_nop 1
         v_mul_f32 v107, v107, v139
         s_add_u32 s41, s38, 7
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v107, s[4:5]
@@ -6073,7 +6131,9 @@
         s_nop 1
         v_mul_f32 v108, v108, v140
         s_add_u32 s41, s38, 8
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v108, s[4:5]
@@ -6083,7 +6143,9 @@
         s_nop 1
         v_mul_f32 v109, v109, v141
         s_add_u32 s41, s38, 9
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v109, s[4:5]
@@ -6093,7 +6155,9 @@
         s_nop 1
         v_mul_f32 v110, v110, v142
         s_add_u32 s41, s38, 10
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v110, s[4:5]
@@ -6103,7 +6167,9 @@
         s_nop 1
         v_mul_f32 v111, v111, v143
         s_add_u32 s41, s38, 11
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v111, s[4:5]
@@ -6113,7 +6179,9 @@
         s_nop 1
         v_mul_f32 v112, v112, v144
         s_add_u32 s41, s38, 12
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v112, s[4:5]
@@ -6123,7 +6191,9 @@
         s_nop 1
         v_mul_f32 v113, v113, v145
         s_add_u32 s41, s38, 13
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v113, s[4:5]
@@ -6133,7 +6203,9 @@
         s_nop 1
         v_mul_f32 v114, v114, v146
         s_add_u32 s41, s38, 14
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v114, s[4:5]
@@ -6143,7 +6215,9 @@
         s_nop 1
         v_mul_f32 v115, v115, v147
         s_add_u32 s41, s38, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 8
+        s_wait_alu 0xfffe
         v_add_u32 v19, s41, v0
         v_lshlrev_b32 v19, 2, v19
         global_store_dword v19, v115, s[4:5]

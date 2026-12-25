@@ -528,7 +528,9 @@
         v_add_u32 v128, 8192, v128
         v_add_u32 v127, 8192, v127
         v_add_u32 v129, 8192, v129
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // the 2^k the weights carried, taken back

@@ -530,33 +530,40 @@
         v_bfe_u32 v89, v81, 16, 1
         v_add3_u32 v89, v81, v89, 0x7fff
         v_cmp_u_f32 vcc_lo, v81, v81
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
         v_perm_b32 v80, v89, v88, 0x7060302
         v_bfe_u32 v88, v82, 16, 1
         v_add3_u32 v88, v82, v88, 0x7fff
         v_cmp_u_f32 vcc_lo, v82, v82
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
         v_bfe_u32 v89, v83, 16, 1
         v_add3_u32 v89, v83, v89, 0x7fff
         v_cmp_u_f32 vcc_lo, v83, v83
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
         v_perm_b32 v81, v89, v88, 0x7060302
         v_bfe_u32 v88, v84, 16, 1
         v_add3_u32 v88, v84, v88, 0x7fff
         v_cmp_u_f32 vcc_lo, v84, v84
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
         v_bfe_u32 v89, v85, 16, 1
         v_add3_u32 v89, v85, v89, 0x7fff
         v_cmp_u_f32 vcc_lo, v85, v85
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
         v_perm_b32 v82, v89, v88, 0x7060302
         v_bfe_u32 v88, v86, 16, 1
         v_add3_u32 v88, v86, v88, 0x7fff
         v_cmp_u_f32 vcc_lo, v86, v86
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
         v_bfe_u32 v89, v87, 16, 1
         v_add3_u32 v89, v87, v89, 0x7fff
         v_cmp_u_f32 vcc_lo, v87, v87
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
         v_perm_b32 v83, v89, v88, 0x7060302
         v_lshrrev_b32 v100, 1, v100
@@ -592,6 +599,7 @@
         s_wait_loadcnt 0x0
         v_readfirstlane_b32 s64, v7
         s_add_u32 s64, s64, 1
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s64, s57
         s_cbranch_scc1 .Lfolded
         // the last: the counter back to zero for the next product, every other wave is past it
@@ -616,6 +624,7 @@
         s_lshl_b32 s65, 1, s38
         v_mov_b32 v6, v9
         global_load_dword v10, v6, s[60:61] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s65, 1
         s_cbranch_scc0 .Lfold_loaded
         v_add_u32 v6, s39, v6
@@ -760,6 +769,7 @@
         s_nop 1
         v_mul_f32 v7, v5, v4
         s_mul_i32 s66, s58, 1
+        s_wait_alu 0xfffe
         v_add_u32 v6, s66, v8
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
@@ -774,6 +784,7 @@
         v_mul_f32 v5, v5, v4
         v_add_f32 v7, v7, v5
         s_mul_i32 s66, s58, 2
+        s_wait_alu 0xfffe
         v_add_u32 v6, s66, v8
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
@@ -788,6 +799,7 @@
         v_mul_f32 v5, v5, v4
         v_add_f32 v7, v7, v5
         s_mul_i32 s66, s58, 3
+        s_wait_alu 0xfffe
         v_add_u32 v6, s66, v8
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
@@ -822,6 +834,7 @@
         v_mov_b32 v6, v9
         global_load_dword v10, v6, s[50:51] scope:SCOPE_DEV
         global_load_dword v28, v6, s[54:55] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s65, 1
         s_cbranch_scc0 .Lfold_silu_mul_loaded
         v_add_u32 v6, s39, v6

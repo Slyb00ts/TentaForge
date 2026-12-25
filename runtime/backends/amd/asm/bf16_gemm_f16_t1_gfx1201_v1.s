@@ -62,6 +62,7 @@
         // columns past the rows (their sums are never written).
         s_mul_i32 s24, s10, 512
         v_min_u32 v125, s13, v3
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v118, s24, v125
         v_lshlrev_b32 v124, 4, v4
         v_add_u32 v118, v118, v124
@@ -548,6 +549,7 @@
         s_wait_loadcnt 0x0
         v_readfirstlane_b32 s64, v7
         s_add_u32 s64, s64, 1
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s64, s57
         s_cbranch_scc1 .Lfolded
         // the last: the counter back to zero for the next product, every other wave is past it
@@ -572,6 +574,7 @@
         s_lshl_b32 s65, 1, s38
         v_mov_b32 v6, v9
         global_load_dword v10, v6, s[60:61] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s65, 1
         s_cbranch_scc0 .Lfold_loaded
         v_add_u32 v6, s39, v6
@@ -716,6 +719,7 @@
         s_nop 1
         v_mul_f32 v7, v5, v4
         s_mul_i32 s66, s58, 1
+        s_wait_alu 0xfffe
         v_add_u32 v6, s66, v8
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
@@ -730,6 +734,7 @@
         v_mul_f32 v5, v5, v4
         v_add_f32 v7, v7, v5
         s_mul_i32 s66, s58, 2
+        s_wait_alu 0xfffe
         v_add_u32 v6, s66, v8
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
@@ -744,6 +749,7 @@
         v_mul_f32 v5, v5, v4
         v_add_f32 v7, v7, v5
         s_mul_i32 s66, s58, 3
+        s_wait_alu 0xfffe
         v_add_u32 v6, s66, v8
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
@@ -778,6 +784,7 @@
         v_mov_b32 v6, v9
         global_load_dword v10, v6, s[50:51] scope:SCOPE_DEV
         global_load_dword v28, v6, s[54:55] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s65, 1
         s_cbranch_scc0 .Lfold_silu_mul_loaded
         v_add_u32 v6, s39, v6

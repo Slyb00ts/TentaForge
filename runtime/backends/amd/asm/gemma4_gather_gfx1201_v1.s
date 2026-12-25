@@ -58,13 +58,18 @@
 .Lg_nan:
         global_store_dword v10, v19, s[4:5]
         v_add_nc_u32 v10, 0x400, v10
+        s_wait_alu 0xfffe
         s_add_u32 s17, s17, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s17, s11
         s_cbranch_scc1 .Lg_nan
         s_endpgm
 .Lg_step:
+        s_wait_alu 0xfffe
         s_mul_i32 s18, s17, s23
+        s_wait_alu 0xfffe
         s_add_u32 s18, s18, s15
+        s_wait_alu 0xfffe
         v_add_nc_u32 v11, s18, v5
         v_add_nc_u32 v12, s18, v6
         v_add_nc_u32 v13, s18, v7
@@ -91,6 +96,7 @@
         global_store_dword v10, v19, s[4:5]
         v_add_nc_u32 v10, 0x400, v10
         s_add_u32 s17, s17, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s17, s11
         s_cbranch_scc1 .Lg_step
         s_endpgm

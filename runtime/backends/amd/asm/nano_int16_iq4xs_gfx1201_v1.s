@@ -1271,7 +1271,9 @@
         v_dual_fmac_f32 v62, v46, v5 :: v_dual_fmac_f32 v63, v47, v5
         s_sub_u32 s42, 8704, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 8704
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
@@ -1446,7 +1448,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 136, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 136
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s42, v1
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0
@@ -2067,7 +2071,9 @@
         v_dual_fmac_f32 v54, v38, v5 :: v_dual_fmac_f32 v55, v39, v5
         s_sub_u32 s42, 8704, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 8704
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
@@ -2408,7 +2414,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 136, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 136
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s42, v1
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0

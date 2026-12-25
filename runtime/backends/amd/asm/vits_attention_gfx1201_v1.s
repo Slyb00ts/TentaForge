@@ -46,9 +46,11 @@
         v_lshlrev_b32 v2, 2, v1
         ds_store_b32 v2, v3
         v_add_nc_u32 v1, 32, v1
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_branch .Lquery
 .Lqueried:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -88,12 +90,15 @@
         v_mul_f32 v4, v18, v14
         v_add_f32 v3, v3, v4
         v_add_nc_u32 v9, 16, v9
+        s_wait_alu 0xfffe
         s_add_u32 s33, s33, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s33, s17
         s_cbranch_scc1 .Lkey
         // where |j - i| <= W: s = s + sum over c of q'[c] * emb_k[j - i + W][c]
         v_subrev_nc_u32 v5, s32, v1
         s_lshl_b32 s34, s18, 1
+        s_wait_alu 0xfffe
         v_cmp_ge_u32 vcc_lo, s34, v5
         s_and_saveexec_b32 s35, vcc_lo
         s_cbranch_execz .Lunrelated
@@ -121,11 +126,14 @@
         v_add_f32 v6, v6, v4
         v_add_nc_u32 v2, 16, v2
         v_add_nc_u32 v9, 16, v9
+        s_wait_alu 0xfffe
         s_add_u32 s33, s33, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s33, s17
         s_cbranch_scc1 .Lrelative
         v_add_f32 v3, v3, v6
 .Lunrelated:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s35
         // the score into local memory; the lane's maximum
         v_lshlrev_b32 v2, 2, v1
@@ -135,6 +143,7 @@
         s_mov_b32 exec_lo, s31
         s_branch .Lscore
 .Lscored:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -142,10 +151,13 @@
         v_readlane_b32 s36, v10, 0
         s_mov_b32 s33, 1
 .Lfold:
+        s_wait_alu 0xfffe
         v_readlane_b32 s37, v10, s33
+        s_wait_alu 0xf1ff
         v_max_num_f32_e64 v11, s36, s37
         v_readfirstlane_b32 s36, v11
         s_add_u32 s33, s33, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s33, 32
         s_cbranch_scc1 .Lfold
         // e = exp(s - max) into local memory; sum from +0 one key after another (v20)
@@ -159,6 +171,7 @@
         ds_load_b32 v3, v2 offset:512
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
+        s_wait_alu 0xf1ff
         v_subrev_f32 v3, s36, v3
         v_cvt_f64_f32 v[40:41], v3
         // tenta-exp: NaN, above the overflow and below the underflow bound
@@ -246,11 +259,13 @@
         v_mov_b32 v57, 0x3ff
         v_add_nc_u32 v54, 0xfffffc01, v56
         v_cmp_lt_i32 vcc_lo, 0x3ff, v56
+        s_wait_alu 0xfffd
         v_cndmask_b32 v50, v50, v57, vcc_lo
         v_cndmask_b32 v51, v51, v54, vcc_lo
         v_mov_b32 v57, 0xfffffc18
         v_add_nc_u32 v54, 0x3e8, v56
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v56
+        s_wait_alu 0xfffd
         v_cndmask_b32 v50, v50, v54, vcc_lo
         v_cndmask_b32 v51, v51, v57, vcc_lo
         v_add_nc_u32 v50, 0x3ff, v50
@@ -262,6 +277,7 @@
         v_mul_f64 v[42:43], v[42:43], v[52:53]
         v_mul_f64 v[42:43], v[42:43], v[54:55]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v42, v42, 0, s46
         v_cndmask_b32_e64 v43, v43, 0, s46
         v_cndmask_b32_e64 v42, v42, 0, s45
@@ -271,18 +287,24 @@
         v_cndmask_b32_e64 v43, v43, v41, s44
         v_cvt_f32_f64 v3, v[42:43]
         ds_store_b32 v2, v3 offset:512
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         // this chunk's e added in key order: s39 = its length
         s_sub_u32 s39, s16, s38
+        s_wait_alu 0xfffe
         s_min_u32 s39, s39, 32
         s_mov_b32 s33, 0
 .Lsum:
+        s_wait_alu 0xfffe
         v_readlane_b32 s37, v3, s33
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s37, v20
         s_add_u32 s33, s33, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s33, s39
         s_cbranch_scc1 .Lsum
         s_add_u32 s38, s38, 32
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s38, s16
         s_cbranch_scc1 .Lexp
         s_wait_dscnt 0x0
@@ -307,13 +329,16 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v3, v11, v20, v4
         ds_store_b32 v2, v3 offset:512
         v_add_nc_u32 v1, 32, v1
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_branch .Lquotient
 .Lquotients:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -333,11 +358,14 @@
         ds_load_b32 v5, v9 offset:512
         v_mov_b32 v6, 0
         // rv where |j - i| <= W: emb_v[j - i + W][c]
+        s_wait_alu 0xfffe
         s_sub_u32 s34, s33, s32
         s_lshl_b32 s35, s18, 1
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s34, s35
         s_cbranch_scc1 .Lnorelative
         s_mul_i32 s34, s34, s29
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s34, v7
         global_load_dword v6, v8, s[12:13]
 .Lnorelative:
@@ -351,6 +379,7 @@
         v_add_nc_u32 v2, 4, v2
         v_add_nc_u32 v9, 4, v9
         s_add_u32 s33, s33, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s33, s16
         s_cbranch_scc1 .Lvalue
         v_mul_lo_u32 v2, v1, s26
@@ -360,5 +389,6 @@
         s_mov_b32 exec_lo, s31
         s_branch .Lchannel
 .Lchannels:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s31
         s_endpgm

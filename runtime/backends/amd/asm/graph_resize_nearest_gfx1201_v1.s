@@ -41,6 +41,7 @@
         s_movrels_b64 s[28:29], s[44:45]
         s_movrels_b64 s[30:31], s[46:47]
         v_lshlrev_b32 v5, 1, v2
+        s_wait_alu 0xfffe
         v_mul_hi_u32 v5, v5, s25
         v_lshrrev_b32 v5, s26, v5
         v_mul_lo_u32 v6, v5, s24

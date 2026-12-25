@@ -126,7 +126,7 @@ const _: () = assert!(PHASES_GROUP_SEGMENT >= super::stream::STREAM_NORM_SEGMENT
 /// packed its modules end to end and kept the order in a hand-written array — which is how the two
 /// orders came apart the moment there was one list. `TF-P02-055` step two.
 ///
-/// **Nine pages, which is the emitter's 33 280-byte image and the page it ends in.** It was sixteen
+/// **Nine pages, the emitter's image.** It was sixteen
 /// pages, a slot twice what any image needs, until TF-P02-068 phase C item 3 added five programs
 /// and the buffer below would have grown with them; see [`CODE_BYTES`] for why it must not.
 pub const MODULE_BYTES: u64 = 36_864;

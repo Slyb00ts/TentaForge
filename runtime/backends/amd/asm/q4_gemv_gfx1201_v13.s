@@ -128,5 +128,6 @@
 .Lstore:
         global_store_dword v24, v45, s[4:5]
         s_waitcnt vmcnt(0)
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s15
         s_endpgm

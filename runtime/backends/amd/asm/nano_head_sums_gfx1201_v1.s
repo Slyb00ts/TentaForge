@@ -179,6 +179,7 @@
         v_dual_fmac_f32 v122, s38, v5 :: v_dual_fmac_f32 v123, s39, v5
         v_dual_fmac_f32 v124, s38, v6 :: v_dual_fmac_f32 v125, s39, v6
         v_dual_fmac_f32 v126, s38, v7 :: v_dual_fmac_f32 v127, s39, v7
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s18, 1
         s_cbranch_scc1 .Lstore
         v_cvt_f32_f16 v4, v130.l
@@ -1484,6 +1485,7 @@
         v_dual_fmac_f32 v122, s38, v5 :: v_dual_fmac_f32 v123, s39, v5
         v_dual_fmac_f32 v124, s38, v6 :: v_dual_fmac_f32 v125, s39, v6
         v_dual_fmac_f32 v126, s38, v7 :: v_dual_fmac_f32 v127, s39, v7
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s18, 1
         s_cbranch_scc1 .Lstore
         v_cvt_f32_f16 v4, v130.l
@@ -2713,6 +2715,7 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_mul_i32 s46, s16, 16384
+        s_wait_alu 0xfffe
         s_add_u32 s10, s10, s46
         s_addc_u32 s11, s11, 0
         s_lshl_b32 s22, s17, 9

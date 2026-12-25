@@ -73,6 +73,7 @@
         v_add_f32 v54, v54, v54 row_shr:4 bound_ctrl:0
         v_add_f32 v54, v54, v54 row_shr:8 bound_ctrl:0
         v_readlane_b32 s15, v54, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v55, s15
         v_mul_f32 v55, s12, v55
         v_add_f32 v55, s13, v55

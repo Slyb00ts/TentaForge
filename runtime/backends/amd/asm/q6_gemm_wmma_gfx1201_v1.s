@@ -1113,7 +1113,9 @@
         v_add_u32 v158, 82, v158
         v_add_u32 v160, 146, v160
         v_sub_u32 v165, v165, 2048
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         v_lshlrev_b32 v171, 3, v4

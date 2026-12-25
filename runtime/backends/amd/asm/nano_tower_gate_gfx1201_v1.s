@@ -40,15 +40,20 @@
         v_or_b32 v1, s18, v1
         v_cmp_gt_u32 vcc_lo, s8, v1
         s_mov_b32 s20, vcc_lo
+        s_wait_alu 0xfffd
         v_cndmask_b32 v1, 0, v1, vcc_lo
         v_mul_lo_u32 v4, v1, s10
         s_lshl_b32 s18, s17, 9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s18, v4
         v_lshl_add_u32 v4, v2, 5, v4
         s_mul_i32 s18, s16, s9
+        s_wait_alu 0xfffe
         s_add_u32 s18, s18, s17
+        s_wait_alu 0xfffe
         s_mul_hi_u32 s19, s18, 4352
         s_mul_i32 s18, s18, 4352
+        s_wait_alu 0xfffe
         s_add_u32 s6, s6, s18
         s_addc_u32 s7, s7, s19
         v_lshlrev_b32 v6, 4, v0
@@ -492,6 +497,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -504,12 +510,14 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
         v_cndmask_b32_e64 v10, v10, 0, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
         v_dual_mul_f32 v64, v64, v16 :: v_dual_mul_f32 v65, v65, v17
@@ -531,6 +539,7 @@
         v_perm_b32 v28, v65, v64, 0x0c0c0501
         v_perm_b32 v29, v67, v66, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v69, v68, 0x0c0c0501
         v_perm_b32 v29, v71, v70, 0x05010c0c
@@ -590,6 +599,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -602,11 +612,13 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0, s22
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
@@ -629,6 +641,7 @@
         v_perm_b32 v28, v81, v80, 0x0c0c0501
         v_perm_b32 v29, v83, v82, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v85, v84, 0x0c0c0501
         v_perm_b32 v29, v87, v86, 0x05010c0c
@@ -688,6 +701,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -700,11 +714,13 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0, s22
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
@@ -727,6 +743,7 @@
         v_perm_b32 v28, v97, v96, 0x0c0c0501
         v_perm_b32 v29, v99, v98, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v101, v100, 0x0c0c0501
         v_perm_b32 v29, v103, v102, 0x05010c0c
@@ -786,6 +803,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v60, v8
         v_div_scale_f32 v11, null, v8, v8, v60
@@ -798,11 +816,13 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v16, v11, v8, v60
         v_cmp_class_f32 s21, v8, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v8
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v10, v10, 0, s22
         v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
         v_mov_b32 v17, v16
@@ -825,6 +845,7 @@
         v_perm_b32 v28, v113, v112, 0x0c0c0501
         v_perm_b32 v29, v115, v114, 0x05010c0c
         v_or_b32 v24, v28, v29
+        s_wait_alu 0xfffe
         v_cndmask_b32 v24, v24, v61, vcc_lo
         v_perm_b32 v28, v117, v116, 0x0c0c0501
         v_perm_b32 v29, v119, v118, 0x05010c0c

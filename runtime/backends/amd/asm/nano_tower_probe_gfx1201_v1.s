@@ -34,6 +34,7 @@
         v_cmp_class_f32 s21, v24, 0x203
         v_cndmask_b32_e64 v41, 0, 1, s21
         v_cmp_class_f32 s21, v25, 0x203
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v42, 0, 1, s21
         v_mov_b32 v43, 1
         v_cmp_eq_u32 vcc_lo, 0, v27

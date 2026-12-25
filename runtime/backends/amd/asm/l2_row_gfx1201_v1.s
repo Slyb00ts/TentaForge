@@ -67,6 +67,7 @@
         v_sub_u32 v34, v30, v34
         v_cmp_ge_u32 vcc_lo, v34, s37
         v_mov_b32 v30, s37
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, 0, v30, vcc_lo
         v_sub_u32 v34, v34, v30
         v_mov_b32 v30, 1
@@ -107,8 +108,10 @@
         v_fmac_f32 v2, v17, v17
         v_fmac_f32 v2, v18, v18
         v_fmac_f32 v2, v19, v19
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lsum
         // across the wave, then across the workgroup
@@ -123,10 +126,12 @@
         v_lshrrev_b32 v7, 5, v0
         v_and_b32 v8, 31, v0
         v_lshlrev_b32 v9, 2, v7
+        s_wait_alu 0xf1ff
         v_mov_b32 v10, s18
         v_cmp_eq_u32 vcc_lo, 0, v8
         s_and_saveexec_b32 s17, vcc_lo
         ds_store_b32 v9, v10
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -172,6 +177,7 @@
         s_cmp_eq_u64 s[34:35], 0
         s_cselect_b32 s33, 0, 1
 .Lscale:
+        s_wait_alu 0xfffe
         v_add_u32 v3, s16, v1
         v_cmp_lt_u32 vcc_lo, v3, s10
         s_and_saveexec_b32 s17, vcc_lo
@@ -245,8 +251,10 @@
         global_store_dwordx2 v31, v[29:30], s[22:23]
 .Lhalfstored:
 .Lnohalf:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lscale
         s_wait_loadcnt 0x0

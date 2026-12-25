@@ -25,9 +25,11 @@
         v_add_u32 v2, s22, v0
         v_lshlrev_b32 v2, 2, v2
         s_mul_i32 s22, s21, s18
+        s_wait_alu 0xfffe
         v_add_u32 v3, s22, v0
         v_lshlrev_b32 v3, 2, v3
         s_mul_i32 s22, s21, s19
+        s_wait_alu 0xfffe
         v_add_u32 v4, s22, v0
         v_lshlrev_b32 v4, 2, v4
         global_load_dword v6, v3, s[6:7]
@@ -79,10 +81,13 @@
         v_cmp_gt_f32 vcc_lo, 4.0, v63
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
+        s_wait_alu 0xfffe
         v_and_b32 v67, s23, v16
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v16, v66, v67
         // narrowed as mx_quantize narrows it; the low half is this value
@@ -103,6 +108,7 @@
         v_sub_u32 v21, v22, v21
         v_cmp_ge_u32 vcc_lo, v21, s33
         v_mov_b32 v22, s33
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, 0, v22, vcc_lo
         v_sub_u32 v21, v21, v22
         v_mov_b32 v22, 1
@@ -152,6 +158,7 @@
         v_sub_u32 v21, v22, v21
         v_cmp_ge_u32 vcc_lo, v21, s33
         v_mov_b32 v22, s33
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, 0, v22, vcc_lo
         v_sub_u32 v21, v21, v22
         v_mov_b32 v22, 1

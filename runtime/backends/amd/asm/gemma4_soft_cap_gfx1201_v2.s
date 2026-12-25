@@ -91,6 +91,7 @@
         v_fma_f32 v34, v30, v33, v32
         v_fmac_f32 v33, v34, v31
         v_fmac_f32 v32, v30, v33
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v30, v32, v31, v33
         v_div_fixup_f32 v18, v30, v15, v17
         v_sub_f32 v18, 1.0, v18
@@ -98,11 +99,14 @@
         s_mov_b32 exec_lo, s14
         // y: far, the near form below 0.625, a below 2^-12, 1 from 9.5 (v19); the sign of t put back
         v_cmp_gt_f32 vcc_lo, 0x3f200000, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v18, v10, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x39800000, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v19, v7, vcc_lo
         v_mov_b32 v20, 1.0
         v_cmp_le_f32 vcc_lo, 0x41180000, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v19, v20, vcc_lo
         v_and_b32 v21, 0x80000000, v6
         v_or_b32 v19, v19, v21
@@ -110,6 +114,7 @@
         v_mul_f32 v19, s7, v19
         v_and_b32 v22, 0x7fffffff, v3
         v_cmp_gt_u32 vcc_lo, 0x7f800000, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v19, vcc_lo
         global_store_dword v2, v3, s[4:5]
 .Ldone:

@@ -121,15 +121,20 @@
         v_lshlrev_b32 v18, 2, v0
         v_add_u32 v18, s26, v18
         v_add_u32 v19, s24, v18
+        s_wait_alu 0xfffe
         v_add_u32 v18, s23, v18
         global_store_dword v18, v16, s[4:5]
         global_store_dword v19, v17, s[6:7]
         // the key scale, from lane zero: block + 16 * row + head * 64 + p * 4
         s_mul_i32 s26, s21, 64
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, 8192
         s_lshl_b32 s27, s19, 2
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s27
+        s_wait_alu 0xfffe
         s_add_u32 s26, s23, s26
+        s_wait_alu 0xfffe
         v_mov_b32 v20, s26
         v_cmp_eq_u32_e32 vcc_lo, 0, v0
         s_and_saveexec_b32 s27, vcc_lo

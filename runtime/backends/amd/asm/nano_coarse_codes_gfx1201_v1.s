@@ -635,2304 +635,3056 @@
         v_writelane_b32 v104, s44, 0
         v_lshlrev_b32 v5, 30, v8
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s45, 1
         v_lshlrev_b32 v5, 29, v8
         v_cmp_gt_i32 s46, 0, v5
         v_writelane_b32 v104, s46, 2
         v_lshlrev_b32 v5, 28, v8
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s47, 3
         v_lshlrev_b32 v5, 27, v8
         v_cmp_gt_i32 s48, 0, v5
         v_writelane_b32 v104, s48, 4
         v_lshlrev_b32 v5, 26, v8
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s49, 5
         v_lshlrev_b32 v5, 25, v8
         v_cmp_gt_i32 s50, 0, v5
         v_writelane_b32 v104, s50, 6
         v_lshlrev_b32 v5, 24, v8
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s51, 7
         v_lshlrev_b32 v5, 31, v9
         v_cmp_gt_i32 s52, 0, v5
         v_writelane_b32 v104, s52, 8
         v_lshlrev_b32 v5, 30, v9
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s53, 9
         v_lshlrev_b32 v5, 29, v9
         v_cmp_gt_i32 s54, 0, v5
         v_writelane_b32 v104, s54, 10
         v_lshlrev_b32 v5, 28, v9
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s55, 11
         v_lshlrev_b32 v5, 27, v9
         v_cmp_gt_i32 s56, 0, v5
         v_writelane_b32 v104, s56, 12
         v_lshlrev_b32 v5, 26, v9
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s57, 13
         v_lshlrev_b32 v5, 25, v9
         v_cmp_gt_i32 s58, 0, v5
         v_writelane_b32 v104, s58, 14
         v_lshlrev_b32 v5, 24, v9
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s59, 15
         v_lshlrev_b32 v5, 31, v10
         v_cmp_gt_i32 s60, 0, v5
         v_writelane_b32 v104, s60, 16
         v_lshlrev_b32 v5, 30, v10
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s61, 17
         v_lshlrev_b32 v5, 29, v10
         v_cmp_gt_i32 s62, 0, v5
         v_writelane_b32 v104, s62, 18
         v_lshlrev_b32 v5, 28, v10
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s63, 19
         v_lshlrev_b32 v5, 27, v10
         v_cmp_gt_i32 s64, 0, v5
         v_writelane_b32 v104, s64, 20
         v_lshlrev_b32 v5, 26, v10
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s65, 21
         v_lshlrev_b32 v5, 25, v10
         v_cmp_gt_i32 s66, 0, v5
         v_writelane_b32 v104, s66, 22
         v_lshlrev_b32 v5, 24, v10
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s67, 23
         v_lshlrev_b32 v5, 31, v11
         v_cmp_gt_i32 s68, 0, v5
         v_writelane_b32 v104, s68, 24
         v_lshlrev_b32 v5, 30, v11
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s69, 25
         v_lshlrev_b32 v5, 29, v11
         v_cmp_gt_i32 s70, 0, v5
         v_writelane_b32 v104, s70, 26
         v_lshlrev_b32 v5, 28, v11
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s71, 27
         v_lshlrev_b32 v5, 27, v11
         v_cmp_gt_i32 s72, 0, v5
         v_writelane_b32 v104, s72, 28
         v_lshlrev_b32 v5, 26, v11
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s73, 29
         v_lshlrev_b32 v5, 25, v11
         v_cmp_gt_i32 s74, 0, v5
         v_writelane_b32 v104, s74, 30
         v_lshlrev_b32 v5, 24, v11
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v104, s75, 31
         v_lshlrev_b32 v5, 31, v12
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s44, 0
         v_lshlrev_b32 v5, 30, v12
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s45, 1
         v_lshlrev_b32 v5, 29, v12
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s46, 2
         v_lshlrev_b32 v5, 28, v12
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s47, 3
         v_lshlrev_b32 v5, 27, v12
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s48, 4
         v_lshlrev_b32 v5, 26, v12
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s49, 5
         v_lshlrev_b32 v5, 25, v12
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s50, 6
         v_lshlrev_b32 v5, 24, v12
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s51, 7
         v_lshlrev_b32 v5, 31, v13
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s52, 8
         v_lshlrev_b32 v5, 30, v13
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s53, 9
         v_lshlrev_b32 v5, 29, v13
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s54, 10
         v_lshlrev_b32 v5, 28, v13
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s55, 11
         v_lshlrev_b32 v5, 27, v13
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s56, 12
         v_lshlrev_b32 v5, 26, v13
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s57, 13
         v_lshlrev_b32 v5, 25, v13
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s58, 14
         v_lshlrev_b32 v5, 24, v13
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s59, 15
         v_lshlrev_b32 v5, 31, v14
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s60, 16
         v_lshlrev_b32 v5, 30, v14
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s61, 17
         v_lshlrev_b32 v5, 29, v14
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s62, 18
         v_lshlrev_b32 v5, 28, v14
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s63, 19
         v_lshlrev_b32 v5, 27, v14
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s64, 20
         v_lshlrev_b32 v5, 26, v14
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s65, 21
         v_lshlrev_b32 v5, 25, v14
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s66, 22
         v_lshlrev_b32 v5, 24, v14
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s67, 23
         v_lshlrev_b32 v5, 31, v15
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s68, 24
         v_lshlrev_b32 v5, 30, v15
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s69, 25
         v_lshlrev_b32 v5, 29, v15
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s70, 26
         v_lshlrev_b32 v5, 28, v15
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s71, 27
         v_lshlrev_b32 v5, 27, v15
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s72, 28
         v_lshlrev_b32 v5, 26, v15
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s73, 29
         v_lshlrev_b32 v5, 25, v15
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s74, 30
         v_lshlrev_b32 v5, 24, v15
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v105, s75, 31
         v_lshlrev_b32 v5, 31, v16
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s44, 0
         v_lshlrev_b32 v5, 30, v16
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s45, 1
         v_lshlrev_b32 v5, 29, v16
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s46, 2
         v_lshlrev_b32 v5, 28, v16
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s47, 3
         v_lshlrev_b32 v5, 27, v16
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s48, 4
         v_lshlrev_b32 v5, 26, v16
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s49, 5
         v_lshlrev_b32 v5, 25, v16
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s50, 6
         v_lshlrev_b32 v5, 24, v16
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s51, 7
         v_lshlrev_b32 v5, 31, v17
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s52, 8
         v_lshlrev_b32 v5, 30, v17
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s53, 9
         v_lshlrev_b32 v5, 29, v17
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s54, 10
         v_lshlrev_b32 v5, 28, v17
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s55, 11
         v_lshlrev_b32 v5, 27, v17
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s56, 12
         v_lshlrev_b32 v5, 26, v17
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s57, 13
         v_lshlrev_b32 v5, 25, v17
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s58, 14
         v_lshlrev_b32 v5, 24, v17
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s59, 15
         v_lshlrev_b32 v5, 31, v18
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s60, 16
         v_lshlrev_b32 v5, 30, v18
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s61, 17
         v_lshlrev_b32 v5, 29, v18
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s62, 18
         v_lshlrev_b32 v5, 28, v18
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s63, 19
         v_lshlrev_b32 v5, 27, v18
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s64, 20
         v_lshlrev_b32 v5, 26, v18
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s65, 21
         v_lshlrev_b32 v5, 25, v18
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s66, 22
         v_lshlrev_b32 v5, 24, v18
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s67, 23
         v_lshlrev_b32 v5, 31, v19
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s68, 24
         v_lshlrev_b32 v5, 30, v19
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s69, 25
         v_lshlrev_b32 v5, 29, v19
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s70, 26
         v_lshlrev_b32 v5, 28, v19
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s71, 27
         v_lshlrev_b32 v5, 27, v19
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s72, 28
         v_lshlrev_b32 v5, 26, v19
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s73, 29
         v_lshlrev_b32 v5, 25, v19
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s74, 30
         v_lshlrev_b32 v5, 24, v19
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v106, s75, 31
         v_lshlrev_b32 v5, 31, v20
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s44, 0
         v_lshlrev_b32 v5, 30, v20
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s45, 1
         v_lshlrev_b32 v5, 29, v20
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s46, 2
         v_lshlrev_b32 v5, 28, v20
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s47, 3
         v_lshlrev_b32 v5, 27, v20
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s48, 4
         v_lshlrev_b32 v5, 26, v20
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s49, 5
         v_lshlrev_b32 v5, 25, v20
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s50, 6
         v_lshlrev_b32 v5, 24, v20
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s51, 7
         v_lshlrev_b32 v5, 31, v21
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s52, 8
         v_lshlrev_b32 v5, 30, v21
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s53, 9
         v_lshlrev_b32 v5, 29, v21
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s54, 10
         v_lshlrev_b32 v5, 28, v21
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s55, 11
         v_lshlrev_b32 v5, 27, v21
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s56, 12
         v_lshlrev_b32 v5, 26, v21
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s57, 13
         v_lshlrev_b32 v5, 25, v21
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s58, 14
         v_lshlrev_b32 v5, 24, v21
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s59, 15
         v_lshlrev_b32 v5, 31, v22
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s60, 16
         v_lshlrev_b32 v5, 30, v22
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s61, 17
         v_lshlrev_b32 v5, 29, v22
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s62, 18
         v_lshlrev_b32 v5, 28, v22
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s63, 19
         v_lshlrev_b32 v5, 27, v22
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s64, 20
         v_lshlrev_b32 v5, 26, v22
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s65, 21
         v_lshlrev_b32 v5, 25, v22
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s66, 22
         v_lshlrev_b32 v5, 24, v22
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s67, 23
         v_lshlrev_b32 v5, 31, v23
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s68, 24
         v_lshlrev_b32 v5, 30, v23
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s69, 25
         v_lshlrev_b32 v5, 29, v23
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s70, 26
         v_lshlrev_b32 v5, 28, v23
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s71, 27
         v_lshlrev_b32 v5, 27, v23
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s72, 28
         v_lshlrev_b32 v5, 26, v23
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s73, 29
         v_lshlrev_b32 v5, 25, v23
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s74, 30
         v_lshlrev_b32 v5, 24, v23
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v107, s75, 31
         v_lshlrev_b32 v5, 31, v24
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s44, 0
         v_lshlrev_b32 v5, 30, v24
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s45, 1
         v_lshlrev_b32 v5, 29, v24
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s46, 2
         v_lshlrev_b32 v5, 28, v24
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s47, 3
         v_lshlrev_b32 v5, 27, v24
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s48, 4
         v_lshlrev_b32 v5, 26, v24
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s49, 5
         v_lshlrev_b32 v5, 25, v24
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s50, 6
         v_lshlrev_b32 v5, 24, v24
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s51, 7
         v_lshlrev_b32 v5, 31, v25
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s52, 8
         v_lshlrev_b32 v5, 30, v25
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s53, 9
         v_lshlrev_b32 v5, 29, v25
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s54, 10
         v_lshlrev_b32 v5, 28, v25
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s55, 11
         v_lshlrev_b32 v5, 27, v25
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s56, 12
         v_lshlrev_b32 v5, 26, v25
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s57, 13
         v_lshlrev_b32 v5, 25, v25
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s58, 14
         v_lshlrev_b32 v5, 24, v25
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s59, 15
         v_lshlrev_b32 v5, 31, v26
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s60, 16
         v_lshlrev_b32 v5, 30, v26
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s61, 17
         v_lshlrev_b32 v5, 29, v26
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s62, 18
         v_lshlrev_b32 v5, 28, v26
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s63, 19
         v_lshlrev_b32 v5, 27, v26
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s64, 20
         v_lshlrev_b32 v5, 26, v26
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s65, 21
         v_lshlrev_b32 v5, 25, v26
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s66, 22
         v_lshlrev_b32 v5, 24, v26
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s67, 23
         v_lshlrev_b32 v5, 31, v27
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s68, 24
         v_lshlrev_b32 v5, 30, v27
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s69, 25
         v_lshlrev_b32 v5, 29, v27
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s70, 26
         v_lshlrev_b32 v5, 28, v27
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s71, 27
         v_lshlrev_b32 v5, 27, v27
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s72, 28
         v_lshlrev_b32 v5, 26, v27
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s73, 29
         v_lshlrev_b32 v5, 25, v27
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s74, 30
         v_lshlrev_b32 v5, 24, v27
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v108, s75, 31
         v_lshlrev_b32 v5, 31, v28
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s44, 0
         v_lshlrev_b32 v5, 30, v28
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s45, 1
         v_lshlrev_b32 v5, 29, v28
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s46, 2
         v_lshlrev_b32 v5, 28, v28
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s47, 3
         v_lshlrev_b32 v5, 27, v28
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s48, 4
         v_lshlrev_b32 v5, 26, v28
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s49, 5
         v_lshlrev_b32 v5, 25, v28
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s50, 6
         v_lshlrev_b32 v5, 24, v28
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s51, 7
         v_lshlrev_b32 v5, 31, v29
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s52, 8
         v_lshlrev_b32 v5, 30, v29
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s53, 9
         v_lshlrev_b32 v5, 29, v29
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s54, 10
         v_lshlrev_b32 v5, 28, v29
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s55, 11
         v_lshlrev_b32 v5, 27, v29
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s56, 12
         v_lshlrev_b32 v5, 26, v29
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s57, 13
         v_lshlrev_b32 v5, 25, v29
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s58, 14
         v_lshlrev_b32 v5, 24, v29
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s59, 15
         v_lshlrev_b32 v5, 31, v30
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s60, 16
         v_lshlrev_b32 v5, 30, v30
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s61, 17
         v_lshlrev_b32 v5, 29, v30
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s62, 18
         v_lshlrev_b32 v5, 28, v30
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s63, 19
         v_lshlrev_b32 v5, 27, v30
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s64, 20
         v_lshlrev_b32 v5, 26, v30
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s65, 21
         v_lshlrev_b32 v5, 25, v30
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s66, 22
         v_lshlrev_b32 v5, 24, v30
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s67, 23
         v_lshlrev_b32 v5, 31, v31
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s68, 24
         v_lshlrev_b32 v5, 30, v31
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s69, 25
         v_lshlrev_b32 v5, 29, v31
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s70, 26
         v_lshlrev_b32 v5, 28, v31
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s71, 27
         v_lshlrev_b32 v5, 27, v31
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s72, 28
         v_lshlrev_b32 v5, 26, v31
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s73, 29
         v_lshlrev_b32 v5, 25, v31
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s74, 30
         v_lshlrev_b32 v5, 24, v31
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v109, s75, 31
         v_lshlrev_b32 v5, 31, v32
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s44, 0
         v_lshlrev_b32 v5, 30, v32
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s45, 1
         v_lshlrev_b32 v5, 29, v32
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s46, 2
         v_lshlrev_b32 v5, 28, v32
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s47, 3
         v_lshlrev_b32 v5, 27, v32
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s48, 4
         v_lshlrev_b32 v5, 26, v32
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s49, 5
         v_lshlrev_b32 v5, 25, v32
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s50, 6
         v_lshlrev_b32 v5, 24, v32
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s51, 7
         v_lshlrev_b32 v5, 31, v33
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s52, 8
         v_lshlrev_b32 v5, 30, v33
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s53, 9
         v_lshlrev_b32 v5, 29, v33
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s54, 10
         v_lshlrev_b32 v5, 28, v33
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s55, 11
         v_lshlrev_b32 v5, 27, v33
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s56, 12
         v_lshlrev_b32 v5, 26, v33
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s57, 13
         v_lshlrev_b32 v5, 25, v33
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s58, 14
         v_lshlrev_b32 v5, 24, v33
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s59, 15
         v_lshlrev_b32 v5, 31, v34
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s60, 16
         v_lshlrev_b32 v5, 30, v34
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s61, 17
         v_lshlrev_b32 v5, 29, v34
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s62, 18
         v_lshlrev_b32 v5, 28, v34
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s63, 19
         v_lshlrev_b32 v5, 27, v34
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s64, 20
         v_lshlrev_b32 v5, 26, v34
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s65, 21
         v_lshlrev_b32 v5, 25, v34
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s66, 22
         v_lshlrev_b32 v5, 24, v34
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s67, 23
         v_lshlrev_b32 v5, 31, v35
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s68, 24
         v_lshlrev_b32 v5, 30, v35
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s69, 25
         v_lshlrev_b32 v5, 29, v35
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s70, 26
         v_lshlrev_b32 v5, 28, v35
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s71, 27
         v_lshlrev_b32 v5, 27, v35
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s72, 28
         v_lshlrev_b32 v5, 26, v35
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s73, 29
         v_lshlrev_b32 v5, 25, v35
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s74, 30
         v_lshlrev_b32 v5, 24, v35
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v110, s75, 31
         v_lshlrev_b32 v5, 31, v36
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s44, 0
         v_lshlrev_b32 v5, 30, v36
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s45, 1
         v_lshlrev_b32 v5, 29, v36
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s46, 2
         v_lshlrev_b32 v5, 28, v36
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s47, 3
         v_lshlrev_b32 v5, 27, v36
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s48, 4
         v_lshlrev_b32 v5, 26, v36
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s49, 5
         v_lshlrev_b32 v5, 25, v36
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s50, 6
         v_lshlrev_b32 v5, 24, v36
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s51, 7
         v_lshlrev_b32 v5, 31, v37
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s52, 8
         v_lshlrev_b32 v5, 30, v37
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s53, 9
         v_lshlrev_b32 v5, 29, v37
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s54, 10
         v_lshlrev_b32 v5, 28, v37
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s55, 11
         v_lshlrev_b32 v5, 27, v37
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s56, 12
         v_lshlrev_b32 v5, 26, v37
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s57, 13
         v_lshlrev_b32 v5, 25, v37
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s58, 14
         v_lshlrev_b32 v5, 24, v37
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s59, 15
         v_lshlrev_b32 v5, 31, v38
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s60, 16
         v_lshlrev_b32 v5, 30, v38
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s61, 17
         v_lshlrev_b32 v5, 29, v38
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s62, 18
         v_lshlrev_b32 v5, 28, v38
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s63, 19
         v_lshlrev_b32 v5, 27, v38
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s64, 20
         v_lshlrev_b32 v5, 26, v38
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s65, 21
         v_lshlrev_b32 v5, 25, v38
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s66, 22
         v_lshlrev_b32 v5, 24, v38
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s67, 23
         v_lshlrev_b32 v5, 31, v39
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s68, 24
         v_lshlrev_b32 v5, 30, v39
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s69, 25
         v_lshlrev_b32 v5, 29, v39
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s70, 26
         v_lshlrev_b32 v5, 28, v39
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s71, 27
         v_lshlrev_b32 v5, 27, v39
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s72, 28
         v_lshlrev_b32 v5, 26, v39
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s73, 29
         v_lshlrev_b32 v5, 25, v39
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s74, 30
         v_lshlrev_b32 v5, 24, v39
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v111, s75, 31
         v_lshlrev_b32 v5, 31, v40
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s44, 0
         v_lshlrev_b32 v5, 30, v40
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s45, 1
         v_lshlrev_b32 v5, 29, v40
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s46, 2
         v_lshlrev_b32 v5, 28, v40
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s47, 3
         v_lshlrev_b32 v5, 27, v40
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s48, 4
         v_lshlrev_b32 v5, 26, v40
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s49, 5
         v_lshlrev_b32 v5, 25, v40
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s50, 6
         v_lshlrev_b32 v5, 24, v40
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s51, 7
         v_lshlrev_b32 v5, 31, v41
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s52, 8
         v_lshlrev_b32 v5, 30, v41
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s53, 9
         v_lshlrev_b32 v5, 29, v41
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s54, 10
         v_lshlrev_b32 v5, 28, v41
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s55, 11
         v_lshlrev_b32 v5, 27, v41
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s56, 12
         v_lshlrev_b32 v5, 26, v41
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s57, 13
         v_lshlrev_b32 v5, 25, v41
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s58, 14
         v_lshlrev_b32 v5, 24, v41
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s59, 15
         v_lshlrev_b32 v5, 31, v42
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s60, 16
         v_lshlrev_b32 v5, 30, v42
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s61, 17
         v_lshlrev_b32 v5, 29, v42
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s62, 18
         v_lshlrev_b32 v5, 28, v42
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s63, 19
         v_lshlrev_b32 v5, 27, v42
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s64, 20
         v_lshlrev_b32 v5, 26, v42
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s65, 21
         v_lshlrev_b32 v5, 25, v42
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s66, 22
         v_lshlrev_b32 v5, 24, v42
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s67, 23
         v_lshlrev_b32 v5, 31, v43
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s68, 24
         v_lshlrev_b32 v5, 30, v43
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s69, 25
         v_lshlrev_b32 v5, 29, v43
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s70, 26
         v_lshlrev_b32 v5, 28, v43
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s71, 27
         v_lshlrev_b32 v5, 27, v43
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s72, 28
         v_lshlrev_b32 v5, 26, v43
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s73, 29
         v_lshlrev_b32 v5, 25, v43
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s74, 30
         v_lshlrev_b32 v5, 24, v43
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v112, s75, 31
         v_lshlrev_b32 v5, 31, v44
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s44, 0
         v_lshlrev_b32 v5, 30, v44
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s45, 1
         v_lshlrev_b32 v5, 29, v44
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s46, 2
         v_lshlrev_b32 v5, 28, v44
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s47, 3
         v_lshlrev_b32 v5, 27, v44
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s48, 4
         v_lshlrev_b32 v5, 26, v44
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s49, 5
         v_lshlrev_b32 v5, 25, v44
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s50, 6
         v_lshlrev_b32 v5, 24, v44
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s51, 7
         v_lshlrev_b32 v5, 31, v45
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s52, 8
         v_lshlrev_b32 v5, 30, v45
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s53, 9
         v_lshlrev_b32 v5, 29, v45
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s54, 10
         v_lshlrev_b32 v5, 28, v45
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s55, 11
         v_lshlrev_b32 v5, 27, v45
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s56, 12
         v_lshlrev_b32 v5, 26, v45
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s57, 13
         v_lshlrev_b32 v5, 25, v45
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s58, 14
         v_lshlrev_b32 v5, 24, v45
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s59, 15
         v_lshlrev_b32 v5, 31, v46
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s60, 16
         v_lshlrev_b32 v5, 30, v46
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s61, 17
         v_lshlrev_b32 v5, 29, v46
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s62, 18
         v_lshlrev_b32 v5, 28, v46
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s63, 19
         v_lshlrev_b32 v5, 27, v46
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s64, 20
         v_lshlrev_b32 v5, 26, v46
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s65, 21
         v_lshlrev_b32 v5, 25, v46
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s66, 22
         v_lshlrev_b32 v5, 24, v46
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s67, 23
         v_lshlrev_b32 v5, 31, v47
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s68, 24
         v_lshlrev_b32 v5, 30, v47
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s69, 25
         v_lshlrev_b32 v5, 29, v47
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s70, 26
         v_lshlrev_b32 v5, 28, v47
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s71, 27
         v_lshlrev_b32 v5, 27, v47
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s72, 28
         v_lshlrev_b32 v5, 26, v47
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s73, 29
         v_lshlrev_b32 v5, 25, v47
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s74, 30
         v_lshlrev_b32 v5, 24, v47
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v113, s75, 31
         v_lshlrev_b32 v5, 31, v48
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s44, 0
         v_lshlrev_b32 v5, 30, v48
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s45, 1
         v_lshlrev_b32 v5, 29, v48
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s46, 2
         v_lshlrev_b32 v5, 28, v48
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s47, 3
         v_lshlrev_b32 v5, 27, v48
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s48, 4
         v_lshlrev_b32 v5, 26, v48
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s49, 5
         v_lshlrev_b32 v5, 25, v48
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s50, 6
         v_lshlrev_b32 v5, 24, v48
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s51, 7
         v_lshlrev_b32 v5, 31, v49
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s52, 8
         v_lshlrev_b32 v5, 30, v49
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s53, 9
         v_lshlrev_b32 v5, 29, v49
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s54, 10
         v_lshlrev_b32 v5, 28, v49
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s55, 11
         v_lshlrev_b32 v5, 27, v49
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s56, 12
         v_lshlrev_b32 v5, 26, v49
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s57, 13
         v_lshlrev_b32 v5, 25, v49
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s58, 14
         v_lshlrev_b32 v5, 24, v49
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s59, 15
         v_lshlrev_b32 v5, 31, v50
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s60, 16
         v_lshlrev_b32 v5, 30, v50
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s61, 17
         v_lshlrev_b32 v5, 29, v50
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s62, 18
         v_lshlrev_b32 v5, 28, v50
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s63, 19
         v_lshlrev_b32 v5, 27, v50
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s64, 20
         v_lshlrev_b32 v5, 26, v50
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s65, 21
         v_lshlrev_b32 v5, 25, v50
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s66, 22
         v_lshlrev_b32 v5, 24, v50
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s67, 23
         v_lshlrev_b32 v5, 31, v51
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s68, 24
         v_lshlrev_b32 v5, 30, v51
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s69, 25
         v_lshlrev_b32 v5, 29, v51
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s70, 26
         v_lshlrev_b32 v5, 28, v51
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s71, 27
         v_lshlrev_b32 v5, 27, v51
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s72, 28
         v_lshlrev_b32 v5, 26, v51
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s73, 29
         v_lshlrev_b32 v5, 25, v51
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s74, 30
         v_lshlrev_b32 v5, 24, v51
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v114, s75, 31
         v_lshlrev_b32 v5, 31, v52
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s44, 0
         v_lshlrev_b32 v5, 30, v52
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s45, 1
         v_lshlrev_b32 v5, 29, v52
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s46, 2
         v_lshlrev_b32 v5, 28, v52
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s47, 3
         v_lshlrev_b32 v5, 27, v52
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s48, 4
         v_lshlrev_b32 v5, 26, v52
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s49, 5
         v_lshlrev_b32 v5, 25, v52
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s50, 6
         v_lshlrev_b32 v5, 24, v52
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s51, 7
         v_lshlrev_b32 v5, 31, v53
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s52, 8
         v_lshlrev_b32 v5, 30, v53
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s53, 9
         v_lshlrev_b32 v5, 29, v53
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s54, 10
         v_lshlrev_b32 v5, 28, v53
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s55, 11
         v_lshlrev_b32 v5, 27, v53
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s56, 12
         v_lshlrev_b32 v5, 26, v53
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s57, 13
         v_lshlrev_b32 v5, 25, v53
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s58, 14
         v_lshlrev_b32 v5, 24, v53
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s59, 15
         v_lshlrev_b32 v5, 31, v54
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s60, 16
         v_lshlrev_b32 v5, 30, v54
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s61, 17
         v_lshlrev_b32 v5, 29, v54
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s62, 18
         v_lshlrev_b32 v5, 28, v54
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s63, 19
         v_lshlrev_b32 v5, 27, v54
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s64, 20
         v_lshlrev_b32 v5, 26, v54
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s65, 21
         v_lshlrev_b32 v5, 25, v54
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s66, 22
         v_lshlrev_b32 v5, 24, v54
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s67, 23
         v_lshlrev_b32 v5, 31, v55
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s68, 24
         v_lshlrev_b32 v5, 30, v55
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s69, 25
         v_lshlrev_b32 v5, 29, v55
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s70, 26
         v_lshlrev_b32 v5, 28, v55
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s71, 27
         v_lshlrev_b32 v5, 27, v55
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s72, 28
         v_lshlrev_b32 v5, 26, v55
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s73, 29
         v_lshlrev_b32 v5, 25, v55
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s74, 30
         v_lshlrev_b32 v5, 24, v55
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v115, s75, 31
         v_lshlrev_b32 v5, 31, v56
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s44, 0
         v_lshlrev_b32 v5, 30, v56
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s45, 1
         v_lshlrev_b32 v5, 29, v56
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s46, 2
         v_lshlrev_b32 v5, 28, v56
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s47, 3
         v_lshlrev_b32 v5, 27, v56
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s48, 4
         v_lshlrev_b32 v5, 26, v56
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s49, 5
         v_lshlrev_b32 v5, 25, v56
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s50, 6
         v_lshlrev_b32 v5, 24, v56
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s51, 7
         v_lshlrev_b32 v5, 31, v57
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s52, 8
         v_lshlrev_b32 v5, 30, v57
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s53, 9
         v_lshlrev_b32 v5, 29, v57
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s54, 10
         v_lshlrev_b32 v5, 28, v57
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s55, 11
         v_lshlrev_b32 v5, 27, v57
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s56, 12
         v_lshlrev_b32 v5, 26, v57
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s57, 13
         v_lshlrev_b32 v5, 25, v57
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s58, 14
         v_lshlrev_b32 v5, 24, v57
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s59, 15
         v_lshlrev_b32 v5, 31, v58
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s60, 16
         v_lshlrev_b32 v5, 30, v58
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s61, 17
         v_lshlrev_b32 v5, 29, v58
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s62, 18
         v_lshlrev_b32 v5, 28, v58
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s63, 19
         v_lshlrev_b32 v5, 27, v58
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s64, 20
         v_lshlrev_b32 v5, 26, v58
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s65, 21
         v_lshlrev_b32 v5, 25, v58
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s66, 22
         v_lshlrev_b32 v5, 24, v58
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s67, 23
         v_lshlrev_b32 v5, 31, v59
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s68, 24
         v_lshlrev_b32 v5, 30, v59
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s69, 25
         v_lshlrev_b32 v5, 29, v59
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s70, 26
         v_lshlrev_b32 v5, 28, v59
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s71, 27
         v_lshlrev_b32 v5, 27, v59
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s72, 28
         v_lshlrev_b32 v5, 26, v59
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s73, 29
         v_lshlrev_b32 v5, 25, v59
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s74, 30
         v_lshlrev_b32 v5, 24, v59
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v116, s75, 31
         v_lshlrev_b32 v5, 31, v60
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s44, 0
         v_lshlrev_b32 v5, 30, v60
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s45, 1
         v_lshlrev_b32 v5, 29, v60
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s46, 2
         v_lshlrev_b32 v5, 28, v60
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s47, 3
         v_lshlrev_b32 v5, 27, v60
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s48, 4
         v_lshlrev_b32 v5, 26, v60
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s49, 5
         v_lshlrev_b32 v5, 25, v60
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s50, 6
         v_lshlrev_b32 v5, 24, v60
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s51, 7
         v_lshlrev_b32 v5, 31, v61
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s52, 8
         v_lshlrev_b32 v5, 30, v61
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s53, 9
         v_lshlrev_b32 v5, 29, v61
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s54, 10
         v_lshlrev_b32 v5, 28, v61
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s55, 11
         v_lshlrev_b32 v5, 27, v61
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s56, 12
         v_lshlrev_b32 v5, 26, v61
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s57, 13
         v_lshlrev_b32 v5, 25, v61
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s58, 14
         v_lshlrev_b32 v5, 24, v61
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s59, 15
         v_lshlrev_b32 v5, 31, v62
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s60, 16
         v_lshlrev_b32 v5, 30, v62
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s61, 17
         v_lshlrev_b32 v5, 29, v62
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s62, 18
         v_lshlrev_b32 v5, 28, v62
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s63, 19
         v_lshlrev_b32 v5, 27, v62
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s64, 20
         v_lshlrev_b32 v5, 26, v62
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s65, 21
         v_lshlrev_b32 v5, 25, v62
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s66, 22
         v_lshlrev_b32 v5, 24, v62
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s67, 23
         v_lshlrev_b32 v5, 31, v63
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s68, 24
         v_lshlrev_b32 v5, 30, v63
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s69, 25
         v_lshlrev_b32 v5, 29, v63
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s70, 26
         v_lshlrev_b32 v5, 28, v63
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s71, 27
         v_lshlrev_b32 v5, 27, v63
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s72, 28
         v_lshlrev_b32 v5, 26, v63
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s73, 29
         v_lshlrev_b32 v5, 25, v63
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s74, 30
         v_lshlrev_b32 v5, 24, v63
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v117, s75, 31
         v_lshlrev_b32 v5, 31, v64
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s44, 0
         v_lshlrev_b32 v5, 30, v64
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s45, 1
         v_lshlrev_b32 v5, 29, v64
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s46, 2
         v_lshlrev_b32 v5, 28, v64
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s47, 3
         v_lshlrev_b32 v5, 27, v64
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s48, 4
         v_lshlrev_b32 v5, 26, v64
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s49, 5
         v_lshlrev_b32 v5, 25, v64
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s50, 6
         v_lshlrev_b32 v5, 24, v64
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s51, 7
         v_lshlrev_b32 v5, 31, v65
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s52, 8
         v_lshlrev_b32 v5, 30, v65
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s53, 9
         v_lshlrev_b32 v5, 29, v65
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s54, 10
         v_lshlrev_b32 v5, 28, v65
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s55, 11
         v_lshlrev_b32 v5, 27, v65
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s56, 12
         v_lshlrev_b32 v5, 26, v65
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s57, 13
         v_lshlrev_b32 v5, 25, v65
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s58, 14
         v_lshlrev_b32 v5, 24, v65
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s59, 15
         v_lshlrev_b32 v5, 31, v66
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s60, 16
         v_lshlrev_b32 v5, 30, v66
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s61, 17
         v_lshlrev_b32 v5, 29, v66
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s62, 18
         v_lshlrev_b32 v5, 28, v66
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s63, 19
         v_lshlrev_b32 v5, 27, v66
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s64, 20
         v_lshlrev_b32 v5, 26, v66
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s65, 21
         v_lshlrev_b32 v5, 25, v66
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s66, 22
         v_lshlrev_b32 v5, 24, v66
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s67, 23
         v_lshlrev_b32 v5, 31, v67
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s68, 24
         v_lshlrev_b32 v5, 30, v67
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s69, 25
         v_lshlrev_b32 v5, 29, v67
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s70, 26
         v_lshlrev_b32 v5, 28, v67
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s71, 27
         v_lshlrev_b32 v5, 27, v67
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s72, 28
         v_lshlrev_b32 v5, 26, v67
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s73, 29
         v_lshlrev_b32 v5, 25, v67
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s74, 30
         v_lshlrev_b32 v5, 24, v67
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v118, s75, 31
         v_lshlrev_b32 v5, 31, v68
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s44, 0
         v_lshlrev_b32 v5, 30, v68
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s45, 1
         v_lshlrev_b32 v5, 29, v68
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s46, 2
         v_lshlrev_b32 v5, 28, v68
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s47, 3
         v_lshlrev_b32 v5, 27, v68
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s48, 4
         v_lshlrev_b32 v5, 26, v68
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s49, 5
         v_lshlrev_b32 v5, 25, v68
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s50, 6
         v_lshlrev_b32 v5, 24, v68
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s51, 7
         v_lshlrev_b32 v5, 31, v69
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s52, 8
         v_lshlrev_b32 v5, 30, v69
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s53, 9
         v_lshlrev_b32 v5, 29, v69
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s54, 10
         v_lshlrev_b32 v5, 28, v69
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s55, 11
         v_lshlrev_b32 v5, 27, v69
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s56, 12
         v_lshlrev_b32 v5, 26, v69
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s57, 13
         v_lshlrev_b32 v5, 25, v69
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s58, 14
         v_lshlrev_b32 v5, 24, v69
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s59, 15
         v_lshlrev_b32 v5, 31, v70
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s60, 16
         v_lshlrev_b32 v5, 30, v70
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s61, 17
         v_lshlrev_b32 v5, 29, v70
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s62, 18
         v_lshlrev_b32 v5, 28, v70
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s63, 19
         v_lshlrev_b32 v5, 27, v70
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s64, 20
         v_lshlrev_b32 v5, 26, v70
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s65, 21
         v_lshlrev_b32 v5, 25, v70
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s66, 22
         v_lshlrev_b32 v5, 24, v70
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s67, 23
         v_lshlrev_b32 v5, 31, v71
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s68, 24
         v_lshlrev_b32 v5, 30, v71
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s69, 25
         v_lshlrev_b32 v5, 29, v71
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s70, 26
         v_lshlrev_b32 v5, 28, v71
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s71, 27
         v_lshlrev_b32 v5, 27, v71
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s72, 28
         v_lshlrev_b32 v5, 26, v71
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s73, 29
         v_lshlrev_b32 v5, 25, v71
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s74, 30
         v_lshlrev_b32 v5, 24, v71
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v119, s75, 31
         v_lshlrev_b32 v5, 31, v72
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s44, 0
         v_lshlrev_b32 v5, 30, v72
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s45, 1
         v_lshlrev_b32 v5, 29, v72
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s46, 2
         v_lshlrev_b32 v5, 28, v72
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s47, 3
         v_lshlrev_b32 v5, 27, v72
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s48, 4
         v_lshlrev_b32 v5, 26, v72
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s49, 5
         v_lshlrev_b32 v5, 25, v72
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s50, 6
         v_lshlrev_b32 v5, 24, v72
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s51, 7
         v_lshlrev_b32 v5, 31, v73
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s52, 8
         v_lshlrev_b32 v5, 30, v73
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s53, 9
         v_lshlrev_b32 v5, 29, v73
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s54, 10
         v_lshlrev_b32 v5, 28, v73
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s55, 11
         v_lshlrev_b32 v5, 27, v73
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s56, 12
         v_lshlrev_b32 v5, 26, v73
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s57, 13
         v_lshlrev_b32 v5, 25, v73
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s58, 14
         v_lshlrev_b32 v5, 24, v73
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s59, 15
         v_lshlrev_b32 v5, 31, v74
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s60, 16
         v_lshlrev_b32 v5, 30, v74
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s61, 17
         v_lshlrev_b32 v5, 29, v74
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s62, 18
         v_lshlrev_b32 v5, 28, v74
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s63, 19
         v_lshlrev_b32 v5, 27, v74
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s64, 20
         v_lshlrev_b32 v5, 26, v74
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s65, 21
         v_lshlrev_b32 v5, 25, v74
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s66, 22
         v_lshlrev_b32 v5, 24, v74
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s67, 23
         v_lshlrev_b32 v5, 31, v75
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s68, 24
         v_lshlrev_b32 v5, 30, v75
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s69, 25
         v_lshlrev_b32 v5, 29, v75
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s70, 26
         v_lshlrev_b32 v5, 28, v75
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s71, 27
         v_lshlrev_b32 v5, 27, v75
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s72, 28
         v_lshlrev_b32 v5, 26, v75
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s73, 29
         v_lshlrev_b32 v5, 25, v75
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s74, 30
         v_lshlrev_b32 v5, 24, v75
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v120, s75, 31
         v_lshlrev_b32 v5, 31, v76
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s44, 0
         v_lshlrev_b32 v5, 30, v76
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s45, 1
         v_lshlrev_b32 v5, 29, v76
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s46, 2
         v_lshlrev_b32 v5, 28, v76
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s47, 3
         v_lshlrev_b32 v5, 27, v76
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s48, 4
         v_lshlrev_b32 v5, 26, v76
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s49, 5
         v_lshlrev_b32 v5, 25, v76
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s50, 6
         v_lshlrev_b32 v5, 24, v76
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s51, 7
         v_lshlrev_b32 v5, 31, v77
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s52, 8
         v_lshlrev_b32 v5, 30, v77
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s53, 9
         v_lshlrev_b32 v5, 29, v77
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s54, 10
         v_lshlrev_b32 v5, 28, v77
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s55, 11
         v_lshlrev_b32 v5, 27, v77
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s56, 12
         v_lshlrev_b32 v5, 26, v77
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s57, 13
         v_lshlrev_b32 v5, 25, v77
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s58, 14
         v_lshlrev_b32 v5, 24, v77
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s59, 15
         v_lshlrev_b32 v5, 31, v78
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s60, 16
         v_lshlrev_b32 v5, 30, v78
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s61, 17
         v_lshlrev_b32 v5, 29, v78
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s62, 18
         v_lshlrev_b32 v5, 28, v78
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s63, 19
         v_lshlrev_b32 v5, 27, v78
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s64, 20
         v_lshlrev_b32 v5, 26, v78
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s65, 21
         v_lshlrev_b32 v5, 25, v78
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s66, 22
         v_lshlrev_b32 v5, 24, v78
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s67, 23
         v_lshlrev_b32 v5, 31, v79
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s68, 24
         v_lshlrev_b32 v5, 30, v79
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s69, 25
         v_lshlrev_b32 v5, 29, v79
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s70, 26
         v_lshlrev_b32 v5, 28, v79
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s71, 27
         v_lshlrev_b32 v5, 27, v79
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s72, 28
         v_lshlrev_b32 v5, 26, v79
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s73, 29
         v_lshlrev_b32 v5, 25, v79
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s74, 30
         v_lshlrev_b32 v5, 24, v79
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v121, s75, 31
         v_lshlrev_b32 v5, 31, v80
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s44, 0
         v_lshlrev_b32 v5, 30, v80
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s45, 1
         v_lshlrev_b32 v5, 29, v80
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s46, 2
         v_lshlrev_b32 v5, 28, v80
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s47, 3
         v_lshlrev_b32 v5, 27, v80
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s48, 4
         v_lshlrev_b32 v5, 26, v80
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s49, 5
         v_lshlrev_b32 v5, 25, v80
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s50, 6
         v_lshlrev_b32 v5, 24, v80
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s51, 7
         v_lshlrev_b32 v5, 31, v81
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s52, 8
         v_lshlrev_b32 v5, 30, v81
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s53, 9
         v_lshlrev_b32 v5, 29, v81
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s54, 10
         v_lshlrev_b32 v5, 28, v81
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s55, 11
         v_lshlrev_b32 v5, 27, v81
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s56, 12
         v_lshlrev_b32 v5, 26, v81
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s57, 13
         v_lshlrev_b32 v5, 25, v81
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s58, 14
         v_lshlrev_b32 v5, 24, v81
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s59, 15
         v_lshlrev_b32 v5, 31, v82
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s60, 16
         v_lshlrev_b32 v5, 30, v82
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s61, 17
         v_lshlrev_b32 v5, 29, v82
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s62, 18
         v_lshlrev_b32 v5, 28, v82
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s63, 19
         v_lshlrev_b32 v5, 27, v82
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s64, 20
         v_lshlrev_b32 v5, 26, v82
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s65, 21
         v_lshlrev_b32 v5, 25, v82
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s66, 22
         v_lshlrev_b32 v5, 24, v82
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s67, 23
         v_lshlrev_b32 v5, 31, v83
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s68, 24
         v_lshlrev_b32 v5, 30, v83
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s69, 25
         v_lshlrev_b32 v5, 29, v83
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s70, 26
         v_lshlrev_b32 v5, 28, v83
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s71, 27
         v_lshlrev_b32 v5, 27, v83
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s72, 28
         v_lshlrev_b32 v5, 26, v83
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s73, 29
         v_lshlrev_b32 v5, 25, v83
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s74, 30
         v_lshlrev_b32 v5, 24, v83
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v122, s75, 31
         v_lshlrev_b32 v5, 31, v84
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s44, 0
         v_lshlrev_b32 v5, 30, v84
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s45, 1
         v_lshlrev_b32 v5, 29, v84
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s46, 2
         v_lshlrev_b32 v5, 28, v84
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s47, 3
         v_lshlrev_b32 v5, 27, v84
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s48, 4
         v_lshlrev_b32 v5, 26, v84
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s49, 5
         v_lshlrev_b32 v5, 25, v84
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s50, 6
         v_lshlrev_b32 v5, 24, v84
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s51, 7
         v_lshlrev_b32 v5, 31, v85
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s52, 8
         v_lshlrev_b32 v5, 30, v85
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s53, 9
         v_lshlrev_b32 v5, 29, v85
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s54, 10
         v_lshlrev_b32 v5, 28, v85
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s55, 11
         v_lshlrev_b32 v5, 27, v85
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s56, 12
         v_lshlrev_b32 v5, 26, v85
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s57, 13
         v_lshlrev_b32 v5, 25, v85
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s58, 14
         v_lshlrev_b32 v5, 24, v85
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s59, 15
         v_lshlrev_b32 v5, 31, v86
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s60, 16
         v_lshlrev_b32 v5, 30, v86
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s61, 17
         v_lshlrev_b32 v5, 29, v86
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s62, 18
         v_lshlrev_b32 v5, 28, v86
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s63, 19
         v_lshlrev_b32 v5, 27, v86
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s64, 20
         v_lshlrev_b32 v5, 26, v86
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s65, 21
         v_lshlrev_b32 v5, 25, v86
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s66, 22
         v_lshlrev_b32 v5, 24, v86
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s67, 23
         v_lshlrev_b32 v5, 31, v87
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s68, 24
         v_lshlrev_b32 v5, 30, v87
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s69, 25
         v_lshlrev_b32 v5, 29, v87
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s70, 26
         v_lshlrev_b32 v5, 28, v87
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s71, 27
         v_lshlrev_b32 v5, 27, v87
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s72, 28
         v_lshlrev_b32 v5, 26, v87
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s73, 29
         v_lshlrev_b32 v5, 25, v87
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s74, 30
         v_lshlrev_b32 v5, 24, v87
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v123, s75, 31
         v_lshlrev_b32 v5, 31, v88
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s44, 0
         v_lshlrev_b32 v5, 30, v88
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s45, 1
         v_lshlrev_b32 v5, 29, v88
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s46, 2
         v_lshlrev_b32 v5, 28, v88
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s47, 3
         v_lshlrev_b32 v5, 27, v88
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s48, 4
         v_lshlrev_b32 v5, 26, v88
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s49, 5
         v_lshlrev_b32 v5, 25, v88
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s50, 6
         v_lshlrev_b32 v5, 24, v88
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s51, 7
         v_lshlrev_b32 v5, 31, v89
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s52, 8
         v_lshlrev_b32 v5, 30, v89
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s53, 9
         v_lshlrev_b32 v5, 29, v89
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s54, 10
         v_lshlrev_b32 v5, 28, v89
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s55, 11
         v_lshlrev_b32 v5, 27, v89
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s56, 12
         v_lshlrev_b32 v5, 26, v89
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s57, 13
         v_lshlrev_b32 v5, 25, v89
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s58, 14
         v_lshlrev_b32 v5, 24, v89
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s59, 15
         v_lshlrev_b32 v5, 31, v90
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s60, 16
         v_lshlrev_b32 v5, 30, v90
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s61, 17
         v_lshlrev_b32 v5, 29, v90
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s62, 18
         v_lshlrev_b32 v5, 28, v90
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s63, 19
         v_lshlrev_b32 v5, 27, v90
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s64, 20
         v_lshlrev_b32 v5, 26, v90
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s65, 21
         v_lshlrev_b32 v5, 25, v90
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s66, 22
         v_lshlrev_b32 v5, 24, v90
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s67, 23
         v_lshlrev_b32 v5, 31, v91
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s68, 24
         v_lshlrev_b32 v5, 30, v91
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s69, 25
         v_lshlrev_b32 v5, 29, v91
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s70, 26
         v_lshlrev_b32 v5, 28, v91
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s71, 27
         v_lshlrev_b32 v5, 27, v91
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s72, 28
         v_lshlrev_b32 v5, 26, v91
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s73, 29
         v_lshlrev_b32 v5, 25, v91
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s74, 30
         v_lshlrev_b32 v5, 24, v91
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v124, s75, 31
         v_lshlrev_b32 v5, 31, v92
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s44, 0
         v_lshlrev_b32 v5, 30, v92
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s45, 1
         v_lshlrev_b32 v5, 29, v92
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s46, 2
         v_lshlrev_b32 v5, 28, v92
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s47, 3
         v_lshlrev_b32 v5, 27, v92
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s48, 4
         v_lshlrev_b32 v5, 26, v92
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s49, 5
         v_lshlrev_b32 v5, 25, v92
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s50, 6
         v_lshlrev_b32 v5, 24, v92
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s51, 7
         v_lshlrev_b32 v5, 31, v93
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s52, 8
         v_lshlrev_b32 v5, 30, v93
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s53, 9
         v_lshlrev_b32 v5, 29, v93
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s54, 10
         v_lshlrev_b32 v5, 28, v93
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s55, 11
         v_lshlrev_b32 v5, 27, v93
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s56, 12
         v_lshlrev_b32 v5, 26, v93
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s57, 13
         v_lshlrev_b32 v5, 25, v93
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s58, 14
         v_lshlrev_b32 v5, 24, v93
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s59, 15
         v_lshlrev_b32 v5, 31, v94
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s60, 16
         v_lshlrev_b32 v5, 30, v94
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s61, 17
         v_lshlrev_b32 v5, 29, v94
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s62, 18
         v_lshlrev_b32 v5, 28, v94
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s63, 19
         v_lshlrev_b32 v5, 27, v94
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s64, 20
         v_lshlrev_b32 v5, 26, v94
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s65, 21
         v_lshlrev_b32 v5, 25, v94
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s66, 22
         v_lshlrev_b32 v5, 24, v94
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s67, 23
         v_lshlrev_b32 v5, 31, v95
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s68, 24
         v_lshlrev_b32 v5, 30, v95
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s69, 25
         v_lshlrev_b32 v5, 29, v95
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s70, 26
         v_lshlrev_b32 v5, 28, v95
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s71, 27
         v_lshlrev_b32 v5, 27, v95
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s72, 28
         v_lshlrev_b32 v5, 26, v95
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s73, 29
         v_lshlrev_b32 v5, 25, v95
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s74, 30
         v_lshlrev_b32 v5, 24, v95
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v125, s75, 31
         v_lshlrev_b32 v5, 31, v96
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s44, 0
         v_lshlrev_b32 v5, 30, v96
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s45, 1
         v_lshlrev_b32 v5, 29, v96
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s46, 2
         v_lshlrev_b32 v5, 28, v96
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s47, 3
         v_lshlrev_b32 v5, 27, v96
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s48, 4
         v_lshlrev_b32 v5, 26, v96
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s49, 5
         v_lshlrev_b32 v5, 25, v96
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s50, 6
         v_lshlrev_b32 v5, 24, v96
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s51, 7
         v_lshlrev_b32 v5, 31, v97
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s52, 8
         v_lshlrev_b32 v5, 30, v97
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s53, 9
         v_lshlrev_b32 v5, 29, v97
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s54, 10
         v_lshlrev_b32 v5, 28, v97
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s55, 11
         v_lshlrev_b32 v5, 27, v97
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s56, 12
         v_lshlrev_b32 v5, 26, v97
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s57, 13
         v_lshlrev_b32 v5, 25, v97
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s58, 14
         v_lshlrev_b32 v5, 24, v97
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s59, 15
         v_lshlrev_b32 v5, 31, v98
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s60, 16
         v_lshlrev_b32 v5, 30, v98
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s61, 17
         v_lshlrev_b32 v5, 29, v98
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s62, 18
         v_lshlrev_b32 v5, 28, v98
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s63, 19
         v_lshlrev_b32 v5, 27, v98
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s64, 20
         v_lshlrev_b32 v5, 26, v98
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s65, 21
         v_lshlrev_b32 v5, 25, v98
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s66, 22
         v_lshlrev_b32 v5, 24, v98
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s67, 23
         v_lshlrev_b32 v5, 31, v99
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s68, 24
         v_lshlrev_b32 v5, 30, v99
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s69, 25
         v_lshlrev_b32 v5, 29, v99
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s70, 26
         v_lshlrev_b32 v5, 28, v99
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s71, 27
         v_lshlrev_b32 v5, 27, v99
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s72, 28
         v_lshlrev_b32 v5, 26, v99
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s73, 29
         v_lshlrev_b32 v5, 25, v99
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s74, 30
         v_lshlrev_b32 v5, 24, v99
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v126, s75, 31
         v_lshlrev_b32 v5, 31, v100
         v_cmp_gt_i32 s44, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s44, 0
         v_lshlrev_b32 v5, 30, v100
         v_cmp_gt_i32 s45, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s45, 1
         v_lshlrev_b32 v5, 29, v100
         v_cmp_gt_i32 s46, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s46, 2
         v_lshlrev_b32 v5, 28, v100
         v_cmp_gt_i32 s47, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s47, 3
         v_lshlrev_b32 v5, 27, v100
         v_cmp_gt_i32 s48, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s48, 4
         v_lshlrev_b32 v5, 26, v100
         v_cmp_gt_i32 s49, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s49, 5
         v_lshlrev_b32 v5, 25, v100
         v_cmp_gt_i32 s50, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s50, 6
         v_lshlrev_b32 v5, 24, v100
         v_cmp_gt_i32 s51, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s51, 7
         v_lshlrev_b32 v5, 31, v101
         v_cmp_gt_i32 s52, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s52, 8
         v_lshlrev_b32 v5, 30, v101
         v_cmp_gt_i32 s53, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s53, 9
         v_lshlrev_b32 v5, 29, v101
         v_cmp_gt_i32 s54, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s54, 10
         v_lshlrev_b32 v5, 28, v101
         v_cmp_gt_i32 s55, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s55, 11
         v_lshlrev_b32 v5, 27, v101
         v_cmp_gt_i32 s56, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s56, 12
         v_lshlrev_b32 v5, 26, v101
         v_cmp_gt_i32 s57, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s57, 13
         v_lshlrev_b32 v5, 25, v101
         v_cmp_gt_i32 s58, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s58, 14
         v_lshlrev_b32 v5, 24, v101
         v_cmp_gt_i32 s59, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s59, 15
         v_lshlrev_b32 v5, 31, v102
         v_cmp_gt_i32 s60, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s60, 16
         v_lshlrev_b32 v5, 30, v102
         v_cmp_gt_i32 s61, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s61, 17
         v_lshlrev_b32 v5, 29, v102
         v_cmp_gt_i32 s62, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s62, 18
         v_lshlrev_b32 v5, 28, v102
         v_cmp_gt_i32 s63, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s63, 19
         v_lshlrev_b32 v5, 27, v102
         v_cmp_gt_i32 s64, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s64, 20
         v_lshlrev_b32 v5, 26, v102
         v_cmp_gt_i32 s65, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s65, 21
         v_lshlrev_b32 v5, 25, v102
         v_cmp_gt_i32 s66, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s66, 22
         v_lshlrev_b32 v5, 24, v102
         v_cmp_gt_i32 s67, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s67, 23
         v_lshlrev_b32 v5, 31, v103
         v_cmp_gt_i32 s68, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s68, 24
         v_lshlrev_b32 v5, 30, v103
         v_cmp_gt_i32 s69, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s69, 25
         v_lshlrev_b32 v5, 29, v103
         v_cmp_gt_i32 s70, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s70, 26
         v_lshlrev_b32 v5, 28, v103
         v_cmp_gt_i32 s71, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s71, 27
         v_lshlrev_b32 v5, 27, v103
         v_cmp_gt_i32 s72, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s72, 28
         v_lshlrev_b32 v5, 26, v103
         v_cmp_gt_i32 s73, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s73, 29
         v_lshlrev_b32 v5, 25, v103
         v_cmp_gt_i32 s74, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s74, 30
         v_lshlrev_b32 v5, 24, v103
         v_cmp_gt_i32 s75, 0, v5
+        s_wait_alu 0xf1ff
         v_writelane_b32 v127, s75, 31
         global_store_dword v1, v104, s[6:7] offset:0
         global_store_dword v1, v105, s[6:7] offset:128

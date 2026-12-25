@@ -67,9 +67,11 @@
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
         v_readlane_b32 s23, v26, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v27, s23
         v_add_f32 v26, v26, v27
         v_readlane_b32 s23, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s23
         v_mul_f32 v26, 0x3db504f3, v26
         v_cvt_f32_f16 v22, v20
@@ -98,6 +100,7 @@
         v_fma_f32 v11, v32, v25, v11
         v_add_u32 v29, s21, v29
         s_add_u32 s22, s22, 8
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s14
         s_cbranch_scc1 .Lposition
 .Lmerge:

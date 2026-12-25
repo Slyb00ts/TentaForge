@@ -193,6 +193,7 @@
         s_and_saveexec_b32 s17, vcc_lo
         v_mov_b32 v12, 0
         global_store_dwordx2 v11, v[11:12], s[14:15]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         // the scale, kept from zero, and its reciprocal: write_fp8's three instructions
         v_maximum_f32 v61, 0x0da24260, v61
@@ -206,6 +207,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v0
         s_and_saveexec_b32 s17, vcc_lo
         global_store_dword v11, v61, s[30:31]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
 .Lnoscale:
         // the row, eight halves a thread a turn, rounded in place (or to codes)

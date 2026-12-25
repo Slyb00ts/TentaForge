@@ -57,6 +57,7 @@
         global_load_dword v13, v8, s[6:7] offset:8
         global_load_dword v14, v8, s[6:7] offset:12
         v_mov_b32 v20, v9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v21, s25, v20
         v_add_nc_u32 v22, s25, v21
         v_add_nc_u32 v23, s25, v22
@@ -88,6 +89,7 @@
         v_mul_f32 v19, v11, v15
         v_add_f32 v10, v10, v19
         v_add_nc_u32 v8, 4, v8
+        s_wait_alu 0xfffe
         v_add_nc_u32 v9, s25, v9
         s_sub_u32 s26, s26, 1
         s_branch .Ltail

@@ -16,6 +16,7 @@
         v_fma_f32 \temporary4, \temporary0, \temporary3, \temporary2
         v_fmac_f32 \temporary3, \temporary4, \temporary1
         v_fmac_f32 \temporary2, \temporary0, \temporary3
+        s_wait_alu 0xfffd
         v_div_fmas_f32 \temporary0, \temporary2, \temporary1, \temporary3
         v_div_fixup_f32 \output, \temporary0, \denominator, \numerator
         .endm
@@ -41,12 +42,14 @@
         v_max_f32 v6, v6, s14
         s_nop 3
         v_readlane_b32 s15, v6, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v6, s15
         v_mov_b32 v7, 0x42fe0000
         div_f32 v8, v6, v7, v9, v10, v12, v13, v14
         v_mov_b32 v7, 0x3f800000
         div_f32 v9, v7, v8, v10, v12, v13, v14, v15
         v_cmp_neq_f32_e32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v9, 0, v9, vcc_lo
         v_mul_f32 v10, v3, v9
         v_rndne_f32 v10, v10

@@ -725,8 +725,10 @@
         v_and_or_b32 v193, v179, s23, v193
         ds_store_b64 v199, v[192:193] offset:7936
         // the next step's scales and codes, the last step's again on the last
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s24
         s_cselect_b32 s39, s26, 0
+        s_wait_alu 0xfffe
         v_add_u32 v7, s39, v7
         v_add_u32 v202, s39, v202
         global_load_dwordx2 v[180:181], v7, s[6:7]
@@ -831,7 +833,9 @@
         s_cbranch_scc1 .Lstep
         // each value times 2^(r - 127) of its row and the scale of its token
         s_lshl_b32 s39, s28, 5
+        s_wait_alu 0xfffe
         s_add_u32 s39, s39, s19
+        s_wait_alu 0xfffe
         v_add_u32 v194, s39, v3
         v_lshlrev_b32 v195, 2, v194
         global_load_dword v120, v195, s[30:31] offset:0

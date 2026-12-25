@@ -121,6 +121,7 @@
 .Ltail0:
         // past the last issue: the steps behind this one still in flight are s32 - 1
         s_sub_u32 s33, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s33, 0
         s_cbranch_scc1 .Lwait0x0
         s_cmp_eq_u32 s33, 1
@@ -154,6 +155,7 @@
         // d and dmin, then d*sc and dmin*m, both exact
         v_cvt_f32_f16 v26, s40
         s_lshr_b32 s33, s40, 16
+        s_wait_alu 0xfffe
         v_cvt_f32_f16 v27, s33
         v_mul_f32 v20, v26, v20
         v_mul_f32 v23, v27, v23
@@ -188,6 +190,7 @@
         v_fma_f32 v38, v20, v37, -v23
         v_fma_mix_f32 v41, v38, v47, v41 op_sel:[0,1,0] op_sel_hi:[0,1,0]
         s_sub_u32 s32, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s32, 0
         s_cbranch_scc1 .Lsum
 .Lstep1:
@@ -209,6 +212,7 @@
 .Ltail1:
         // past the last issue: the steps behind this one still in flight are s32 - 1
         s_sub_u32 s33, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s33, 0
         s_cbranch_scc1 .Lwait1x0
         s_cmp_eq_u32 s33, 1
@@ -242,6 +246,7 @@
         // d and dmin, then d*sc and dmin*m, both exact
         v_cvt_f32_f16 v26, s44
         s_lshr_b32 s33, s44, 16
+        s_wait_alu 0xfffe
         v_cvt_f32_f16 v27, s33
         v_mul_f32 v20, v26, v20
         v_mul_f32 v23, v27, v23
@@ -276,6 +281,7 @@
         v_fma_f32 v38, v20, v37, -v23
         v_fma_mix_f32 v41, v38, v53, v41 op_sel:[0,1,0] op_sel_hi:[0,1,0]
         s_sub_u32 s32, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s32, 0
         s_cbranch_scc1 .Lsum
 .Lstep2:
@@ -297,6 +303,7 @@
 .Ltail2:
         // past the last issue: the steps behind this one still in flight are s32 - 1
         s_sub_u32 s33, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s33, 0
         s_cbranch_scc1 .Lwait2x0
         s_cmp_eq_u32 s33, 1
@@ -330,6 +337,7 @@
         // d and dmin, then d*sc and dmin*m, both exact
         v_cvt_f32_f16 v26, s48
         s_lshr_b32 s33, s48, 16
+        s_wait_alu 0xfffe
         v_cvt_f32_f16 v27, s33
         v_mul_f32 v20, v26, v20
         v_mul_f32 v23, v27, v23
@@ -364,6 +372,7 @@
         v_fma_f32 v38, v20, v37, -v23
         v_fma_mix_f32 v41, v38, v59, v41 op_sel:[0,1,0] op_sel_hi:[0,1,0]
         s_sub_u32 s32, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s32, 0
         s_cbranch_scc1 .Lsum
 .Lstep3:
@@ -385,6 +394,7 @@
 .Ltail3:
         // past the last issue: the steps behind this one still in flight are s32 - 1
         s_sub_u32 s33, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s33, 0
         s_cbranch_scc1 .Lwait3x0
         s_cmp_eq_u32 s33, 1
@@ -418,6 +428,7 @@
         // d and dmin, then d*sc and dmin*m, both exact
         v_cvt_f32_f16 v26, s52
         s_lshr_b32 s33, s52, 16
+        s_wait_alu 0xfffe
         v_cvt_f32_f16 v27, s33
         v_mul_f32 v20, v26, v20
         v_mul_f32 v23, v27, v23
@@ -452,6 +463,7 @@
         v_fma_f32 v38, v20, v37, -v23
         v_fma_mix_f32 v41, v38, v65, v41 op_sel:[0,1,0] op_sel_hi:[0,1,0]
         s_sub_u32 s32, s32, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s32, 0
         s_cbranch_scc1 .Lsum
         s_branch .Lstep0

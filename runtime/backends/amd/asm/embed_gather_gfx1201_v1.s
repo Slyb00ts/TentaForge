@@ -51,6 +51,7 @@
         v_bfe_u32 v27, v12, v23, 2
         v_lshl_or_b32 v26, v27, 4, v26
         v_cmp_le_u32_e32 vcc_lo, 4, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v20, v20, v22, vcc_lo
         v_cndmask_b32_e32 v21, v21, v26, vcc_lo
         v_cvt_f32_u32 v20, v20
@@ -61,13 +62,16 @@
         v_lshrrev_b32 v29, 4, v15
         v_and_b32 v30, 15, v15
         v_cmp_eq_u32_e32 vcc_lo, 0, v28
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v15, v29, v30, vcc_lo
         v_cvt_f32_u32 v15, v15
         v_fma_f32 v15, v20, v15, -v21
         global_store_dword v4, v15, s[4:5]
         v_add_u32 v5, 144, v5
         v_add_u32 v4, 0x400, v4
+        s_wait_alu 0xfffe
         s_add_u32 s14, s14, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s14, s12
         s_cbranch_scc1 .Lsuperblock
         s_waitcnt vmcnt(0)

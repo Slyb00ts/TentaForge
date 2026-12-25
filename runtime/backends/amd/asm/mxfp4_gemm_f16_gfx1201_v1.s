@@ -156,6 +156,7 @@
 .Lsuperblock:
         // a piece ends at this step (SPLIT_ARGUMENT): it joins the levels its number
         // carries through and is kept at the first free one, and the next starts from zero
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s21, s52
         s_cbranch_scc0 .Lstep_body
         s_bitcmp1_b32 s51, 0
@@ -1688,6 +1689,7 @@
         v_add_u32 v183, 8192, v183
         v_add_u32 v187, 8192, v187
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // a cut sum is the last piece added to every level it carries through

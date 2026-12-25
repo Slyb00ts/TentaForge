@@ -103,7 +103,9 @@
         global_store_short v3, v18, s[4:5] offset:28
         v_add_nc_u32 v2, 30, v2
         v_add_nc_u32 v3, 30, v3
+        s_wait_alu 0xfffe
         s_add_u32 s17, s17, 30
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s17, s16
         s_cbranch_scc1 .Li_run
         s_branch .Li_next
@@ -1140,6 +1142,7 @@
         global_store_dwordx4 v3, v[124:127], s[4:5] offset:464
         global_store_dwordx4 v3, v[128:131], s[4:5] offset:496
 .Li_next:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s15
         v_add_nc_u32 v1, 64, v1
         s_branch .Li_step
@@ -1147,8 +1150,10 @@
         s_cmp_eq_u32 s9, 2
         s_cbranch_scc0 .Li_done
         // every lane's maximum, at 4 (64 r + lane): the whole wave again
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s15
         s_lshl_b32 s13, s10, 6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v133, s13, v0
         v_lshlrev_b32 v133, 2, v133
         global_store_dword v133, v132, s[4:5]

@@ -22,12 +22,15 @@
         v_add_nc_u32 v1, s18, v0
         // the three places' bytes: r * stride + c, four bytes a value
         s_mul_i32 s19, s17, s12
+        s_wait_alu 0xfffe
         v_add_nc_u32 v2, s19, v1
         v_lshlrev_b32 v2, 2, v2
         s_mul_i32 s19, s17, s13
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s19, v1
         v_lshlrev_b32 v3, 2, v3
         s_mul_i32 s19, s17, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s19, v1
         v_lshlrev_b32 v4, 2, v4
         global_load_dword v5, v2, s[6:7]

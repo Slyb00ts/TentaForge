@@ -921,33 +921,40 @@
         v_bfe_u32 v37, v101, 16, 1
         v_add3_u32 v37, v101, v37, 0x7fff
         v_cmp_u_f32 vcc_lo, v101, v101
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0x7fc00000, vcc_lo
         v_perm_b32 v100, v37, v36, 0x7060302
         v_bfe_u32 v36, v102, 16, 1
         v_add3_u32 v36, v102, v36, 0x7fff
         v_cmp_u_f32 vcc_lo, v102, v102
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v36, v36, 0x7fc00000, vcc_lo
         v_bfe_u32 v37, v103, 16, 1
         v_add3_u32 v37, v103, v37, 0x7fff
         v_cmp_u_f32 vcc_lo, v103, v103
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0x7fc00000, vcc_lo
         v_perm_b32 v101, v37, v36, 0x7060302
         v_bfe_u32 v36, v104, 16, 1
         v_add3_u32 v36, v104, v36, 0x7fff
         v_cmp_u_f32 vcc_lo, v104, v104
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v36, v36, 0x7fc00000, vcc_lo
         v_bfe_u32 v37, v105, 16, 1
         v_add3_u32 v37, v105, v37, 0x7fff
         v_cmp_u_f32 vcc_lo, v105, v105
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0x7fc00000, vcc_lo
         v_perm_b32 v102, v37, v36, 0x7060302
         v_bfe_u32 v36, v106, 16, 1
         v_add3_u32 v36, v106, v36, 0x7fff
         v_cmp_u_f32 vcc_lo, v106, v106
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v36, v36, 0x7fc00000, vcc_lo
         v_bfe_u32 v37, v107, 16, 1
         v_add3_u32 v37, v107, v37, 0x7fff
         v_cmp_u_f32 vcc_lo, v107, v107
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0x7fc00000, vcc_lo
         v_perm_b32 v103, v37, v36, 0x7060302
         v_lshrrev_b32 v124, 1, v124

@@ -971,17 +971,20 @@ pub fn write(tile: Tile, file: &str, compact: bool) -> String {
     out.line("v_lshlrev_b32 v5, 3, v4");
     out.line("v_add_u32 v5, s25, v5");
     out.line("v_lshlrev_b32 v6, 2, v5");
+    // the products' registers, which no load writes: the superblock issued ahead of the last may still be landing in
+    // the fragments' (loads may land out of order)
+    let scale_at = temp(0, 0);
     for i in 0..tm {
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v6, s[16:17] offset:{}",
-            afrag_at + 8 * i,
-            afrag_at + 8 * i + 3,
+            scale_at + 8 * i,
+            scale_at + 8 * i + 3,
             64 * i
         ));
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v6, s[16:17] offset:{}",
-            afrag_at + 8 * i + 4,
-            afrag_at + 8 * i + 7,
+            scale_at + 8 * i + 4,
+            scale_at + 8 * i + 7,
             64 * i + 16
         ));
     }
@@ -992,7 +995,7 @@ pub fn write(tile: Tile, file: &str, compact: bool) -> String {
                 let target = acc(i, j) + e;
                 out.line(&format!(
                     "v_mul_f32 v{target}, v{}, v{target}",
-                    afrag_at + 8 * i + e
+                    scale_at + 8 * i + e
                 ));
             }
         }

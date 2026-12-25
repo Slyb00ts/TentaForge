@@ -64,7 +64,9 @@
         s_add_u32 s35, s33, 0
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v8, v136, s[12:13]
@@ -72,7 +74,9 @@
         s_add_u32 s35, s33, 1
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v9, v136, s[12:13]
@@ -80,7 +84,9 @@
         s_add_u32 s35, s33, 2
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v10, v136, s[12:13]
@@ -88,7 +94,9 @@
         s_add_u32 s35, s33, 3
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v11, v136, s[12:13]
@@ -96,7 +104,9 @@
         s_add_u32 s35, s33, 4
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v12, v136, s[12:13]
@@ -104,7 +114,9 @@
         s_add_u32 s35, s33, 5
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v13, v136, s[12:13]
@@ -112,7 +124,9 @@
         s_add_u32 s35, s33, 6
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v14, v136, s[12:13]
@@ -120,7 +134,9 @@
         s_add_u32 s35, s33, 7
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v15, v136, s[12:13]
@@ -128,7 +144,9 @@
         s_add_u32 s35, s33, 8
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v16, v136, s[12:13]
@@ -136,7 +154,9 @@
         s_add_u32 s35, s33, 9
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v17, v136, s[12:13]
@@ -144,7 +164,9 @@
         s_add_u32 s35, s33, 10
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v18, v136, s[12:13]
@@ -152,7 +174,9 @@
         s_add_u32 s35, s33, 11
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v19, v136, s[12:13]
@@ -160,7 +184,9 @@
         s_add_u32 s35, s33, 12
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v20, v136, s[12:13]
@@ -168,7 +194,9 @@
         s_add_u32 s35, s33, 13
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v21, v136, s[12:13]
@@ -176,7 +204,9 @@
         s_add_u32 s35, s33, 14
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v22, v136, s[12:13]
@@ -184,7 +214,9 @@
         s_add_u32 s35, s33, 15
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s21, s36
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v0
         v_lshlrev_b32 v136, 2, v136
         global_load_dword v23, v136, s[12:13]
@@ -221,6 +253,7 @@
         v_mov_b32 v137, s29
         v_cmp_lt_u32 vcc_lo, v136, v137
         v_mov_b32 v138, s23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v136, v138, v136, vcc_lo
         v_mul_lo_u32 v139, s32, v136
         v_add_u32 v139, s20, v139
@@ -250,48 +283,63 @@
         s_wait_dscnt 0x0
         v_mov_b32 v160, v144
         v_cmp_le_u32 vcc_lo, 1, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v145, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 2, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v146, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 3, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v147, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 4, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v148, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 5, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v149, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 6, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v150, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 7, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v151, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 8, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v152, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 9, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v153, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 10, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v154, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 11, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v155, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 12, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v156, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 13, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v157, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 14, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v158, vcc_lo
         v_add_f32 v160, v160, v161
         v_cmp_le_u32 vcc_lo, 15, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v161, 0, v159, vcc_lo
         v_add_f32 v160, v160, v161
         v_add_u32 v143, 18560, v142
@@ -1257,8 +1305,10 @@
         s_add_u32 s35, s35, 8
         // the next element opens a lane's slice: step over its pad
         s_and_b32 s36, s35, 31
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s36, 0
         s_cselect_b32 s36, 16, 0
+        s_wait_alu 0xfffe
         v_add_u32 v136, s36, v136
         v_add_u32 v137, s36, v137
         s_cmp_lt_u32 s35, 128
@@ -1278,8 +1328,10 @@
         v_mul_f32 v140, v140, v150
         // the key gram is strictly earlier, the query gram includes the token itself
         v_cmp_lt_u32 vcc_lo, v143, v142
+        s_wait_alu 0xfffd
         v_cndmask_b32 v138, 0, v138, vcc_lo
         v_cmp_le_u32 vcc_lo, v143, v142
+        s_wait_alu 0xfffd
         v_cndmask_b32 v140, 0, v140, vcc_lo
         v_sub_f32 v150, v146, v149
         v_mul_f32 v150, 0x3fb8aa3b, v150
@@ -1289,8 +1341,10 @@
         v_mul_f32 v141, v141, v150
         // the key gram is strictly earlier, the query gram includes the token itself
         v_cmp_lt_u32 vcc_lo, v151, v142
+        s_wait_alu 0xfffd
         v_cndmask_b32 v139, 0, v139, vcc_lo
         v_cmp_le_u32 vcc_lo, v151, v142
+        s_wait_alu 0xfffd
         v_cndmask_b32 v141, 0, v141, vcc_lo
         // the two entries of a thread are neighbours, so each gram is one store
         v_lshlrev_b32 v145, 3, v0
@@ -1310,9 +1364,11 @@
         s_add_u32 s35, s33, 0
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v144, v142, s[14:15] offset:0
@@ -1320,9 +1376,11 @@
         s_add_u32 s35, s33, 1
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v145, v142, s[14:15] offset:0
@@ -1330,9 +1388,11 @@
         s_add_u32 s35, s33, 2
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v146, v142, s[14:15] offset:0
@@ -1340,9 +1400,11 @@
         s_add_u32 s35, s33, 3
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v147, v142, s[14:15] offset:0
@@ -1350,9 +1412,11 @@
         s_add_u32 s35, s33, 4
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v148, v142, s[14:15] offset:0
@@ -1360,9 +1424,11 @@
         s_add_u32 s35, s33, 5
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v149, v142, s[14:15] offset:0
@@ -1370,9 +1436,11 @@
         s_add_u32 s35, s33, 6
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v150, v142, s[14:15] offset:0
@@ -1380,9 +1448,11 @@
         s_add_u32 s35, s33, 7
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v151, v142, s[14:15] offset:0
@@ -1390,9 +1460,11 @@
         s_add_u32 s35, s33, 8
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v152, v142, s[14:15] offset:0
@@ -1400,9 +1472,11 @@
         s_add_u32 s35, s33, 9
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v153, v142, s[14:15] offset:0
@@ -1410,9 +1484,11 @@
         s_add_u32 s35, s33, 10
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v154, v142, s[14:15] offset:0
@@ -1420,9 +1496,11 @@
         s_add_u32 s35, s33, 11
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v155, v142, s[14:15] offset:0
@@ -1430,9 +1508,11 @@
         s_add_u32 s35, s33, 12
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v156, v142, s[14:15] offset:0
@@ -1440,9 +1520,11 @@
         s_add_u32 s35, s33, 13
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v157, v142, s[14:15] offset:0
@@ -1450,9 +1532,11 @@
         s_add_u32 s35, s33, 14
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v158, v142, s[14:15] offset:0
@@ -1460,9 +1544,11 @@
         s_add_u32 s35, s33, 15
         s_min_u32 s35, s35, s23
         s_mul_i32 s36, s35, s30
+        s_wait_alu 0xfffe
         s_add_u32 s36, s27, s36
         // the value is indexed by the value this thread answers, which is not the
         // thread's own number once a head is cut across workgroups
+        s_wait_alu 0xfffe
         v_add_u32 v142, s36, v3
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v159, v142, s[14:15] offset:0
@@ -2315,112 +2401,144 @@
         s_and_saveexec_b32 s40, vcc_lo
         s_add_u32 s35, s33, 0
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v104, s[4:5] offset:0
         global_store_dword v142, v120, s[4:5] offset:4
         s_add_u32 s35, s33, 1
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v105, s[4:5] offset:0
         global_store_dword v142, v121, s[4:5] offset:4
         s_add_u32 s35, s33, 2
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v106, s[4:5] offset:0
         global_store_dword v142, v122, s[4:5] offset:4
         s_add_u32 s35, s33, 3
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v107, s[4:5] offset:0
         global_store_dword v142, v123, s[4:5] offset:4
         s_add_u32 s35, s33, 4
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v108, s[4:5] offset:0
         global_store_dword v142, v124, s[4:5] offset:4
         s_add_u32 s35, s33, 5
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v109, s[4:5] offset:0
         global_store_dword v142, v125, s[4:5] offset:4
         s_add_u32 s35, s33, 6
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v110, s[4:5] offset:0
         global_store_dword v142, v126, s[4:5] offset:4
         s_add_u32 s35, s33, 7
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v111, s[4:5] offset:0
         global_store_dword v142, v127, s[4:5] offset:4
         s_add_u32 s35, s33, 8
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v112, s[4:5] offset:0
         global_store_dword v142, v128, s[4:5] offset:4
         s_add_u32 s35, s33, 9
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v113, s[4:5] offset:0
         global_store_dword v142, v129, s[4:5] offset:4
         s_add_u32 s35, s33, 10
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v114, s[4:5] offset:0
         global_store_dword v142, v130, s[4:5] offset:4
         s_add_u32 s35, s33, 11
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v115, s[4:5] offset:0
         global_store_dword v142, v131, s[4:5] offset:4
         s_add_u32 s35, s33, 12
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v116, s[4:5] offset:0
         global_store_dword v142, v132, s[4:5] offset:4
         s_add_u32 s35, s33, 13
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v117, s[4:5] offset:0
         global_store_dword v142, v133, s[4:5] offset:4
         s_add_u32 s35, s33, 14
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v118, s[4:5] offset:0
         global_store_dword v142, v134, s[4:5] offset:4
         s_add_u32 s35, s33, 15
         s_mul_i32 s37, s35, s31
+        s_wait_alu 0xfffe
         s_add_u32 s37, s27, s37
+        s_wait_alu 0xfffe
         v_add_u32 v142, s37, v3
         v_lshlrev_b32 v142, 2, v142
         global_store_dword v142, v119, s[4:5] offset:0
@@ -2953,6 +3071,7 @@
         s_barrier_signal -1
         s_barrier_wait -1
         s_add_u32 s33, s33, 16
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s33, s29
         s_cbranch_scc1 .Lgroup
         s_endpgm

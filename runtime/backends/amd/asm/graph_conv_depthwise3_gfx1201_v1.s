@@ -277,6 +277,7 @@
         s_bitcmp1_b32 s37, 1
         s_cbranch_scc0 .Lunbiased
         s_min_u32 s58, 0, s57
+        s_wait_alu 0xfffe
         s_lshl_b32 s60, s58, 2
         s_load_dword s76, s[10:11], s60
         s_wait_kmcnt 0x0
@@ -297,6 +298,7 @@
         s_wait_kmcnt 0x0
 .Lafter_operation:
         s_and_b32 s63, s60, 15
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s63, 5
         s_cbranch_scc1 .Lafter_unary
         s_load_dwordx2 s[64:65], s[66:67], 0x0
@@ -340,6 +342,7 @@
         s_cmp_eq_u32 s63, 8
         s_cbranch_scc1 .Lafter_hardswish_swapped
         v_cmp_nge_f32 vcc_lo, 0, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v6, 0, v6, vcc_lo
         s_branch .Lafter_next
 .Lafter_hardsigmoid:
@@ -348,9 +351,11 @@
         v_add_f32 v6, s62, v6
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v6, 1.0, v6, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v6, 0, v6, vcc_lo
         s_branch .Lafter_next
 .Lafter_sigmoid:
@@ -358,9 +363,11 @@
         v_xor_b32 v22, 0x80000000, v6
         v_mov_b32 v23, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, v22, v23, vcc_lo
         v_mov_b32 v23, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, v22, v23, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v23, 0xfffff000, v22
@@ -387,6 +394,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v22, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v28
+        s_wait_alu 0xfffd
         v_cndmask_b32 v6, v6, v22, vcc_lo
         s_branch .Lafter_next
 .Lafter_hardswish:
@@ -396,9 +404,11 @@
         v_add_f32 v23, s62, v23
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 1.0, v23, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 0, v23, vcc_lo
         v_mul_f32 v6, v6, v23
         s_branch .Lafter_next
@@ -409,13 +419,16 @@
         v_add_f32 v23, s62, v23
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 1.0, v23, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 0, v23, vcc_lo
         v_mul_f32 v6, v23, v6
 .Lafter_next:
         s_lshr_b32 s60, s60, 5
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s60, 0
         s_cbranch_scc1 .Lafter_operation
 .Lafter_done:
@@ -429,9 +442,11 @@
         v_xor_b32 v22, 0x80000000, v31
         v_mov_b32 v23, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, v22, v23, vcc_lo
         v_mov_b32 v23, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, v22, v23, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v23, 0xfffff000, v22
@@ -458,6 +473,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v22, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v28
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, v31, v22, vcc_lo
         v_cndmask_b32 v22, v6, v31, s48
         v_cndmask_b32 v23, v31, v6, s48

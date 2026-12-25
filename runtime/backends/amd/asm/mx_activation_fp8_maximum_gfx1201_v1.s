@@ -49,6 +49,7 @@
         v_sub_u32 v6, v7, v6
         v_cmp_ge_u32 vcc_lo, v6, s23
         v_mov_b32 v7, s23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, 0, v7, vcc_lo
         v_sub_u32 v6, v6, v7
         v_mov_b32 v7, 1
@@ -56,16 +57,20 @@
         v_add_u32 v5, v5, v7
         v_readfirstlane_b32 s11, v5
         s_mul_i32 s15, s25, s11
+        s_wait_alu 0xfffe
         s_add_u32 s12, s12, s15
         v_lshlrev_b32 v3, 4, v1
         v_lshlrev_b32 v4, 3, v1
         v_mov_b32 v5, 0
         s_mov_b32 s14, s13
 .Lmaximum:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s14, s11
         s_cbranch_scc1 .Lmaximum_done
         s_add_u32 s15, s12, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s15, s15, 9
+        s_wait_alu 0xfffe
         v_add_u32 v6, s15, v3
         global_load_dwordx4 v[8:11], v6, s[4:5]
         s_wait_loadcnt 0x0

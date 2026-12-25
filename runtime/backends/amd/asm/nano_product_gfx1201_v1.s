@@ -166,6 +166,7 @@
         s_wait_loadcnt 0x36
         v_lshlrev_b32 v28, 23, v28
         v_cmp_class_f32 vcc_lo, v28, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v28, v28, v10
         s_wait_loadcnt 0x35
@@ -238,6 +239,7 @@
         v_dual_fmac_f32 v18, v12, v27 :: v_dual_fmac_f32 v19, v27, v13
         v_lshlrev_b32 v29, 23, v29
         v_cmp_class_f32 vcc_lo, v29, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v29, v29, v10
         s_wait_loadcnt 0x2f
@@ -331,6 +333,7 @@
         s_wait_loadcnt 0x36
         v_lshlrev_b32 v44, 23, v44
         v_cmp_class_f32 vcc_lo, v44, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v44, v44, v10
         s_wait_loadcnt 0x35
@@ -403,6 +406,7 @@
         v_dual_fmac_f32 v18, v12, v43 :: v_dual_fmac_f32 v19, v43, v13
         v_lshlrev_b32 v45, 23, v45
         v_cmp_class_f32 vcc_lo, v45, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v45, v45, v10
         s_wait_loadcnt 0x2f
@@ -496,6 +500,7 @@
         s_wait_loadcnt 0x36
         v_lshlrev_b32 v60, 23, v60
         v_cmp_class_f32 vcc_lo, v60, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v60, v60, v10
         s_wait_loadcnt 0x35
@@ -568,6 +573,7 @@
         v_dual_fmac_f32 v18, v12, v59 :: v_dual_fmac_f32 v19, v59, v13
         v_lshlrev_b32 v61, 23, v61
         v_cmp_class_f32 vcc_lo, v61, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v61, v61, v10
         s_wait_loadcnt 0x2f
@@ -661,6 +667,7 @@
         s_wait_loadcnt 0x36
         v_lshlrev_b32 v76, 23, v76
         v_cmp_class_f32 vcc_lo, v76, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v76, v76, v10
         s_wait_loadcnt 0x35
@@ -733,6 +740,7 @@
         v_dual_fmac_f32 v18, v12, v75 :: v_dual_fmac_f32 v19, v75, v13
         v_lshlrev_b32 v77, 23, v77
         v_cmp_class_f32 vcc_lo, v77, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, s90, vcc_lo
         v_or_b32 v77, v77, v10
         s_wait_loadcnt 0x2f
@@ -3853,6 +3861,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v11, v7, vcc_lo
         v_mul_f32 v16, 0x41800000, v16
         v_mul_f32 v16, v16, v16

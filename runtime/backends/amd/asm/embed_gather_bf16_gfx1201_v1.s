@@ -39,6 +39,7 @@
         s_wait_loadcnt 0x0
         // the token's row: its group of thirty-two, then its place in the group
         v_lshrrev_b32 v6, 5, v2
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v6, s15, v6
         v_and_b32 v7, 31, v2
         v_mul_u32_u24 v7, 512, v7

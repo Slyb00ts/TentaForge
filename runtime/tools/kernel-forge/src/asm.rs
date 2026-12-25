@@ -9,6 +9,43 @@ pub struct Source {
     lines: Vec<String>,
 }
 
+/// **A program's spare scalar registers**: `s%0`, `s%1`, ... in a text become scalar registers it names nowhere else,
+/// aligned pairs with both halves free first. What only the scalar unit reads, or what a group of compares writes before
+/// one guard, lies in them, so it stands beside no register a vector instruction reads (`guard`).
+///
+/// # Panics
+/// Where the text names more spare registers than it leaves free.
+fn with_spares(text: &str) -> String {
+    let mark = |own: &str| {
+        let digits = own.bytes().take_while(u8::is_ascii_digit).count();
+        own[..digits].parse::<usize>().ok()
+    };
+    let Some(count) = text.split("s%").skip(1).filter_map(mark).max() else {
+        return text.to_owned();
+    };
+    let named = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .fold(0u128, |all, line| all | crate::guard::scalars_of(line));
+    let free = |register: &u32| named >> register & 1 == 0;
+    let (paired, single): (Vec<u32>, Vec<u32>) = SPARE
+        .filter(free)
+        .partition(|register| free(&(register ^ 1)));
+    let spare: Vec<u32> = paired.into_iter().chain(single).collect();
+    assert!(
+        spare.len() > count,
+        "a program leaves {} scalar registers free",
+        spare.len()
+    );
+    // the longest number first: `s%1` is the head of `s%10`
+    (0..=count).rev().fold(text.to_owned(), |own, index| {
+        own.replace(&format!("s%{index}"), &format!("s{}", spare[index]))
+    })
+}
+
+/// The scalar registers a spare may be: past the arguments' address, before the ones a target keeps.
+const SPARE: std::ops::Range<u32> = 2..104;
+
 impl Source {
     pub fn new(file: &str, description: &str) -> Self {
         let mut source = Self { lines: Vec::new() };
@@ -87,7 +124,7 @@ impl Source {
     pub fn finish(self) -> String {
         let mut text = native_waits(self.lines).join("\n");
         text.push('\n');
-        text
+        with_spares(&text)
     }
 
     /// `quotient = value / divisor` for values a shift cannot cover. The reciprocal is biased low
@@ -341,5 +378,35 @@ impl LoadQueue {
                 *name = own.to_string();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_spares;
+
+    /// **A spare is a register the text names nowhere**: whole free pairs go first, then the free half of a named one.
+    #[test]
+    fn a_spare_register_is_named_nowhere_else() {
+        let named: Vec<String> = (2..104)
+            .filter(|own| ![7, 20, 21].contains(own))
+            .map(|own| format!("s_mov_b32 s{own}, 0"))
+            .collect();
+        let text =
+            named.join("\n") + "\n// s20 in a comment\nv_mov_b32 v0, s%0\ns_mov_b32 s%2, s%1";
+        let filled = with_spares(&text);
+        assert!(filled.ends_with("v_mov_b32 v0, s20\ns_mov_b32 s7, s21"));
+        assert_eq!(with_spares("s_mov_b32 s4, 0"), "s_mov_b32 s4, 0");
+        // `s%1` is no part of `s%10`
+        let many: Vec<String> = (0..11).map(|own| format!("s%{own}")).collect();
+        let filled = with_spares(&many.join(" "));
+        assert_eq!(filled, "s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12");
+    }
+
+    #[test]
+    #[should_panic(expected = "leaves 1 scalar registers free")]
+    fn a_program_without_a_spare_register_is_refused() {
+        let named: Vec<String> = (3..104).map(|own| format!("s_mov_b32 s{own}, 0")).collect();
+        with_spares(&(named.join("\n") + "\ns_mov_b32 s%0, s%1"));
     }
 }

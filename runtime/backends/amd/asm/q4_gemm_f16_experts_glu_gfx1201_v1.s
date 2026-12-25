@@ -997,7 +997,9 @@
         v_add_u32 v173, s26, v173
         v_add_u32 v174, 8192, v174
         v_add_u32 v175, 8192, v175
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // past the gate's walk: its sums into local memory, the pointers back, and the up plane walked

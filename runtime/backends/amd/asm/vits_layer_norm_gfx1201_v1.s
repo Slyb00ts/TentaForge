@@ -25,6 +25,7 @@
         v_lshlrev_b32 v2, 2, v1
         s_mov_b32 s23, 0
 .Lsum8:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s27
         s_cbranch_scc1 .Lsum1
         global_load_dword v30, v2, s[6:7]
@@ -56,6 +57,7 @@
         s_add_u32 s23, s23, 8
         s_branch .Lsum8
 .Lsum1:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s12
         s_cbranch_scc1 .Lsumend
         global_load_dword v4, v2, s[6:7]
@@ -84,6 +86,7 @@
         v_lshlrev_b32 v2, 2, v1
         s_mov_b32 s23, 0
 .Lvariance8:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s27
         s_cbranch_scc1 .Lvariance1
         global_load_dword v30, v2, s[6:7]
@@ -131,6 +134,7 @@
         s_add_u32 s23, s23, 8
         s_branch .Lvariance8
 .Lvariance1:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s12
         s_cbranch_scc1 .Lvarianceend
         global_load_dword v4, v2, s[6:7]
@@ -153,6 +157,7 @@
         v_fma_f32 v14, v10, v13, v12
         v_fmac_f32 v13, v14, v11
         v_fmac_f32 v12, v10, v13
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v10, v12, v11, v13
         v_div_fixup_f32 v7, v10, v20, v6
         // inv = 1 / sqrt(var + eps)
@@ -161,6 +166,7 @@
         v_cmp_gt_f32 vcc_lo, 0x0f800000, v7
         s_mov_b32 s24, vcc_lo
         v_mul_f32 v10, 0x4f800000, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v7, v10, vcc_lo
         // s = v_sqrt_f32(x), within one ulp; its neighbours and their residuals
         v_sqrt_f32 v10, v7
@@ -171,16 +177,20 @@
         v_fma_f32 v14, -v12, v10, v7
         // s = residual(s-) <= 0 ? s- : s; then s = residual(s+) > 0 ? s+ : s
         v_cmp_ge_f32 vcc_lo, 0, v13
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, v10, v11, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, v10, v12, vcc_lo
         // the scale undone where it was applied
         v_mul_f32 v11, 0x37800000, v10
         s_mov_b32 vcc_lo, s24
+        s_wait_alu 0xfffe
         v_cndmask_b32 v10, v10, v11, vcc_lo
         // a zero or +inf argument answers itself
         v_mov_b32 v11, 0x260
         v_cmp_class_f32 vcc_lo, v7, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v10, v7, vcc_lo
         v_mov_b32 v8, 1.0
         v_div_scale_f32 v10, null, v7, v7, v8
@@ -193,12 +203,14 @@
         v_fma_f32 v14, v10, v13, v12
         v_fmac_f32 v13, v14, v11
         v_fmac_f32 v12, v10, v13
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v10, v12, v11, v13
         v_div_fixup_f32 v9, v10, v7, v8
         // pass 3: y = ((x - mean) * inv) * gamma + beta, eight channels a wait
         v_lshlrev_b32 v2, 2, v1
         s_mov_b32 s23, 0
 .Lnormal8:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s27
         s_cbranch_scc1 .Lnormal1
         v_mov_b32 v4, v2
@@ -279,6 +291,7 @@
         s_add_u32 s23, s23, 8
         s_branch .Lnormal8
 .Lnormal1:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s12
         s_cbranch_scc1 .Ldone
         global_load_dword v4, v2, s[6:7]

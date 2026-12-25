@@ -305,6 +305,7 @@
         v_maximum_f32 v61, v63, v61
         s_add_u32 s18, s18, s27
         s_add_u32 s19, s19, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s26
         s_cbranch_scc1 .Lranks
 .Lscale:
@@ -327,6 +328,7 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v0
         s_and_saveexec_b32 s17, vcc_lo
         s_lshl_b32 s18, ttmp9, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s18
         global_store_dword v6, v61, s[22:23]
         s_mov_b32 exec_lo, s17
@@ -428,8 +430,10 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v28, v64, v61, v28
+        s_wait_alu 0xfffe
         v_maximum_f32 v28, s19, v28
         v_minimum_f32 v28, s18, v28
         v_div_scale_f32 v64, null, v61, v61, v29
@@ -442,6 +446,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v29, v64, v61, v29
         v_maximum_f32 v29, s19, v29
@@ -456,6 +461,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v30, v64, v61, v30
         v_maximum_f32 v30, s19, v30
@@ -470,6 +476,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v31, v64, v61, v31
         v_maximum_f32 v31, s19, v31
@@ -484,6 +491,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v32, v64, v61, v32
         v_maximum_f32 v32, s19, v32
@@ -498,6 +506,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v33, v64, v61, v33
         v_maximum_f32 v33, s19, v33
@@ -512,6 +521,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v34, v64, v61, v34
         v_maximum_f32 v34, s19, v34
@@ -526,6 +536,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v35, v64, v61, v35
         v_maximum_f32 v35, s19, v35
@@ -540,6 +551,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v36, v64, v61, v36
         v_maximum_f32 v36, s19, v36
@@ -554,6 +566,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v37, v64, v61, v37
         v_maximum_f32 v37, s19, v37
@@ -568,6 +581,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v38, v64, v61, v38
         v_maximum_f32 v38, s19, v38
@@ -582,6 +596,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v39, v64, v61, v39
         v_maximum_f32 v39, s19, v39
@@ -596,6 +611,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v40, v64, v61, v40
         v_maximum_f32 v40, s19, v40
@@ -610,6 +626,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v41, v64, v61, v41
         v_maximum_f32 v41, s19, v41
@@ -624,6 +641,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v42, v64, v61, v42
         v_maximum_f32 v42, s19, v42
@@ -638,6 +656,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v43, v64, v61, v43
         v_maximum_f32 v43, s19, v43
@@ -652,6 +671,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v44, v64, v61, v44
         v_maximum_f32 v44, s19, v44
@@ -666,6 +686,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v45, v64, v61, v45
         v_maximum_f32 v45, s19, v45
@@ -680,6 +701,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v46, v64, v61, v46
         v_maximum_f32 v46, s19, v46
@@ -694,6 +716,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v47, v64, v61, v47
         v_maximum_f32 v47, s19, v47
@@ -708,6 +731,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v48, v64, v61, v48
         v_maximum_f32 v48, s19, v48
@@ -722,6 +746,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v49, v64, v61, v49
         v_maximum_f32 v49, s19, v49
@@ -736,6 +761,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v50, v64, v61, v50
         v_maximum_f32 v50, s19, v50
@@ -750,6 +776,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v51, v64, v61, v51
         v_maximum_f32 v51, s19, v51
@@ -764,6 +791,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v52, v64, v61, v52
         v_maximum_f32 v52, s19, v52
@@ -778,6 +806,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v53, v64, v61, v53
         v_maximum_f32 v53, s19, v53
@@ -792,6 +821,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v54, v64, v61, v54
         v_maximum_f32 v54, s19, v54
@@ -806,6 +836,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v55, v64, v61, v55
         v_maximum_f32 v55, s19, v55
@@ -820,6 +851,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v56, v64, v61, v56
         v_maximum_f32 v56, s19, v56
@@ -834,6 +866,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v57, v64, v61, v57
         v_maximum_f32 v57, s19, v57
@@ -848,6 +881,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v58, v64, v61, v58
         v_maximum_f32 v58, s19, v58
@@ -862,6 +896,7 @@
         v_fma_f32 v68, v64, v67, v66
         v_fmac_f32 v67, v68, v65
         v_fmac_f32 v66, v64, v67
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v64, v66, v65, v67
         v_div_fixup_f32 v59, v64, v61, v59
         v_maximum_f32 v59, s19, v59

@@ -87,45 +87,61 @@
         v_cmp_lt_f32 vcc_lo, v17, v26
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v18, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v19, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v20, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v21, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v22, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v23, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v24, vcc_lo, v24, 0, vcc_lo
         // a negative value takes the two's complement of its magnitude; the grid has one zero
         v_sub_u32 v26, 0, v24
         v_cmp_gt_f32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v24, v24, v26, vcc_lo
         v_and_b32 v24, 15, v24
         v_and_b32 v26, 0x7fffffff, v11
         v_mov_b32 v25, 0
         v_cmp_lt_f32 vcc_lo, v17, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v18, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v19, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v20, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v21, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v22, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v23, v26
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v25, vcc_lo, v25, 0, vcc_lo
         // a negative value takes the two's complement of its magnitude; the grid has one zero
         v_sub_u32 v26, 0, v25
         v_cmp_gt_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v25, v25, v26, vcc_lo
         v_and_b32 v25, 15, v25
         // a block whose scale is zero holds nothing, so it stores nothing
         v_cmp_lt_f32 vcc_lo, 0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v24, 0, v24, vcc_lo
         v_cndmask_b32 v25, 0, v25, vcc_lo
         v_lshl_or_b32 v24, v25, 4, v24
@@ -136,6 +152,7 @@
         s_mov_b32 s13, exec_lo
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_short v13, v16, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s13
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0

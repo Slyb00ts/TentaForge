@@ -76,14 +76,19 @@
         s_lshl_b32 s53, s57, 4
         v_lshl_add_u32 v6, v1, 6, s53
         s_lshl_b32 s53, s57, 2
+        s_wait_alu 0xfffe
         v_lshl_add_u32 v7, v3, 4, s53
         s_mov_b64 s[34:35], s[24:25]
         s_mul_i32 s23, s56, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s23, s23, 2048
+        s_wait_alu 0xfffe
         s_add_u32 s46, s8, s23
         s_addc_u32 s47, s9, 0
         s_mul_i32 s23, s56, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s23, s23, 256
+        s_wait_alu 0xfffe
         s_add_u32 s48, s10, s23
         s_addc_u32 s49, s11, 0
         global_load_dword v8, v4, s[34:35] offset:0
@@ -136,6 +141,7 @@
         // the wave's stash: 4 KiB of the group segment, a register every 128 bytes
         s_mul_i32 s23, s52, 4096
         v_lshlrev_b32 v68, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v68, s23, v68
         s_mov_b32 s31, 0
         s_mov_b32 s50, 0
@@ -561,10 +567,12 @@
 .Ldnw_next:
         s_cmp_ge_u32 s50, s28
         s_cbranch_scc1 .Ldnw_walked
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s54, 0
         s_cbranch_scc0 .Ldnw_block1
 .Ldnw_block0:
         s_add_u32 s23, s50, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s28
         s_cbranch_scc1 .Ldnw_ahead0
         global_load_dword v32, v4, s[34:35] offset:0
@@ -707,6 +715,7 @@
         s_branch .Ldnw_check
 .Ldnw_block1:
         s_add_u32 s23, s50, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s23, s28
         s_cbranch_scc1 .Ldnw_ahead1
         global_load_dword v8, v4, s[34:35] offset:0
@@ -855,82 +864,98 @@
         v_cmp_gt_u32 s53, s27, v117
         v_add_nc_u32 v117, s26, v117
         v_mul_lo_u32 v117, v117, s16
+        s_wait_alu 0xfffe
         v_lshl_add_u32 v118, v2, 3, s43
         v_cmp_u_f32 vcc_lo, v159, v159
         v_cndmask_b32_e64 v159, v159, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 0, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v159, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v160, v160
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v160, v160, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 1, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v160, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v161, v161
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v161, v161, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 2, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v161, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v162, v162
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v162, v162, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 3, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v162, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v163, v163
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v163, v163, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 4, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v163, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v164, v164
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v164, v164, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 5, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v164, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v165, v165
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v165, v165, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 6, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v165, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v166, v166
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v166, v166, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 7, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
@@ -944,80 +969,96 @@
         v_mul_lo_u32 v117, v117, s16
         v_lshl_add_u32 v118, v2, 3, s43
         v_cmp_u_f32 vcc_lo, v167, v167
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v167, v167, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 0, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v167, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v168, v168
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v168, v168, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 1, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v168, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v169, v169
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v169, v169, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 2, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v169, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v170, v170
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v170, v170, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 3, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v170, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v171, v171
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v171, v171, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 4, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v171, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v172, v172
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v172, v172, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 5, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v172, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v173, v173
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v173, v173, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 6, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v173, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v174, v174
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v174, v174, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 7, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
@@ -1031,80 +1072,96 @@
         v_mul_lo_u32 v117, v117, s16
         v_lshl_add_u32 v118, v2, 3, s43
         v_cmp_u_f32 vcc_lo, v175, v175
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v175, v175, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 0, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v175, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v176, v176
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v176, v176, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 1, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v176, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v177, v177
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v177, v177, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 2, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v177, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v178, v178
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v178, v178, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 3, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v178, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v179, v179
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v179, v179, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 4, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v179, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v180, v180
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v180, v180, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 5, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v180, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v181, v181
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v181, v181, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 6, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v181, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v182, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v182, v182, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 7, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
@@ -1118,80 +1175,96 @@
         v_mul_lo_u32 v117, v117, s16
         v_lshl_add_u32 v118, v2, 3, s43
         v_cmp_u_f32 vcc_lo, v183, v183
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v183, v183, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 0, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v183, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v184, v184
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v184, v184, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 1, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v184, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v185, v185
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v185, v185, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 2, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v185, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v186, v186
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v186, v186, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 3, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v186, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v187, v187
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v187, v187, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 4, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v187, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v188, v188
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v188, v188, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 5, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v188, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v189, v189
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v189, v189, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 6, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113
         global_store_dword v113, v189, s[12:13]
         s_mov_b32 exec_lo, s105
         v_cmp_u_f32 vcc_lo, v190, v190
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v190, v190, 0x7fc00000, vcc_lo
         v_add_nc_u32 v113, 7, v118
         v_cmp_gt_u32 vcc_lo, s16, v113
         s_and_b32 vcc_lo, vcc_lo, s53
+        s_wait_alu 0xfffe
         s_and_saveexec_b32 s105, vcc_lo
         v_add_nc_u32 v113, v117, v113
         v_lshlrev_b32 v113, 2, v113

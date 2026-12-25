@@ -64,11 +64,14 @@
         v_add_u32 v244, v7, v244
         // the part's first step
         s_mul_i32 s25, s55, s23
+        s_wait_alu 0xfffe
         v_add_u32 v244, s25, v244
         // a half's word of the pair (its scale or bias) 4 bytes past the pair, its chunks 8 bytes past the half before
         s_lshl_b32 s25, s29, 2
+        s_wait_alu 0xfffe
         v_add_u32 v248, s25, v244
         s_lshl_b32 s25, s29, 3
+        s_wait_alu 0xfffe
         v_add_u32 v244, s25, v244
         global_load_dword v220, v248, s[6:7] offset:0
         global_load_dwordx2 v[221:222], v244, s[6:7] offset:16
@@ -76,12 +79,14 @@
         // its stores: row tile r / 16 at lane r % 16 (and + 16 for the step's upper half)
         v_lshrrev_b32 v7, 4, v5
         s_lshl_b32 s25, s29, 4
+        s_wait_alu 0xfffe
         v_add_u32 v7, s25, v7
         v_lshlrev_b32 v7, 8, v7
         v_and_b32 v8, 15, v5
         v_lshl_add_u32 v245, v8, 3, v7
         // and its word's: SLAB_CODES + (half * 128 + row) * 4, the scales then the biases
         s_lshl_b32 s25, s29, 7
+        s_wait_alu 0xfffe
         v_add_u32 v8, s25, v5
         v_lshl_add_u32 v247, v8, 2, 8192
         // wave w: s30 = w % 2 its rows' sixty-fours, s31 = w / 2 its tokens' sixty-fours
@@ -89,8 +94,10 @@
         s_lshr_b32 s31, s28, 1
         // the fragment reads: row tile 4 * s30 + j at lane, and its words at 64 * s30 + lane % 16
         s_lshl_b32 s25, s30, 10
+        s_wait_alu 0xfffe
         v_lshl_add_u32 v242, v1, 3, s25
         s_lshl_b32 s25, s30, 6
+        s_wait_alu 0xfffe
         v_add_u32 v8, s25, v3
         v_lshl_add_u32 v243, v8, 2, 8192
         // the activation tiles' bases: steps * 8 tiles of 256 bytes a sixteen-token group
@@ -98,6 +105,7 @@
         s_lshl_b32 s26, s20, 4
         s_lshl_b32 s27, s31, 2
         s_add_u32 s26, s26, s27
+        s_wait_alu 0xfffe
         s_mul_i32 s26, s26, s25
         s_add_u32 s40, s8, s26
         s_addc_u32 s41, s9, 0
@@ -109,6 +117,7 @@
         s_addc_u32 s47, s45, 0
         v_lshlrev_b32 v241, 3, v1
         s_lshl_b32 s25, s55, 11
+        s_wait_alu 0xfffe
         v_add_u32 v241, s25, v241
         // the walk over the part's steps (the strides above took the row's)
         s_mov_b32 s10, s56
@@ -716,6 +725,7 @@
         // the next group: this step's second, or the next step's first (the last's again)
         s_cmp_lt_u32 s27, s39
         s_cselect_b32 s25, s23, 0
+        s_wait_alu 0xfffe
         v_add_u32 v244, s25, v244
         v_add_u32 v248, s25, v248
         v_mov_b32 v246, v220
@@ -1422,8 +1432,10 @@
 .Lwhole:
         // each value times its token's scale: a lane's eight values are tokens 8 * (lane / 16) + e
         s_lshl_b32 s25, s31, 6
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, s21
         v_lshlrev_b32 v5, 3, v4
+        s_wait_alu 0xfffe
         v_add_u32 v5, s25, v5
         v_lshlrev_b32 v6, 2, v5
         global_load_dwordx4 v[168:171], v6, s[16:17] offset:0

@@ -79,7 +79,9 @@
         v_add_nc_u32 v183, s12, v183
         // v11 = the shared gate's address at the step (row 256), v8 = where the lane's quads land, 64 e + 16 q
         s_mul_i32 s19, s16, 256
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, s12
+        s_wait_alu 0xfffe
         v_mov_b32 v11, s19
         v_lshlrev_b32 v8, 6, v6
         v_add_nc_u32 v8, s12, v8
@@ -253,6 +255,7 @@
         s_cmp_eq_u32 s18, 0
         s_cbranch_scc0 .Lgroup1
 .Lgroup0_turn:
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s13, 2
         s_cbranch_scc1 .Lgroup0_tail
         // this step's rows' quads (asked a step ago), then the next step's into the other set
@@ -440,6 +443,7 @@
         s_load_dwordx4 s[56:59], s[30:31], s12
         s_load_dwordx4 s[60:63], s[32:33], s12
         s_load_dwordx4 s[64:67], s[34:35], s12
+        s_wait_alu 0xfffe
         s_add_u32 s12, s12, 64
         // each term rounded on its own, then added: never fused
         s_wait_loadcnt 0x4
@@ -944,36 +948,49 @@
         s_mov_b32 s30, exec_lo
         s_mov_b32 exec_lo, 1
         s_lshl_b32 s19, s17, 4
+        s_wait_alu 0xfffe
         v_mov_b32 v9, s19
         s_add_u32 s19, s14, 0
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup0_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[36:39], s[24:25]
         s_add_u32 s19, s14, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup0_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[40:43], s[24:25]
         s_add_u32 s19, s14, 2
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup0_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[44:47], s[24:25]
         s_add_u32 s19, s14, 3
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup0_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[48:51], s[24:25]
@@ -982,6 +999,7 @@
         s_branch .Lstore
 .Lgroup1:
 .Lgroup1_turn:
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s13, 2
         s_cbranch_scc1 .Lgroup1_tail
         // this step's rows' quads (asked a step ago), then the next step's into the other set
@@ -1169,6 +1187,7 @@
         s_load_dwordx4 s[56:59], s[30:31], s12
         s_load_dwordx4 s[60:63], s[32:33], s12
         s_load_dwordx4 s[64:67], s[34:35], s12
+        s_wait_alu 0xfffe
         s_add_u32 s12, s12, 64
         // each term rounded on its own, then added: never fused
         s_wait_loadcnt 0x4
@@ -1673,36 +1692,49 @@
         s_mov_b32 s30, exec_lo
         s_mov_b32 exec_lo, 1
         s_lshl_b32 s19, s17, 4
+        s_wait_alu 0xfffe
         v_mov_b32 v9, s19
         s_add_u32 s19, s14, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup1_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[36:39], s[24:25]
         s_add_u32 s19, s14, 5
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup1_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[40:43], s[24:25]
         s_add_u32 s19, s14, 6
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup1_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[44:47], s[24:25]
         s_add_u32 s19, s14, 7
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Lgroup1_shared_done
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 0x4000
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v9, v[48:51], s[24:25]
@@ -1712,9 +1744,11 @@
 .Lstore:
         // each row's quads at its place, a row past the count storing none
         s_add_u32 s19, s14, 0
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[52:55], s[24:25] offset:0
@@ -1722,9 +1756,11 @@
         global_store_dwordx4 v8, v[60:63], s[24:25] offset:128
         global_store_dwordx4 v8, v[64:67], s[24:25] offset:192
         s_add_u32 s19, s14, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[68:71], s[24:25] offset:0
@@ -1732,9 +1768,11 @@
         global_store_dwordx4 v8, v[76:79], s[24:25] offset:128
         global_store_dwordx4 v8, v[80:83], s[24:25] offset:192
         s_add_u32 s19, s14, 2
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[84:87], s[24:25] offset:0
@@ -1742,9 +1780,11 @@
         global_store_dwordx4 v8, v[92:95], s[24:25] offset:128
         global_store_dwordx4 v8, v[96:99], s[24:25] offset:192
         s_add_u32 s19, s14, 3
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[100:103], s[24:25] offset:0
@@ -1752,9 +1792,11 @@
         global_store_dwordx4 v8, v[108:111], s[24:25] offset:128
         global_store_dwordx4 v8, v[112:115], s[24:25] offset:192
         s_add_u32 s19, s14, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[116:119], s[24:25] offset:0
@@ -1762,9 +1804,11 @@
         global_store_dwordx4 v8, v[124:127], s[24:25] offset:128
         global_store_dwordx4 v8, v[128:131], s[24:25] offset:192
         s_add_u32 s19, s14, 5
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[132:135], s[24:25] offset:0
@@ -1772,9 +1816,11 @@
         global_store_dwordx4 v8, v[140:143], s[24:25] offset:128
         global_store_dwordx4 v8, v[144:147], s[24:25] offset:192
         s_add_u32 s19, s14, 6
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[148:151], s[24:25] offset:0
@@ -1782,9 +1828,11 @@
         global_store_dwordx4 v8, v[156:159], s[24:25] offset:128
         global_store_dwordx4 v8, v[160:163], s[24:25] offset:192
         s_add_u32 s19, s14, 7
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s19, s19, 16448
+        s_wait_alu 0xfffe
         s_add_u32 s24, s4, s19
         s_addc_u32 s25, s5, 0
         global_store_dwordx4 v8, v[164:167], s[24:25] offset:0

@@ -35,46 +35,74 @@
         v_lshlrev_b32 v176, 2, v1
         v_add_nc_u32 v176, s22, v176
         s_add_u32 s22, s16, 1
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v177, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v177, s22, v177
         s_add_u32 s22, s16, 2
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v178, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v178, s22, v178
         s_add_u32 s22, s16, 3
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v179, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v179, s22, v179
         s_add_u32 s22, s16, 4
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v180, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v180, s22, v180
         s_add_u32 s22, s16, 5
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v181, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v181, s22, v181
         s_add_u32 s22, s16, 6
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v182, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v182, s22, v182
         s_add_u32 s22, s16, 7
+        s_wait_alu 0xfffe
         s_min_u32 s22, s22, s17
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s22, s22, 2
         v_lshlrev_b32 v183, 2, v1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v183, s22, v183
         // lane (i, l) sums t_j = Wr[i][j] * h[j] for j = l, l + 16, ..., a sum a row
         v_mul_lo_u32 v4, v3, s10
@@ -539,51 +567,67 @@
         v_lshlrev_b32 v7, 2, v7
         // each row's partials at its place, a row past the count storing none
         s_add_u32 s22, s16, 0
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v168, s[4:5]
         s_add_u32 s22, s16, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v169, s[4:5]
         s_add_u32 s22, s16, 2
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v170, s[4:5]
         s_add_u32 s22, s16, 3
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v171, s[4:5]
         s_add_u32 s22, s16, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v172, s[4:5]
         s_add_u32 s22, s16, 5
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v173, s[4:5]
         s_add_u32 s22, s16, 6
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v174, s[4:5]
         s_add_u32 s22, s16, 7
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s11
         s_cbranch_scc0 .Ldone
         s_mul_i32 s22, s22, 16448
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s22, v7
         global_store_dword v8, v175, s[4:5]
 .Ldone:

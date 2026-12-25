@@ -48,269 +48,332 @@
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v17, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v17, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v18, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v18, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v19, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v19, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v20, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v20, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v21, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v21, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v22, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v22, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v23, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v23, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v24, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v24, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v25, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v25, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v26, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v26, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v27, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v27, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v28, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v28, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v29, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v29, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v30, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v30, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v31, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v31, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v32, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v32, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v33, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v33, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v34, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v34, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v35, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v35, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v36, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v36, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v37, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v37, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v38, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v38, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v39, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v39, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v40, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v40, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v41, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v41, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v42, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v42, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v43, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v43, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v44, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v44, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v45, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v45, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v46, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v46, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v47, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v47, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v48, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v48, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v49, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v49, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v50, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v50, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v51, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v51, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v52, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v52, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v53, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v53, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v54, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v54, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v55, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v55, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v56, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v56, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v57, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v57, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v58, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v58, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v59, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v59, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v60, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v60, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v61, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v61, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v62, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v62, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v63, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v63, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v64, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v64, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v65, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v65, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v66, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v66, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v67, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v67, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v68, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v68, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v69, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v69, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v70, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v70, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v71, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v71, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v72, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v72, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v73, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v73, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v74, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v74, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v75, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v75, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v76, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v76, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v77, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v77, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v78, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v78, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v79, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v79, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
@@ -333,273 +396,337 @@
         global_load_dwordx4 v[76:79], v2, s[4:5] offset:15872
         s_wait_loadcnt 0x0
         v_cmp_gt_f32 vcc_lo, v16, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v16, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v17, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v17, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v18, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v18, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v19, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v19, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v20, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v20, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v21, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v21, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v22, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v22, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v23, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v23, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v24, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v24, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v25, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v25, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v26, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v26, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v27, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v27, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v28, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v28, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v29, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v29, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v30, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v30, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v31, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v31, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v32, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v32, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v33, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v33, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v34, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v34, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v35, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v35, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v36, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v36, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v37, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v37, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v38, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v38, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v39, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v39, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v40, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v40, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v41, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v41, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v42, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v42, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v43, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v43, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v44, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v44, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v45, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v45, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v46, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v46, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v47, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v47, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v48, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v48, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v49, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v49, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v50, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v50, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v51, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v51, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v52, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v52, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v53, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v53, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v54, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v54, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v55, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v55, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v56, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v56, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v57, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v57, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v58, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v58, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v59, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v59, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v60, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v60, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v61, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v61, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v62, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v62, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v63, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v63, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v64, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v64, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v65, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v65, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v66, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v66, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v67, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v67, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v68, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v68, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v69, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v69, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v70, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v70, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v71, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v71, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v72, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v72, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v73, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v73, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v74, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v74, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v75, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v75, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v76, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v76, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v77, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v77, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v78, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v78, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v79, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v79, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
@@ -622,273 +749,337 @@
         global_load_dwordx4 v[76:79], v2, s[4:5] offset:24064
         s_wait_loadcnt 0x0
         v_cmp_gt_f32 vcc_lo, v16, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v16, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v17, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v17, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v18, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v18, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v19, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v19, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v20, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v20, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v21, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v21, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v22, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v22, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v23, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v23, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v24, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v24, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v25, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v25, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v26, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v26, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v27, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v27, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v28, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v28, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v29, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v29, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v30, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v30, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v31, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v31, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v32, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v32, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v33, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v33, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v34, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v34, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v35, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v35, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v36, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v36, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v37, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v37, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v38, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v38, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v39, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v39, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v40, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v40, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v41, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v41, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v42, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v42, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v43, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v43, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v44, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v44, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v45, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v45, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v46, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v46, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v47, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v47, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v48, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v48, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v49, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v49, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v50, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v50, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v51, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v51, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v52, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v52, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v53, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v53, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v54, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v54, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v55, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v55, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v56, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v56, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v57, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v57, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v58, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v58, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v59, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v59, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v60, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v60, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v61, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v61, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v62, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v62, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v63, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v63, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v64, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v64, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v65, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v65, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v66, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v66, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v67, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v67, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v68, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v68, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v69, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v69, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v70, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v70, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v71, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v71, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v72, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v72, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v73, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v73, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v74, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v74, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v75, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v75, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v76, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v76, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v77, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v77, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v78, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v78, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v79, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v79, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
@@ -911,273 +1102,337 @@
         global_load_dwordx4 v[76:79], v2, s[4:5] offset:32256
         s_wait_loadcnt 0x0
         v_cmp_gt_f32 vcc_lo, v16, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v16, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v17, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v17, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v18, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v18, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v19, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v19, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v20, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v20, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v21, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v21, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v22, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v22, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v23, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v23, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v24, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v24, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v25, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v25, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v26, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v26, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v27, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v27, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v28, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v28, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v29, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v29, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v30, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v30, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v31, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v31, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v32, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v32, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v33, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v33, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v34, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v34, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v35, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v35, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v36, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v36, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v37, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v37, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v38, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v38, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v39, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v39, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v40, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v40, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v41, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v41, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v42, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v42, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v43, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v43, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v44, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v44, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v45, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v45, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v46, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v46, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v47, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v47, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v48, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v48, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v49, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v49, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v50, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v50, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v51, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v51, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v52, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v52, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v53, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v53, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v54, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v54, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v55, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v55, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v56, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v56, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v57, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v57, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v58, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v58, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v59, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v59, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v60, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v60, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v61, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v61, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v62, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v62, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v63, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v63, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v64, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v64, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v65, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v65, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v66, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v66, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v67, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v67, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v68, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v68, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v69, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v69, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v70, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v70, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v71, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v71, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v72, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v72, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v73, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v73, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v74, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v74, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v75, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v75, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_add_nc_u32 v5, 124, v5
         v_cmp_gt_f32 vcc_lo, v76, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v76, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v77, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v77, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v78, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v78, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
         v_cmp_gt_f32 vcc_lo, v79, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v79, vcc_lo
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_add_nc_u32 v5, 1, v5
@@ -1195,6 +1450,7 @@
         v_max_num_f32 v6, v7, v6
         v_cmp_eq_f32 vcc_lo, v3, v6
         v_mov_b32 v7, -1
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, v7, v4, vcc_lo
         v_mov_b32_dpp v7, v4 row_xmask:1 row_mask:0xf bank_mask:0xf
         v_min_u32 v4, v7, v4

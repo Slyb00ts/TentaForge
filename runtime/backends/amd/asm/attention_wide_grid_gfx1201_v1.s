@@ -120,10 +120,12 @@
         s_add_u32 s12, s12, s25
         s_cmp_lg_u32 s18, 0
         s_cselect_b32 s25, 1, 0
+        s_wait_alu 0xfffe
         s_add_u32 s12, s12, s25
         // where this slice of the cache begins and ends; one slice is the whole of it
         s_mul_i32 s47, s23, s43
         s_add_u32 s48, s47, s43
+        s_wait_alu 0xfffe
         s_min_u32 s48, s48, s12
         s_cmp_gt_u32 s42, 1
         s_cselect_b32 s49, s47, 0
@@ -147,6 +149,7 @@
         v_sub_u32 v17, v16, v17
         v_cmp_ge_u32 vcc_lo, v17, s14
         v_mov_b32 v16, s14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, 0, v16, vcc_lo
         v_sub_u32 v17, v17, v16
         v_mov_b32 v16, 1
@@ -154,6 +157,7 @@
         v_add_u32 v19, v19, v16
         v_readfirstlane_b32 s25, v19
         s_mul_i32 s26, s25, 256
+        s_wait_alu 0xfffe
         v_add_u32 v20, s26, v3
         // running maximum, running total and the accumulator
         v_mov_b32 v24, 0xff800000
@@ -171,18 +175,21 @@
         s_cmp_ge_u32 s30, s12
         s_cbranch_scc1 .Lmerge
 .Lwide:
+        s_wait_alu 0xfffe
         s_add_u32 s33, s30, 41
         s_cmp_gt_u32 s33, s12
         s_cbranch_scc1 .Lposition
         s_add_u32 s50, s30, 0
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -192,11 +199,13 @@
         s_add_u32 s50, s30, 8
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -206,11 +215,13 @@
         s_add_u32 s50, s30, 16
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -220,11 +231,13 @@
         s_add_u32 s50, s30, 24
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -234,11 +247,13 @@
         s_add_u32 s50, s30, 32
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -248,11 +263,13 @@
         s_add_u32 s50, s30, 40
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -274,10 +291,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -321,10 +339,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -368,10 +387,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -415,10 +435,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -462,10 +483,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -509,10 +531,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -552,12 +575,14 @@
         s_add_u32 s50, s30, 0
         s_lshr_b32 s51, s50, 4
         s_lshl_b32 s51, s51, 2
-        s_load_dword s52, s[54:55], s51
-        s_and_b32 s53, s50, 15
+        s_load_dword s2, s[54:55], s51
+        s_and_b32 s3, s50, 15
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        s_lshl_b32 s52, s52, 4
-        s_add_u32 s52, s52, s53
+        s_lshl_b32 s2, s2, 4
+        s_add_u32 s2, s2, s3
+        s_mov_b32 s52, s2
+        s_wait_alu 0xfffe
         v_mov_b32 v21, s52
         v_mul_lo_u32 v22, s15, v21
         v_add_u32 v22, v20, v22
@@ -579,10 +604,11 @@
         v_add_f32 v26, v26, v26 row_shr:2 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:4 bound_ctrl:0
         v_add_f32 v26, v26, v26 row_shr:8 bound_ctrl:0
-        v_readlane_b32 s31, v26, 15
-        v_mov_b32 v27, s31
+        // the other half's last lane, then the sum of the two
+        v_permlanex16_b32 v27, v26, -1, -1
         v_add_f32 v26, v26, v27
         v_readlane_b32 s31, v26, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v26, s31
         v_add_f32 v28, 0x41000000, v24
         v_cmp_gt_f32 vcc_lo, v26, v28
@@ -614,6 +640,7 @@
         v_fma_mix_f32 v38, v30, v47, v38 op_sel:[0,0,0] op_sel_hi:[0,1,0]
         v_fma_mix_f32 v39, v30, v47, v39 op_sel:[0,1,0] op_sel_hi:[0,1,0]
         s_add_u32 s30, s30, 8
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s30, s12
         s_cbranch_scc1 .Lposition
 .Lmerge:
@@ -851,9 +878,11 @@
         s_mov_b32 s52, exec_lo
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_dwordx2 v56, v[54:55], s[38:39] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s52
         // and the row it accumulated, eight elements a lane
         s_lshl_b32 s51, s50, 10
+        s_wait_alu 0xfffe
         v_mov_b32 v57, s51
         v_lshlrev_b32 v58, 5, v1
         v_add_u32 v57, v58, v57
@@ -872,9 +901,11 @@
         global_atomic_add_u32 v51, v52, v53, s[40:41] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s52
         v_readfirstlane_b32 s53, v51
         s_add_u32 s53, s53, 1
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s53, s42
         s_cbranch_scc1 .Lslicedone
         // the last slice folds every slice of this head
@@ -941,6 +972,7 @@
         s_mov_b32 s52, exec_lo
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_dword v52, v53, s[40:41] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s52
         s_wait_storecnt 0x0
         s_mov_b32 exec_lo, s35

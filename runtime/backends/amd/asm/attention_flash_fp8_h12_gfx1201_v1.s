@@ -697,6 +697,7 @@
         v_cvt_pk_fp8_f32 v185, v180, v181
         v_cvt_pk_fp8_f32 v185, v182, v183 op_sel:[0,0,1]
         s_add_u32 s54, s56, s50
+        s_wait_alu 0xfffe
         v_add_u32 v229, s54, v224
         ds_store_b64 v229, v[184:185]
         v_cvt_f32_f16_e64 v176, v212
@@ -720,6 +721,7 @@
         v_cvt_pk_fp8_f32 v187, v180, v181
         v_cvt_pk_fp8_f32 v187, v182, v183 op_sel:[0,0,1]
         s_add_u32 s54, s57, s50
+        s_wait_alu 0xfffe
         v_add_u32 v229, s54, v224
         ds_store_b64 v229, v[186:187]
         s_cmp_lt_u32 s63, 32
@@ -745,6 +747,7 @@
         v_cvt_pk_fp8_f32 v189, v180, v181
         v_cvt_pk_fp8_f32 v189, v182, v183 op_sel:[0,0,1]
         s_add_u32 s54, s58, s50
+        s_wait_alu 0xfffe
         v_add_u32 v229, s54, v224
         ds_store_b64 v229, v[188:189]
 .Lnarrowed:
@@ -754,12 +757,14 @@
         // the next tile, or this one again when it is the last
         s_add_u32 s59, s27, 1
         s_sub_u32 s55, s25, 1
+        s_wait_alu 0xfffe
         s_min_u32 s59, s59, s55
         s_lshl_b32 s42, s59, 2
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s43, s43, 14
+        s_wait_alu 0xfffe
         v_add_u32 v222, s43, v235
         v_add_u32 v223, s43, v236
         s_cmp_lt_u32 s61, 16
@@ -838,32 +843,41 @@
         // **The causal mask on the diagonal tile only**: a tile whose last key is at or
         // before the workgroup's first query is seen whole by every row
         s_add_u32 s55, s26, 15
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s24
         s_cbranch_scc1 .Lseen
         v_add_u32 v229, s26, v226
         v_add_u32 v230, 0, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v168, v228, v168, vcc_lo
         v_add_u32 v230, 1, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v169, v228, v169, vcc_lo
         v_add_u32 v230, 2, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v170, v228, v170, vcc_lo
         v_add_u32 v230, 3, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v171, v228, v171, vcc_lo
         v_add_u32 v230, 4, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v172, v228, v172, vcc_lo
         v_add_u32 v230, 5, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v173, v228, v173, vcc_lo
         v_add_u32 v230, 6, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v174, v228, v174, vcc_lo
         v_add_u32 v230, 7, v229
         v_cmp_le_u32_e32 vcc_lo, v230, v227
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v175, v228, v175, vcc_lo
 .Lseen:
         // this lane's half of the tile's row maximum, over the running one
@@ -885,12 +899,14 @@
         v_cmp_lt_f32_e32 vcc_lo, 0x41000000, v229
         s_cmp_eq_u32 s27, 0
         s_cselect_b32 vcc_lo, exec_lo, vcc_lo
+        s_wait_alu 0xfffe
         s_cbranch_vccz .Lkept
         v_permlanex16_b32 v230, v229, s28, s29
         v_max_f32 v229, v229, v230
         v_cmp_lt_f32_e32 vcc_lo, 0x41000000, v229
         s_cselect_b32 vcc_lo, exec_lo, vcc_lo
         // how far each row's maximum moves: its tile maximum or nothing
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v231, 0, v229, vcc_lo
         v_add_f32 v220, v220, v231
         v_sub_f32 v237, 0, v220
@@ -1085,6 +1101,7 @@
         s_xor_b32 s50, s50, 8192
         s_add_u32 s26, s26, 16
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s25
         s_cbranch_scc1 .Lkeytile
         // the output transposed back by the address rather than by a shuffle

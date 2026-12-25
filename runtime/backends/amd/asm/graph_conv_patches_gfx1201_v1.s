@@ -63,12 +63,14 @@
         s_mov_b32 s93, 0
 .Lrow:
         s_mul_i32 s102, s93, s100
+        s_wait_alu 0xfffe
         v_add_nc_u32 v22, s102, v4
         v_cmp_gt_u32_e64 s95, s13, v22
         v_mul_lo_u32 v23, v22, s14
         s_mov_b32 s94, 0
 .Lcolumn:
         s_mul_i32 s103, s94, s101
+        s_wait_alu 0xfffe
         v_add_nc_u32 v24, s103, v5
         v_cmp_gt_u32 vcc_lo, s14, v24
         s_and_b32 s97, vcc_lo, s95

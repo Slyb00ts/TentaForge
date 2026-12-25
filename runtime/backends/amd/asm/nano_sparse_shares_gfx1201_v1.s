@@ -2956,6 +2956,7 @@
         v_add_f32_dpp v7, v7, v7 row_xmask:1 row_mask:0xf bank_mask:0xf
 .Lstore:
         s_lshl_b32 s19, ttmp9, 4
+        s_wait_alu 0xfffe
         v_mov_b32 v1, s19
         v_mov_b32 v12, v2
         v_mov_b32 v13, v6

@@ -4367,53 +4367,70 @@ fn emit_body(
     } else {
         format!("v{negbig}")
     };
-    let hide = |out: &mut Source, register: usize| {
-        if seat_tiles > 1 {
+    // **Eight keys a guard**: every key's bound goes into a mask of its own (`s%0` to `s%7`), so one guard stands
+    // between the eight compares and the eight selects.
+    if seat_tiles > 1 && !products {
+        // Gemma 4's contract (its CPU oracle's): a visible `-inf` score (an infinite key or query) is
+        // NaN, never a weight of zero; the mask below replaces it where the key is not visible
+        for index in 0..8 {
             out.line(&format!(
-                "v_cndmask_b32_e64 v{register}, {hidden}, v{register}, vcc_lo"
-            ));
-        } else {
-            out.line(&format!(
-                "v_cndmask_b32_e32 v{register}, {hidden}, v{register}, vcc_lo"
-            ));
-        }
-    };
-    for index in 0..8 {
-        if seat_tiles > 1 && !products {
-            // Gemma 4's contract (its CPU oracle's): a visible `-inf` score (an infinite key or query) is
-            // NaN, never a weight of zero; the mask below replaces it where the key is not visible
-            out.line(&format!("v_cmp_class_f32_e64 vcc_lo, v{}, 0x4", s + index));
-            out.line(&format!(
-                "v_cndmask_b32_e64 v{0}, v{0}, 0x7fc00000, vcc_lo",
+                "v_cmp_class_f32_e64 s%{index}, v{}, 0x4",
                 s + index
             ));
         }
-        out.line(&format!("v_add_u32 v{}, {index}, v{tmp}", tmp + 1));
-        if CAUSAL {
-            out.line(&format!("v_cmp_le_u32_e32 vcc_lo, v{}, v{qidx}", tmp + 1));
-        } else {
-            out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s46, v{}", tmp + 1));
-        }
-        if indexed {
-            out.comment("and only where the row's mask selects the key's block of four");
-            out.line(&format!("v_lshrrev_b32 v6, 2, v{}", tmp + 1));
-            out.line("v_bfe_u32 v6, v5, v6, 1");
-            out.line("v_cmp_ne_u32_e64 s44, 0, v6");
-            out.line("s_and_b32 vcc_lo, vcc_lo, s44");
-        }
-        hide(&mut out, s + index);
-        if let Some(radius) = radius {
-            out.line(&format!("v_sub_u32 v{}, v{}, v{qidx}", tmp + 2, tmp + 1));
-            out.line(&format!("v_sub_u32 v{}, v{qidx}, v{}", tmp + 3, tmp + 1));
+        for index in 0..8 {
             out.line(&format!(
-                "v_min_u32 v{}, v{}, v{}",
-                tmp + 2,
-                tmp + 2,
-                tmp + 3
+                "v_cndmask_b32_e64 v{0}, v{0}, 0x7fc00000, s%{index}",
+                s + index
             ));
-            out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, {radius}, v{}", tmp + 2));
-            hide(&mut out, s + index);
         }
+    }
+    match radius {
+        Some(radius) if CAUSAL && !indexed => {
+            out.comment("a key at or before the query and at most the radius behind it: query - key, a wrapped");
+            out.comment("difference lying past every radius");
+            out.line(&format!("v_sub_u32 v{}, v{qidx}, v{tmp}", tmp + 1));
+            for index in 0..8 {
+                out.line(&format!("v_subrev_u32 v{}, {index}, v{}", tmp + 2, tmp + 1));
+                out.line(&format!(
+                    "v_cmp_ge_u32_e64 s%{index}, {radius}, v{}",
+                    tmp + 2
+                ));
+            }
+        }
+        _ => {
+            for index in 0..8 {
+                out.line(&format!("v_add_u32 v{}, {index}, v{tmp}", tmp + 1));
+                if CAUSAL {
+                    out.line(&format!(
+                        "v_cmp_le_u32_e64 s%{index}, v{}, v{qidx}",
+                        tmp + 1
+                    ));
+                } else {
+                    out.line(&format!("v_cmp_gt_u32_e64 s%{index}, s46, v{}", tmp + 1));
+                }
+                if indexed {
+                    out.comment("and only where the row's mask selects the key's block of four");
+                    out.line(&format!("v_lshrrev_b32 v6, 2, v{}", tmp + 1));
+                    out.line("v_bfe_u32 v6, v5, v6, 1");
+                    out.line("v_cmp_ne_u32_e32 vcc_lo, 0, v6");
+                    out.line(&format!("s_and_b32 s%{index}, s%{index}, vcc_lo"));
+                }
+                if let Some(radius) = radius {
+                    out.line(&format!("v_sub_u32 v{}, v{}, v{qidx}", tmp + 2, tmp + 1));
+                    out.line(&format!("v_sub_u32 v{}, v{qidx}, v{}", tmp + 3, tmp + 1));
+                    out.line(&format!("v_min_u32 v{0}, v{0}, v{1}", tmp + 2, tmp + 3));
+                    out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, {radius}, v{}", tmp + 2));
+                    out.line(&format!("s_and_b32 s%{index}, s%{index}, vcc_lo"));
+                }
+            }
+        }
+    }
+    for index in 0..8 {
+        out.line(&format!(
+            "v_cndmask_b32_e64 v{0}, {hidden}, v{0}, s%{index}",
+            s + index
+        ));
     }
     if products {
         out.label(".Linterior");
@@ -7142,8 +7159,9 @@ mod tests {
             assert_eq!(
                 lines
                     .iter()
-                    .filter(|line| line.starts_with("v_cmp_class_f32_e64 vcc_lo, ")
-                        && line.ends_with(", 0x4"))
+                    .filter(
+                        |line| line.starts_with("v_cmp_class_f32_e64 s") && line.ends_with(", 0x4")
+                    )
                     .count(),
                 8
             );
@@ -7294,7 +7312,28 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(body, one, "{heads} heads");
+        assert_eq!(unnamed(&body), unnamed(&one), "{heads} heads");
+    }
+
+    /// The instructions with the keys' masks by their number: each program takes them where it has registers to spare.
+    fn unnamed(lines: &[String]) -> Vec<String> {
+        let mut masks: Vec<&str> = Vec::new();
+        for line in lines.iter().filter(|line| line.starts_with("v_cmp_")) {
+            let written = line.split([' ', ',']).nth(1).unwrap_or_default();
+            if written.starts_with('s') && !masks.contains(&written) {
+                masks.push(written);
+            }
+        }
+        let named = |word: &str| {
+            let at = masks
+                .iter()
+                .position(|mask| *mask == word.trim_end_matches(','));
+            at.map_or_else(|| word.to_owned(), |at| format!("mask{at}"))
+        };
+        lines
+            .iter()
+            .map(|line| line.split(' ').map(named).collect::<Vec<_>>().join(" "))
+            .collect()
     }
 
     #[test]
@@ -7313,7 +7352,7 @@ mod tests {
         );
         let chunk_compares = bidirectional
             .iter()
-            .filter(|line| line.starts_with("v_cmp_gt_u32_e32 vcc_lo, s46, "))
+            .filter(|line| line.starts_with("v_cmp_gt_u32_e64 s") && line.contains(", s46, "))
             .count();
         assert_eq!(
             chunk_compares, 8,
@@ -7322,7 +7361,7 @@ mod tests {
         assert!(
             !bidirectional
                 .iter()
-                .any(|line| line.starts_with("v_cmp_le_u32_e32 vcc_lo, ")),
+                .any(|line| line.starts_with("v_cmp_le_u32_e64 s")),
             "a key compared with the query's own index is a causal mask"
         );
         for causal in [super::write_qwen3(), super::write_qwen3_32()] {
@@ -7330,7 +7369,7 @@ mod tests {
             assert_eq!(
                 causal
                     .iter()
-                    .filter(|line| line.starts_with("v_cmp_le_u32_e32 vcc_lo, "))
+                    .filter(|line| line.starts_with("v_cmp_le_u32_e64 s"))
                     .count(),
                 8,
                 "a causal program keeps its per-query compare"

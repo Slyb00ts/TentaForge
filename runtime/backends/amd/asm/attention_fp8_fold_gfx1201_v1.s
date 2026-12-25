@@ -141,6 +141,7 @@
         // 8 slices at a time while 8 remain: every load issued, then each slice folded
         // in ascending order once its own loads have landed
 .Lfold_ahead:
+        s_wait_alu 0xfffe
         s_add_u32 s28, s22, 8
         s_cmp_gt_u32 s28, s17
         s_cbranch_scc1 .Lfold
@@ -256,6 +257,7 @@
         s_branch .Lfold_ahead
         // the rest one at a time, in the first slot
 .Lfold:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s17
         s_cbranch_scc1 .Lfold_done
         global_load_dwordx2 v[30:31], v1, s[6:7]

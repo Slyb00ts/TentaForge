@@ -157,6 +157,7 @@
         v_mov_b32 v47, s14
         v_add_f32 v45, v45, v47
         v_readlane_b32 s14, v59, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v47, s14
         v_add_f32 v59, v59, v47
         v_cmp_eq_u32_e32 vcc_lo, 31, v46
@@ -167,5 +168,6 @@
         v_add_u32 v25, s27, v24
         global_store_dword v25, v59, s[4:5]
         s_waitcnt vmcnt(0)
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s15
         s_endpgm

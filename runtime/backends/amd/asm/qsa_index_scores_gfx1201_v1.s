@@ -242,8 +242,11 @@
         s_min_u32 s20, s20, s33
         // the last row sees every block the others see
         s_add_u32 s32, s25, s20
+        s_wait_alu 0xfffe
         s_add_u32 s32, s32, 1
+        s_wait_alu 0xfffe
         s_lshr_b32 s32, s32, 2
+        s_wait_alu 0xfffe
         v_cmp_gt_u32 vcc_lo, s32, v1
         s_and_saveexec_b32 s34, vcc_lo
         s_cbranch_execz .Lnext
@@ -1083,21 +1086,29 @@
         v_add_f32 v9, v9, v19
         // scores[(first row + row) * stride + block], the last row first, each over the blocks its row sees
         s_add_u32 s35, s24, s20
+        s_wait_alu 0xfffe
         s_mul_i32 s35, s35, s14
+        s_wait_alu 0xfffe
         v_add_u32 v10, s35, v1
         v_lshlrev_b32 v10, 2, v10
         global_store_dword v10, v9, s[10:11]
         s_add_u32 s32, s25, s31
+        s_wait_alu 0xfffe
         s_add_u32 s32, s32, 1
+        s_wait_alu 0xfffe
         s_lshr_b32 s32, s32, 2
+        s_wait_alu 0xfffe
         v_cmp_gt_u32 vcc_lo, s32, v1
         s_and_b32 exec_lo, exec_lo, vcc_lo
         s_add_u32 s35, s24, s31
+        s_wait_alu 0xfffe
         s_mul_i32 s35, s35, s14
+        s_wait_alu 0xfffe
         v_add_u32 v8, s35, v1
         v_lshlrev_b32 v8, 2, v8
         global_store_dword v8, v7, s[10:11]
 .Lnext:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s34
         s_add_u32 s31, s31, 2
         s_cmp_lt_u32 s31, s23

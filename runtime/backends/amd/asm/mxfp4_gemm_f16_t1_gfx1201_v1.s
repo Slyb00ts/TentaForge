@@ -90,6 +90,7 @@
         // the prologue: W(0), W(1), A(0), W(2), in the order the loop's waits count on
         s_mov_b32 s21, 0
         s_mov_b32 s31, 1
+        s_wait_alu 0xfffe
         s_min_u32 s29, s21, s28
         s_mul_i32 s29, s29, s26
         v_add_u32 v46, s29, v37
@@ -100,7 +101,9 @@
         global_load_dwordx4 v[62:65], v47, s[6:7] offset:40
         global_load_dwordx4 v[66:69], v47, s[6:7] offset:56
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[70:71], v46, s[6:7]
@@ -128,8 +131,11 @@
         global_load_dwordx4 v[180:183], v48, s[8:9] offset:448
         global_load_dwordx4 v[184:187], v48, s[8:9] offset:480
         s_mov_b32 s31, 2
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[88:89], v46, s[6:7]
@@ -140,8 +146,11 @@
 .Lsuperblock:
         // step t = s21 + 0: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 1
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 9
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[188:191], v48, s[8:9] offset:0
         global_load_dwordx4 v[192:195], v48, s[8:9] offset:32
@@ -160,8 +169,11 @@
         global_load_dwordx4 v[244:247], v48, s[8:9] offset:448
         global_load_dwordx4 v[248:251], v48, s[8:9] offset:480
         s_add_u32 s31, s21, 3
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[106:107], v46, s[6:7]
@@ -172,6 +184,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end0
         s_cmp_eq_u32 s31, s52
@@ -590,8 +603,11 @@
 .Lstep_end0:
         // step t = s21 + 1: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 2
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 9
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[124:127], v48, s[8:9] offset:0
         global_load_dwordx4 v[128:131], v48, s[8:9] offset:32
@@ -610,8 +626,11 @@
         global_load_dwordx4 v[180:183], v48, s[8:9] offset:448
         global_load_dwordx4 v[184:187], v48, s[8:9] offset:480
         s_add_u32 s31, s21, 4
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[52:53], v46, s[6:7]
@@ -622,6 +641,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end1
         s_cmp_eq_u32 s31, s52
@@ -1040,8 +1060,11 @@
 .Lstep_end1:
         // step t = s21 + 2: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 3
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 9
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[188:191], v48, s[8:9] offset:0
         global_load_dwordx4 v[192:195], v48, s[8:9] offset:32
@@ -1060,8 +1083,11 @@
         global_load_dwordx4 v[244:247], v48, s[8:9] offset:448
         global_load_dwordx4 v[248:251], v48, s[8:9] offset:480
         s_add_u32 s31, s21, 5
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[70:71], v46, s[6:7]
@@ -1072,6 +1098,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 2
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end2
         s_cmp_eq_u32 s31, s52
@@ -1490,8 +1517,11 @@
 .Lstep_end2:
         // step t = s21 + 3: ask for A(t + 1) and W(t + 3), then wait for A(t) and W(t)
         s_add_u32 s31, s21, 4
+        s_wait_alu 0xfffe
         s_min_u32 s30, s31, s28
+        s_wait_alu 0xfffe
         s_lshl_b32 s30, s30, 9
+        s_wait_alu 0xfffe
         v_add_u32 v48, s30, v39
         global_load_dwordx4 v[124:127], v48, s[8:9] offset:0
         global_load_dwordx4 v[128:131], v48, s[8:9] offset:32
@@ -1510,8 +1540,11 @@
         global_load_dwordx4 v[180:183], v48, s[8:9] offset:448
         global_load_dwordx4 v[184:187], v48, s[8:9] offset:480
         s_add_u32 s31, s21, 6
+        s_wait_alu 0xfffe
         s_min_u32 s29, s31, s28
+        s_wait_alu 0xfffe
         s_mul_i32 s29, s29, s26
+        s_wait_alu 0xfffe
         v_add_u32 v46, s29, v37
         v_add_u32 v47, s29, v38
         global_load_dwordx2 v[88:89], v46, s[6:7]
@@ -1522,6 +1555,7 @@
         s_wait_loadcnt 0x1a
         // a step past the row's last is not summed; a piece of a cut sum ends at a step
         s_add_u32 s31, s21, 3
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s31, s10
         s_cbranch_scc1 .Lstep_end3
         s_cmp_eq_u32 s31, s52
@@ -1939,6 +1973,7 @@
         v_wmma_f32_16x16x16_f16 v[12:19], v[4:7], v[248:251], v[12:19]
 .Lstep_end3:
         s_add_u32 s21, s21, 4
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // the loads still out past the last step are clamped re-reads; let them land
@@ -2044,33 +2079,40 @@
         v_bfe_u32 v71, v13, 16, 1
         v_add3_u32 v71, v13, v71, 0x7fff
         v_cmp_u_f32 vcc_lo, v13, v13
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v71, v71, 0x7fc00000, vcc_lo
         v_perm_b32 v12, v71, v70, 0x7060302
         v_bfe_u32 v70, v14, 16, 1
         v_add3_u32 v70, v14, v70, 0x7fff
         v_cmp_u_f32 vcc_lo, v14, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v70, v70, 0x7fc00000, vcc_lo
         v_bfe_u32 v71, v15, 16, 1
         v_add3_u32 v71, v15, v71, 0x7fff
         v_cmp_u_f32 vcc_lo, v15, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v71, v71, 0x7fc00000, vcc_lo
         v_perm_b32 v13, v71, v70, 0x7060302
         v_bfe_u32 v70, v16, 16, 1
         v_add3_u32 v70, v16, v70, 0x7fff
         v_cmp_u_f32 vcc_lo, v16, v16
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v70, v70, 0x7fc00000, vcc_lo
         v_bfe_u32 v71, v17, 16, 1
         v_add3_u32 v71, v17, v71, 0x7fff
         v_cmp_u_f32 vcc_lo, v17, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v71, v71, 0x7fc00000, vcc_lo
         v_perm_b32 v14, v71, v70, 0x7060302
         v_bfe_u32 v70, v18, 16, 1
         v_add3_u32 v70, v18, v70, 0x7fff
         v_cmp_u_f32 vcc_lo, v18, v18
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v70, v70, 0x7fc00000, vcc_lo
         v_bfe_u32 v71, v19, 16, 1
         v_add3_u32 v71, v19, v71, 0x7fff
         v_cmp_u_f32 vcc_lo, v19, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v71, v71, 0x7fc00000, vcc_lo
         v_perm_b32 v15, v71, v70, 0x7060302
         v_lshrrev_b32 v42, 1, v42

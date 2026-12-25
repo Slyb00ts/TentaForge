@@ -2466,7 +2466,9 @@
 .Lpast6x1:
         s_sub_u32 s42, 4608, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 4608
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         s_cmp_gt_u32 s49, 16
@@ -2805,7 +2807,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 82, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 82
+        s_wait_alu 0xfffe
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0
         s_cbranch_scc0 .Lturn4
@@ -2925,6 +2929,7 @@
         s_cbranch_scc1 .Ldone
         v_add_nc_u32 v6, 9, v6
         s_mul_i32 s28, s17, 9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v5, s28, v5
         v_cmpx_gt_u32 s49, v6
         global_store_dword v5, v32, s[8:9] offset:0
@@ -2976,6 +2981,7 @@
         s_cbranch_scc1 .Ldone
         v_add_nc_u32 v6, 9, v6
         s_mul_i32 s28, s17, 9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v5, s28, v5
         v_cmpx_gt_u32 s49, v6
         global_store_dword v5, v40, s[8:9] offset:0

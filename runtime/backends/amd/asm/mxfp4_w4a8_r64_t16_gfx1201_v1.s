@@ -140,8 +140,10 @@
         s_barrier_wait -1
         // pairs of steps that load the pair after them: steps / 2 - 1 of them
         s_lshr_b32 s21, s10, 1
+        s_wait_alu 0xfffe
         s_add_i32 s21, s21, -1
 .Lpair:
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s21, 0
         s_cbranch_scc1 .Ltail
         s_wait_loadcnt 0xf
@@ -1363,6 +1365,7 @@
         s_cmp_eq_u32 s32, 0
         s_cbranch_scc1 .Lstore
         v_add_u32 v83, 0, v80
+        s_wait_alu 0xfffe
         v_cmp_gt_u32_e32 vcc_lo, s41, v83
         s_and_saveexec_b32 s44, vcc_lo
         v_add_u32 v83, 0, v80
@@ -1386,6 +1389,7 @@
         s_branch .Lstored
 .Lstore:
         v_add_u32 v83, 0, v80
+        s_wait_alu 0xfffe
         v_cmp_gt_u32_e32 vcc_lo, s41, v83
         s_and_saveexec_b32 s44, vcc_lo
         v_add_u32 v83, 0, v80
@@ -1411,6 +1415,7 @@
         v_lshlrev_b32 v83, 2, v83
         global_store_dwordx4 v83, v[16:19], s[34:35]
         global_store_dwordx4 v83, v[20:23], s[34:35] offset:16
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
         s_branch .Lnomirror
         // the BF16 exchange: each value rounded to BF16, two bytes a value (MIRROR_BF16)
@@ -1429,37 +1434,45 @@
         v_bfe_u32 v121, v17, 16, 1
         v_add3_u32 v121, v17, v121, 0x7fff
         v_cmp_u_f32 vcc_lo, v17, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
         v_perm_b32 v16, v121, v120, 0x7060302
         v_bfe_u32 v120, v18, 16, 1
         v_add3_u32 v120, v18, v120, 0x7fff
         v_cmp_u_f32 vcc_lo, v18, v18
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
         v_bfe_u32 v121, v19, 16, 1
         v_add3_u32 v121, v19, v121, 0x7fff
         v_cmp_u_f32 vcc_lo, v19, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
         v_perm_b32 v17, v121, v120, 0x7060302
         v_bfe_u32 v120, v20, 16, 1
         v_add3_u32 v120, v20, v120, 0x7fff
         v_cmp_u_f32 vcc_lo, v20, v20
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
         v_bfe_u32 v121, v21, 16, 1
         v_add3_u32 v121, v21, v121, 0x7fff
         v_cmp_u_f32 vcc_lo, v21, v21
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
         v_perm_b32 v18, v121, v120, 0x7060302
         v_bfe_u32 v120, v22, 16, 1
         v_add3_u32 v120, v22, v120, 0x7fff
         v_cmp_u_f32 vcc_lo, v22, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
         v_bfe_u32 v121, v23, 16, 1
         v_add3_u32 v121, v23, v121, 0x7fff
         v_cmp_u_f32 vcc_lo, v23, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
         v_perm_b32 v19, v121, v120, 0x7060302
         v_lshrrev_b32 v83, 1, v83
         global_store_dwordx4 v83, v[16:19], s[34:35]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
 .Lnomirror:
         s_wait_loadcnt 0x0
@@ -1476,6 +1489,7 @@
         s_add_i32 s24, s10, -1
         s_mov_b32 s21, 0
 .Lscan:
+        s_wait_alu 0xfffe
         v_min_u32 v13, s24, v12
         v_mad_u32_u24 v13, v13, s26, v7
         global_load_dwordx2 v[14:15], v13, s[6:7]

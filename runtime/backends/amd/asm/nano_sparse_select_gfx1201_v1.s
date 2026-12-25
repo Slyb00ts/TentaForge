@@ -57,6 +57,7 @@
         s_cbranch_scc1 .Lround0_done
 .Lround0:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -89,6 +90,7 @@
         ds_add_u32 v5, v6 offset:0
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround0
 .Lround0_done:
@@ -114,6 +116,7 @@
         s_mov_b32 exec_lo, 0xffff0000
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -126,6 +129,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -140,6 +144,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -154,6 +159,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -168,6 +174,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -182,6 +189,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -196,6 +204,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -210,6 +219,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -220,90 +230,116 @@
         s_endpgm
 .Lfound0_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Lfound0_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 24
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken0
 .Ltaken0:
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lround1_done
 .Lround1:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -344,6 +380,7 @@
         ds_add_u32 v5, v6 offset:1024
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround1
 .Lround1_done:
@@ -367,8 +404,10 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -381,6 +420,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -395,6 +435,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -409,6 +450,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -423,6 +465,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -437,6 +480,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -451,6 +495,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -465,6 +510,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -475,90 +521,116 @@
         s_endpgm
 .Lfound1_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Lfound1_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken1
 .Ltaken1:
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lround2_done
 .Lround2:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -599,6 +671,7 @@
         ds_add_u32 v5, v6 offset:2048
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround2
 .Lround2_done:
@@ -622,8 +695,10 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -636,6 +711,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -650,6 +726,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -664,6 +741,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -678,6 +756,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -692,6 +771,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -706,6 +786,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -720,6 +801,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -730,90 +812,116 @@
         s_endpgm
 .Lfound2_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Lfound2_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken2
 .Ltaken2:
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lround3_done
 .Lround3:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -854,6 +962,7 @@
         ds_add_u32 v5, v6 offset:3072
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround3
 .Lround3_done:
@@ -877,8 +986,10 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -891,6 +1002,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -905,6 +1017,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -919,6 +1032,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -933,6 +1047,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -947,6 +1062,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -961,6 +1077,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -975,6 +1092,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -985,82 +1103,106 @@
         s_endpgm
 .Lfound3_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Lfound3_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s26, s26, s43
         s_branch .Ltaken3
 .Ltaken3:
@@ -1068,10 +1210,12 @@
         s_cmp_eq_u32 s45, s28
         s_cbranch_scc1 .Lchosen
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lround4_done
 .Lround4:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -1112,6 +1256,7 @@
         ds_add_u32 v5, v6 offset:4096
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround4
 .Lround4_done:
@@ -1135,8 +1280,10 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -1149,6 +1296,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1163,6 +1311,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1177,6 +1326,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1191,6 +1341,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1205,6 +1356,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1219,6 +1371,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1233,6 +1386,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1243,90 +1397,116 @@
         s_endpgm
 .Lfound4_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Lfound4_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 16
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken4
 .Ltaken4:
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lround5_done
 .Lround5:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -1375,6 +1555,7 @@
         ds_add_u32 v5, v6 offset:5120
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround5
 .Lround5_done:
@@ -1398,8 +1579,10 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -1412,6 +1595,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1426,6 +1610,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1440,6 +1625,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1454,6 +1640,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1468,6 +1655,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1482,6 +1670,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1496,6 +1685,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1506,90 +1696,116 @@
         s_endpgm
 .Lfound5_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Lfound5_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 8
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken5
 .Ltaken5:
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lround6_done
 .Lround6:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -1638,6 +1854,7 @@
         ds_add_u32 v5, v6 offset:6144
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lround6
 .Lround6_done:
@@ -1661,8 +1878,10 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s41, v4
         v_cmp_le_u32 vcc_lo, s28, v4
         s_cmp_lg_u32 vcc_lo, 0
@@ -1675,6 +1894,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1689,6 +1909,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1703,6 +1924,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1717,6 +1939,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1731,6 +1954,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1745,6 +1969,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1759,6 +1984,7 @@
         v_add_nc_u32_dpp v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s42, v4, 15
         s_mov_b32 exec_lo, 0xffff0000
+        s_wait_alu 0xf1ff
         v_add_nc_u32 v4, s42, v4
         s_mov_b32 exec_lo, -1
         v_add_nc_u32 v4, s41, v4
@@ -1769,82 +1995,106 @@
         s_endpgm
 .Lfound6_0:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v8, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 255, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_1:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v9, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 223, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_2:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v10, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 191, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_3:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v11, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 159, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_4:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v12, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 127, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_5:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v13, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 95, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_6:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v14, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 63, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Lfound6_7:
         s_ff1_i32_b32 s43, vcc_lo
+        s_wait_alu 0xfffe
         v_readlane_b32 s44, v4, s43
         v_readlane_b32 s45, v15, s43
         s_sub_u32 s44, s44, s45
         s_sub_u32 s28, s28, s44
         s_sub_u32 s43, 31, s43
+        s_wait_alu 0xfffe
         s_lshl_b32 s43, s43, 0
+        s_wait_alu 0xfffe
         s_or_b32 s27, s27, s43
         s_branch .Ltaken6
 .Ltaken6:
@@ -1854,10 +2104,12 @@
         s_mov_b32 s35, 0
         s_mov_b32 s36, 0
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Lcount_done
 .Lcount:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -1934,6 +2186,7 @@
         s_add_u32 s35, s35, s47
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Lcount
 .Lcount_done:
@@ -1965,6 +2218,7 @@
         v_cndmask_b32 v8, 0, v8, vcc_lo
         v_cndmask_b32 v9, 0, v9, vcc_lo
         v_cmp_gt_u32 vcc_lo, s29, v0
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, 0, v8, vcc_lo
         v_cndmask_b32 v11, 0, v9, vcc_lo
         v_permlanex16_b32 v4, v8, s24, s25
@@ -2002,15 +2256,18 @@
         s_mov_b32 exec_lo, -1
 .Lcounted:
         s_mul_i32 s31, ttmp9, 8192
+        s_wait_alu 0xfffe
         s_add_u32 s8, s8, s31
         s_addc_u32 s9, s9, 0
         s_add_u32 s10, s10, s31
         s_addc_u32 s11, s11, 0
         s_mov_b32 s22, s20
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s21
         s_cbranch_scc1 .Llist_done
 .Llist:
         s_lshl_b32 s40, s22, 7
+        s_wait_alu 0xfffe
         v_or_b32 v2, s40, v0
         v_lshlrev_b32 v3, 2, v2
         global_load_dword v8, v3, s[4:5] offset:0
@@ -2034,7 +2291,9 @@
         s_mul_i32 s60, s56, s54
         s_mul_i32 s61, s56, s55
         s_and_b32 exec_lo, s46, 0xffff
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s60, v7
+        s_wait_alu 0xf1ff
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
         global_store_dword v5, v4, s[8:9]
@@ -2060,6 +2319,7 @@
         s_mul_i32 s60, s57, s54
         s_mul_i32 s61, s57, s55
         s_and_b32 exec_lo, s46, 0xffff
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
@@ -2086,6 +2346,7 @@
         s_mul_i32 s60, s58, s54
         s_mul_i32 s61, s58, s55
         s_and_b32 exec_lo, s46, 0xffff
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
@@ -2112,6 +2373,7 @@
         s_mul_i32 s60, s59, s54
         s_mul_i32 s61, s59, s55
         s_and_b32 exec_lo, s46, 0xffff
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s60, v7
         v_mbcnt_lo_u32_b32 v5, exec_lo, s34
         v_lshlrev_b32 v5, 2, v5
@@ -2127,6 +2389,7 @@
         s_add_u32 s35, s35, s47
         s_mov_b32 exec_lo, -1
         s_add_u32 s22, s22, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s21
         s_cbranch_scc1 .Llist
 .Llist_done:

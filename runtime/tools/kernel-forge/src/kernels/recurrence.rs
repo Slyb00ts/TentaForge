@@ -1570,8 +1570,8 @@ fn emit_wide(narrow: bool, grid: bool, block_key_rows: u32) -> String {
                 "v_add_f32 v26, v26, v26 row_shr:{shift} bound_ctrl:0"
             ));
         }
-        out.line("v_readlane_b32 s31, v26, 15");
-        out.line("v_mov_b32 v27, s31");
+        out.comment("the other half's last lane, then the sum of the two");
+        out.line("v_permlanex16_b32 v27, v26, -1, -1");
         out.line("v_add_f32 v26, v26, v27");
         out.line("v_readlane_b32 s31, v26, 31");
         out.line("v_mov_b32 v26, s31");
@@ -1665,17 +1665,29 @@ fn emit_wide(narrow: bool, grid: bool, block_key_rows: u32) -> String {
             "s_lshl_b32 s51, s51, {}",
             (std::mem::size_of::<u32>() as u32).trailing_zeros()
         ));
-        out.line("s_load_dword s52, s[54:55], s51");
+        // the block and the row are worked out where no vector instruction reads, so only `s52` and `s22` are guarded
+        out.line("s_load_dword s%0, s[54:55], s51");
         out.line(&format!(
-            "s_and_b32 s53, s50, {}",
+            "s_and_b32 s%1, s50, {}",
             super::BLOCK_POSITIONS - 1
         ));
         out.line("s_waitcnt lgkmcnt(0)");
         out.line(&format!(
-            "s_lshl_b32 s52, s52, {}",
+            "s_lshl_b32 s%0, s%0, {}",
             super::BLOCK_POSITIONS.trailing_zeros()
         ));
-        out.line("s_add_u32 s52, s52, s53");
+        out.line("s_add_u32 s%0, s%0, s%1");
+        out.line("s_mov_b32 s52, s%0");
+        if !narrow && indexed {
+            out.comment(
+                "the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)",
+            );
+            out.line("s_lshr_b32 s%2, s%0, 4");
+            if block_key_rows > 1 {
+                out.line(&format!("s_mul_i32 s%2, s%2, {block_key_rows}"));
+            }
+            out.line("s_add_u32 s22, s%0, s%2");
+        }
         out.line("v_mov_b32 v21, s52");
         if narrow {
             out.line("v_mul_lo_u32 v18, s22, v21");
@@ -1695,14 +1707,6 @@ fn emit_wide(narrow: bool, grid: bool, block_key_rows: u32) -> String {
                 bank + 3
             ));
         } else if indexed {
-            out.comment(
-                "the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)",
-            );
-            out.line("s_lshr_b32 s22, s52, 4");
-            if block_key_rows > 1 {
-                out.line(&format!("s_mul_i32 s22, s22, {block_key_rows}"));
-            }
-            out.line("s_add_u32 s22, s52, s22");
             out.line("v_mov_b32 v23, s22");
             out.line("v_mul_lo_u32 v22, s15, v23");
             out.line("v_add_u32 v22, v20, v22");

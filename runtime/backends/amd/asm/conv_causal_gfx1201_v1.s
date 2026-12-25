@@ -103,6 +103,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_mul_i32 s34, s32, s18
+        s_wait_alu 0xfffe
         v_add_u32 v13, s34, v2
         s_mov_b32 s19, s32
 .Ltoken:
@@ -133,16 +134,19 @@
         v_add_f32 v15, v15, v15 row_shr:4 bound_ctrl:0
         v_add_f32 v15, v15, v15 row_shr:8 bound_ctrl:0
         v_readlane_b32 s20, v15, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v16, s20
         v_add_f32 v15, v15, v16
         v_readlane_b32 s20, v15, 31
         v_lshrrev_b32 v17, 5, v0
         v_and_b32 v18, 31, v0
         v_lshlrev_b32 v19, 2, v17
+        s_wait_alu 0xf1ff
         v_mov_b32 v23, s20
         v_cmp_eq_u32 vcc_lo, 0, v18
         s_and_saveexec_b32 s21, vcc_lo
         ds_store_b32 v19, v23
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s21
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -186,7 +190,9 @@
         v_mov_b32 v5, v6
         v_mov_b32 v6, v3
         v_add_u32 v13, s18, v13
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s19, s33
         s_cbranch_scc1 .Ltoken
         // the window the next chunk continues from, when the head is one slice
@@ -199,6 +205,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
 .Ldone:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
 .Lempty:
         s_endpgm

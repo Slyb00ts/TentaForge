@@ -170,13 +170,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v28
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v28, v66, v67
         // value 1: |y| v63, the three roundings v64 v65 v66
@@ -190,13 +193,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v29
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v29, v66, v67
         // value 2: |y| v63, the three roundings v64 v65 v66
@@ -210,13 +216,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v30
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v30, v66, v67
         // value 3: |y| v63, the three roundings v64 v65 v66
@@ -230,13 +239,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v31
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v31, v66, v67
         // value 4: |y| v63, the three roundings v64 v65 v66
@@ -250,13 +262,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v32
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v32, v66, v67
         // value 5: |y| v63, the three roundings v64 v65 v66
@@ -270,13 +285,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v33
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v33, v66, v67
         // value 6: |y| v63, the three roundings v64 v65 v66
@@ -290,13 +308,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v34
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v34, v66, v67
         // value 7: |y| v63, the three roundings v64 v65 v66
@@ -310,13 +331,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v35
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v35, v66, v67
         // value 8: |y| v63, the three roundings v64 v65 v66
@@ -330,13 +354,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v36
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v36, v66, v67
         // value 9: |y| v63, the three roundings v64 v65 v66
@@ -350,13 +377,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v37
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v37, v66, v67
         // value 10: |y| v63, the three roundings v64 v65 v66
@@ -370,13 +400,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v38
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v38, v66, v67
         // value 11: |y| v63, the three roundings v64 v65 v66
@@ -390,13 +423,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v39
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v39, v66, v67
         // value 12: |y| v63, the three roundings v64 v65 v66
@@ -410,13 +446,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v40
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v40, v66, v67
         // value 13: |y| v63, the three roundings v64 v65 v66
@@ -430,13 +469,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v41
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v41, v66, v67
         // value 14: |y| v63, the three roundings v64 v65 v66
@@ -450,13 +492,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v42
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v42, v66, v67
         // value 15: |y| v63, the three roundings v64 v65 v66
@@ -470,13 +515,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v43
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v43, v66, v67
         // value 16: |y| v63, the three roundings v64 v65 v66
@@ -490,13 +538,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v44
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v44, v66, v67
         // value 17: |y| v63, the three roundings v64 v65 v66
@@ -510,13 +561,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v45
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v45, v66, v67
         // value 18: |y| v63, the three roundings v64 v65 v66
@@ -530,13 +584,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v46
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v46, v66, v67
         // value 19: |y| v63, the three roundings v64 v65 v66
@@ -550,13 +607,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v47
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v47, v66, v67
         // value 20: |y| v63, the three roundings v64 v65 v66
@@ -570,13 +630,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v48
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v48, v66, v67
         // value 21: |y| v63, the three roundings v64 v65 v66
@@ -590,13 +653,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v49
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v49, v66, v67
         // value 22: |y| v63, the three roundings v64 v65 v66
@@ -610,13 +676,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v50
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v50, v66, v67
         // value 23: |y| v63, the three roundings v64 v65 v66
@@ -630,13 +699,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v51
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v51, v66, v67
         // value 24: |y| v63, the three roundings v64 v65 v66
@@ -650,13 +722,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v52
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v52, v66, v67
         // value 25: |y| v63, the three roundings v64 v65 v66
@@ -670,13 +745,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v53
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v53, v66, v67
         // value 26: |y| v63, the three roundings v64 v65 v66
@@ -690,13 +768,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v54
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v54, v66, v67
         // value 27: |y| v63, the three roundings v64 v65 v66
@@ -710,13 +791,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v55
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v55, v66, v67
         // value 28: |y| v63, the three roundings v64 v65 v66
@@ -730,13 +814,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v56
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v56, v66, v67
         // value 29: |y| v63, the three roundings v64 v65 v66
@@ -750,13 +837,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v57
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v57, v66, v67
         // value 30: |y| v63, the three roundings v64 v65 v66
@@ -770,13 +860,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v58
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v58, v66, v67
         // value 31: |y| v63, the three roundings v64 v65 v66
@@ -790,13 +883,16 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         // times 2^s; the sign of x unless the code is zero
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s12, v59
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v59, v66, v67
         // narrowed to half precision, exact, and packed back in place

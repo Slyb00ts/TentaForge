@@ -70,10 +70,12 @@
         v_add_f32 v2, v2, v2 row_shr:4 bound_ctrl:0
         v_add_f32 v2, v2, v2 row_shr:8 bound_ctrl:0
         v_readlane_b32 s33, v2, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v6, s33
         v_add_f32 v2, v2, v6
         v_readlane_b32 s33, v2, 31
         v_lshlrev_b32 v9, 2, v7
+        s_wait_alu 0xf1ff
         v_mov_b32 v10, s33
         v_cmp_eq_u32 vcc_lo, 0, v8
         s_and_saveexec_b32 s34, vcc_lo
@@ -159,6 +161,7 @@
         v_sub_f32 v40, v38, v39
         v_add_f32 v41, v39, v38
         v_cmp_gt_u32 vcc_lo, 8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v41, v40, vcc_lo
         // slot 1: pair index 4 (lane mod 8) + 1
         v_add_u32 v30, 1, v29
@@ -182,6 +185,7 @@
         v_sub_f32 v40, v38, v39
         v_add_f32 v41, v39, v38
         v_cmp_gt_u32 vcc_lo, 8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v17, v41, v40, vcc_lo
         // slot 2: pair index 4 (lane mod 8) + 2
         v_add_u32 v30, 2, v29
@@ -205,6 +209,7 @@
         v_sub_f32 v40, v38, v39
         v_add_f32 v41, v39, v38
         v_cmp_gt_u32 vcc_lo, 8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v18, v41, v40, vcc_lo
         // slot 3: pair index 4 (lane mod 8) + 3
         v_add_u32 v30, 3, v29
@@ -228,6 +233,7 @@
         v_sub_f32 v40, v38, v39
         v_add_f32 v41, v39, v38
         v_cmp_gt_u32 vcc_lo, 8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v41, v40, vcc_lo
 .Lturned:
         s_mov_b32 exec_lo, s34
@@ -330,16 +336,22 @@
         v_cvt_pk_fp8_f32 v55, v46, v47 op_sel:[0,0,1]
         // keys, position-major: block + p * row + head * 256 + column
         s_mul_i32 s43, s40, 512
+        s_wait_alu 0xfffe
         s_add_u32 s43, s39, s43
         s_mul_i32 s44, s35, 256
+        s_wait_alu 0xfffe
         s_add_u32 s43, s43, s44
+        s_wait_alu 0xfffe
         v_add_u32 v56, s43, v1
         global_store_dword v56, v54, s[18:19]
         // values, transposed: block + head * 4096 + column * 16 + p
         s_mul_i32 s43, s35, 4096
+        s_wait_alu 0xfffe
         s_add_u32 s43, s39, s43
+        s_wait_alu 0xfffe
         s_add_u32 s43, s43, s40
         v_lshlrev_b32 v57, 4, v1
+        s_wait_alu 0xfffe
         v_add_u32 v57, s43, v57
         v_lshrrev_b32 v58, 8, v55
         global_store_b8 v57, v55, s[20:21] offset:0
@@ -348,10 +360,14 @@
         global_store_d16_hi_b8 v57, v58, s[20:21] offset:48
         // the two scales, from the first thread: block + 16 * row + head * 64 + p * 4
         s_mul_i32 s43, s35, 64
+        s_wait_alu 0xfffe
         s_add_u32 s43, s43, 8192
         s_lshl_b32 s44, s40, 2
+        s_wait_alu 0xfffe
         s_add_u32 s43, s43, s44
+        s_wait_alu 0xfffe
         s_add_u32 s43, s39, s43
+        s_wait_alu 0xfffe
         v_mov_b32 v59, s43
         v_cmp_eq_u32 vcc_lo, 0, v0
         s_and_saveexec_b32 s34, vcc_lo

@@ -52,6 +52,7 @@
         v_add_f32 v2, v2, v6
         v_readlane_b32 s18, v2, 31
         v_lshlrev_b32 v9, 2, v7
+        s_wait_alu 0xf1ff
         v_mov_b32 v10, s18
         v_cmp_eq_u32 vcc_lo, 0, v8
         s_and_saveexec_b32 s17, vcc_lo
@@ -62,7 +63,9 @@
         s_barrier_wait -1
         // the row's own waves' sums, in order, from zero
         s_lshl_b32 s67, s64, s62
+        s_wait_alu 0xfffe
         s_lshl_b32 s67, s67, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v11, s67
         v_mov_b32 v12, 0
         ds_load_b32 v13, v11

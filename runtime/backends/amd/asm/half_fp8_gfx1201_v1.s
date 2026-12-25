@@ -51,6 +51,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v0
         s_and_saveexec_b32 s19, vcc_lo
         global_store_dword v3, v6, s[10:11]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s19
 .Lscaled:
         s_mov_b32 s20, 0x43e00000

@@ -167,13 +167,16 @@
         s_cmp_le_u32 s18, s21
         s_cbranch_scc1 .Lstore
         s_sub_u32 s18, s18, s21
+        s_wait_alu 0xfffe
         s_min_u32 s19, s18, 128
         s_cmp_eq_u32 s15, 0
+        s_wait_alu 0xfffe
         s_cselect_b32 s18, s18, s19
         s_load_dwordx16 s[88:103], s[6:7], 0x0
         s_wait_kmcnt 0x0
         v_mad_co_u64_u32 v[2:3], null, s88, 0x100, v[8:9]
         global_load_dword v16, v[2:3], off
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s18, 1
         s_cbranch_scc1 .Lfirst
         v_mad_co_u64_u32 v[2:3], null, s89, 0x100, v[8:9]
@@ -243,6 +246,7 @@
         s_wait_storecnt 0x0
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s18, 16
         s_cbranch_scc1 .Lnext0
         v_mad_co_u64_u32 v[2:3], null, s88, 0x100, v[8:9]
@@ -917,6 +921,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_wait_kmcnt 0x0
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s18, 16
         s_cbranch_scc1 .Lnext1
         v_mad_co_u64_u32 v[2:3], null, s88, 0x100, v[8:9]
@@ -1790,8 +1795,10 @@
         s_wait_kmcnt 0x0
         s_lshl_b32 s19, s16, 14
         s_lshl_b32 s20, s17, 9
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, s20
         v_lshlrev_b32 v1, 4, v0
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s19, v1
         v_mov_b32 v4, v128
         v_mov_b32 v5, v130

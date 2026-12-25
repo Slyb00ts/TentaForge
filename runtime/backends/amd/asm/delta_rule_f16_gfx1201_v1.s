@@ -160,6 +160,7 @@
         s_nop 1
         v_mul_f32 v59, 0x3f317218, v59
         v_cmp_gt_f32 vcc_lo, v58, 0x41a00000
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, v59, v58, vcc_lo
         v_mul_f32 v5, v59, v57
         // and the logistic of the write projection
@@ -189,6 +190,7 @@
         s_add_u32 s44, s23, 32
         s_cmp_gt_u32 s44, s10
         s_cbranch_scc1 .Lreadtail
+        s_wait_alu 0xfffe
         v_add_u32 v12, s21, v10
         v_lshlrev_b32 v12, 2, v12
         global_load_dwordx4 v[56:59], v9, s[38:39] offset:0
@@ -250,6 +252,7 @@
         s_cmp_lt_u32 s23, s10
         s_cbranch_scc0 .Lreaddone
         global_load_dwordx4 v[20:23], v9, s[38:39]
+        s_wait_alu 0xfffe
         v_add_u32 v12, s21, v10
         v_lshlrev_b32 v12, 2, v12
         global_load_dwordx4 v[24:27], v12, s[12:13]
@@ -276,6 +279,7 @@
         s_add_u32 s44, s23, 32
         s_cmp_gt_u32 s44, s10
         s_cbranch_scc1 .Lwritetail
+        s_wait_alu 0xfffe
         v_add_u32 v12, s21, v10
         v_lshlrev_b32 v12, 2, v12
         global_load_dwordx4 v[56:59], v9, s[38:39] offset:0
@@ -416,6 +420,7 @@
         s_cmp_lt_u32 s23, s10
         s_cbranch_scc0 .Lwritedone
         global_load_dwordx4 v[20:23], v9, s[38:39]
+        s_wait_alu 0xfffe
         v_add_u32 v12, s21, v10
         v_lshlrev_b32 v12, 2, v12
         global_load_dwordx4 v[24:27], v12, s[12:13]
@@ -452,16 +457,19 @@
         v_add_f32 v44, v44, v44 row_shr:4 bound_ctrl:0
         v_add_f32 v44, v44, v44 row_shr:8 bound_ctrl:0
         v_readlane_b32 s46, v44, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v45, s46
         v_add_f32 v44, v44, v45
         v_readlane_b32 s46, v44, 31
         v_lshrrev_b32 v46, 5, v0
         v_and_b32 v47, 31, v0
         v_lshlrev_b32 v48, 2, v46
+        s_wait_alu 0xf1ff
         v_mov_b32 v49, s46
         v_cmp_eq_u32 vcc_lo, 0, v47
         s_and_saveexec_b32 s47, vcc_lo
         ds_store_b32 v48, v49
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -521,6 +529,7 @@
         s_wait_storecnt 0x0
         // the next token of the chunk, on the same state, read where it was written
         s_mov_b64 s[38:39], s[6:7]
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, s30
         v_add_u32 v43, s34, v43
         v_add_u32 v1, s35, v1
@@ -789,6 +798,7 @@
         v_cvt_f32_f16 v252, v18
         // token zero's key and query elements, one of each a thread
         v_lshlrev_b32 v18, 2, v0
+        s_wait_alu 0xfffe
         s_lshl_b32 s44, s21, 2
         v_add_u32 v19, s44, v18
         global_load_dword v16, v19, s[12:13]
@@ -953,9 +963,11 @@
         v_add_f32 v92, v92, v92 row_shr:4 bound_ctrl:0
         v_add_f32 v92, v92, v92 row_shr:8 bound_ctrl:0
         v_readlane_b32 s73, v92, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v93, s73
         v_add_f32 v92, v92, v93
         v_readlane_b32 s73, v92, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v95, s73
         v_cmp_eq_u32 vcc_lo, 0, v96
         s_and_saveexec_b32 s80, vcc_lo
@@ -967,9 +979,11 @@
         v_add_f32 v92, v92, v92 row_shr:4 bound_ctrl:0
         v_add_f32 v92, v92, v92 row_shr:8 bound_ctrl:0
         v_readlane_b32 s73, v92, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v93, s73
         v_add_f32 v92, v92, v93
         v_readlane_b32 s73, v92, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v95, s73
         v_cmp_eq_u32 vcc_lo, 0, v96
         s_and_saveexec_b32 s80, vcc_lo
@@ -1028,8 +1042,11 @@
         v_mov_b32 v7, v87
 .Lrconvdone:
         // this token's rows into its half of the segment, then every thread reads them
+        s_wait_alu 0xfffe
         s_lshl_b32 s45, s42, 10
+        s_wait_alu 0xfffe
         s_add_u32 s45, s45, 64
+        s_wait_alu 0xfffe
         v_add_u32 v35, s45, v18
         s_wait_loadcnt 0x0
         ds_store_b32 v35, v16
@@ -1058,6 +1075,7 @@
         s_nop 1
         v_mul_f32 v62, 0x3f317218, v62
         v_cmp_gt_f32 vcc_lo, v61, 0x41a00000
+        s_wait_alu 0xfffd
         v_cndmask_b32 v62, v62, v61, vcc_lo
         v_mul_f32 v5, v62, v57
         // and the logistic of the write projection
@@ -1075,6 +1093,7 @@
         v_mov_b32 v13, v59
         // the next token's elements, while this one is walked
         s_add_u32 s54, s33, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s54, s29
         s_cbranch_scc0 .Lrnext
         s_cmp_eq_u32 s72, 0
@@ -1083,7 +1102,9 @@
         global_load_dword v41, v89, s[14:15]
 .Lrnoprefetch:
         s_add_u32 s55, s21, s30
+        s_wait_alu 0xfffe
         s_lshl_b32 s55, s55, 2
+        s_wait_alu 0xfffe
         v_add_u32 v19, s55, v18
         global_load_dword v16, v19, s[12:13]
         global_load_dword v17, v19, s[8:9]
@@ -1737,16 +1758,19 @@
         v_add_f32 v44, v44, v44 row_shr:4 bound_ctrl:0
         v_add_f32 v44, v44, v44 row_shr:8 bound_ctrl:0
         v_readlane_b32 s46, v44, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v45, s46
         v_add_f32 v44, v44, v45
         v_readlane_b32 s46, v44, 31
         v_lshrrev_b32 v46, 5, v0
         v_and_b32 v47, 31, v0
         v_lshlrev_b32 v48, 2, v46
+        s_wait_alu 0xf1ff
         v_mov_b32 v49, s46
         v_cmp_eq_u32 vcc_lo, 0, v47
         s_and_saveexec_b32 s47, vcc_lo
         ds_store_b32 v48, v49
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_wait_dscnt 0x0
         s_barrier_signal -1
@@ -1811,6 +1835,7 @@
         v_maximum_f32 v63, v63, v63 row_xmask:8
         s_mov_b32 s96, 0x76543210
         s_mov_b32 s97, 0xfedcba98
+        s_wait_alu 0xfffe
         v_permlanex16_b32 v64, v63, s96, s97
         v_maximum_f32 v63, v63, v64
         v_add_u32 v63, 0x200000, v63
@@ -1832,19 +1857,25 @@
         v_add_f32 v70, v70, v70
         v_minimum_f32 v70, 0x40c00000, v70
         v_cmp_gt_f32 vcc_lo, 4.0, v67
+        s_wait_alu 0xfffd
         v_cndmask_b32 v70, v70, v69, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v67
+        s_wait_alu 0xfffd
         v_cndmask_b32 v70, v70, v68, vcc_lo
         v_mul_f32 v70, v65, v70
+        s_wait_alu 0xfffe
         v_and_b32 v71, s73, v62
         v_cmp_neq_f32 vcc_lo, 0, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32 v71, 0, v71, vcc_lo
         v_or_b32 v62, v70, v71
         v_cvt_pk_rtz_f16_f32 v61, v62, v62
         // token t of the tile, the run's first token (the word's top sixteen bits) plus this
         // one: (t / 16) * columns * 32 + (t mod 16) * 16 bytes, the columns the output's stride
         s_lshr_b32 s73, s71, 16
+        s_wait_alu 0xfffe
         s_add_u32 s73, s73, s33
+        s_wait_alu 0xfffe
         s_lshr_b32 s80, s73, 4
         s_mul_i32 s80, s80, s31
         s_lshl_b32 s80, s80, 5

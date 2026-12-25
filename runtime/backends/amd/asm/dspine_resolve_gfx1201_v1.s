@@ -19,6 +19,7 @@
         s_wait_loadcnt 0x0
         // the slice-local row at row * per_row + p
         s_mul_i32 s15, s12, s10
+        s_wait_alu 0xfffe
         v_add_u32 v3, s15, v2
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v4, v3, s[8:9]

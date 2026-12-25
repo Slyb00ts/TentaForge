@@ -186,6 +186,7 @@
         s_wait_loadcnt 0x20
         v_lshlrev_b32 v80, 23, v80
         v_cmp_class_f32 vcc_lo, v80, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v14, 0, v7, vcc_lo
         v_or_b32 v80, v80, v14
         s_wait_loadcnt 0x1c
@@ -359,6 +360,7 @@
         global_load_dword v63, v1, s[50:51] offset:640
         v_lshlrev_b32 v81, 23, v81
         v_cmp_class_f32 vcc_lo, v81, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v14, 0, v7, vcc_lo
         v_or_b32 v81, v81, v14
         v_lshl_or_b32 v13, v73, 8, v72
@@ -549,6 +551,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v5
         v_mov_b32 v7, 0x03070105
         v_mov_b32 v5, 0x06020400
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v7, v5, vcc_lo
         v_mov_b32 v5, v2
         v_sub_u32 v4, 31, v0
@@ -1021,6 +1024,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v5
         v_mov_b32 v7, 0x03070105
         v_mov_b32 v5, 0x06020400
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v7, v5, vcc_lo
         v_lshlrev_b32 v5, 2, v4
         v_add_u32 v5, v3, v5
@@ -1028,6 +1032,7 @@
         v_cmp_eq_u32 vcc_lo, 7, v4
         v_lshlrev_b32 v4, v4, 1
         v_mov_b32 v12, 127
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, v4, v12, vcc_lo
         v_lshrrev_b32 v12, 3, v0
         v_mul_u32_u24 v12, 7, v12
@@ -1605,6 +1610,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v11, v7, vcc_lo
         v_mul_f32 v16, 0x41800000, v16
         v_mul_f32 v16, v16, v16
@@ -1842,6 +1848,7 @@
         s_wait_loadcnt 0x30
         v_lshlrev_b32 v128, 23, v128
         v_cmp_class_f32 vcc_lo, v128, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v14, 0, v7, vcc_lo
         v_or_b32 v128, v128, v14
         s_wait_loadcnt 0x2c
@@ -2111,6 +2118,7 @@
         global_load_dword v111, v1, s[66:67] offset:640
         v_lshlrev_b32 v129, 23, v129
         v_cmp_class_f32 vcc_lo, v129, 0x240
+        s_wait_alu 0xfffd
         v_cndmask_b32 v14, 0, v7, vcc_lo
         v_or_b32 v129, v129, v14
         v_lshl_or_b32 v13, v121, 8, v120
@@ -2381,6 +2389,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v5
         v_mov_b32 v7, 0x03070105
         v_mov_b32 v5, 0x06020400
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v7, v5, vcc_lo
         v_mov_b32 v5, v2
         v_sub_u32 v4, 31, v0
@@ -3045,6 +3054,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v5
         v_mov_b32 v7, 0x03070105
         v_mov_b32 v5, 0x06020400
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v7, v5, vcc_lo
         v_lshlrev_b32 v5, 2, v4
         v_add_u32 v5, v3, v5
@@ -3052,6 +3062,7 @@
         v_cmp_eq_u32 vcc_lo, 7, v4
         v_lshlrev_b32 v4, v4, 1
         v_mov_b32 v12, 127
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, v4, v12, vcc_lo
         v_lshrrev_b32 v12, 3, v0
         v_mul_u32_u24 v12, 7, v12
@@ -3922,6 +3933,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v11, v7, vcc_lo
         v_mul_f32 v16, 0x41800000, v16
         v_mul_f32 v16, v16, v16
@@ -3942,6 +3954,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v48, v11, v7, vcc_lo
         v_mul_f32 v48, 0x41800000, v48
         v_mul_f32 v48, v48, v48

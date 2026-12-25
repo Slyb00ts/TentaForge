@@ -78,6 +78,7 @@
         v_add_f32 v20, v20, v5
         s_nop 1
         v_readlane_b32 s38, v20, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v20, s38
         ds_store_b32 v2, v20 offset:0
         s_wait_dscnt 0x0
@@ -106,10 +107,12 @@
         v_add_f32 v21, v21, v21 row_shr:8 bound_ctrl:0
         s_nop 1
         v_readlane_b32 s38, v21, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v5, s38
         v_add_f32 v21, v21, v5
         s_nop 1
         v_readlane_b32 s38, v21, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v21, s38
         ds_store_b32 v2, v21 offset:16
         s_wait_dscnt 0x0
@@ -138,10 +141,12 @@
         v_add_f32 v22, v22, v22 row_shr:8 bound_ctrl:0
         s_nop 1
         v_readlane_b32 s38, v22, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v5, s38
         v_add_f32 v22, v22, v5
         s_nop 1
         v_readlane_b32 s38, v22, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v22, s38
         ds_store_b32 v2, v22 offset:32
         s_wait_dscnt 0x0
@@ -170,10 +175,12 @@
         v_add_f32 v23, v23, v23 row_shr:8 bound_ctrl:0
         s_nop 1
         v_readlane_b32 s38, v23, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v5, s38
         v_add_f32 v23, v23, v5
         s_nop 1
         v_readlane_b32 s38, v23, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v23, s38
         ds_store_b32 v2, v23 offset:48
         s_wait_dscnt 0x0
@@ -254,7 +261,9 @@
         global_store_dword v10, v23, s[8:9] offset:1536
         // a row at 4b + 3 closes block b
         s_add_u32 s36, s31, 1
+        s_wait_alu 0xfffe
         s_and_b32 s36, s36, 3
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s36, 0
         s_cbranch_scc1 .Lring
         s_lshr_b32 s37, s31, 2
@@ -262,7 +271,9 @@
         s_cmp_ge_u32 s30, 3
         s_cbranch_scc0 .Lfromring0
         s_sub_u32 s38, s28, 3
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 9
+        s_wait_alu 0xfffe
         v_add_u32 v10, s38, v1
         global_load_dword v50, v10, s[6:7]
         s_branch .Lgot0
@@ -273,7 +284,9 @@
         s_cmp_ge_u32 s30, 2
         s_cbranch_scc0 .Lfromring1
         s_sub_u32 s38, s28, 2
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 9
+        s_wait_alu 0xfffe
         v_add_u32 v10, s38, v1
         global_load_dword v51, v10, s[6:7]
         s_branch .Lgot1
@@ -284,7 +297,9 @@
         s_cmp_ge_u32 s30, 1
         s_cbranch_scc0 .Lfromring2
         s_sub_u32 s38, s28, 1
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 9
+        s_wait_alu 0xfffe
         v_add_u32 v10, s38, v1
         global_load_dword v52, v10, s[6:7]
         s_branch .Lgot2
@@ -295,7 +310,9 @@
         s_cmp_ge_u32 s30, 0
         s_cbranch_scc0 .Lfromring3
         s_sub_u32 s38, s28, 0
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 9
+        s_wait_alu 0xfffe
         v_add_u32 v10, s38, v1
         global_load_dword v53, v10, s[6:7]
         s_branch .Lgot3
@@ -317,10 +334,12 @@
         v_add_f32 v24, v24, v24 row_shr:8 bound_ctrl:0
         s_nop 1
         v_readlane_b32 s38, v24, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v5, s38
         v_add_f32 v24, v24, v5
         s_nop 1
         v_readlane_b32 s38, v24, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v24, s38
         ds_store_b32 v2, v24 offset:64
         s_wait_dscnt 0x0
@@ -341,7 +360,9 @@
         s_nop 1
         v_mul_f32 v24, v54, v24
         v_mul_f32 v24, v24, v16
+        s_wait_alu 0xfffe
         s_lshl_b32 s39, s37, 2
+        s_wait_alu 0xfffe
         v_cvt_f32_u32 v32, s39
         v_mul_f32 v33, v32, v30
         v_xor_b32 v34, 0x80000000, v33
@@ -369,11 +390,14 @@
         v_mul_f32 v45, v40, v26
         v_sub_f32 v46, v44, v45
         v_add_f32 v47, v44, v45
+        s_wait_alu 0xfffd
         v_cndmask_b32 v46, v47, v46, vcc_lo
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v24, v24, v46, s36
         v_cvt_f16_f32 v24, v24
         // the pool block of position 4b and the block's slot in it
         s_lshr_b32 s38, s37, 2
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 2
         s_load_dword s40, s[16:17], s38
         s_mov_b32 s41, 0
@@ -384,9 +408,12 @@
         s_add_u32 s40, s40, s14
         s_addc_u32 s41, s41, s15
         s_and_b32 s38, s37, 3
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 8
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s23
         v_lshlrev_b32 v10, 1, v0
+        s_wait_alu 0xfffe
         v_add_u32 v10, s38, v10
         global_store_short v10, v24, s[40:41]
 .Lring:
@@ -395,16 +422,21 @@
         s_cbranch_scc1 .Ldone
         // the open block's first position: four times the blocks complete at the seat's last row
         s_and_b32 s36, s31, 3
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s36, 3
         s_cbranch_scc1 .Ldone
         s_add_u32 s38, s20, s21
+        s_wait_alu 0xfffe
         s_lshr_b32 s38, s38, 2
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 2
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s31, s38
         s_cbranch_scc1 .Ldone
         v_add_u32 v10, s34, v1
         global_load_dword v50, v10, s[6:7]
         s_lshl_b32 s39, s36, 9
+        s_wait_alu 0xfffe
         v_add_u32 v11, s39, v1
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0

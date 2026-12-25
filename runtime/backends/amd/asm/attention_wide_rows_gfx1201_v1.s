@@ -59,6 +59,7 @@
         v_sub_u32 v17, v18, v17
         v_cmp_ge_u32 vcc_lo, v17, s72
         v_mov_b32 v18, s72
+        s_wait_alu 0xfffd
         v_cndmask_b32 v18, 0, v18, vcc_lo
         v_sub_u32 v17, v17, v18
         v_mov_b32 v18, 1
@@ -103,6 +104,7 @@
         // the count reads a real row and is never folded; s13 becomes the farthest reach
         s_sub_u32 s33, s37, 1
         s_min_u32 s38, s33, 0
+        s_wait_alu 0xfffe
         s_add_u32 s88, s12, s38
         s_min_u32 s88, s88, s76
         s_min_u32 s38, s33, 1
@@ -117,6 +119,7 @@
         s_mov_b32 s25, s13
         s_add_u32 s13, s12, s33
         // the bounds of the walk: row zero's and the farthest reach, inside the slice
+        s_wait_alu 0xfffe
         s_min_u32 s13, s13, s76
         s_min_u32 s12, s12, s76
         // one row of the query or the answer: every head, two hundred and fifty-six floats each
@@ -136,29 +139,41 @@
         global_load_dwordx4 v[56:59], v4, s[6:7]
         global_load_dwordx4 v[60:63], v4, s[6:7] offset:16
         s_min_u32 s38, s33, 1
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, s28
         s_mul_i32 s20, s24, 1024
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s20
         v_lshlrev_b32 v4, 2, v3
+        s_wait_alu 0xfffe
         v_add_u32 v4, s38, v4
         global_load_dwordx4 v[80:83], v4, s[6:7]
         global_load_dwordx4 v[84:87], v4, s[6:7] offset:16
         s_min_u32 s38, s33, 2
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, s28
         s_mul_i32 s20, s24, 1024
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s20
         v_lshlrev_b32 v4, 2, v3
+        s_wait_alu 0xfffe
         v_add_u32 v4, s38, v4
         global_load_dwordx4 v[104:107], v4, s[6:7]
         global_load_dwordx4 v[108:111], v4, s[6:7] offset:16
         s_min_u32 s38, s33, 3
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, s28
         s_mul_i32 s20, s24, 1024
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s20
         v_lshlrev_b32 v4, 2, v3
+        s_wait_alu 0xfffe
         v_add_u32 v4, s38, v4
         global_load_dwordx4 v[128:131], v4, s[6:7]
         global_load_dwordx4 v[132:135], v4, s[6:7] offset:16
@@ -249,6 +264,7 @@
         v_sub_u32 v17, v18, v17
         v_cmp_ge_u32 vcc_lo, v17, s14
         v_mov_b32 v18, s14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v18, 0, v18, vcc_lo
         v_sub_u32 v17, v17, v18
         v_mov_b32 v18, 1
@@ -256,6 +272,7 @@
         v_add_u32 v16, v16, v18
         v_readfirstlane_b32 s25, v16
         s_mul_i32 s26, s25, 256
+        s_wait_alu 0xfffe
         v_add_u32 v5, s26, v3
         // the walk starts where the slice starts, a wave a position
         s_add_u32 s30, s75, s19
@@ -277,7 +294,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -291,7 +310,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -305,7 +326,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -319,7 +342,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -333,7 +358,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -347,7 +374,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -369,9 +398,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -416,9 +447,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -463,9 +496,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -510,9 +545,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -557,9 +594,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -604,9 +643,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -650,7 +691,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -674,9 +717,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -721,7 +766,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -735,7 +782,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -749,7 +798,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -763,7 +814,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -777,7 +830,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -791,7 +846,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -826,12 +883,14 @@
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_add_f32 v74, v74, v75
         v_add_f32 v98, v98, v99
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_add_f32 v76, 0x41000000, v72
@@ -918,12 +977,14 @@
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_add_f32 v74, v74, v75
         v_add_f32 v98, v98, v99
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_add_f32 v76, 0x41000000, v72
@@ -1010,12 +1071,14 @@
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_add_f32 v74, v74, v75
         v_add_f32 v98, v98, v99
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_add_f32 v76, 0x41000000, v72
@@ -1102,12 +1165,14 @@
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_add_f32 v74, v74, v75
         v_add_f32 v98, v98, v99
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_add_f32 v76, 0x41000000, v72
@@ -1194,12 +1259,14 @@
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_add_f32 v74, v74, v75
         v_add_f32 v98, v98, v99
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_add_f32 v76, 0x41000000, v72
@@ -1286,12 +1353,14 @@
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_add_f32 v74, v74, v75
         v_add_f32 v98, v98, v99
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_add_f32 v76, 0x41000000, v72
@@ -1364,7 +1433,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1388,9 +1459,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -1438,9 +1511,11 @@
         v_add_f32 v98, v98, v98 row_shr:4 bound_ctrl:0
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v99, s85
         v_add_f32 v98, v98, v99
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v98, s85
         v_add_f32 v100, 0x41000000, v96
         v_cmp_gt_f32 vcc_lo, v98, v100
@@ -1485,7 +1560,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1499,7 +1576,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1513,7 +1592,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1527,7 +1608,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1541,7 +1624,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1555,7 +1640,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -1603,6 +1690,7 @@
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -1612,6 +1700,7 @@
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -1740,6 +1829,7 @@
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -1749,6 +1839,7 @@
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -1877,6 +1968,7 @@
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -1886,6 +1978,7 @@
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -2014,6 +2107,7 @@
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -2023,6 +2117,7 @@
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -2151,6 +2246,7 @@
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -2160,6 +2256,7 @@
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -2288,6 +2385,7 @@
         v_readlane_b32 s84, v74, 15
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -2297,6 +2395,7 @@
         v_readlane_b32 s84, v74, 31
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -2398,7 +2497,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2422,9 +2523,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -2472,9 +2575,11 @@
         v_add_f32 v98, v98, v98 row_shr:4 bound_ctrl:0
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v99, s85
         v_add_f32 v98, v98, v99
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v98, s85
         v_add_f32 v100, 0x41000000, v96
         v_cmp_gt_f32 vcc_lo, v98, v100
@@ -2522,9 +2627,11 @@
         v_add_f32 v122, v122, v122 row_shr:4 bound_ctrl:0
         v_add_f32 v122, v122, v122 row_shr:8 bound_ctrl:0
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v123, s86
         v_add_f32 v122, v122, v123
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v122, s86
         v_add_f32 v124, 0x41000000, v120
         v_cmp_gt_f32 vcc_lo, v122, v124
@@ -2569,7 +2676,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2583,7 +2692,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2597,7 +2708,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2611,7 +2724,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2625,7 +2740,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2639,7 +2756,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -2700,6 +2819,7 @@
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -2712,6 +2832,7 @@
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -2882,6 +3003,7 @@
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -2894,6 +3016,7 @@
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -3064,6 +3187,7 @@
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -3076,6 +3200,7 @@
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -3246,6 +3371,7 @@
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -3258,6 +3384,7 @@
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -3428,6 +3555,7 @@
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -3440,6 +3568,7 @@
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -3610,6 +3739,7 @@
         v_readlane_b32 s85, v98, 15
         v_readlane_b32 s86, v122, 15
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_mov_b32 v99, s85
         v_mov_b32 v123, s86
@@ -3622,6 +3752,7 @@
         v_readlane_b32 s85, v98, 31
         v_readlane_b32 s86, v122, 31
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_mov_b32 v98, s85
         v_mov_b32 v122, s86
@@ -3752,7 +3883,9 @@
         s_and_b32 s53, s50, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s52, s52, 4
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, s53
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s52
         v_mul_lo_u32 v7, s15, v6
         v_add_u32 v7, v5, v7
@@ -3776,9 +3909,11 @@
         v_add_f32 v74, v74, v74 row_shr:4 bound_ctrl:0
         v_add_f32 v74, v74, v74 row_shr:8 bound_ctrl:0
         v_readlane_b32 s84, v74, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v75, s84
         v_add_f32 v74, v74, v75
         v_readlane_b32 s84, v74, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v74, s84
         v_add_f32 v76, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v74, v76
@@ -3826,9 +3961,11 @@
         v_add_f32 v98, v98, v98 row_shr:4 bound_ctrl:0
         v_add_f32 v98, v98, v98 row_shr:8 bound_ctrl:0
         v_readlane_b32 s85, v98, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v99, s85
         v_add_f32 v98, v98, v99
         v_readlane_b32 s85, v98, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v98, s85
         v_add_f32 v100, 0x41000000, v96
         v_cmp_gt_f32 vcc_lo, v98, v100
@@ -3876,9 +4013,11 @@
         v_add_f32 v122, v122, v122 row_shr:4 bound_ctrl:0
         v_add_f32 v122, v122, v122 row_shr:8 bound_ctrl:0
         v_readlane_b32 s86, v122, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v123, s86
         v_add_f32 v122, v122, v123
         v_readlane_b32 s86, v122, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v122, s86
         v_add_f32 v124, 0x41000000, v120
         v_cmp_gt_f32 vcc_lo, v122, v124
@@ -3926,9 +4065,11 @@
         v_add_f32 v146, v146, v146 row_shr:4 bound_ctrl:0
         v_add_f32 v146, v146, v146 row_shr:8 bound_ctrl:0
         v_readlane_b32 s87, v146, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v147, s87
         v_add_f32 v146, v146, v147
         v_readlane_b32 s87, v146, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v146, s87
         v_add_f32 v148, 0x41000000, v144
         v_cmp_gt_f32 vcc_lo, v146, v148
@@ -4010,6 +4151,7 @@
         s_cmp_lt_u32 s19, s37
         s_cbranch_scc0 .Ldone
         s_mul_i32 s38, s19, 8320
+        s_wait_alu 0xfffe
         v_mov_b32 v7, s38
         ds_load_b32 v8, v7 offset:8192
         ds_load_b32 v16, v7 offset:8224
@@ -4190,9 +4332,11 @@
         s_mov_b32 s52, exec_lo
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_dwordx2 v106, v[104:105], s[66:67] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s52
         // and the row it accumulated, eight elements a lane
         s_lshl_b32 s51, s50, 10
+        s_wait_alu 0xfffe
         v_mov_b32 v107, s51
         v_lshlrev_b32 v108, 5, v1
         v_add_u32 v107, v108, v107
@@ -4211,11 +4355,13 @@
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_atomic_add_u32 v111, v109, v110, s[68:69] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
         s_wait_loadcnt 0x0
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s52
         // an acquire at device scope: what the other slices published, not a cached copy
         global_inv scope:SCOPE_DEV
         v_readfirstlane_b32 s53, v111
         s_add_u32 s53, s53, 1
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s53, s70
         s_cbranch_scc1 .Ldone
         // the last slice folds every slice of this head, in slice order
@@ -4269,7 +4415,9 @@
         v_fmac_f32 v103, v120, v119
         v_add_u32 v106, s57, v106
         v_add_u32 v107, s62, v107
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s58, s70
         s_cbranch_scc1 .Lslicefold
         // the counter goes back to zero for the next pass: every other slice has passed it
@@ -4278,6 +4426,7 @@
         s_mov_b32 s52, exec_lo
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_dword v109, v110, s[68:69] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s52
         s_wait_storecnt 0x0
 .Lwhole:
@@ -4293,10 +4442,13 @@
         v_mul_f32 v103, v26, v103
         // the answer, at this row's place in the pass and this head's place in the row
         s_add_u32 s38, s36, s19
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, s28
         s_mul_i32 s20, s24, 1024
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s20
         v_lshlrev_b32 v27, 2, v3
+        s_wait_alu 0xfffe
         v_add_u32 v27, s38, v27
         global_store_dwordx4 v27, v[96:99], s[4:5]
         global_store_dwordx4 v27, v[100:103], s[4:5] offset:16

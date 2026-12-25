@@ -54,6 +54,7 @@
         s_sub_u32 s46, s14, 1
         // each window position: its clamped offset in the plane, in bytes, and its mask (+0 outside)
         v_add_nc_u32 v9, 0, v5
+        s_wait_alu 0xfffe
         v_med3_i32 v13, 0, s45, v9
         v_cmp_gt_u32 s47, s13, v9
         v_add_nc_u32 v12, 0, v8
@@ -68,6 +69,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v81, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -76,6 +78,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v84, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -84,6 +87,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v85, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -92,6 +96,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v88, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -100,6 +105,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v89, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -108,6 +114,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v92, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -116,6 +123,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v93, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -124,6 +132,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v96, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -135,6 +144,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v97, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -143,6 +153,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v100, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -151,6 +162,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v101, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -159,6 +171,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v104, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -167,6 +180,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v105, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -175,6 +189,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v108, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -183,6 +198,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v109, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -191,6 +207,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v112, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -199,6 +216,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v113, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -210,6 +228,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v116, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -218,6 +237,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v117, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -226,6 +246,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v120, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -234,6 +255,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v121, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -242,6 +264,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v124, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -250,6 +273,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v125, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -258,6 +282,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v128, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -266,6 +291,7 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v129, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
@@ -274,12 +300,14 @@
         v_med3_i32 v16, 0, s46, v12
         v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
+        s_wait_alu 0xfffe
         v_cndmask_b32 v132, 0, -1, vcc_lo
         v_mul_lo_u32 v17, v13, s14
         v_add_nc_u32 v17, v17, v16
         v_lshlrev_b32 v77, 2, v17
         // x moves to this batch's first input plane; the plane's bytes; a chunk a kernel row of an input channel
         s_mul_i32 s47, s13, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s97, s47, 2
         s_mul_i32 s48, s99, s12
         s_mul_i32 s48, s48, s97
@@ -955,36 +983,52 @@
         s_bitcmp1_b32 s37, 0
         s_cbranch_scc0 .Lunrectified
         v_cmp_nge_f32 vcc_lo, 0, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, 0, v3, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, 0, v7, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, 0, v11, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v15, 0, v15, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, 0, v19, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 0, v23, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v27, 0, v27, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v31
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, 0, v31, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v35, 0, v35, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32 v43, 0, v43, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v47
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v51
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, 0, v51, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v55
+        s_wait_alu 0xfffd
         v_cndmask_b32 v55, 0, v55, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v59
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, 0, v59, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v63, 0, v63, vcc_lo
 .Lunrectified:
         // the tail: the chain's operations on every output, their operands the tile's scalars
@@ -996,6 +1040,7 @@
         s_wait_kmcnt 0x0
 .Lafter_operation:
         s_and_b32 s51, s48, 15
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s51, 5
         s_cbranch_scc1 .Lafter_unary
         s_load_dwordx2 s[52:53], s[54:55], 0x0
@@ -1004,9 +1049,11 @@
         s_add_u32 s54, s54, 8
         s_addc_u32 s55, s55, 0
         s_and_b32 s56, s48, 16
+        s_wait_alu 0xfffe
         s_lshr_b32 s56, s56, 2
         s_add_u32 s96, s98, 0
         s_min_u32 s96, s96, s100
+        s_wait_alu 0xfffe
         s_mul_i32 s96, s96, s56
         s_load_dword s40, s[52:53], s96
         s_add_u32 s96, s98, 1
@@ -1117,36 +1164,52 @@
         s_cmp_eq_u32 s51, 8
         s_cbranch_scc1 .Lafter_hardswish_swapped
         v_cmp_nge_f32 vcc_lo, 0, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, 0, v3, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, 0, v7, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, 0, v11, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v15, 0, v15, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, 0, v19, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 0, v23, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v27, 0, v27, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v31
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, 0, v31, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v35, 0, v35, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32 v43, 0, v43, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v47
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v51
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, 0, v51, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v55
+        s_wait_alu 0xfffd
         v_cndmask_b32 v55, 0, v55, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v59
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, 0, v59, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v63, 0, v63, vcc_lo
         s_branch .Lafter_next
 .Lafter_hardsigmoid:
@@ -1155,144 +1218,176 @@
         v_add_f32 v3, s50, v3
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, 1.0, v3, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, 0, v3, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v7, s49, v7
         v_add_f32 v7, s50, v7
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, 1.0, v7, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, 0, v7, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v11, s49, v11
         v_add_f32 v11, s50, v11
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, 1.0, v11, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, 0, v11, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v15, s49, v15
         v_add_f32 v15, s50, v15
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v15, 1.0, v15, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v15, 0, v15, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v19, s49, v19
         v_add_f32 v19, s50, v19
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, 1.0, v19, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, 0, v19, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v23, s49, v23
         v_add_f32 v23, s50, v23
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 1.0, v23, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, 0, v23, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v27, s49, v27
         v_add_f32 v27, s50, v27
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v27, 1.0, v27, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v27, 0, v27, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v31, s49, v31
         v_add_f32 v31, s50, v31
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v31
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, 1.0, v31, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v31
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, 0, v31, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v35, s49, v35
         v_add_f32 v35, s50, v35
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v35, 1.0, v35, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v35, 0, v35, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v39, s49, v39
         v_add_f32 v39, s50, v39
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 1.0, v39, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, 0, v39, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v43, s49, v43
         v_add_f32 v43, s50, v43
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32 v43, 1.0, v43, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32 v43, 0, v43, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v47, s49, v47
         v_add_f32 v47, s50, v47
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v47
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 1.0, v47, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v47
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v51, s49, v51
         v_add_f32 v51, s50, v51
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v51
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, 1.0, v51, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v51
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, 0, v51, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v55, s49, v55
         v_add_f32 v55, s50, v55
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v55
+        s_wait_alu 0xfffd
         v_cndmask_b32 v55, 1.0, v55, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v55
+        s_wait_alu 0xfffd
         v_cndmask_b32 v55, 0, v55, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v59, s49, v59
         v_add_f32 v59, s50, v59
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v59
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, 1.0, v59, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v59
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, 0, v59, vcc_lo
         // hardsigmoid: v = (alpha * x) + beta, each rounded
         v_mul_f32 v63, s49, v63
         v_add_f32 v63, s50, v63
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v63, 1.0, v63, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v63, 0, v63, vcc_lo
         s_branch .Lafter_next
 .Lafter_sigmoid:
@@ -1300,9 +1395,11 @@
         v_xor_b32 v128, 0x80000000, v3
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1329,14 +1426,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v7
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1363,14 +1463,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v7, v7, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v11
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1397,14 +1500,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, v11, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v15
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1431,14 +1537,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v15, v15, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v19
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1465,14 +1574,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v19, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v23
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1499,14 +1611,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, v23, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v27
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1533,14 +1648,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v27, v27, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v31
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1567,14 +1685,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, v31, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v35
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1601,14 +1722,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v35, v35, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v39
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1635,14 +1759,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, v39, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v43
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1669,14 +1796,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v43, v43, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v47
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1703,14 +1833,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, v47, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v51
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1737,14 +1870,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, v51, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v55
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1771,14 +1907,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v55, v55, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v59
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1805,14 +1944,17 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, v59, v128, vcc_lo
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
         v_xor_b32 v128, 0x80000000, v63
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -1839,6 +1981,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v63, v63, v128, vcc_lo
         s_branch .Lafter_next
 .Lafter_hardswish:
@@ -1848,9 +1991,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v3, v3, v129
         v_mov_b32 v129, v7
@@ -1859,9 +2004,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v7, v7, v129
         v_mov_b32 v129, v11
@@ -1870,9 +2017,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v11, v11, v129
         v_mov_b32 v129, v15
@@ -1881,9 +2030,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v15, v15, v129
         v_mov_b32 v129, v19
@@ -1892,9 +2043,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v19, v19, v129
         v_mov_b32 v129, v23
@@ -1903,9 +2056,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v23, v23, v129
         v_mov_b32 v129, v27
@@ -1914,9 +2069,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v27, v27, v129
         v_mov_b32 v129, v31
@@ -1925,9 +2082,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v31, v31, v129
         v_mov_b32 v129, v35
@@ -1936,9 +2095,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v35, v35, v129
         v_mov_b32 v129, v39
@@ -1947,9 +2108,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v39, v39, v129
         v_mov_b32 v129, v43
@@ -1958,9 +2121,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v43, v43, v129
         v_mov_b32 v129, v47
@@ -1969,9 +2134,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v47, v47, v129
         v_mov_b32 v129, v51
@@ -1980,9 +2147,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v51, v51, v129
         v_mov_b32 v129, v55
@@ -1991,9 +2160,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v55, v55, v129
         v_mov_b32 v129, v59
@@ -2002,9 +2173,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v59, v59, v129
         v_mov_b32 v129, v63
@@ -2013,9 +2186,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v63, v63, v129
         s_branch .Lafter_next
@@ -2026,9 +2201,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v3, v129, v3
         v_mov_b32 v129, v7
@@ -2037,9 +2214,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v7, v129, v7
         v_mov_b32 v129, v11
@@ -2048,9 +2227,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v11, v129, v11
         v_mov_b32 v129, v15
@@ -2059,9 +2240,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v15, v129, v15
         v_mov_b32 v129, v19
@@ -2070,9 +2253,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v19, v129, v19
         v_mov_b32 v129, v23
@@ -2081,9 +2266,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v23, v129, v23
         v_mov_b32 v129, v27
@@ -2092,9 +2279,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v27, v129, v27
         v_mov_b32 v129, v31
@@ -2103,9 +2292,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v31, v129, v31
         v_mov_b32 v129, v35
@@ -2114,9 +2305,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v35, v129, v35
         v_mov_b32 v129, v39
@@ -2125,9 +2318,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v39, v129, v39
         v_mov_b32 v129, v43
@@ -2136,9 +2331,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v43, v129, v43
         v_mov_b32 v129, v47
@@ -2147,9 +2344,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v47, v129, v47
         v_mov_b32 v129, v51
@@ -2158,9 +2357,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v51, v129, v51
         v_mov_b32 v129, v55
@@ -2169,9 +2370,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v55, v129, v55
         v_mov_b32 v129, v59
@@ -2180,9 +2383,11 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v59, v129, v59
         v_mov_b32 v129, v63
@@ -2191,13 +2396,16 @@
         v_add_f32 v129, s50, v129
         // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
         v_cmp_ge_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 1.0, v129, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v129, 0, v129, vcc_lo
         v_mul_f32 v63, v129, v63
 .Lafter_next:
         s_lshr_b32 s48, s48, 5
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s48, 0
         s_cbranch_scc1 .Lafter_operation
 .Lafter_done:
@@ -2211,9 +2419,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2240,6 +2450,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v3, v137, s101
         v_cndmask_b32 v129, v137, v3, s101
@@ -2249,9 +2460,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2278,6 +2491,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v7, v137, s101
         v_cndmask_b32 v129, v137, v7, s101
@@ -2287,9 +2501,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2316,6 +2532,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v11, v137, s101
         v_cndmask_b32 v129, v137, v11, s101
@@ -2325,9 +2542,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2354,6 +2573,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v15, v137, s101
         v_cndmask_b32 v129, v137, v15, s101
@@ -2363,9 +2583,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2392,6 +2614,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v19, v137, s101
         v_cndmask_b32 v129, v137, v19, s101
@@ -2401,9 +2624,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2430,6 +2655,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v23, v137, s101
         v_cndmask_b32 v129, v137, v23, s101
@@ -2439,9 +2665,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2468,6 +2696,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v27, v137, s101
         v_cndmask_b32 v129, v137, v27, s101
@@ -2477,9 +2706,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2506,6 +2737,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v31, v137, s101
         v_cndmask_b32 v129, v137, v31, s101
@@ -2515,9 +2747,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2544,6 +2778,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v35, v137, s101
         v_cndmask_b32 v129, v137, v35, s101
@@ -2553,9 +2788,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2582,6 +2819,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v39, v137, s101
         v_cndmask_b32 v129, v137, v39, s101
@@ -2591,9 +2829,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2620,6 +2860,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v43, v137, s101
         v_cndmask_b32 v129, v137, v43, s101
@@ -2629,9 +2870,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2658,6 +2901,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v47, v137, s101
         v_cndmask_b32 v129, v137, v47, s101
@@ -2667,9 +2911,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2696,6 +2942,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v51, v137, s101
         v_cndmask_b32 v129, v137, v51, s101
@@ -2705,9 +2952,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2734,6 +2983,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v55, v137, s101
         v_cndmask_b32 v129, v137, v55, s101
@@ -2743,9 +2993,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2772,6 +3024,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v59, v137, s101
         v_cndmask_b32 v129, v137, v59, s101
@@ -2781,9 +3034,11 @@
         v_xor_b32 v128, 0x80000000, v137
         v_mov_b32 v129, 0x43800000
         v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         v_mov_b32 v129, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        s_wait_alu 0xfffd
         v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v129, 0xfffff000, v128
@@ -2810,6 +3065,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v128, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        s_wait_alu 0xfffd
         v_cndmask_b32 v137, v137, v128, vcc_lo
         v_cndmask_b32 v128, v63, v137, s101
         v_cndmask_b32 v129, v137, v63, s101
@@ -2817,15 +3073,20 @@
 .Lstore:
         // dst moves to this batch's first output channel of the tile; a channel further is Ho * Wo * 4 bytes; the tile's real channels
         s_mul_i32 s17, s14, s15
+        s_wait_alu 0xfffe
         s_lshl_b32 s18, s17, 2
         s_mul_i32 s19, s99, s12
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, s98
+        s_wait_alu 0xfffe
         s_mul_i32 s19, s19, s18
+        s_wait_alu 0xfffe
         s_add_u32 s4, s4, s19
         s_addc_u32 s5, s5, 0
         s_sub_u32 s16, s12, s98
         // a row of whole quads stores each channel's quad at once; a ragged row its whole quads so and its last lane pixel by pixel (a store of four words lies on a word's boundary, as the loads of two do)
         s_and_b32 s19, s15, 3
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s19, 0
         s_cbranch_scc1 .Lragged
         s_cmp_le_u32 s16, 0
@@ -2864,6 +3125,7 @@
         // a lane whose quad lies whole in the row stores it as one run of bytes; the row's last lane pixel by pixel
         s_mov_b32 s19, exec_lo
         v_cmp_lt_u32 vcc_lo, 3, v20
+        s_wait_alu 0xfffe
         s_and_b32 exec_lo, s19, vcc_lo
         s_cbranch_scc0 .Lragged_rest
         v_mov_b32 v24, v21
@@ -2905,6 +3167,7 @@
         s_and_b32 s17, s19, vcc_lo
         s_cbranch_scc0 .Ldone
         v_cmp_lt_u32 vcc_lo, 0, v20
+        s_wait_alu 0xfffe
         s_and_b32 exec_lo, s17, vcc_lo
         s_cbranch_scc0 .Lragged_0
         v_mov_b32 v24, v21

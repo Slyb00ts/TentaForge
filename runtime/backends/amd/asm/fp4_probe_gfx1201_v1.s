@@ -50,6 +50,7 @@
         v_mul_lo_u32 v11, 7, v11
         v_or_b32 v11, v6, v11
         v_cmp_eq_u32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, v10, v11, vcc_lo
         v_cvt_f32_f16 v10, v10
         global_store_dword v9, v10, s[4:5]

@@ -31,12 +31,15 @@
         v_mov_b32 v4, s6
         s_mov_b32 s20, 0
 .Lraise_peer:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s20, s18
         s_cbranch_scc1 .Lraise_done
         s_cmp_eq_u32 s20, s19
         s_cbranch_scc1 .Lraise_next
         s_lshl_b32 s21, s20, 3
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 2112
+        s_wait_alu 0xfffe
         v_mov_b32 v1, s21
         global_load_b64 v[1:2], v1, s[4:5] scope:SCOPE_SYS
         s_wait_loadcnt 0x0
@@ -78,12 +81,15 @@
         s_addc_u32 s23, s23, 0
         s_mov_b32 s20, 0
 .Lwait_peer:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s20, s18
         s_cbranch_scc1 .Lwait_done
         s_cmp_eq_u32 s20, s19
         s_cbranch_scc1 .Lwait_next
         s_add_u32 s17, s20, 1
+        s_wait_alu 0xfffe
         s_lshl_b32 s17, s17, 6
+        s_wait_alu 0xfffe
         v_mov_b32 v4, s17
         s_mov_b32 s21, 0
 .Lwait_poll:
@@ -91,15 +97,20 @@
         s_wait_loadcnt 0x0
         v_readfirstlane_b32 s17, v1
         s_sub_u32 s17, s17, s6
+        s_wait_alu 0xfffe
         s_cmp_ge_i32 s17, 0
         s_cbranch_scc1 .Lwait_next
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_and_b32 s17, s21, 63
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s17, 0
         s_cbranch_scc1 .Lwait_clock
         // the peer's record, through its block in the table
         s_lshl_b32 s17, s20, 3
+        s_wait_alu 0xfffe
         s_add_u32 s17, s17, 2112
+        s_wait_alu 0xfffe
         v_mov_b32 v1, s17
         global_load_b64 v[1:2], v1, s[4:5] scope:SCOPE_SYS
         s_wait_loadcnt 0x0
@@ -133,6 +144,7 @@
         global_store_b32 v0, v1, s[4:5] offset:12 scope:SCOPE_SYS
         global_store_b32 v0, v2, s[4:5] offset:16 scope:SCOPE_SYS
         s_wait_storecnt 0x0
+        s_wait_alu 0xfffe
         v_mov_b32 v1, s17
         global_store_b32 v0, v1, s[4:5] offset:8 scope:SCOPE_SYS
         s_wait_storecnt 0x0

@@ -401,27 +401,35 @@
         v_add_u32 v184, s26, v181
         v_add_u32 v185, 0, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v104, v183, v104, vcc_lo
         v_add_u32 v185, 1, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v105, v183, v105, vcc_lo
         v_add_u32 v185, 2, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v106, v183, v106, vcc_lo
         v_add_u32 v185, 3, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v107, v183, v107, vcc_lo
         v_add_u32 v185, 4, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v108, v183, v108, vcc_lo
         v_add_u32 v185, 5, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v109, v183, v109, vcc_lo
         v_add_u32 v185, 6, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v110, v183, v110, vcc_lo
         v_add_u32 v185, 7, v184
         v_cmp_le_u32_e32 vcc_lo, v185, v182
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v111, v183, v111, vcc_lo
         // row maximum: eight registers of this lane, then the other half of the wave
         v_max3_f32 v184, v104, v105, v106
@@ -583,23 +591,31 @@
         // it as a delta keeps the lane's own part of the address in the register it is already in,
         // so the indirection costs eight scalar instructions a tile and not a vector register —
         // this kernel has none free, and one more would cost it a granule of occupancy.
+        s_wait_alu 0xfffe
         s_lshr_b32 s34, s26, LOGKVBLOCK
+        s_wait_alu 0xfffe
         s_lshl_b32 s34, s34, 2
         s_load_dword s35, s[30:31], s34
         s_and_b32 s36, s26, KVBLOCK-1
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s35, s35, LOGKVBLOCK
+        s_wait_alu 0xfffe
         s_add_u32 s35, s35, s36
         // one difference in rows, spent in two units
+        s_wait_alu 0xfffe
         s_sub_u32 s36, s35, s33
         s_mov_b32 s33, s35
+        s_wait_alu 0xfffe
         s_lshl_b32 s34, s36, 10
+        s_wait_alu 0xfffe
         v_add_u32 v179, s34, v179
         s_mul_i32 s36, s36, ROWBYTES
+        s_wait_alu 0xfffe
         v_add_u32 v178, s36, v178
         v_add_u32 v200, s36, v200
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s25
         s_cbranch_scc1 .Lkeytile
         // the output transposed back by the address rather than by a shuffle

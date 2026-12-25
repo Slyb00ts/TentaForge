@@ -112,6 +112,7 @@
         v_fma_f32 v25, v21, v24, v23
         v_fmac_f32 v24, v25, v22
         v_fmac_f32 v23, v21, v24
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v21, v23, v22, v24
         v_div_fixup_f32 v20, v21, v19, v18
         // (x * r) * w, or x * r

@@ -59,6 +59,7 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s19, s19, 4
+        s_wait_alu 0xfffe
         s_add_u32 s19, s19, s21
         // the same row, counted in bytes for the key and in elements for the value
         s_mul_i32 s18, s19, 576
@@ -97,24 +98,32 @@
         v_cmp_lt_f32 vcc_lo, v9, v16
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v10, v16
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v11, v16
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v12, v16
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v13, v16
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v14, v16
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v15, v16
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v17, vcc_lo, v17, 0, vcc_lo
         // a negative value takes the two's complement of its magnitude; the grid has one zero
         v_sub_u32 v16, 0, v17
         v_cmp_gt_f32 vcc_lo, 0, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v17, v17, v16, vcc_lo
         v_and_b32 v17, 15, v17
         // a block whose scale is zero holds nothing, so it stores nothing
         v_cmp_lt_f32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v17, 0, v17, vcc_lo
         // **A byte is two elements, so an even lane writes it.** The odd neighbour's code comes
         // across by the same swap the peak's first step uses, and the odd lanes stand aside.

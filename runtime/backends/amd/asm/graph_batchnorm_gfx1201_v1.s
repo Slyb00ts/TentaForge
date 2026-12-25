@@ -51,16 +51,20 @@
         v_fma_f32 v15, -v13, v11, v8
         // s = residual(s-) <= 0 ? s- : s; then s = residual(s+) > 0 ? s+ : s
         v_cmp_ge_f32 vcc_lo, 0, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, v11, v12, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32 v11, v11, v13, vcc_lo
         // the scale undone where it was applied
         v_mul_f32 v12, 0x37800000, v11
         s_mov_b32 vcc_lo, s26
+        s_wait_alu 0xfffe
         v_cndmask_b32 v11, v11, v12, vcc_lo
         // a zero or +inf argument answers itself
         v_mov_b32 v12, 0x260
         v_cmp_class_f32 vcc_lo, v8, v12
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v11, v8, vcc_lo
         // q = d / t
         v_div_scale_f32 v11, null, v8, v8, v6
@@ -73,6 +77,7 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v6, v11, v8, v6
         // y = (q * scale) + b

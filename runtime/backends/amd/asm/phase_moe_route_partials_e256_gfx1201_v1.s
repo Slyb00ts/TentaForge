@@ -7,79 +7,112 @@
         .text
         // the launched form's denormal mode (its compute_pgm_rsrc1)
         s_denorm_mode 0xf
-        // s[4:5] partials out, s[6:7] hidden rows, s[8:9] router, s10 n, s11 rows
-        s_load_dwordx4 s[4:7], s[0:1], 0x0
-        s_load_dwordx4 s[8:11], s[0:1], 0x10
+        // s[76:77] partials out, s[78:79] hidden rows, s[4:5] router, s6 n, s7 rows
+        s_load_dwordx4 s[76:79], s[0:1], 0x0
+        s_load_dwordx4 s[4:7], s[0:1], 0x10
         s_wait_kmcnt 0x0
-        // s16 = the first row, s24 = the pass, s17 = the last row
-        s_mul_hi_u32 s16, s92, 0x3f03f04
-        s_lshr_b32 s16, s16, 0
-        s_mul_i32 s24, s16, 65
-        s_sub_u32 s24, s92, s24
-        s_lshl_b32 s16, s16, 3
-        s_sub_u32 s17, s11, 1
-        // s25 = the rows of this workgroup within the count: a row past them is neither read nor summed
-        s_sub_u32 s25, s11, s16
-        s_min_u32 s25, s25, 8
+        // s74 = the first row, s82 = the pass, s80 = the last row
+        s_mul_hi_u32 s74, s92, 0x3f03f04
+        s_lshr_b32 s74, s74, 0
+        s_mul_i32 s82, s74, 65
+        s_sub_u32 s82, s92, s82
+        s_lshl_b32 s74, s74, 3
+        s_sub_u32 s80, s7, 1
+        // s75 = the rows of this workgroup within the count: a row past them is neither read nor summed
+        s_sub_u32 s75, s7, s74
+        s_min_u32 s75, s75, 8
         // v1 = the partial l, v3 = the scored row i (the shared gate's row past the experts)
         v_and_b32 v1, 15, v0
         v_lshrrev_b32 v2, 4, v0
-        s_mul_i32 s26, s24, 4
-        v_add_nc_u32 v3, s26, v2
+        s_mul_i32 s3, s82, 4
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v3, s3, v2
         v_cmp_gt_u32 vcc_lo, 257, v3
-        s_and_saveexec_b32 s30, vcc_lo
+        s_and_saveexec_b32 s83, vcc_lo
         s_cbranch_execz .Ldone
         // each row's values at its own offset (clamped to the last row)
-        s_add_u32 s22, s16, 0
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_add_u32 s2, s74, 0
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v176, 2, v1
-        v_add_nc_u32 v176, s22, v176
-        s_add_u32 s22, s16, 1
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v176, s2, v176
+        s_add_u32 s2, s74, 1
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v177, 2, v1
-        v_add_nc_u32 v177, s22, v177
-        s_add_u32 s22, s16, 2
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v177, s2, v177
+        s_add_u32 s2, s74, 2
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v178, 2, v1
-        v_add_nc_u32 v178, s22, v178
-        s_add_u32 s22, s16, 3
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v178, s2, v178
+        s_add_u32 s2, s74, 3
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v179, 2, v1
-        v_add_nc_u32 v179, s22, v179
-        s_add_u32 s22, s16, 4
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v179, s2, v179
+        s_add_u32 s2, s74, 4
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v180, 2, v1
-        v_add_nc_u32 v180, s22, v180
-        s_add_u32 s22, s16, 5
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v180, s2, v180
+        s_add_u32 s2, s74, 5
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v181, 2, v1
-        v_add_nc_u32 v181, s22, v181
-        s_add_u32 s22, s16, 6
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v181, s2, v181
+        s_add_u32 s2, s74, 6
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v182, 2, v1
-        v_add_nc_u32 v182, s22, v182
-        s_add_u32 s22, s16, 7
-        s_min_u32 s22, s22, s17
-        s_mul_i32 s22, s22, s10
-        s_lshl_b32 s22, s22, 2
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v182, s2, v182
+        s_add_u32 s2, s74, 7
+        s_wait_alu 0xfffe
+        s_min_u32 s2, s2, s80
+        s_wait_alu 0xfffe
+        s_mul_i32 s2, s2, s6
+        s_wait_alu 0xfffe
+        s_lshl_b32 s2, s2, 2
         v_lshlrev_b32 v183, 2, v1
-        v_add_nc_u32 v183, s22, v183
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v183, s2, v183
         // lane (i, l) sums t_j = Wr[i][j] * h[j] for j = l, l + 16, ..., a sum a row
-        v_mul_lo_u32 v4, v3, s10
+        v_mul_lo_u32 v4, v3, s6
         v_add_nc_u32 v4, v4, v1
         v_lshlrev_b32 v4, 2, v4
         v_mov_b32 v168, 0
@@ -90,166 +123,166 @@
         v_mov_b32 v173, 0
         v_mov_b32 v174, 0
         v_mov_b32 v175, 0
-        s_mov_b32 s20, 0
+        s_mov_b32 s81, 0
 .Lterms:
-        global_load_dword v24, v4, s[8:9] offset:0
-        global_load_dword v25, v4, s[8:9] offset:64
-        global_load_dword v26, v4, s[8:9] offset:128
-        global_load_dword v27, v4, s[8:9] offset:192
-        global_load_dword v28, v4, s[8:9] offset:256
-        global_load_dword v29, v4, s[8:9] offset:320
-        global_load_dword v30, v4, s[8:9] offset:384
-        global_load_dword v31, v4, s[8:9] offset:448
-        global_load_dword v32, v4, s[8:9] offset:512
-        global_load_dword v33, v4, s[8:9] offset:576
-        global_load_dword v34, v4, s[8:9] offset:640
-        global_load_dword v35, v4, s[8:9] offset:704
-        global_load_dword v36, v4, s[8:9] offset:768
-        global_load_dword v37, v4, s[8:9] offset:832
-        global_load_dword v38, v4, s[8:9] offset:896
-        global_load_dword v39, v4, s[8:9] offset:960
-        global_load_dword v40, v176, s[6:7] offset:0
-        global_load_dword v41, v176, s[6:7] offset:64
-        global_load_dword v42, v176, s[6:7] offset:128
-        global_load_dword v43, v176, s[6:7] offset:192
-        global_load_dword v44, v176, s[6:7] offset:256
-        global_load_dword v45, v176, s[6:7] offset:320
-        global_load_dword v46, v176, s[6:7] offset:384
-        global_load_dword v47, v176, s[6:7] offset:448
-        global_load_dword v48, v176, s[6:7] offset:512
-        global_load_dword v49, v176, s[6:7] offset:576
-        global_load_dword v50, v176, s[6:7] offset:640
-        global_load_dword v51, v176, s[6:7] offset:704
-        global_load_dword v52, v176, s[6:7] offset:768
-        global_load_dword v53, v176, s[6:7] offset:832
-        global_load_dword v54, v176, s[6:7] offset:896
-        global_load_dword v55, v176, s[6:7] offset:960
-        s_cmp_le_u32 s25, 1
+        global_load_dword v24, v4, s[4:5] offset:0
+        global_load_dword v25, v4, s[4:5] offset:64
+        global_load_dword v26, v4, s[4:5] offset:128
+        global_load_dword v27, v4, s[4:5] offset:192
+        global_load_dword v28, v4, s[4:5] offset:256
+        global_load_dword v29, v4, s[4:5] offset:320
+        global_load_dword v30, v4, s[4:5] offset:384
+        global_load_dword v31, v4, s[4:5] offset:448
+        global_load_dword v32, v4, s[4:5] offset:512
+        global_load_dword v33, v4, s[4:5] offset:576
+        global_load_dword v34, v4, s[4:5] offset:640
+        global_load_dword v35, v4, s[4:5] offset:704
+        global_load_dword v36, v4, s[4:5] offset:768
+        global_load_dword v37, v4, s[4:5] offset:832
+        global_load_dword v38, v4, s[4:5] offset:896
+        global_load_dword v39, v4, s[4:5] offset:960
+        global_load_dword v40, v176, s[78:79] offset:0
+        global_load_dword v41, v176, s[78:79] offset:64
+        global_load_dword v42, v176, s[78:79] offset:128
+        global_load_dword v43, v176, s[78:79] offset:192
+        global_load_dword v44, v176, s[78:79] offset:256
+        global_load_dword v45, v176, s[78:79] offset:320
+        global_load_dword v46, v176, s[78:79] offset:384
+        global_load_dword v47, v176, s[78:79] offset:448
+        global_load_dword v48, v176, s[78:79] offset:512
+        global_load_dword v49, v176, s[78:79] offset:576
+        global_load_dword v50, v176, s[78:79] offset:640
+        global_load_dword v51, v176, s[78:79] offset:704
+        global_load_dword v52, v176, s[78:79] offset:768
+        global_load_dword v53, v176, s[78:79] offset:832
+        global_load_dword v54, v176, s[78:79] offset:896
+        global_load_dword v55, v176, s[78:79] offset:960
+        s_cmp_le_u32 s75, 1
         s_cbranch_scc1 .Lread
-        global_load_dword v56, v177, s[6:7] offset:0
-        global_load_dword v57, v177, s[6:7] offset:64
-        global_load_dword v58, v177, s[6:7] offset:128
-        global_load_dword v59, v177, s[6:7] offset:192
-        global_load_dword v60, v177, s[6:7] offset:256
-        global_load_dword v61, v177, s[6:7] offset:320
-        global_load_dword v62, v177, s[6:7] offset:384
-        global_load_dword v63, v177, s[6:7] offset:448
-        global_load_dword v64, v177, s[6:7] offset:512
-        global_load_dword v65, v177, s[6:7] offset:576
-        global_load_dword v66, v177, s[6:7] offset:640
-        global_load_dword v67, v177, s[6:7] offset:704
-        global_load_dword v68, v177, s[6:7] offset:768
-        global_load_dword v69, v177, s[6:7] offset:832
-        global_load_dword v70, v177, s[6:7] offset:896
-        global_load_dword v71, v177, s[6:7] offset:960
-        s_cmp_le_u32 s25, 2
+        global_load_dword v56, v177, s[78:79] offset:0
+        global_load_dword v57, v177, s[78:79] offset:64
+        global_load_dword v58, v177, s[78:79] offset:128
+        global_load_dword v59, v177, s[78:79] offset:192
+        global_load_dword v60, v177, s[78:79] offset:256
+        global_load_dword v61, v177, s[78:79] offset:320
+        global_load_dword v62, v177, s[78:79] offset:384
+        global_load_dword v63, v177, s[78:79] offset:448
+        global_load_dword v64, v177, s[78:79] offset:512
+        global_load_dword v65, v177, s[78:79] offset:576
+        global_load_dword v66, v177, s[78:79] offset:640
+        global_load_dword v67, v177, s[78:79] offset:704
+        global_load_dword v68, v177, s[78:79] offset:768
+        global_load_dword v69, v177, s[78:79] offset:832
+        global_load_dword v70, v177, s[78:79] offset:896
+        global_load_dword v71, v177, s[78:79] offset:960
+        s_cmp_le_u32 s75, 2
         s_cbranch_scc1 .Lread
-        global_load_dword v72, v178, s[6:7] offset:0
-        global_load_dword v73, v178, s[6:7] offset:64
-        global_load_dword v74, v178, s[6:7] offset:128
-        global_load_dword v75, v178, s[6:7] offset:192
-        global_load_dword v76, v178, s[6:7] offset:256
-        global_load_dword v77, v178, s[6:7] offset:320
-        global_load_dword v78, v178, s[6:7] offset:384
-        global_load_dword v79, v178, s[6:7] offset:448
-        global_load_dword v80, v178, s[6:7] offset:512
-        global_load_dword v81, v178, s[6:7] offset:576
-        global_load_dword v82, v178, s[6:7] offset:640
-        global_load_dword v83, v178, s[6:7] offset:704
-        global_load_dword v84, v178, s[6:7] offset:768
-        global_load_dword v85, v178, s[6:7] offset:832
-        global_load_dword v86, v178, s[6:7] offset:896
-        global_load_dword v87, v178, s[6:7] offset:960
-        s_cmp_le_u32 s25, 3
+        global_load_dword v72, v178, s[78:79] offset:0
+        global_load_dword v73, v178, s[78:79] offset:64
+        global_load_dword v74, v178, s[78:79] offset:128
+        global_load_dword v75, v178, s[78:79] offset:192
+        global_load_dword v76, v178, s[78:79] offset:256
+        global_load_dword v77, v178, s[78:79] offset:320
+        global_load_dword v78, v178, s[78:79] offset:384
+        global_load_dword v79, v178, s[78:79] offset:448
+        global_load_dword v80, v178, s[78:79] offset:512
+        global_load_dword v81, v178, s[78:79] offset:576
+        global_load_dword v82, v178, s[78:79] offset:640
+        global_load_dword v83, v178, s[78:79] offset:704
+        global_load_dword v84, v178, s[78:79] offset:768
+        global_load_dword v85, v178, s[78:79] offset:832
+        global_load_dword v86, v178, s[78:79] offset:896
+        global_load_dword v87, v178, s[78:79] offset:960
+        s_cmp_le_u32 s75, 3
         s_cbranch_scc1 .Lread
-        global_load_dword v88, v179, s[6:7] offset:0
-        global_load_dword v89, v179, s[6:7] offset:64
-        global_load_dword v90, v179, s[6:7] offset:128
-        global_load_dword v91, v179, s[6:7] offset:192
-        global_load_dword v92, v179, s[6:7] offset:256
-        global_load_dword v93, v179, s[6:7] offset:320
-        global_load_dword v94, v179, s[6:7] offset:384
-        global_load_dword v95, v179, s[6:7] offset:448
-        global_load_dword v96, v179, s[6:7] offset:512
-        global_load_dword v97, v179, s[6:7] offset:576
-        global_load_dword v98, v179, s[6:7] offset:640
-        global_load_dword v99, v179, s[6:7] offset:704
-        global_load_dword v100, v179, s[6:7] offset:768
-        global_load_dword v101, v179, s[6:7] offset:832
-        global_load_dword v102, v179, s[6:7] offset:896
-        global_load_dword v103, v179, s[6:7] offset:960
-        s_cmp_le_u32 s25, 4
+        global_load_dword v88, v179, s[78:79] offset:0
+        global_load_dword v89, v179, s[78:79] offset:64
+        global_load_dword v90, v179, s[78:79] offset:128
+        global_load_dword v91, v179, s[78:79] offset:192
+        global_load_dword v92, v179, s[78:79] offset:256
+        global_load_dword v93, v179, s[78:79] offset:320
+        global_load_dword v94, v179, s[78:79] offset:384
+        global_load_dword v95, v179, s[78:79] offset:448
+        global_load_dword v96, v179, s[78:79] offset:512
+        global_load_dword v97, v179, s[78:79] offset:576
+        global_load_dword v98, v179, s[78:79] offset:640
+        global_load_dword v99, v179, s[78:79] offset:704
+        global_load_dword v100, v179, s[78:79] offset:768
+        global_load_dword v101, v179, s[78:79] offset:832
+        global_load_dword v102, v179, s[78:79] offset:896
+        global_load_dword v103, v179, s[78:79] offset:960
+        s_cmp_le_u32 s75, 4
         s_cbranch_scc1 .Lread
-        global_load_dword v104, v180, s[6:7] offset:0
-        global_load_dword v105, v180, s[6:7] offset:64
-        global_load_dword v106, v180, s[6:7] offset:128
-        global_load_dword v107, v180, s[6:7] offset:192
-        global_load_dword v108, v180, s[6:7] offset:256
-        global_load_dword v109, v180, s[6:7] offset:320
-        global_load_dword v110, v180, s[6:7] offset:384
-        global_load_dword v111, v180, s[6:7] offset:448
-        global_load_dword v112, v180, s[6:7] offset:512
-        global_load_dword v113, v180, s[6:7] offset:576
-        global_load_dword v114, v180, s[6:7] offset:640
-        global_load_dword v115, v180, s[6:7] offset:704
-        global_load_dword v116, v180, s[6:7] offset:768
-        global_load_dword v117, v180, s[6:7] offset:832
-        global_load_dword v118, v180, s[6:7] offset:896
-        global_load_dword v119, v180, s[6:7] offset:960
-        s_cmp_le_u32 s25, 5
+        global_load_dword v104, v180, s[78:79] offset:0
+        global_load_dword v105, v180, s[78:79] offset:64
+        global_load_dword v106, v180, s[78:79] offset:128
+        global_load_dword v107, v180, s[78:79] offset:192
+        global_load_dword v108, v180, s[78:79] offset:256
+        global_load_dword v109, v180, s[78:79] offset:320
+        global_load_dword v110, v180, s[78:79] offset:384
+        global_load_dword v111, v180, s[78:79] offset:448
+        global_load_dword v112, v180, s[78:79] offset:512
+        global_load_dword v113, v180, s[78:79] offset:576
+        global_load_dword v114, v180, s[78:79] offset:640
+        global_load_dword v115, v180, s[78:79] offset:704
+        global_load_dword v116, v180, s[78:79] offset:768
+        global_load_dword v117, v180, s[78:79] offset:832
+        global_load_dword v118, v180, s[78:79] offset:896
+        global_load_dword v119, v180, s[78:79] offset:960
+        s_cmp_le_u32 s75, 5
         s_cbranch_scc1 .Lread
-        global_load_dword v120, v181, s[6:7] offset:0
-        global_load_dword v121, v181, s[6:7] offset:64
-        global_load_dword v122, v181, s[6:7] offset:128
-        global_load_dword v123, v181, s[6:7] offset:192
-        global_load_dword v124, v181, s[6:7] offset:256
-        global_load_dword v125, v181, s[6:7] offset:320
-        global_load_dword v126, v181, s[6:7] offset:384
-        global_load_dword v127, v181, s[6:7] offset:448
-        global_load_dword v128, v181, s[6:7] offset:512
-        global_load_dword v129, v181, s[6:7] offset:576
-        global_load_dword v130, v181, s[6:7] offset:640
-        global_load_dword v131, v181, s[6:7] offset:704
-        global_load_dword v132, v181, s[6:7] offset:768
-        global_load_dword v133, v181, s[6:7] offset:832
-        global_load_dword v134, v181, s[6:7] offset:896
-        global_load_dword v135, v181, s[6:7] offset:960
-        s_cmp_le_u32 s25, 6
+        global_load_dword v120, v181, s[78:79] offset:0
+        global_load_dword v121, v181, s[78:79] offset:64
+        global_load_dword v122, v181, s[78:79] offset:128
+        global_load_dword v123, v181, s[78:79] offset:192
+        global_load_dword v124, v181, s[78:79] offset:256
+        global_load_dword v125, v181, s[78:79] offset:320
+        global_load_dword v126, v181, s[78:79] offset:384
+        global_load_dword v127, v181, s[78:79] offset:448
+        global_load_dword v128, v181, s[78:79] offset:512
+        global_load_dword v129, v181, s[78:79] offset:576
+        global_load_dword v130, v181, s[78:79] offset:640
+        global_load_dword v131, v181, s[78:79] offset:704
+        global_load_dword v132, v181, s[78:79] offset:768
+        global_load_dword v133, v181, s[78:79] offset:832
+        global_load_dword v134, v181, s[78:79] offset:896
+        global_load_dword v135, v181, s[78:79] offset:960
+        s_cmp_le_u32 s75, 6
         s_cbranch_scc1 .Lread
-        global_load_dword v136, v182, s[6:7] offset:0
-        global_load_dword v137, v182, s[6:7] offset:64
-        global_load_dword v138, v182, s[6:7] offset:128
-        global_load_dword v139, v182, s[6:7] offset:192
-        global_load_dword v140, v182, s[6:7] offset:256
-        global_load_dword v141, v182, s[6:7] offset:320
-        global_load_dword v142, v182, s[6:7] offset:384
-        global_load_dword v143, v182, s[6:7] offset:448
-        global_load_dword v144, v182, s[6:7] offset:512
-        global_load_dword v145, v182, s[6:7] offset:576
-        global_load_dword v146, v182, s[6:7] offset:640
-        global_load_dword v147, v182, s[6:7] offset:704
-        global_load_dword v148, v182, s[6:7] offset:768
-        global_load_dword v149, v182, s[6:7] offset:832
-        global_load_dword v150, v182, s[6:7] offset:896
-        global_load_dword v151, v182, s[6:7] offset:960
-        s_cmp_le_u32 s25, 7
+        global_load_dword v136, v182, s[78:79] offset:0
+        global_load_dword v137, v182, s[78:79] offset:64
+        global_load_dword v138, v182, s[78:79] offset:128
+        global_load_dword v139, v182, s[78:79] offset:192
+        global_load_dword v140, v182, s[78:79] offset:256
+        global_load_dword v141, v182, s[78:79] offset:320
+        global_load_dword v142, v182, s[78:79] offset:384
+        global_load_dword v143, v182, s[78:79] offset:448
+        global_load_dword v144, v182, s[78:79] offset:512
+        global_load_dword v145, v182, s[78:79] offset:576
+        global_load_dword v146, v182, s[78:79] offset:640
+        global_load_dword v147, v182, s[78:79] offset:704
+        global_load_dword v148, v182, s[78:79] offset:768
+        global_load_dword v149, v182, s[78:79] offset:832
+        global_load_dword v150, v182, s[78:79] offset:896
+        global_load_dword v151, v182, s[78:79] offset:960
+        s_cmp_le_u32 s75, 7
         s_cbranch_scc1 .Lread
-        global_load_dword v152, v183, s[6:7] offset:0
-        global_load_dword v153, v183, s[6:7] offset:64
-        global_load_dword v154, v183, s[6:7] offset:128
-        global_load_dword v155, v183, s[6:7] offset:192
-        global_load_dword v156, v183, s[6:7] offset:256
-        global_load_dword v157, v183, s[6:7] offset:320
-        global_load_dword v158, v183, s[6:7] offset:384
-        global_load_dword v159, v183, s[6:7] offset:448
-        global_load_dword v160, v183, s[6:7] offset:512
-        global_load_dword v161, v183, s[6:7] offset:576
-        global_load_dword v162, v183, s[6:7] offset:640
-        global_load_dword v163, v183, s[6:7] offset:704
-        global_load_dword v164, v183, s[6:7] offset:768
-        global_load_dword v165, v183, s[6:7] offset:832
-        global_load_dword v166, v183, s[6:7] offset:896
-        global_load_dword v167, v183, s[6:7] offset:960
+        global_load_dword v152, v183, s[78:79] offset:0
+        global_load_dword v153, v183, s[78:79] offset:64
+        global_load_dword v154, v183, s[78:79] offset:128
+        global_load_dword v155, v183, s[78:79] offset:192
+        global_load_dword v156, v183, s[78:79] offset:256
+        global_load_dword v157, v183, s[78:79] offset:320
+        global_load_dword v158, v183, s[78:79] offset:384
+        global_load_dword v159, v183, s[78:79] offset:448
+        global_load_dword v160, v183, s[78:79] offset:512
+        global_load_dword v161, v183, s[78:79] offset:576
+        global_load_dword v162, v183, s[78:79] offset:640
+        global_load_dword v163, v183, s[78:79] offset:704
+        global_load_dword v164, v183, s[78:79] offset:768
+        global_load_dword v165, v183, s[78:79] offset:832
+        global_load_dword v166, v183, s[78:79] offset:896
+        global_load_dword v167, v183, s[78:79] offset:960
 .Lread:
         s_wait_loadcnt 0x0
         // each term rounded on its own, then added: never fused
@@ -285,7 +318,7 @@
         v_add_f32 v168, v168, v54
         v_mul_f32 v55, v39, v55
         v_add_f32 v168, v168, v55
-        s_cmp_le_u32 s25, 1
+        s_cmp_le_u32 s75, 1
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v56, v24, v56
         v_add_f32 v169, v169, v56
@@ -319,7 +352,7 @@
         v_add_f32 v169, v169, v70
         v_mul_f32 v71, v39, v71
         v_add_f32 v169, v169, v71
-        s_cmp_le_u32 s25, 2
+        s_cmp_le_u32 s75, 2
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v72, v24, v72
         v_add_f32 v170, v170, v72
@@ -353,7 +386,7 @@
         v_add_f32 v170, v170, v86
         v_mul_f32 v87, v39, v87
         v_add_f32 v170, v170, v87
-        s_cmp_le_u32 s25, 3
+        s_cmp_le_u32 s75, 3
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v88, v24, v88
         v_add_f32 v171, v171, v88
@@ -387,7 +420,7 @@
         v_add_f32 v171, v171, v102
         v_mul_f32 v103, v39, v103
         v_add_f32 v171, v171, v103
-        s_cmp_le_u32 s25, 4
+        s_cmp_le_u32 s75, 4
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v104, v24, v104
         v_add_f32 v172, v172, v104
@@ -421,7 +454,7 @@
         v_add_f32 v172, v172, v118
         v_mul_f32 v119, v39, v119
         v_add_f32 v172, v172, v119
-        s_cmp_le_u32 s25, 5
+        s_cmp_le_u32 s75, 5
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v120, v24, v120
         v_add_f32 v173, v173, v120
@@ -455,7 +488,7 @@
         v_add_f32 v173, v173, v134
         v_mul_f32 v135, v39, v135
         v_add_f32 v173, v173, v135
-        s_cmp_le_u32 s25, 6
+        s_cmp_le_u32 s75, 6
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v136, v24, v136
         v_add_f32 v174, v174, v136
@@ -489,7 +522,7 @@
         v_add_f32 v174, v174, v150
         v_mul_f32 v151, v39, v151
         v_add_f32 v174, v174, v151
-        s_cmp_le_u32 s25, 7
+        s_cmp_le_u32 s75, 7
         s_cbranch_scc1 .Lsummed
         v_mul_f32 v152, v24, v152
         v_add_f32 v175, v175, v152
@@ -533,60 +566,77 @@
         v_add_nc_u32 v181, 0x400, v181
         v_add_nc_u32 v182, 0x400, v182
         v_add_nc_u32 v183, 0x400, v183
-        s_add_u32 s20, s20, 256
-        s_cmp_lt_u32 s20, s10
+        s_add_u32 s81, s81, 256
+        s_cmp_lt_u32 s81, s6
         s_cbranch_scc1 .Lterms
         v_lshlrev_b32 v7, 4, v3
         v_add_nc_u32 v7, v7, v1
         v_lshlrev_b32 v7, 2, v7
         // each row's partials at its place, a row past the count storing none
-        s_add_u32 s22, s16, 0
-        s_cmp_lt_u32 s22, s11
+        s_add_u32 s2, s74, 0
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v168, s[4:5]
-        s_add_u32 s22, s16, 1
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v168, s[76:77]
+        s_add_u32 s2, s74, 1
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v169, s[4:5]
-        s_add_u32 s22, s16, 2
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v169, s[76:77]
+        s_add_u32 s2, s74, 2
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v170, s[4:5]
-        s_add_u32 s22, s16, 3
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v170, s[76:77]
+        s_add_u32 s2, s74, 3
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v171, s[4:5]
-        s_add_u32 s22, s16, 4
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v171, s[76:77]
+        s_add_u32 s2, s74, 4
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v172, s[4:5]
-        s_add_u32 s22, s16, 5
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v172, s[76:77]
+        s_add_u32 s2, s74, 5
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v173, s[4:5]
-        s_add_u32 s22, s16, 6
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v173, s[76:77]
+        s_add_u32 s2, s74, 6
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v174, s[4:5]
-        s_add_u32 s22, s16, 7
-        s_cmp_lt_u32 s22, s11
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v174, s[76:77]
+        s_add_u32 s2, s74, 7
+        s_wait_alu 0xfffe
+        s_cmp_lt_u32 s2, s7
         s_cbranch_scc0 .Ldone
-        s_mul_i32 s22, s22, 16448
-        v_add_nc_u32 v8, s22, v7
-        global_store_dword v8, v175, s[4:5]
+        s_mul_i32 s2, s2, 16448
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v8, s2, v7
+        global_store_dword v8, v175, s[76:77]
 .Ldone:
+        s_wait_alu 0xfffd
         s_setpc_b64 s[102:103]

@@ -85,6 +85,7 @@
 .Lscore:
         // the thread's key, clamped to the last, and its row offset
         v_min_u32 v3, s31, v2
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v3, v3, s29
         global_load_dwordx4 v[8:11], v3, s[6:7] offset:0
         global_load_dwordx4 v[12:15], v3, s[6:7] offset:16
@@ -162,6 +163,7 @@
         v_fma_mix_f32 v104, v39, s95, v104 op_sel:[1,0,0] op_sel_hi:[1,0,0]
         v_mul_f32 v104, v104, v5
         v_cmp_gt_u32 vcc_lo, s24, v2
+        s_wait_alu 0xfffd
         v_cndmask_b32 v104, 0xff800000, v104, vcc_lo
         v_max_num_f32 v4, v4, v104
         v_lshlrev_b32 v106, 2, v2

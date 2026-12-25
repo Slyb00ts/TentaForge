@@ -349,7 +349,9 @@
         v_add_u32 v148, 8192, v148
         v_add_u32 v145, 8192, v145
         v_add_u32 v149, 8192, v149
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // a copy narrowed from BF16 at 2^k gives its 2^-k back, exactly as the BF16 form does; zero none

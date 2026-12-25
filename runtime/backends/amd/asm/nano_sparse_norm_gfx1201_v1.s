@@ -832,6 +832,7 @@
         v_fma_f32 v16, -v15, v13, v12
         v_cndmask_b32 v13, v13, v14, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v16
+        s_wait_alu 0xfffd
         v_cndmask_b32 v13, v13, v15, vcc_lo
         v_mov_b32 v12, 1.0
         v_div_scale_f32 v14, null, v13, v13, v12
@@ -844,6 +845,7 @@
         v_fma_f32 v18, v14, v17, v16
         v_fmac_f32 v17, v18, v15
         v_fmac_f32 v16, v14, v17
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v14, v16, v15, v17
         v_div_fixup_f32 v3, v14, v13, v12
         v_mul_f32 v32, v32, v3

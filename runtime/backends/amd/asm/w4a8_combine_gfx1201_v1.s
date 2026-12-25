@@ -39,84 +39,98 @@
         s_cmp_ge_u32 1, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s26, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v5, v3, s[6:7]
         s_cmp_ge_u32 2, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s27, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v6, v3, s[6:7]
         s_cmp_ge_u32 3, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s28, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v7, v3, s[6:7]
         s_cmp_ge_u32 4, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s29, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v8, v3, s[6:7]
         s_cmp_ge_u32 5, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s30, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v9, v3, s[6:7]
         s_cmp_ge_u32 6, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s31, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v10, v3, s[6:7]
         s_cmp_ge_u32 7, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s32, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v11, v3, s[6:7]
         s_cmp_ge_u32 8, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s33, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v12, v3, s[6:7]
         s_cmp_ge_u32 9, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s34, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v13, v3, s[6:7]
         s_cmp_ge_u32 10, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s35, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v14, v3, s[6:7]
         s_cmp_ge_u32 11, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s36, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v15, v3, s[6:7]
         s_cmp_ge_u32 12, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s37, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v16, v3, s[6:7]
         s_cmp_ge_u32 13, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s38, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v17, v3, s[6:7]
         s_cmp_ge_u32 14, s24
         s_cbranch_scc1 .Lc_loaded
         s_mul_i32 s22, s39, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v18, v3, s[6:7]
@@ -187,6 +201,7 @@
         s_cmp_eq_u64 s[12:13], 0
         s_cbranch_scc1 .Lc_alone
         s_mul_i32 s22, s18, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v20, v3, s[12:13]
@@ -197,6 +212,7 @@
         v_cmp_u_f32 vcc_lo, v2, v2
         v_cndmask_b32_e64 v2, v2, 0x7fc00000, vcc_lo
         s_mul_i32 s22, s18, s14
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s22, v1
         v_lshlrev_b32 v3, 2, v3
         global_store_dword v3, v2, s[4:5]

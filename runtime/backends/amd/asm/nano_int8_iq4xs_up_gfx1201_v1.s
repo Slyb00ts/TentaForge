@@ -1437,7 +1437,9 @@
         v_dual_fmac_f32 v78, v94, v5 :: v_dual_fmac_f32 v79, v95, v5
         s_sub_u32 s42, 4608, s43
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 4608
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s42, v3
         v_add_nc_u32 v4, s42, v4
         global_load_dwordx4 v[160:163], v4, s[32:33] offset:0
@@ -1632,7 +1634,9 @@
         s_sub_u32 s40, s40, 1
         s_sub_u32 s42, 136, s44
         s_cmp_eq_u32 s40, 1
+        s_wait_alu 0xfffe
         s_cselect_b32 s42, s42, 136
+        s_wait_alu 0xfffe
         v_add_nc_u32 v1, s42, v1
         v_add_nc_u32 v2, s42, v2
         s_cmp_eq_u32 s40, 0
@@ -1819,34 +1823,49 @@
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v16
         v_cndmask_b32 v16, v144, v128, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v17, v145, v129, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v18
+        s_wait_alu 0xfffd
         v_cndmask_b32 v18, v146, v130, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v147, v131, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v20
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v148, v132, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v21
+        s_wait_alu 0xfffd
         v_cndmask_b32 v21, v149, v133, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32 v22, v150, v134, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32 v23, v151, v135, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v48
+        s_wait_alu 0xfffd
         v_cndmask_b32 v48, v152, v136, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v49
+        s_wait_alu 0xfffd
         v_cndmask_b32 v49, v153, v137, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v50
+        s_wait_alu 0xfffd
         v_cndmask_b32 v50, v154, v138, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v51
+        s_wait_alu 0xfffd
         v_cndmask_b32 v51, v155, v139, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v52
+        s_wait_alu 0xfffd
         v_cndmask_b32 v52, v156, v140, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v53
+        s_wait_alu 0xfffd
         v_cndmask_b32 v53, v157, v141, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v54
+        s_wait_alu 0xfffd
         v_cndmask_b32 v54, v158, v142, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v55
+        s_wait_alu 0xfffd
         v_cndmask_b32 v55, v159, v143, vcc_lo
         v_dual_mul_f32 v16, 0x41800000, v16 :: v_dual_mul_f32 v17, 0x41800000, v17
         v_dual_mul_f32 v18, 0x41800000, v18 :: v_dual_mul_f32 v19, 0x41800000, v19
@@ -1926,6 +1945,7 @@
         v_lshl_add_u32 v89, v10, 3, v9
         v_add_nc_u32 v89, 0, v89
         v_cmp_gt_u32 vcc_lo, s49, v89
+        s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
@@ -1937,6 +1957,7 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v90, v104, v95, v88
         v_div_scale_f32 v104, null, v88, v88, v95
@@ -1949,6 +1970,7 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v91, v104, v88, v95
         v_cmp_class_f32 s21, v88, 0x203
@@ -1956,6 +1978,7 @@
         s_or_b32 vcc_lo, s21, s22
         v_cndmask_b32_e64 v90, v90, 0, s22
         v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
+        s_wait_alu 0xfffe
         v_cndmask_b32 v91, v91, v94, vcc_lo
         s_mov_b32 exec_lo, 0x00ff00ff
         global_store_dword v6, v90, s[8:9]
@@ -2173,36 +2196,52 @@
         v_dual_mul_f32 v156, v156, v172 :: v_dual_mul_f32 v157, v157, v173
         v_dual_mul_f32 v158, v158, v174 :: v_dual_mul_f32 v159, v159, v175
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v24
+        s_wait_alu 0xfffd
         v_cndmask_b32 v24, v144, v128, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v25
+        s_wait_alu 0xfffd
         v_cndmask_b32 v25, v145, v129, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v26
+        s_wait_alu 0xfffd
         v_cndmask_b32 v26, v146, v130, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v27, v147, v131, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v28
+        s_wait_alu 0xfffd
         v_cndmask_b32 v28, v148, v132, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v29
+        s_wait_alu 0xfffd
         v_cndmask_b32 v29, v149, v133, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v150, v134, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v31
+        s_wait_alu 0xfffd
         v_cndmask_b32 v31, v151, v135, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v56
+        s_wait_alu 0xfffd
         v_cndmask_b32 v56, v152, v136, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v57
+        s_wait_alu 0xfffd
         v_cndmask_b32 v57, v153, v137, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v58
+        s_wait_alu 0xfffd
         v_cndmask_b32 v58, v154, v138, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v59
+        s_wait_alu 0xfffd
         v_cndmask_b32 v59, v155, v139, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v60
+        s_wait_alu 0xfffd
         v_cndmask_b32 v60, v156, v140, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v61
+        s_wait_alu 0xfffd
         v_cndmask_b32 v61, v157, v141, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v62
+        s_wait_alu 0xfffd
         v_cndmask_b32 v62, v158, v142, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v63, v159, v143, vcc_lo
         v_dual_mul_f32 v24, 0x41800000, v24 :: v_dual_mul_f32 v25, 0x41800000, v25
         v_dual_mul_f32 v26, 0x41800000, v26 :: v_dual_mul_f32 v27, 0x41800000, v27
@@ -2282,6 +2321,7 @@
         v_lshl_add_u32 v89, v10, 3, v9
         v_add_nc_u32 v89, 16, v89
         v_cmp_gt_u32 vcc_lo, s49, v89
+        s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
@@ -2293,6 +2333,7 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v90, v104, v95, v88
         v_div_scale_f32 v104, null, v88, v88, v95
@@ -2305,13 +2346,16 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v91, v104, v88, v95
         v_cmp_class_f32 s21, v88, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v88
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v90, v90, 0, s22
         v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
+        s_wait_alu 0xfffe
         v_cndmask_b32 v91, v91, v94, vcc_lo
         s_mov_b32 exec_lo, 0x00ff00ff
         global_store_dword v6, v90, s[8:9]
@@ -2529,36 +2573,52 @@
         v_dual_mul_f32 v156, v156, v172 :: v_dual_mul_f32 v157, v157, v173
         v_dual_mul_f32 v158, v158, v174 :: v_dual_mul_f32 v159, v159, v175
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v144, v128, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32 v33, v145, v129, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v34
+        s_wait_alu 0xfffd
         v_cndmask_b32 v34, v146, v130, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32 v35, v147, v131, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v36
+        s_wait_alu 0xfffd
         v_cndmask_b32 v36, v148, v132, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v37
+        s_wait_alu 0xfffd
         v_cndmask_b32 v37, v149, v133, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32 v38, v150, v134, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32 v39, v151, v135, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v64
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v152, v136, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v65
+        s_wait_alu 0xfffd
         v_cndmask_b32 v65, v153, v137, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v154, v138, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v67
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, v155, v139, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v68
+        s_wait_alu 0xfffd
         v_cndmask_b32 v68, v156, v140, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v69
+        s_wait_alu 0xfffd
         v_cndmask_b32 v69, v157, v141, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32 v70, v158, v142, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v71
+        s_wait_alu 0xfffd
         v_cndmask_b32 v71, v159, v143, vcc_lo
         v_dual_mul_f32 v32, 0x41800000, v32 :: v_dual_mul_f32 v33, 0x41800000, v33
         v_dual_mul_f32 v34, 0x41800000, v34 :: v_dual_mul_f32 v35, 0x41800000, v35
@@ -2638,6 +2698,7 @@
         v_lshl_add_u32 v89, v10, 3, v9
         v_add_nc_u32 v89, 32, v89
         v_cmp_gt_u32 vcc_lo, s49, v89
+        s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
@@ -2649,6 +2710,7 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v90, v104, v95, v88
         v_div_scale_f32 v104, null, v88, v88, v95
@@ -2661,13 +2723,16 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v91, v104, v88, v95
         v_cmp_class_f32 s21, v88, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v88
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v90, v90, 0, s22
         v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
+        s_wait_alu 0xfffe
         v_cndmask_b32 v91, v91, v94, vcc_lo
         s_mov_b32 exec_lo, 0x00ff00ff
         global_store_dword v6, v90, s[8:9]
@@ -2885,36 +2950,52 @@
         v_dual_mul_f32 v156, v156, v172 :: v_dual_mul_f32 v157, v157, v173
         v_dual_mul_f32 v158, v158, v174 :: v_dual_mul_f32 v159, v159, v175
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v40
+        s_wait_alu 0xfffd
         v_cndmask_b32 v40, v144, v128, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v41
+        s_wait_alu 0xfffd
         v_cndmask_b32 v41, v145, v129, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v42
+        s_wait_alu 0xfffd
         v_cndmask_b32 v42, v146, v130, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32 v43, v147, v131, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v44
+        s_wait_alu 0xfffd
         v_cndmask_b32 v44, v148, v132, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v45
+        s_wait_alu 0xfffd
         v_cndmask_b32 v45, v149, v133, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v46
+        s_wait_alu 0xfffd
         v_cndmask_b32 v46, v150, v134, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v47
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, v151, v135, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v72
+        s_wait_alu 0xfffd
         v_cndmask_b32 v72, v152, v136, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v73
+        s_wait_alu 0xfffd
         v_cndmask_b32 v73, v153, v137, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v74
+        s_wait_alu 0xfffd
         v_cndmask_b32 v74, v154, v138, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v75
+        s_wait_alu 0xfffd
         v_cndmask_b32 v75, v155, v139, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v76
+        s_wait_alu 0xfffd
         v_cndmask_b32 v76, v156, v140, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v77
+        s_wait_alu 0xfffd
         v_cndmask_b32 v77, v157, v141, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v78
+        s_wait_alu 0xfffd
         v_cndmask_b32 v78, v158, v142, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v79
+        s_wait_alu 0xfffd
         v_cndmask_b32 v79, v159, v143, vcc_lo
         v_dual_mul_f32 v40, 0x41800000, v40 :: v_dual_mul_f32 v41, 0x41800000, v41
         v_dual_mul_f32 v42, 0x41800000, v42 :: v_dual_mul_f32 v43, 0x41800000, v43
@@ -2994,6 +3075,7 @@
         v_lshl_add_u32 v89, v10, 3, v9
         v_add_nc_u32 v89, 48, v89
         v_cmp_gt_u32 vcc_lo, s49, v89
+        s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
@@ -3005,6 +3087,7 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v90, v104, v95, v88
         v_div_scale_f32 v104, null, v88, v88, v95
@@ -3017,13 +3100,16 @@
         v_fma_f32 v108, v104, v107, v106
         v_fmac_f32 v107, v108, v105
         v_fmac_f32 v106, v104, v107
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v104, v106, v105, v107
         v_div_fixup_f32 v91, v104, v88, v95
         v_cmp_class_f32 s21, v88, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v88
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v90, v90, 0, s22
         v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
+        s_wait_alu 0xfffe
         v_cndmask_b32 v91, v91, v94, vcc_lo
         s_mov_b32 exec_lo, 0x00ff00ff
         global_store_dword v6, v90, s[8:9]

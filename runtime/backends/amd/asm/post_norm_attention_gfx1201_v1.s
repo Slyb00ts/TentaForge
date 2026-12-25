@@ -87,10 +87,14 @@
         s_mov_b32 s29, 0
 .Ltile:
         // s30 = the keys left; s[32:33] = the tile's first key, s[34:35] its first value
+        s_wait_alu 0xfffe
         s_sub_u32 s30, s25, s29
         s_add_u32 s22, s24, s29
+        s_wait_alu 0xfffe
         s_mul_i32 s22, s22, s28
+        s_wait_alu 0xfffe
         s_add_u32 s22, s22, s36
+        s_wait_alu 0xfffe
         s_add_u32 s32, s8, s22
         s_addc_u32 s33, s9, 0
         s_add_u32 s34, s10, s22
@@ -1546,96 +1550,127 @@
         s_cbranch_scc1 .Lwhole
         s_cmp_lt_u32 1, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v161, 0xff800000, v161, s37
         s_cmp_lt_u32 2, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v162, 0xff800000, v162, s37
         s_cmp_lt_u32 3, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v163, 0xff800000, v163, s37
         s_cmp_lt_u32 4, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v164, 0xff800000, v164, s37
         s_cmp_lt_u32 5, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v165, 0xff800000, v165, s37
         s_cmp_lt_u32 6, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v166, 0xff800000, v166, s37
         s_cmp_lt_u32 7, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v167, 0xff800000, v167, s37
         s_cmp_lt_u32 8, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v168, 0xff800000, v168, s37
         s_cmp_lt_u32 9, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v169, 0xff800000, v169, s37
         s_cmp_lt_u32 10, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v170, 0xff800000, v170, s37
         s_cmp_lt_u32 11, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v171, 0xff800000, v171, s37
         s_cmp_lt_u32 12, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v172, 0xff800000, v172, s37
         s_cmp_lt_u32 13, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v173, 0xff800000, v173, s37
         s_cmp_lt_u32 14, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v174, 0xff800000, v174, s37
         s_cmp_lt_u32 15, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v175, 0xff800000, v175, s37
         s_cmp_lt_u32 16, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v176, 0xff800000, v176, s37
         s_cmp_lt_u32 17, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v177, 0xff800000, v177, s37
         s_cmp_lt_u32 18, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v178, 0xff800000, v178, s37
         s_cmp_lt_u32 19, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v179, 0xff800000, v179, s37
         s_cmp_lt_u32 20, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v180, 0xff800000, v180, s37
         s_cmp_lt_u32 21, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v181, 0xff800000, v181, s37
         s_cmp_lt_u32 22, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v182, 0xff800000, v182, s37
         s_cmp_lt_u32 23, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v183, 0xff800000, v183, s37
         s_cmp_lt_u32 24, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v184, 0xff800000, v184, s37
         s_cmp_lt_u32 25, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v185, 0xff800000, v185, s37
         s_cmp_lt_u32 26, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v186, 0xff800000, v186, s37
         s_cmp_lt_u32 27, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v187, 0xff800000, v187, s37
         s_cmp_lt_u32 28, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v188, 0xff800000, v188, s37
         s_cmp_lt_u32 29, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v189, 0xff800000, v189, s37
         s_cmp_lt_u32 30, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v190, 0xff800000, v190, s37
         s_cmp_lt_u32 31, s30
         s_cselect_b32 s37, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v191, 0xff800000, v191, s37
 .Lwhole:
         // v194 = the tile's maximum, a fixed tree; v195 = the running maximum m'
@@ -3326,6 +3361,7 @@
 .Lvalued:
         s_wait_kmcnt 0x0
         s_add_u32 s29, s29, 32
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s29, s25
         s_cbranch_scc1 .Ltile
         // o / l as o rcp(l); a lane whose query is in the sequence stores its row
@@ -3366,6 +3402,7 @@
         s_and_saveexec_b32 s39, vcc_lo
         s_cbranch_execz .Ldone
         s_lshl_b32 s22, s17, 2
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v3, v1, s22
         v_add_nc_u32 v3, s36, v3
         global_store_b128 v3, v[96:99], s[4:5] offset:0

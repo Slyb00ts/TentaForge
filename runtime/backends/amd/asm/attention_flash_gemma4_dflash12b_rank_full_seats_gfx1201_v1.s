@@ -63,6 +63,7 @@
         v_sub_u32 v6, v4, v6
         v_cmp_ge_u32 vcc_lo, v6, 4
         v_mov_b32 v4, 4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, 0, v4, vcc_lo
         v_sub_u32 v6, v6, v4
         v_mov_b32 v4, 1
@@ -317,11 +318,13 @@
         // one entry places it; the lane's own part is added to it and nothing is
         // advanced from tile to tile.
         s_lshr_b32 s42, s26, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s42, s42, 2
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s43, s43, 14
+        s_wait_alu 0xfffe
         v_add_u32 v130, s43, v142
         v_add_u32 v131, s43, v143
         v_mov_b32 v104, 0
@@ -362,29 +365,30 @@
         // the chunk's bound without a branch: a key past the chunk's last is pushed out of range
         v_add_u32 v136, s26, v133
         v_add_u32 v137, 0, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v104, v135, v104, vcc_lo
+        v_cmp_gt_u32_e64 s2, s46, v137
         v_add_u32 v137, 1, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v105, v135, v105, vcc_lo
+        v_cmp_gt_u32_e64 s3, s46, v137
         v_add_u32 v137, 2, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v106, v135, v106, vcc_lo
+        v_cmp_gt_u32_e64 s34, s46, v137
         v_add_u32 v137, 3, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v107, v135, v107, vcc_lo
+        v_cmp_gt_u32_e64 s35, s46, v137
         v_add_u32 v137, 4, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v108, v135, v108, vcc_lo
+        v_cmp_gt_u32_e64 s36, s46, v137
         v_add_u32 v137, 5, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v109, v135, v109, vcc_lo
+        v_cmp_gt_u32_e64 s37, s46, v137
         v_add_u32 v137, 6, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v110, v135, v110, vcc_lo
+        v_cmp_gt_u32_e64 s38, s46, v137
         v_add_u32 v137, 7, v136
-        v_cmp_gt_u32_e32 vcc_lo, s46, v137
-        v_cndmask_b32_e32 v111, v135, v111, vcc_lo
+        v_cmp_gt_u32_e64 s39, s46, v137
+        s_wait_alu 0xf1ff
+        v_cndmask_b32_e64 v104, v135, v104, s2
+        v_cndmask_b32_e64 v105, v135, v105, s3
+        v_cndmask_b32_e64 v106, v135, v106, s34
+        v_cndmask_b32_e64 v107, v135, v107, s35
+        v_cndmask_b32_e64 v108, v135, v108, s36
+        v_cndmask_b32_e64 v109, v135, v109, s37
+        v_cndmask_b32_e64 v110, v135, v110, s38
+        v_cndmask_b32_e64 v111, v135, v111, s39
         // row maximum: eight registers of this lane, then the other half of the wave
         v_max3_f32 v136, v104, v105, v106
         v_max3_f32 v136, v136, v107, v108
@@ -532,6 +536,7 @@
         v_wmma_f32_16x16x16_f16 v[96:103], v[124:127], v[104:107], v[96:103]
         s_add_u32 s26, s26, 16
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s25
         s_cbranch_scc1 .Lkeytile
 .Lwalked:
@@ -573,8 +578,10 @@
         global_store_dwordx4 v144, v[100:103], s[48:49] offset:16 scope:SCOPE_DEV
         v_add_u32 v144, 1024, v144
         s_mul_i32 s53, s51, 256
+        s_wait_alu 0xfffe
         s_add_u32 s53, s53, 1048576
         v_lshlrev_b32 v145, 3, v1
+        s_wait_alu 0xfffe
         v_add_u32 v145, s53, v145
         global_store_dwordx2 v145, v[128:129], s[48:49] scope:SCOPE_DEV
         // published before announced: a release at device scope
@@ -588,17 +595,21 @@
         s_and_saveexec_b32 s55, vcc_lo
         global_atomic_add_u32 v147, v144, v146, s[48:49] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
         s_wait_loadcnt 0x0
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s55
         // an acquire at device scope: what the other splits published, not a cached copy
         global_inv scope:SCOPE_DEV
         v_readfirstlane_b32 s53, v147
         s_add_u32 s53, s53, 1
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s53, 8
         s_cbranch_scc1 .Lsplitend
         // the last split: the largest maximum, then every split scaled to it, in order
         s_mul_i32 s52, s50, 2048
+        s_wait_alu 0xfffe
         s_add_u32 s52, s52, 1048576
         v_lshlrev_b32 v145, 3, v1
+        s_wait_alu 0xfffe
         v_add_u32 v145, s52, v145
         v_mov_b32 v149, 0xff800000
         global_load_dwordx2 v[150:151], v145, s[48:49] offset:0 scope:SCOPE_DEV
@@ -692,6 +703,7 @@
         v_mov_b32 v103, 0
         s_mul_i32 s52, s50, 65536
         v_lshlrev_b32 v144, 5, v1
+        s_wait_alu 0xfffe
         v_add_u32 v144, s52, v144
         global_load_dwordx2 v[150:151], v145, s[48:49] offset:0 scope:SCOPE_DEV
         global_load_dwordx4 v[152:155], v144, s[48:49] scope:SCOPE_DEV
@@ -1459,6 +1471,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v1
         s_and_saveexec_b32 s55, vcc_lo
         global_store_dword v144, v146, s[48:49] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s55
         v_mov_b32 v128, v149
         s_branch .Lsplitfolded

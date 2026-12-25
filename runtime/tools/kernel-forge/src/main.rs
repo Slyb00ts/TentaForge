@@ -6,6 +6,7 @@
 
 mod access;
 mod asm;
+mod guard;
 mod kernels;
 
 use std::io;
@@ -38,12 +39,19 @@ it with the program the emitter module carries, because a reproducing source and
 look exactly alike from the source side, and the backend runs the emitter.
 ";
 
-/// The one kernel written as a transformation of another, so it needs the directory the sources
-/// live in rather than only its own name.
-fn derived(kernel: &str, directory: &Path) -> Option<io::Result<(String, &'static str)>> {
+/// **A listed kernel's text as it is committed, and its file**: what its generator writes, with a guard in front of every
+/// scalar read that needs one ([`guard::guarded`]).
+fn written(kernel: &str) -> Option<io::Result<(String, &'static str)>> {
+    derived(kernel)
+        .or_else(|| source(kernel).map(Ok))
+        .map(|own| own.map(|(text, file)| (guard::guarded(&text), file)))
+}
+
+/// The kernels written as a transformation of another.
+fn derived(kernel: &str) -> Option<io::Result<(String, &'static str)>> {
     match kernel {
         "attention-decode-fused" => Some(
-            kernels::attention_decode_fused::write(directory)
+            kernels::attention_decode_fused::write()
                 .map(|text| (text, "attention_decode_fused_gfx1201_v1.s")),
         ),
         // The same transformation over the dense engine's FP8 cache (ADR-0050 amendment of
@@ -2582,7 +2590,6 @@ const VERBATIM: &[(&str, &str, &str)] = &[
         "q4_gemm_wmma",
         "PROGRAM_HEX",
     ),
-    ("q4_gemv_rows_gfx1201_v1.s", "q4_gemv_rows", "PROGRAM_HEX"),
     ("q6_gemm_wmma_gfx1201_v1.s", "q6_gemm_wmma", "PROGRAM_HEX"),
     ("q6_gemv_gfx1201_v4.s", "q6_gemv", "PROGRAM_HEX"),
     (
@@ -3299,7 +3306,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_q8_gemm_f16_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s17, s16,",
+        instruction: "s_mul_i32 s21, s20,",
         shift: false,
         host: "backends/amd/src/kernels/schedule/stream_layer.rs",
         constant: "FOLD_GROUP_ROWS",
@@ -3313,7 +3320,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s17, s16,",
+        instruction: "s_mul_i32 s21, s20,",
         shift: false,
         host: "backends/amd/src/kernels/schedule/stream_layer.rs",
         constant: "FOLD_GROUP_ROWS",
@@ -3328,7 +3335,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s17, s16,",
+        instruction: "s_mul_i32 s6, s5,",
         shift: false,
         host: "backends/amd/src/kernels/schedule/routed.rs",
         constant: "Q4_ONE_ROW_PRODUCT_ROWS",
@@ -3342,7 +3349,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s18, s10,",
+        instruction: "s_mul_i32 s7, s82,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "GEMM_Q4_BLOCK_BYTES",
@@ -3357,7 +3364,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_q4_gemm_f16_experts_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s17, s16,",
+        instruction: "s_mul_i32 s37, s36,",
         shift: false,
         host: "backends/amd/src/kernels/schedule/routed.rs",
         constant: "Q4_ONE_ROW_PRODUCT_ROWS",
@@ -3371,7 +3378,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_q4_gemm_f16_experts_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s18, s10,",
+        instruction: "s_mul_i32 s38, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "GEMM_Q4_BLOCK_BYTES",
@@ -3580,7 +3587,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_q8_gemm_f16_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s17, s16,",
+        instruction: "s_mul_i32 s21, s20,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "RESIDENT_ROW_GROUP",
@@ -4031,7 +4038,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s17, s16,",
+        instruction: "s_mul_i32 s21, s20,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "RESIDENT_ROW_GROUP",
@@ -4045,7 +4052,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
-        instruction: "s_mul_i32 s18, s10,",
+        instruction: "s_mul_i32 s22, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "GEMM_BF16_BLOCK_BYTES",
@@ -4093,7 +4100,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "phase_prefetch_lines_gfx1201_v1.s",
-        instruction: "s_mul_i32 s10, s9,",
+        instruction: "s_mul_i32 s3, s77,",
         shift: false,
         host: "backends/amd/src/kernels/schedule/tensor.rs",
         constant: "PREFETCHED_SECTORS_A_WORKGROUP",
@@ -7100,10 +7107,7 @@ fn run() -> io::Result<()> {
             let mut stale = Vec::new();
             let mut generated: Vec<&'static str> = Vec::new();
             for (kernel, module) in EVERY {
-                let (text, name) = match derived(kernel, Path::new(directory)) {
-                    Some(result) => result?,
-                    None => source(kernel).expect("every listed kernel is known"),
-                };
+                let (text, name) = written(kernel).expect("every listed kernel is known")?;
                 generated.push(name);
                 let path = Path::new(directory).join(name);
                 let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -7152,7 +7156,9 @@ fn run() -> io::Result<()> {
             for (name, module, constant) in VERBATIM {
                 let module_path = Path::new(emitter_directory).join(format!("{module}.rs"));
                 let carried = carried_program(&std::fs::read_to_string(&module_path)?, constant)?;
-                if !same_program(&carried, &assemble(&Path::new(directory).join(name))?)? {
+                let path = Path::new(directory).join(name);
+                let text = std::fs::read_to_string(&path)?;
+                if guard::guarded(&text) != text || !same_program(&carried, &assemble(&path)?)? {
                     stale.push(*module);
                 }
             }
@@ -7252,11 +7258,8 @@ fn run() -> io::Result<()> {
             }
         }
         [flag, kernel, asm_directory, emitter_directory, module] if flag == "--emit" => {
-            let (text, name) = match derived(kernel, Path::new(asm_directory)) {
-                Some(result) => result?,
-                None => source(kernel)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
-            };
+            let (text, name) = written(kernel)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))??;
             let assembly = Path::new(asm_directory).join(name);
             std::fs::write(&assembly, text)?;
             let bytes = assemble(&assembly)?;
@@ -7288,13 +7291,18 @@ fn run() -> io::Result<()> {
             // written by hand, so editing one left `--check` reporting a stale emitter and no tool
             // to make it not stale. The hex was then copied across by hand, which is the step this
             // exists to remove.
+            // It is guarded here as a generated one is where it is written.
             let source = Path::new(name);
+            let text = guard::guarded(&std::fs::read_to_string(source)?);
+            std::fs::write(source, &text)?;
             let bytes = assemble(source)?;
             let target = Path::new(emitter_directory).join(format!("{module}.rs"));
             let existing = std::fs::read_to_string(&target)?;
-            let opening = "const PROGRAM_HEX: &str = \"";
+            let own = |own: &&(&str, &str, &str)| source.ends_with(own.0) && own.1 == module;
+            let constant = VERBATIM.iter().find(own).map_or("PROGRAM_HEX", |own| own.2);
+            let opening = format!("const {constant}: &str = \"");
             let first = existing
-                .find(opening)
+                .find(&opening)
                 .ok_or_else(|| io::Error::other("the emitter module carries no program"))?
                 + opening.len();
             let last = existing[first..]
@@ -7307,7 +7315,6 @@ fn run() -> io::Result<()> {
             rewritten.push_str(&hex);
             rewritten.push_str(&existing[last..]);
             std::fs::write(&target, rewritten)?;
-            let text = std::fs::read_to_string(source)?;
             println!(
                 "kernel_forge adopted={} bytes={} module={module} granule={}",
                 source.display(),
@@ -7317,8 +7324,8 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         [kernel, output] => {
-            let (text, _) =
-                source(kernel).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+            let (text, _) = written(kernel)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))??;
             std::fs::write(output, text)
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
@@ -7538,10 +7545,7 @@ mod tests {
         let directory = workspace.join("backends/amd/asm");
         let mut generated: Vec<&'static str> = Vec::new();
         for (kernel, _) in EVERY {
-            let name = match derived(kernel, &directory) {
-                Some(result) => result?.1,
-                None => source(kernel).expect("every listed kernel is known").1,
-            };
+            let (_, name) = written(kernel).expect("every listed kernel is known")?;
             generated.push(name);
         }
         let unbound = unbound_geometry(&directory, &generated)?;
@@ -7595,10 +7599,7 @@ mod tests {
         let directory = workspace_root().join("backends/amd/asm");
         let mut changed = Vec::new();
         for (kernel, _) in EVERY {
-            let (text, name) = match derived(kernel, &directory) {
-                Some(result) => result?,
-                None => source(kernel).expect("every listed kernel is known"),
-            };
+            let (text, name) = written(kernel).expect("every listed kernel is known")?;
             if std::fs::read_to_string(directory.join(name))? != text {
                 changed.push(name);
             }
@@ -7617,10 +7618,7 @@ mod tests {
         let directory = workspace.join("backends/amd/asm");
         let mut generated: Vec<&'static str> = Vec::new();
         for (kernel, _) in EVERY {
-            let name = match derived(kernel, &directory) {
-                Some(result) => result?.1,
-                None => source(kernel).expect("every listed kernel is known").1,
-            };
+            let (_, name) = written(kernel).expect("every listed kernel is known")?;
             generated.push(name);
         }
         let object = std::fs::read_to_string(workspace.join("backends/amd/src/emitter/object.rs"))?;

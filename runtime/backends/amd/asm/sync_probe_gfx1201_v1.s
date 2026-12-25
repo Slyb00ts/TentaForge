@@ -50,6 +50,7 @@
         s_wait_kmcnt 0x0
 .Lnext:
         s_add_u32 s20, s20, 1
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s20, s8
         s_cbranch_scc1 .Lround
         s_branch .Lend

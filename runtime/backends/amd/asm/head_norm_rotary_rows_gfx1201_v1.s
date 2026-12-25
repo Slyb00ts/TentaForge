@@ -34,6 +34,7 @@
         v_mov_b32 v6, s18
         v_add_f32 v2, v2, v6
         v_readlane_b32 s18, v2, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s18
         v_mul_f32 v12, s13, v12
         v_add_f32 v12, s12, v12
@@ -147,6 +148,7 @@
         v_mul_f32 v42, v36, v28
         v_mul_f32 v43, v16, v32
         v_add_f32 v42, v42, v43
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v42, v40, vcc_lo
         v_mul_f32 v40, v17, v33
         v_mul_f32 v41, v37, v29

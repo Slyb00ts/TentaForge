@@ -58,6 +58,7 @@
         v_fma_f32 \temporary4, \temporary0, \temporary3, \temporary2
         v_fmac_f32 \temporary3, \temporary4, \temporary1
         v_fmac_f32 \temporary2, \temporary0, \temporary3
+        s_wait_alu 0xfffd
         v_div_fmas_f32 \temporary0, \temporary2, \temporary1, \temporary3
         v_div_fixup_f32 \output, \temporary0, \denominator, \numerator
         .endm
@@ -70,22 +71,30 @@
         v_and_b32 v71, 0x7fffffff, \val
         v_mov_b32 v72, 0
         v_cmp_lt_f32 vcc_lo, v63, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v64, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v65, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v66, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v67, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v68, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v69, v71
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v72, vcc_lo, v72, 0, vcc_lo
         // a negative value takes the two's complement of its magnitude; the grid has one zero
         v_sub_u32 v73, 0, v72
         v_cmp_gt_f32 vcc_lo, 0, \val
+        s_wait_alu 0xfffd
         v_cndmask_b32 v72, v72, v73, vcc_lo
         v_and_b32 v72, 15, v72
         v_lshl_or_b32 \dst, v72, \shift, \dst
@@ -241,6 +250,7 @@
         TF_INT4 v53, 12, v70
         // a block whose scale is zero holds nothing, so it stores nothing
         v_cmp_lt_f32 vcc_lo, 0, v62
+        s_wait_alu 0xfffd
         v_cndmask_b32 v70, 0, v70, vcc_lo
         global_store_short v58, v70, s[8:9]
         v_and_b32 v71, 7, v1
@@ -311,6 +321,7 @@
         v_mov_b32 v21, 0x3f800000
         div_f32 v23, v21, v22, v24, v25, v26, v27, v28
         v_cmp_neq_f32_e32 vcc_lo, 0, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v23, 0, v23, vcc_lo
         // **Evens then odds, because that is the order a dword of nibbles widens into.** A dword
         // of eight nibbles gives elements 0,2,4,6 in one register and 1,3,5,7 in the other, so the
@@ -461,10 +472,13 @@
         s_lshl_b32 s43, s39, LOGWAVES+1
         // where this wave's run of positions starts, which is its own count of them
         s_lshl_b32 s22, s20, 1
+        s_wait_alu 0xfffe
         s_add_u32 s22, s43, s22
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s14
         s_cbranch_scc1 .Lmerge
 .Lwide:
+        s_wait_alu 0xfffe
         s_add_u32 s38, s22, s50
         s_cmp_gt_u32 s38, s14
         s_cbranch_scc1 .Lgroup
@@ -477,6 +491,7 @@
         s_add_u32 s53, s53, s54
         s_mul_i32 s56, s53, ROWBYTES
         s_lshl_b32 s57, s53, LOGROWELEMENTS
+        s_wait_alu 0xfffe
         v_add_u32 v27, s56, v24
         v_add_u32 v26, s56, v25
         v_add_u32 v29, s57, v33
@@ -493,6 +508,7 @@
         s_add_u32 s53, s53, s54
         s_mul_i32 s56, s53, ROWBYTES
         s_lshl_b32 s57, s53, LOGROWELEMENTS
+        s_wait_alu 0xfffe
         v_add_u32 v27, s56, v24
         v_add_u32 v26, s56, v25
         v_add_u32 v29, s57, v33
@@ -657,6 +673,7 @@
         s_add_u32 s53, s53, s54
         s_mul_i32 s56, s53, ROWBYTES
         s_lshl_b32 s57, s53, LOGROWELEMENTS
+        s_wait_alu 0xfffe
         v_add_u32 v27, s56, v24
         v_add_u32 v26, s56, v25
         v_add_u32 v29, s57, v33
@@ -742,6 +759,7 @@
         v_fmac_f32 v55, v23, v11
         s_mov_b32 exec_lo, s24
         s_add_u32 s22, s22, s48
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s14
         s_cbranch_scc1 .Lgroup
 .Lmerge:
@@ -922,9 +940,11 @@
         s_mov_b32 s56, exec_lo
         s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_dwordx2 v63, v[56:57], s[44:45] scope:SCOPE_DEV
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s56
         // and the row it accumulated, four elements a lane
         s_lshl_b32 s55, s54, 9
+        s_wait_alu 0xfffe
         v_mov_b32 v67, s55
         v_add_u32 v67, v68, v67
         global_store_dwordx4 v67, v[8:11], s[12:13] scope:SCOPE_DEV
@@ -941,9 +961,11 @@
         global_atomic_add_u32 v66, v64, v65, s[46:47] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s56
         v_readfirstlane_b32 s57, v66
         s_add_u32 s57, s57, 1
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s57, s58
         s_cbranch_scc1 .Ldone
         // the last slice folds every slice of this head
@@ -987,7 +1009,9 @@
         v_fmac_f32 v11, v19, v41
         v_add_u32 v63, 16, v63
         v_add_u32 v67, 512, v67
+        s_wait_alu 0xfffe
         s_add_u32 s60, s60, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s60, s58
         s_cbranch_scc1 .Lslicefold
         // the counter goes back to zero for the next step: every other slice of this head has
@@ -1000,6 +1024,7 @@
         s_wait_storecnt 0x0
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s56
 .Lwhole:
         v_rcp_f32 v60, v60
@@ -1035,18 +1060,22 @@
         v_mov_b32 v20, s26
         v_mov_b32 v21, s27
         v_cmp_le_u32_e32 vcc_lo, 1, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v20, v20, v21, vcc_lo
         v_mov_b32 v21, s28
         v_cmp_le_u32_e32 vcc_lo, 2, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v20, v20, v21, vcc_lo
         v_mov_b32 v21, s29
         v_cmp_le_u32_e32 vcc_lo, 3, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v20, v20, v21, vcc_lo
         v_mov_b32 v21, 0x42fe0000
         div_f32 v24, v20, v21, v30, v31, v32, v33, v34
         v_mov_b32 v21, 0x3f800000
         div_f32 v25, v21, v24, v30, v31, v32, v33, v34
         v_cmp_neq_f32_e32 vcc_lo, 0, v24
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v25, 0, v25, vcc_lo
         v_mul_f32 v26, v8, v25
         v_mul_f32 v27, v9, v25

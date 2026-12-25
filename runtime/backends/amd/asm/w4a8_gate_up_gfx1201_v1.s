@@ -53,11 +53,14 @@
         v_lshl_add_u32 v2, v35, 2, v2
         // the up row is I rows further: I/16 groups
         s_lshr_b32 s43, s17, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s43, s43, s23
+        s_wait_alu 0xfffe
         v_add_nc_u32 v3, s43, v2
         v_add_nc_u32 v5, s43, v4
         // this wave's piece sums go to [row][piece][group row] of the group segment
         s_mul_i32 s23, s31, 64
+        s_wait_alu 0xfffe
         v_add_nc_u32 v76, s23, v1
         v_lshlrev_b32 v76, 2, v76
         s_mov_b32 s32, 0
@@ -154,6 +157,7 @@
         s_mov_b32 s36, s29
         s_mov_b32 s2, s29
         s_mul_i32 s23, s29, 272
+        s_wait_alu 0xfffe
         s_add_u32 s34, s24, s23
         s_addc_u32 s35, s25, 0
         s_lshl_b32 s37, s29, 5
@@ -234,6 +238,7 @@
 .Lgu_loaded0_0:
         // this block's weights: the blocks issued after it may still be in flight
         s_sub_u32 s23, s2, s36
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s23, 3
         s_cbranch_scc1 .Lgu_wait0_2
         s_cmp_eq_u32 s23, 2
@@ -359,6 +364,7 @@
         v_perm_b32 v33, v36, v35, v37
         s_wait_kmcnt 0x0
         v_dot4_i32_iu8 v40, v18, s60, 0 neg_lo:[1,1,0]
+        s_wait_alu 0xf1ff
         v_dot4_i32_iu8 v40, v19, s61, v40 neg_lo:[1,1,0]
         v_dot4_i32_iu8 v40, v20, s62, v40 neg_lo:[1,1,0]
         v_dot4_i32_iu8 v40, v21, s63, v40 neg_lo:[1,1,0]
@@ -893,6 +899,7 @@
 .Lgu_loaded1_0:
         // this block's weights: the blocks issued after it may still be in flight
         s_sub_u32 s23, s2, s36
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s23, 3
         s_cbranch_scc1 .Lgu_wait1_2
         s_cmp_eq_u32 s23, 2
@@ -1552,6 +1559,7 @@
 .Lgu_loaded2_0:
         // this block's weights: the blocks issued after it may still be in flight
         s_sub_u32 s23, s2, s36
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s23, 3
         s_cbranch_scc1 .Lgu_wait2_2
         s_cmp_eq_u32 s23, 2
@@ -2213,9 +2221,11 @@
         // wave k finishes rows k and k + 8 of the pass
         v_lshlrev_b32 v77, 2, v1
         s_add_u32 s104, s31, 0
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s104, s33
         s_cbranch_scc1 .Lgu_half0_done
         s_mul_i32 s23, s104, 2048
+        s_wait_alu 0xfffe
         v_add_nc_u32 v78, s23, v77
         ds_load_b32 v6, v78 offset:0
         ds_load_b32 v7, v78 offset:256
@@ -2250,6 +2260,7 @@
         v_add_f32 v31, v24, v25
         // the pair this row is
         s_add_u32 s23, s26, s32
+        s_wait_alu 0xfffe
         s_add_u32 s23, s23, s104
         // a = f32(silu(g) * u), a NaN canonical (the coefficients where the products' scale
         // offsets were)
@@ -2261,6 +2272,7 @@
         v_mul_f32 v33, 0xbfb8aa3b, v30
         v_floor_f32 v34, v33
         v_sub_f32 v35, v33, v34
+        s_wait_alu 0xfffe
         v_fma_f32 v36, s104, v35, s103
         v_fma_f32 v36, v36, v35, s102
         v_fma_f32 v36, v36, v35, s101
@@ -2269,8 +2281,10 @@
         v_cvt_i32_f32 v34, v34
         v_ldexp_f32 v37, v36, v34
         v_cmp_le_f32 vcc_lo, 0x43000000, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0x7f800000, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0xc2000000, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0, vcc_lo
         v_add_f32 v38, 1.0, v37
         v_div_scale_f32 v39, null, v38, v38, v30
@@ -2283,12 +2297,15 @@
         v_fma_f32 v43, v39, v42, v41
         v_fmac_f32 v42, v43, v40
         v_fmac_f32 v41, v39, v42
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v39, v41, v40, v42
         v_div_fixup_f32 v32, v39, v38, v30
         v_cmp_u_f32 vcc_lo, v32, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v32, v32, 0x7fc00000, vcc_lo
         v_mul_f32 v32, v32, v31
         v_cmp_u_f32 vcc_lo, v32, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v32, v32, 0x7fc00000, vcc_lo
         // Q8B32 of the block: the largest magnitude pattern of the wave's 32 values
         v_and_b32 v33, 0x7fffffff, v32
@@ -2302,11 +2319,15 @@
         v_readlane_b32 s61, v33, 31
         s_max_u32 s60, s60, s61
         // where the codes and the scale go
+        s_wait_alu 0xfffe
         s_mul_i32 s62, s23, s17
         s_lshl_b32 s43, s22, 5
+        s_wait_alu 0xfffe
         s_add_u32 s62, s62, s43
         s_mul_i32 s63, s23, s18
+        s_wait_alu 0xfffe
         s_add_u32 s63, s63, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s63, s63, 2
         v_add_nc_u32 v34, s62, v1
         s_cmp_ge_u32 s60, 0x7f800000
@@ -2325,6 +2346,7 @@
         v_fma_f32 v42, v38, v41, v40
         v_fmac_f32 v41, v42, v39
         v_fmac_f32 v40, v38, v41
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v38, v40, v39, v41
         v_div_fixup_f32 v37, v38, v36, v35
         v_div_scale_f32 v38, null, v35, v35, v36
@@ -2337,11 +2359,13 @@
         v_fma_f32 v42, v38, v41, v40
         v_fmac_f32 v41, v42, v39
         v_fmac_f32 v40, v38, v41
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v38, v40, v39, v41
         v_div_fixup_f32 v43, v38, v35, v36
         v_mul_f32 v44, v32, v43
         v_rndne_f32 v44, v44
         s_mov_b32 s64, 0xc2fe0000
+        s_wait_alu 0xfffe
         v_med3_num_f32 v44, v44, s64, 0x42fe0000
         v_cvt_i32_f32 v44, v44
         s_branch .Lgu_store0
@@ -2356,14 +2380,18 @@
         global_store_byte v34, v44, s[12:13]
         v_cmp_eq_u32 vcc_lo, 0, v1
         s_and_saveexec_b32 s65, vcc_lo
+        s_wait_alu 0xfffe
         v_mov_b32 v45, s63
         global_store_dword v45, v37, s[14:15]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s65
 .Lgu_half0_done:
         s_add_u32 s104, s31, 8
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s104, s33
         s_cbranch_scc1 .Lgu_half1_done
         s_mul_i32 s23, s104, 2048
+        s_wait_alu 0xfffe
         v_add_nc_u32 v78, s23, v77
         ds_load_b32 v6, v78 offset:0
         ds_load_b32 v7, v78 offset:256
@@ -2398,6 +2426,7 @@
         v_add_f32 v31, v24, v25
         // the pair this row is
         s_add_u32 s23, s26, s32
+        s_wait_alu 0xfffe
         s_add_u32 s23, s23, s104
         // a = f32(silu(g) * u), a NaN canonical (the coefficients where the products' scale
         // offsets were)
@@ -2409,6 +2438,7 @@
         v_mul_f32 v33, 0xbfb8aa3b, v30
         v_floor_f32 v34, v33
         v_sub_f32 v35, v33, v34
+        s_wait_alu 0xfffe
         v_fma_f32 v36, s104, v35, s103
         v_fma_f32 v36, v36, v35, s102
         v_fma_f32 v36, v36, v35, s101
@@ -2417,8 +2447,10 @@
         v_cvt_i32_f32 v34, v34
         v_ldexp_f32 v37, v36, v34
         v_cmp_le_f32 vcc_lo, 0x43000000, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0x7f800000, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0xc2000000, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v37, v37, 0, vcc_lo
         v_add_f32 v38, 1.0, v37
         v_div_scale_f32 v39, null, v38, v38, v30
@@ -2431,12 +2463,15 @@
         v_fma_f32 v43, v39, v42, v41
         v_fmac_f32 v42, v43, v40
         v_fmac_f32 v41, v39, v42
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v39, v41, v40, v42
         v_div_fixup_f32 v32, v39, v38, v30
         v_cmp_u_f32 vcc_lo, v32, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v32, v32, 0x7fc00000, vcc_lo
         v_mul_f32 v32, v32, v31
         v_cmp_u_f32 vcc_lo, v32, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v32, v32, 0x7fc00000, vcc_lo
         // Q8B32 of the block: the largest magnitude pattern of the wave's 32 values
         v_and_b32 v33, 0x7fffffff, v32
@@ -2452,9 +2487,12 @@
         // where the codes and the scale go
         s_mul_i32 s62, s23, s17
         s_lshl_b32 s43, s22, 5
+        s_wait_alu 0xfffe
         s_add_u32 s62, s62, s43
         s_mul_i32 s63, s23, s18
+        s_wait_alu 0xfffe
         s_add_u32 s63, s63, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s63, s63, 2
         v_add_nc_u32 v34, s62, v1
         s_cmp_ge_u32 s60, 0x7f800000
@@ -2473,6 +2511,7 @@
         v_fma_f32 v42, v38, v41, v40
         v_fmac_f32 v41, v42, v39
         v_fmac_f32 v40, v38, v41
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v38, v40, v39, v41
         v_div_fixup_f32 v37, v38, v36, v35
         v_div_scale_f32 v38, null, v35, v35, v36
@@ -2485,11 +2524,13 @@
         v_fma_f32 v42, v38, v41, v40
         v_fmac_f32 v41, v42, v39
         v_fmac_f32 v40, v38, v41
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v38, v40, v39, v41
         v_div_fixup_f32 v43, v38, v35, v36
         v_mul_f32 v44, v32, v43
         v_rndne_f32 v44, v44
         s_mov_b32 s64, 0xc2fe0000
+        s_wait_alu 0xfffe
         v_med3_num_f32 v44, v44, s64, 0x42fe0000
         v_cvt_i32_f32 v44, v44
         s_branch .Lgu_store1
@@ -2504,8 +2545,10 @@
         global_store_byte v34, v44, s[12:13]
         v_cmp_eq_u32 vcc_lo, 0, v1
         s_and_saveexec_b32 s65, vcc_lo
+        s_wait_alu 0xfffe
         v_mov_b32 v45, s63
         global_store_dword v45, v37, s[14:15]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s65
 .Lgu_half1_done:
         s_wait_dscnt 0x0

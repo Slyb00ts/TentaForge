@@ -301,8 +301,10 @@
         v_fma_f32 v11, -v9, v8, v7
         v_cmp_ge_f32 vcc_lo, 0, v11
         v_fma_f32 v11, -v10, v8, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v9, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v10, vcc_lo
         v_mov_b32 v7, 1.0
         v_div_scale_f32 v9, null, v8, v8, v7
@@ -315,6 +317,7 @@
         v_fma_f32 v13, v9, v12, v11
         v_fmac_f32 v12, v13, v10
         v_fmac_f32 v11, v9, v12
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v9, v11, v10, v12
         v_div_fixup_f32 v5, v9, v8, v7
         global_load_dwordx4 v[80:83], v2, s[48:49] offset:0

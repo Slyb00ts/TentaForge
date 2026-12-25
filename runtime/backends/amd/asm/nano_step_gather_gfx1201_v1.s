@@ -138,6 +138,7 @@
         v_ctz_i32_b32 v64, v7
         v_add_nc_u32 v21, -1, v7
         v_and_b32 v7, v7, v21
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v64, v20, vcc_lo
         v_ctz_i32_b32 v65, v7
         v_add_nc_u32 v21, -1, v7
@@ -209,6 +210,7 @@
         v_ctz_i32_b32 v64, v7
         v_add_nc_u32 v21, -1, v7
         v_and_b32 v7, v7, v21
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v64, v20, vcc_lo
         v_ctz_i32_b32 v65, v7
         v_add_nc_u32 v21, -1, v7

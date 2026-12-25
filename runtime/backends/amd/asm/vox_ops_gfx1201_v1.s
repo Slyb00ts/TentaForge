@@ -212,68 +212,100 @@
         v_add_f32 v39, v39, v38
         v_mov_b32 v21, 0
         v_readlane_b32 s28, v39, 0
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 1
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 2
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 3
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 4
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 5
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 6
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 7
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 8
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 9
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 10
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 11
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 12
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 13
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 14
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 15
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 16
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 17
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 18
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 19
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 20
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 21
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 22
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 23
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 24
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 25
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 26
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 27
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 28
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 29
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 30
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         v_readlane_b32 s28, v39, 31
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v21, v21, s28
         // every wave has read local memory before it is written again
         s_wait_kmcnt 0x0
@@ -592,6 +624,7 @@
         s_branch .Lend
 .Lrope_kv:
         s_lshl_b32 s27, s25, 4
+        s_wait_alu 0xfffe
         s_add_u32 s28, s10, s27
         s_addc_u32 s29, s11, 0
         s_load_dwordx4 s[88:91], s[28:29], 0x0
@@ -599,14 +632,18 @@
         s_wait_kmcnt 0x0
         // s92 the block the written position lies in, s93 its row's byte offset in a cache
         s_lshr_b32 s27, s91, 4
+        s_wait_alu 0xfffe
         s_add_u32 s27, s27, s89
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s27, 2
+        s_wait_alu 0xfffe
         s_add_u32 s28, s18, s27
         s_addc_u32 s29, s19, 0
         s_load_dword s92, s[28:29], 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s93, s92, 4
         s_and_b32 s27, s91, 15
+        s_wait_alu 0xfffe
         s_add_u32 s93, s93, s27
         s_lshl_b32 s93, s93, 9
         s_mul_i32 s94, s25, 10240
@@ -680,6 +717,7 @@
         v_cvt_f16_f32 v15, v15
         global_store_short v13, v15, s[16:17]
 .Lrk_next0:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         v_add_nc_u32 v2, 256, v0
         // a rotation pair of a query or key head
@@ -732,6 +770,7 @@
         global_store_short v13, v12, s[14:15] offset:128
         s_mov_b32 exec_lo, s98
 .Lrk_values1:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         // a value element, half, to the cache row
         v_subrev_nc_u32 v13, 1152, v2
@@ -749,6 +788,7 @@
         v_cvt_f16_f32 v15, v15
         global_store_short v13, v15, s[16:17]
 .Lrk_next1:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         v_add_nc_u32 v2, 512, v0
         // a rotation pair of a query or key head
@@ -801,6 +841,7 @@
         global_store_short v13, v12, s[14:15] offset:128
         s_mov_b32 exec_lo, s98
 .Lrk_values2:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         // a value element, half, to the cache row
         v_subrev_nc_u32 v13, 1152, v2
@@ -818,6 +859,7 @@
         v_cvt_f16_f32 v15, v15
         global_store_short v13, v15, s[16:17]
 .Lrk_next2:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         v_add_nc_u32 v2, 768, v0
         // a rotation pair of a query or key head
@@ -870,6 +912,7 @@
         global_store_short v13, v12, s[14:15] offset:128
         s_mov_b32 exec_lo, s98
 .Lrk_values3:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         // a value element, half, to the cache row
         v_subrev_nc_u32 v13, 1152, v2
@@ -887,6 +930,7 @@
         v_cvt_f16_f32 v15, v15
         global_store_short v13, v15, s[16:17]
 .Lrk_next3:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         v_add_nc_u32 v2, 1024, v0
         // a rotation pair of a query or key head
@@ -939,6 +983,7 @@
         global_store_short v13, v12, s[14:15] offset:128
         s_mov_b32 exec_lo, s98
 .Lrk_values4:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         // a value element, half, to the cache row
         v_subrev_nc_u32 v13, 1152, v2
@@ -956,6 +1001,7 @@
         v_cvt_f16_f32 v15, v15
         global_store_short v13, v15, s[16:17]
 .Lrk_next4:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         v_add_nc_u32 v2, 1280, v0
         // a rotation pair of a query or key head
@@ -1008,6 +1054,7 @@
         global_store_short v13, v12, s[14:15] offset:128
         s_mov_b32 exec_lo, s98
 .Lrk_values5:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         // a value element, half, to the cache row
         v_subrev_nc_u32 v13, 1152, v2
@@ -1025,6 +1072,7 @@
         v_cvt_f16_f32 v15, v15
         global_store_short v13, v15, s[16:17]
 .Lrk_next5:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s97
         s_branch .Lend
 .Ltokens:
@@ -1057,7 +1105,9 @@
         s_bitcmp1_b32 s74, 0
         s_cbranch_scc1 .Ltk_tile
         s_mul_i32 s29, s25, s72
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, s73
+        s_wait_alu 0xfffe
         v_add_nc_u32 v2, s29, v1
         v_lshlrev_b32 v2, 2, v2
         global_store_dword v2, v3, s[18:19]
@@ -1067,6 +1117,7 @@
         v_mov_b32 v5, s25
         s_lshl_b32 s29, s72, 5
         v_lshrrev_b32 v6, 4, v5
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v6, s29, v6
         v_and_b32 v7, 15, v5
         v_lshl_add_u32 v6, v7, 4, v6
@@ -1101,7 +1152,9 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_mul_i32 s29, s88, s72
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, s73
+        s_wait_alu 0xfffe
         v_add_nc_u32 v2, s29, v1
         v_lshlrev_b32 v2, 2, v2
         s_wait_loadcnt 0x0
@@ -1246,10 +1299,12 @@
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s40, 0x00000000
         s_mov_b32 s41, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[40:41], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s42, 0x00000000
         s_mov_b32 s43, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[42:43], v[10:11]
         // the scaling: a and b, then p = (p * 2^a) * 2^b
         v_mov_b32 v20, v14
@@ -1257,11 +1312,13 @@
         v_mov_b32 v22, 0x3ff
         v_add_nc_u32 v23, 0xfffffc01, v14
         v_cmp_lt_i32 vcc_lo, 0x3ff, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v22, vcc_lo
         v_cndmask_b32 v21, v21, v23, vcc_lo
         v_mov_b32 v22, 0xfffffc18
         v_add_nc_u32 v23, 0x3e8, v14
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v23, vcc_lo
         v_cndmask_b32 v21, v21, v22, vcc_lo
         v_add_nc_u32 v20, 0x3ff, v20
@@ -1283,12 +1340,15 @@
         v_cmp_u_f64_e64 s30, v[4:5], v[4:5]
         s_mov_b32 s44, 0x00000000
         s_mov_b32 s45, 0x40430000
+        s_wait_alu 0xfffe
         v_cmp_le_f64_e64 s31, s[44:45], v[4:5]
         s_mov_b32 s46, 0x00000000
         s_mov_b32 s47, 0xc0440000
+        s_wait_alu 0xfffe
         v_cmp_ge_f64_e64 s32, s[46:47], v[4:5]
         s_mov_b32 s48, 0x00000000
         s_mov_b32 s49, 0x3fb00000
+        s_wait_alu 0xfffe
         v_cmp_gt_f64_e64 s33, s[48:49], v[10:11]
         // y < 0.0625: y * P(y)
         v_mov_b32 v28, 0x00000000
@@ -1296,62 +1356,77 @@
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s50, 0x11111111
         s_mov_b32 s51, 0x3fb11111
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[50:51], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s52, 0x92492492
         s_mov_b32 s53, 0xbfb24924
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[52:53], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s54, 0x13b13b14
         s_mov_b32 s55, 0x3fb3b13b
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[54:55], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s56, 0x55555555
         s_mov_b32 s57, 0xbfb55555
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[56:57], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s58, 0x745d1746
         s_mov_b32 s59, 0x3fb745d1
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[58:59], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s60, 0x9999999a
         s_mov_b32 s61, 0xbfb99999
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[60:61], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s62, 0x1c71c71c
         s_mov_b32 s63, 0x3fbc71c7
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[62:63], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s64, 0x00000000
         s_mov_b32 s65, 0xbfc00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[64:65], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s66, 0x92492492
         s_mov_b32 s67, 0x3fc24924
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[66:67], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s68, 0x55555555
         s_mov_b32 s69, 0xbfc55555
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[68:69], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s70, 0x9999999a
         s_mov_b32 s71, 0x3fc99999
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[70:71], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s40, 0x00000000
         s_mov_b32 s41, 0xbfd00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[40:41], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s42, 0x55555555
         s_mov_b32 s43, 0x3fd55555
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[42:43], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s44, 0x00000000
         s_mov_b32 s45, 0xbfe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[44:45], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s46, 0x00000000
         s_mov_b32 s47, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[46:47], v[28:29]
         v_mul_f64 v[28:29], v[10:11], v[28:29]
         // otherwise ln(u), u = 1 + y = m * 2^e with m in [sqrt(2)/2, sqrt(2))
@@ -1363,8 +1438,10 @@
         v_or_b32 v33, 0x3ff00000, v33
         s_mov_b32 s48, 0x667f3bcd
         s_mov_b32 s49, 0x3ff6a09e
+        s_wait_alu 0xfffe
         v_cmp_lt_f64_e32 vcc_lo, s[48:49], v[32:33]
         v_mul_f64 v[34:35], 0.5, v[32:33]
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v34, vcc_lo
         v_cndmask_b32 v33, v33, v35, vcc_lo
         v_add_nc_u32 v37, 1, v36
@@ -1382,6 +1459,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[38:39], v[40:41], v[38:39]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[42:43], v[60:61], v[40:41], v[38:39]
         v_mul_f64 v[44:45], v[42:43], v[42:43]
@@ -1390,46 +1468,57 @@
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s50, 0x18618618
         s_mov_b32 s51, 0x3fa86186
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[50:51], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s52, 0xbca1af28
         s_mov_b32 s53, 0x3faaf286
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[52:53], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s54, 0x1e1e1e1e
         s_mov_b32 s55, 0x3fae1e1e
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[54:55], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s56, 0x11111111
         s_mov_b32 s57, 0x3fb11111
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[56:57], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s58, 0x13b13b14
         s_mov_b32 s59, 0x3fb3b13b
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[58:59], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s60, 0x745d1746
         s_mov_b32 s61, 0x3fb745d1
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[60:61], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s62, 0x1c71c71c
         s_mov_b32 s63, 0x3fbc71c7
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[62:63], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s64, 0x92492492
         s_mov_b32 s65, 0x3fc24924
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[64:65], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s66, 0x9999999a
         s_mov_b32 s67, 0x3fc99999
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[66:67], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s68, 0x55555555
         s_mov_b32 s69, 0x3fd55555
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[68:69], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s70, 0x00000000
         s_mov_b32 s71, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[70:71], v[46:47]
         v_mul_f64 v[42:43], 2.0, v[42:43]
         v_mul_f64 v[30:31], v[42:43], v[46:47]
@@ -1437,10 +1526,12 @@
         v_cvt_f64_i32 v[48:49], v36
         s_mov_b32 s40, 0x35793c76
         s_mov_b32 s41, 0x3dea39ef
+        s_wait_alu 0xfffe
         v_mul_f64 v[44:45], s[40:41], v[48:49]
         v_add_f64 v[30:31], v[44:45], v[30:31]
         s_mov_b32 s42, 0xfee00000
         s_mov_b32 s43, 0x3fe62e42
+        s_wait_alu 0xfffe
         v_mul_f64 v[44:45], s[42:43], v[48:49]
         v_add_f64 v[6:7], v[44:45], v[30:31]
         // the series below 0.0625, e^x from -40 down, x from 38 up, NaN itself
@@ -1540,46 +1631,57 @@
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s44, 0xb7789f5c
         s_mov_b32 s45, 0x3e927e4f
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[44:45], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s46, 0xa556c734
         s_mov_b32 s47, 0x3ec71de3
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[46:47], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s48, 0x1a01a01a
         s_mov_b32 s49, 0x3efa01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[48:49], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s50, 0x1a01a01a
         s_mov_b32 s51, 0x3f2a01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[50:51], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s52, 0x16c16c17
         s_mov_b32 s53, 0x3f56c16c
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[52:53], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s54, 0x11111111
         s_mov_b32 s55, 0x3f811111
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[54:55], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s56, 0x55555555
         s_mov_b32 s57, 0x3fa55555
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[56:57], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s58, 0x55555555
         s_mov_b32 s59, 0x3fc55555
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[58:59], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s60, 0x00000000
         s_mov_b32 s61, 0x3fe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[60:61], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s62, 0x00000000
         s_mov_b32 s63, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[62:63], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s64, 0x00000000
         s_mov_b32 s65, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[64:65], v[10:11]
         // the scaling: a and b, then p = (p * 2^a) * 2^b
         v_mov_b32 v20, v14
@@ -1587,11 +1689,13 @@
         v_mov_b32 v22, 0x3ff
         v_add_nc_u32 v23, 0xfffffc01, v14
         v_cmp_lt_i32 vcc_lo, 0x3ff, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v22, vcc_lo
         v_cndmask_b32 v21, v21, v23, vcc_lo
         v_mov_b32 v22, 0xfffffc18
         v_add_nc_u32 v23, 0x3e8, v14
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v23, vcc_lo
         v_cndmask_b32 v21, v21, v22, vcc_lo
         v_add_nc_u32 v20, 0x3ff, v20
@@ -1623,6 +1727,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[36:37], v[38:39], v[36:37]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[40:41], v[60:61], v[38:39], v[36:37]
         v_add_f64 v[6:7], 1.0, -v[40:41]
@@ -1725,30 +1830,37 @@
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s66, 0xeff8d898
         s_mov_b32 s67, 0x3e21eed8
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[66:67], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s68, 0xb7789f5c
         s_mov_b32 s69, 0xbe927e4f
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[68:69], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s70, 0x1a01a01a
         s_mov_b32 s71, 0x3efa01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[70:71], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s40, 0x16c16c17
         s_mov_b32 s41, 0xbf56c16c
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[40:41], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s42, 0x55555555
         s_mov_b32 s43, 0x3fa55555
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[42:43], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s44, 0x00000000
         s_mov_b32 s45, 0xbfe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[44:45], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s46, 0x00000000
         s_mov_b32 s47, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[46:47], v[40:41]
         // odd quadrants take the other polynomial
         v_and_b32 v43, 1, v42
@@ -1764,6 +1876,7 @@
         v_cndmask_b32_e64 v7, v7, v43, s32
         // sin(+-0) = +-0
         v_cmp_eq_f64_e64 s33, 0, v[4:5]
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v6, v6, v4, s33
         v_cndmask_b32_e64 v7, v7, v5, s33
         // outside the definition: NaN
@@ -1857,30 +1970,37 @@
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s48, 0xeff8d898
         s_mov_b32 s49, 0x3e21eed8
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[48:49], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s50, 0xb7789f5c
         s_mov_b32 s51, 0xbe927e4f
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[50:51], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s52, 0x1a01a01a
         s_mov_b32 s53, 0x3efa01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[52:53], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s54, 0x16c16c17
         s_mov_b32 s55, 0xbf56c16c
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[54:55], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s56, 0x55555555
         s_mov_b32 s57, 0x3fa55555
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[56:57], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s58, 0x00000000
         s_mov_b32 s59, 0xbfe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[58:59], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s60, 0x00000000
         s_mov_b32 s61, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[60:61], v[40:41]
         // odd quadrants take the other polynomial
         v_and_b32 v43, 1, v42
@@ -1979,10 +2099,12 @@
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s62, 0x00000000
         s_mov_b32 s63, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[62:63], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s64, 0x00000000
         s_mov_b32 s65, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[64:65], v[10:11]
         // the scaling: a and b, then p = (p * 2^a) * 2^b
         v_mov_b32 v20, v14
@@ -1990,11 +2112,13 @@
         v_mov_b32 v22, 0x3ff
         v_add_nc_u32 v23, 0xfffffc01, v14
         v_cmp_lt_i32 vcc_lo, 0x3ff, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v22, vcc_lo
         v_cndmask_b32 v21, v21, v23, vcc_lo
         v_mov_b32 v22, 0xfffffc18
         v_add_nc_u32 v23, 0x3e8, v14
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v23, vcc_lo
         v_cndmask_b32 v21, v21, v22, vcc_lo
         v_add_nc_u32 v20, 0x3ff, v20
@@ -2082,11 +2206,14 @@
         v_add_f32 v32, 0x3f7fdf03, v32
         v_mov_b32 v33, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v33, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v29
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v31, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v29
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v33, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v32, v32, v28
@@ -2105,13 +2232,16 @@
         v_fma_f32 v72, v68, v71, v70
         v_fmac_f32 v71, v72, v69
         v_fmac_f32 v70, v68, v71
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v68, v70, v69, v71
         v_div_fixup_f32 v3, v68, v67, v3
 .Lba_store:
         s_bitcmp1_b32 s77, 0
         s_cbranch_scc0 .Lba_tile
         s_mul_i32 s29, s25, s73
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, s74
+        s_wait_alu 0xfffe
         v_add_nc_u32 v63, s29, v1
         v_lshlrev_b32 v63, 2, v63
         v_mov_b32 v66, v3
@@ -2130,6 +2260,7 @@
         v_mov_b32 v65, s25
         s_lshl_b32 s29, s78, 5
         v_lshrrev_b32 v66, 4, v65
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v66, s29, v66
         v_and_b32 v67, 15, v65
         v_lshl_add_u32 v66, v67, 4, v66
@@ -2159,6 +2290,7 @@
         v_lshlrev_b32 v2, 2, v2
         global_load_dword v3, v2, s[8:9]
         s_lshl_b32 s29, s6, 2
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s29, v2
         global_load_dword v5, v4, s[8:9]
         s_wait_loadcnt 0x0
@@ -2172,6 +2304,7 @@
         v_mov_b32 v7, s25
         s_lshl_b32 s29, s6, 5
         v_lshrrev_b32 v8, 4, v7
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v8, s29, v8
         v_and_b32 v9, 15, v7
         v_lshl_add_u32 v8, v9, 4, v8
@@ -2201,6 +2334,7 @@
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v7, v6, s[10:11]
         s_lshl_b32 s29, s25, 4
+        s_wait_alu 0xfffe
         s_add_u32 s38, s12, s29
         s_addc_u32 s39, s13, 0
         s_load_dwordx4 s[88:91], s[38:39], 0x0
@@ -2232,68 +2366,100 @@
         v_add_f32 v39, v39, v38
         v_mov_b32 v10, 0
         v_readlane_b32 s28, v39, 0
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 1
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 2
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 3
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 4
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 5
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 6
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 7
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 8
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 9
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 10
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 11
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 12
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 13
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 14
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 15
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 16
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 17
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 18
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 19
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 20
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 21
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 22
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 23
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 24
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 25
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 26
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 27
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 28
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 29
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 30
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         v_readlane_b32 s28, v39, 31
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v10, v10, s28
         // every wave has read local memory before it is written again
         s_wait_kmcnt 0x0
@@ -2319,68 +2485,100 @@
         v_add_f32 v39, v39, v38
         v_mov_b32 v11, 0
         v_readlane_b32 s28, v39, 0
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 1
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 2
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 3
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 4
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 5
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 6
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 7
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 8
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 9
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 10
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 11
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 12
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 13
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 14
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 15
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 16
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 17
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 18
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 19
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 20
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 21
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 22
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 23
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 24
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 25
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 26
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 27
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 28
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 29
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 30
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         v_readlane_b32 s28, v39, 31
+        s_wait_alu 0xf1ff
         v_add_f32_e64 v11, v11, s28
         // every wave has read local memory before it is written again
         s_wait_kmcnt 0x0
@@ -2404,6 +2602,7 @@
         v_mul_f32 v14, s90, v14
         v_add_f32 v14, v13, v14
         s_lshl_b32 s29, s88, 10
+        s_wait_alu 0xfffe
         v_add_nc_u32 v15, s29, v2
         global_load_dword v16, v15, s[14:15]
         s_wait_loadcnt 0x0
@@ -2523,7 +2722,9 @@
         v_lshlrev_b32 v41, 2, v1
         global_load_dword v42, v41, s[12:13]
         s_mul_i32 s29, s25, s72
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, s73
+        s_wait_alu 0xfffe
         v_add_nc_u32 v43, s29, v1
         v_lshlrev_b32 v43, 2, v43
         s_wait_loadcnt 0x0
@@ -2626,6 +2827,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -2643,7 +2845,9 @@
         s_cmp_lt_u32 s93, s91
         s_cbranch_scc0 .Ldw_input1
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -2652,8 +2856,11 @@
         s_branch .Ldw_tap1
 .Ldw_input1:
         s_sub_u32 s94, s93, s91
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -2686,6 +2893,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -2703,7 +2911,9 @@
         s_cmp_lt_u32 s93, s91
         s_cbranch_scc0 .Ldw_input2
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -2712,8 +2922,11 @@
         s_branch .Ldw_tap2
 .Ldw_input2:
         s_sub_u32 s94, s93, s91
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -2746,6 +2959,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -2763,7 +2977,9 @@
         s_cmp_lt_u32 s93, s91
         s_cbranch_scc0 .Ldw_input3
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -2772,8 +2988,11 @@
         s_branch .Ldw_tap3
 .Ldw_input3:
         s_sub_u32 s94, s93, s91
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -2806,6 +3025,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -2823,7 +3043,9 @@
         s_cmp_lt_u32 s93, s91
         s_cbranch_scc0 .Ldw_input4
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -2832,8 +3054,11 @@
         s_branch .Ldw_tap4
 .Ldw_input4:
         s_sub_u32 s94, s93, s91
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -2866,6 +3091,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -2883,7 +3109,9 @@
         s_cmp_lt_u32 s93, s91
         s_cbranch_scc0 .Ldw_input5
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -2892,8 +3120,11 @@
         s_branch .Ldw_tap5
 .Ldw_input5:
         s_sub_u32 s94, s93, s91
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -2926,6 +3157,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -2943,7 +3175,9 @@
         s_cmp_lt_u32 s93, s91
         s_cbranch_scc0 .Ldw_input6
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -2952,8 +3186,11 @@
         s_branch .Ldw_tap6
 .Ldw_input6:
         s_sub_u32 s94, s93, s91
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -2986,6 +3223,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -3025,6 +3263,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -3091,7 +3330,9 @@
         s_cmp_lt_u32 s93, s73
         s_cbranch_scc0 .Lkp_input
         s_mul_i32 s94, s93, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[12:13]
@@ -3100,8 +3341,11 @@
         s_branch .Lkp_write
 .Lkp_input:
         s_sub_u32 s94, s93, s73
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s92
+        s_wait_alu 0xfffe
         s_mul_i32 s94, s94, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v8, v7, s[8:9]
@@ -3139,6 +3383,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -3150,7 +3395,9 @@
         v_add_f32 v8, v8, v12
 .Lkp_write:
         s_mul_i32 s94, s91, s6
+        s_wait_alu 0xfffe
         s_add_u32 s94, s94, s90
+        s_wait_alu 0xfffe
         v_add_nc_u32 v7, s94, v1
         v_lshlrev_b32 v7, 2, v7
         global_store_dword v7, v8, s[12:13]
@@ -3189,6 +3436,7 @@
         // v2 the channel, vcc the lanes of y[t - 1]
         v_cmp_le_u32 vcc_lo, s74, v1
         v_subrev_nc_u32 v2, s74, v1
+        s_wait_alu 0xfffd
         v_cndmask_b32 v2, v1, v2, vcc_lo
         v_cndmask_b32 v3, 0, 1, vcc_lo
         s_mov_b32 s91, vcc_lo
@@ -3236,6 +3484,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -3249,6 +3498,7 @@
         s_cmp_eq_u32 s92, 0
         s_cbranch_scc1 .Lug_store
         s_add_u32 s93, s90, s73
+        s_wait_alu 0xfffe
         v_add_nc_u32 v10, s93, v2
         v_lshlrev_b32 v10, 2, v10
         s_mov_b32 s94, exec_lo
@@ -3377,6 +3627,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3433,6 +3684,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3489,6 +3741,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3545,6 +3798,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3601,6 +3855,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3657,6 +3912,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3713,6 +3969,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v10, 1, v11
         v_cmp_ne_u32 vcc_lo, 0, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v5, v5, v12, vcc_lo
         v_and_b32 v10, 2, v11
         v_lshlrev_b32 v10, 30, v10
@@ -3725,6 +3982,7 @@
         s_mov_b32 exec_lo, s100
         v_fmac_f32 v67, s98, v71
         s_add_u32 s90, s90, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s90, s72
         s_cbranch_scc1 .Lls_channel
         v_add_f32 v3, s75, v67
@@ -3818,10 +4076,12 @@
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s40, 0x00000000
         s_mov_b32 s41, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[40:41], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s42, 0x00000000
         s_mov_b32 s43, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[42:43], v[10:11]
         // the scaling: a and b, then p = (p * 2^a) * 2^b
         v_mov_b32 v20, v14
@@ -3829,11 +4089,13 @@
         v_mov_b32 v22, 0x3ff
         v_add_nc_u32 v23, 0xfffffc01, v14
         v_cmp_lt_i32 vcc_lo, 0x3ff, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v22, vcc_lo
         v_cndmask_b32 v21, v21, v23, vcc_lo
         v_mov_b32 v22, 0xfffffc18
         v_add_nc_u32 v23, 0x3e8, v14
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v23, vcc_lo
         v_cndmask_b32 v21, v21, v22, vcc_lo
         v_add_nc_u32 v20, 0x3ff, v20
@@ -3855,12 +4117,15 @@
         v_cmp_u_f64_e64 s30, v[4:5], v[4:5]
         s_mov_b32 s44, 0x00000000
         s_mov_b32 s45, 0x40430000
+        s_wait_alu 0xfffe
         v_cmp_le_f64_e64 s31, s[44:45], v[4:5]
         s_mov_b32 s46, 0x00000000
         s_mov_b32 s47, 0xc0440000
+        s_wait_alu 0xfffe
         v_cmp_ge_f64_e64 s32, s[46:47], v[4:5]
         s_mov_b32 s48, 0x00000000
         s_mov_b32 s49, 0x3fb00000
+        s_wait_alu 0xfffe
         v_cmp_gt_f64_e64 s33, s[48:49], v[10:11]
         // y < 0.0625: y * P(y)
         v_mov_b32 v28, 0x00000000
@@ -3868,62 +4133,77 @@
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s50, 0x11111111
         s_mov_b32 s51, 0x3fb11111
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[50:51], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s52, 0x92492492
         s_mov_b32 s53, 0xbfb24924
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[52:53], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s54, 0x13b13b14
         s_mov_b32 s55, 0x3fb3b13b
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[54:55], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s56, 0x55555555
         s_mov_b32 s57, 0xbfb55555
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[56:57], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s58, 0x745d1746
         s_mov_b32 s59, 0x3fb745d1
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[58:59], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s60, 0x9999999a
         s_mov_b32 s61, 0xbfb99999
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[60:61], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s62, 0x1c71c71c
         s_mov_b32 s63, 0x3fbc71c7
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[62:63], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s64, 0x00000000
         s_mov_b32 s65, 0xbfc00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[64:65], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s66, 0x92492492
         s_mov_b32 s67, 0x3fc24924
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[66:67], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s68, 0x55555555
         s_mov_b32 s69, 0xbfc55555
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[68:69], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s70, 0x9999999a
         s_mov_b32 s71, 0x3fc99999
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[70:71], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s40, 0x00000000
         s_mov_b32 s41, 0xbfd00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[40:41], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s42, 0x55555555
         s_mov_b32 s43, 0x3fd55555
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[42:43], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s44, 0x00000000
         s_mov_b32 s45, 0xbfe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[44:45], v[28:29]
         v_mul_f64 v[28:29], v[28:29], v[10:11]
         s_mov_b32 s46, 0x00000000
         s_mov_b32 s47, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[28:29], s[46:47], v[28:29]
         v_mul_f64 v[28:29], v[10:11], v[28:29]
         // otherwise ln(u), u = 1 + y = m * 2^e with m in [sqrt(2)/2, sqrt(2))
@@ -3935,8 +4215,10 @@
         v_or_b32 v33, 0x3ff00000, v33
         s_mov_b32 s48, 0x667f3bcd
         s_mov_b32 s49, 0x3ff6a09e
+        s_wait_alu 0xfffe
         v_cmp_lt_f64_e32 vcc_lo, s[48:49], v[32:33]
         v_mul_f64 v[34:35], 0.5, v[32:33]
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v34, vcc_lo
         v_cndmask_b32 v33, v33, v35, vcc_lo
         v_add_nc_u32 v37, 1, v36
@@ -3954,6 +4236,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[38:39], v[40:41], v[38:39]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[42:43], v[60:61], v[40:41], v[38:39]
         v_mul_f64 v[44:45], v[42:43], v[42:43]
@@ -3962,46 +4245,57 @@
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s50, 0x18618618
         s_mov_b32 s51, 0x3fa86186
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[50:51], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s52, 0xbca1af28
         s_mov_b32 s53, 0x3faaf286
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[52:53], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s54, 0x1e1e1e1e
         s_mov_b32 s55, 0x3fae1e1e
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[54:55], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s56, 0x11111111
         s_mov_b32 s57, 0x3fb11111
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[56:57], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s58, 0x13b13b14
         s_mov_b32 s59, 0x3fb3b13b
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[58:59], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s60, 0x745d1746
         s_mov_b32 s61, 0x3fb745d1
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[60:61], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s62, 0x1c71c71c
         s_mov_b32 s63, 0x3fbc71c7
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[62:63], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s64, 0x92492492
         s_mov_b32 s65, 0x3fc24924
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[64:65], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s66, 0x9999999a
         s_mov_b32 s67, 0x3fc99999
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[66:67], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s68, 0x55555555
         s_mov_b32 s69, 0x3fd55555
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[68:69], v[46:47]
         v_mul_f64 v[46:47], v[46:47], v[44:45]
         s_mov_b32 s70, 0x00000000
         s_mov_b32 s71, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[46:47], s[70:71], v[46:47]
         v_mul_f64 v[42:43], 2.0, v[42:43]
         v_mul_f64 v[30:31], v[42:43], v[46:47]
@@ -4009,10 +4303,12 @@
         v_cvt_f64_i32 v[48:49], v36
         s_mov_b32 s40, 0x35793c76
         s_mov_b32 s41, 0x3dea39ef
+        s_wait_alu 0xfffe
         v_mul_f64 v[44:45], s[40:41], v[48:49]
         v_add_f64 v[30:31], v[44:45], v[30:31]
         s_mov_b32 s42, 0xfee00000
         s_mov_b32 s43, 0x3fe62e42
+        s_wait_alu 0xfffe
         v_mul_f64 v[44:45], s[42:43], v[48:49]
         v_add_f64 v[6:7], v[44:45], v[30:31]
         // the series below 0.0625, e^x from -40 down, x from 38 up, NaN itself
@@ -4112,46 +4408,57 @@
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s44, 0xb7789f5c
         s_mov_b32 s45, 0x3e927e4f
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[44:45], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s46, 0xa556c734
         s_mov_b32 s47, 0x3ec71de3
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[46:47], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s48, 0x1a01a01a
         s_mov_b32 s49, 0x3efa01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[48:49], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s50, 0x1a01a01a
         s_mov_b32 s51, 0x3f2a01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[50:51], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s52, 0x16c16c17
         s_mov_b32 s53, 0x3f56c16c
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[52:53], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s54, 0x11111111
         s_mov_b32 s55, 0x3f811111
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[54:55], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s56, 0x55555555
         s_mov_b32 s57, 0x3fa55555
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[56:57], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s58, 0x55555555
         s_mov_b32 s59, 0x3fc55555
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[58:59], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s60, 0x00000000
         s_mov_b32 s61, 0x3fe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[60:61], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s62, 0x00000000
         s_mov_b32 s63, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[62:63], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s64, 0x00000000
         s_mov_b32 s65, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[64:65], v[10:11]
         // the scaling: a and b, then p = (p * 2^a) * 2^b
         v_mov_b32 v20, v14
@@ -4159,11 +4466,13 @@
         v_mov_b32 v22, 0x3ff
         v_add_nc_u32 v23, 0xfffffc01, v14
         v_cmp_lt_i32 vcc_lo, 0x3ff, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v22, vcc_lo
         v_cndmask_b32 v21, v21, v23, vcc_lo
         v_mov_b32 v22, 0xfffffc18
         v_add_nc_u32 v23, 0x3e8, v14
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v23, vcc_lo
         v_cndmask_b32 v21, v21, v22, vcc_lo
         v_add_nc_u32 v20, 0x3ff, v20
@@ -4195,6 +4504,7 @@
         v_div_scale_f64 v[56:57], vcc_lo, v[36:37], v[38:39], v[36:37]
         v_mul_f64 v[58:59], v[56:57], v[52:53]
         v_fma_f64 v[60:61], -v[50:51], v[58:59], v[56:57]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[60:61], v[60:61], v[52:53], v[58:59]
         v_div_fixup_f64 v[40:41], v[60:61], v[38:39], v[36:37]
         v_add_f64 v[6:7], 1.0, -v[40:41]
@@ -4297,30 +4607,37 @@
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s66, 0xeff8d898
         s_mov_b32 s67, 0x3e21eed8
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[66:67], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s68, 0xb7789f5c
         s_mov_b32 s69, 0xbe927e4f
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[68:69], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s70, 0x1a01a01a
         s_mov_b32 s71, 0x3efa01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[70:71], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s40, 0x16c16c17
         s_mov_b32 s41, 0xbf56c16c
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[40:41], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s42, 0x55555555
         s_mov_b32 s43, 0x3fa55555
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[42:43], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s44, 0x00000000
         s_mov_b32 s45, 0xbfe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[44:45], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s46, 0x00000000
         s_mov_b32 s47, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[46:47], v[40:41]
         // odd quadrants take the other polynomial
         v_and_b32 v43, 1, v42
@@ -4336,6 +4653,7 @@
         v_cndmask_b32_e64 v7, v7, v43, s32
         // sin(+-0) = +-0
         v_cmp_eq_f64_e64 s33, 0, v[4:5]
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v6, v6, v4, s33
         v_cndmask_b32_e64 v7, v7, v5, s33
         // outside the definition: NaN
@@ -4429,30 +4747,37 @@
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s48, 0xeff8d898
         s_mov_b32 s49, 0x3e21eed8
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[48:49], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s50, 0xb7789f5c
         s_mov_b32 s51, 0xbe927e4f
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[50:51], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s52, 0x1a01a01a
         s_mov_b32 s53, 0x3efa01a0
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[52:53], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s54, 0x16c16c17
         s_mov_b32 s55, 0xbf56c16c
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[54:55], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s56, 0x55555555
         s_mov_b32 s57, 0x3fa55555
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[56:57], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s58, 0x00000000
         s_mov_b32 s59, 0xbfe00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[58:59], v[40:41]
         v_mul_f64 v[40:41], v[40:41], v[36:37]
         s_mov_b32 s60, 0x00000000
         s_mov_b32 s61, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[40:41], s[60:61], v[40:41]
         // odd quadrants take the other polynomial
         v_and_b32 v43, 1, v42
@@ -4551,10 +4876,12 @@
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s62, 0x00000000
         s_mov_b32 s63, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[62:63], v[10:11]
         v_mul_f64 v[10:11], v[10:11], v[16:17]
         s_mov_b32 s64, 0x00000000
         s_mov_b32 s65, 0x3ff00000
+        s_wait_alu 0xfffe
         v_add_f64 v[10:11], s[64:65], v[10:11]
         // the scaling: a and b, then p = (p * 2^a) * 2^b
         v_mov_b32 v20, v14
@@ -4562,11 +4889,13 @@
         v_mov_b32 v22, 0x3ff
         v_add_nc_u32 v23, 0xfffffc01, v14
         v_cmp_lt_i32 vcc_lo, 0x3ff, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v22, vcc_lo
         v_cndmask_b32 v21, v21, v23, vcc_lo
         v_mov_b32 v22, 0xfffffc18
         v_add_nc_u32 v23, 0x3e8, v14
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v20, v20, v23, vcc_lo
         v_cndmask_b32 v21, v21, v22, vcc_lo
         v_add_nc_u32 v20, 0x3ff, v20
@@ -4654,11 +4983,14 @@
         v_add_f32 v32, 0x3f7fdf03, v32
         v_mov_b32 v33, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v33, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v29
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v31, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v29
+        s_wait_alu 0xfffd
         v_cndmask_b32 v32, v32, v33, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v32, v32, v28
@@ -4697,6 +5029,7 @@
         v_add_u32 v2, v2, v12
         // v4 the input frame: t stride + tap - pad, where it lies past the padding
         s_mul_i32 s29, s25, s74
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s29, v3
         v_cmp_le_u32 vcc_lo, s75, v4
         s_and_saveexec_b32 s101, vcc_lo
@@ -4737,6 +5070,7 @@
         // odd quarter turns take the cosine, the lower half turn the negation
         v_and_b32 v17, 1, v18
         v_cmp_ne_u32 vcc_lo, 0, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32 v12, v12, v19, vcc_lo
         v_and_b32 v17, 2, v18
         v_lshlrev_b32 v17, 30, v17
@@ -4753,6 +5087,7 @@
         s_bitcmp1_b32 s76, 1
         s_cbranch_scc1 .Lic_tile
         s_mul_i32 s29, s25, s6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v8, s29, v1
         v_lshlrev_b32 v8, 2, v8
         global_store_dword v8, v5, s[12:13]
@@ -4761,6 +5096,7 @@
         v_mov_b32 v8, s25
         s_lshl_b32 s29, s6, 5
         v_lshrrev_b32 v9, 4, v8
+        s_wait_alu 0xfffe
         v_mul_lo_u32 v9, s29, v9
         v_and_b32 v10, 15, v8
         v_lshl_add_u32 v9, v10, 4, v9

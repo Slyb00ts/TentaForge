@@ -24,10 +24,12 @@
         s_wait_kmcnt 0x0
         s_load_dwordx4 s[28:31], s[24:25], s19
         s_lshl_b32 s19, s17, 4
+        s_wait_alu 0xfffe
         s_add_u32 s20, s8, s19
         s_addc_u32 s21, s9, 0
         s_load_dwordx8 s[88:95], s[20:21], 0x0
         s_lshl_b32 s19, s17, 11
+        s_wait_alu 0xfffe
         s_add_u32 s20, s6, s19
         s_addc_u32 s21, s7, 0
         s_add_u32 s22, s20, 2048
@@ -2569,6 +2571,7 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:128
         v_mov_b32 v3, 0
@@ -2590,6 +2593,7 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:256
         v_mov_b32 v3, 0
@@ -2611,13 +2615,17 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:384
         s_add_u32 s16, s17, 1
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s16, s12
         s_cbranch_scc1 .Ldone
         s_mul_i32 s16, s16, s13
+        s_wait_alu 0xfffe
         s_lshl_b32 s16, s16, 2
+        s_wait_alu 0xfffe
         v_add_nc_u32 v2, s16, v1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
@@ -2638,6 +2646,7 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:0
         v_mov_b32 v3, 0
@@ -2659,6 +2668,7 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:128
         v_mov_b32 v3, 0
@@ -2680,6 +2690,7 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:256
         v_mov_b32 v3, 0
@@ -2701,6 +2712,7 @@
         v_ashrrev_i32 v4, 31, v3
         v_or_b32 v4, 0x80000000, v4
         v_xor_b32 v3, v4, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, -1, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:384
 .Ldone:

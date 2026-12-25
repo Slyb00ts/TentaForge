@@ -565,7 +565,9 @@
         v_add_u32 v134, 8192, v134
         v_add_u32 v133, 8192, v133
         v_add_u32 v135, 8192, v135
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // the result, token major

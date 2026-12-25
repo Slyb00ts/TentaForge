@@ -35,6 +35,7 @@
         v_cmp_le_f32 vcc_lo, 0x43000000, v5
         v_cndmask_b32_e64 v9, v9, 0x7f800000, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0xc2000000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v9, v9, 0, vcc_lo
         v_add_f32 v10, 1.0, v9
         v_div_scale_f32 v11, null, v10, v10, v3
@@ -47,9 +48,11 @@
         v_fma_f32 v15, v11, v14, v13
         v_fmac_f32 v14, v15, v12
         v_fmac_f32 v13, v11, v14
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v4, v11, v10, v3
         v_cmp_u_f32 vcc_lo, v4, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v4, v4, 0x7fc00000, vcc_lo
         global_store_dword v2, v4, s[4:5]
 .Ls_end:

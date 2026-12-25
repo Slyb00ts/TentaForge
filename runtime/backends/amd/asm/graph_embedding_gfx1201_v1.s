@@ -39,6 +39,7 @@
         // the element id * row + c, read at offset zero outside the table and replaced by +0.0
         v_mul_lo_u32 v6, v4, s11
         v_add_nc_u32 v6, v6, v3
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v6, 0, v6, s18
         v_lshlrev_b32 v6, 2, v6
         global_load_dword v7, v6, s[6:7]

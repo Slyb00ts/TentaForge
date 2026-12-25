@@ -62,16 +62,20 @@
         v_fma_f32 v8, -v6, v4, v3
         // s = residual(s-) <= 0 ? s- : s; then s = residual(s+) > 0 ? s+ : s
         v_cmp_ge_f32 vcc_lo, 0, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_cmp_lt_f32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, v4, v6, vcc_lo
         // the scale undone where it was applied
         v_mul_f32 v5, 0x37800000, v4
         s_mov_b32 vcc_lo, s14
+        s_wait_alu 0xfffe
         v_cndmask_b32 v4, v4, v5, vcc_lo
         // a zero or +inf argument answers itself
         v_mov_b32 v5, 0x260
         v_cmp_class_f32 vcc_lo, v3, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v4, v3, vcc_lo
         s_branch .Lstore
 .Lsquare:
@@ -87,6 +91,7 @@
         v_cndmask_b32 v3, 1.0, v3, vcc_lo
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, 0, v3, vcc_lo
         s_branch .Lstore
 .Lreciprocal:
@@ -112,6 +117,7 @@
         v_cndmask_b32 v3, v3, v4, vcc_lo
         v_mov_b32 v4, s11
         v_cmp_lt_f32 vcc_lo, s11, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v4, vcc_lo
         s_branch .Lstore
 .Lfill:
@@ -127,6 +133,7 @@
         v_cndmask_b32 v4, v4, v5, vcc_lo
         v_mov_b32 v5, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, v4, v5, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v5, 0xfffff000, v4
@@ -153,6 +160,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v4, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v4, vcc_lo
 .Lstore:
         global_store_dword v2, v3, s[4:5]

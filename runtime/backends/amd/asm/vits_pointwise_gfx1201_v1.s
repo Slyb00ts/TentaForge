@@ -263,6 +263,7 @@
         v_mov_b32 v71, 0xfffffc18
         v_add_nc_u32 v68, 0x3e8, v70
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v64, v68, vcc_lo
         v_cndmask_b32 v65, v65, v71, vcc_lo
         v_add_nc_u32 v64, 0x3ff, v64
@@ -296,6 +297,7 @@
         v_fma_f64 v[82:83], -v[72:73], v[80:81], v[78:79]
         v_fma_f64 v[80:81], v[82:83], v[74:75], v[80:81]
         v_fma_f64 v[82:83], -v[72:73], v[80:81], v[78:79]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[82:83], v[82:83], v[74:75], v[80:81]
         v_div_fixup_f64 v[54:55], v[82:83], v[50:51], v[52:53]
         v_add_f64 v[56:57], 1.0, -v[54:55]
@@ -309,6 +311,7 @@
         v_mov_b32 v42, 0x00000000
         v_mov_b32 v43, 0x40340000
         v_cmp_le_f64_e64 s43, v[42:43], v[36:37]
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v34, v56, v44, s44
         v_cndmask_b32_e64 v35, v57, v45, s44
         v_mov_b32 v42, 0x3ff00000
@@ -317,6 +320,7 @@
         v_cndmask_b32_e64 v34, v34, 0, s43
         v_cndmask_b32_e64 v35, v35, v42, s43
         v_cmp_u_f64_e64 s43, v[32:33], v[32:33]
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v34, v34, v32, s43
         v_cndmask_b32_e64 v35, v35, v33, s43
         v_cvt_f32_f64 v3, v[34:35]
@@ -357,6 +361,7 @@
         v_fma_f64 v[82:83], -v[72:73], v[80:81], v[78:79]
         v_fma_f64 v[80:81], v[82:83], v[74:75], v[80:81]
         v_fma_f64 v[82:83], -v[72:73], v[80:81], v[78:79]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[82:83], v[82:83], v[74:75], v[80:81]
         v_div_fixup_f64 v[48:49], v[82:83], v[44:45], v[46:47]
         // the inner polynomial, innermost first: acc = c + t * acc
@@ -486,11 +491,13 @@
         v_mov_b32 v71, 0x3ff
         v_add_nc_u32 v68, 0xfffffc01, v70
         v_cmp_lt_i32 vcc_lo, 0x3ff, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v64, v71, vcc_lo
         v_cndmask_b32 v65, v65, v68, vcc_lo
         v_mov_b32 v71, 0xfffffc18
         v_add_nc_u32 v68, 0x3e8, v70
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v64, v68, vcc_lo
         v_cndmask_b32 v65, v65, v71, vcc_lo
         v_add_nc_u32 v64, 0x3ff, v64
@@ -514,6 +521,7 @@
         v_add_f64 v[42:43], 1.0, -v[50:51]
         v_xor_b32 v52, 0x80000000, v43
         v_cmp_le_f32_e64 s40, 0, v33
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v43, v52, v43, s40
         v_cvt_f32_f64 v33, v[42:43]
         v_add_f32 v33, 1.0, v33
@@ -657,6 +665,7 @@
         v_mov_b32 v71, 0xfffffc18
         v_add_nc_u32 v68, 0x3e8, v70
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32 v64, v64, v68, vcc_lo
         v_cndmask_b32 v65, v65, v71, vcc_lo
         v_add_nc_u32 v64, 0x3ff, v64
@@ -690,6 +699,7 @@
         v_fma_f64 v[82:83], -v[72:73], v[80:81], v[78:79]
         v_fma_f64 v[80:81], v[82:83], v[74:75], v[80:81]
         v_fma_f64 v[82:83], -v[72:73], v[80:81], v[78:79]
+        s_wait_alu 0xfffd
         v_div_fmas_f64 v[82:83], v[82:83], v[74:75], v[80:81]
         v_div_fixup_f64 v[54:55], v[82:83], v[50:51], v[52:53]
         v_add_f64 v[56:57], 1.0, -v[54:55]
@@ -703,6 +713,7 @@
         v_mov_b32 v42, 0x00000000
         v_mov_b32 v43, 0x40340000
         v_cmp_le_f64_e64 s43, v[42:43], v[36:37]
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v34, v56, v44, s44
         v_cndmask_b32_e64 v35, v57, v45, s44
         v_mov_b32 v42, 0x3ff00000
@@ -711,6 +722,7 @@
         v_cndmask_b32_e64 v34, v34, 0, s43
         v_cndmask_b32_e64 v35, v35, v42, s43
         v_cmp_u_f64_e64 s43, v[32:33], v[32:33]
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v34, v34, v32, s43
         v_cndmask_b32_e64 v35, v35, v33, s43
         v_cvt_f32_f64 v3, v[34:35]
@@ -801,11 +813,13 @@
         v_mov_b32 v57, 0x3ff
         v_add_nc_u32 v54, 0xfffffc01, v56
         v_cmp_lt_i32 vcc_lo, 0x3ff, v56
+        s_wait_alu 0xfffd
         v_cndmask_b32 v50, v50, v57, vcc_lo
         v_cndmask_b32 v51, v51, v54, vcc_lo
         v_mov_b32 v57, 0xfffffc18
         v_add_nc_u32 v54, 0x3e8, v56
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v56
+        s_wait_alu 0xfffd
         v_cndmask_b32 v50, v50, v54, vcc_lo
         v_cndmask_b32 v51, v51, v57, vcc_lo
         v_add_nc_u32 v50, 0x3ff, v50
@@ -817,6 +831,7 @@
         v_mul_f64 v[42:43], v[42:43], v[52:53]
         v_mul_f64 v[42:43], v[42:43], v[54:55]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v42, v42, 0, s42
         v_cndmask_b32_e64 v43, v43, 0, s42
         v_cndmask_b32_e64 v42, v42, 0, s41
@@ -837,6 +852,7 @@
         v_fma_f32 v38, v34, v37, v36
         v_fmac_f32 v37, v38, v35
         v_fmac_f32 v36, v34, v37
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v34, v36, v35, v37
         v_div_fixup_f32 v5, v34, v32, v33
         v_mul_f32 v3, v3, v5
@@ -955,6 +971,7 @@
         v_mov_b32 v49, 0xfffffc18
         v_add_nc_u32 v46, 0x3e8, v48
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v48
+        s_wait_alu 0xfffd
         v_cndmask_b32 v42, v42, v46, vcc_lo
         v_cndmask_b32 v43, v43, v49, vcc_lo
         v_add_nc_u32 v42, 0x3ff, v42

@@ -367,6 +367,7 @@
         // and the registers the contraction used are all dead by now, so the banks are free.
         // The order each thread accumulates in does not change, so neither does the answer.
 .Lnormsumwide:
+        s_wait_alu 0xfffe
         s_add_u32 s19, s16, 4096
         s_cmp_gt_u32 s19, s24
         s_cbranch_scc1 .Lnormsum
@@ -421,8 +422,10 @@
         v_fmac_f32 v2, v17, v17
         v_fmac_f32 v2, v18, v18
         v_fmac_f32 v2, v19, v19
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s24
         s_cbranch_scc1 .Lnormsum
 .Lnormsumdone:
@@ -438,10 +441,12 @@
         v_lshrrev_b32 v7, 5, v0
         v_and_b32 v8, 31, v0
         v_lshlrev_b32 v9, 2, v7
+        s_wait_alu 0xf1ff
         v_mov_b32 v10, s18
         v_cmp_eq_u32 vcc_lo, 0, v8
         s_and_saveexec_b32 s17, vcc_lo
         ds_store_b32 v9, v10
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_mov_b32 exec_lo, s22
         s_wait_dscnt 0x0
@@ -484,7 +489,9 @@
         s_mov_b32 s16, 0
         // the same four passes in flight on the way back out, the row beside its weight
 .Lnormscalewide:
+        s_wait_alu 0xfffe
         s_add_u32 s19, s16, 4096
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s19, s24
         s_cbranch_scc1 .Lnormscale
         v_add_u32 v3, s16, v1
@@ -610,8 +617,10 @@
         v_pack_b32_f16 v30, v27, v28
         v_lshlrev_b32 v31, 1, v3
         global_store_dwordx2 v31, v[29:30], s[34:35]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s24
         s_cbranch_scc1 .Lnormscale
 .Lnormscaledone:

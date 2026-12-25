@@ -25,23 +25,31 @@
         v_and_b32 v48, 0x7fffffff, \val
         v_mov_b32 v47, 0
         v_cmp_lt_f32 vcc_lo, v40, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v41, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v42, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v43, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v44, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         v_cmp_le_f32 vcc_lo, v45, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         v_cmp_lt_f32 vcc_lo, v46, v48
+        s_wait_alu 0xfffd
         v_add_co_ci_u32 v47, vcc_lo, v47, 0, vcc_lo
         // A negative value takes the two's complement of its magnitude. Minus zero is not negative
         // here and does not need to be: the grid has one zero and both signs of it are that code.
         v_sub_u32 v53, 0, v47
         v_cmp_gt_f32 vcc_lo, 0, \val
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, v47, v53, vcc_lo
         v_and_b32 v47, 15, v47
         v_lshl_or_b32 \dst, v47, \shift, \dst
@@ -175,6 +183,7 @@
         TF_INT4 v39, 28, v52
         // A block whose scale is zero holds nothing, so it stores nothing.
         v_cmp_lt_f32 vcc_lo, 0, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32 v49, 0, v49, vcc_lo
         v_cndmask_b32 v50, 0, v50, vcc_lo
         v_cndmask_b32 v51, 0, v51, vcc_lo

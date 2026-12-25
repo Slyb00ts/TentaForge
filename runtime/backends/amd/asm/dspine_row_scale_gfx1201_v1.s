@@ -21,6 +21,7 @@
         s_mov_b32 s16, 0
 .Lsum:
         s_lshl_b32 s17, s16, 2
+        s_wait_alu 0xfffe
         v_add_u32 v3, s17, v1
         global_load_dwordx4 v[4:7], v3, s[6:7]
         s_wait_loadcnt 0x0
@@ -30,6 +31,7 @@
         v_fmac_f32 v2, v6, v6
         v_fmac_f32 v2, v7, v7
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lsum
         v_lshlrev_b32 v8, 2, v0
@@ -156,7 +158,9 @@
 .Lnonorm:
         s_mov_b32 s16, 0
 .Lscale:
+        s_wait_alu 0xfffe
         s_lshl_b32 s17, s16, 2
+        s_wait_alu 0xfffe
         v_add_u32 v3, s17, v1
         global_load_dwordx4 v[4:7], v3, s[6:7]
         s_wait_loadcnt 0x0
@@ -167,6 +171,7 @@
         v_mul_f32 v7, v10, v7
         global_store_dwordx4 v3, v[4:7], s[4:5]
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lscale
         s_wait_loadcnt 0x0

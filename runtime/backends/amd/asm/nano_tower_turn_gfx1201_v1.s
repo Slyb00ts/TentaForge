@@ -19,6 +19,7 @@
         s_wait_kmcnt 0x0
         v_add_nc_u32 v5, s15, v5
         s_lshl_b32 s27, s24, 9
+        s_wait_alu 0xfffe
         v_add_nc_u32 v6, s27, v6
         v_lshlrev_b32 v7, 5, v2
         v_add_nc_u32 v6, v6, v7
@@ -98,9 +99,12 @@
         // the lane's place in the tile of the head's panel
         s_mul_i32 s27, s24, s18
         s_lshr_b32 s28, s15, 4
+        s_wait_alu 0xfffe
         s_add_u32 s27, s27, s28
+        s_wait_alu 0xfffe
         s_add_u32 s27, s27, s25
         v_lshlrev_b32 v7, 4, v0
+        s_wait_alu 0xfffe
         s_mul_hi_u32 s29, s27, 4096
         s_mul_i32 s28, s27, 4096
         v_mov_b32 v61, 0

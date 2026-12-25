@@ -396,6 +396,7 @@
         v_and_b32 v9, 15, v0
         v_lshlrev_b32 v9, 2, v9
         s_lshl_b32 s19, s16, 6
+        s_wait_alu 0xfffe
         v_add_nc_u32 v10, s19, v9
         s_mov_b32 exec_lo, 0xffff
         ds_store_b32 v10, v5

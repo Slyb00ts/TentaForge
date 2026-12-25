@@ -68,13 +68,16 @@
         v_mov_b32 v14, s25
         v_cmp_eq_u32 vcc_lo, 1, v13
         v_mov_b32 v15, s26
+        s_wait_alu 0xfffd
         v_cndmask_b32 v14, v14, v15, vcc_lo
         v_cmp_eq_u32 vcc_lo, 2, v13
         v_mov_b32 v15, s27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v14, v14, v15, vcc_lo
         v_lshlrev_b32 v15, 2, v13
         // a pair past its section's pairs reads the t stream
         v_cmp_lt_u32 vcc_lo, v0, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v15, 0, v15, vcc_lo
         // the row's ids, then the one of this pair's stream
         v_lshlrev_b32 v14, 4, v3

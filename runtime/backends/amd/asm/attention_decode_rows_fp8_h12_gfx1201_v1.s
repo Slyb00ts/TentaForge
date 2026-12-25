@@ -38,15 +38,21 @@
         // entry names the seat's block table row
         s_sub_u32 s33, s37, 1
         s_min_u32 s38, s33, 0
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 4
         s_load_dword s80, s[16:17], s38
         s_min_u32 s38, s33, 1
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 4
         s_load_dword s81, s[16:17], s38
         s_min_u32 s38, s33, 2
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_lshl_b32 s38, s38, 4
         s_load_dword s82, s[16:17], s38
         s_load_dwordx2 s[52:53], s[16:17], s38 offset:0x8
@@ -78,38 +84,50 @@
         // then spread through local memory from four elements a lane to sixteen. Every row's
         // reads are in flight together, staged in its own accumulator.
         s_min_u32 s38, s33, 0
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, 1536
+        s_wait_alu 0xfffe
         v_add_u32 v72, s38, v17
         v_add_u32 v72, v72, v4
         v_lshlrev_b32 v72, 2, v72
         global_load_dwordx4 v[60:63], v72, s[6:7]
         global_load_dwordx4 v[64:67], v72, s[6:7] offset:512
         s_mul_i32 s38, s80, 256
+        s_wait_alu 0xfffe
         v_add_u32 v73, s38, v18
         global_load_dwordx2 v[68:69], v73, s[24:25]
         global_load_dwordx2 v[70:71], v73, s[26:27]
         s_min_u32 s38, s33, 1
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, 1536
+        s_wait_alu 0xfffe
         v_add_u32 v110, s38, v17
         v_add_u32 v110, v110, v4
         v_lshlrev_b32 v110, 2, v110
         global_load_dwordx4 v[98:101], v110, s[6:7]
         global_load_dwordx4 v[102:105], v110, s[6:7] offset:512
         s_mul_i32 s38, s81, 256
+        s_wait_alu 0xfffe
         v_add_u32 v111, s38, v18
         global_load_dwordx2 v[106:107], v111, s[24:25]
         global_load_dwordx2 v[108:109], v111, s[26:27]
         s_min_u32 s38, s33, 2
+        s_wait_alu 0xfffe
         s_add_u32 s38, s38, s36
+        s_wait_alu 0xfffe
         s_mul_i32 s38, s38, 1536
+        s_wait_alu 0xfffe
         v_add_u32 v148, s38, v17
         v_add_u32 v148, v148, v4
         v_lshlrev_b32 v148, 2, v148
         global_load_dwordx4 v[136:139], v148, s[6:7]
         global_load_dwordx4 v[140:143], v148, s[6:7] offset:512
         s_mul_i32 s38, s82, 256
+        s_wait_alu 0xfffe
         v_add_u32 v149, s38, v18
         global_load_dwordx2 v[144:145], v149, s[24:25]
         global_load_dwordx2 v[146:147], v149, s[26:27]
@@ -302,42 +320,56 @@
         s_cbranch_scc1 .Lwide2
         s_branch .Lwide3
 .Lwide1:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s15
         s_cbranch_scc1 .Lmerge
         s_add_u32 s55, s22, s48
         s_lshr_b32 s52, s22, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s52, 2
         s_load_dword s53, s[2:3], s52
         s_min_u32 s58, s55, s61
+        s_wait_alu 0xfffe
         s_lshr_b32 s58, s58, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 2
         s_load_dword s59, s[2:3], s58
         s_wait_kmcnt 0x0
         s_and_b32 s54, s22, 15
         s_mul_i32 s28, s53, 6336
         s_mul_i32 s53, s53, 6144
+        s_wait_alu 0xfffe
         s_mul_i32 s52, s54, 384
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s54
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, 6144
         s_add_u32 s28, s28, s52
         s_add_u32 s53, s53, s52
+        s_wait_alu 0xfffe
         v_add_u32 v7, s53, v9
         v_add_u32 v24, s28, v9
         v_add_u32 v25, s29, v158
         s_and_b32 s54, s55, 15
         s_mul_i32 s28, s59, 6336
         s_mul_i32 s59, s59, 6144
+        s_wait_alu 0xfffe
         s_mul_i32 s52, s54, 384
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s54
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, 6144
         s_add_u32 s28, s28, s52
         s_add_u32 s59, s59, s52
+        s_wait_alu 0xfffe
         v_add_u32 v8, s59, v9
+        s_wait_alu 0xfffe
         v_add_u32 v40, s28, v9
         v_add_u32 v41, s29, v158
         s_add_u32 s38, s22, s50
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s38, s14
         s_cbranch_scc1 .Lpartial1
         global_load_dwordx4 v[12:15], v24, s[8:9]
@@ -705,42 +737,56 @@
         s_add_u32 s22, s22, s49
         s_branch .Lwide1
 .Lwide2:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s15
         s_cbranch_scc1 .Lmerge
         s_add_u32 s55, s22, s48
         s_lshr_b32 s52, s22, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s52, 2
         s_load_dword s53, s[2:3], s52
         s_min_u32 s58, s55, s61
+        s_wait_alu 0xfffe
         s_lshr_b32 s58, s58, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 2
         s_load_dword s59, s[2:3], s58
         s_wait_kmcnt 0x0
         s_and_b32 s54, s22, 15
         s_mul_i32 s28, s53, 6336
         s_mul_i32 s53, s53, 6144
+        s_wait_alu 0xfffe
         s_mul_i32 s52, s54, 384
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s54
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, 6144
         s_add_u32 s28, s28, s52
         s_add_u32 s53, s53, s52
+        s_wait_alu 0xfffe
         v_add_u32 v7, s53, v9
         v_add_u32 v24, s28, v9
         v_add_u32 v25, s29, v158
         s_and_b32 s54, s55, 15
         s_mul_i32 s28, s59, 6336
         s_mul_i32 s59, s59, 6144
+        s_wait_alu 0xfffe
         s_mul_i32 s52, s54, 384
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s54
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, 6144
         s_add_u32 s28, s28, s52
         s_add_u32 s59, s59, s52
+        s_wait_alu 0xfffe
         v_add_u32 v8, s59, v9
+        s_wait_alu 0xfffe
         v_add_u32 v40, s28, v9
         v_add_u32 v41, s29, v158
         s_add_u32 s38, s22, s50
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s38, s14
         s_cbranch_scc1 .Lpartial2
         global_load_dwordx4 v[12:15], v24, s[8:9]
@@ -1404,42 +1450,56 @@
         s_add_u32 s22, s22, s49
         s_branch .Lwide2
 .Lwide3:
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s15
         s_cbranch_scc1 .Lmerge
         s_add_u32 s55, s22, s48
         s_lshr_b32 s52, s22, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s52, 2
         s_load_dword s53, s[2:3], s52
         s_min_u32 s58, s55, s61
+        s_wait_alu 0xfffe
         s_lshr_b32 s58, s58, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 2
         s_load_dword s59, s[2:3], s58
         s_wait_kmcnt 0x0
         s_and_b32 s54, s22, 15
         s_mul_i32 s28, s53, 6336
         s_mul_i32 s53, s53, 6144
+        s_wait_alu 0xfffe
         s_mul_i32 s52, s54, 384
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s54
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, 6144
         s_add_u32 s28, s28, s52
         s_add_u32 s53, s53, s52
+        s_wait_alu 0xfffe
         v_add_u32 v7, s53, v9
         v_add_u32 v24, s28, v9
         v_add_u32 v25, s29, v158
         s_and_b32 s54, s55, 15
         s_mul_i32 s28, s59, 6336
         s_mul_i32 s59, s59, 6144
+        s_wait_alu 0xfffe
         s_mul_i32 s52, s54, 384
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s29, s28, s54
+        s_wait_alu 0xfffe
         s_add_u32 s29, s29, 6144
         s_add_u32 s28, s28, s52
         s_add_u32 s59, s59, s52
+        s_wait_alu 0xfffe
         v_add_u32 v8, s59, v9
+        s_wait_alu 0xfffe
         v_add_u32 v40, s28, v9
         v_add_u32 v41, s29, v158
         s_add_u32 s38, s22, s50
+        s_wait_alu 0xfffe
         s_cmp_gt_u32 s38, s14
         s_cbranch_scc1 .Lpartial3
         global_load_dwordx4 v[12:15], v24, s[8:9]
@@ -2645,6 +2705,7 @@
         s_barrier_wait -1
         s_lshr_b32 s58, s20, 1
         s_and_b32 s59, s20, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s58, s37
         s_cbranch_scc0 .Ldone
         // this wave's row of the pass and its head
@@ -2769,7 +2830,9 @@
         v_exp_f32 v51, v51
         v_lshlrev_b32 v32, 4, v1
         s_lshl_b32 s65, s59, 9
+        s_wait_alu 0xfffe
         s_add_u32 s65, s65, s64
+        s_wait_alu 0xfffe
         v_add_u32 v32, s65, v32
         ds_load_b128 v[68:71], v32 offset:0
         ds_load_b128 v[72:75], v32 offset:1024
@@ -2883,11 +2946,14 @@
         s_addc_u32 s73, s47, 0
         v_readfirstlane_b32 s52, v21
         s_lshl_b32 s53, s52, s40
+        s_wait_alu 0xfffe
         s_add_u32 s54, s53, s39
         s_add_u32 s74, s41, 1
         v_lshlrev_b32 v33, 4, v1
         // this slice's maximum and total
+        s_wait_alu 0xfffe
         s_lshl_b32 s55, s54, 4
+        s_wait_alu 0xfffe
         v_mov_b32 v86, s55
         v_mov_b32 v84, v29
         v_mov_b32 v85, v31
@@ -2898,6 +2964,7 @@
         s_mov_b32 exec_lo, s56
         // and the row it accumulated, four elements a lane
         s_lshl_b32 s55, s54, 9
+        s_wait_alu 0xfffe
         v_mov_b32 v87, s55
         v_add_u32 v87, v33, v87
         global_store_dwordx4 v87, v[24:27], s[68:69] scope:SCOPE_DEV
@@ -2905,6 +2972,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         // announce the slice
+        s_wait_alu 0xf1ff
         v_mov_b32 v88, s52
         v_lshlrev_b32 v88, 2, v88
         v_mov_b32 v89, 1

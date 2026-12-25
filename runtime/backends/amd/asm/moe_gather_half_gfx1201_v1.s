@@ -74,7 +74,9 @@
         global_store_dwordx4 v7, v[26:29], s[4:5]
         v_add_u32 v5, 0x200, v5
         v_add_u32 v7, 0x1000, v7
+        s_wait_alu 0xfffe
         s_add_u32 s11, s11, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s11, s9
         s_cbranch_scc1 .Lstep
         s_wait_loadcnt 0x0

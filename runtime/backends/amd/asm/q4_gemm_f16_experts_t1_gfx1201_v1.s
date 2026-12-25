@@ -1085,6 +1085,7 @@
         v_readfirstlane_b32 s76, v2
         s_add_u32 s76, s76, 1
         s_mul_i32 s77, s59, 2
+        s_wait_alu 0xfffe
         s_cmp_lg_u32 s76, s77
         s_cbranch_scc1 .Lcombined
         // the last: the counter back to zero for the next step, every other wave is past it
@@ -1098,34 +1099,42 @@
         v_add_u32 v5, s17, v5
         s_wait_kmcnt 0x0
         s_mul_i32 s76, s68, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v10, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s69, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v11, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s70, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v12, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s71, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v13, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s72, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v14, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s73, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v15, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s74, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v16, v7, s[78:79] scope:SCOPE_DEV
         s_mul_i32 s76, s75, s58
+        s_wait_alu 0xfffe
         v_add_u32 v7, s76, v5
         v_lshlrev_b32 v7, 2, v7
         global_load_dword v17, v7, s[78:79] scope:SCOPE_DEV

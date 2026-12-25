@@ -23,6 +23,7 @@
         v_add_f32 v2, v2, v4
         v_add_u32 v3, s14, v3
         s_add_u32 s15, s15, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s15, s9
         s_cbranch_scc1 .Lrow
         v_mul_f32 v2, s10, v2
@@ -31,5 +32,6 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
 .Ldone:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s13
         s_endpgm

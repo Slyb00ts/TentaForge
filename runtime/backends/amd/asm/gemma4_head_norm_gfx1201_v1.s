@@ -268,6 +268,7 @@
         v_fma_f32 v52, v48, v51, v50
         v_fmac_f32 v51, v52, v49
         v_fmac_f32 v50, v48, v51
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v48, v50, v49, v51
         v_div_fixup_f32 v58, v48, v57, v56
         // (x * r) * w, or x * r
@@ -481,6 +482,7 @@
         s_mul_i32 s50, s49, s13
         s_add_u32 s50, s50, s47
         s_and_b32 s59, s15, 0x60
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s59, 0
         s_cbranch_scc0 .Lh_pool_codes
         // halves: two bytes an element
@@ -547,6 +549,7 @@
 .Lh_pool_placed:
         s_cmp_ge_u32 0, s18
         s_cbranch_scc1 .Lh_c_done0
+        s_wait_alu 0xfffe
         v_mul_f32 v48, s59, v8
         v_med3_num_f32 v49, v48, s24, s25
         v_mul_f32 v50, 0, v48
@@ -598,6 +601,7 @@
 .Lh_c_done0:
         s_cmp_ge_u32 1, s18
         s_cbranch_scc1 .Lh_c_done1
+        s_wait_alu 0xfffe
         v_mul_f32 v48, s59, v9
         v_med3_num_f32 v49, v48, s24, s25
         v_mul_f32 v50, 0, v48

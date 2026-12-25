@@ -15,9 +15,11 @@
         v_add_nc_u32 v1, s10, v1
         s_mul_i32 s11, s11, 16384
         s_wait_kmcnt 0x0
+        s_wait_alu 0xfffe
         s_add_u32 s8, s8, s11
         s_addc_u32 s9, s9, 0
         s_mul_i32 s11, s11, s6
+        s_wait_alu 0xfffe
         s_add_u32 s4, s4, s11
         s_addc_u32 s5, s5, 0
         v_mov_b32 v4, 0

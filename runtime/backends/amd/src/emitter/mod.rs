@@ -242,6 +242,8 @@ mod graph_transcend;
 mod graph_transpose_tile;
 mod graph_unary;
 mod graph_where;
+#[cfg(test)]
+mod guard_tests;
 mod half_flat;
 mod half_flat_mx;
 mod half_fp8;
@@ -478,7 +480,6 @@ mod q4_gemv;
 mod q4_gemv_c2;
 mod q4_gemv_f16;
 mod q4_gemv_f16_c2;
-mod q4_gemv_rows;
 mod q4_gemv_wave32;
 mod q4_lone_row;
 mod q4_lone_row_c;
@@ -1024,7 +1025,6 @@ pub enum Instruction {
     RmsRowsSigmoidProgram,
     RmsRowWideProgram,
     Q8GemmF16Program,
-    Q4GemvRowsProgram,
     SiluHalfProgram,
     HeadNormRotaryProgram,
     HeadNormRotaryRowsProgram,
@@ -2422,12 +2422,6 @@ pub struct SiluHalfFlatMxKernelIr {
 /// (TF-P02-104): `HalfFlat`'s arguments, every half `HalfFlat` then `MxQuantizeHalf` leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HalfFlatMxKernelIr {
-    pub workgroup_size: u16,
-    pub kernarg_bytes: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Q4GemvRowsKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -5433,21 +5427,6 @@ impl SiluHalfFlatMxKernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.silu.flatmx1\0");
-        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
-        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
-        bytes
-    }
-}
-
-impl Q4GemvRowsKernelIr {
-    pub const V1: Self = Self {
-        workgroup_size: 256,
-        kernarg_bytes: 40,
-    };
-
-    fn canonical_bytes(self) -> [u8; 24] {
-        let mut bytes = [0; 24];
-        bytes[0..16].copy_from_slice(b"tf.q4.gemv.rows\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -8969,10 +8948,6 @@ impl Emitter {
                 output.extend_from_slice(&silu_half_flat::program());
                 return Ok(());
             }
-            Instruction::Q4GemvRowsProgram => {
-                output.extend_from_slice(&q4_gemv_rows::program());
-                return Ok(());
-            }
             Instruction::Q8GemmF16Program => {
                 output.extend_from_slice(&q8_gemm_f16::program());
                 return Ok(());
@@ -11371,10 +11346,6 @@ impl Emitter {
         object::build_silu_half_flat_mx(self)
     }
 
-    pub fn emit_q4_gemv_rows(self) -> Result<NativeModule, EmitterError> {
-        object::build_q4_gemv_rows(self)
-    }
-
     pub fn emit_q8_gemm_f16(self) -> Result<NativeModule, EmitterError> {
         object::build_q8_gemm_f16(self)
     }
@@ -13726,10 +13697,6 @@ fn half_flat_mx_program() -> [Instruction; 1] {
 
 fn silu_half_flat_mx_program() -> [Instruction; 1] {
     [Instruction::SiluHalfFlatMxProgram]
-}
-
-fn q4_gemv_rows_program() -> [Instruction; 1] {
-    [Instruction::Q4GemvRowsProgram]
 }
 
 fn q8_gemm_f16_program() -> [Instruction; 1] {

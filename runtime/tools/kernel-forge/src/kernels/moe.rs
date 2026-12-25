@@ -116,6 +116,9 @@ const _: () = {
     assert!(QWEN4_ROUTE_EXPERTS < ROUTE_THREADS && QWEN4_ROUTE_GROUP_SEGMENT <= 65_536);
 };
 const _: () = assert!(EXPERT_TILE_ROWS == 16 && NARROW_WAVES == 2);
+/// The scalar registers the ranking of a group of eight keys lays its masks in, nothing else of a route's living in them
+/// there: one guard stands between a group's compares and its sums.
+const RANK_MASKS: [u32; 8] = [2, 3, 24, 25, 32, 33, 34, 35];
 
 /// Only the first [`ROUTE_EXPERTS`] lanes of the workgroup, the rest skipping to `label` (where
 /// the caller restores `exec` from `s30`).
@@ -898,6 +901,7 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
     barrier(&mut out);
 
     out.comment("rank = how many keys are larger; the first-ranked expert's logit is m");
+    out.comment("eight compares a mask each, then eight sums that take a mask as their carry: one wait a group");
     expert_lanes(&mut out, experts, ".Lrank_done");
     out.line("v_mov_b32 v12, 0");
     out.line("v_mov_b32 v11, 0");
@@ -911,14 +915,15 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
             ));
         }
         out.line("s_wait_dscnt 0x0");
-        for k in 0..8 {
+        for (k, mask) in RANK_MASKS.iter().enumerate() {
             out.line(&format!(
-                "v_cmp_gt_u64 vcc_lo, v[{}:{}], v[8:9]",
+                "v_cmp_gt_u64_e64 s{mask}, v[{}:{}], v[8:9]",
                 24 + 2 * k,
                 25 + 2 * k
             ));
-            out.line("v_cndmask_b32_e64 v10, 0, 1, vcc_lo");
-            out.line("v_add_nc_u32 v11, v11, v10");
+        }
+        for mask in RANK_MASKS {
+            out.line(&format!("v_add_co_ci_u32_e64 v11, null, 0, v11, s{mask}"));
         }
     }
     out.line(&format!("ds_store_b32 v7, v11 offset:{}", lds.ranks));

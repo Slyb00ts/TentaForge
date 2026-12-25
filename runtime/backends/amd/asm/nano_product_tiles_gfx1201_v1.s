@@ -1279,6 +1279,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v17, v11, v7, vcc_lo
         v_mul_f32 v17, 0x41800000, v17
         v_mul_f32 v17, v17, v17
@@ -3429,6 +3430,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v17, v11, v7, vcc_lo
         v_mul_f32 v17, 0x41800000, v17
         v_mul_f32 v17, v17, v17
@@ -3449,6 +3451,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v18, v11, v7, vcc_lo
         v_mul_f32 v18, 0x41800000, v18
         v_mul_f32 v18, v18, v18
@@ -3469,6 +3472,7 @@
         v_mul_f32 v7, v7, v5
         v_mul_f32 v11, v9, v10
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        s_wait_alu 0xfffd
         v_cndmask_b32 v19, v11, v7, vcc_lo
         v_mul_f32 v19, 0x41800000, v19
         v_mul_f32 v19, v19, v19

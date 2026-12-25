@@ -47,6 +47,7 @@
         v_fma_f32 \temporary4, \temporary0, \temporary3, \temporary2
         v_fmac_f32 \temporary3, \temporary4, \temporary1
         v_fmac_f32 \temporary2, \temporary0, \temporary3
+        s_wait_alu 0xfffd
         v_div_fmas_f32 \temporary0, \temporary2, \temporary1, \temporary3
         v_div_fixup_f32 \output, \temporary0, \denominator, \numerator
         .endm
@@ -185,6 +186,7 @@
         s_lshl_b32 s53, s53, 13
         s_lshl_b32 s52, s54, 9
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s51, s23, s54
         s_add_u32 s51, s51, 8192
         s_add_u32 s23, s23, s52
@@ -237,6 +239,7 @@
         v_cvt_pk_fp8_f32 v61, v52, v53 op_sel:[0,0,1]
         v_cvt_pk_fp8_f32 v64, v54, v55
         v_cvt_pk_fp8_f32 v64, v56, v57 op_sel:[0,0,1]
+        s_wait_alu 0xfffe
         v_add_u32 v65, s23, v48
         v_add_u32 v66, s53, v48
         global_store_dword v65, v61, s[8:9]
@@ -324,30 +327,39 @@
         s_lshl_b32 s48, s48, s40
         s_mul_i32 s49, s48, UNROLL
         s_mul_i32 s50, s48, UNROLL-1
+        s_wait_alu 0xfffe
         s_add_u32 s50, s50, 2
         s_lshl_b32 s43, s39, LOGWAVES+1
         // where this wave's run of positions starts, which is its own count of them
         s_lshl_b32 s22, s20, 1
+        s_wait_alu 0xfffe
         s_add_u32 s22, s43, s22
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s22, s14
         s_cbranch_scc1 .Lmerge
 .Lwide:
+        s_wait_alu 0xfffe
         s_add_u32 s38, s22, s50
         s_cmp_gt_u32 s38, s14
         s_cbranch_scc1 .Lgroup
         s_lshr_b32 s52, s22, LOGKVBLOCK
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s52, 2
         s_load_dword s53, s[2:3], s52
         s_and_b32 s54, s22, KVBLOCK-1
         s_wait_kmcnt 0x0
         s_mul_i32 s23, s53, 8448
         s_lshl_b32 s53, s53, 13
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s54, 9
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s51, s23, s54
+        s_wait_alu 0xfffe
         s_add_u32 s51, s51, 8192
         s_add_u32 s23, s23, s52
         s_add_u32 s53, s53, s52
+        s_wait_alu 0xfffe
         v_mov_b32 v29, s53
         v_add_u32 v29, v28, v29
         v_add_u32 v27, s23, v28
@@ -356,19 +368,25 @@
         global_load_dword v62, v25, s[8:9]
         global_load_dwordx4 v[66:69], v29, s[10:11]
         s_add_u32 s55, s22, s48
+        s_wait_alu 0xfffe
         s_lshr_b32 s52, s55, LOGKVBLOCK
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s52, 2
         s_load_dword s53, s[2:3], s52
         s_and_b32 s54, s55, KVBLOCK-1
         s_wait_kmcnt 0x0
         s_mul_i32 s23, s53, 8448
         s_lshl_b32 s53, s53, 13
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s54, 9
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s51, s23, s54
+        s_wait_alu 0xfffe
         s_add_u32 s51, s51, 8192
         s_add_u32 s23, s23, s52
         s_add_u32 s53, s53, s52
+        s_wait_alu 0xfffe
         v_mov_b32 v29, s53
         v_add_u32 v29, v28, v29
         v_add_u32 v27, s23, v28
@@ -546,18 +564,23 @@
         // inside the group never reads a lane the mask has turned off.
 .Lgroup:
         s_lshr_b32 s52, s22, LOGKVBLOCK
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s52, 2
         s_load_dword s53, s[2:3], s52
         s_and_b32 s54, s22, KVBLOCK-1
         s_wait_kmcnt 0x0
         s_mul_i32 s23, s53, 8448
         s_lshl_b32 s53, s53, 13
+        s_wait_alu 0xfffe
         s_lshl_b32 s52, s54, 9
         s_lshl_b32 s54, s54, 2
+        s_wait_alu 0xfffe
         s_add_u32 s51, s23, s54
+        s_wait_alu 0xfffe
         s_add_u32 s51, s51, 8192
         s_add_u32 s23, s23, s52
         s_add_u32 s53, s53, s52
+        s_wait_alu 0xfffe
         v_mov_b32 v29, s53
         v_add_u32 v29, v28, v29
         v_add_u32 v27, s23, v28
@@ -654,6 +677,7 @@
         v_fmac_f32 v55, v23, v64
         s_mov_b32 exec_lo, s24
         s_add_u32 s22, s22, s48
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s22, s14
         s_cbranch_scc1 .Lgroup
 .Lmerge:
@@ -834,11 +858,14 @@
         s_cbranch_scc1 .Lwhole
         v_readfirstlane_b32 s52, v3
         s_lshl_b32 s53, s52, s40
+        s_wait_alu 0xfffe
         s_add_u32 s54, s53, s39
         s_add_u32 s58, s41, 1
         v_lshlrev_b32 v68, 4, v1
         // this slice's maximum and total
+        s_wait_alu 0xfffe
         s_lshl_b32 s55, s54, 4
+        s_wait_alu 0xfffe
         v_mov_b32 v63, s55
         v_mov_b32 v57, v60
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
@@ -848,6 +875,7 @@
         s_mov_b32 exec_lo, s56
         // and the row it accumulated, four elements a lane
         s_lshl_b32 s55, s54, 9
+        s_wait_alu 0xfffe
         v_mov_b32 v67, s55
         v_add_u32 v67, v68, v67
         global_store_dwordx4 v67, v[8:11], s[12:13] scope:SCOPE_DEV
@@ -855,6 +883,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         // announce the slice
+        s_wait_alu 0xf1ff
         v_mov_b32 v64, s52
         v_lshlrev_b32 v64, 2, v64
         v_mov_b32 v65, 1
@@ -910,7 +939,9 @@
         v_fmac_f32 v11, v19, v41
         v_add_u32 v63, 16, v63
         v_add_u32 v67, 512, v67
+        s_wait_alu 0xfffe
         s_add_u32 s60, s60, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s60, s58
         s_cbranch_scc1 .Lslicefold
         // the counter goes back to zero for the next step: every other slice of this head has
@@ -961,15 +992,18 @@
         v_cndmask_b32_e32 v20, v20, v21, vcc_lo
         v_mov_b32 v21, s28
         v_cmp_le_u32_e32 vcc_lo, 2, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v20, v20, v21, vcc_lo
         v_mov_b32 v21, s29
         v_cmp_le_u32_e32 vcc_lo, 3, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v20, v20, v21, vcc_lo
         v_mov_b32 v21, 0x42fe0000
         div_f32 v24, v20, v21, v30, v31, v32, v33, v34
         v_mov_b32 v21, 0x3f800000
         div_f32 v25, v21, v24, v30, v31, v32, v33, v34
         v_cmp_neq_f32_e32 vcc_lo, 0, v24
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v25, 0, v25, vcc_lo
         v_mul_f32 v26, v8, v25
         v_mul_f32 v27, v9, v25

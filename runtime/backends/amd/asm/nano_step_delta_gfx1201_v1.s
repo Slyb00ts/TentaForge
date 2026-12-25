@@ -58,6 +58,7 @@
         v_add_nc_u32 v2, s22, v1
         s_lshl_b32 s22, s12, 9
         global_load_dwordx4 v[60:63], v2, s[4:5]
+        s_wait_alu 0xfffe
         v_add_nc_u32 v2, s22, v2
         global_load_dwordx4 v[48:51], v2, s[4:5]
         v_add_nc_u32 v2, s22, v2
@@ -65,6 +66,7 @@
         v_add_nc_u32 v2, s22, v2
         global_load_dwordx4 v[56:59], v2, s[4:5]
         s_lshl_b32 s22, s17, 11
+        s_wait_alu 0xfffe
         v_add_nc_u32 v5, s22, v1
         s_wait_kmcnt 0x0
         s_add_u32 s20, s20, s15

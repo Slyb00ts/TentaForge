@@ -70,10 +70,12 @@
         v_cmp_gt_f32 vcc_lo, 4.0, v63
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v10
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v10, v66, v67
         v_mul_f32 v63, v62, |v11|
@@ -86,12 +88,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v11
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v11, v66, v67
         v_mul_f32 v63, v62, |v12|
@@ -104,12 +109,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v12
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v12, v66, v67
         v_mul_f32 v63, v62, |v13|
@@ -122,12 +130,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v13
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v13, v66, v67
         v_mul_f32 v63, v62, |v14|
@@ -140,12 +151,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v14
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v14, v66, v67
         v_mul_f32 v63, v62, |v15|
@@ -158,12 +172,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v15
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v15, v66, v67
         v_mul_f32 v63, v62, |v16|
@@ -176,12 +193,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v16
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v16, v66, v67
         v_mul_f32 v63, v62, |v17|
@@ -194,12 +214,15 @@
         v_add_f32 v66, v66, v66
         v_minimum_f32 v66, 0x40c00000, v66
         v_cmp_gt_f32 vcc_lo, 4.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v65, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32 v66, v66, v64, vcc_lo
         v_mul_f32 v66, v61, v66
         v_and_b32 v67, s21, v17
         v_cmp_neq_f32 vcc_lo, 0, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32 v67, 0, v67, vcc_lo
         v_or_b32 v17, v66, v67
         // packed where silu_half_flat packs them: 0 2, 1 3, 4 6, 5 7

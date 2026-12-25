@@ -123,6 +123,7 @@
         v_add_u32 v138, s26, v138
         v_add_u32 v139, 4096, v139
 .Lphase0:
+        s_wait_alu 0xfffe
         s_add_u32 s44, s21, 1
         s_cmp_lt_u32 s44, s10
         s_cbranch_scc0 .Llast0
@@ -440,6 +441,7 @@
         v_fmac_f32_dpp v130, v31, v132 row_share:6 row_mask:0xf bank_mask:0xf
         v_fmac_f32_dpp v131, v31, v132 row_share:7 row_mask:0xf bank_mask:0xf
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc0 .Ldone
 .Lphase1:
@@ -760,6 +762,7 @@
         v_fmac_f32_dpp v130, v39, v132 row_share:6 row_mask:0xf bank_mask:0xf
         v_fmac_f32_dpp v131, v39, v132 row_share:7 row_mask:0xf bank_mask:0xf
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lphase0
 .Ldone:

@@ -590,6 +590,7 @@
         s_add_u32 s24, s14, s47
         s_add_u32 s25, s24, 31
         s_add_u32 s55, s14, s17
+        s_wait_alu 0xfffe
         s_mov_b32 s34, s55
         s_min_u32 s25, s25, s55
         s_lshr_b32 s25, s25, 4
@@ -604,20 +605,26 @@
         s_add_u32 s61, s48, 0
         s_and_b32 s55, s61, 7
         // a key pair's 32 bytes, a value pair's two transposed tiles of 256
+        s_wait_alu 0xfffe
         s_lshl_b32 s66, s55, 5
         s_lshl_b32 s54, s55, 9
         s_cmp_ge_u32 s61, 8
+        s_wait_alu 0xfffe
         s_cselect_b32 s66, s54, s66
         s_cselect_b32 s55, 4096, 0
+        s_wait_alu 0xfffe
         s_add_u32 s56, s54, s55
         s_add_u32 s62, s48, 12
         s_and_b32 s55, s62, 7
         // a key pair's 32 bytes, a value pair's two transposed tiles of 256
+        s_wait_alu 0xfffe
         s_lshl_b32 s67, s55, 5
         s_lshl_b32 s54, s55, 9
         s_cmp_ge_u32 s62, 8
+        s_wait_alu 0xfffe
         s_cselect_b32 s67, s54, s67
         s_cselect_b32 s55, 4096, 0
+        s_wait_alu 0xfffe
         s_add_u32 s57, s54, s55
         // the first tile's operands
         s_lshl_b32 s42, s27, 2
@@ -658,12 +665,14 @@
         s_wait_storecnt 0x0
         // **Staged as they lie**: a pair's sixteen bytes a lane
         s_add_u32 s54, s56, s50
+        s_wait_alu 0xfffe
         v_add_u32 v225, s54, v220
         ds_store_b128 v225, v[208:211]
 .Lstaged0:
         s_cmp_lt_u32 s62, 16
         s_cbranch_scc0 .Lstaged1
         s_add_u32 s54, s57, s50
+        s_wait_alu 0xfffe
         v_add_u32 v225, s54, v220
         ds_store_b128 v225, v[212:215]
 .Lstaged1:
@@ -673,12 +682,14 @@
         // the next tile, or this one again when it is the last
         s_add_u32 s59, s27, 1
         s_sub_u32 s55, s25, 1
+        s_wait_alu 0xfffe
         s_min_u32 s59, s59, s55
         s_lshl_b32 s42, s59, 2
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_mul_i32 s43, s43, 16640
+        s_wait_alu 0xfffe
         s_mov_b32 s45, s43
         v_add_u32 v218, s43, v231
         v_add_u32 v219, s43, v232
@@ -718,72 +729,104 @@
         // with it; a position past the chunk's last counts as zero (the scales arrived
         // with the table entry the next tile's issue waited for)
         s_add_u32 s55, s26, 15
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cbranch_scc1 .Lwhole
         s_add_u32 s55, s26, 0
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s88, s88, 0
         s_add_u32 s55, s26, 1
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s89, s89, 0
         s_add_u32 s55, s26, 2
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s90, s90, 0
         s_add_u32 s55, s26, 3
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s91, s91, 0
         s_add_u32 s55, s26, 4
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s92, s92, 0
         s_add_u32 s55, s26, 5
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s93, s93, 0
         s_add_u32 s55, s26, 6
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s94, s94, 0
         s_add_u32 s55, s26, 7
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s95, s95, 0
         s_add_u32 s55, s26, 8
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s96, s96, 0
         s_add_u32 s55, s26, 9
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s97, s97, 0
         s_add_u32 s55, s26, 10
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s98, s98, 0
         s_add_u32 s55, s26, 11
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s99, s99, 0
         s_add_u32 s55, s26, 12
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s100, s100, 0
         s_add_u32 s55, s26, 13
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s101, s101, 0
         s_add_u32 s55, s26, 14
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s102, s102, 0
         s_add_u32 s55, s26, 15
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s34
         s_cselect_b32 s103, s103, 0
 .Lwhole:
         s_max_num_f32 s55, s88, s89
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s90
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s91
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s92
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s93
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s94
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s95
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s96
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s97
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s98
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s99
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s100
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s101
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s102
+        s_wait_alu 0xfffe
         s_max_num_f32 s55, s55, s103
+        s_wait_alu 0xfffe
         s_cmp_lt_f32 s36, s55
         s_cbranch_scc0 .Lscaled
         v_mov_b32 v225, s55
@@ -792,6 +835,7 @@
         v_ldexp_f32 v228, 1.0, v227
         v_ldexp_f32 v229, 0x3fc00000, v226
         v_ldexp_f32 v227, 1.0, v226
+        s_wait_alu 0xf1ff
         v_mul_f32 v230, s37, v228
         v_mul_f32 v40, v40, v230
         v_mul_f32 v41, v41, v230
@@ -999,32 +1043,41 @@
         // **The causal mask on the diagonal tile only**: a tile whose last key is at or
         // before the workgroup's first query is seen whole by every row
         s_add_u32 s55, s26, 15
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s55, s24
         s_cbranch_scc1 .Lseen
         v_add_u32 v225, s26, v222
         v_add_u32 v226, 0, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v168, v224, v168, vcc_lo
         v_add_u32 v226, 1, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v169, v224, v169, vcc_lo
         v_add_u32 v226, 2, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v170, v224, v170, vcc_lo
         v_add_u32 v226, 3, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v171, v224, v171, vcc_lo
         v_add_u32 v226, 4, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v172, v224, v172, vcc_lo
         v_add_u32 v226, 5, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v173, v224, v173, vcc_lo
         v_add_u32 v226, 6, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v174, v224, v174, vcc_lo
         v_add_u32 v226, 7, v225
         v_cmp_le_u32_e32 vcc_lo, v226, v223
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v175, v224, v175, vcc_lo
 .Lseen:
         // this lane's half of the tile's row maximum, over the running one
@@ -1046,12 +1099,14 @@
         v_cmp_lt_f32_e32 vcc_lo, 0x41000000, v225
         s_cmp_eq_u32 s27, 0
         s_cselect_b32 vcc_lo, exec_lo, vcc_lo
+        s_wait_alu 0xfffe
         s_cbranch_vccz .Lkept
         v_permlanex16_b32 v226, v225, s28, s29
         v_max_f32 v225, v225, v226
         v_cmp_lt_f32_e32 vcc_lo, 0x41000000, v225
         s_cselect_b32 vcc_lo, exec_lo, vcc_lo
         // how far each row's maximum moves: its tile maximum or nothing
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v227, 0, v225, vcc_lo
         v_add_f32 v216, v216, v227
         v_sub_f32 v233, 0, v216
@@ -1266,12 +1321,14 @@
         s_xor_b32 s50, s50, 8192
         s_add_u32 s26, s26, 16
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s25
         s_cbranch_scc1 .Lkeytile
         // the output transposed back by the address rather than by a shuffle, times 2^G
         v_permlanex16_b32 v225, v217, s28, s29
         v_add_f32 v217, v217, v225
         v_rcp_f32 v225, v217
+        s_wait_alu 0xf1ff
         v_mul_f32 v225, s37, v225
         v_mul_f32 v40, v40, v225
         v_mul_f32 v41, v41, v225

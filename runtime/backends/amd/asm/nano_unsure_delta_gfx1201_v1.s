@@ -48,18 +48,22 @@
         v_add_nc_u32 v4, s36, v3
         v_add_nc_u32 v5, s36, v4
         s_lshl_b32 s37, s12, 11
+        s_wait_alu 0xfffe
         s_add_u32 s37, s37, s34
         s_lshl_b32 s38, s12, 8
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s37
         v_add_nc_u32 v7, s38, v6
         v_add_nc_u32 v8, s38, v7
         s_lshl_b32 s39, s18, 2
         s_lshl_b32 s42, s12, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v9, s39
         v_add_nc_u32 v10, s42, v9
         v_add_nc_u32 v11, s42, v10
         v_add_nc_u32 v12, s42, v11
         s_lshl_b32 s43, s17, 11
+        s_wait_alu 0xfffe
         v_add_nc_u32 v13, s43, v1
         v_mov_b32 v14, s34
         s_sub_u32 s29, s23, 1

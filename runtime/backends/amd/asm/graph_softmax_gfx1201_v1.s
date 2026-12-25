@@ -77,9 +77,12 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_cmp_gt_f32 vcc_lo, v5, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v5, vcc_lo
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s21
         s_add_u32 s20, s20, 32
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s20, s9
         s_cbranch_scc1 .Lmaximum
         // the lanes folded in order: s22 = m
@@ -87,10 +90,12 @@
         s_mov_b32 s24, 1
 .Lfold:
         v_readlane_b32 s25, v3, s24
+        s_wait_alu 0xf1ff
         v_cmp_gt_f32_e64 s26, s25, s22
         s_cmp_lg_u32 s26, 0
         s_cselect_b32 s22, s25, s22
         s_add_u32 s24, s24, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s24, 32
         s_cbranch_scc1 .Lfold
         // m = x0 where x0 is NaN (a NaN is never greater, so only the first is kept)
@@ -99,6 +104,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_readfirstlane_b32 s23, v5
+        s_wait_alu 0xf1ff
         v_cmp_u_f32_e64 s26, s23, s23
         s_cmp_lg_u32 s26, 0
         s_cselect_b32 s22, s23, s22
@@ -106,6 +112,7 @@
         v_mov_b32 v10, 0
         s_mov_b32 s20, 0
 .Lsum:
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s20, v1
         v_cmp_gt_u32 vcc_lo, s9, v4
         s_and_saveexec_b32 s21, vcc_lo
@@ -165,11 +172,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -182,6 +191,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -192,24 +202,30 @@
         v_cvt_f32_f64 v5, v[14:15]
         // e kept in the destination, so the quotient pass reads it instead of computing it again
         global_store_dword v4, v5, s[18:19]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s21
         // the chunk's e added in ascending order: s26 = its length
         s_sub_u32 s26, s9, s20
         s_min_u32 s26, s26, 32
         s_mov_b32 s24, 0
 .Lsum_lane:
+        s_wait_alu 0xfffe
         v_readlane_b32 s25, v5, s24
+        s_wait_alu 0xf1ff
         v_add_f32 v10, s25, v10
         s_add_u32 s24, s24, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s24, s26
         s_cbranch_scc1 .Lsum_lane
         s_add_u32 s20, s20, 32
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s20, s9
         s_cbranch_scc1 .Lsum
         // pass 3: y = e / s, e read back from the destination (each lane its own elements)
         s_wait_storecnt 0x0
         s_mov_b32 s20, 0
 .Lquotient:
+        s_wait_alu 0xfffe
         v_add_nc_u32 v4, s20, v1
         v_cmp_gt_u32 vcc_lo, s9, v4
         s_and_saveexec_b32 s21, vcc_lo
@@ -227,11 +243,14 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v5, v12, v10, v5
         global_store_dword v4, v5, s[18:19]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s21
         s_add_u32 s20, s20, 32
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s20, s9
         s_cbranch_scc1 .Lquotient
 .Ldone:
@@ -352,65 +371,81 @@
         s_cmp_le_u32 s9, 1
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v25, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v25, vcc_lo
         s_cmp_le_u32 s9, 2
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v26, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v26, vcc_lo
         s_cmp_le_u32 s9, 3
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v27, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v27, vcc_lo
         s_cmp_le_u32 s9, 4
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v28, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v28, vcc_lo
         s_cmp_le_u32 s9, 5
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v29, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v29, vcc_lo
         s_cmp_le_u32 s9, 6
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v30, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v30, vcc_lo
         s_cmp_le_u32 s9, 7
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v31, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v31, vcc_lo
         s_cmp_le_u32 s9, 8
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v32, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v32, vcc_lo
         s_cmp_le_u32 s9, 9
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v33, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v33, vcc_lo
         s_cmp_le_u32 s9, 10
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v34, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v34, vcc_lo
         s_cmp_le_u32 s9, 11
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v35, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v35, vcc_lo
         s_cmp_le_u32 s9, 12
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v36, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v36, vcc_lo
         s_cmp_le_u32 s9, 13
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v37, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v37, vcc_lo
         s_cmp_le_u32 s9, 14
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v38, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v38, vcc_lo
         s_cmp_le_u32 s9, 15
         s_cbranch_scc1 .Llane_maximum_done
         v_cmp_gt_f32 vcc_lo, v39, v3
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v39, vcc_lo
 .Llane_maximum_done:
         v_cmp_u_f32 vcc_lo, v24, v24
+        s_wait_alu 0xfffd
         v_cndmask_b32 v3, v3, v24, vcc_lo
         // pass 2: e in place of x, s = e + s from +0 in ascending order
         v_mov_b32 v10, 0
@@ -465,11 +500,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -544,11 +581,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -561,6 +600,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -623,11 +663,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -640,6 +682,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -702,11 +745,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -719,6 +764,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -781,11 +827,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -798,6 +846,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -860,11 +909,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -877,6 +928,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -939,11 +991,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -956,6 +1010,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1018,11 +1073,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1035,6 +1092,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1097,11 +1155,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1114,6 +1174,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1176,11 +1237,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1193,6 +1256,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1255,11 +1319,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1272,6 +1338,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1334,11 +1401,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1351,6 +1420,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1413,11 +1483,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1430,6 +1502,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1492,11 +1565,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1509,6 +1584,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1571,11 +1647,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1588,6 +1666,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1650,11 +1729,13 @@
         v_mov_b32 v18, 0x3ff
         v_add_nc_u32 v22, 0xfffffc01, v11
         v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v18, vcc_lo
         v_cndmask_b32 v17, v17, v22, vcc_lo
         v_mov_b32 v18, 0xfffffc18
         v_add_nc_u32 v22, 0x3e8, v11
         v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v16, v22, vcc_lo
         v_cndmask_b32 v17, v17, v18, vcc_lo
         // 2^a and 2^b from their exponent bits
@@ -1667,6 +1748,7 @@
         v_mul_f64 v[14:15], v[14:15], v[18:19]
         v_mul_f64 v[14:15], v[14:15], v[20:21]
         // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v14, v14, 0, s36
         v_cndmask_b32_e64 v15, v15, 0, s36
         v_cndmask_b32_e64 v14, v14, 0, s35
@@ -1688,6 +1770,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v24, v12, v10, v24
         s_cmp_le_u32 s9, 1
@@ -1702,6 +1785,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v25, v12, v10, v25
         s_cmp_le_u32 s9, 2
@@ -1716,6 +1800,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v26, v12, v10, v26
         s_cmp_le_u32 s9, 3
@@ -1730,6 +1815,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v27, v12, v10, v27
         s_cmp_le_u32 s9, 4
@@ -1744,6 +1830,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v28, v12, v10, v28
         s_cmp_le_u32 s9, 5
@@ -1758,6 +1845,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v29, v12, v10, v29
         s_cmp_le_u32 s9, 6
@@ -1772,6 +1860,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v30, v12, v10, v30
         s_cmp_le_u32 s9, 7
@@ -1786,6 +1875,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v31, v12, v10, v31
         s_cmp_le_u32 s9, 8
@@ -1800,6 +1890,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v32, v12, v10, v32
         s_cmp_le_u32 s9, 9
@@ -1814,6 +1905,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v33, v12, v10, v33
         s_cmp_le_u32 s9, 10
@@ -1828,6 +1920,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v34, v12, v10, v34
         s_cmp_le_u32 s9, 11
@@ -1842,6 +1935,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v35, v12, v10, v35
         s_cmp_le_u32 s9, 12
@@ -1856,6 +1950,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v36, v12, v10, v36
         s_cmp_le_u32 s9, 13
@@ -1870,6 +1965,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v37, v12, v10, v37
         s_cmp_le_u32 s9, 14
@@ -1884,6 +1980,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v38, v12, v10, v38
         s_cmp_le_u32 s9, 15
@@ -1898,6 +1995,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v39, v12, v10, v39
 .Llane_quotient_done:

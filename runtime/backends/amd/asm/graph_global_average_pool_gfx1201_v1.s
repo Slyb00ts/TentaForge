@@ -21,6 +21,7 @@
         s_lshr_b32 s13, s9, 8
         s_and_b32 s14, s9, 255
 .Ltree_batch:
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s13, 8
         s_cbranch_scc1 .Ltree_single
         global_load_dword v4, v2, s[6:7]
@@ -51,6 +52,7 @@
         s_sub_co_u32 s13, s13, 8
         s_branch .Ltree_batch
 .Ltree_single:
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s13, 0
         s_cbranch_scc1 .Ltree_extra
         global_load_dword v4, v2, s[6:7]
@@ -68,6 +70,7 @@
         s_wait_loadcnt 0x0
         v_add_f32 v3, v3, v4
 .Ltree_partials:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s15
         // the 256 partials into local memory, partial t at 4t
         v_lshlrev_b32 v5, 2, v0
@@ -900,6 +903,7 @@
         v_add_f32 v3, v3, v85
         v_add_f32 v3, v3, v86
         v_add_f32 v3, v3, v87
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s19
         s_cmp_lg_u32 s20, 0
         s_cbranch_scc1 .Lwave_chunk
@@ -921,6 +925,7 @@
         v_mov_b32 v3, 0
         s_mov_b32 s14, s9
 .Lbatch:
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s14, 8
         s_cbranch_scc1 .Ltail
         global_load_dword v4, v2, s[6:7] offset:0
@@ -945,6 +950,7 @@
         s_sub_u32 s14, s14, 8
         s_branch .Lbatch
 .Ltail:
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s14, 0
         s_cbranch_scc1 .Lmean
         global_load_dword v4, v2, s[6:7]

@@ -3477,6 +3477,7 @@ readout:
         v_cndmask_b32 v23, v23, v3, s23
         s_min_u32 s18, s16, s17
         s_max_u32 s19, s16, s17
+        s_wait_alu 0xfffe
         s_add_u32 s18, s18, s14
         s_add_u32 s19, s19, s14
         s_wait_alu 0

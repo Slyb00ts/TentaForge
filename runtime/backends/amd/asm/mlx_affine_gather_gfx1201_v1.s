@@ -18,6 +18,7 @@
         // the step: a header of 32 >> group-shift bytes, then 16 * bits of codes
         s_lshr_b32 s15, 32, s12
         s_lshl_b32 s16, s11, 4
+        s_wait_alu 0xfffe
         s_add_u32 s16, s15, s16
         s_lshl_b32 s17, s16, 5
         s_mul_i32 s24, s10, s17
@@ -50,6 +51,7 @@
         v_cndmask_b32 v12, 0, v12, vcc_lo
         v_add_u32 v12, v9, v12
         s_lshl_b32 s21, 1, s11
+        s_wait_alu 0xfffe
         s_add_i32 s21, s21, -1
         // the column's pair: 8 * (column >> (5 + group-shift)) into the step
         s_add_u32 s22, s12, 5
@@ -73,6 +75,7 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_alignbit_b32 v23, v20, v19, v10
+        s_wait_alu 0xfffe
         v_and_b32 v23, s21, v23
         v_cvt_f32_u32 v23, v23
         // s * q + b with one rounding, which is the reference's value
@@ -83,6 +86,7 @@
         v_add_u32 v18, s17, v18
         v_add_u32 v3, 0x200, v3
         s_add_u32 s23, s23, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s23, s10
         s_cbranch_scc1 .Lstep
         s_wait_loadcnt 0x0

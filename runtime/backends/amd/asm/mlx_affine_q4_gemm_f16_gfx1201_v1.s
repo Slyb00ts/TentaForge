@@ -1454,7 +1454,9 @@
         v_add_u32 v215, 4096, v215
         v_add_u32 v216, 4096, v216
         v_add_u32 v217, 4096, v217
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lstep
         // the result, token major

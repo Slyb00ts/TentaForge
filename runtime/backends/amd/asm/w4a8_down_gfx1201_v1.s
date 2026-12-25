@@ -55,11 +55,13 @@
         v_lshl_add_u32 v2, v35, 2, v2
         // a lane past the plane's R rows reads nothing and writes nothing
         s_lshl_b32 s43, s22, 5
+        s_wait_alu 0xfffe
         v_add_nc_u32 v36, s43, v1
         v_cmp_gt_u32 vcc_lo, s16, v36
         s_and_saveexec_b32 s105, vcc_lo
         // this wave's piece sums go to [row][piece][group row] of the group segment
         s_mul_i32 s23, s31, 32
+        s_wait_alu 0xfffe
         v_add_nc_u32 v76, s23, v1
         v_lshlrev_b32 v76, 2, v76
         s_mov_b32 s32, 0
@@ -152,6 +154,7 @@
         s_mov_b32 s36, s29
         s_mov_b32 s2, s29
         s_mul_i32 s23, s29, 272
+        s_wait_alu 0xfffe
         s_add_u32 s34, s24, s23
         s_addc_u32 s35, s25, 0
         s_lshl_b32 s37, s29, 5
@@ -217,6 +220,7 @@
 .Ldn_loaded0_0:
         // this block's weights: the blocks issued after it may still be in flight
         s_sub_u32 s23, s2, s36
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s23, 3
         s_cbranch_scc1 .Ldn_wait0_2
         s_cmp_eq_u32 s23, 2
@@ -625,6 +629,7 @@
 .Ldn_loaded1_0:
         // this block's weights: the blocks issued after it may still be in flight
         s_sub_u32 s23, s2, s36
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s23, 3
         s_cbranch_scc1 .Ldn_wait1_2
         s_cmp_eq_u32 s23, 2
@@ -1033,6 +1038,7 @@
 .Ldn_loaded2_0:
         // this block's weights: the blocks issued after it may still be in flight
         s_sub_u32 s23, s2, s36
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s23, 3
         s_cbranch_scc1 .Ldn_wait2_2
         s_cmp_eq_u32 s23, 2
@@ -1435,6 +1441,7 @@
         s_cmp_ge_u32 s104, s33
         s_cbranch_scc1 .Ldn_half0_done
         s_mul_i32 s23, s104, 1024
+        s_wait_alu 0xfffe
         v_add_nc_u32 v78, s23, v77
         ds_load_b32 v6, v78 offset:0
         ds_load_b32 v7, v78 offset:128
@@ -1454,12 +1461,17 @@
         v_add_f32 v30, v22, v23
         // the pair this row is
         s_add_u32 s23, s26, s32
+        s_wait_alu 0xfffe
         s_add_u32 s23, s23, s104
         v_cmp_u_f32 vcc_lo, v30, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v30, v30, 0x7fc00000, vcc_lo
+        s_wait_alu 0xfffe
         s_mul_i32 s23, s23, s16
         s_lshl_b32 s43, s22, 5
+        s_wait_alu 0xfffe
         s_add_u32 s23, s23, s43
+        s_wait_alu 0xfffe
         v_add_nc_u32 v32, s23, v1
         v_lshlrev_b32 v32, 2, v32
         global_store_dword v32, v30, s[12:13]
@@ -1468,6 +1480,7 @@
         s_cmp_ge_u32 s104, s33
         s_cbranch_scc1 .Ldn_half1_done
         s_mul_i32 s23, s104, 1024
+        s_wait_alu 0xfffe
         v_add_nc_u32 v78, s23, v77
         ds_load_b32 v6, v78 offset:0
         ds_load_b32 v7, v78 offset:128
@@ -1487,12 +1500,17 @@
         v_add_f32 v30, v22, v23
         // the pair this row is
         s_add_u32 s23, s26, s32
+        s_wait_alu 0xfffe
         s_add_u32 s23, s23, s104
         v_cmp_u_f32 vcc_lo, v30, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v30, v30, 0x7fc00000, vcc_lo
+        s_wait_alu 0xfffe
         s_mul_i32 s23, s23, s16
         s_lshl_b32 s43, s22, 5
+        s_wait_alu 0xfffe
         s_add_u32 s23, s23, s43
+        s_wait_alu 0xfffe
         v_add_nc_u32 v32, s23, v1
         v_lshlrev_b32 v32, 2, v32
         global_store_dword v32, v30, s[12:13]

@@ -663,6 +663,7 @@
         global_store_dwordx4 v7, v[56:59], s[16:17]
 .Lnohalf0:
         v_mul_f32 v8, v6, v8
+        s_wait_alu 0xfffe
         v_maximum_f32 v8, s27, v8
         v_minimum_f32 v8, s26, v8
         v_mul_f32 v9, v6, v9
@@ -747,6 +748,7 @@
         v_lshlrev_b32 v7, 7, v2
         v_add_u32 v7, s21, v7
         global_store_dwordx2 v7, v[60:61], s[8:9]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s25
         v_add_u32 v2, 512, v0
         v_cmp_gt_u32_e32 vcc_lo, s19, v2
@@ -801,6 +803,7 @@
         v_lshlrev_b32 v7, 7, v2
         v_add_u32 v7, s21, v7
         global_store_dwordx2 v7, v[60:61], s[8:9]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s25
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
@@ -1302,6 +1305,7 @@
         v_cmp_gt_u32_e32 vcc_lo, s19, v2
         s_and_saveexec_b32 s25, vcc_lo
         v_mul_f32 v8, v6, v8
+        s_wait_alu 0xfffe
         v_maximum_f32 v8, s27, v8
         v_minimum_f32 v8, s26, v8
         v_mul_f32 v9, v6, v9

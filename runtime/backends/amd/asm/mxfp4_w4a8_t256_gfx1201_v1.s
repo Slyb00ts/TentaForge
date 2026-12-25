@@ -112,10 +112,12 @@
         // two of the up projection's, so a lane holds the gate and up of the same features
         s_mov_b32 s61, 2048
         s_cmp_eq_u32 s38, 2
+        s_wait_alu 0xfffe
         s_cselect_b32 s61, 4096, s61
         s_cselect_b32 s39, 11, 12
         s_lshl_b32 s39, s28, s39
         v_add_u32 v220, s39, v221
+        s_wait_alu 0xfffe
         v_add_u32 v223, s61, v220
         // the staging store: row tile r / 16, lane (t % 2) * 16 + r % 16
         v_lshrrev_b32 v11, 4, v5
@@ -796,8 +798,10 @@
         v_and_or_b32 v213, v199, s23, v213
         ds_store_b64 v219, v[212:213] offset:8960
         // the next step's scales and codes, the last step's again on the last
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s24
         s_cselect_b32 s39, s26, 0
+        s_wait_alu 0xfffe
         v_add_u32 v7, s39, v7
         v_add_u32 v222, s39, v222
         global_load_dwordx2 v[200:201], v7, s[56:57]
@@ -900,7 +904,9 @@
         s_cbranch_scc1 .Lglu
         // each value times 2^(r - 127) of its row and the scale of its token
         s_lshl_b32 s39, s29, 6
+        s_wait_alu 0xfffe
         s_add_u32 s39, s39, s19
+        s_wait_alu 0xfffe
         v_add_u32 v214, s39, v3
         v_lshlrev_b32 v215, 2, v214
         global_load_dword v136, v215, s[30:31] offset:0
@@ -1524,6 +1530,7 @@
         global_store_dwordx4 v217, v[28:31], s[34:35] offset:144
         global_store_dwordx4 v217, v[32:35], s[34:35] offset:192
         global_store_dwordx4 v217, v[36:39], s[34:35] offset:208
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
         v_add_u32 v217, 16, v214
         v_cmp_gt_u32_e32 vcc_lo, s33, v217
@@ -1539,6 +1546,7 @@
         global_store_dwordx4 v217, v[60:63], s[34:35] offset:144
         global_store_dwordx4 v217, v[64:67], s[34:35] offset:192
         global_store_dwordx4 v217, v[68:71], s[34:35] offset:208
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
         v_add_u32 v217, 32, v214
         v_cmp_gt_u32_e32 vcc_lo, s33, v217
@@ -1554,6 +1562,7 @@
         global_store_dwordx4 v217, v[92:95], s[34:35] offset:144
         global_store_dwordx4 v217, v[96:99], s[34:35] offset:192
         global_store_dwordx4 v217, v[100:103], s[34:35] offset:208
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
         v_add_u32 v217, 48, v214
         v_cmp_gt_u32_e32 vcc_lo, s33, v217
@@ -1569,6 +1578,7 @@
         global_store_dwordx4 v217, v[124:127], s[34:35] offset:144
         global_store_dwordx4 v217, v[128:131], s[34:35] offset:192
         global_store_dwordx4 v217, v[132:135], s[34:35] offset:208
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
 .Lnomirror:
         s_wait_loadcnt 0x0
@@ -1865,6 +1875,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v144, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Lcompressednomirror0
@@ -1879,6 +1890,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v144, s[34:35]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_mov_b32 exec_lo, s39
 .Lcompressednomirror0:
@@ -2010,6 +2022,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v145, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Lcompressednomirror1
@@ -2024,6 +2037,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v145, s[34:35]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_mov_b32 exec_lo, s39
 .Lcompressednomirror1:
@@ -2155,6 +2169,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v146, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Lcompressednomirror2
@@ -2169,6 +2184,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v146, s[34:35]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_mov_b32 exec_lo, s39
 .Lcompressednomirror2:
@@ -2300,6 +2316,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v147, s[4:5]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Lcompressednomirror3
@@ -2314,6 +2331,7 @@
         v_cmp_gt_u32_e32 vcc_lo, 16, v1
         s_and_saveexec_b32 s47, vcc_lo
         global_store_dword v160, v147, s[34:35]
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s47
         s_mov_b32 exec_lo, s39
 .Lcompressednomirror3:
@@ -2326,7 +2344,9 @@
         // tile, a lane's eight values where its E4M3 operand will be
 .Lglu:
         s_lshl_b32 s39, s29, 6
+        s_wait_alu 0xfffe
         s_add_u32 s39, s39, s19
+        s_wait_alu 0xfffe
         v_add_u32 v214, s39, v3
         v_lshlrev_b32 v215, 2, v214
         global_load_dword v136, v215, s[30:31] offset:0
@@ -3102,6 +3122,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v9
         v_mul_f32 v9, v141, v25
@@ -3129,6 +3150,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v10
         v_mul_f32 v10, v141, v26
@@ -3156,6 +3178,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v11
         v_mul_f32 v11, v141, v27
@@ -3183,6 +3206,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v12
         v_mul_f32 v12, v141, v28
@@ -3210,6 +3234,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v13
         v_mul_f32 v13, v141, v29
@@ -3237,6 +3262,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v14
         v_mul_f32 v14, v141, v30
@@ -3264,6 +3290,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v15
         v_mul_f32 v15, v141, v31
@@ -3291,6 +3318,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v16
         v_mul_f32 v16, v141, v32
@@ -3318,6 +3346,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v17
         v_mul_f32 v17, v141, v33
@@ -3345,6 +3374,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v18
         v_mul_f32 v18, v141, v34
@@ -3372,6 +3402,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v19
         v_mul_f32 v19, v141, v35
@@ -3399,6 +3430,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v20
         v_mul_f32 v20, v141, v36
@@ -3426,6 +3458,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v21
         v_mul_f32 v21, v141, v37
@@ -3453,6 +3486,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v22
         v_mul_f32 v22, v141, v38
@@ -3480,6 +3514,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v23
         v_mul_f32 v23, v141, v39
@@ -3507,6 +3542,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v40
         v_mul_f32 v40, v141, v56
@@ -3534,6 +3570,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v41
         v_mul_f32 v41, v141, v57
@@ -3561,6 +3598,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v42
         v_mul_f32 v42, v141, v58
@@ -3588,6 +3626,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v43
         v_mul_f32 v43, v141, v59
@@ -3615,6 +3654,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v44
         v_mul_f32 v44, v141, v60
@@ -3642,6 +3682,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v45
         v_mul_f32 v45, v141, v61
@@ -3669,6 +3710,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v46
         v_mul_f32 v46, v141, v62
@@ -3696,6 +3738,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v47
         v_mul_f32 v47, v141, v63
@@ -3723,6 +3766,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v48
         v_mul_f32 v48, v141, v64
@@ -3750,6 +3794,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v49
         v_mul_f32 v49, v141, v65
@@ -3777,6 +3822,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v50
         v_mul_f32 v50, v141, v66
@@ -3804,6 +3850,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v51
         v_mul_f32 v51, v141, v67
@@ -3831,6 +3878,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v52
         v_mul_f32 v52, v141, v68
@@ -3858,6 +3906,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v53
         v_mul_f32 v53, v141, v69
@@ -3885,6 +3934,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v54
         v_mul_f32 v54, v141, v70
@@ -3912,6 +3962,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v55
         v_mul_f32 v55, v141, v71
@@ -3939,6 +3990,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v72
         v_mul_f32 v72, v141, v88
@@ -3966,6 +4018,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v73
         v_mul_f32 v73, v141, v89
@@ -3993,6 +4046,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v74
         v_mul_f32 v74, v141, v90
@@ -4020,6 +4074,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v75
         v_mul_f32 v75, v141, v91
@@ -4047,6 +4102,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v76
         v_mul_f32 v76, v141, v92
@@ -4074,6 +4130,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v77
         v_mul_f32 v77, v141, v93
@@ -4101,6 +4158,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v78
         v_mul_f32 v78, v141, v94
@@ -4128,6 +4186,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v79
         v_mul_f32 v79, v141, v95
@@ -4155,6 +4214,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v80
         v_mul_f32 v80, v141, v96
@@ -4182,6 +4242,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v81
         v_mul_f32 v81, v141, v97
@@ -4209,6 +4270,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v82
         v_mul_f32 v82, v141, v98
@@ -4236,6 +4298,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v83
         v_mul_f32 v83, v141, v99
@@ -4263,6 +4326,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v84
         v_mul_f32 v84, v141, v100
@@ -4290,6 +4354,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v85
         v_mul_f32 v85, v141, v101
@@ -4317,6 +4382,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v86
         v_mul_f32 v86, v141, v102
@@ -4344,6 +4410,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v87
         v_mul_f32 v87, v141, v103
@@ -4371,6 +4438,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v104
         v_mul_f32 v104, v141, v120
@@ -4398,6 +4466,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v105
         v_mul_f32 v105, v141, v121
@@ -4425,6 +4494,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v106
         v_mul_f32 v106, v141, v122
@@ -4452,6 +4522,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v107
         v_mul_f32 v107, v141, v123
@@ -4479,6 +4550,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v108
         v_mul_f32 v108, v141, v124
@@ -4506,6 +4578,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v109
         v_mul_f32 v109, v141, v125
@@ -4533,6 +4606,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v110
         v_mul_f32 v110, v141, v126
@@ -4560,6 +4634,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v111
         v_mul_f32 v111, v141, v127
@@ -4587,6 +4662,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v112
         v_mul_f32 v112, v141, v128
@@ -4614,6 +4690,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v113
         v_mul_f32 v113, v141, v129
@@ -4641,6 +4718,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v114
         v_mul_f32 v114, v141, v130
@@ -4668,6 +4746,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v115
         v_mul_f32 v115, v141, v131
@@ -4695,6 +4774,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v116
         v_mul_f32 v116, v141, v132
@@ -4722,6 +4802,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v117
         v_mul_f32 v117, v141, v133
@@ -4749,6 +4830,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v118
         v_mul_f32 v118, v141, v134
@@ -4776,6 +4858,7 @@
         v_fma_f32 v147, v143, v146, v145
         v_fmac_f32 v146, v147, v144
         v_fmac_f32 v145, v143, v146
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v143, v145, v144, v146
         v_div_fixup_f32 v141, v143, v142, v119
         v_mul_f32 v119, v141, v135
@@ -4867,19 +4950,26 @@
         global_atomic_max_u32 v215, v137, s[54:55] offset:64
         global_atomic_max_u32 v215, v138, s[54:55] offset:128
         global_atomic_max_u32 v215, v139, s[54:55] offset:192
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s39
         // the wide tile: token tile T, feature tile f at (T * features / 16 + f) * 512
         s_lshl_b32 s41, s15, 4
         s_lshl_b32 s42, s29, 2
+        s_wait_alu 0xfffe
         s_add_u32 s41, s41, s42
+        s_wait_alu 0xfffe
         s_mul_i32 s41, s41, s11
+        s_wait_alu 0xfffe
         s_lshl_b32 s41, s41, 5
         s_lshl_b32 s42, s60, 5
+        s_wait_alu 0xfffe
         s_add_u32 s41, s41, s42
         s_lshl_b32 s42, s28, 10
+        s_wait_alu 0xfffe
         s_add_u32 s41, s41, s42
         s_lshl_b32 s44, s11, 5
         v_lshlrev_b32 v217, 4, v1
+        s_wait_alu 0xfffe
         v_add_u32 v217, s41, v217
         v_cvt_f16_f32 v148, v8
         v_cvt_f16_f32 v149, v9
@@ -5002,6 +5092,7 @@
         s_add_i32 s24, s10, -1
         s_mov_b32 s21, 0
 .Lscan:
+        s_wait_alu 0xfffe
         v_min_u32 v13, s24, v12
         v_mad_u32_u24 v13, v13, s26, v7
         global_load_dwordx2 v[14:15], v13, s[6:7]

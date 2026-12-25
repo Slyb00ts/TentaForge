@@ -31,12 +31,15 @@
         v_add_u32 v2, s22, v0
         v_lshlrev_b32 v2, 2, v2
         s_mul_i32 s22, s21, s18
+        s_wait_alu 0xfffe
         v_add_u32 v3, s22, v0
         v_lshlrev_b32 v3, 2, v3
         s_mul_i32 s22, s21, s19
+        s_wait_alu 0xfffe
         v_add_u32 v4, s22, v0
         v_lshlrev_b32 v4, 2, v4
         s_mul_i32 s22, s21, s20
+        s_wait_alu 0xfffe
         v_add_u32 v5, s22, v0
         v_lshlrev_b32 v5, 2, v5
         // operation 10 packs a BF16 exchange's partial (TF-P02-104), and an addition whose
@@ -193,6 +196,7 @@
         v_bfe_u32 v9, v7, 16, 1
         v_add3_u32 v9, v7, v9, 0x7fff
         v_cmp_u_f32 vcc_lo, v7, v7
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v9, v9, 0x7fc00000, vcc_lo
         v_and_b32 v7, 0xffff0000, v9
         s_branch .Lread_b

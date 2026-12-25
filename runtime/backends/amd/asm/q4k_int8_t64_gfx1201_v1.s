@@ -62,9 +62,12 @@
         v_add_u32 v195, v7, v195
         // the part's first superblock; the half's codes 16 bytes on
         s_mul_i32 s25, s55, s23
+        s_wait_alu 0xfffe
         v_add_u32 v195, s25, v195
         s_lshl_b32 s25, s29, 4
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, 16
+        s_wait_alu 0xfffe
         v_add_u32 v196, s25, v195
         // its fragment stores: row tile r / 16 at lane r % 16, matrix step h (and 2 + h for the high nibbles)
         v_lshrrev_b32 v7, 4, v5
@@ -72,6 +75,7 @@
         v_and_b32 v8, 15, v5
         v_lshl_add_u32 v197, v8, 3, v7
         s_lshl_b32 s25, s29, 11
+        s_wait_alu 0xfffe
         v_add_u32 v197, s25, v197
         // and its row's pair: PAIRS_AT + row * 8
         v_lshl_add_u32 v198, v5, 3, 16384
@@ -80,8 +84,10 @@
         s_lshr_b32 s31, s28, 1
         // the fragment reads: row tile tn * s30 + j at the lane, and its pairs at row 16 (tn * s30) + lane % 16
         s_mul_i32 s25, s30, 1024
+        s_wait_alu 0xfffe
         v_lshl_add_u32 v193, v1, 3, s25
         s_mul_i32 s25, s30, 64
+        s_wait_alu 0xfffe
         v_add_u32 v8, s25, v3
         v_lshl_add_u32 v194, v8, 3, 16384
         // the wave's sixteen-token groups: g_i = s21 / 16 + s31 * tm + i; their tiles' bases, superblocks * 16 tiles a group
@@ -89,11 +95,13 @@
         s_lshr_b32 s26, s21, 4
         s_mul_i32 s27, s31, 1
         s_add_u32 s26, s26, s27
+        s_wait_alu 0xfffe
         s_mul_i32 s27, s26, s25
         s_add_u32 s40, s8, s27
         s_addc_u32 s41, s9, 0
         v_lshlrev_b32 v192, 3, v1
         s_lshl_b32 s25, s55, 12
+        s_wait_alu 0xfffe
         v_add_u32 v192, s25, v192
         // the sums: ((g_i * superblocks + b) * 16 + 8 (lane / 16)) * 4, from the part's first superblock
         s_mul_i32 s27, s26, s10
@@ -172,7 +180,9 @@
         global_load_dwordx4 v[148:151], v199, s[64:65] offset:16
 .Lstep:
         // s57 the superblock's pair buffer: (s27 & 1) * PAIRS_BYTES
+        s_wait_alu 0xfffe
         s_and_b32 s57, s27, 1
+        s_wait_alu 0xfffe
         s_mul_i32 s57, s57, 1024
         // slab 0: its bundle, issued a superblock ago
         s_wait_loadcnt 0x11
@@ -188,6 +198,7 @@
         v_mul_f32 v161, -v189, v190
         s_cmp_eq_u32 s29, 0
         s_cbranch_scc0 .Lpaired0
+        s_wait_alu 0xfffe
         v_add_u32 v191, s57, v198
         ds_store_b64 v191, v[160:161]
 .Lpaired0:
@@ -249,6 +260,7 @@
         s_cselect_b32 s25, s23, 0
         s_cselect_b32 s32, 4096, 0
         s_cselect_b32 s33, 64, 0
+        s_wait_alu 0xfffe
         v_add_u32 v195, s25, v195
         v_add_u32 v196, s25, v196
         v_add_u32 v192, s32, v192
@@ -505,53 +517,58 @@
         global_load_dwordx4 v[148:151], v199, s[64:65] offset:16
         s_wait_dscnt 0x0
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s10
         s_cbranch_scc1 .Lstep
         // each value times its token's scale: a lane's eight values are tokens 8 * (lane / 16) + e
         s_mul_i32 s25, s31, 16
+        s_wait_alu 0xfffe
         s_add_u32 s25, s25, s21
         v_lshlrev_b32 v5, 3, v4
+        s_wait_alu 0xfffe
         v_add_u32 v5, s25, v5
         v_lshlrev_b32 v6, 2, v5
-        global_load_dwordx4 v[72:75], v6, s[16:17] offset:0
-        global_load_dwordx4 v[76:79], v6, s[16:17] offset:16
+        global_load_dwordx4 v[40:43], v6, s[16:17] offset:0
+        global_load_dwordx4 v[44:47], v6, s[16:17] offset:16
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
-        v_mul_f32 v8, v72, v8
-        v_mul_f32 v9, v73, v9
-        v_mul_f32 v10, v74, v10
-        v_mul_f32 v11, v75, v11
-        v_mul_f32 v12, v76, v12
-        v_mul_f32 v13, v77, v13
-        v_mul_f32 v14, v78, v14
-        v_mul_f32 v15, v79, v15
-        v_mul_f32 v16, v72, v16
-        v_mul_f32 v17, v73, v17
-        v_mul_f32 v18, v74, v18
-        v_mul_f32 v19, v75, v19
-        v_mul_f32 v20, v76, v20
-        v_mul_f32 v21, v77, v21
-        v_mul_f32 v22, v78, v22
-        v_mul_f32 v23, v79, v23
-        v_mul_f32 v24, v72, v24
-        v_mul_f32 v25, v73, v25
-        v_mul_f32 v26, v74, v26
-        v_mul_f32 v27, v75, v27
-        v_mul_f32 v28, v76, v28
-        v_mul_f32 v29, v77, v29
-        v_mul_f32 v30, v78, v30
-        v_mul_f32 v31, v79, v31
-        v_mul_f32 v32, v72, v32
-        v_mul_f32 v33, v73, v33
-        v_mul_f32 v34, v74, v34
-        v_mul_f32 v35, v75, v35
-        v_mul_f32 v36, v76, v36
-        v_mul_f32 v37, v77, v37
-        v_mul_f32 v38, v78, v38
-        v_mul_f32 v39, v79, v39
+        v_mul_f32 v8, v40, v8
+        v_mul_f32 v9, v41, v9
+        v_mul_f32 v10, v42, v10
+        v_mul_f32 v11, v43, v11
+        v_mul_f32 v12, v44, v12
+        v_mul_f32 v13, v45, v13
+        v_mul_f32 v14, v46, v14
+        v_mul_f32 v15, v47, v15
+        v_mul_f32 v16, v40, v16
+        v_mul_f32 v17, v41, v17
+        v_mul_f32 v18, v42, v18
+        v_mul_f32 v19, v43, v19
+        v_mul_f32 v20, v44, v20
+        v_mul_f32 v21, v45, v21
+        v_mul_f32 v22, v46, v22
+        v_mul_f32 v23, v47, v23
+        v_mul_f32 v24, v40, v24
+        v_mul_f32 v25, v41, v25
+        v_mul_f32 v26, v42, v26
+        v_mul_f32 v27, v43, v27
+        v_mul_f32 v28, v44, v28
+        v_mul_f32 v29, v45, v29
+        v_mul_f32 v30, v46, v30
+        v_mul_f32 v31, v47, v31
+        v_mul_f32 v32, v40, v32
+        v_mul_f32 v33, v41, v33
+        v_mul_f32 v34, v42, v34
+        v_mul_f32 v35, v43, v35
+        v_mul_f32 v36, v44, v36
+        v_mul_f32 v37, v45, v37
+        v_mul_f32 v38, v46, v38
+        v_mul_f32 v39, v47, v39
         // the result, token major: a lane's row 16 (tn * s30 + j) + lane % 16, its tokens
         s_mul_i32 s26, s30, 64
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s19
+        s_wait_alu 0xfffe
         v_add_u32 v7, s26, v3
         v_add_u32 v189, 0, v5
         v_mul_lo_u32 v189, s11, v189
@@ -642,21 +659,25 @@
         v_bfe_u32 v191, v8, 16, 1
         v_add3_u32 v191, v8, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v16, 16, 1
         v_add3_u32 v191, v16, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v16, v16
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v24, 16, 1
         v_add3_u32 v191, v24, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v24, v24
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v32, 16, 1
         v_add3_u32 v191, v32, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v32, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_0:
@@ -679,21 +700,25 @@
         v_bfe_u32 v191, v9, 16, 1
         v_add3_u32 v191, v9, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v9, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v17, 16, 1
         v_add3_u32 v191, v17, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v17, v17
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v25, 16, 1
         v_add3_u32 v191, v25, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v25, v25
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v33, 16, 1
         v_add3_u32 v191, v33, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v33, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_1:
@@ -716,21 +741,25 @@
         v_bfe_u32 v191, v10, 16, 1
         v_add3_u32 v191, v10, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v10, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v18, 16, 1
         v_add3_u32 v191, v18, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v18, v18
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v26, 16, 1
         v_add3_u32 v191, v26, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v26, v26
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v34, 16, 1
         v_add3_u32 v191, v34, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v34, v34
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_2:
@@ -753,21 +782,25 @@
         v_bfe_u32 v191, v11, 16, 1
         v_add3_u32 v191, v11, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v11, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v19, 16, 1
         v_add3_u32 v191, v19, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v19, v19
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v27, 16, 1
         v_add3_u32 v191, v27, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v27, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v35, 16, 1
         v_add3_u32 v191, v35, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v35, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_3:
@@ -790,21 +823,25 @@
         v_bfe_u32 v191, v12, 16, 1
         v_add3_u32 v191, v12, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v12, v12
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v20, 16, 1
         v_add3_u32 v191, v20, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v20, v20
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v28, 16, 1
         v_add3_u32 v191, v28, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v28, v28
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v36, 16, 1
         v_add3_u32 v191, v36, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v36, v36
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_4:
@@ -827,21 +864,25 @@
         v_bfe_u32 v191, v13, 16, 1
         v_add3_u32 v191, v13, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v13, v13
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v21, 16, 1
         v_add3_u32 v191, v21, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v21, v21
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v29, 16, 1
         v_add3_u32 v191, v29, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v29, v29
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v37, 16, 1
         v_add3_u32 v191, v37, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v37, v37
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_5:
@@ -864,21 +905,25 @@
         v_bfe_u32 v191, v14, 16, 1
         v_add3_u32 v191, v14, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v14, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v22, 16, 1
         v_add3_u32 v191, v22, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v22, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v30, 16, 1
         v_add3_u32 v191, v30, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v30, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v38, 16, 1
         v_add3_u32 v191, v38, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v38, v38
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_6:
@@ -901,21 +946,25 @@
         v_bfe_u32 v191, v15, 16, 1
         v_add3_u32 v191, v15, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v15, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:0
         v_bfe_u32 v191, v23, 16, 1
         v_add3_u32 v191, v23, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v23, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:32
         v_bfe_u32 v191, v31, 16, 1
         v_add3_u32 v191, v31, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v31, v31
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:64
         v_bfe_u32 v191, v39, 16, 1
         v_add3_u32 v191, v39, v191, 0x7fff
         v_cmp_u_f32 vcc_lo, v39, v39
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v191, v191, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v189, v191, s[68:69] offset:96
 .Lmirrored_0_7:

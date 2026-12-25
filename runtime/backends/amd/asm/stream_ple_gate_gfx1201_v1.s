@@ -18,6 +18,7 @@
         s_mov_b32 s20, 0
 .Lg_branch:
         s_mul_i32 s21, s20, s12
+        s_wait_alu 0xfffe
         s_add_u32 s21, s21, s18
         v_mov_b32 v2, 0
         v_mov_b32 v3, v0
@@ -25,6 +26,7 @@
 .Lg_dot:
         v_cmp_gt_u32 vcc_lo, s12, v3
         s_and_saveexec_b32 s23, vcc_lo
+        s_wait_alu 0xfffe
         v_add_u32 v4, s21, v3
         v_lshlrev_b32 v4, 2, v4
         global_load_dword v5, v4, s[6:7]
@@ -121,8 +123,10 @@
         v_and_b32 v21, 0x80000000, v8
         v_or_b32 v20, v21, v20
         v_cmp_eq_f32 vcc_lo, 0, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v20, v20, 0, vcc_lo
         v_cmp_u_f32 vcc_lo, v8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v20, v20, v8, vcc_lo
         v_mul_f32 v23, 0xbfb8aa3b, v20
         v_exp_f32 v23, v23
@@ -149,6 +153,7 @@
         s_cmp_lt_u32 s22, s19
         s_cbranch_scc1 .Lg_scale
         s_add_u32 s20, s20, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s20, s13
         s_cbranch_scc1 .Lg_branch
         s_endpgm

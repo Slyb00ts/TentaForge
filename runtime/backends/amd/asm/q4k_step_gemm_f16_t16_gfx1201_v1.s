@@ -120,6 +120,7 @@
         v_bfe_u32 v168, v166, 2, 1
         v_lshl_add_u32 v167, v168, 6, v167
         v_cmp_gt_u32 vcc_lo, 2304, v166
+        s_wait_alu 0xfffd
         v_cndmask_b32 v166, v166, v167, vcc_lo
 .Lrow_read1:
         v_lshrrev_b32 v167, s24, v166
@@ -146,12 +147,14 @@
         s_mov_b32 s21, 0
         // **The contraction cut in two**: this wave's slice begins at its share of the steps; the shared sums take 0 bytes of local memory and the second slice's totals 2048 more
         s_lshr_b32 s22, s10, 1
+        s_wait_alu 0xfffe
         s_mul_i32 s37, s36, s22
         s_mul_i32 s38, s37, s26
         v_add_u32 v156, s38, v156
         v_add_u32 v157, s38, v157
         v_add_u32 v158, s38, v158
         s_lshl_b32 s39, s37, 13
+        s_wait_alu 0xfffe
         v_add_u32 v159, s39, v159
         // **Every unit's loads are issued one unit ahead**: the next unit's (a half's codes with its first, the
         // step's headers with the step's first) while this one is spent, the next step's first with the last.
@@ -447,6 +450,7 @@
         v_add_u32 v157, s26, v157
         v_add_u32 v158, s26, v158
         s_add_u32 s21, s21, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s21, s22
         s_cbranch_scc0 .Llast
         global_load_dwordx4 v[8:11], v156, s[6:7] offset:16

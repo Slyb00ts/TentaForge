@@ -35,6 +35,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[24:27], v3, s[6:7] offset:0
         global_load_dwordx4 v[28:31], v3, s[6:7] offset:16
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded0:
         s_cmp_le_u32 s25, 256
@@ -44,6 +45,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[32:35], v3, s[6:7] offset:8192
         global_load_dwordx4 v[36:39], v3, s[6:7] offset:8208
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded1:
         s_cmp_le_u32 s25, 512
@@ -53,6 +55,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[40:43], v3, s[6:7] offset:16384
         global_load_dwordx4 v[44:47], v3, s[6:7] offset:16400
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded2:
         s_cmp_le_u32 s25, 768
@@ -62,6 +65,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[48:51], v3, s[6:7] offset:24576
         global_load_dwordx4 v[52:55], v3, s[6:7] offset:24592
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded3:
         s_cmp_le_u32 s25, 1024
@@ -71,6 +75,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[56:59], v3, s[6:7] offset:32768
         global_load_dwordx4 v[60:63], v3, s[6:7] offset:32784
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded4:
         s_cmp_le_u32 s25, 1280
@@ -80,6 +85,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[64:67], v3, s[6:7] offset:40960
         global_load_dwordx4 v[68:71], v3, s[6:7] offset:40976
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded5:
         s_cmp_le_u32 s25, 1536
@@ -89,6 +95,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[72:75], v3, s[6:7] offset:49152
         global_load_dwordx4 v[76:79], v3, s[6:7] offset:49168
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded6:
         s_cmp_le_u32 s25, 1792
@@ -98,6 +105,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[80:83], v3, s[6:7] offset:57344
         global_load_dwordx4 v[84:87], v3, s[6:7] offset:57360
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded7:
         s_cmp_le_u32 s25, 2048
@@ -107,6 +115,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[88:91], v3, s[6:7] offset:65536
         global_load_dwordx4 v[92:95], v3, s[6:7] offset:65552
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded8:
         s_cmp_le_u32 s25, 2304
@@ -116,6 +125,7 @@
         s_and_saveexec_b32 s27, vcc_lo
         global_load_dwordx4 v[96:99], v3, s[6:7] offset:73728
         global_load_dwordx4 v[100:103], v3, s[6:7] offset:73744
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lloaded9:
         s_wait_loadcnt 0x0
@@ -133,6 +143,7 @@
         v_maximum_f32 v5, |v29|, v5
         v_maximum_f32 v5, |v30|, v5
         v_maximum_f32 v5, |v31|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured0:
         s_cmp_le_u32 s25, 256
@@ -148,6 +159,7 @@
         v_maximum_f32 v5, |v37|, v5
         v_maximum_f32 v5, |v38|, v5
         v_maximum_f32 v5, |v39|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured1:
         s_cmp_le_u32 s25, 512
@@ -163,6 +175,7 @@
         v_maximum_f32 v5, |v45|, v5
         v_maximum_f32 v5, |v46|, v5
         v_maximum_f32 v5, |v47|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured2:
         s_cmp_le_u32 s25, 768
@@ -178,6 +191,7 @@
         v_maximum_f32 v5, |v53|, v5
         v_maximum_f32 v5, |v54|, v5
         v_maximum_f32 v5, |v55|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured3:
         s_cmp_le_u32 s25, 1024
@@ -193,6 +207,7 @@
         v_maximum_f32 v5, |v61|, v5
         v_maximum_f32 v5, |v62|, v5
         v_maximum_f32 v5, |v63|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured4:
         s_cmp_le_u32 s25, 1280
@@ -208,6 +223,7 @@
         v_maximum_f32 v5, |v69|, v5
         v_maximum_f32 v5, |v70|, v5
         v_maximum_f32 v5, |v71|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured5:
         s_cmp_le_u32 s25, 1536
@@ -223,6 +239,7 @@
         v_maximum_f32 v5, |v77|, v5
         v_maximum_f32 v5, |v78|, v5
         v_maximum_f32 v5, |v79|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured6:
         s_cmp_le_u32 s25, 1792
@@ -238,6 +255,7 @@
         v_maximum_f32 v5, |v85|, v5
         v_maximum_f32 v5, |v86|, v5
         v_maximum_f32 v5, |v87|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured7:
         s_cmp_le_u32 s25, 2048
@@ -253,6 +271,7 @@
         v_maximum_f32 v5, |v93|, v5
         v_maximum_f32 v5, |v94|, v5
         v_maximum_f32 v5, |v95|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured8:
         s_cmp_le_u32 s25, 2304
@@ -268,6 +287,7 @@
         v_maximum_f32 v5, |v101|, v5
         v_maximum_f32 v5, |v102|, v5
         v_maximum_f32 v5, |v103|, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
 .Lmeasured9:
         // the wave's largest by the xor butterfly, each wave's into the group segment, then the eight
@@ -290,6 +310,7 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         ds_store_b32 v6, v5
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s27
         s_wait_dscnt 0x0
         s_barrier_signal -1
@@ -335,6 +356,7 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v0
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s20, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v10, s[8:9]
         s_mov_b32 exec_lo, s27
@@ -348,6 +370,7 @@
         v_and_b32 v8, 1, v1
         v_lshl_add_u32 v7, v8, 7, v7
         s_lshl_b32 s26, s22, 3
+        s_wait_alu 0xfffe
         v_add_u32 v7, s26, v7
         s_cmp_le_u32 s25, 0
         s_cbranch_scc1 .Ldone
@@ -365,6 +388,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v24, v12, v11, v24
         v_rndne_f32 v24, v24
@@ -380,6 +404,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v25, v12, v11, v25
         v_rndne_f32 v25, v25
@@ -395,6 +420,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v26, v12, v11, v26
         v_rndne_f32 v26, v26
@@ -410,6 +436,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v27, v12, v11, v27
         v_rndne_f32 v27, v27
@@ -425,6 +452,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v28, v12, v11, v28
         v_rndne_f32 v28, v28
@@ -440,6 +468,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v29, v12, v11, v29
         v_rndne_f32 v29, v29
@@ -455,6 +484,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v30, v12, v11, v30
         v_rndne_f32 v30, v30
@@ -470,6 +500,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v31, v12, v11, v31
         v_rndne_f32 v31, v31
@@ -487,8 +518,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -511,8 +545,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -521,6 +558,7 @@
         s_cbranch_scc1 .Ldone
         // pass 1: superblock 8 * 1 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 8
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded1
         v_div_scale_f32 v12, null, v11, v11, v32
@@ -533,6 +571,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v32, v12, v11, v32
         v_rndne_f32 v32, v32
@@ -548,6 +587,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v33, v12, v11, v33
         v_rndne_f32 v33, v33
@@ -563,6 +603,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v34, v12, v11, v34
         v_rndne_f32 v34, v34
@@ -578,6 +619,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v35, v12, v11, v35
         v_rndne_f32 v35, v35
@@ -593,6 +635,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v36, v12, v11, v36
         v_rndne_f32 v36, v36
@@ -608,6 +651,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v37, v12, v11, v37
         v_rndne_f32 v37, v37
@@ -623,6 +667,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v38, v12, v11, v38
         v_rndne_f32 v38, v38
@@ -638,6 +683,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v39, v12, v11, v39
         v_rndne_f32 v39, v39
@@ -655,8 +701,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -679,8 +728,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -689,6 +741,7 @@
         s_cbranch_scc1 .Ldone
         // pass 2: superblock 8 * 2 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 16
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded2
         v_div_scale_f32 v12, null, v11, v11, v40
@@ -701,6 +754,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v40, v12, v11, v40
         v_rndne_f32 v40, v40
@@ -716,6 +770,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v41, v12, v11, v41
         v_rndne_f32 v41, v41
@@ -731,6 +786,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v42, v12, v11, v42
         v_rndne_f32 v42, v42
@@ -746,6 +802,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v43, v12, v11, v43
         v_rndne_f32 v43, v43
@@ -761,6 +818,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v44, v12, v11, v44
         v_rndne_f32 v44, v44
@@ -776,6 +834,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v45, v12, v11, v45
         v_rndne_f32 v45, v45
@@ -791,6 +850,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v46, v12, v11, v46
         v_rndne_f32 v46, v46
@@ -806,6 +866,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v47, v12, v11, v47
         v_rndne_f32 v47, v47
@@ -823,8 +884,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -847,8 +911,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -857,6 +924,7 @@
         s_cbranch_scc1 .Ldone
         // pass 3: superblock 8 * 3 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 24
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded3
         v_div_scale_f32 v12, null, v11, v11, v48
@@ -869,6 +937,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v48, v12, v11, v48
         v_rndne_f32 v48, v48
@@ -884,6 +953,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v49, v12, v11, v49
         v_rndne_f32 v49, v49
@@ -899,6 +969,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v50, v12, v11, v50
         v_rndne_f32 v50, v50
@@ -914,6 +985,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v51, v12, v11, v51
         v_rndne_f32 v51, v51
@@ -929,6 +1001,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v52, v12, v11, v52
         v_rndne_f32 v52, v52
@@ -944,6 +1017,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v53, v12, v11, v53
         v_rndne_f32 v53, v53
@@ -959,6 +1033,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v54, v12, v11, v54
         v_rndne_f32 v54, v54
@@ -974,6 +1049,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v55, v12, v11, v55
         v_rndne_f32 v55, v55
@@ -991,8 +1067,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -1015,8 +1094,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -1025,6 +1107,7 @@
         s_cbranch_scc1 .Ldone
         // pass 4: superblock 8 * 4 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 32
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded4
         v_div_scale_f32 v12, null, v11, v11, v56
@@ -1037,6 +1120,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v56, v12, v11, v56
         v_rndne_f32 v56, v56
@@ -1052,6 +1136,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v57, v12, v11, v57
         v_rndne_f32 v57, v57
@@ -1067,6 +1152,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v58, v12, v11, v58
         v_rndne_f32 v58, v58
@@ -1082,6 +1168,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v59, v12, v11, v59
         v_rndne_f32 v59, v59
@@ -1097,6 +1184,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v60, v12, v11, v60
         v_rndne_f32 v60, v60
@@ -1112,6 +1200,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v61, v12, v11, v61
         v_rndne_f32 v61, v61
@@ -1127,6 +1216,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v62, v12, v11, v62
         v_rndne_f32 v62, v62
@@ -1142,6 +1232,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v63, v12, v11, v63
         v_rndne_f32 v63, v63
@@ -1159,8 +1250,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -1183,8 +1277,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -1193,6 +1290,7 @@
         s_cbranch_scc1 .Ldone
         // pass 5: superblock 8 * 5 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 40
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded5
         v_div_scale_f32 v12, null, v11, v11, v64
@@ -1205,6 +1303,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v64, v12, v11, v64
         v_rndne_f32 v64, v64
@@ -1220,6 +1319,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v65, v12, v11, v65
         v_rndne_f32 v65, v65
@@ -1235,6 +1335,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v66, v12, v11, v66
         v_rndne_f32 v66, v66
@@ -1250,6 +1351,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v67, v12, v11, v67
         v_rndne_f32 v67, v67
@@ -1265,6 +1367,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v68, v12, v11, v68
         v_rndne_f32 v68, v68
@@ -1280,6 +1383,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v69, v12, v11, v69
         v_rndne_f32 v69, v69
@@ -1295,6 +1399,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v70, v12, v11, v70
         v_rndne_f32 v70, v70
@@ -1310,6 +1415,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v71, v12, v11, v71
         v_rndne_f32 v71, v71
@@ -1327,8 +1433,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -1351,8 +1460,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -1361,6 +1473,7 @@
         s_cbranch_scc1 .Ldone
         // pass 6: superblock 8 * 6 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 48
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded6
         v_div_scale_f32 v12, null, v11, v11, v72
@@ -1373,6 +1486,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v72, v12, v11, v72
         v_rndne_f32 v72, v72
@@ -1388,6 +1502,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v73, v12, v11, v73
         v_rndne_f32 v73, v73
@@ -1403,6 +1518,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v74, v12, v11, v74
         v_rndne_f32 v74, v74
@@ -1418,6 +1534,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v75, v12, v11, v75
         v_rndne_f32 v75, v75
@@ -1433,6 +1550,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v76, v12, v11, v76
         v_rndne_f32 v76, v76
@@ -1448,6 +1566,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v77, v12, v11, v77
         v_rndne_f32 v77, v77
@@ -1463,6 +1582,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v78, v12, v11, v78
         v_rndne_f32 v78, v78
@@ -1478,6 +1598,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v79, v12, v11, v79
         v_rndne_f32 v79, v79
@@ -1495,8 +1616,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -1519,8 +1643,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -1529,6 +1656,7 @@
         s_cbranch_scc1 .Ldone
         // pass 7: superblock 8 * 7 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 56
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded7
         v_div_scale_f32 v12, null, v11, v11, v80
@@ -1541,6 +1669,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v80, v12, v11, v80
         v_rndne_f32 v80, v80
@@ -1556,6 +1685,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v81, v12, v11, v81
         v_rndne_f32 v81, v81
@@ -1571,6 +1701,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v82, v12, v11, v82
         v_rndne_f32 v82, v82
@@ -1586,6 +1717,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v83, v12, v11, v83
         v_rndne_f32 v83, v83
@@ -1601,6 +1733,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v84, v12, v11, v84
         v_rndne_f32 v84, v84
@@ -1616,6 +1749,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v85, v12, v11, v85
         v_rndne_f32 v85, v85
@@ -1631,6 +1765,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v86, v12, v11, v86
         v_rndne_f32 v86, v86
@@ -1646,6 +1781,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v87, v12, v11, v87
         v_rndne_f32 v87, v87
@@ -1663,8 +1799,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -1687,8 +1826,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -1697,6 +1839,7 @@
         s_cbranch_scc1 .Ldone
         // pass 8: superblock 8 * 8 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 64
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded8
         v_div_scale_f32 v12, null, v11, v11, v88
@@ -1709,6 +1852,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v88, v12, v11, v88
         v_rndne_f32 v88, v88
@@ -1724,6 +1868,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v89, v12, v11, v89
         v_rndne_f32 v89, v89
@@ -1739,6 +1884,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v90, v12, v11, v90
         v_rndne_f32 v90, v90
@@ -1754,6 +1900,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v91, v12, v11, v91
         v_rndne_f32 v91, v91
@@ -1769,6 +1916,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v92, v12, v11, v92
         v_rndne_f32 v92, v92
@@ -1784,6 +1932,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v93, v12, v11, v93
         v_rndne_f32 v93, v93
@@ -1799,6 +1948,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v94, v12, v11, v94
         v_rndne_f32 v94, v94
@@ -1814,6 +1964,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v95, v12, v11, v95
         v_rndne_f32 v95, v95
@@ -1831,8 +1982,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -1855,8 +2009,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27
@@ -1865,6 +2022,7 @@
         s_cbranch_scc1 .Ldone
         // pass 9: superblock 8 * 9 + wave, wholly inside the row or wholly past it
         s_add_u32 s29, s24, 72
+        s_wait_alu 0xfffe
         s_cmp_ge_u32 s29, s23
         s_cbranch_scc1 .Lcoded9
         v_div_scale_f32 v12, null, v11, v11, v96
@@ -1877,6 +2035,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v96, v12, v11, v96
         v_rndne_f32 v96, v96
@@ -1892,6 +2051,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v97, v12, v11, v97
         v_rndne_f32 v97, v97
@@ -1907,6 +2067,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v98, v12, v11, v98
         v_rndne_f32 v98, v98
@@ -1922,6 +2083,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v99, v12, v11, v99
         v_rndne_f32 v99, v99
@@ -1937,6 +2099,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v100, v12, v11, v100
         v_rndne_f32 v100, v100
@@ -1952,6 +2115,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v101, v12, v11, v101
         v_rndne_f32 v101, v101
@@ -1967,6 +2131,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v102, v12, v11, v102
         v_rndne_f32 v102, v102
@@ -1982,6 +2147,7 @@
         v_fma_f32 v16, v12, v15, v14
         v_fmac_f32 v15, v16, v13
         v_fmac_f32 v14, v12, v15
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v12, v14, v13, v15
         v_div_fixup_f32 v103, v12, v11, v103
         v_rndne_f32 v103, v103
@@ -1999,8 +2165,11 @@
         v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]
         // the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile
         s_mul_i32 s26, s21, s23
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s29
+        s_wait_alu 0xfffe
         s_lshl_b32 s27, s26, 12
+        s_wait_alu 0xfffe
         v_add_u32 v6, s27, v7
         global_store_dwordx2 v6, v[20:21], s[4:5]
         // the superblock's code sum: the wave's, stored by its lane zero as an f32
@@ -2023,8 +2192,11 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
         s_and_saveexec_b32 s27, vcc_lo
         s_lshl_b32 s26, s26, 4
+        s_wait_alu 0xfffe
         s_add_u32 s26, s26, s22
+        s_wait_alu 0xfffe
         s_lshl_b32 s26, s26, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s26
         global_store_dword v6, v22, s[10:11]
         s_mov_b32 exec_lo, s27

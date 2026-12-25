@@ -145,6 +145,7 @@
         s_add_u32 s20, s20, s21
         s_add_u32 s72, s72, s20
         s_addc_u32 s73, s73, 0
+        s_wait_alu 0xfffe
         s_and_b32 s20, s19, 15
         v_lshrrev_b32 v48, 5, v3
         v_mul_u32_u24 v61, 1088, v48
@@ -157,6 +158,7 @@
         s_lshl_b32 s21, s20, 4
         v_add_nc_u32 v60, s21, v60
         s_lshl_b32 s21, s20, 2
+        s_wait_alu 0xfffe
         v_add_nc_u32 v61, s21, v61
         v_maximum_f32 v50, |v40|, |v41|
         v_maximum3_f32 v50, v50, |v42|, |v43|
@@ -175,6 +177,7 @@
         v_fma_f32 v56, v52, v55, v54
         v_fmac_f32 v55, v56, v53
         v_fmac_f32 v54, v52, v55
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v52, v54, v53, v55
         v_div_fixup_f32 v48, v52, v51, v50
         v_div_scale_f32 v52, null, v50, v50, v51
@@ -187,11 +190,13 @@
         v_fma_f32 v56, v52, v55, v54
         v_fmac_f32 v55, v56, v53
         v_fmac_f32 v54, v52, v55
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v52, v54, v53, v55
         v_div_fixup_f32 v49, v52, v50, v51
         v_cmp_class_f32 s20, v50, 0x203
         v_cmp_gt_f32 s21, 0x0d800000, v50
         s_or_b32 vcc_lo, s20, s21
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v48, v48, 0, s21
         v_cndmask_b32_e64 v48, v48, 0x7fc00000, s20
         v_mul_f32 v40, v40, v49
@@ -225,6 +230,7 @@
         v_or_b32 v59, v59, v52
         v_xor_b32 v59, 0x80808080, v59
         v_mov_b32 v51, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32 v56, v56, v51, vcc_lo
         v_cndmask_b32 v58, v58, v51, vcc_lo
         v_cndmask_b32 v57, v57, v51, vcc_lo

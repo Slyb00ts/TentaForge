@@ -33,6 +33,7 @@
         v_cmp_ne_u32 s51, -1, v17
         v_mul_u32_u24 v17, 3072, v17
         v_add_nc_u32 v17, v17, v3
+        s_wait_alu 0xf1ff
         v_cndmask_b32 v33, 0, v33, s51
         v_cmp_ne_u32 s52, -1, v18
         v_mul_u32_u24 v18, 3072, v18
@@ -41,6 +42,7 @@
         v_cmp_ne_u32 s53, -1, v19
         v_mul_u32_u24 v19, 3072, v19
         v_add_nc_u32 v19, v19, v3
+        s_wait_alu 0xf1ff
         v_cndmask_b32 v35, 0, v35, s53
         v_cmp_ne_u32 s54, -1, v20
         v_mul_u32_u24 v20, 3072, v20
@@ -49,6 +51,7 @@
         v_cmp_ne_u32 s55, -1, v21
         v_mul_u32_u24 v21, 3072, v21
         v_add_nc_u32 v21, v21, v3
+        s_wait_alu 0xf1ff
         v_cndmask_b32 v37, 0, v37, s55
         v_cmp_ne_u32 s56, -1, v22
         v_mul_u32_u24 v22, 3072, v22
@@ -57,6 +60,7 @@
         v_cmp_ne_u32 s57, -1, v23
         v_mul_u32_u24 v23, 3072, v23
         v_add_nc_u32 v23, v23, v3
+        s_wait_alu 0xf1ff
         v_cndmask_b32 v39, 0, v39, s57
         v_cmp_ne_u32 s58, -1, v24
         v_mul_u32_u24 v24, 3072, v24
@@ -65,6 +69,7 @@
         v_cmp_ne_u32 s59, -1, v25
         v_mul_u32_u24 v25, 3072, v25
         v_add_nc_u32 v25, v25, v3
+        s_wait_alu 0xf1ff
         v_cndmask_b32 v41, 0, v41, s59
         s_mov_b32 exec_lo, s50
         global_load_dwordx4 v[64:67], v16, s[4:5] offset:0

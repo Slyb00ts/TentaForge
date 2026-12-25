@@ -101,6 +101,7 @@
         // step s32 + 0: its low and high bytes, its scale and d, and its activations
         s_add_u32 s33, s32, 0
         s_mul_i32 s34, s33, 6720
+        s_wait_alu 0xfffe
         v_add_u32 v9, s34, v2
         global_load_dwordx2 v[30:31], v9, s[10:11]
         v_add_u32 v10, s34, v14
@@ -110,11 +111,13 @@
         v_mov_b32 v13, s34
         global_load_u16 v35, v13, s[10:11] offset:208
         s_lshl_b32 s35, s33, 13
+        s_wait_alu 0xfffe
         v_add_u32 v24, s35, v3
         global_load_dwordx4 v[26:29], v24, s[8:9]
         // step s32 + 1: its low and high bytes, its scale and d, and its activations
         s_add_u32 s33, s32, 1
         s_mul_i32 s34, s33, 6720
+        s_wait_alu 0xfffe
         v_add_u32 v9, s34, v2
         global_load_dwordx2 v[40:41], v9, s[10:11]
         v_add_u32 v10, s34, v14
@@ -124,11 +127,13 @@
         v_mov_b32 v13, s34
         global_load_u16 v45, v13, s[10:11] offset:208
         s_lshl_b32 s35, s33, 13
+        s_wait_alu 0xfffe
         v_add_u32 v24, s35, v3
         global_load_dwordx4 v[36:39], v24, s[8:9]
         // step s32 + 2: its low and high bytes, its scale and d, and its activations
         s_add_u32 s33, s32, 2
         s_mul_i32 s34, s33, 6720
+        s_wait_alu 0xfffe
         v_add_u32 v9, s34, v2
         global_load_dwordx2 v[50:51], v9, s[10:11]
         v_add_u32 v10, s34, v14
@@ -138,11 +143,13 @@
         v_mov_b32 v13, s34
         global_load_u16 v55, v13, s[10:11] offset:208
         s_lshl_b32 s35, s33, 13
+        s_wait_alu 0xfffe
         v_add_u32 v24, s35, v3
         global_load_dwordx4 v[46:49], v24, s[8:9]
         // step s32 + 3: its low and high bytes, its scale and d, and its activations
         s_add_u32 s33, s32, 3
         s_mul_i32 s34, s33, 6720
+        s_wait_alu 0xfffe
         v_add_u32 v9, s34, v2
         global_load_dwordx2 v[60:61], v9, s[10:11]
         v_add_u32 v10, s34, v14
@@ -152,6 +159,7 @@
         v_mov_b32 v13, s34
         global_load_u16 v65, v13, s[10:11] offset:208
         s_lshl_b32 s35, s33, 13
+        s_wait_alu 0xfffe
         v_add_u32 v24, s35, v3
         global_load_dwordx4 v[56:59], v24, s[8:9]
         s_wait_loadcnt 0x0

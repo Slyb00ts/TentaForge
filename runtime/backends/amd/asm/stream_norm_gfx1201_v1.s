@@ -64,66 +64,82 @@
         s_mov_b32 exec_lo, s48
         s_wait_loadcnt 0x0
         v_readlane_b32 s46, v72, 0
+        s_wait_alu 0xf1ff
         v_mov_b32 v20, s46
         s_cmp_gt_u32 s43, 1
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 1
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 2
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 2
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 3
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 3
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 4
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 4
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 5
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 5
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 6
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 6
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 7
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 7
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 8
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 8
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 9
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 9
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 10
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 10
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 11
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 11
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 12
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 12
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 13
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 13
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 14
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 14
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
         s_cmp_gt_u32 s43, 15
         s_cbranch_scc0 .Ln_write_summed
         v_readlane_b32 s46, v72, 15
+        s_wait_alu 0xf1ff
         v_add_f32 v20, s46, v20
 .Ln_write_summed:
         v_mul_f32 v21, 0xbfb8aa3b, v20
@@ -451,6 +467,7 @@
 .Ln_y_slices:
         s_cmp_lt_u32 s52, s50
         s_cbranch_scc0 .Ln_y_summed
+        s_wait_alu 0xfffe
         s_add_u32 s54, s54, s53
         s_cmp_le_u32 s26, 0
         s_cbranch_scc1 .Ln_y_slice_end
@@ -459,6 +476,7 @@
         s_and_saveexec_b32 s28, vcc_lo
         v_add_u32 v21, s49, v3
         v_lshlrev_b32 v21, 2, v21
+        s_wait_alu 0xfffe
         v_add_u32 v21, s54, v21
         global_load_dword v72, v21, s[36:37]
         s_mov_b32 exec_lo, s28
@@ -875,6 +893,7 @@
         v_add3_u32 v73, v57, 0x7fff, v73
         v_and_b32 v73, 0xffff0000, v73
         v_cmp_u_f32 vcc_lo, v57, v57
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v73, v73, 0x7fc00000, vcc_lo
         v_mov_b32 v57, v73
         s_mov_b32 exec_lo, s28
@@ -887,6 +906,7 @@
         v_add3_u32 v74, v58, 0x7fff, v74
         v_and_b32 v74, 0xffff0000, v74
         v_cmp_u_f32 vcc_lo, v58, v58
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v74, v74, 0x7fc00000, vcc_lo
         v_mov_b32 v58, v74
         s_mov_b32 exec_lo, s28
@@ -899,6 +919,7 @@
         v_add3_u32 v75, v59, 0x7fff, v75
         v_and_b32 v75, 0xffff0000, v75
         v_cmp_u_f32 vcc_lo, v59, v59
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v75, v75, 0x7fc00000, vcc_lo
         v_mov_b32 v59, v75
         s_mov_b32 exec_lo, s28
@@ -911,6 +932,7 @@
         v_add3_u32 v76, v60, 0x7fff, v76
         v_and_b32 v76, 0xffff0000, v76
         v_cmp_u_f32 vcc_lo, v60, v60
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v76, v76, 0x7fc00000, vcc_lo
         v_mov_b32 v60, v76
         s_mov_b32 exec_lo, s28
@@ -923,6 +945,7 @@
         v_add3_u32 v77, v61, 0x7fff, v77
         v_and_b32 v77, 0xffff0000, v77
         v_cmp_u_f32 vcc_lo, v61, v61
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v77, v77, 0x7fc00000, vcc_lo
         v_mov_b32 v61, v77
         s_mov_b32 exec_lo, s28
@@ -935,6 +958,7 @@
         v_add3_u32 v78, v62, 0x7fff, v78
         v_and_b32 v78, 0xffff0000, v78
         v_cmp_u_f32 vcc_lo, v62, v62
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v78, v78, 0x7fc00000, vcc_lo
         v_mov_b32 v62, v78
         s_mov_b32 exec_lo, s28
@@ -947,6 +971,7 @@
         v_add3_u32 v79, v63, 0x7fff, v79
         v_and_b32 v79, 0xffff0000, v79
         v_cmp_u_f32 vcc_lo, v63, v63
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v79, v79, 0x7fc00000, vcc_lo
         v_mov_b32 v63, v79
         s_mov_b32 exec_lo, s28
@@ -959,6 +984,7 @@
         v_add3_u32 v80, v64, 0x7fff, v80
         v_and_b32 v80, 0xffff0000, v80
         v_cmp_u_f32 vcc_lo, v64, v64
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v80, v80, 0x7fc00000, vcc_lo
         v_mov_b32 v64, v80
         s_mov_b32 exec_lo, s28
@@ -971,6 +997,7 @@
         v_add3_u32 v81, v65, 0x7fff, v81
         v_and_b32 v81, 0xffff0000, v81
         v_cmp_u_f32 vcc_lo, v65, v65
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v81, v81, 0x7fc00000, vcc_lo
         v_mov_b32 v65, v81
         s_mov_b32 exec_lo, s28
@@ -983,6 +1010,7 @@
         v_add3_u32 v82, v66, 0x7fff, v82
         v_and_b32 v82, 0xffff0000, v82
         v_cmp_u_f32 vcc_lo, v66, v66
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v82, v82, 0x7fc00000, vcc_lo
         v_mov_b32 v66, v82
         s_mov_b32 exec_lo, s28
@@ -995,6 +1023,7 @@
         v_add3_u32 v83, v67, 0x7fff, v83
         v_and_b32 v83, 0xffff0000, v83
         v_cmp_u_f32 vcc_lo, v67, v67
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v83, v83, 0x7fc00000, vcc_lo
         v_mov_b32 v67, v83
         s_mov_b32 exec_lo, s28
@@ -1007,6 +1036,7 @@
         v_add3_u32 v84, v68, 0x7fff, v84
         v_and_b32 v84, 0xffff0000, v84
         v_cmp_u_f32 vcc_lo, v68, v68
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v84, v84, 0x7fc00000, vcc_lo
         v_mov_b32 v68, v84
         s_mov_b32 exec_lo, s28
@@ -1019,6 +1049,7 @@
         v_add3_u32 v85, v69, 0x7fff, v85
         v_and_b32 v85, 0xffff0000, v85
         v_cmp_u_f32 vcc_lo, v69, v69
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v85, v85, 0x7fc00000, vcc_lo
         v_mov_b32 v69, v85
         s_mov_b32 exec_lo, s28
@@ -1031,6 +1062,7 @@
         v_add3_u32 v86, v70, 0x7fff, v86
         v_and_b32 v86, 0xffff0000, v86
         v_cmp_u_f32 vcc_lo, v70, v70
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v86, v86, 0x7fc00000, vcc_lo
         v_mov_b32 v70, v86
         s_mov_b32 exec_lo, s28
@@ -1043,6 +1075,7 @@
         v_add3_u32 v87, v71, 0x7fff, v87
         v_and_b32 v87, 0xffff0000, v87
         v_cmp_u_f32 vcc_lo, v71, v71
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v87, v87, 0x7fc00000, vcc_lo
         v_mov_b32 v71, v87
         s_mov_b32 exec_lo, s28
@@ -2139,12 +2172,17 @@
         s_cbranch_scc1 .Ln_flat1
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2160,6 +2198,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored1
@@ -2206,12 +2245,17 @@
         s_cbranch_scc1 .Ln_flat2
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2227,6 +2271,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored2
@@ -2273,12 +2318,17 @@
         s_cbranch_scc1 .Ln_flat3
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2294,6 +2344,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored3
@@ -2340,12 +2391,17 @@
         s_cbranch_scc1 .Ln_flat4
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2361,6 +2417,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored4
@@ -2407,12 +2464,17 @@
         s_cbranch_scc1 .Ln_flat5
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2428,6 +2490,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored5
@@ -2474,12 +2537,17 @@
         s_cbranch_scc1 .Ln_flat6
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2495,6 +2563,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored6
@@ -2541,12 +2610,17 @@
         s_cbranch_scc1 .Ln_flat7
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2562,6 +2636,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored7
@@ -2608,12 +2683,17 @@
         s_cbranch_scc1 .Ln_flat8
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2629,6 +2709,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored8
@@ -2675,12 +2756,17 @@
         s_cbranch_scc1 .Ln_flat9
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2696,6 +2782,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored9
@@ -2742,12 +2829,17 @@
         s_cbranch_scc1 .Ln_flat10
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2763,6 +2855,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored10
@@ -2809,12 +2902,17 @@
         s_cbranch_scc1 .Ln_flat11
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2830,6 +2928,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored11
@@ -2876,12 +2975,17 @@
         s_cbranch_scc1 .Ln_flat12
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2897,6 +3001,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored12
@@ -2943,12 +3048,17 @@
         s_cbranch_scc1 .Ln_flat13
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -2964,6 +3074,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored13
@@ -3010,12 +3121,17 @@
         s_cbranch_scc1 .Ln_flat14
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -3031,6 +3147,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored14
@@ -3077,12 +3194,17 @@
         s_cbranch_scc1 .Ln_flat15
         // the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide
         s_mul_i32 s57, s21, s14
+        s_wait_alu 0xfffe
         v_subrev_nc_u32 v29, s57, v28
         s_lshr_b32 s58, s21, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s58, s58, s14
+        s_wait_alu 0xfffe
         s_lshl_b32 s58, s58, 5
         s_and_b32 s59, s21, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s59, s59, 4
+        s_wait_alu 0xfffe
         s_add_u32 s58, s58, s59
         v_cvt_f16_f32 v30, v23
         v_lshrrev_b32 v31, 7, v29
@@ -3098,6 +3220,7 @@
         v_or_b32 v32, v32, v33
         v_or_b32 v32, v32, v34
         v_lshl_add_u32 v31, v32, 1, v31
+        s_wait_alu 0xfffe
         v_add_u32 v31, s58, v31
         global_store_short v31, v30, s[34:35]
         s_branch .Ln_stored15

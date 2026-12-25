@@ -63,6 +63,7 @@
         v_add3_u32 v220, v219, v7, 16
         // the token group's fragments (s[40:41], superblocks * 16 tiles a group) at the lane's eight bytes
         s_lshl_b32 s25, s10, 12
+        s_wait_alu 0xfffe
         s_mul_i32 s27, s20, s25
         s_add_u32 s40, s8, s27
         s_addc_u32 s41, s9, 0
@@ -93,6 +94,7 @@
         s_cmp_eq_u32 s13, 0
         s_cselect_b32 s13, -1, s13
         v_add_u32 v6, s21, v3
+        s_wait_alu 0xfffe
         v_cmp_gt_u32 vcc_lo, s13, v6
         s_mov_b32 s36, vcc_lo
         v_mov_b32 v51, 0
@@ -193,12 +195,14 @@
         s_mov_b32 exec_lo, s35
         global_load_dwordx4 v[83:86], v222, s[64:65]
         global_load_dwordx4 v[87:90], v222, s[64:65] offset:16
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s26, s39
         s_cselect_b32 s25, s23, 0
         s_cselect_b32 s32, 4096, 0
         s_cselect_b32 s33, 64, 0
         s_cselect_b32 s34, 1, 0
         s_add_u32 s26, s26, s34
+        s_wait_alu 0xfffe
         v_add_u32 v219, s25, v219
         v_add_u32 v220, s25, v220
         v_add_u32 v221, s32, v221
@@ -239,6 +243,7 @@
         s_cselect_b32 s33, 64, 0
         s_cselect_b32 s34, 1, 0
         s_add_u32 s26, s26, s34
+        s_wait_alu 0xfffe
         v_add_u32 v219, s25, v219
         v_add_u32 v220, s25, v220
         v_add_u32 v221, s32, v221
@@ -281,6 +286,7 @@
         s_cselect_b32 s33, 64, 0
         s_cselect_b32 s34, 1, 0
         s_add_u32 s26, s26, s34
+        s_wait_alu 0xfffe
         v_add_u32 v219, s25, v219
         v_add_u32 v220, s25, v220
         v_add_u32 v221, s32, v221
@@ -373,6 +379,7 @@
         v_dual_fmac_f32 v12, v87, v218 :: v_dual_fmac_f32 v13, v88, v218
         v_dual_fmac_f32 v14, v89, v218 :: v_dual_fmac_f32 v15, v90, v218
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s27, s10
         s_cbranch_scc1 .Lend
         global_load_dwordx3 v[32:34], v219, s[6:7]
@@ -411,6 +418,7 @@
         s_cselect_b32 s33, 64, 0
         s_cselect_b32 s34, 1, 0
         s_add_u32 s26, s26, s34
+        s_wait_alu 0xfffe
         v_add_u32 v219, s25, v219
         v_add_u32 v220, s25, v220
         v_add_u32 v221, s32, v221
@@ -503,6 +511,7 @@
         v_dual_fmac_f32 v12, v146, v218 :: v_dual_fmac_f32 v13, v147, v218
         v_dual_fmac_f32 v14, v148, v218 :: v_dual_fmac_f32 v15, v149, v218
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s27, s10
         s_cbranch_scc1 .Lend
         global_load_dwordx3 v[91:93], v219, s[6:7]
@@ -541,6 +550,7 @@
         s_cselect_b32 s33, 64, 0
         s_cselect_b32 s34, 1, 0
         s_add_u32 s26, s26, s34
+        s_wait_alu 0xfffe
         v_add_u32 v219, s25, v219
         v_add_u32 v220, s25, v220
         v_add_u32 v221, s32, v221
@@ -633,6 +643,7 @@
         v_dual_fmac_f32 v12, v205, v218 :: v_dual_fmac_f32 v13, v206, v218
         v_dual_fmac_f32 v14, v207, v218 :: v_dual_fmac_f32 v15, v208, v218
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s10
         s_cbranch_scc1 .Lsets
 .Lend:
@@ -743,6 +754,7 @@
         v_bfe_u32 v225, v8, 16, 1
         v_add3_u32 v225, v8, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v8, v8
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_0:
@@ -762,6 +774,7 @@
         v_bfe_u32 v225, v9, 16, 1
         v_add3_u32 v225, v9, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v9, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_1:
@@ -781,6 +794,7 @@
         v_bfe_u32 v225, v10, 16, 1
         v_add3_u32 v225, v10, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v10, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_2:
@@ -800,6 +814,7 @@
         v_bfe_u32 v225, v11, 16, 1
         v_add3_u32 v225, v11, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v11, v11
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_3:
@@ -819,6 +834,7 @@
         v_bfe_u32 v225, v12, 16, 1
         v_add3_u32 v225, v12, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v12, v12
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_4:
@@ -838,6 +854,7 @@
         v_bfe_u32 v225, v13, 16, 1
         v_add3_u32 v225, v13, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v13, v13
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_5:
@@ -857,6 +874,7 @@
         v_bfe_u32 v225, v14, 16, 1
         v_add3_u32 v225, v14, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v14, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_6:
@@ -876,6 +894,7 @@
         v_bfe_u32 v225, v15, 16, 1
         v_add3_u32 v225, v15, v225, 0x7fff
         v_cmp_u_f32 vcc_lo, v15, v15
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v225, v225, 0x7fc00000, vcc_lo
         global_store_d16_hi_b16 v223, v225, s[68:69] offset:0
 .Lmirrored_0_7:

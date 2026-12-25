@@ -41,6 +41,7 @@
         s_movrels_b64 s[28:29], s[44:45]
         s_movrels_b64 s[30:31], s[46:47]
         v_lshlrev_b32 v5, 1, v2
+        s_wait_alu 0xfffe
         v_mul_hi_u32 v5, v5, s25
         v_lshrrev_b32 v5, s26, v5
         v_mul_lo_u32 v6, v5, s24
@@ -93,6 +94,7 @@
         v_cndmask_b32 v10, v10, v11, vcc_lo
         v_mov_b32 v11, 0xc3800000
         v_cmp_gt_f32 vcc_lo, 0xc3800000, v10
+        s_wait_alu 0xfffd
         v_cndmask_b32 v10, v10, v11, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
         v_and_b32 v11, 0xfffff000, v10
@@ -119,6 +121,7 @@
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
         v_mov_b32 v10, 0
         v_cmp_eq_f32 vcc_lo, 0x7f800000, v16
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v10, vcc_lo
 .Lstore:
         // Pad-19 constant: the fill where operand 1 counts an axis outside the window
@@ -126,6 +129,7 @@
         s_cbranch_scc0 .Lunpadded
         v_mov_b32 v10, s8
         v_cmp_ne_u32 vcc_lo, 0, v4
+        s_wait_alu 0xfffd
         v_cndmask_b32 v8, v8, v10, vcc_lo
 .Lunpadded:
         // a scatter writes at operand 1's offset, not at the thread's index

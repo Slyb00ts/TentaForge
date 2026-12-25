@@ -45,6 +45,7 @@
         s_mov_b32 s27, 0
 .Lrow:
         // a row in the padding is skipped: the unsigned compare also catches a negative row
+        s_wait_alu 0xfffe
         v_add_nc_u32 v10, s27, v6
         v_cmp_gt_u32 vcc_lo, s9, v10
         s_and_saveexec_b32 s28, vcc_lo
@@ -53,6 +54,7 @@
         v_add_nc_u32 v11, v11, v8
         s_mov_b32 s29, 0
 .Lcolumn:
+        s_wait_alu 0xfffe
         v_add_nc_u32 v12, s29, v7
         v_cmp_gt_u32 vcc_lo, s10, v12
         s_and_saveexec_b32 s30, vcc_lo
@@ -66,8 +68,10 @@
         s_cbranch_scc1 .Laverage
         // m = v > m ? v : m; then m = isnan(v) ? v : m
         v_cmp_gt_f32 vcc_lo, v14, v9
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v14, vcc_lo
         v_cmp_u_f32 vcc_lo, v14, v14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v9, v9, v14, vcc_lo
         s_branch .Lcolumn_next
 .Laverage:
@@ -76,11 +80,14 @@
 .Lcolumn_next:
         s_mov_b32 exec_lo, s30
         s_add_co_u32 s29, s29, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s29, s18
         s_cbranch_scc1 .Lcolumn
 .Lrow_next:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s28
         s_add_co_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s17
         s_cbranch_scc1 .Lrow
         // AveragePool: the mean, one correctly rounded division by f32(kh * kw)
@@ -97,6 +104,7 @@
         v_fma_f32 v20, v16, v19, v18
         v_fmac_f32 v19, v20, v17
         v_fmac_f32 v18, v16, v19
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v16, v18, v17, v19
         v_div_fixup_f32 v9, v16, v15, v9
 .Lstore:

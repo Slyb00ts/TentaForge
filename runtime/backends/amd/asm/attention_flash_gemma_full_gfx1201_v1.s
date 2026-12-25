@@ -444,11 +444,13 @@
         // one entry places it; the lane's own part is added to it and nothing is
         // advanced from tile to tile.
         s_lshr_b32 s42, s26, 4
+        s_wait_alu 0xfffe
         s_lshl_b32 s42, s42, 2
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s43, s43, 14
+        s_wait_alu 0xfffe
         v_add_u32 v242, s43, v254
         v_add_u32 v243, s43, v255
         v_mov_b32 v200, 0
@@ -525,29 +527,30 @@
         // the chunk's bound without a branch: a key past the chunk's last is pushed out of range
         v_add_u32 v248, s26, v245
         v_add_u32 v249, 0, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v200, v247, v200, vcc_lo
+        v_cmp_gt_u32_e64 s2, s46, v249
         v_add_u32 v249, 1, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v201, v247, v201, vcc_lo
+        v_cmp_gt_u32_e64 s3, s46, v249
         v_add_u32 v249, 2, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v202, v247, v202, vcc_lo
+        v_cmp_gt_u32_e64 s12, s46, v249
         v_add_u32 v249, 3, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v203, v247, v203, vcc_lo
+        v_cmp_gt_u32_e64 s13, s46, v249
         v_add_u32 v249, 4, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v204, v247, v204, vcc_lo
+        v_cmp_gt_u32_e64 s34, s46, v249
         v_add_u32 v249, 5, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v205, v247, v205, vcc_lo
+        v_cmp_gt_u32_e64 s35, s46, v249
         v_add_u32 v249, 6, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v206, v247, v206, vcc_lo
+        v_cmp_gt_u32_e64 s36, s46, v249
         v_add_u32 v249, 7, v248
-        v_cmp_gt_u32_e32 vcc_lo, s46, v249
-        v_cndmask_b32_e32 v207, v247, v207, vcc_lo
+        v_cmp_gt_u32_e64 s37, s46, v249
+        s_wait_alu 0xf1ff
+        v_cndmask_b32_e64 v200, v247, v200, s2
+        v_cndmask_b32_e64 v201, v247, v201, s3
+        v_cndmask_b32_e64 v202, v247, v202, s12
+        v_cndmask_b32_e64 v203, v247, v203, s13
+        v_cndmask_b32_e64 v204, v247, v204, s34
+        v_cndmask_b32_e64 v205, v247, v205, s35
+        v_cndmask_b32_e64 v206, v247, v206, s36
+        v_cndmask_b32_e64 v207, v247, v207, s37
         // row maximum: eight registers of this lane, then the other half of the wave
         v_max3_f32 v248, v200, v201, v202
         v_max3_f32 v248, v248, v203, v204
@@ -775,6 +778,7 @@
         v_wmma_f32_16x16x16_f16 v[192:199], v[236:239], v[200:203], v[192:199]
         s_add_u32 s26, s26, 16
         s_add_u32 s27, s27, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s27, s25
         s_cbranch_scc1 .Lkeytile
         // the output transposed back by the address rather than by a shuffle

@@ -42,6 +42,7 @@
         v_fma_f32 \temporary4, \temporary0, \temporary3, \temporary2
         v_fmac_f32 \temporary3, \temporary4, \temporary1
         v_fmac_f32 \temporary2, \temporary0, \temporary3
+        s_wait_alu 0xfffd
         v_div_fmas_f32 \temporary0, \temporary2, \temporary1, \temporary3
         v_div_fixup_f32 \output, \temporary0, \denominator, \numerator
         .endm
@@ -105,6 +106,7 @@
         v_add_f32 v17, v17, v17 row_shr:4 bound_ctrl:0
         v_add_f32 v17, v17, v17 row_shr:8 bound_ctrl:0
         v_readlane_b32 s15, v17, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v18, s15
         v_mov_b32 v2, 0
         v_cmp_eq_u32_e32 vcc_lo, 0, v0
@@ -158,6 +160,7 @@
         v_readlane_b32 s22, v4, 15
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 0
         v_and_b32 v4, 0x7fffffff, v37
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -165,8 +168,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 1
         v_and_b32 v4, 0x7fffffff, v38
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -174,8 +179,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 2
         v_and_b32 v4, 0x7fffffff, v39
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -183,8 +190,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 3
         v_and_b32 v4, 0x7fffffff, v40
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -192,8 +201,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 4
         v_and_b32 v4, 0x7fffffff, v41
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -201,8 +212,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 5
         v_and_b32 v4, 0x7fffffff, v42
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -210,8 +223,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 6
         v_and_b32 v4, 0x7fffffff, v43
         v_max_f32 v4, v4, v4 row_shr:1 bound_ctrl:0
@@ -219,8 +234,10 @@
         v_max_f32 v4, v4, v4 row_shr:4 bound_ctrl:0
         v_max_f32 v4, v4, v4 row_shr:8 bound_ctrl:0
         v_readlane_b32 s22, v4, 15
+        s_wait_alu 0xf1ff
         v_max_f32 v4, v4, s22
         v_readlane_b32 s23, v4, 31
+        s_wait_alu 0xf1ff
         v_writelane_b32 v19, s23, 7
 
         // one division pair for all eight blocks: lane k carries block k
@@ -229,44 +246,53 @@
         v_mov_b32 v5, 0x3f800000
         div_f32 v7, v5, v6, v8, v9, v12, v13, v14
         v_cmp_neq_f32_e32 vcc_lo, 0, v6
+        s_wait_alu 0xfffd
         v_cndmask_b32_e32 v7, 0, v7, vcc_lo
 
         v_readlane_b32 s22, v7, 0
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v36
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:0
         v_readlane_b32 s22, v7, 1
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v37
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:576
         v_readlane_b32 s22, v7, 2
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v38
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:1152
         v_readlane_b32 s22, v7, 3
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v39
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:1728
         v_readlane_b32 s22, v7, 4
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v40
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:2304
         v_readlane_b32 s22, v7, 5
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v41
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:2880
         v_readlane_b32 s22, v7, 6
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v42
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
         global_store_byte v18, v15, s[20:21] offset:3456
         v_readlane_b32 s22, v7, 7
+        s_wait_alu 0xf1ff
         v_mul_f32 v15, s22, v43
         v_rndne_f32 v15, v15
         v_cvt_i32_f32 v15, v15
@@ -276,27 +302,35 @@
         v_cmp_eq_u32_e32 vcc_lo, 0, v11
         s_and_saveexec_b32 s24, vcc_lo
         v_readlane_b32 s22, v6, 0
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:0
         v_readlane_b32 s22, v6, 1
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:576
         v_readlane_b32 s22, v6, 2
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:1152
         v_readlane_b32 s22, v6, 3
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:1728
         v_readlane_b32 s22, v6, 4
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:2304
         v_readlane_b32 s22, v6, 5
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:2880
         v_readlane_b32 s22, v6, 6
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:3456
         v_readlane_b32 s22, v6, 7
+        s_wait_alu 0xf1ff
         v_mov_b32 v12, s22
         global_store_dword v17, v12, s[20:21] offset:4032
         s_mov_b32 exec_lo, s24

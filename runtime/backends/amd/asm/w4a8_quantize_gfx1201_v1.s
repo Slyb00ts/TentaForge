@@ -113,6 +113,7 @@
         v_fma_f32 v49, v45, v48, v47
         v_fmac_f32 v48, v49, v46
         v_fmac_f32 v47, v45, v48
+        s_wait_alu 0xfffd
         v_div_fmas_f32 v45, v47, v46, v48
         v_div_fixup_f32 v50, v45, v40, v43
         s_mov_b32 s14, 0xc2fe0000
@@ -273,6 +274,7 @@
         s_mov_b32 s15, vcc_lo
         v_cmp_gt_u32 vcc_lo, 0x0d800000, v40
         s_mov_b32 s16, vcc_lo
+        s_wait_alu 0xfffe
         s_or_b32 s17, s15, s16
         v_cndmask_b32_e64 v53, v53, 0, s17
         v_cndmask_b32_e64 v54, v54, 0, s17

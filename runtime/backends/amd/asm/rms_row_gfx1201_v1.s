@@ -81,6 +81,7 @@
         v_sub_u32 v34, v30, v34
         v_cmp_ge_u32 vcc_lo, v34, s37
         v_mov_b32 v30, s37
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, 0, v30, vcc_lo
         v_sub_u32 v34, v34, v30
         v_mov_b32 v30, 1
@@ -136,6 +137,7 @@
         // second's; stored values are read at half the element's offset (v36)
         v_lshrrev_b32 v36, 1, v4
         s_bfe_u32 s53, s52, 0x20000
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s53, 2
         s_cbranch_scc1 .Lfoldstored_a
         global_load_dwordx4 v[20:23], v4, s[44:45]
@@ -160,21 +162,25 @@
         v_bfe_u32 v40, v20, 16, 1
         v_add3_u32 v40, v20, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v20, v20
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v20, 0xffff0000, v40
         v_bfe_u32 v40, v21, 16, 1
         v_add3_u32 v40, v21, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v21, v21
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v21, 0xffff0000, v40
         v_bfe_u32 v40, v22, 16, 1
         v_add3_u32 v40, v22, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v22, v22
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v22, 0xffff0000, v40
         v_bfe_u32 v40, v23, 16, 1
         v_add3_u32 v40, v23, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v23, v23
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v23, 0xffff0000, v40
         s_branch .Lfoldread_a
@@ -191,21 +197,25 @@
         v_bfe_u32 v40, v32, 16, 1
         v_add3_u32 v40, v32, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v32, v32
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v32, 0xffff0000, v40
         v_bfe_u32 v40, v33, 16, 1
         v_add3_u32 v40, v33, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v33, v33
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v33, 0xffff0000, v40
         v_bfe_u32 v40, v34, 16, 1
         v_add3_u32 v40, v34, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v34, v34
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v34, 0xffff0000, v40
         v_bfe_u32 v40, v35, 16, 1
         v_add3_u32 v40, v35, v40, 0x7fff
         v_cmp_u_f32 vcc_lo, v35, v35
+        s_wait_alu 0xfffd
         v_cndmask_b32_e64 v40, v40, 0x7fc00000, vcc_lo
         v_and_b32 v35, 0xffff0000, v40
         s_branch .Lfoldread_b
@@ -258,8 +268,10 @@
         v_fmac_f32 v2, v17, v17
         v_fmac_f32 v2, v18, v18
         v_fmac_f32 v2, v19, v19
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lsum
         // the second pass reads the row back, and what this wave wrote has to be what it
@@ -281,10 +293,12 @@
         v_lshrrev_b32 v7, 5, v0
         v_and_b32 v8, 31, v0
         v_lshlrev_b32 v9, 2, v7
+        s_wait_alu 0xf1ff
         v_mov_b32 v10, s18
         v_cmp_eq_u32 vcc_lo, 0, v8
         s_and_saveexec_b32 s17, vcc_lo
         ds_store_b32 v9, v10
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -328,6 +342,7 @@
         s_cmp_eq_u64 s[34:35], 0
         s_cselect_b32 s33, 0, 1
 .Lscale:
+        s_wait_alu 0xfffe
         v_add_u32 v3, s16, v1
         v_cmp_lt_u32 vcc_lo, v3, s10
         s_and_saveexec_b32 s17, vcc_lo
@@ -452,12 +467,16 @@
         v_add_f32 v30, v30, v30
         v_minimum_f32 v30, 0x40c00000, v30
         v_cmp_gt_f32 vcc_lo, 4.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v29, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v28, vcc_lo
         v_mul_f32 v30, v45, v30
+        s_wait_alu 0xfffe
         v_and_b32 v47, s51, v40
         v_cmp_neq_f32 vcc_lo, 0, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         v_or_b32 v40, v30, v47
         v_mul_f32 v27, v46, |v41|
@@ -470,12 +489,15 @@
         v_add_f32 v30, v30, v30
         v_minimum_f32 v30, 0x40c00000, v30
         v_cmp_gt_f32 vcc_lo, 4.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v29, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v28, vcc_lo
         v_mul_f32 v30, v45, v30
         v_and_b32 v47, s51, v41
         v_cmp_neq_f32 vcc_lo, 0, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         v_or_b32 v41, v30, v47
         v_mul_f32 v27, v46, |v42|
@@ -488,12 +510,15 @@
         v_add_f32 v30, v30, v30
         v_minimum_f32 v30, 0x40c00000, v30
         v_cmp_gt_f32 vcc_lo, 4.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v29, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v28, vcc_lo
         v_mul_f32 v30, v45, v30
         v_and_b32 v47, s51, v42
         v_cmp_neq_f32 vcc_lo, 0, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         v_or_b32 v42, v30, v47
         v_mul_f32 v27, v46, |v43|
@@ -506,12 +531,15 @@
         v_add_f32 v30, v30, v30
         v_minimum_f32 v30, 0x40c00000, v30
         v_cmp_gt_f32 vcc_lo, 4.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v29, vcc_lo
         v_cmp_gt_f32 vcc_lo, 2.0, v27
+        s_wait_alu 0xfffd
         v_cndmask_b32 v30, v30, v28, vcc_lo
         v_mul_f32 v30, v45, v30
         v_and_b32 v47, s51, v43
         v_cmp_neq_f32 vcc_lo, 0, v30
+        s_wait_alu 0xfffd
         v_cndmask_b32 v47, 0, v47, vcc_lo
         v_or_b32 v43, v30, v47
         v_cvt_pk_rtz_f16_f32 v29, v40, v42
@@ -557,8 +585,10 @@
         global_store_dwordx2 v31, v[29:30], s[22:23]
 .Lhalfstored:
 .Lnohalf:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lscale
         s_cmp_eq_u32 s21, 0
@@ -572,6 +602,7 @@
         v_maximum_f32 v60, v60, v60 row_xmask:8 row_mask:0xf bank_mask:0xf
         s_mov_b32 s53, 0x76543210
         s_mov_b32 s54, 0xfedcba98
+        s_wait_alu 0xfffe
         v_permlanex16_b32 v63, v60, s53, s54
         v_maximum_f32 v60, v63, v60
         v_lshrrev_b32 v7, 5, v0
@@ -580,6 +611,7 @@
         v_cmp_eq_u32 vcc_lo, 0, v8
         s_and_saveexec_b32 s17, vcc_lo
         ds_store_b32 v9, v60 offset:32
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -624,14 +656,19 @@
         v_cmp_eq_u32 vcc_lo, 0, v0
         s_and_saveexec_b32 s17, vcc_lo
         s_lshl_b32 s18, ttmp9, 2
+        s_wait_alu 0xfffe
         v_mov_b32 v26, s18
         global_store_dword v26, v61, s[58:59]
         s_mov_b32 exec_lo, s17
         s_lshr_b32 s55, ttmp9, 4
+        s_wait_alu 0xfffe
         s_mul_i32 s55, s55, s10
+        s_wait_alu 0xfffe
         s_lshl_b32 s55, s55, 4
         s_and_b32 s18, ttmp9, 15
+        s_wait_alu 0xfffe
         s_lshl_b32 s18, s18, 3
+        s_wait_alu 0xfffe
         s_add_u32 s55, s55, s18
 .Lfp8noscale:
         // the row this workgroup wrote is read back: its stores waited for, the cache dropped
@@ -639,6 +676,7 @@
         global_inv scope:SCOPE_SE
         s_mov_b32 s16, 0
 .Lfp8pass:
+        s_wait_alu 0xfffe
         v_add_u32 v3, s16, v1
         v_cmp_lt_u32 vcc_lo, v3, s10
         s_and_saveexec_b32 s17, vcc_lo
@@ -708,8 +746,10 @@
         global_store_dwordx2 v31, v[29:30], s[22:23]
 .Lhalfstoredfp8:
 .Lfp8next:
+        s_wait_alu 0xfffe
         s_mov_b32 exec_lo, s17
         s_add_u32 s16, s16, 1024
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s16, s10
         s_cbranch_scc1 .Lfp8pass
 .Lfp8done:

@@ -767,8 +767,11 @@
         s_wait_dscnt 0x0
         s_barrier_signal -1
         s_barrier_wait -1
+        s_wait_alu 0xfffe
         s_add_u32 s2, s2, 1
+        s_wait_alu 0xfffe
         s_add_u32 s3, s2, 1
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s3, s39
         s_cbranch_scc0 .Llast
         global_load_b128 v[64:67], v4, s[6:7]
@@ -2431,14 +2434,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v112
@@ -2506,14 +2513,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v113
@@ -2581,14 +2592,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v114
@@ -2656,14 +2671,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v115
@@ -2731,14 +2750,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v116
@@ -2806,14 +2829,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v117
@@ -2881,14 +2908,18 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v118
@@ -2956,16 +2987,21 @@
         v_add_f32 v132, 0x3f7fdf03, v132
         v_mov_b32 v133, 1.0
         v_cmp_lt_f32 vcc_lo, 1.0, v132
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the path of a, then the saturation from 3.92 (+inf included)
         v_cmp_gt_f32 vcc_lo, 1.0, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v131, vcc_lo
         v_cmp_le_f32 vcc_lo, 0x407ae148, v129
+        s_wait_alu 0xfffd
         v_cndmask_b32 v132, v132, v133, vcc_lo
         // the sign put back; a NaN answers itself
         v_or_b32 v132, v132, v128
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v134, v132, v134, s52
         v_add_f32 v134, v134, 1.0
         v_mul_f32 v134, v134, v119
         v_mul_f32 v119, v134, 0.5
+        s_wait_alu 0xfffe
         s_setpc_b64 s[48:49]

@@ -61,6 +61,7 @@
         s_add_u32 s18, s18, s19
         s_add_u32 s18, s13, s18
         // the element inside the position's row
+        s_wait_alu 0xfffe
         v_subrev_u32 v5, s21, v1
         v_add_u32 v5, s18, v5
         v_lshlrev_b32 v5, 1, v5

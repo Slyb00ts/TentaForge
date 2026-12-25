@@ -988,6 +988,7 @@ batch_1:
         v_and_b32 v13, 0x03030303, v13
         v_lshl_or_b32 v14, v13, 4, v14
         v_and_b32 v124, 0x3f3f3f3f, v124
+        s_wait_alu 0xfffd
         v_cndmask_b32 v124, v14, v124, vcc_lo
         v_lshrrev_b32 v14, 4, v126
         v_and_b32 v14, 0x0f0f0f0f, v14
@@ -1118,6 +1119,7 @@ batch_1:
         v_and_b32 v13, 0x03030303, v13
         v_lshl_or_b32 v14, v13, 4, v14
         v_and_b32 v144, 0x3f3f3f3f, v144
+        s_wait_alu 0xfffd
         v_cndmask_b32 v144, v14, v144, vcc_lo
         v_lshrrev_b32 v14, 4, v146
         v_and_b32 v14, 0x0f0f0f0f, v14
@@ -1248,6 +1250,7 @@ batch_1:
         v_and_b32 v13, 0x03030303, v13
         v_lshl_or_b32 v14, v13, 4, v14
         v_and_b32 v164, 0x3f3f3f3f, v164
+        s_wait_alu 0xfffd
         v_cndmask_b32 v164, v14, v164, vcc_lo
         v_lshrrev_b32 v14, 4, v166
         v_and_b32 v14, 0x0f0f0f0f, v14
@@ -1385,6 +1388,7 @@ batch_1:
         v_and_b32 v13, 0x03030303, v13
         v_lshl_or_b32 v14, v13, 4, v14
         v_and_b32 v184, 0x3f3f3f3f, v184
+        s_wait_alu 0xfffd
         v_cndmask_b32 v184, v14, v184, vcc_lo
         v_lshrrev_b32 v14, 4, v186
         v_and_b32 v14, 0x0f0f0f0f, v14
@@ -1515,6 +1519,7 @@ batch_1:
         v_and_b32 v13, 0x03030303, v13
         v_lshl_or_b32 v14, v13, 4, v14
         v_and_b32 v204, 0x3f3f3f3f, v204
+        s_wait_alu 0xfffd
         v_cndmask_b32 v204, v14, v204, vcc_lo
         v_lshrrev_b32 v14, 4, v206
         v_and_b32 v14, 0x0f0f0f0f, v14
@@ -1645,6 +1650,7 @@ batch_1:
         v_and_b32 v13, 0x03030303, v13
         v_lshl_or_b32 v14, v13, 4, v14
         v_and_b32 v224, 0x3f3f3f3f, v224
+        s_wait_alu 0xfffd
         v_cndmask_b32 v224, v14, v224, vcc_lo
         v_lshrrev_b32 v14, 4, v226
         v_and_b32 v14, 0x0f0f0f0f, v14

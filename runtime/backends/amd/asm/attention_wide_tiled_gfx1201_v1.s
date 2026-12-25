@@ -54,6 +54,7 @@
         v_sub_u32 v6, v4, v6
         v_cmp_ge_u32 vcc_lo, v6, s14
         v_mov_b32 v4, s14
+        s_wait_alu 0xfffd
         v_cndmask_b32 v4, 0, v4, vcc_lo
         v_sub_u32 v6, v6, v4
         v_mov_b32 v4, 1
@@ -196,6 +197,7 @@
         v_pack_b32_f16 v23, v70, v71
         // what this wave's address does not depend on: its key head and its lane's elements
         s_mul_i32 s26, s25, 256
+        s_wait_alu 0xfffe
         v_add_u32 v5, s26, v3
         // a running maximum, a running total and an accumulator for each token of the tile
         v_mov_b32 v72, 0xff7fffff
@@ -242,6 +244,7 @@
         s_cmp_ge_u32 s30, s48
         s_cbranch_scc1 .Lmerge
 .Lwide:
+        s_wait_alu 0xfffe
         s_add_u32 s33, s30, 41
         s_cmp_gt_u32 s33, s48
         s_cbranch_scc1 .Lposition
@@ -253,7 +256,9 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -267,7 +272,9 @@
         s_and_b32 s57, s54, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -281,7 +288,9 @@
         s_and_b32 s57, s54, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -295,7 +304,9 @@
         s_and_b32 s57, s54, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -309,7 +320,9 @@
         s_and_b32 s57, s54, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -323,7 +336,9 @@
         s_and_b32 s57, s54, 15
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -343,12 +358,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -390,12 +409,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -437,12 +459,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -484,12 +509,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -532,12 +560,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -579,12 +611,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -626,12 +661,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -673,12 +711,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -721,12 +762,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -768,12 +813,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -815,12 +863,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -862,12 +913,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -910,12 +964,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -957,12 +1015,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1004,12 +1065,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1051,12 +1115,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1099,12 +1166,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1146,12 +1217,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1193,12 +1267,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1240,12 +1317,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1288,12 +1368,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1335,12 +1419,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1382,12 +1469,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1429,12 +1519,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1480,7 +1573,9 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_lshl_b32 s56, s56, 4
+        s_wait_alu 0xfffe
         s_add_u32 s56, s56, s57
+        s_wait_alu 0xfffe
         v_mov_b32 v6, s56
         v_mul_lo_u32 v6, s15, v6
         v_add_u32 v7, v5, v6
@@ -1500,12 +1595,16 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
+        s_wait_alu 0xfffe
         s_cmp_le_u32 s34, s40
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v72
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1547,12 +1646,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s41
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v73
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1594,12 +1696,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s42
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v74
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1641,12 +1746,15 @@
         v_add_f32 v80, v80, v80 row_shr:4 bound_ctrl:0
         v_add_f32 v80, v80, v80 row_shr:8 bound_ctrl:0
         v_readlane_b32 s31, v80, 15
+        s_wait_alu 0xf1ff
         v_mov_b32 v81, s31
         v_add_f32 v80, v80, v81
         v_readlane_b32 s31, v80, 31
+        s_wait_alu 0xf1ff
         v_mov_b32 v80, s31
         s_cmp_le_u32 s34, s43
         s_cselect_b32 s35, -1, 0
+        s_wait_alu 0xfffe
         v_cndmask_b32_e64 v80, 0xff7fffff, v80, s35
         v_add_f32 v82, 0x41000000, v75
         v_cmp_gt_f32 vcc_lo, v80, v82
@@ -1679,6 +1787,7 @@
         v_fma_mix_f32 v70, v84, v103, v70 op_sel:[0,0,0] op_sel_hi:[0,1,0]
         v_fma_mix_f32 v71, v84, v103, v71 op_sel:[0,1,0] op_sel_hi:[0,1,0]
         s_add_u32 s30, s30, 8
+        s_wait_alu 0xfffe
         s_cmp_lt_u32 s30, s48
         s_cbranch_scc1 .Lposition
 .Lmerge:
