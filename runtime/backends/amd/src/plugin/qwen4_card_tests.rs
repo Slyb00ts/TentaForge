@@ -145,7 +145,7 @@ fn load_pooled(
         &snapshot,
         context,
         vocabulary as u64 * 4,
-        SEATS as u32,
+        questions.len().max(SEATS) as u32,
         crate::kernels::working::CHUNK_TOKENS as u64,
         pair,
         |write| {
@@ -406,6 +406,76 @@ fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
     }
     drop(loaded);
     executor::reset();
+}
+
+/// **A decode row's bits are its own beside any number of others** (2026-12-25): a step is a power of two of rows wide
+/// and only the rows of a request run experts, so 9, 12, 17, 33 and 34 requests take every road of the routed block, a pair
+/// a tile and sixteen rows a tile, over a number of rows that is no whole tile. Each seat is stepped alone first, then
+/// with the same tokens beside the others.
+///
+/// **Mutation caught:** the routed block told one row less than the step has.
+fn rows_beside_any_number(pair: bool) {
+    const COUNTS: [usize; 7] = [2, 8, 9, 12, 17, 33, 34];
+    const STEPS: usize = 3;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let questions: Vec<String> = (0..34)
+        .map(|seat| format!("{} Begin with the number {seat}.", QUESTIONS[seat % SEATS]))
+        .collect();
+    let questions: Vec<&str> = questions.iter().map(String::as_str).collect();
+    let Some(mut loaded) = load_on(None, 512, &questions, pair) else {
+        return;
+    };
+    let slots: Vec<usize> = (0..questions.len()).collect();
+    let lengths: Vec<usize> = loaded.prompts.iter().map(Vec::len).collect();
+    let mut alone: Vec<Vec<(u32, Vec<f32>)>> = Vec::new();
+    for slot in &slots {
+        let mut token = argmax(&loaded.prompts_packed(&[*slot])[0]);
+        let mut steps = Vec::new();
+        for step in 0..STEPS {
+            let row = loaded.steps(&[(*slot, token, (lengths[*slot] + step) as u64)]);
+            let row = row.into_iter().next().expect("a row");
+            assert!(row.iter().all(|value| value.is_finite()), "numbers");
+            let next = argmax(&row);
+            steps.push((token, row));
+            token = next;
+        }
+        alone.push(steps);
+    }
+    for count in COUNTS {
+        for group in slots[..count].chunks(SEATS) {
+            loaded.prompts_packed(group);
+        }
+        let mut wrong = 0;
+        for step in 0..STEPS {
+            let steps: Vec<(usize, u32, u64)> = slots[..count]
+                .iter()
+                .map(|slot| (*slot, alone[*slot][step].0, (lengths[*slot] + step) as u64))
+                .collect();
+            let rows = loaded.steps(&steps);
+            wrong += rows
+                .iter()
+                .zip(&alone)
+                .map(|(row, alone)| differing(row, &alone[step].1))
+                .sum::<usize>();
+        }
+        println!("qwen4 pair={pair} rows={count} differing={wrong}");
+        assert_eq!(wrong, 0, "a decode row beside {} others", count - 1);
+    }
+    drop(loaded);
+    executor::reset();
+}
+
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_rows_beside_any_number_are_their_own() {
+    rows_beside_any_number(false);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_rows_beside_any_number_are_their_own_on_a_pair() {
+    rows_beside_any_number(true);
 }
 
 /// Positions a prompt of [`qwen4_rows_past_several_slices_are_their_own_alone_and_in_batches_of_two_and_eight`] takes,

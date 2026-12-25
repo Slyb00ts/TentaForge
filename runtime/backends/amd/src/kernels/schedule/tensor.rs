@@ -3610,8 +3610,8 @@ impl TensorStep {
     /// 2026-12-07): the routed block over this card's share of every expert's width — the route
     /// and the sort of the whole layer, the same on every card — its combine writing this card's
     /// experts over a residual of zeros into the partial, which is all-reduced into the stream as a
-    /// down projection's is. `normed` holds the normalized rows the router and the gather read.
-    /// Answers whether the layer is routed (nothing is planned for a dense one).
+    /// down projection's is. `normed` holds the normalized rows the router and the gather read, `rows` of which run
+    /// experts and `real` are summed. Answers whether the layer is routed (nothing is planned for a dense one).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn routed_ffn(
         &mut self,
@@ -3620,8 +3620,7 @@ impl TensorStep {
         index: usize,
         (shape, router, normed, hidden): (&ModelShape, u64, u64, u64),
         buffers: super::routed::RoutedBufferAddresses,
-        count: usize,
-        real: usize,
+        (rows, real): (usize, usize),
     ) -> io::Result<bool> {
         let shard = self.layers[index];
         let Some(routed) = shard.routed else {
@@ -3646,7 +3645,7 @@ impl TensorStep {
                 // every share is an address of its own, read from a base of zero
                 planes: [shard.gate.offset, shard.up.offset, shard.down.offset],
             },
-            count,
+            rows,
         ));
         self.all_reduce(
             runner,

@@ -5821,9 +5821,6 @@ struct StreamFeedPlanes<'a> {
     /// Where the combine writes `shared + routed`: the stream's `hidden` on one card, a tensor group's partial on
     /// a rank (summed into `hidden` by the group's all-reduce, `TensorStep::stream_sum`).
     combine: u64,
-    /// Whether a step of a few rows reads each pair's planes with the one-row walk (one card); a rank's shares run
-    /// the tile, as a routed group's do.
-    pair_tiles: bool,
 }
 
 /// **What [`ScheduleEngine::take_state_page`] answered**: the seat holds its slot, or why it was
@@ -14378,8 +14375,7 @@ impl ScheduleEngine {
         buffers: routed::RoutedBufferAddresses,
         at: StreamFeedPlanes<'_>,
         count: usize,
-        // the rows the routed block answers: a batched step's real rows where they are few enough to run a pair a
-        // tile, the pass's tile otherwise
+        // the rows the routed block answers: those that hold a token
         routed_rows: usize,
     ) -> io::Result<(Vec<Dispatch>, stream_layer::PendingWrite)> {
         let scratch = self.working.stream.as_ref().ok_or_else(|| {
@@ -14537,7 +14533,7 @@ impl ScheduleEngine {
                 // the read's mix wrote one row's flat half beside its `f32` row
                 flat_half: (count == 1).then(|| self.working.core.half_hidden.va()),
                 // a step of a few rows reads each pair's planes with the one-row walk
-                pair_tiles: at.pair_tiles,
+                pair_tiles: true,
                 router: self.vector_va + routed.router * 4,
                 planes: at.experts,
             },
@@ -21550,6 +21546,16 @@ impl ScheduleEngine {
         } else {
             count
         };
+        // **the rows that run experts: those that hold a token.** No attention and no recurrence runs for the padding of a
+        // step, and a group sums its real rows alone, so the padding holds what another pass left, and each row of it
+        // chose eight experts of its own: 17 requests took longer than 32
+        let routed_rows = if crate::kernels::working::keeps_padding() {
+            count
+        } else if pass.is_prompt() && tensor.is_none() {
+            live
+        } else {
+            token_rows(pass, real)
+        };
         if verify.is_some() {
             crate::kernels::round_clock::mark("pass.met", 0);
         }
@@ -24113,19 +24119,9 @@ impl ScheduleEngine {
                         experts: planes,
                         shared: bases,
                         combine,
-                        pair_tiles: tensor.is_none(),
                     },
                     live,
-                    // **A batched step of up to eight requests routes its real rows alone**: the pass is padded to
-                    // its sixteen-row tile, and the padding's experts (a copy of the last request's, never read)
-                    // took the sixteen-row tile road; its real rows run a pair a tile over the one-row products,
-                    // whose bits are the tile's. The padding's rows keep the stream read's mix, which no seat's
-                    // state, cache or answer reads (a step's stateful stages walk its seats alone).
-                    // (a rank's shares run the pass's tile, as a routed group's do)
-                    match pass.steps() {
-                        Some(_) if real <= routed::PAIR_ROWS && tensor.is_none() => real,
-                        _ => live,
-                    },
+                    routed_rows,
                 );
                 match feed {
                     Ok((feed, mut write)) => {
@@ -24205,8 +24201,7 @@ impl ScheduleEngine {
                             work.core.hidden.va(),
                         ),
                         buffers.addresses(),
-                        count,
-                        real,
+                        (routed_rows, real),
                     ) {
                         Ok(true) => continue,
                         Ok(false) => {
@@ -24243,7 +24238,7 @@ impl ScheduleEngine {
                         router: self.vector_va + routed.router * 4,
                         planes,
                     },
-                    live,
+                    routed_rows,
                 ));
                 continue;
             }
