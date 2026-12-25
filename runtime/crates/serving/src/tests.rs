@@ -18301,6 +18301,60 @@ fn the_models_route_is_listed_and_only_a_seated_loop_reads_it() {
     }
 }
 
+/// **A client that leaves before its first token is noticed, whether it asked for a stream or not**: neither transport has
+/// written anything that could fail while the prompt is read. The connection says it within two seconds. A client that shuts
+/// down only its sending side counts as gone on both, as it does in the queue ([`crate::transport::peer_closed`]).
+///
+/// **Mutation.** Hand the stream's transport on without its `WatchedTransport`, as it was: the prompt of a client that left
+/// ran to its end, and the clients behind it waited for it.
+#[test]
+fn a_client_that_leaves_before_its_first_token_is_noticed_on_both_transports() {
+    let server = HttpServer::bound("127.0.0.1:0", HttpLimits::strict()).expect("a listener");
+    let address = server.address().expect("the address");
+    for (streaming, half) in [(false, false), (true, false), (false, true), (true, true)] {
+        let body = format!(
+            "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}],\"stream\":{streaming}}}"
+        );
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).expect("a client");
+            write!(
+                stream,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer abc\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("written");
+            stream
+        });
+        let arrived = server
+            .accept_and_read(&clock())
+            .expect("read")
+            .expect("a connection");
+        let client = client.join().expect("the client");
+        let crate::server::Arrived::Request(mut accepted) = arrived else {
+            panic!("a chat request");
+        };
+        assert_eq!(accepted.streaming, streaming);
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert!(!accepted.transport.peer_gone(), "a client that waits left");
+        let client = if half {
+            client
+                .shutdown(std::net::Shutdown::Write)
+                .expect("the sending side closes");
+            Some(client)
+        } else {
+            drop(client);
+            None
+        };
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert!(
+            accepted.transport.peer_gone(),
+            "a client that left was not noticed, streaming {streaming}, half closed {half}"
+        );
+        drop(client);
+    }
+}
+
 /// **A caller is listed only the models it may use, and a model it may not use is the same
 /// refusal as a model nobody serves.** The entry's own check decides each name: the owner sees the
 /// name, another tenant and an unknown name see nothing, a bad credential is refused whole, and

@@ -17237,9 +17237,17 @@ pub(crate) mod tests {
     /// half-closed writer also gives: both count as departed (`peer_closed`, merge review L4).
     ///
     /// **Mutation caught:** the queue's probe removed (the departed request is seated once the
-    /// first gives its blocks back, and its decode steps run for a socket nobody reads).
+    /// first gives its blocks back, and its decode steps run for a socket nobody reads). A client that asked for a stream
+    /// leaves the queue as one that did not.
     #[test]
     fn a_client_that_leaves_while_queued_is_never_seated() {
+        for leaves in [wire_request, streaming_request] {
+            a_queued_client_leaves(leaves);
+        }
+    }
+
+    /// The two clients of the test above, the second with a request made by `leaves`.
+    fn a_queued_client_leaves(leaves: fn(&str, &str) -> String) {
         use std::io::Write;
         let executor = Rc::new(RefCell::new(
             ScriptedExecutor::new((0..24).map(|step| step % 2).collect())
@@ -17271,7 +17279,7 @@ pub(crate) mod tests {
         {
             let mut leaving = std::net::TcpStream::connect(address).expect("a connected client");
             leaving
-                .write_all(wire_request(&credential, &body).as_bytes())
+                .write_all(leaves(&credential, &body).as_bytes())
                 .expect("the request is written");
             leaving.flush().expect("the request leaves this side");
             leaving

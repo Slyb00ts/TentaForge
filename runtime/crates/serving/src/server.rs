@@ -1054,16 +1054,14 @@ impl HttpServer {
                 .including_usage(parsed.include_usage),
             )
         } else {
-            // A plain request writes nothing until the end, so a departed client is found by
-            // asking its connection (`WatchedTransport`); a connection that cannot be cloned
-            // again is served unwatched, as it was.
-            match stream.try_clone() {
-                Ok(probe) => Box::new(crate::transport::WatchedTransport::over(
-                    CollectingTransport::new(),
-                    probe,
-                )),
-                Err(_) => Box::new(CollectingTransport::new()),
-            }
+            Box::new(CollectingTransport::new())
+        };
+        // A plain request writes nothing until the end and a stream nothing until its prompt is read, so a departed
+        // client is found by asking its connection (`WatchedTransport`); a connection that cannot be cloned again is
+        // served unwatched.
+        let transport: Box<dyn OutputTransport> = match stream.try_clone() {
+            Ok(probe) => Box::new(crate::transport::WatchedTransport::over(transport, probe)),
+            Err(_) => transport,
         };
         Ok(Arrived::Request(Box::new(Accepted {
             request: parsed.request,

@@ -278,26 +278,25 @@ impl OutputTransport for SharedCollectingTransport {
     }
 }
 
-/// **A transport over a connection the server can probe for a departed peer**, for a request that is
-/// not streamed and so writes nothing until the end.
+/// **A transport over a connection the server can probe for a departed peer.**
 ///
-/// A streaming client is noticed by its failed writes; a plain request has none to fail, and its
-/// generation would run to its `max_tokens` for a socket nobody reads. This asks the connection, at
-/// most once a second, whether the peer has closed ([`peer_closed`]: a non-blocking peek of one
-/// byte on a clone of the stream).
-pub struct WatchedTransport<T: OutputTransport> {
-    inner: T,
+/// A failed write tells that a client has gone, and a request may write nothing for a long time: a plain one until its end,
+/// a stream until its whole prompt is read and wherever it waits for memory. Its prompt and its answer would go on for a
+/// socket nobody reads, and the requests beside it would wait for them. This asks the connection, at most once a second,
+/// whether the peer has closed ([`peer_closed`]: a non-blocking peek of one byte on a clone of the stream).
+pub struct WatchedTransport {
+    inner: Box<dyn OutputTransport>,
     probe: std::net::TcpStream,
     last: std::time::Instant,
     gone: bool,
 }
 
-impl<T: OutputTransport> WatchedTransport<T> {
+impl WatchedTransport {
     /// How often a quiet connection is asked.
     const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
     #[must_use]
-    pub fn over(inner: T, probe: std::net::TcpStream) -> Self {
+    pub fn over(inner: Box<dyn OutputTransport>, probe: std::net::TcpStream) -> Self {
         Self {
             inner,
             probe,
@@ -307,12 +306,13 @@ impl<T: OutputTransport> WatchedTransport<T> {
     }
 }
 
-impl<T: OutputTransport> OutputTransport for WatchedTransport<T> {
+impl OutputTransport for WatchedTransport {
     fn send(&mut self, delivery: &Delivery) -> DeliveryOutcome {
         self.inner.send(delivery)
     }
 
     fn peer_gone(&mut self) -> bool {
+        self.gone |= self.inner.peer_gone();
         if self.gone {
             return true;
         }
