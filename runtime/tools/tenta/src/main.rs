@@ -11005,6 +11005,7 @@ fn span_beside_a_drafter(
         name,
         || leave_the_drafter_out(host, name),
         || {
+            rest_the_verify_lanes(arguments.backend, host.plans_a_drafter_for(name));
             let span = span_plan(arguments, host, artifact, seats, context, pool)?;
             if let (false, Some(span)) = (arguments.drafter_forced, &span) {
                 room_to_draft(span.pool, host.planned_drafters_pool(name))?;
@@ -11012,6 +11013,21 @@ fn span_beside_a_drafter(
             Ok(span)
         },
     )
+}
+
+/// **A model with no drafter `planned` keeps no room for a verify where it drafts by no lookup either**: the plan was made
+/// before the drafter was left out, or found missing, and named lanes for it (36 MB a card of two R9700s).
+fn rest_the_verify_lanes(backend: backend::Backend, planned: bool) {
+    let lookup = precision::startup()
+        .is_none_or(|startup| backend::drafts_by_lookup(backend, is_one_nano(&startup.models)));
+    if !(planned || lookup) {
+        precision::set_no_verify_lanes();
+    }
+}
+
+/// Whether the served models are one NemoChonk Nano.
+fn is_one_nano(classes: &[tenta_serving::ModelClass]) -> bool {
+    matches!(classes, [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano)
 }
 
 /// **Whether a drafter nobody wrote would draft in the pool a card keeps beside it**: `least` is what its backend asks for
@@ -22686,10 +22702,7 @@ fn precision_of(
                 entry.parameters[2] = word as u64;
             }
         }
-        let one_nano = matches!(
-            classes.as_slice(),
-            [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano
-        );
+        let one_nano = is_one_nano(&classes);
         if arguments.backend.plans_verify_lanes(one_nano) {
             // (without a drafter nothing asks it for a verify, so its working set has no room for one)
             precision::insert_in_role_order(
@@ -23432,6 +23445,13 @@ mod tests {
         let source = include_str!("main.rs");
         let code = source.split_once("\n#[cfg(test)]").expect("the tests").0;
         let calls = |name: &str| code.matches(name).count();
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "rest_the_verify_lanes(arguments.backend, host.plans_a_drafter_for(name)); let span = span_plan("
+            ),
+            "each plan asks for the lanes of the drafter it is made beside"
+        );
         assert_eq!(
             calls(" span_beside_a_drafter("),
             3,

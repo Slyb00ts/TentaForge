@@ -2627,6 +2627,23 @@ pub(crate) fn set_pool_accounting() {
     });
 }
 
+/// `plan` with no verify lane asked for.
+fn without_verify_lanes(plan: &[Role]) -> Vec<Role> {
+    let mut plan = plan.to_vec();
+    for entry in &mut plan {
+        if entry.role == role::VERIFY_LANES {
+            entry.parameters[0] = 0;
+        }
+    }
+    plan
+}
+
+/// **Asks for no verify lane in the selected model's later loads**, for a model that nobody drafts for after all: its cards
+/// then keep no room for the rows of a verify.
+pub(crate) fn set_no_verify_lanes() {
+    replan(false, without_verify_lanes);
+}
+
 /// **Whether a model of `profile` holds no key/value cache**: a vision tower (one forward over an image's patches) and a
 /// voice (no seat, no window, no pool). A Whisper decoder attends over a cache of its own and is not one.
 fn holds_no_cache(profile: &str) -> bool {
@@ -3083,6 +3100,30 @@ mod tests {
         assert_eq!(super::reuse_grid_of(Some(&[other])), 0);
         assert_eq!(super::reuse_grid_of(Some(&[])), 0);
         assert_eq!(super::reuse_grid_of(None), 0);
+    }
+
+    /// **A model that nobody drafts for asks for no verify lane**, and the rest of its plan stays.
+    ///
+    /// **Mutation.** Drop the entry, leave its lanes or clear another role's parameters: this fails.
+    #[test]
+    fn a_plan_without_verify_lanes_keeps_every_other_entry() {
+        use super::{Role, role};
+        let entry =
+            |role, parameters| Role::request(role, Role::PREFERRED, Role::NATIVE, parameters);
+        let pass = entry(role::PROMPT_PASS, [256, 0, 0, 0]);
+        let rested = super::without_verify_lanes(&[pass, super::verify_lanes_request(true)]);
+        let read = |entry: &Role| {
+            (
+                entry.role,
+                entry.requirement,
+                entry.encoding,
+                entry.parameters,
+            )
+        };
+        assert_eq!(
+            rested.iter().map(read).collect::<Vec<_>>(),
+            [read(&pass), read(&super::verify_lanes_request(false))]
+        );
     }
 
     /// **The `kv-disk-store` entry carries the operator's seal** (ADR-0050 amendment of 2026-11-23): the bytes and

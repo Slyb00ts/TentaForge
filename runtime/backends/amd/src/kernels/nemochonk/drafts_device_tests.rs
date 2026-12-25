@@ -6,7 +6,7 @@
 
 use super::block_device_tests::UNIT_FILE;
 use super::decode_device_tests::{coded, own};
-use super::drafts::{DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, Readout, SPARE_READOUTS};
+use super::drafts::{DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, Readout, Readouts, SPARE_READOUTS};
 use super::head_device_tests::published;
 use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
@@ -73,7 +73,7 @@ fn prompted(
         seat,
         tokens,
         last: true,
-        left: places.as_ref().map(super::drafts::Readouts::left),
+        left: places.as_ref().map(Readouts::left),
     });
     let rows = target
         .prompt(&runs.collect::<Vec<_>>(), None)
@@ -81,7 +81,7 @@ fn prompted(
         .unwrap();
     let rows = rows.into_iter().zip(places);
     rows.map(|(row, places)| {
-        let places = places.map_or_else(Vec::new, super::drafts::Readouts::each);
+        let places = places.map_or_else(Vec::new, Readouts::each);
         (best(&row.expect("a row of numbers")), places)
     })
     .collect()
@@ -380,6 +380,75 @@ fn the_pace_of_drafts() {
                 each(pace.draft),
                 each(pace.verify),
                 each(pace.whole),
+            );
+        }
+    }
+}
+
+/// What the readouts of a round cost while no seat drafts: rounds that leave none, that leave each row by a copy of its own, and
+/// that leave all rows by one copy, in turns, each with the next round queued.
+#[test]
+#[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn the_pace_of_rounds_beside_a_resting_head() {
+    const ROUNDS: usize = 40;
+    const TURNS: usize = 10;
+    const ARMS: [&str; 3] = ["none", "each", "together"];
+    let (mut target, _image) = with_head(MOST_STEP_ROWS, 4096);
+    for seats in [8, 16, 32] {
+        let prompts = (0..seats)
+            .map(|seat| own(seat, 300 + 11 * seat))
+            .collect::<Vec<_>>();
+        let first = prompted(&mut target, &prompts, false);
+        let mut next = first.iter().map(|(token, _)| *token).collect::<Vec<_>>();
+        let mut kept = std::collections::VecDeque::new();
+        let mut took = [const { Vec::new() }; ARMS.len()];
+        for turn in 0..TURNS * ARMS.len() {
+            let arm = match (turn / ARMS.len()) % 2 {
+                0 => turn % ARMS.len(),
+                _ => ARMS.len() - 1 - turn % ARMS.len(),
+            };
+            let mut round = |target: &NemochonkTarget, token: &dyn Fn(usize) -> StepToken| {
+                let places = match arm {
+                    0 => None,
+                    // Every other place, so that no two rows lie behind each other.
+                    1 => target.readouts(2 * seats, 0),
+                    _ => target.readouts(seats, 0),
+                };
+                let left = places.as_ref().map(Readouts::left);
+                let apart = left.map_or(0, |left| left.rows() / seats);
+                assert_eq!(apart, arm % 2 * 2 + arm / 2, "too few places are free");
+                let rows = (0..seats).map(|seat| StepAsked {
+                    seat,
+                    token: token(seat),
+                    ask: StepAsk::Greedy,
+                    left: left.map(|left| left.part(seat * apart..seat * apart + 1)),
+                });
+                let rows = rows.collect::<Vec<_>>();
+                kept.push_back(places);
+                // A round that lands has at most one other behind it.
+                if kept.len() > 4 {
+                    kept.pop_front();
+                }
+                rows
+            };
+            let rows = round(&target, &|seat| StepToken::Given(next[seat]));
+            let clock = Instant::now();
+            target.start(&rows).unwrap();
+            for _ in 1..ROUNDS {
+                let rows = round(&target, &StepToken::Picked);
+                target.start(&rows).unwrap();
+                target.finish().unwrap();
+            }
+            next = picks(target.finish().unwrap().0);
+            took[arm].push(clock.elapsed().as_secs_f64() * 1e3 / ROUNDS as f64);
+        }
+        for (name, took) in ARMS.iter().zip(&mut took) {
+            took.sort_by(f64::total_cmp);
+            println!(
+                "diagnostic: {seats} seats, readouts {name}: median {:.3} ms a round, from {:.3} to {:.3}",
+                (took[TURNS / 2 - 1] + took[TURNS / 2]) / 2.,
+                took[0],
+                took[TURNS - 1],
             );
         }
     }

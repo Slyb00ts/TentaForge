@@ -106,6 +106,24 @@ pub(super) struct NextToken {
     pub(super) left: Option<u64>,
 }
 
+/// The normed rows of a round that readouts are copied from, as few copies as hold them: the first row, the address it goes to
+/// and how many rows follow each other from there, in the round and in their places.
+fn left_runs(places: impl Iterator<Item = Option<u64>>) -> Vec<(usize, u64, usize)> {
+    let mut runs = Vec::<(usize, u64, usize)>::new();
+    for (at, to) in places.enumerate() {
+        let Some(to) = to else { continue };
+        match runs.last_mut() {
+            Some((first, start, count))
+                if *first + *count == at && past(*start, *count * STREAM_WORDS) == to =>
+            {
+                *count += 1;
+            }
+            _ => runs.push((at, to, 1)),
+        }
+    }
+    runs
+}
+
 /// The rows of a seat that may be taken back, or those of them that stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SeatRun {
@@ -622,11 +640,9 @@ impl Rounds {
         let slot = self.scripted(kind, bound)?;
         self.room.picks.set_page(bank)?;
         let mut asked = self.asked(rows)?;
-        for (at, row) in rows.iter().enumerate() {
-            if let Some(to) = row.left {
-                let from = self.room.planes[0].hidden(at);
-                asked.push(copied_quads(to, from, STREAM_WORDS / 4)?);
-            }
+        for (at, to, count) in left_runs(rows.iter().map(|row| row.left)) {
+            let from = self.room.planes[0].hidden(at);
+            asked.push(copied_quads(to, from, count * STREAM_WORDS / 4)?);
         }
         self.ready(seats, rows, kind)?;
         if let Some((at, runs)) = unsure {
@@ -1010,3 +1026,33 @@ impl Rounds {
 
 const _: () = assert!(StepPlanes::most(true) <= CHAIN_ROWS && BANKS == SELECTION_PAGES);
 const _: () = assert!(NANO.vocabulary <= SAMPLED_PICK_MOST_ELEMENTS);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows whose places follow each other leave in one copy; a row that leaves nothing, or a place elsewhere, begins another.
+    #[test]
+    fn readouts_behind_each_other_leave_in_one_copy() {
+        let place = |at: usize| Some(past(4096, at * STREAM_WORDS));
+        let runs = |places: &[Option<u64>]| left_runs(places.iter().copied());
+        let [first, fifth] = [place(0), place(5)].map(Option::unwrap);
+        assert_eq!(runs(&[]), []);
+        assert_eq!(runs(&[None, None]), []);
+        assert_eq!(runs(&[place(0), place(1), place(2)]), [(0, first, 3)]);
+        // The place follows, the row does not.
+        assert_eq!(
+            runs(&[place(0), None, place(1)]),
+            [(0, first, 1), (2, past(first, STREAM_WORDS), 1)]
+        );
+        // The row follows, the place does not.
+        assert_eq!(
+            runs(&[None, place(5), place(6), place(0)]),
+            [(1, fifth, 2), (3, first, 1)]
+        );
+        assert_eq!(
+            runs(&[place(6), place(5)]),
+            [(0, past(fifth, STREAM_WORDS), 1), (1, fifth, 1)]
+        );
+    }
+}

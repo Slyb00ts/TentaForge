@@ -229,6 +229,54 @@ fn wave_ends(runs: &[Gemma4Run<'_>], rows: &[(usize, usize, u32)], wide: bool) -
     ends
 }
 
+/// **What a step's waves are planned from besides its rows**: the engine as it stands before the step.
+#[derive(Clone, Copy, Debug)]
+struct WaveTerms {
+    /// The rows a wave's buffers hold now: a word's, or a wide wave's from a lone prompt on, until the pool wants them back.
+    mapped_rows: usize,
+    /// Whether the step is a prompt word.
+    prompt_word: bool,
+    /// The rows a cut keeps between its segments.
+    kept_rows: usize,
+    ranks: usize,
+    /// Whether a drafter reads the waves' rows.
+    drafter: bool,
+    /// Whether a layer instrument reads them.
+    instrument: bool,
+}
+
+impl WaveTerms {
+    /// **The ends of a step's waves, and whether it may stop at a layer's end** (ABI 80): one prompt run, no row read but its
+    /// last and none drawn, in one wave of no more rows than a cut keeps, read from no tier, on a whole card with no drafter
+    /// and no instrument. **Which rows are mapped is no part of it**: a lone prompt leaves the wide wave's buffers mapped
+    /// behind it, and a server that had once written one took no budget it was offered (113 of 113 on the 31B, 101 of 101
+    /// on Muse Glimmer, 2026-12-25).
+    fn waves_of(
+        self,
+        runs: &[Gemma4Run<'_>],
+        rows: &[(usize, usize, u32)],
+        staged: bool,
+        drawn: bool,
+    ) -> (Vec<usize>, bool) {
+        let one_prompt = matches!(runs, [run] if !matches!(run.logits, RowsRead::Every));
+        // **a lone prompt's wide waves** (two whole pieces a wave, [`GEMMA4_WIDE_WAVE_ROWS`]): one run of a prompt (no row but
+        // its last read), on an engine whose scratch holds them, read from no tier (an attached drafter captures and appends
+        // the wide wave's rows at once, `dflash::CAPTURE_ROWS`)
+        let wide =
+            self.mapped_rows >= GEMMA4_WIDE_WAVE_ROWS && self.prompt_word && !staged && one_prompt;
+        let ends = wave_ends(runs, rows, wide);
+        let may_stop = one_prompt
+            && ends.len() == 1
+            && rows.len() <= self.kept_rows
+            && !staged
+            && !drawn
+            && self.ranks == 1
+            && !self.drafter
+            && !self.instrument;
+        (ends, may_stop)
+    }
+}
+
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
@@ -5219,17 +5267,12 @@ impl Gemma4Engine {
                     .map(move |(offset, token)| (index, run.first + offset, *token))
             })
             .collect();
-        // **a lone prompt's wide waves** (two whole pieces a wave, [`GEMMA4_WIDE_WAVE_ROWS`]): one run of a prompt (no
-        // row but its last read), on an engine whose scratch holds them, read from no tier
-        // (an attached drafter captures and appends the wide wave's rows at once, `dflash::CAPTURE_ROWS`)
-        let wide = self.wave_rows >= GEMMA4_WIDE_WAVE_ROWS
-            && self.prompt_word
-            && staged.is_none()
-            && matches!(runs, [run] if !matches!(run.logits, RowsRead::Every));
-        let ends = wave_ends(runs, &rows, wide);
+        let (ends, may_stop) =
+            self.wave_terms()
+                .waves_of(runs, &rows, staged.is_some(), !draws.is_empty());
         // **a lone prompt wave cut at a layer's end** (ABI 80): the layers from where its cut left it, as many as fit the
         // budget; any other wave gives a cut up
-        let cut = self.cut_segment(runs, rows.len(), ends.len(), wide, staged.is_some(), draws);
+        let cut = self.cut_segment(runs, may_stop);
         let mut begin = 0;
         for end in ends {
             let wave = &rows[begin..end];
@@ -5318,39 +5361,33 @@ impl Gemma4Engine {
         Ok((answers, picked))
     }
 
+    /// What this engine's next step is planned from.
+    fn wave_terms(&self) -> WaveTerms {
+        WaveTerms {
+            mapped_rows: self.wave_rows,
+            prompt_word: self.prompt_word,
+            kept_rows: self.cut_capacity,
+            ranks: self.ranks,
+            drafter: self.dflash.is_some(),
+            instrument: self.layer_rows.is_some(),
+        }
+    }
+
     /// **The layers a lone prompt wave runs before its cut** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
-    /// by its layers): where the step carries a cut budget ([`Self::prompt_cut`]) and is one prompt run (no row read but
-    /// its last, no draw) of one wave of at most [`Self::cut_capacity`] rows, on a whole card with no drafter, tier read
-    /// or layer instrument, the layers from where a cut of the same run left it (else the first) that fit the budget by
+    /// by its layers): where the step carries a cut budget ([`Self::prompt_cut`]) and may stop ([`WaveTerms::waves_of`]),
+    /// the layers from where a cut of the same run left it (else the first) that fit the budget by
     /// the last cut's layer time (an eighth of them before one was seen), at least one; past the skip's layer (or at
     /// the last) the wave runs to its end. `None` runs every layer, as before. Any wave but the cut one's continuation
     /// gives the cut up. A cut moves no bit: the segments run the same layers over the same rows in the same order, the
     /// residual rows (and per-layer inputs) kept exactly across the waves between ([`Self::wave`]).
-    fn cut_segment(
-        &mut self,
-        runs: &[Gemma4Run<'_>],
-        rows: usize,
-        waves: usize,
-        wide: bool,
-        staged: bool,
-        draws: &[RowDraw],
-    ) -> Option<(usize, usize)> {
+    fn cut_segment(&mut self, runs: &[Gemma4Run<'_>], may_stop: bool) -> Option<(usize, usize)> {
         // (a step with no budget, another seat's decode between a cut's segments, keeps the cut)
         let budget = self.prompt_cut?;
         let held = self.cut.take();
         let [run] = runs else {
             return None;
         };
-        if waves != 1
-            || wide
-            || staged
-            || !draws.is_empty()
-            || self.ranks > 1
-            || self.dflash.is_some()
-            || self.layer_rows.is_some()
-            || rows > self.cut_capacity
-            || matches!(run.logits, RowsRead::Every)
-        {
+        if !may_stop {
             return None;
         }
         let layers = self.layers.len();
@@ -8968,8 +9005,8 @@ pub(crate) mod rank_tests {
 #[cfg(test)]
 mod wave_tests {
     use super::{
-        GEMMA4_HEAD_ROWS, GEMMA4_RINGS, GEMMA4_WAVE_ROWS, Gemma4Run, dense_geometry_of,
-        gemma4_lanes, wave_ends,
+        GEMMA4_HEAD_ROWS, GEMMA4_RINGS, GEMMA4_WAVE_ROWS, GEMMA4_WIDE_WAVE_ROWS, Gemma4Run,
+        WaveTerms, dense_geometry_of, gemma4_lanes, wave_ends,
     };
     use tenta_pool_runtime::KvRows;
     use tenta_schedule::shared_kv::RowsRead;
@@ -9118,6 +9155,62 @@ mod wave_tests {
             vec![GEMMA4_HEAD_ROWS + 6]
         );
         assert!(wave_ends(&[], &[], false).is_empty());
+    }
+
+    /// **An offered budget is taken whatever buffers are mapped** (ABI 80): a prompt call of a word or less may stop at a
+    /// layer's end on a word's buffers and on the wide wave's, which every server holds that has written a prompt alone.
+    /// Two words, two runs, a run that reads every row, a drawn or staged one, a rank, a drafter and an instrument may not.
+    ///
+    /// **Mutation caught:** the mapped rows asked (`wide` refused, as the engine did until 2026-12-25: behind the first
+    /// prompt written alone no budget was taken, until the pool wanted the buffers back).
+    #[test]
+    fn a_budget_is_taken_whatever_buffers_are_mapped() {
+        let terms = WaveTerms {
+            mapped_rows: GEMMA4_WAVE_ROWS,
+            prompt_word: true,
+            kept_rows: GEMMA4_WAVE_ROWS,
+            ranks: 1,
+            drafter: false,
+            instrument: false,
+        };
+        let tokens = vec![7_u32; 2 * GEMMA4_WAVE_ROWS];
+        let of = |terms: WaveTerms, runs: &[Gemma4Run<'_>], staged: bool, drawn: bool| {
+            terms.waves_of(runs, &rows(runs), staged, drawn).1
+        };
+        for mapped_rows in [GEMMA4_WAVE_ROWS, GEMMA4_WIDE_WAVE_ROWS] {
+            let terms = WaveTerms {
+                mapped_rows,
+                ..terms
+            };
+            for count in [1, 40, GEMMA4_WAVE_ROWS] {
+                for logits in [RowsRead::Last, RowsRead::None] {
+                    let runs = [run(&tokens[..count], 512, logits)];
+                    assert!(of(terms, &runs, false, false), "{mapped_rows} {count}");
+                    assert!(!of(terms, &runs, true, false) && !of(terms, &runs, false, true));
+                    let others = [
+                        WaveTerms { ranks: 2, ..terms },
+                        WaveTerms {
+                            drafter: true,
+                            ..terms
+                        },
+                        WaveTerms {
+                            instrument: true,
+                            ..terms
+                        },
+                    ];
+                    assert!(others.iter().all(|own| !of(*own, &runs, false, false)));
+                }
+            }
+            let word = || run(&tokens[..40], 0, RowsRead::Last);
+            assert!(!of(terms, &[word(), word()], false, false));
+            assert!(!of(terms, &[run(&tokens, 0, RowsRead::Last)], false, false));
+            assert!(!of(
+                terms,
+                &[run(&tokens[..4], 0, RowsRead::Every)],
+                false,
+                false
+            ));
+        }
     }
 
     /// **A lone prompt's wide waves are cut on the word grid**: two whole words are one wave, a word and a part of one

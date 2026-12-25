@@ -3,7 +3,8 @@
 // Description: Group 22 on Gemma's program, through the words: a verify run's rows and device picks are the plain
 //              steps', a commit of any part of the run leaves the seat the plain steps leave (every step after it
 //              their row, bit for bit), on Gemma 4 E2B and on Muse Glimmer 30B (exact and INT8); and Muse Glimmer's
-//              own DFlash2 drafter (Meta's `Q4_K` GGUF) drafts its greedy continuation.
+//              own DFlash2 drafter (Meta's `Q4_K` GGUF) drafts its greedy continuation. A prompt call that carries a cut
+//              budget stops at a layer's end as it is served, behind the wide wave of a prompt written alone.
 // Example: cargo test --release -p tenta-backend-amd --lib plugin::gemma4_verify_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -44,8 +45,8 @@ const CODE: &str = "Here is a Rust function that parses a list of key=value pair
 const LIST: &str = "The planets of the solar system in order from the Sun, each with its number of known moons:\n\n1. Mercury";
 
 /// **How a test loads its model**: under no plan (the exact road, a pool cut at its size), or as `tenta serve` loads
-/// Muse Glimmer (its per-token `INT8` activations on both passes, under the one byte budget a drafter's rings are
-/// records of).
+/// its models: under the one byte budget a drafter's rings are records of, Muse Glimmer with its per-token `INT8`
+/// activations on both passes, Gemma 4 with its `FP8` prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Road {
     Exact,
@@ -116,28 +117,29 @@ fn load_on(
         Host::open()
     };
     if road == Road::Served {
-        let int8 = tenta_core_types::encoding_code::PLAN_INT8;
+        use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_INT8};
+        let required = |role: u32, encoding: u32, parameters: [u64; 4]| {
+            PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, parameters)
+        };
         // (the roles in increasing order, as the plan's word takes them)
-        host.plan = Some(vec![
-            PrecisionRoleRepr::request(
-                precision_role::PROMPT_ACTIVATION,
-                PrecisionRoleRepr::REQUIRED,
-                int8,
-                [0; 4],
-            ),
-            PrecisionRoleRepr::request(
-                precision_role::DECODE_ACTIVATION,
-                PrecisionRoleRepr::REQUIRED,
-                int8,
-                [0; 4],
-            ),
-            PrecisionRoleRepr::request(
-                precision_role::POOL_ACCOUNTING,
-                PrecisionRoleRepr::REQUIRED,
-                PrecisionRoleRepr::NATIVE,
-                [1, 0, 0, 0],
-            ),
-        ]);
+        let activations: &[(u32, u32)] = if muse {
+            &[
+                (precision_role::PROMPT_ACTIVATION, PLAN_INT8),
+                (precision_role::DECODE_ACTIVATION, PLAN_INT8),
+            ]
+        } else {
+            &[(precision_role::PROMPT_ACTIVATION, PLAN_FP8_E4M3)]
+        };
+        let mut plan = activations
+            .iter()
+            .map(|&(role, encoding)| required(role, encoding, [0; 4]))
+            .collect::<Vec<_>>();
+        plan.push(required(
+            precision_role::POOL_ACCOUNTING,
+            PrecisionRoleRepr::NATIVE,
+            [1, 0, 0, 0],
+        ));
+        host.plan = Some(plan);
         host.pool = Some((WorkspacePolicyRepr::POOL_ONE_BUDGET, SERVED_POOL));
     }
     let text = host
@@ -324,6 +326,10 @@ impl Loaded {
     }
 }
 
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|value| value.to_bits()).collect()
+}
+
 fn argmax(row: &[f32]) -> u32 {
     row.iter()
         .enumerate()
@@ -471,6 +477,111 @@ fn a_muse_glimmer_verify_answers_the_plain_steps_and_a_commit_leaves_their_seat(
     for road in [Road::Exact, Road::Served] {
         verify_answers_the_plain_steps(std::path::Path::new(&muse_glimmer()), road);
     }
+}
+
+/// **A prompt call takes its cut budget as a server offers it** (ABI 80): behind a prompt written alone, whose wide wave
+/// leaves its buffers mapped, every word of another prompt stops at layers' ends under a budget of a millisecond, a
+/// decoder's step between every two parts, and both answer the bits of the same prompt written whole and of the same steps
+/// taken alone.
+///
+/// **Mutation caught:** the mapped buffers asked for the cut (no call stops); the kept rows read from the wide wave's
+/// buffers.
+fn a_budget_is_taken_behind_a_wide_wave(file: &str) {
+    use crate::kernels::gemma4::{GEMMA4_WAVE_ROWS, WIDE_WAVES_RUN};
+    const DECODES: usize = 24;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(std::path::Path::new(file), 2, 4_096, Road::Served) else {
+        return;
+    };
+    let length = 2 * GEMMA4_WAVE_ROWS + 40;
+    let positions = (length + DECODES + 64) as u64;
+    let prompt = loaded.prose.iter().copied().cycle().take(length);
+    let prompt = prompt.collect::<Vec<_>>();
+    let words = || {
+        let first = (0..length).step_by(GEMMA4_WAVE_ROWS);
+        first.zip(prompt.chunks(GEMMA4_WAVE_ROWS))
+    };
+    let whole = bits(&loaded.prompt(1, &prompt, positions));
+    let tokens = loaded.prose[..DECODES].to_vec();
+    let steps = |loaded: &mut Loaded, slot: usize, at: usize| {
+        bits(&loaded.step(slot, tokens[at], (length + at) as u64))
+    };
+    let alone = (0..DECODES).map(|at| steps(&mut loaded, 1, at));
+    let alone = alone.collect::<Vec<_>>();
+
+    loaded.host.fresh_seat(&loaded.text, 0, positions);
+    let chunks = words()
+        .map(|(first, tokens)| PrefillChunkInput {
+            slot: 0,
+            decides: first + tokens.len() == length,
+            decode_row: false,
+            first_position: first as u64,
+            tokens,
+            prompt_end: length as u64,
+        })
+        .collect::<Vec<_>>();
+    let waves = || WIDE_WAVES_RUN.load(std::sync::atomic::Ordering::Relaxed);
+    let (before, mut written) = (waves(), 0);
+    let mut row = vec![0.0_f32; loaded.vocabulary];
+    let seat = loaded.host.seat(&loaded.text, 0);
+    loaded
+        .host
+        .adapter
+        .prefill_chunk_run(
+            loaded.text.executable,
+            &seat,
+            &chunks,
+            &mut [row.as_mut_slice()],
+            &mut written,
+        )
+        .expect("the prompt written alone");
+    assert_eq!(written, chunks.len() as u64);
+    assert!(waves() > before, "{file}: no wide wave ran");
+    assert_eq!(bits(&row), whole, "{file}: the prompt written alone");
+
+    loaded.host.fresh_seat(&loaded.text, 1, positions);
+    let (mut stops, mut taken, mut last) = (Vec::new(), 0, Vec::new());
+    for (first, tokens) in words() {
+        let mut stopped = 0;
+        last = loop {
+            let answered = loaded.host.prefill_cut(
+                &loaded.text,
+                1,
+                first as u64,
+                tokens,
+                1,
+                loaded.vocabulary,
+            );
+            if let Some(row) = answered {
+                break bits(&row);
+            }
+            stopped += 1;
+            if taken < DECODES {
+                let row = steps(&mut loaded, 0, taken);
+                assert_eq!(row, alone[taken], "{file}: decode step {taken}");
+                taken += 1;
+            }
+        };
+        stops.push(stopped);
+    }
+    println!("gemma4_cut_behind_a_wide_wave file={file} stops={stops:?} decode_steps={taken}");
+    assert!(stops.iter().all(|&stops| stops >= 8), "{file}: {stops:?}");
+    assert_eq!(last, whole, "{file}: the prompt written in parts");
+    drop(loaded);
+    executor::reset();
+}
+
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-31B_q4_0-it.gguf; card 0 under its lock"]
+fn a_gemma4_prompt_call_takes_its_budget_behind_a_wide_wave() {
+    a_budget_is_taken_behind_a_wide_wave(tenta_test_models::path("bench/gemma-4-31B_q4_0-it.gguf"));
+}
+
+#[test]
+#[ignore = "opens /dev/kfd and needs Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf; card 0 under its lock"]
+fn a_muse_glimmer_prompt_call_takes_its_budget_behind_a_wide_wave() {
+    a_budget_is_taken_behind_a_wide_wave(&muse_glimmer());
 }
 
 /// Meta's Muse Glimmer 30B file of the test models.
