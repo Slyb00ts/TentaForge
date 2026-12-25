@@ -155,7 +155,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      file's own `general.sampling.*` defaults answer (greedy where it declares none)
   --top-p <p>        the nucleus mass, greater than 0 and at most 1. A mass of 1 narrows nothing
   --seed <n>         the seed the request's generator is rooted at. Needs --temperature or --top-p:
-                     a greedy request draws nothing and reads no seed
+                     a greedy request draws nothing and reads no seed. Given none, a request that draws
+                     takes one of its own, and the run prints it (`tenta run seed=`)
   --response-format <s>  the shape the answer is required to take, enforced at step 19 against the
                      model's own vocabulary: `text` (the default, no constraint), `json`,
                      `json-schema:<path>`, `regex:<pattern>`, `grammar-bnf:<path>` or
@@ -8894,7 +8895,7 @@ fn run_bench(
             program,
             framing,
             text,
-            serve::RequestedSampling::none(),
+            serve::RequestedSampling::measured(),
             clients,
         ) {
             Ok(all) => all,
@@ -10125,13 +10126,17 @@ fn report_answered(sequence: usize, model: &str, outcome: &tenta_serving::Servin
         tenta_serving::ServingOutcome::Generated(answer) => println!(
             "tenta serve request={sequence} model={model} status=200 flow_request={} seat={} \
              prompt_tokens={} \
-             reused_prefix_tokens={} generated_tokens={} speculation={} measurement_point={} text={:?}",
+             reused_prefix_tokens={} generated_tokens={} speculation={}{} measurement_point={} text={:?}",
             answer.request().get(),
             answer.slot().get(),
             answer.prompt_tokens(),
             answer.reused_prefix_tokens(),
             answer.generated_tokens(),
             speculation_note(answer.speculation()),
+            // the seed a drawn answer can be asked for again by; a greedy answer's line is what it was
+            answer
+                .seed()
+                .map_or_else(String::new, |seed| format!(" seed={seed}")),
             answer.measurement_point(),
             answer.text(),
         ),
@@ -10253,6 +10258,9 @@ fn report_served(
         precision::recorded_parts(),
     );
     print_speculation("tenta run", served.speculation);
+    if let Some(seed) = answer.seed() {
+        println!("tenta run seed={seed}");
+    }
     // (no `unfinished_bytes=`/`unfinished_hex=` since the owner's decision of 2026-11-20: such bytes end the text
     // as U+FFFD)
     println!(

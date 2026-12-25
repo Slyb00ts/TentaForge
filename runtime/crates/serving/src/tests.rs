@@ -10235,6 +10235,36 @@ fn temperature_one_with_nucleus_one_draws_and_a_seed_repeats_it() {
     }
 }
 
+/// **Seed zero draws among the likely tokens at an answer's first position**: its number there was exactly zero, which
+/// named the first token of the vocabulary with any weight at all. Over a row where that token has a weight of `e^-12`
+/// the first pick is the peak's by the host's pipeline and by the device's definition alike, and seed one draws as it did.
+///
+/// **Mutation.** Root the program at `parameters.seed` itself: the first pick is token zero.
+#[test]
+fn seed_zero_draws_a_likely_first_token() {
+    let mut row = vec![-20.0_f32; 512];
+    row[0] = 0.0;
+    row[300] = 12.0;
+    for device in [false, true] {
+        for seed in [0, 1] {
+            let mut program = OrderedSampling::for_request_drawing(
+                &sampling_parameters(1.0, 1.0, seed),
+                None,
+                device,
+                0.0,
+            )
+            .expect("a program that draws");
+            for position in 0..64 {
+                let (token, _, _) = apply_at(&mut program, position, row.clone());
+                assert_eq!(
+                    token, 300,
+                    "device {device}, seed {seed}, position {position}"
+                );
+            }
+        }
+    }
+}
+
 /// **The order of the stages is chapter 21's order and it is a contract, not a preference.**
 ///
 /// Two halves, and the second is the one that makes the first mean something. The first asserts
@@ -14243,7 +14273,15 @@ fn swapping_world(
     // The margin covers the widest run a pass writes past its next token (a draft of two and the
     // token itself), as `PROMISE_MARGIN` covers the real one.
     world.runtime = world.runtime.with_top_up(4, if batching { 4 } else { 2 });
-    world.serving = ConcurrentServing::over(
+    world.serving = swapping_driver(&world.runtime);
+    world
+}
+
+/// The driver of a [`swapping_world`] over `runtime`: a ceiling of twenty-four tokens and a quota of eight requests at once.
+fn swapping_driver(
+    runtime: &crate::execute::ExecutorFlowRuntime,
+) -> ConcurrentServing<crate::execute::ExecutorFlowRuntime> {
+    ConcurrentServing::over(
         ServingEntry::new(
             AuthenticationGate::new().expect("a gate"),
             crate::fixture::configuration_with_ceiling(24).expect("a configuration"),
@@ -14252,10 +14290,9 @@ fn swapping_world(
                 TenantQuota::of(16, 60, 8, 4_096, AUTHORIZATION_HORIZON_SECONDS).expect("a quota"),
             ),
         ),
-        &world.runtime,
+        runtime,
     )
-    .expect("a driver");
-    world
+    .expect("a driver")
 }
 
 /// What one request alone answers in a world of this shape with room to spare: the reference every
@@ -15043,6 +15080,97 @@ fn a_pool_too_small_for_both_swaps_the_younger_out_and_both_answers_equal_their_
     );
     assert!(steps.parked.is_empty(), "a parked copy leaked");
     assert!(steps.parked_content.is_empty(), "a parked region leaked");
+}
+
+/// [`swapping_world`] of `budget` positions whose requests are picked by the production sampler.
+fn drawing_world(seats: usize, budget: usize) -> ConcurrentWorld {
+    let mut world = swapping_world(seats, |steps| steps.budgeted(budget), false);
+    world.runtime = crate::execute::ExecutorFlowRuntime::over(
+        std::rc::Rc::clone(&world.steps) as crate::execute::SharedExecutor,
+        clock(),
+        OrderedSampling::factory(0.0),
+    )
+    .expect("a runtime")
+    .with_top_up(4, 2);
+    world.serving = swapping_driver(&world.runtime);
+    world
+}
+
+/// A request that draws, by the seed it names or by its own; cold enough that the end of the sequence is never drawn.
+fn drawing(seed: Option<u64>) -> ServingRequest {
+    let request = generation().overriding(ConfigKey::TemperatureMilli, 70);
+    match seed {
+        Some(seed) => request.with_seed(seed),
+        None => request,
+    }
+}
+
+/// **A request that names no seed draws by one of its own, and keeps it**: no two of them share one and they do not all
+/// answer the same, each says its seed, a request that names that number has the same answer, and the same request asked
+/// again, as one put back to its queue is, keeps its number. A greedy answer names none.
+///
+/// **Mutation.** Answer zero from `ServingRequest::drawing_seed` where none is named: all draw the same text.
+#[test]
+fn a_request_without_a_seed_has_its_own_and_keeps_it() {
+    let answered = |request: &ServingRequest| {
+        let mut world = drawing_world(1, 10_000);
+        let answer = run_one(&mut world, request).expect("a run");
+        (answer.seed(), answer.committed_tokens().to_vec())
+    };
+    let requests: Vec<ServingRequest> = (0..4).map(|_| drawing(None)).collect();
+    let answers: Vec<_> = requests.iter().map(answered).collect();
+    let mut seeds: Vec<_> = answers.iter().map(|answer| answer.0).collect();
+    seeds.sort_unstable();
+    seeds.dedup();
+    assert_eq!(seeds.len(), 4, "two requests share a seed");
+    assert!(
+        answers.iter().any(|answer| answer.1 != answers[0].1),
+        "all requests drew the same text"
+    );
+    for (request, answer) in requests.iter().zip(&answers) {
+        assert_eq!(
+            &answered(request),
+            answer,
+            "asked again it took another seed"
+        );
+        assert_eq!(
+            &answered(&drawing(answer.0)),
+            answer,
+            "its number has another answer"
+        );
+        assert_eq!(request.seed(), None, "its own seed reads as named");
+    }
+    assert_eq!(
+        answered(&generation()).0,
+        None,
+        "a greedy answer names a seed"
+    );
+}
+
+/// **A request's own seed survives a swap**: two requests that name none outgrow the pool, the younger is swapped out and
+/// comes back, and each answers what the seed it names has alone.
+///
+/// **Mutation.** Draw the seed at each reading instead of once a request: the resumed answer is another seed's.
+#[test]
+fn a_requests_own_seed_survives_a_swap() {
+    let first = first_promise(|steps| steps);
+    let mut world = drawing_world(2, 2 * first + 4);
+    world.seat(&drawing(None)).expect("the first request");
+    world.seat(&drawing(None)).expect("the second request");
+    let answers = run_all(&mut world, 2_000);
+    assert!(world.serving.take_failures().is_empty(), "a request failed");
+    assert_eq!(answers.len(), 2);
+    assert!(
+        world.serving.preemption_counts().preempted >= 1,
+        "nothing was swapped out"
+    );
+    assert_ne!(answers[0].seed(), answers[1].seed());
+    for answer in &answers {
+        let mut alone = drawing_world(1, 10_000);
+        let solo = run_one(&mut alone, &drawing(answer.seed())).expect("the solo run");
+        assert!(answer.seed().is_some());
+        assert_eq!(answer.committed_tokens(), solo.committed_tokens());
+    }
 }
 
 /// **The same on a model whose seats cannot rewind, verifying drafts in batched passes**: the seat
@@ -19009,7 +19137,7 @@ mod the_row_by_the_long_road {
                 .expect("a pipeline");
             Self {
                 pipeline,
-                rng: LogicalRng::root(parameters.seed),
+                rng: LogicalRng::root(tenta_rng::nonzero_seed(parameters.seed)),
                 limits: GrammarLimits::strict(),
             }
         }
@@ -21839,6 +21967,7 @@ fn every_text_only_field_on_a_graph_request_is_refused_by_name() {
         ),
         (graph_request().with_stop(vec!["x".to_owned()]), "stop"),
         (graph_request().with_seed(7), "seed"),
+        (graph_request().with_seed(0), "seed"),
         (graph_request().with_dimensions(2), "dimensions"),
         (
             graph_request()

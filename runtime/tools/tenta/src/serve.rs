@@ -285,7 +285,7 @@ impl Selection {
 
 /// What a request asks chapter 21's transforms for, over and above the configuration's defaults.
 ///
-/// Three `Option`s and a seed rather than three numbers, because "not overridden" and "overridden
+/// Four `Option`s rather than four numbers, because "not overridden" and "overridden
 /// to the value the default happens to hold" are different requests and only one of them is what
 /// `tenta run` makes. A field left unset does not reach `ServingRequest::overriding` at all, so the
 /// model file's own `general.sampling.*` answer it. **Where the file declares none, a one-shot command
@@ -300,12 +300,9 @@ pub struct RequestedSampling {
     pub temperature_milli: Option<u64>,
     /// The nucleus mass, in the same thousandths.
     pub top_p_milli: Option<u64>,
-    /// The seed the request's generator is rooted at.
-    ///
-    /// Not an `Option`: `ServingRequest` carries a seed for every request and its default is zero,
-    /// so there is no state in which a request has no seed. What a caller decides here is *which*
-    /// seed, and a greedy request draws nothing so the value it carries changes no answer.
-    pub seed: u64,
+    /// The seed the request's generator is rooted at. `None` names none: a request that draws takes one of its own, as
+    /// the server's does, and `tenta run` prints it. A greedy request draws nothing.
+    pub seed: Option<u64>,
     /// The shape the operator required of the answer.
     ///
     /// Here rather than in a fourth parameter of every caller, because it is a step-19 declaration
@@ -316,13 +313,23 @@ pub struct RequestedSampling {
 }
 
 impl RequestedSampling {
-    /// A request that overrides nothing: the configuration's own values, seed zero, no shape.
+    /// **What a measurement asks**: nothing over the model file's own sampling, and one named seed, so that `bench`,
+    /// `gate-serving` and a corpus over a file that declares a temperature draw the same tokens in every run.
+    #[must_use]
+    pub fn measured() -> Self {
+        Self {
+            seed: Some(1),
+            ..Self::none()
+        }
+    }
+
+    /// A request that overrides nothing: the configuration's own values, no seed named, no shape.
     #[must_use]
     pub const fn none() -> Self {
         Self {
             temperature_milli: None,
             top_p_milli: None,
-            seed: 0,
+            seed: None,
             response_format: ResponseFormat::Text,
         }
     }
@@ -400,7 +407,7 @@ impl RequestedSampling {
             }
         };
         let seed = match seed {
-            None => 0,
+            None => None,
             Some(word) => {
                 if temperature_milli.is_none() && top_p_milli.is_none() {
                     return Err(refused(
@@ -410,12 +417,12 @@ impl RequestedSampling {
                          nucleus mass, or drop the seed",
                     ));
                 }
-                word.trim().parse::<u64>().map_err(|_| {
+                Some(word.trim().parse::<u64>().map_err(|_| {
                     refused(&format!(
                         "--seed {word} is not a seed: it is an unsigned 64-bit number, and this \
                          one does not parse as one"
                     ))
-                })?
+                })?)
             }
         };
         Ok(Self {
@@ -3294,7 +3301,7 @@ impl ResidentServing {
             program,
             framing,
             text_prompt,
-            RequestedSampling::none(),
+            RequestedSampling::measured(),
         )
     }
 
@@ -4753,8 +4760,10 @@ fn serve_pass(
         ConfigKey::ContextWindowTokens,
         u64::try_from(context_window).unwrap_or(u64::MAX),
     )
-    .with_seed(sampling.seed)
     .with_response_format(sampling.response_format.clone());
+    if let Some(seed) = sampling.seed {
+        request = request.with_seed(seed);
+    }
     // The two keys that decide which of chapter 21's programs the core installs, written only when
     // the caller asked for them, or where nobody named a sampling and the command answers greedily. An unconditional `overriding` here would make every request an
     // overriding request and would put this binary's idea of the default above the configuration
@@ -7388,10 +7397,12 @@ impl ServingHost {
             u64::try_from(model.context_window).unwrap_or(u64::MAX),
         );
         // a corpus is served as the one-shot commands are: greedily where neither it nor the file names a sampling
-        if let Some(milli) =
-            RequestedSampling::none().temperature_of(&model.resident.ports.sampling)
-        {
+        let sampling = RequestedSampling::measured();
+        if let Some(milli) = sampling.temperature_of(&model.resident.ports.sampling) {
             request = request.overriding(ConfigKey::TemperatureMilli, milli);
+        }
+        if let Some(seed) = sampling.seed {
+            request = request.with_seed(seed);
         }
         serving.seat(
             &request,
@@ -11884,7 +11895,7 @@ pub(crate) mod tests {
             RequestedSampling {
                 temperature_milli: Some(500),
                 top_p_milli: None,
-                seed: 7,
+                seed: Some(7),
                 response_format: ResponseFormat::Text,
             },
         )
@@ -11925,7 +11936,7 @@ pub(crate) mod tests {
                 RequestedSampling {
                     temperature_milli: Some(500),
                     top_p_milli: Some(900),
-                    seed,
+                    seed: Some(seed),
                     response_format: ResponseFormat::Text,
                 },
             )
@@ -11936,6 +11947,37 @@ pub(crate) mod tests {
             )
         };
         assert_eq!(run(7), run(7), "the same seed answered differently");
+    }
+
+    /// **A run that names no seed has one of its own, says which, and that number has the same answer again** (nothing is
+    /// drafted here); a greedy run says none.
+    #[test]
+    fn a_run_without_a_seed_draws_by_its_own_and_names_it() {
+        let run = |seed: Option<u64>, temperature: u64| {
+            let (served, _) = serve_asking(
+                vec![3, 5, 2, 4, 1, 6],
+                &[1, 2],
+                5,
+                RequestedSampling {
+                    temperature_milli: Some(temperature),
+                    top_p_milli: None,
+                    seed,
+                    response_format: ResponseFormat::Text,
+                },
+            )
+            .expect("a run");
+            (
+                served.answer.seed(),
+                served.answer.committed_tokens().to_vec(),
+            )
+        };
+        let (one, text) = run(None, 1_000);
+        let (two, _) = run(None, 1_000);
+        assert_ne!(one, two, "two requests share a seed");
+        let one = one.expect("a run that draws names its seed");
+        assert_eq!(run(Some(one), 1_000), (Some(one), text));
+        assert!(one < 1 << 53, "no JSON number holds it");
+        assert_eq!(run(None, 0).0, None, "a greedy run draws nothing");
     }
 
     /// **The default request is greedy and says so.**

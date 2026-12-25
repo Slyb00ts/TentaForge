@@ -77,6 +77,9 @@ tenta-structured-output = { path = "../structured-output" }
 # entry binary to any crate this core reaches — so a step-19 program in the binary could not reach a
 # real sampler at all, and would have had to write a second one.
 tenta-processors = { path = "../processors" }
+# The generator's arithmetic, for the one rule a draw is rooted by (`nonzero_seed`). Already inside this crate's closure
+# through `tenta-processors` and `tenta-device`.
+tenta-rng = { path = "../rng" }
 # The capacity descriptor, re-exported so `runtime/tools/tenta` reaches it through the core. Already
 # inside this crate's closure through `tenta-processors`, which binds a processor version into a
 # cache key, so naming it here changes no reachability the measured-path rule reads. The binary's

@@ -121,7 +121,10 @@ pub struct ServingRequest {
     overrides: Vec<(ConfigKey, u64)>,
     window_policy: PromptWindowPolicy,
     stop: Vec<String>,
-    seed: u64,
+    /// The seed the client named.
+    seed: Option<u64>,
+    /// The seed of its own that a request naming none draws by ([`Self::drawing_seed`]).
+    own_seed: std::sync::OnceLock<u64>,
     /// The shape this request asked its answer to take, as the client declared it.
     ///
     /// Untrusted text and a form name, carried across unparsed. It is compiled into a running
@@ -273,7 +276,8 @@ impl ServingRequest {
             overrides: Vec::new(),
             window_policy: PromptWindowPolicy::Full,
             stop: Vec::new(),
-            seed: 0,
+            seed: None,
+            own_seed: std::sync::OnceLock::new(),
             response_format: ResponseFormat::Text,
             dimensions: None,
             frame: Vec::new(),
@@ -306,7 +310,8 @@ impl ServingRequest {
             overrides: Vec::new(),
             window_policy: PromptWindowPolicy::Full,
             stop: Vec::new(),
-            seed: 0,
+            seed: None,
+            own_seed: std::sync::OnceLock::new(),
             response_format: ResponseFormat::Text,
             dimensions: None,
             frame: Vec::new(),
@@ -343,7 +348,8 @@ impl ServingRequest {
             overrides: Vec::new(),
             window_policy: PromptWindowPolicy::Full,
             stop: Vec::new(),
-            seed: 0,
+            seed: None,
+            own_seed: std::sync::OnceLock::new(),
             response_format: ResponseFormat::Text,
             dimensions: None,
             frame,
@@ -415,7 +421,8 @@ impl ServingRequest {
             overrides: Vec::new(),
             window_policy: PromptWindowPolicy::Full,
             stop: Vec::new(),
-            seed: 0,
+            seed: None,
+            own_seed: std::sync::OnceLock::new(),
             response_format: ResponseFormat::Text,
             dimensions: None,
             frame: body,
@@ -483,7 +490,7 @@ impl ServingRequest {
 
     #[must_use]
     pub const fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
+        self.seed = Some(seed);
         self
     }
 
@@ -692,9 +699,34 @@ impl ServingRequest {
         &self.stop
     }
 
+    /// The seed the client named, `None` where it named none.
     #[must_use]
-    pub const fn seed(&self) -> u64 {
+    pub const fn seed(&self) -> Option<u64> {
         self.seed
+    }
+
+    /// **The seed this request's tokens are drawn by**: the one the client named, else one of its own from the system's
+    /// generator.
+    ///
+    /// Its own is drawn once and kept with the request: a request put back to its queue is prepared again at every ask and
+    /// reads the same one, and what is swapped, moved or written again behind it was opened with it. Until 2026-12-25 a
+    /// request that named none drew by seed zero, so all of them drew the same numbers and asking again gave the same
+    /// text.
+    ///
+    /// It has 53 bits, so that a client can write the number the server prints into a JSON body and have the text again.
+    pub(crate) fn drawing_seed(&self) -> ServingResult<u64> {
+        if let Some(seed) = self.seed.or_else(|| self.own_seed.get().copied()) {
+            return Ok(seed);
+        }
+        let mut drawn = [0; 8];
+        tenta_device::plugin::exchange_link::fill_random(&mut drawn).map_err(|_| {
+            ServingRefusal::PolicySourceUnreachable {
+                subject: "the system's random generator",
+            }
+        })?;
+        Ok(*self
+            .own_seed
+            .get_or_init(|| u64::from_le_bytes(drawn) >> 11))
     }
 
     #[must_use]

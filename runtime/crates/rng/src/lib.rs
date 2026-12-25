@@ -59,6 +59,16 @@ pub mod device;
 /// that reason.
 pub const GOLDEN_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// **A seed that draws**: zero is replaced by [`GOLDEN_GAMMA`], every other seed is itself.
+///
+/// Both generators of this workspace are fixed at zero. [`split_mix64`] answers zero for zero, so [`counter_draw`] of seed
+/// zero, stream zero and counter zero is exactly zero: the first token of an answer drawn by seed zero was the first of
+/// the vocabulary with any weight at all, whatever the model made likely.
+#[must_use]
+pub const fn nonzero_seed(seed: u64) -> u64 {
+    if seed == 0 { GOLDEN_GAMMA } else { seed }
+}
+
 /// The first multiplier of `SplitMix64`'s finalizer.
 const FIRST_FINALIZER_MULTIPLIER: u64 = 0xbf58_476d_1ce4_e5b9;
 
@@ -124,6 +134,21 @@ pub fn unit_from_bits(bits: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A replaced zero seed draws inside the range at the counter where zero drew zero**, and no other seed moves.
+    ///
+    /// **Mutation.** Return the seed as it is: the first draw is zero.
+    #[test]
+    fn a_zero_seed_is_replaced_and_no_other() {
+        assert_eq!(counter_draw(0, 0, 0), 0, "the point this stands for");
+        for counter in 0..4_096 {
+            let draw = counter_draw(nonzero_seed(0), 0, counter);
+            assert_ne!(draw >> 44, 0, "in the lowest 2^-20 at {counter}");
+        }
+        for seed in [1, 2, 7, GOLDEN_GAMMA, u64::MAX] {
+            assert_eq!(nonzero_seed(seed), seed);
+        }
+    }
 
     /// **The transcription, held to the published algorithm and not to itself.**
     ///

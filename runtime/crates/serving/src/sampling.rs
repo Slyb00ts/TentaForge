@@ -405,6 +405,9 @@ impl OrderedSampling {
                 soft_cap,
             });
         }
+        // **The one place a request's draws are rooted**, the host pipeline's, the device's and a verify's alike: a seed of
+        // zero drew zero for the first token of every answer
+        let seed = tenta_rng::nonzero_seed(parameters.seed);
         // The order the stages are appended in is chapter 21's order, and it is checked a second
         // time by `finish`: a temperature written after a nucleus stage is refused by the builder
         // rather than sorted into shape. `sampling_stages_are_installed_in_chapter_21_order` is the
@@ -444,7 +447,7 @@ impl OrderedSampling {
                 top_p: parameters.top_p,
                 top_k: parameters.top_k,
                 soft_cap,
-                seed: parameters.seed,
+                seed,
             };
             device_draw_params(draw, 0)
                 .admit(u32::MAX)
@@ -466,7 +469,7 @@ impl OrderedSampling {
         Ok(Self {
             program: Program::Sampled {
                 pipeline,
-                rng: LogicalRng::root(parameters.seed),
+                rng: LogicalRng::root(seed),
             },
             limits,
             constrained,

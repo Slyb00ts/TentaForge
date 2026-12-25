@@ -556,7 +556,9 @@ fn scripted_verify_picks(
         let mut request =
             ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
         if sampled.get(seat).copied().unwrap_or(false) {
-            request = request.overriding(crate::config::ConfigKey::TemperatureMilli, 700);
+            request = request
+                .overriding(crate::config::ConfigKey::TemperatureMilli, 700)
+                .with_seed(7);
         }
         world.seat(&request).expect("a request is seated");
     }

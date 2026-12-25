@@ -132,6 +132,8 @@ pub struct ServingAnswer {
     configuration: Vec<ConfigValueSnapshot>,
     /// The measurement point every number in [`Self::timeline`] was taken against.
     measurement_point: &'static str,
+    /// The seed this request's tokens were drawn by, its own where it named none; `None` for an answer that drew nothing.
+    seed: Option<u64>,
     /// What speculation did for this request, set by the composition root that owns the runtime
     /// once the answer is out of the driver (`None` when it did not say).
     speculation: Option<crate::execute::RequestSpeculation>,
@@ -314,6 +316,14 @@ impl ServingAnswer {
     #[must_use]
     pub const fn generated_tokens(&self) -> usize {
         self.generated_tokens
+    }
+
+    /// **The seed the answer's tokens were drawn by**: the client's, or the request's own where it named none. The same
+    /// request with this seed has the same answer where nothing was drafted; which drafts are accepted at a temperature
+    /// depends on the load. `None` for a greedy answer.
+    #[must_use]
+    pub const fn seed(&self) -> Option<u64> {
+        self.seed
     }
 
     /// The token identifiers this request committed, in order.
@@ -2286,6 +2296,22 @@ impl ServingEntry {
             }
         }
 
+        let mut parameters = GenerationParameters {
+            max_tokens: u32::try_from(max_tokens).unwrap_or(u32::MAX),
+            temperature: milli_to_unit(temperature),
+            top_p: milli_to_unit(top_p),
+            top_k: u32::try_from(top_k).unwrap_or(u32::MAX),
+            stop: request.stop().to_vec(),
+            stop_tokens,
+            seed: request.seed().unwrap_or(0),
+            max_time_seconds: None,
+            response_format: request.response_format().clone(),
+        };
+        // a greedy request draws nothing and needs no seed
+        if !crate::sampling::OrderedSampling::is_greedy(&parameters) {
+            parameters.seed = request.drawing_seed()?;
+        }
+
         // The live re-check, before anything is reserved. Chapter 33 puts one before every
         // protected operation, and admission is one.
         self.gate
@@ -2300,18 +2326,6 @@ impl ServingEntry {
             });
         };
         let hold = self.governor.admit(context.tenant(), max_tokens, now)?;
-
-        let parameters = GenerationParameters {
-            max_tokens: u32::try_from(max_tokens).unwrap_or(u32::MAX),
-            temperature: milli_to_unit(temperature),
-            top_p: milli_to_unit(top_p),
-            top_k: u32::try_from(top_k).unwrap_or(u32::MAX),
-            stop: request.stop().to_vec(),
-            stop_tokens,
-            seed: request.seed(),
-            max_time_seconds: None,
-            response_format: request.response_format().clone(),
-        };
 
         Ok(PreparedRequest {
             context,
@@ -2473,6 +2487,8 @@ impl ServingEntry {
             call_opening_tokens,
             ..
         } = prepared;
+        let seed =
+            (!crate::sampling::OrderedSampling::is_greedy(&parameters)).then_some(parameters.seed);
         let mut overhead = HostOverheadLedger::new();
         // Step 8's grant, read off the hold before it is settled: how long this request's
         // operations stay authorised. There is no fallback — a tenant with no policy record never
@@ -2561,6 +2577,7 @@ impl ServingEntry {
             slot,
             context,
             hold,
+            seed,
             configuration_snapshot,
             trace,
             flow,
@@ -2594,6 +2611,7 @@ impl ServingEntry {
             slot,
             context,
             hold,
+            seed,
             configuration_snapshot,
             mut trace,
             mut flow,
@@ -2682,6 +2700,7 @@ impl ServingEntry {
             // Step 21's bytes come from the flow's own detokenizer, which is the one buffer
             // that holds a half-arrived character on this path. Read after `finish`, because a
             // run's last step is what puts the last of them there.
+            seed,
             speculation: None,
             // Only a run the pool actually cut short carries the reason: a request that ended on
             // its own before the lowered budget was reached ended for its own.
@@ -3518,7 +3537,7 @@ const NOT_TEXT: ServingRefusal = ServingRefusal::NotAnEncoderRequest {
 };
 
 /// **D7: a tensor-graph request carries no text-only field.** Each present one is refused by name,
-/// rather than accepted and ignored. A seed of zero is the request's default and reads as absent.
+/// rather than accepted and ignored.
 /// The task name `/v1/vision/detect` answers and refuses under.
 pub const VISION_DETECT_TASK: &str = "vision.detect";
 
@@ -3946,7 +3965,7 @@ fn refuse_text_only_fields(request: &ServingRequest) -> ServingResult<()> {
         ("input", !request.inputs().is_empty()),
         ("overrides", !request.overrides().is_empty()),
         ("stop", !request.stop().is_empty()),
-        ("seed", request.seed() != 0),
+        ("seed", request.seed().is_some()),
         ("dimensions", request.dimensions().is_some()),
         (
             "response_format",
@@ -3995,6 +4014,8 @@ pub struct InFlightGeneration<R: FlowRuntime> {
     slot: RequestSlotId,
     context: SecurityContext,
     hold: crate::quota::AdmissionHold,
+    /// The seed this request draws by ([`ServingAnswer::seed`]).
+    seed: Option<u64>,
     configuration_snapshot: Vec<ConfigValueSnapshot>,
     trace: ServingTrace,
     flow: RequestFlow<R::Store, R::Backend>,
