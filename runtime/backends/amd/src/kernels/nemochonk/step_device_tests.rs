@@ -10,7 +10,7 @@ use super::matrix::{CodeWidth, Leaves, NO_ROW, NO_TILE, PART_WORDS, TILE_ROWS, p
 use super::matrix_device_tests::{assert_tiled, floats, read, runner};
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, Product, ProductMatrix,
-    RecurrentHome, STORAGES, listed_products, lone_product, past,
+    STORAGES, listed_products, lone_product, past,
 };
 use super::plan_tests::Noise;
 use super::rows::{
@@ -22,7 +22,9 @@ use super::step::{
     StepRates, StepRoute, StepStore, embedded, embeds, gathered,
 };
 use super::{GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS};
-use crate::kernels::qwen::DispatchRunner;
+use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::qwen::{DispatchRunner, ElementwiseOp, elementwise_flat};
+use crate::kernels::stream::{self, NormStrides};
 use crate::memory::MemoryBuffer;
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_schedule::nemochonk::{expert_route, normalized_latent, read_streams, write_streams};
@@ -861,7 +863,50 @@ fn a_reduction_of_a_step_has_the_bits_of_the_host() {
     }
 }
 
-/// The gate and the norm in one program leave what the two programs of a block leave, and the tiles of all heads.
+/// The gate and the norm of a card's heads by the programs any elementwise product and any norm run: the gated rows go to
+/// `gated`.
+pub(super) fn gate_and_norm(norm: &StepNorm, gated: u64) -> [Dispatch; 2] {
+    let (heads, rows) = (norm.heads.len(), norm.rows);
+    let count = rows * heads * HEAD_WORDS;
+    let packet = |program, workgroups: u32, arguments| Dispatch {
+        program,
+        barrier: true,
+        workgroups,
+        arguments,
+    };
+    let gate = elementwise_flat(
+        gated,
+        norm.answers,
+        norm.gates,
+        0,
+        count,
+        ElementwiseOp::SiluGate,
+    );
+    let strides = |row: usize| NormStrides {
+        row,
+        group: HEAD_WORDS,
+    };
+    let normed = stream::norm(
+        norm.to.first,
+        gated,
+        norm.gains,
+        HEAD_WORDS,
+        heads,
+        rows,
+        strides(heads * HEAD_WORDS),
+        strides(norm.to.stride),
+        heads,
+        1e-5,
+        None,
+    );
+    let normed = normed.unwrap();
+    [
+        packet(Program::Elementwise, count.div_ceil(256) as u32, gate),
+        packet(Program::StreamNorm, normed.workgroups, normed.arguments),
+    ]
+}
+
+/// The gate and the norm in one program leave what two programs leave, and the tiles of all heads.
 #[test]
 #[ignore = "runs on a card"]
 fn a_normed_head_has_the_bits_of_the_gate_and_the_norm() {
@@ -886,16 +931,7 @@ fn a_normed_head_has_the_bits_of_the_gate_and_the_norm() {
             }
             let on = row_on_card(&runner, &held);
             let gain = row_on_card(&runner, &noise.row(heads.len() * HEAD_WORDS, 2.));
-            let home = RecurrentHome {
-                heads: heads.clone(),
-                ordinal: 0,
-                inputs: Default::default(),
-                planes: on.va(),
-                state: 0,
-                history: 0,
-                conv: 0,
-                gain: gain.va(),
-            };
+            let gated = row_on_card(&runner, &vec![0.; count * planes.delta.stride]);
             let first = heads.start * HEAD_WORDS;
             let to = |plane: usize| Lines {
                 first: past(normed[plane].va(), first),
@@ -910,9 +946,10 @@ fn a_normed_head_has_the_bits_of_the_gate_and_the_norm() {
                 heads: heads.clone(),
                 rows: count,
             };
+            let [gate, norm] = gate_and_norm(&merged(to(0), 0), gated.va());
             let plan = [
-                home.gated(count, &planes).unwrap(),
-                home.normed(count, &planes, to(0)).unwrap(),
+                gate,
+                norm,
                 merged(to(1), tiles[0].va()).packet().unwrap(),
                 merged(Lines { first: 0, stride }, tiles[1].va())
                     .packet()

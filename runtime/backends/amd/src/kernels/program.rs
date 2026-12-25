@@ -3314,8 +3314,8 @@ impl Program {
             Self::RotaryPartial => 256,
             Self::RotaryImrope => 256,
             Self::ConvCausal => 128,
-            // Four waves of four values of one head.
-            Self::NanoDelta => 128,
+            // One wave for eight values of one head.
+            Self::NanoDelta => 32,
             Self::NanoProduct => 32,
             Self::NanoGridProduct => 32,
             Self::NanoBookProduct => 32,

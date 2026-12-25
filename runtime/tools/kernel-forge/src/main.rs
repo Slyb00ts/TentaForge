@@ -8,6 +8,7 @@ mod access;
 mod asm;
 mod guard;
 mod kernels;
+mod weave;
 
 use std::io;
 use std::path::Path;

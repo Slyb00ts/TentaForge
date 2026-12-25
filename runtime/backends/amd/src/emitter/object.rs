@@ -7171,18 +7171,18 @@ fn conv_causal_spec() -> ModuleSpec {
     }
 }
 
-/// One wave per GDP row, with v0 through v19 in three granules.
+/// One wave for eight values of a head.
 fn nano_delta_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanogdp1");
-    source_bytes[16..18].copy_from_slice(&128_u16.to_le_bytes());
+    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
     source_bytes[18..20].copy_from_slice(&48_u16.to_le_bytes());
     ModuleSpec {
         instruction_set_version: "gfx1201-nano-delta-v1",
         kernel_abi_version: 1,
         kernarg_bytes: 48,
-        // Eighteen granules hold v0 to v143.
-        compute_pgm_rsrc1: 0xe00c_0011,
+        // Twenty-nine granules hold v0 to v231.
+        compute_pgm_rsrc1: 0xe00c_001c,
         source_bytes,
         program: nano_delta_program().to_vec(),
     }

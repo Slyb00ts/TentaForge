@@ -20,9 +20,11 @@
 //! wrong lane index, a wrong row shift or a wrong pair breaks. Every instruction outside the subset
 //! is refused, so a program it runs is run whole.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const LANES: usize = 32;
+/// What a register holds between a load and the wait for it: no number, and no address inside the memory.
+const LATE: u32 = 0xffe1_7a7e;
 
 /// One wave: the scalar file, a vector file per lane, the masks and where it stands.
 struct Wave {
@@ -34,6 +36,27 @@ struct Wave {
     pc: usize,
     done: bool,
     at_barrier: bool,
+    /// Loads that were not waited for, the oldest first: the lane, the register and the word of each.
+    late: VecDeque<Vec<(usize, usize, u32)>>,
+}
+
+impl Wave {
+    /// A load whose words are there once it was waited for.
+    fn loads(&mut self, words: Vec<(usize, usize, u32)>) {
+        for (lane, register, _) in &words {
+            self.v[*lane][*register] = LATE;
+        }
+        self.late.push_back(words);
+    }
+
+    /// The wait that leaves the last `count` loads on their way.
+    fn land(&mut self, count: usize) {
+        while self.late.len() > count {
+            for (lane, register, word) in self.late.pop_front().into_iter().flatten() {
+                self.v[lane][register] = word;
+            }
+        }
+    }
 }
 
 /// The memory every workgroup of every dispatch reads and writes, byte addressed from zero.
@@ -404,6 +427,7 @@ impl Grid {
                         pc: 0,
                         done: false,
                         at_barrier: false,
+                        late: VecDeque::new(),
                     };
                     state.s[0] = kernarg as u32;
                     state.s[1] = (kernarg >> 32) as u32;
@@ -485,6 +509,9 @@ impl Grid {
                         lane_map = Some(std::array::from_fn(|lane| {
                             lane - lane % 16 + 15 - lane % 16
                         }));
+                    } else if let Some(mask) = word.strip_prefix("row_xmask:") {
+                        let mask: usize = mask.parse().expect("a lane mask");
+                        lane_map = Some(std::array::from_fn(|lane| lane ^ mask));
                     } else if word.starts_with("row_mask:") || word.starts_with("bank_mask:") {
                     } else if let Some(select) = word.strip_prefix("op_sel:[") {
                         upper = selected(select);
@@ -507,6 +534,7 @@ impl Grid {
             // the encoding suffix says nothing this model needs
             let op = op.strip_suffix("_e32").unwrap_or(op);
             let op = op.strip_suffix("_e64").unwrap_or(op);
+            let op = op.strip_suffix("_dpp").unwrap_or(op);
             let operands: Vec<&str> = rest.split(',').flat_map(str::split_whitespace).collect();
             let offset = operands
                 .iter()
@@ -524,6 +552,7 @@ impl Grid {
                     wave.done = true;
                     return;
                 }
+                "s_wait_loadcnt" => wave.land(number(operands[0]).expect("a count") as usize),
                 // A cache invalidation changes nothing in a model whose memory has no cache.
                 op if op.starts_with("s_wait")
                     || op == "s_nop"
@@ -728,12 +757,12 @@ impl Grid {
                             std::array::from_fn(|i| load(&self.memory, address + 2 * i as u64, 2))
                         })
                         .collect();
-                    for lane in 0..LANES {
-                        for r in 0..4 {
-                            let half = |at: usize| given[lane - lane % 8 + at][lane % 8];
-                            wave.v[lane][low + r] = half(2 * r) | (half(2 * r + 1) << 16);
-                        }
-                    }
+                    let words = (0..4 * LANES).map(|at| {
+                        let (lane, r) = (at / 4, at % 4);
+                        let half = |at: usize| given[lane - lane % 8 + at][lane % 8];
+                        (lane, low + r, half(2 * r) | (half(2 * r + 1) << 16))
+                    });
+                    wave.loads(words.collect());
                 }
                 // **`v_wmma_f32_16x16x16_fp8_fp8`** in the same operand layout (lane `l` byte `b` of
                 // the first operand is `A[l % 16][8 (l / 16) + b]`, of the second
@@ -986,15 +1015,17 @@ impl Grid {
                 "global_load_dword" | "global_load_dwordx2" | "global_load_dwordx4" => {
                     let (low, high) = registers(operands[0]);
                     let exec = wave.exec;
+                    let mut words = Vec::new();
                     for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
                         let address = (wave.pair(operands[2]) as i64
                             + i64::from(wave.read(operands[1], lane, wg))
                             + offset) as u64;
-                        for (index, register) in (low..=high).enumerate() {
-                            wave.v[lane][register] =
-                                load(&self.memory, address + 4 * index as u64, 4);
-                        }
+                        words.extend((low..=high).enumerate().map(|(index, register)| {
+                            let word = load(&self.memory, address + 4 * index as u64, 4);
+                            (lane, register, word)
+                        }));
                     }
+                    wave.loads(words);
                 }
                 "global_store_dword" | "global_store_dwordx2" | "global_store_dwordx4" => {
                     let (low, high) = registers(operands[1]);
@@ -1015,12 +1046,14 @@ impl Grid {
                 "global_load_u8" => {
                     let destination = index_of(operands[0]);
                     let exec = wave.exec;
+                    let mut words = Vec::new();
                     for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
                         let address = (wave.pair(operands[2]) as i64
                             + i64::from(wave.read(operands[1], lane, wg))
                             + offset) as u64;
-                        wave.v[lane][destination] = load(&self.memory, address, 1);
+                        words.push((lane, destination, load(&self.memory, address, 1)));
                     }
+                    wave.loads(words);
                 }
                 "global_store_byte" | "global_store_b8" => {
                     let exec = wave.exec;
@@ -1035,12 +1068,14 @@ impl Grid {
                 "global_load_u16" => {
                     let destination = index_of(operands[0]);
                     let exec = wave.exec;
+                    let mut words = Vec::new();
                     for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
                         let address = (wave.pair(operands[2]) as i64
                             + i64::from(wave.read(operands[1], lane, wg))
                             + offset) as u64;
-                        wave.v[lane][destination] = load(&self.memory, address, 2);
+                        words.push((lane, destination, load(&self.memory, address, 2)));
                     }
+                    wave.loads(words);
                 }
                 "global_store_short" => {
                     let exec = wave.exec;

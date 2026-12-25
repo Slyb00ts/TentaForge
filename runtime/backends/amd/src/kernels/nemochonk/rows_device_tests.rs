@@ -9,8 +9,8 @@ use super::host::{Attended, fold_row};
 use super::matrix::{CodeWidth, NO_ROW, TILE_ROWS};
 use super::matrix_device_tests::{assert_tiled, floats, read, runner};
 use super::plan::{
-    HEAD_WORDS, HeadPlanes, KEY_WORDS, Lines, ProductMatrix, RecurrentHome, Sheet, TileStorage,
-    over_rows,
+    HEAD_WORDS, HeadPlanes, KEY_WORDS, Lines, PART_ROWS, ProductMatrix, RecurrentHome, SeatRows,
+    Sheet, TileStorage, over_rows,
 };
 use super::plan_tests::Noise;
 use super::price::TAPS;
@@ -19,6 +19,8 @@ use super::rows::{
     VISIT_WORDS, Visit, folded, stream_bytes,
 };
 use super::sparse::HEADS;
+use super::step::StepNorm;
+use super::step_device_tests::gate_and_norm;
 use super::{GATES, LATENT_WORDS, QUERY_WORDS, STREAM_WORDS};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, conv_arguments, norm_arguments};
@@ -265,7 +267,7 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
     let taps = on_card(&runner, &small(&mut noise, channels * TAPS.2));
     let held = small(&mut noise, channels * 3);
     let words = planes.words();
-    for rows in [1, 2, 3, 31, 32, 33, 64, 97, 1000] {
+    for rows in [1, 2, 3, 31, 32, 33, 64, 97, PART_ROWS] {
         let x = small(&mut noise, rows * channels);
         let sides = [(); 2].map(|()| {
             let mut room = plane(&runner, words * 4);
@@ -311,7 +313,7 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
             workgroups: groups as u32,
             arguments,
         };
-        let seat = super::plan::SeatRows {
+        let seat = SeatRows {
             rows: 0..rows,
             entry: place.va(),
         };
@@ -439,7 +441,7 @@ fn a_delta_rule_has_the_bits_of_the_hosts_rows() {
         let packet = Dispatch {
             program: Program::NanoDelta,
             barrier: true,
-            workgroups: (values / 16) as u32,
+            workgroups: (values / 8) as u32,
             arguments: vec![
                 (0, mixed_on.va()),
                 (8, rates_on.va()),
@@ -476,6 +478,263 @@ fn a_delta_rule_has_the_bits_of_the_hosts_rows() {
             &stored[..front],
         );
         same(&format!("the state of {what}"), &card[front..], &held);
+    }
+}
+
+/// The recurrence of a block's seats behind its products: as a block walks it, in parts of the rows, and with one packet of
+/// the convolution and one of the delta rule for all rows of a seat.
+struct Recurrence {
+    planes: HeadPlanes,
+    room: MemoryBuffer,
+    records: Vec<MemoryBuffer>,
+    /// The packets name it.
+    _entries: MemoryBuffer,
+    /// Where the programs of [`Self::at_once`] leave the gated rows.
+    gated: MemoryBuffer,
+    home: RecurrentHome,
+    seats: Vec<SeatRows>,
+}
+
+impl Recurrence {
+    const HEADS: usize = 12;
+    const RECORD: usize = Self::HEADS * (HEAD_WORDS * KEY_WORDS + 3 * 704);
+
+    fn new(runner: &DispatchRunner, noise: &mut Noise, runs: &[usize], loaded: (u64, u64)) -> Self {
+        let heads = 0..Self::HEADS;
+        let planes = HeadPlanes::stepped(&heads, UNIT_ROWS);
+        let mut room = plane(runner, planes.words() * 4);
+        room.zero().unwrap();
+        let rows = runs.iter().sum::<usize>();
+        for from in [planes.projected, planes.beta, planes.gate, planes.rates] {
+            let words = small(noise, rows * from.stride);
+            // an exponent is not above zero
+            let words = words.into_iter().map(|word| {
+                if from.first == planes.rates.first {
+                    -word.abs()
+                } else {
+                    word
+                }
+            });
+            room.write_f32(from.first * 4, &words.collect::<Vec<_>>())
+                .unwrap();
+        }
+        room.write_f32(planes.ones * 4, &[1.; 256]).unwrap();
+        let records = runs
+            .iter()
+            .map(|_| on_card(runner, &small(noise, Self::RECORD)))
+            .collect::<Vec<_>>();
+        let mut entries = plane(runner, 64 * runs.len());
+        let mut end = 0;
+        let seats = runs
+            .iter()
+            .zip(&records)
+            .enumerate()
+            .map(|(at, (rows, record))| {
+                entries.write(64 * at, &record.va().to_le_bytes()).unwrap();
+                end += rows;
+                SeatRows {
+                    rows: end - rows..end,
+                    entry: entries.va() + 64 * at as u64,
+                }
+            });
+        let seats = seats.collect();
+        let home = RecurrentHome {
+            heads,
+            ordinal: 0,
+            inputs: Default::default(),
+            planes: room.va(),
+            state: 0,
+            history: Self::HEADS * HEAD_WORDS * KEY_WORDS * 4,
+            conv: loaded.0,
+            gain: loaded.1,
+        };
+        let gated = plane(runner, rows * planes.delta.stride * 4);
+        Self {
+            planes,
+            room,
+            records,
+            _entries: entries,
+            gated,
+            home,
+            seats,
+        }
+    }
+
+    fn normed(&self) -> Lines {
+        Lines {
+            first: self.home.planes + (self.planes.normed.first * 4) as u64,
+            stride: self.planes.normed.stride,
+        }
+    }
+
+    fn in_parts(&self) -> Vec<Vec<Dispatch>> {
+        let mut stages = vec![self.home.mixing(&self.seats, &self.planes).unwrap()];
+        stages.extend(
+            self.home
+                .stepping(&self.seats, &self.planes, self.normed())
+                .unwrap(),
+        );
+        stages
+    }
+
+    fn at_once(&self) -> Vec<Vec<Dispatch>> {
+        let (home, planes, rows) = (
+            &self.home,
+            &self.planes,
+            self.seats.last().unwrap().rows.end,
+        );
+        let at = |first: usize| home.planes + (first * 4) as u64;
+        let pair = |low: usize, high: usize| low as u64 | ((high as u64) << 32);
+        let packet = |program, groups: usize, arguments| Dispatch {
+            program,
+            barrier: false,
+            workgroups: groups as u32,
+            arguments,
+        };
+        let mixed = self.seats.iter().map(|seat| {
+            let slices = seat.rows.len().div_ceil(32).next_power_of_two();
+            packet(
+                Program::NanoRowsMix,
+                planes.projected.stride / 128 * slices,
+                vec![
+                    (0x00, at(planes.convolved.row(seat.rows.start))),
+                    (0x08, at(planes.projected.row(seat.rows.start))),
+                    (0x10, seat.entry),
+                    (0x18, home.conv),
+                    (0x20, pair(planes.projected.stride, seat.rows.len())),
+                    (0x28, pair(4 * Self::HEADS, slices.ilog2() as usize)),
+                    (0x30, home.history as u64),
+                ],
+            )
+        });
+        let stepped = self.seats.iter().map(|seat| {
+            packet(
+                Program::NanoDelta,
+                Self::HEADS * HEAD_WORDS / 8,
+                vec![
+                    (0, at(planes.convolved.row(seat.rows.start))),
+                    (8, at(planes.rates.row(seat.rows.start))),
+                    (16, seat.entry),
+                    (24, at(planes.delta.row(seat.rows.start))),
+                    (32, pair(Self::HEADS, seat.rows.len())),
+                    (40, 0),
+                ],
+            )
+        });
+        let beta = Lines {
+            first: at(planes.beta.first),
+            stride: planes.beta.stride,
+        };
+        let norm = StepNorm {
+            answers: at(planes.delta.first),
+            gates: at(planes.gate.first),
+            gains: home.gain,
+            to: self.normed(),
+            tiles: (0, 0),
+            heads: home.heads.clone(),
+            rows,
+        };
+        let [gate, norm] = gate_and_norm(&norm, self.gated.va());
+        vec![
+            mixed.collect(),
+            vec![home.strengths(rows, planes, beta, at(planes.ones)).unwrap()],
+            stepped.collect(),
+            vec![gate],
+            vec![norm],
+        ]
+    }
+}
+
+/// One plan of stages, each behind the one before it.
+fn behind_each_other(stages: Vec<Vec<Dispatch>>) -> Vec<Dispatch> {
+    let marked = |stage: Vec<Dispatch>| {
+        stage.into_iter().enumerate().map(|(at, packet)| Dispatch {
+            barrier: at == 0,
+            ..packet
+        })
+    };
+    stages.into_iter().flat_map(marked).collect()
+}
+
+/// **The parts a block walks its recurrence in change no bit**: neither of the normed rows nor of what the seats keep, for
+/// seats of less than a part, of whole parts and of some rows more.
+///
+/// **Mutation caught:** a part that reads the convolved rows of the part behind it, or starts from another one's past.
+#[test]
+#[ignore = "runs on a card"]
+fn a_recurrence_in_parts_has_the_bits_of_one_at_once() {
+    let mut runner = runner();
+    let mut noise = Noise(0x9a27);
+    let conv = on_card(
+        &runner,
+        &small(&mut noise, Recurrence::HEADS * 704 * TAPS.2),
+    );
+    let gain = on_card(&runner, &small(&mut noise, Recurrence::HEADS * HEAD_WORDS));
+    for runs in [
+        &[PART_ROWS + 1][..],
+        &[1, 3 * PART_ROWS - 40, 2, 300],
+        &[4 * PART_ROWS],
+    ] {
+        let mut left = [true, false].map(|parts| {
+            let own = Recurrence::new(&runner, &mut Noise(0x51de), runs, (conv.va(), gain.va()));
+            let stages = if parts { own.in_parts() } else { own.at_once() };
+            runner.submit(&behind_each_other(stages)).unwrap();
+            let rows = runs.iter().sum::<usize>() * own.planes.normed.stride;
+            let normed = floats(&read(
+                &mut runner,
+                &own.room,
+                (own.planes.normed.first + rows) * 4,
+            ));
+            let kept = own
+                .records
+                .iter()
+                .map(|record| floats(&read(&mut runner, record, Recurrence::RECORD * 4)));
+            let kept = kept.collect::<Vec<_>>().concat();
+            (normed[own.planes.normed.first..].to_vec(), kept)
+        });
+        let (whole, parts) = (std::mem::take(&mut left[1]), std::mem::take(&mut left[0]));
+        assert!(
+            whole.0.iter().all(|word| word.is_finite()) && whole.0.iter().any(|word| *word != 0.)
+        );
+        same(&format!("the normed rows of {runs:?}"), &parts.0, &whole.0);
+        same(&format!("the records of {runs:?}"), &parts.1, &whole.1);
+    }
+}
+
+/// Diagnostic rates of the recurrence behind its products, each plan sixteen times behind itself.
+#[test]
+#[ignore = "runs on a card"]
+fn rates_of_a_recurrence() {
+    let mut runner = runner();
+    let mut noise = Noise(5);
+    let conv = on_card(
+        &runner,
+        &small(&mut noise, Recurrence::HEADS * 704 * TAPS.2),
+    );
+    let gain = on_card(&runner, &small(&mut noise, Recurrence::HEADS * HEAD_WORDS));
+    for rows in [512, 1024, UNIT_ROWS] {
+        let own = Recurrence::new(&runner, &mut noise, &[rows], (conv.va(), gain.va()));
+        let mut pace = |name: &str, stages: Vec<Vec<Dispatch>>| {
+            let plan = behind_each_other(vec![stages; 16].concat());
+            let best = (0..6).map(|_| runner.submit(&plan).unwrap()).min();
+            let own = best.unwrap().as_secs_f64() * 1e6 / 16.;
+            println!("{rows} rows, {name}: {own:.1} us");
+        };
+        let whole = own.at_once();
+        let names = [
+            "the convolution",
+            "the strengths",
+            "the delta rule",
+            "the gate",
+            "the norm",
+        ];
+        for (name, stage) in names.iter().zip(&whole) {
+            pace(name, vec![stage.clone()]);
+        }
+        let parts = own.in_parts();
+        pace("the gate with the norm", parts[parts.len() - 1..].to_vec());
+        pace("all of them at once", whole);
+        pace("the stages of a block", parts);
     }
 }
 
@@ -565,7 +824,7 @@ fn rates_of_the_rows() {
     let delta = Dispatch {
         program: Program::NanoDelta,
         barrier: true,
-        workgroups: (heads * HEAD_WORDS / 16) as u32,
+        workgroups: (heads * HEAD_WORDS / 8) as u32,
         arguments: vec![
             (0, mixed.va()),
             (8, planes[1].va()),

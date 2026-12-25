@@ -347,9 +347,12 @@ pub(crate) struct LoadQueue {
 }
 
 impl LoadQueue {
-    /// `count` loads, named `tag`, issued now.
+    /// `count` loads, named `tag`, issued now. Those behind others of the same name are waited for with them.
     pub fn issue(&mut self, tag: &str, count: usize) {
-        self.loads.push((tag.to_string(), count));
+        match self.loads.last_mut() {
+            Some((last, own)) if last == tag => *own += count,
+            _ => self.loads.push((tag.to_string(), count)),
+        }
     }
 
     /// The loads that may still be in flight.

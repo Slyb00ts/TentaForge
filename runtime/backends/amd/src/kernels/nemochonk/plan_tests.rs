@@ -492,7 +492,7 @@ impl Memory {
             }
             Program::NanoDelta => {
                 let heads = word(32);
-                assert!(groups == heads * HEAD_WORDS / 16);
+                assert!(groups == heads * HEAD_WORDS / 8);
                 let state = self.long(long(16)) + long(40);
                 self.delta([long(0), long(8), state, long(24)], heads, word(36));
             }
@@ -504,16 +504,19 @@ impl Memory {
             }
             Program::NanoStepNorm => {
                 let [answers, gates, gains, to] = [0, 8, 16, 24].map(long);
-                let heads = word(0x24);
-                assert!(groups == heads && long(0x30) == 0);
-                for head in 0..heads {
-                    let [answer, gate, gain] = [answers, gates, gains]
-                        .map(|plane| self.row(past(plane, head * HEAD_WORDS), HEAD_WORDS));
+                let (stride, heads) = (word(0x20) / 4, word(0x24));
+                assert!(groups.is_multiple_of(heads) && long(0x30) == 0);
+                for g in 0..groups {
+                    let (row, head) = (divided(g, heads, word(0x28)), g % heads);
+                    let answer = self.row(past(answers, g * HEAD_WORDS), HEAD_WORDS);
+                    let gate = self.row(past(gates, g * HEAD_WORDS), HEAD_WORDS);
+                    let gain = self.row(past(gains, head * HEAD_WORDS), HEAD_WORDS);
                     let gated = answer.iter().zip(gate);
                     let gated = gated.map(|(v, gate)| v * (gate * logistic(gate)));
-                    let row = normalized(&gated.collect::<Vec<_>>(), 1. / 64., 1e-5);
-                    let row = row.iter().zip(gain).map(|(v, gain)| v * gain);
-                    self.put_row(past(to, head * HEAD_WORDS), &row.collect::<Vec<_>>());
+                    let normed = normalized(&gated.collect::<Vec<_>>(), 1. / 64., 1e-5);
+                    let normed = normed.iter().zip(gain).map(|(v, gain)| v * gain);
+                    let to = past(to, row * stride + head * HEAD_WORDS);
+                    self.put_row(to, &normed.collect::<Vec<_>>());
                 }
             }
             Program::StreamNorm => {
@@ -1247,10 +1250,10 @@ fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
                 same(&got, &want[first * STREAM_WORDS..][..used]),
                 "{cuts:?} on {cards}"
             );
-            // Mixed rows twice, strengths and rates, then gate, delta and gated. The first card has all normed heads.
+            // Mixed rows twice, strengths and rates, then gate and delta. The first card has all normed heads.
             for (rank, (_, home)) in parts.iter().enumerate() {
                 let normed = if rank == 0 { DELTA_WORDS } else { 0 };
-                let row = home.heads.len() * (2 * 704 + 3 + 4 + 3 * HEAD_WORDS) + normed;
+                let row = home.heads.len() * (2 * 704 + 3 + 4 + 2 * HEAD_WORDS) + normed;
                 assert_eq!(
                     m.written(home.planes),
                     256 + rows * row,
@@ -2128,7 +2131,6 @@ fn the_planes_of_a_block_do_not_touch() {
             all.convolved,
             all.rates,
             all.delta,
-            all.gated,
             all.normed,
         ];
         assert_eq!((all.ones, all.projected.first), (0, 256));
@@ -2142,9 +2144,100 @@ fn the_planes_of_a_block_do_not_touch() {
         assert!(all.beta.stride >= 3 * heads.len());
         assert_eq!(all.normed.stride > 0, heads.start == 0);
     }
-    // All heads on one card: two mixed rows, the strengths' 128 words, 96 rates and four rows of 1,536.
-    let row = 2 * MIXED_WORDS + 128 + 96 + 4 * DELTA_WORDS;
+    // All heads on one card: two mixed rows, the strengths' 128 words, 96 rates and three rows of 1,536.
+    let row = 2 * MIXED_WORDS + 128 + 96 + 3 * DELTA_WORDS;
     assert_eq!(HeadPlanes::of(&(0..DECAYS)).words(), 256 + BLOCK_ROWS * row);
+}
+
+/// **A block's rows are convolved and stepped once each, in parts, and no part writes over convolved rows that are still
+/// read**: the delta rule of a part reads what the convolution of the stage before wrote, beside the convolution of the next.
+#[test]
+fn a_recurrence_walks_its_rows_in_parts() {
+    let runs = [1, 2 * PART_ROWS + 88, PART_ROWS];
+    let total = runs.iter().sum::<usize>();
+    let heads = 0..12;
+    let planes = HeadPlanes::stepped(&heads, total);
+    let home = RecurrentHome {
+        heads: heads.clone(),
+        ordinal: 0,
+        inputs: Default::default(),
+        planes: 1 << 40,
+        history: 0,
+        state: 0,
+        conv: 4096,
+        gain: 8192,
+    };
+    let mut end = 0;
+    let seats = runs.map(|rows| {
+        end += rows;
+        SeatRows {
+            rows: end - rows..end,
+            entry: end as u64,
+        }
+    });
+    let to = Lines {
+        first: past(home.planes, planes.normed.first),
+        stride: planes.normed.stride,
+    };
+    let mut stages = vec![home.mixing(&seats, &planes).unwrap()];
+    stages.extend(home.stepping(&seats, &planes, to).unwrap());
+    let word = |packet: &Dispatch, at: usize| {
+        let found = packet.arguments.iter().find(|(own, _)| *own == at);
+        found.expect("an argument").1
+    };
+    // of each packet: the seat, the convolved rows, and the row of the seat it starts at
+    let walked = |packet: &Dispatch| {
+        let (own, rows, source, plane) = match packet.program {
+            Program::NanoRowsMix => (0x00, word(packet, 0x20) >> 32, 0x08, planes.projected),
+            Program::NanoDelta => (0, word(packet, 32) >> 32, 24, planes.delta),
+            _ => return None,
+        };
+        let row = |at: usize, plane: RowPlane| {
+            let words = (word(packet, at) - past(home.planes, plane.first)) as usize / 4;
+            assert!(words.is_multiple_of(plane.stride));
+            words / plane.stride
+        };
+        let first = row(own, planes.convolved);
+        Some((
+            word(packet, 0x10),
+            first..first + rows as usize,
+            row(source, plane),
+        ))
+    };
+    let mut convolved = vec![None; total];
+    let (mut mixed, mut stepped) = (vec![0; total], vec![0; total]);
+    for stage in &stages {
+        let of = |program: Program| {
+            stage
+                .iter()
+                .filter(move |packet| packet.program == program)
+                .filter_map(walked)
+        };
+        for (seat, rows, first) in of(Program::NanoDelta) {
+            for (at, row) in rows.zip(first..) {
+                assert_eq!(
+                    convolved[at],
+                    Some((seat, row)),
+                    "row {row} reads its own words"
+                );
+                stepped[row] += 1;
+            }
+        }
+        let reads = of(Program::NanoDelta)
+            .flat_map(|(_, rows, _)| rows)
+            .collect::<Vec<_>>();
+        for (seat, rows, first) in of(Program::NanoRowsMix) {
+            for (at, row) in rows.zip(first..) {
+                assert!(
+                    !reads.contains(&at),
+                    "row {row} is written over a row that is read"
+                );
+                convolved[at] = Some((seat, row));
+                mixed[row] += 1;
+            }
+        }
+    }
+    assert!(mixed.iter().chain(&stepped).all(|times| *times == 1));
 }
 
 #[test]
