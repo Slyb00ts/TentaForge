@@ -46,15 +46,22 @@ const fn readers_of(rows: usize, threads: usize) -> usize {
     }
 }
 
-/// **The time a piece of a row takes one reader at most, on average over a pass, where the file cache holds the pass**: a
-/// positional read through the cache takes 0.8 to 0.9 us and a copy from a mapped page less, a read of a disk 60 us and
-/// more.
-const CACHED_PIECE: Duration = Duration::from_micros(2);
+/// **The time a piece of a row takes its reader at most, on average over a pass, where the file cache holds the pass**: a
+/// positional read through the cache takes 0.8 to 0.9 us and a copy from a mapped page under 0.1, or 1.5 where the page is
+/// touched for the first time and four readers touch at once; a read of a disk takes 60 us and more.
+const CACHED_PIECE: Duration = Duration::from_micros(5);
 
-/// Whether a pass of `pieces` pieces that took `readers` threads `took` read a disk.
-fn read_a_disk(took: Duration, readers: usize, pieces: usize) -> bool {
-    let most = CACHED_PIECE.saturating_mul(u32::try_from(pieces).unwrap_or(u32::MAX));
-    took.saturating_mul(u32::try_from(readers).unwrap_or(u32::MAX)) > most
+/// **The time a piece takes to be said at most, on average over a pass, where the file cache holds it**: 5 to 9 us. Some
+/// disks bring the rows in while they are said, 150 to 1,200 us a row (an SSD behind USB), and the read behind it finds
+/// them in memory, 3 us a row: there the saying is what tells the disk.
+const SAID_PIECE: Duration = Duration::from_micros(30);
+
+/// Whether a pass of `pieces` pieces read a disk: what its readers took to say them and to read them, each added up over
+/// the readers and each held to its own bound. (One bound for both would take a table in memory for a disk for good: the
+/// saying alone passes [`CACHED_PIECE`] there.)
+fn read_a_disk((saying, reading): (Duration, Duration), pieces: usize) -> bool {
+    let pieces = u32::try_from(pieces).unwrap_or(u32::MAX);
+    saying > SAID_PIECE.saturating_mul(pieces) || reading > CACHED_PIECE.saturating_mul(pieces)
 }
 
 /// A positional read of exactly `into.len()` bytes (`seek_read` in a loop on Windows).
@@ -252,15 +259,16 @@ impl TableRows for TableFile {
         let pieces_a_row = self.parts.len();
         let file = &*self.file;
         file.before_batch()?;
-        let started = Instant::now();
         let say = self.from_a_disk;
-        // the rows of `slots`, their pieces in the same order
-        let read = |slots: &mut [u8], pieces: &[(u64, u64, u64)]| -> io::Result<()> {
+        // the rows of `slots`, their pieces in the same order, and what saying them and reading them took
+        let read = |slots: &mut [u8], pieces: &[(u64, u64, u64)]| {
+            let began = Instant::now();
             if say {
                 for (at, _, length) in pieces {
                     file.will_read(*at, *length as usize);
                 }
             }
+            let saying = began.elapsed();
             for (slot, pieces) in slots.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row)) {
                 for (at, within, length) in pieces {
                     let target = slot
@@ -269,11 +277,11 @@ impl TableRows for TableFile {
                     file.read_exact_at(target, *at)?;
                 }
             }
-            Ok(())
+            Ok::<_, io::Error>((saying, began.elapsed().saturating_sub(saying)))
         };
         let readers = readers_of(indices.len(), self.threads);
-        if readers == 1 {
-            read(into, &pieces)?;
+        let took = if readers == 1 {
+            read(into, &pieces)?
         } else {
             let per = indices.len().div_ceil(readers).max(1);
             std::thread::scope(|scope| {
@@ -285,15 +293,17 @@ impl TableRows for TableFile {
                         scope.spawn(move || read(slots, pieces))
                     })
                     .collect();
+                let mut took = (Duration::ZERO, Duration::ZERO);
                 for handle in handles {
-                    handle
+                    let (saying, reading) = handle
                         .join()
                         .map_err(|_| io::Error::other("a table reader panicked"))??;
+                    took = (took.0 + saying, took.1 + reading);
                 }
-                Ok::<(), io::Error>(())
-            })?;
-        }
-        self.from_a_disk = read_a_disk(started.elapsed(), readers, pieces.len());
+                Ok::<_, io::Error>(took)
+            })?
+        };
+        self.from_a_disk = read_a_disk(took, pieces.len());
         Ok(())
     }
 }
@@ -462,10 +472,11 @@ mod tests {
     }
 
     /// **A pass whose rows lie on a disk says them all before it reads one**, on the calling thread and on several, and
-    /// what it says is what it reads; once the file cache gives the rows, none is said.
+    /// what it says is what it reads; once the file cache gives the rows, none is said, although the saying passes what a read from memory takes; a disk
+    /// that brings the rows in while they are said is still a disk.
     ///
     /// **Mutation caught.** A row said just before its own read (the disk brings one at a time); a table that says its rows
-    /// for good.
+    /// for good; the saying held to the read's bound, or not looked at.
     #[test]
     fn rows_on_a_disk_are_all_said_before_the_first_is_read() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -490,6 +501,11 @@ mod tests {
             }
             fn will_read(&self, at: u64, length: usize) {
                 self.see(true, at, length);
+                // what the saying takes where the rows lie in memory (a sleep this short takes several times as long)
+                let began = Instant::now();
+                while began.elapsed() < Duration::from_micros(9) {
+                    std::hint::spin_loop();
+                }
             }
         }
         let disk = Disk::default();
@@ -527,10 +543,15 @@ mod tests {
             disk.0.1.lock().expect("seen").is_empty()
         });
         assert!(quiet, "rows from the file cache are said for good");
-        assert!(read_a_disk(Duration::from_micros(200), 1, 48));
-        assert!(!read_a_disk(Duration::from_micros(48), 1, 48));
-        assert!(read_a_disk(Duration::from_millis(100), 4, 100_000));
-        assert!(!read_a_disk(Duration::from_millis(25), 4, 100_000));
+        let took = |saying: u64, reading: u64, pieces: usize| {
+            let of = |us: u64| Duration::from_micros(us * pieces as u64);
+            read_a_disk((of(saying), of(reading)), pieces)
+        };
+        // (microseconds a piece: a disk that is waited for in the read, one that is waited for as its rows are said, and
+        // the file cache with and without the saying)
+        assert!(took(9, 60, 48) && took(0, 60, 100_000));
+        assert!(took(150, 3, 64) && took(1_200, 3, 512));
+        assert!(!took(9, 1, 4096) && !took(0, 1, 100_000));
     }
 
     #[test]

@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tenta_core_types::{ContentHash, TenantId};
@@ -405,6 +406,38 @@ fn detect(address: SocketAddr, file: &[u8], spread: Duration) -> JoinHandle<(Rep
     upload(address, detect_head(body.len()), body, 20, spread)
 }
 
+/// The longest a sender keeps its last byte: inside the server's deadline for such a body (5 s and its length at 512 KiB/s).
+const HELD_BACK: Duration = Duration::from_millis(4_500);
+
+/// A detection upload of `file` that keeps its last byte until `answered` is set, at most [`HELD_BACK`]. `sent` is told once
+/// every byte before it is out. Its own answer, and whether `answered` was set when the last byte left.
+fn detect_held_back(
+    address: SocketAddr,
+    file: &[u8],
+    sent: Sender<()>,
+    answered: Arc<(Mutex<bool>, Condvar)>,
+) -> JoinHandle<(Reply, bool)> {
+    let body = form(file);
+    std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(address).expect("connected");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("a read timeout");
+        let (last, before) = body.split_last().expect("a body");
+        let _ = stream.write_all(&detect_head(body.len()));
+        let _ = stream.write_all(before);
+        let _ = sent.send(());
+        let (set, changed) = &*answered;
+        let set = set.lock().expect("the fast answer");
+        let waited = changed.wait_timeout_while(set, HELD_BACK, |set| !*set);
+        let in_time = *waited.expect("the fast answer").0;
+        let _ = stream.write_all(&[*last]);
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        (reply_of(raw), in_time)
+    })
+}
+
 /// The Tolstoy photograph padded with comment segments to at least `bytes`.
 fn padded_photo(bytes: usize) -> Vec<u8> {
     let jpeg = image("tolstoy.jpg");
@@ -472,27 +505,26 @@ fn without_timings(reply: &Reply) -> String {
 
 // ---- S4-C42 ---------------------------------------------------------------------------------------
 
-/// **S4-C42 (S4d2): a fast request is answered within its own service time and one run while
-/// slow uploads and silent connections are in progress, in both hosting modes** (PM decision
-/// B5).
+/// **S4-C42 (S4d2): a fast request is answered while slow uploads and silent connections are still in progress, in both
+/// hosting modes** (PM decision B5).
 ///
-/// One request alone first gives the fast request's own service time and one YuNet run. Then
-/// three authenticated uploads of the Tolstoy form whose bodies take 1.5, 3 and 4.5 s, and four
-/// silent connections, then one fast request sent at once. Asserted:
+/// One request alone first. Then three authenticated uploads of the Tolstoy form that send all of their bodies but the last
+/// byte, and four silent connections, then one fast request. Asserted:
 ///
-/// - the fast request's latency is at most the lone request's latency plus one run plus 50 ms
-///   (on the one-loop server the same scene took 6.85 s, release, for 0.44 s of service);
+/// - **the order**: the fast request's answer is in before any of the three has sent its last byte. Each keeps it until
+///   that answer is in and gives up only after seconds ([`HELD_BACK`]), so a busy machine delays the scene and changes
+///   nothing of what it says (the bound of 50 ms over the lone request's time refused at a load of 30);
 /// - every upload is answered `200`, every silent connection `408` at its head's two seconds;
 /// - **the drain**: the call returns only once every connection is answered, every admitted
 ///   request is settled (five spent, none in flight), and the account is back to the held load.
 ///
-/// **Mutation.** Receive bodies on the loop (the one-loop server): the fast request waits for the
-/// slow bodies and the bound fails, as the baseline control shows.
+/// **Mutation.** Receive the connections one after the other (the one-loop server's order; `scope.spawn` of
+/// `Shared::connection` made a plain call): the fast request waits for the slow bodies, which wait for it, and all three
+/// give up first.
 #[test]
 fn s4c42_a_fast_request_is_not_held_by_slow_senders_in_both_modes() {
-    const SLOW: u32 = 3;
+    const SLOW: usize = 3;
     const SILENT: usize = 4;
-    const STEP: Duration = Duration::from_millis(1_500);
     let bytes = yunet();
     let catalog = GraphCatalog(vec![("yunet".to_owned(), catalog_pins(&bytes))]);
     both_modes(|hosted, mode| {
@@ -507,14 +539,20 @@ fn s4c42_a_fast_request_is_not_held_by_slow_senders_in_both_modes() {
             let alone = detect(address, &photo, Duration::ZERO)
                 .join()
                 .expect("the lone request");
-            let slow: Vec<_> = (1..=SLOW)
-                .map(|k| detect(address, &photo, STEP * k))
+            let answered = Arc::new((Mutex::new(false), Condvar::new()));
+            let (sent, held_back) = channel();
+            let slow: Vec<_> = (0..SLOW)
+                .map(|_| detect_held_back(address, &photo, sent.clone(), Arc::clone(&answered)))
                 .collect();
+            for _ in 0..SLOW {
+                held_back.recv().expect("a slow upload under way");
+            }
             let silent: Vec<_> = (0..SILENT).map(|_| silent(address)).collect();
-            std::thread::sleep(Duration::from_millis(200));
             let fast = detect(address, &photo, Duration::ZERO)
                 .join()
                 .expect("the fast request");
+            *answered.0.lock().expect("the fast answer") = true;
+            answered.1.notify_all();
             let slow: Vec<_> = slow
                 .into_iter()
                 .map(|c| c.join().expect("a slow upload"))
@@ -530,7 +568,7 @@ fn s4c42_a_fast_request_is_not_held_by_slow_senders_in_both_modes() {
             &catalog,
             &mut routes,
             ReceiveLimits::production(),
-            1 + SLOW as usize + SILENT + 1,
+            1 + SLOW + SILENT + 1,
         );
         drop(routes);
         let (alone, fast, slow, silent) = scene.join().expect("the scene");
@@ -541,14 +579,15 @@ fn s4c42_a_fast_request_is_not_held_by_slow_senders_in_both_modes() {
                 _ => None,
             })
             .expect("a run");
-        let bound = alone.1 + run + Duration::from_millis(50);
         println!(
-            "S4-C42 {mode}: lone request {:?} (run {run:?}); fast request {} after {:?} \
-             (bound {bound:?}); slow uploads {:?}; silent {:?}",
+            "S4-C42 {mode}: lone request {:?} (run {run:?}); fast request {} after {:?}; slow \
+             uploads, each with whether the fast answer was in before its last byte {:?}; silent {:?}",
             alone.1,
             fast.0.status,
             fast.1,
-            slow.iter().map(|(r, t)| (r.status, *t)).collect::<Vec<_>>(),
+            slow.iter()
+                .map(|(r, in_time)| (r.status, *in_time))
+                .collect::<Vec<_>>(),
             silent
                 .iter()
                 .map(|(r, t)| (r.status, *t))
@@ -557,8 +596,8 @@ fn s4c42_a_fast_request_is_not_held_by_slow_senders_in_both_modes() {
         assert_eq!(alone.0.status, 200, "{mode}: {}", alone.0.text());
         assert_eq!(fast.0.status, 200, "{mode}: {}", fast.0.text());
         assert!(
-            fast.1 <= bound,
-            "{mode}: the fast request took {:?}, beyond {bound:?}",
+            slow.iter().all(|(_, in_time)| *in_time),
+            "{mode}: the fast request was held by the slow uploads and took {:?}",
             fast.1
         );
         assert!(
@@ -571,7 +610,7 @@ fn s4c42_a_fast_request_is_not_held_by_slow_senders_in_both_modes() {
                 .all(|(r, t)| r.status == 408 && *t < Duration::from_secs(3)),
             "{mode}: {silent:?}"
         );
-        assert_eq!(results.len(), 1 + SLOW as usize + SILENT + 1, "{mode}");
+        assert_eq!(results.len(), 1 + SLOW + SILENT + 1, "{mode}");
         // The answers' own funding goes with them.
         drop(results);
         assert_eq!(
