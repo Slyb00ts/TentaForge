@@ -244,9 +244,15 @@ impl GreedyWalk {
         }
     }
 
+    /// The draft tokens accepted so far.
+    #[must_use]
+    pub fn taken(&self) -> &[u32] {
+        self.draft.get(..self.accepted).unwrap_or_default()
+    }
+
     fn finished(&self, correction: Option<u32>) -> WalkStep {
         WalkStep::Done {
-            accepted: self.draft.get(..self.accepted).unwrap_or_default().to_vec(),
+            accepted: self.taken().to_vec(),
             correction,
         }
     }

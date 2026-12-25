@@ -6485,6 +6485,16 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 reason: format!("{positions} ends inside the seat's frozen {frozen} positions"),
             });
         }
+        // a folding device's seat is cut to nothing or not at all, as every backend's recurrent engine refuses it
+        let stands = self.stands.get(&slot.get()).copied().unwrap_or(0);
+        if self.folds && positions > 0 && (positions as u64) < stands {
+            self.fold_refusals
+                .push(("a cut", slot.get(), positions as u64, stands));
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "truncating a seat",
+                reason: format!("cut to {positions} where the seat stands at {stands}"),
+            });
+        }
         if let Some(held) = self.held.get_mut(seat) {
             *held = (*held).min(positions);
         }
@@ -7308,6 +7318,37 @@ fn open_scripted_flow(
     tenta_request_runtime::store::InMemoryStepCommitStore,
     crate::execute::ExecutorBackend,
 > {
+    open_scripted_flow_in_chunks(
+        runtime,
+        slot,
+        request,
+        prompt,
+        prompt.len(),
+        max_tokens,
+        temperature,
+        response_format,
+        stop,
+        Vec::new(),
+    )
+}
+
+/// [`open_scripted_flow`] with the prompt cut in chunks of `chunk`, the answer ending at any of `stop_tokens` too.
+#[allow(clippy::too_many_arguments)]
+fn open_scripted_flow_in_chunks(
+    runtime: &mut crate::execute::ExecutorFlowRuntime,
+    slot: u32,
+    request: u64,
+    prompt: &[u32],
+    chunk: usize,
+    max_tokens: u32,
+    temperature: f32,
+    response_format: tenta_request_runtime::intake::ResponseFormat,
+    stop: Vec<String>,
+    stop_tokens: Vec<u32>,
+) -> tenta_request_runtime::flow::RequestFlow<
+    tenta_request_runtime::store::InMemoryStepCommitStore,
+    crate::execute::ExecutorBackend,
+> {
     let authority = std::sync::Arc::new(
         tenta_security::AuthorizationStateMachine::new().expect("secure installation entropy"),
     );
@@ -7323,7 +7364,7 @@ fn open_scripted_flow(
     )
     .expect("a flow plan");
     plan.slot = tenta_executor::slot::RequestSlotId::new(slot);
-    plan.prefill_chunk_tokens = prompt.len();
+    plan.prefill_chunk_tokens = chunk;
     plan.accepted = tenta_request_runtime::intake::AcceptedRequest::accept(
         plan.accepted.request(),
         crate::fixture::security_context().expect("a fixture context"),
@@ -7333,7 +7374,7 @@ fn open_scripted_flow(
             top_p: 1.0,
             top_k: 0,
             stop,
-            stop_tokens: Vec::new(),
+            stop_tokens,
             seed: 0,
             max_time_seconds: None,
             response_format,
@@ -7562,6 +7603,159 @@ fn a_stop_string_inside_an_accepted_draft_ends_the_answer_as_without_speculation
         counts.expect("speculation was on").accepted > 0,
         "a draft was accepted, or this asserted nothing"
     );
+}
+
+/// **A drafted answer leaves its seat where the next prompt finds it** (two 3090s, 2026-12-25: with drafts on, a chat
+/// that sent its reasoning back got a 500 on its second turn, `truncate_seat answered invalid`). The answer ended inside
+/// an accepted draft, the device had committed the rows behind the end too, and a seat that cannot rewind was described
+/// at the answer's end, short of where it stood.
+///
+/// - An end token or a stop token at any place of the draft, its first and its last among them, ends the walk: the seat stands where a
+///   run without drafts leaves it, and the prompt that goes on from there reads its own tokens alone.
+/// - A token limit is never passed by a draft: the same.
+/// - A stop string is seen only after the commit: the seat is given back, and that prompt starts from its first token.
+/// - A seat that rewinds is described as without drafts in every case, and kept.
+///
+/// **Mutations.** Let the walk go on past the end token, or describe a seat that stands past its answer: the next open
+/// is refused.
+#[test]
+fn a_drafted_answer_leaves_its_seat_where_the_next_prompt_finds_it() {
+    const CHUNK: usize = 4;
+    // the token the request names beside the end of sequence, 6
+    const STOP: u32 = 5;
+    type Steps = std::rc::Rc<std::cell::RefCell<ScriptedSteps>>;
+    let slot = tenta_executor::slot::RequestSlotId::new(0);
+    let world = |script: &[u32], rewinds: bool, speculating: bool| {
+        let steps = ScriptedSteps::new(script.to_vec()).verifying().drafting(64);
+        let steps = if rewinds {
+            steps
+        } else {
+            steps.not_rewinding().folding()
+        };
+        let steps: Steps = std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let runtime = scripted_runtime(&steps, None, speculating, false);
+        (steps, runtime)
+    };
+    // one request, and its seat described as the driver describes it
+    let turn = |runtime: &mut crate::execute::ExecutorFlowRuntime,
+                prompt: &[u32],
+                most: u32,
+                stop: &[String]| {
+        let text = tenta_request_runtime::intake::ResponseFormat::Text;
+        let mut flow = open_scripted_flow_in_chunks(
+            runtime,
+            0,
+            1,
+            prompt,
+            CHUNK,
+            most,
+            0.0,
+            text,
+            stop.to_vec(),
+            vec![STOP],
+        );
+        flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
+            .expect("a plan variant");
+        flow.prefill().expect("the prompt runs");
+        flow.run_to_stop().expect("the continuation runs");
+        let answer = flow.generated().to_vec();
+        drop(flow);
+        let (tenant, context) = (crate::fixture::tenant(), crate::fixture::context_id());
+        runtime.note_seat_residency(slot, tenant, context, [prompt, &answer[..]].concat());
+        answer
+    };
+    // a case: its name, the script, the tokens of the answer a run without drafts feeds, the token limit, the stop string,
+    // the first draft and whether the seat is kept. The first token is the prompt's, the first draft of a request is of
+    // three tokens and never reaches past the limit
+    let mut cases = Vec::new();
+    let going_on = [0_u32, 1, 2, 3].repeat(6);
+    for (place, end) in (0..3_usize).flat_map(|place| [(place, 6), (place, STOP)]) {
+        for behind in 0..3 - place {
+            let mut script = going_on.clone();
+            script[1 + place] = end;
+            let draft = script[1..][..place + 1 + behind].to_vec();
+            let name = format!("{end} at {place}, {behind} behind");
+            cases.push((
+                name,
+                script,
+                1 + place,
+                draft.len() + 2,
+                &[][..],
+                draft,
+                true,
+            ));
+        }
+    }
+    for limit in 3..6_usize {
+        let draft = going_on[1..limit - 1].to_vec();
+        cases.push((
+            format!("limit {limit}"),
+            going_on.clone(),
+            limit - 1,
+            limit,
+            &[][..],
+            draft,
+            true,
+        ));
+    }
+    // (`1 2` spells the stop string, and a third token stands behind them in the draft)
+    let draft = going_on[1..4].to_vec();
+    cases.push((
+        "stop string".to_owned(),
+        going_on,
+        2,
+        12,
+        &["aj "][..],
+        draft,
+        false,
+    ));
+    for (name, script, fed, most, stop, draft, whole) in cases {
+        let stop: Vec<String> = stop.iter().map(|stop| (*stop).to_owned()).collect();
+        // the seat ends on the chunk's grid, where a prompt that begins with all of it goes on
+        let prompt: Vec<u32> = (0..2 * CHUNK - fed).map(|index| index as u32 % 6).collect();
+        for rewinds in [false, true] {
+            let name = format!("{name}, rewinds={rewinds}");
+            let (plain_steps, mut plain) = world(&script, rewinds, false);
+            let most = u32::try_from(most).expect("a short answer");
+            let answer = turn(&mut plain, &prompt, most, &stop);
+            assert_eq!(
+                plain.resident_positions(slot),
+                Some(2 * CHUNK),
+                "{name}: the case itself"
+            );
+            let (steps, mut runtime) = world(&script, rewinds, true);
+            assert_eq!(turn(&mut runtime, &prompt, most, &stop), answer, "{name}");
+            assert_eq!(
+                steps.borrow().verify_passes[0][0].2[1..],
+                draft[..],
+                "{name}: the case itself"
+            );
+            let described = runtime.resident_positions(slot);
+            let stands =
+                |steps: &Steps| steps.borrow().stands.get(&0).map(|stands| *stands as usize);
+            if whole {
+                assert_eq!(described, Some(2 * CHUNK), "{name}");
+                assert_eq!(stands(&steps), stands(&plain_steps), "{name}");
+            } else {
+                assert_eq!(described.is_some(), rewinds, "{name}");
+            }
+            assert!(
+                rewinds || stands(&steps) == described,
+                "{name}: {described:?}"
+            );
+            let next = [&prompt[..], &answer[..], &[4, 4, 4]].concat();
+            let before = steps.borrow().prefilled.len();
+            turn(&mut runtime, &next, 2, &[]);
+            let from = steps.borrow().prefilled[before].0 as usize;
+            assert_eq!(
+                from,
+                if described.is_some() { 2 * CHUNK } else { 0 },
+                "{name}"
+            );
+            let refusals = steps.borrow().fold_refusals.clone();
+            assert!(refusals.is_empty(), "{name}: {refusals:?}");
+        }
+    }
 }
 
 /// **A request that constrains its output does not speculate.** The constraint is applied by the
@@ -7811,7 +8005,7 @@ fn the_backend_counts_every_position_it_asks_the_device_to_write() {
 
     let request = tenta_core_types::RequestId::new(1).expect("a request identifier");
     let steps = std::rc::Rc::new(std::cell::RefCell::new(ScriptedSteps::new(vec![0; 12])));
-    let written = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let written = std::rc::Rc::new(crate::execute::SeatWrites::starting_at(0));
     let mut backend = crate::execute::ExecutorBackend::over(
         std::rc::Rc::clone(&steps) as crate::execute::SharedExecutor,
         request,
@@ -7826,16 +8020,16 @@ fn the_backend_counts_every_position_it_asks_the_device_to_write() {
     backend
         .prefill_chunk(request, 0, 2, &context)
         .expect("the first chunk of the prompt");
-    assert_eq!(written.get(), 2, "a prefill chunk was not counted");
+    assert_eq!(written.through(), 2, "a prefill chunk was not counted");
     backend
         .prefill_chunk(request, 2, 5, &context)
         .expect("the chunk that ends the prompt");
-    assert_eq!(written.get(), 5);
+    assert_eq!(written.through(), 5);
     backend
         .logits(request, 0, &[], &context)
         .expect("the prompt's own row");
     assert_eq!(
-        written.get(),
+        written.through(),
         5,
         "answering the prompt's row wrote something"
     );
@@ -7843,7 +8037,7 @@ fn the_backend_counts_every_position_it_asks_the_device_to_write() {
         .logits(request, 1, &[7], &context)
         .expect("the first decode step");
     assert_eq!(
-        written.get(),
+        written.through(),
         6,
         "the first decode is fed at position five and writes it"
     );

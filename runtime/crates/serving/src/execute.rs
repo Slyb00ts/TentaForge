@@ -15255,6 +15255,39 @@ pub(crate) fn staged_gap_of(
 pub type OutputTransformFactory =
     Box<dyn FnMut(&GenerationParameters) -> ServingResult<Box<dyn OutputTransformStep>>>;
 
+/// **What a request's backend says of the seat it writes**, read by the runtime that describes the seat when the request
+/// closes ([`ExecutorBackend::written`]).
+#[derive(Debug)]
+pub(crate) struct SeatWrites {
+    /// How far into the seat's region the device was asked to write rows the request took.
+    through: std::cell::Cell<u64>,
+    /// **Where this request's own words last left its seat** ([`ExecutorBackend::with_executor_step`]): after a prefill
+    /// chunk its end, after a step one past it, after a verify's commit the kept positions; `None` before the first and
+    /// while a verify's rows stand past the seat.
+    stands: std::cell::Cell<Option<u64>>,
+}
+
+impl SeatWrites {
+    /// A request that finds `positions` of its prompt in the seat.
+    pub(crate) fn starting_at(positions: u64) -> Self {
+        Self {
+            through: std::cell::Cell::new(positions),
+            stands: std::cell::Cell::new(None),
+        }
+    }
+
+    /// The device was asked to write through `positions`, and the request took the row.
+    fn wrote_through(&self, positions: u64) {
+        self.through.set(self.through.get().max(positions));
+    }
+
+    /// How far the device was asked to write.
+    #[cfg(test)]
+    pub(crate) fn through(&self) -> u64 {
+        self.through.get()
+    }
+}
+
 /// The `FlowBackend` of chapter 38.1 over a [`ModelStepExecutor`].
 ///
 /// One request's worth of state: the prompt it is prefilling, how much of it has been written, and
@@ -15286,11 +15319,9 @@ pub struct ExecutorBackend {
     /// token, and one that ends on the end of the sequence does. A critic showed both, on two rounds
     /// that each got one of them wrong. The backend is the one place that sees every write, so it
     /// counts them here and the runtime clamps its claim to this.
-    written: Rc<std::cell::Cell<u64>>,
-    /// **Where this request's own words last left its seat** ([`Self::with_executor_step`]): after a prefill chunk its
-    /// end, after a step one past it, after a verify's commit the kept positions; `None` before the first and while a
-    /// verify's rows stand past the seat.
-    stands_at: std::cell::Cell<Option<u64>>,
+    written: Rc<SeatWrites>,
+    /// The tokens that end this request's answer beside the model's end of sequence.
+    stop_tokens: Vec<u32>,
     /// Prompt-lookup speculation for this request, or `None`. See [`Speculation`].
     speculation: Option<Speculation>,
     /// This request's count among the live ones of a speculating runtime, or `None`.
@@ -19321,8 +19352,8 @@ impl ExecutorBackend {
             prompt_tokens,
             prefilled_through,
             prompt_row: None,
-            written: Rc::new(std::cell::Cell::new(prefilled_through)),
-            stands_at: std::cell::Cell::new(None),
+            written: Rc::new(SeatWrites::starting_at(prefilled_through)),
+            stop_tokens: Vec::new(),
             speculation: None,
             live: None,
             live_pending: None,
@@ -20397,9 +20428,20 @@ impl ExecutorBackend {
     }
 
     /// The same backend, counting what it writes into `written` — the runtime's cell for this seat.
-    pub(crate) fn writing_into(mut self, written: Rc<std::cell::Cell<u64>>) -> Self {
+    pub(crate) fn writing_into(mut self, written: Rc<SeatWrites>) -> Self {
         self.written = written;
         self
+    }
+
+    /// The same backend, for a request whose answer also ends at any of `tokens`.
+    pub(crate) fn stopping_at(mut self, tokens: &[u32]) -> Self {
+        self.stop_tokens = tokens.to_vec();
+        self
+    }
+
+    /// **Whether the answer ends at `token`**, as the flow ends it: nothing feeds that token to the model.
+    fn ends_the_answer(&self, token: u32) -> bool {
+        self.stop_tokens.contains(&token) || self.is_end_of_sequence(token)
     }
 
     /// **[`Self::with_executor`] for a plain decode step, the first device call of its step**: a shortfall of the pool's
@@ -20410,7 +20452,7 @@ impl ExecutorBackend {
     /// **Only a step where its seat stands is closed as one that moved nothing** (the condition the Apple GPU's no-effect
     /// list rests on, the Mac's answer of 2026-11-21: its dense engine sets a seat's held positions to a step's first
     /// before the pass, so a step below them, a rewind, moves the seat even when refused): `word` names where the step
-    /// starts, held to where this request's own words last left the seat ([`Self::stands_at`]); a step elsewhere (a
+    /// starts, held to where this request's own words last left the seat ([`SeatWrites::stands`]); a step elsewhere (a
     /// continuation shorter than the seat, as a recovery's) keeps its `BUSY` uncertain, whatever the backend declares.
     fn with_executor_step<T>(
         &self,
@@ -20422,7 +20464,8 @@ impl ExecutorBackend {
             StepAt::Prefill { from, to } => (from, to, true),
             StepAt::Step { at } => (at, at.saturating_add(1), false),
         };
-        let where_it_stands = self.stands_at.get().is_none_or(|stands| stands == first);
+        let stands = self.written.stands.get();
+        let where_it_stands = stands.is_none_or(|stands| stands == first);
         let mut executor = self.executor.try_borrow_mut().map_err(|_| {
             StepCommitRefusal::BackendAnswerRefused {
                 reason: "was re-entered while it was already running a step",
@@ -20431,7 +20474,7 @@ impl ExecutorBackend {
         let no_effect = executor.busy_has_no_effect(prefill) && where_it_stands;
         let answered = act(&mut *executor);
         if answered.is_ok() {
-            self.stands_at.set(Some(after));
+            self.written.stands.set(Some(after));
         }
         answered.map_err(|refusal| match refusal {
             ServingRefusal::KvPoolExhausted { .. } if no_effect => {
@@ -20907,7 +20950,7 @@ impl FlowBackend for ExecutorBackend {
             |executor| executor.prefill(slot, &slice, from, ends_the_prompt),
         )?;
         self.prefilled_through = to;
-        self.written.set(self.written.get().max(to));
+        self.written.wrote_through(to);
         // **Boundaries a pass ran past** (ABI 34): a store that snapshots inside a pass answers a
         // publish at each grid point the pass crossed, so each is weighed and published in order,
         // exactly as a boundary a chunk ended on, before the pass's own end.
@@ -21130,7 +21173,7 @@ impl FlowBackend for ExecutorBackend {
             let computed =
                 self.with_executor("a verify pass", |executor| executor.verify_run_greedy(&run))?;
             // the verify pass wrote rows past the seat; until its commit where the seat stands is the commit's
-            self.stands_at.set(None);
+            self.written.stands.set(None);
             pass_refused = computed.is_empty();
             // **a pass refused before it ran is settled at once** (the Mac's 27B with DSpine at 12 GiB on 97bd4ac83: every
             // verify refused `BudgetShort`, the draft walked by nine plain steps 72 -> 81, and the commit below then replayed the
@@ -21222,6 +21265,12 @@ impl FlowBackend for ExecutorBackend {
                     }
                 };
                 match walk.observe(best) {
+                    // **the answer ends inside the draft: the walk ends with it**, and the seat keeps what a run without
+                    // the draft fed. The device had committed the rows behind the end too, so a seat that cannot rewind
+                    // stood past what it was described at, and a prompt that went on from there was refused
+                    tenta_speculative::WalkStep::Feed(token) if self.ends_the_answer(token) => {
+                        break (walk.taken().to_vec(), None);
+                    }
                     tenta_speculative::WalkStep::Feed(token) => input = token,
                     tenta_speculative::WalkStep::Done {
                         accepted,
@@ -21237,17 +21286,15 @@ impl FlowBackend for ExecutorBackend {
                     })?;
                 }
             }
-            if pass_refused {
-                // (the walk's plain steps committed every row they fed: the seat stands past them)
-                self.stands_at
-                    .set(Some(at.saturating_add(rows.len() as u64)));
-            } else {
-                let kept = decided.0.len() as u64 + 1;
+            // the rows the walk read are the rows fed: the last committed token and the accepted draft, less an end token,
+            // which nothing feeds. (Where the pass was refused the walk's plain steps committed each row themselves)
+            let kept = rows.len() as u64;
+            if !pass_refused {
                 self.with_executor("a speculative commit", |executor| {
                     executor.commit_verified(slot, kept)
                 })?;
-                self.stands_at.set(Some(at.saturating_add(kept)));
             }
+            self.written.stands.set(Some(at.saturating_add(kept)));
             decided
         } else {
             let mut input = previous;
@@ -21276,6 +21323,9 @@ impl FlowBackend for ExecutorBackend {
                     };
                     rows.push(Some(decoded));
                     match walk.observe(best) {
+                        tenta_speculative::WalkStep::Feed(token) if self.ends_the_answer(token) => {
+                            break (walk.taken().to_vec(), None);
+                        }
                         tenta_speculative::WalkStep::Feed(token) => input = token,
                         tenta_speculative::WalkStep::Done {
                             accepted,
@@ -21306,6 +21356,9 @@ impl FlowBackend for ExecutorBackend {
                     self.select_for_walk(position.saturating_add(rows.len() as u64), &row)?;
                 rows.push(Some(DecodedRow::Row(row)));
                 match walk.observe(best) {
+                    tenta_speculative::WalkStep::Feed(token) if self.ends_the_answer(token) => {
+                        break (walk.taken().to_vec(), None);
+                    }
                     tenta_speculative::WalkStep::Feed(token) => input = token,
                     tenta_speculative::WalkStep::Done {
                         accepted,
@@ -21443,8 +21496,7 @@ impl FlowBackend for ExecutorBackend {
             .as_mut()
             .and_then(|speculation| speculation.verified.take(position, continuation));
         if let Some(row) = verified {
-            self.written
-                .set(self.written.get().max(at.saturating_add(1)));
+            self.written.wrote_through(at.saturating_add(1));
             return match row {
                 DecodedRow::Row(row) => self.row_into_logits("a verify step", row),
                 DecodedRow::Pick(pick) => StepLogits::peak_only(self.vocabulary()?, pick),
@@ -21458,8 +21510,7 @@ impl FlowBackend for ExecutorBackend {
                 self.with_executor_step("a decode step", StepAt::Step { at }, |executor| {
                     executor.decode_sampled(slot, previous, at)
                 })?;
-            self.written
-                .set(self.written.get().max(at.saturating_add(1)));
+            self.written.wrote_through(at.saturating_add(1));
             return match decoded {
                 DecodedRow::Sampled(pick) => StepLogits::sampled_only(self.vocabulary()?, pick),
                 DecodedRow::Pick(_) => Err(StepCommitRefusal::BackendAnswerRefused {
@@ -21473,8 +21524,7 @@ impl FlowBackend for ExecutorBackend {
                 self.with_executor_step("a decode step", StepAt::Step { at }, |executor| {
                     executor.decode_greedy(slot, previous, at)
                 })?;
-            self.written
-                .set(self.written.get().max(at.saturating_add(1)));
+            self.written.wrote_through(at.saturating_add(1));
             return match decoded {
                 DecodedRow::Pick(pick) => StepLogits::peak_only(self.vocabulary()?, pick),
                 DecodedRow::Sampled(_) => Err(StepCommitRefusal::BackendAnswerRefused {
@@ -21486,8 +21536,7 @@ impl FlowBackend for ExecutorBackend {
         let row = self.with_executor_step("a decode step", StepAt::Step { at }, |executor| {
             executor.decode(slot, previous, at)
         })?;
-        self.written
-            .set(self.written.get().max(at.saturating_add(1)));
+        self.written.wrote_through(at.saturating_add(1));
         self.row_into_logits("a decode step", row)
     }
 
@@ -21712,7 +21761,7 @@ pub struct ExecutorFlowRuntime {
     old_context: std::cell::Cell<OldContext>,
     /// Per seat, the cell the open flow's backend counts its writes into. See
     /// [`ExecutorBackend::written`]: the residency noted when a request closes is clamped to it.
-    written: RefCell<Vec<Option<Rc<std::cell::Cell<u64>>>>>,
+    written: RefCell<Vec<Option<Rc<SeatWrites>>>>,
     /// Per seat, whether a flow is open on it. An idle seat — closed or never opened — is one whose
     /// blocks may be taken back to make room for a request that would otherwise be refused.
     active: RefCell<Vec<bool>>,
@@ -29292,7 +29341,7 @@ impl ExecutorFlowRuntime {
         if reusable > 0 {
             cache.publish(plan.accepted.fingerprint(), reusable);
         }
-        let written = Rc::new(std::cell::Cell::new(reusable as u64));
+        let written = Rc::new(SeatWrites::starting_at(reusable as u64));
         if let Ok(mut cells) = self.written.try_borrow_mut() {
             let index = plan.slot.get() as usize;
             if cells.len() <= index {
@@ -29309,7 +29358,8 @@ impl ExecutorFlowRuntime {
             plan.accepted.tokens().to_vec(),
             reusable as u64,
         )?
-        .writing_into(written);
+        .writing_into(written)
+        .stopping_at(&plan.accepted.parameters().stop_tokens);
         // **What this request publishes when its prompt's last chunk lands** (ADR-0052): the part of
         // its prompt written on the chunk grid from position zero, rounded down to the grid.
         let prompt_tokens = plan.accepted.tokens();
@@ -31652,8 +31702,15 @@ impl ExecutorFlowRuntime {
     /// opened there.
     fn written_positions(&self, slot: RequestSlotId) -> Option<usize> {
         let cells = self.written.try_borrow().ok()?;
-        let written = cells.get(slot.get() as usize)?.as_ref()?.get();
+        let written = cells.get(slot.get() as usize)?.as_ref()?.through.get();
         Some(usize::try_from(written).unwrap_or(usize::MAX))
+    }
+
+    /// Where the flow last opened on `slot` left the seat ([`SeatWrites::stands`]), **read once**: it is that request's
+    /// word, and says nothing of what the seat is described at after its close.
+    fn take_seat_stands(&self, slot: RequestSlotId) -> Option<u64> {
+        let cells = self.written.try_borrow().ok()?;
+        cells.get(slot.get() as usize)?.as_ref()?.stands.take()
     }
 
     /// How many positions the record says `slot`'s region holds, or `None` for a cold seat.
@@ -31942,7 +31999,7 @@ impl ExecutorFlowRuntime {
         if let Ok(cells) = self.written.try_borrow()
             && let Some(Some(cell)) = cells.get(slot.get() as usize)
         {
-            cell.set(positions as u64);
+            cell.through.set(positions as u64);
         }
     }
 
@@ -33742,12 +33799,18 @@ impl FlowRuntime for ExecutorFlowRuntime {
             && let Ok(cells) = self.written.try_borrow()
             && let Some(Some(cell)) = cells.get(slot.get() as usize)
         {
-            cell.set(cell.get().max(step.position.saturating_add(1)));
+            cell.wrote_through(step.position.saturating_add(1));
             folded = true;
         }
         if let Some(written) = self.written_positions(slot) {
             tokens.truncate(written);
         }
+        // **An answer cut inside an accepted draft** (by a stop string, seen only in its text) leaves the rows behind the
+        // cut in the seat: one that cannot rewind stands where nothing here describes it
+        let past_the_answer = !self.seats_rewind()
+            && self
+                .take_seat_stands(slot)
+                .is_some_and(|stands| stands > tokens.len() as u64);
         // The request is over: its seat is idle, and its promise goes. What it wrote stays mapped —
         // that is the residency — and is what eviction takes back if a request needs the room.
         self.set_active(slot, false);
@@ -33786,13 +33849,17 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // in flight or adopted when it ended, is discarded with the seat, whose recurrent state the
         // release zeroes, and nothing is described from decode state. A step that is the last
         // token is described above.
-        if ahead && !folded {
+        if (ahead && !folded) || past_the_answer {
+            let why = if ahead && !folded {
+                ahead_why.replace(' ', "-")
+            } else {
+                "a-draft-past-the-answer".to_owned()
+            };
             // **said, once a seat** (AMD's request of 2026-11-20: lost warm reuse, rare by design, was countable
             // only by inference)
             eprintln!(
-                "tenta serve seat_released_ahead slot={} why={}",
-                slot.get(),
-                ahead_why.replace(' ', "-")
+                "tenta serve seat_released_ahead slot={} why={why}",
+                slot.get()
             );
             // (answered at the next word where the device is lost, as above)
             let _swapped = self.forget_swap(slot);
