@@ -604,9 +604,10 @@ pub(crate) struct Kernels {
     /// A decode pass's `Q8` product of one slice (`q8_gemm_s8_decode_f16_scales`: a wide matrix, its loads a ring deep, a merged
     /// matrix's two products written to their own outputs in one launch).
     pub(crate) q8_decode: Function,
-    /// A decode pass's `Q8` product (`q8_gemm_s8_sliced_g1_f16_scales`), its contraction cut into the slices of
-    /// [`k_slices::k_slices`], one a block-plane, summed by [`Self::sum_slices`].
-    pub(crate) q8_sliced: Function,
+    /// The `Q8` product of a pass of up to [`WARP_PRODUCT_ROWS`] rows (`q8_gemm_s8_sliced_g{1,2,4}_f16_scales`, one a count of
+    /// [`SLICED_GROUPS`]), its contraction cut into the slices of [`k_slices::k_slices`], one a block-plane, summed by
+    /// [`Self::sum_slices`].
+    pub(crate) q8_sliced: Vec<Function>,
     /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled_sliced_f16_scales`, staged through shared memory, the same slices summed in
     /// the block), the same bits as [`Self::q8_sliced`]'s at every row count, and its ring's stages (the main engine's:
     /// four on sm_121a).
@@ -676,6 +677,36 @@ pub(crate) struct Kernels {
 /// the same slices in the block: the same bits at every row count.
 pub(crate) const SLICED_DECODE_ROWS: u32 = 8;
 
+/// **The most rows of a pass whose products run in the warp**: from nine rows on a warp takes two groups of eight tokens, from
+/// 17 on four, the weights read once for all of them ([`warp_groups`]); a wider pass takes the tiled products. Every form
+/// holds the same bits (`k_slices`' card tests), so this is a cost choice alone.
+pub(crate) const WARP_PRODUCT_ROWS: u32 = 32;
+
+/// **The most rows of a pass whose residual reads run in the warp on `target`** (`read`'s `[down | inject]`, 81 a pass of
+/// Qwen4-35B-A3B): a long narrow product costs the tile a launch whatever its rows. 8,192 x 272, the tile against the
+/// warp: on one RTX 3090 124 against 51 us at 256 rows and 150 against 114 at 512, on the GB10 80 against 52 at 128 and 81
+/// against 84 at 256; sm_89 was not measured and keeps the tile. The slices' planes lie in the mixers' `mixed`, which holds
+/// a row of the stream's width and stands empty between two layers.
+pub(crate) const fn warp_read_rows(target: Target) -> u32 {
+    match target {
+        Target::Sm86 => 512,
+        Target::Sm89 => WARP_PRODUCT_ROWS,
+        Target::Sm121a => 128,
+    }
+}
+
+/// The groups of eight tokens the sliced products are loaded for ([`Kernels::q8_sliced`]).
+pub(crate) const SLICED_GROUPS: [u32; 3] = [1, 2, 4];
+
+/// **Which of [`SLICED_GROUPS`] a product of `m` rows in the warp takes**: the fewest that hold its rows, the most where
+/// none does.
+pub(crate) fn warp_groups(m: u32) -> usize {
+    SLICED_GROUPS
+        .iter()
+        .position(|groups| m <= 8 * groups)
+        .unwrap_or(SLICED_GROUPS.len() - 1)
+}
+
 /// **The regions of a decode pass's slice planes**: the QSA layer's key, value and the indexer's two products leave their
 /// planes at once for one sum (`sum_slice_sets`), the shared expert's gate and up for its activations' launch.
 pub(crate) const SLICE_REGIONS: usize = k_slices::SLICE_SETS;
@@ -689,9 +720,9 @@ pub(crate) const fn fused_write(hidden: u32) -> bool {
         && hidden / stream_residual::RESIDUAL_THREADS <= stream_residual::WRITE_NORM_MOST_PER_THREAD
 }
 
-/// The bytes of one slice region: a decode pass's rows of [`k_slices::SLICE_PARTS_WIDTH`] partial sums.
+/// The bytes of one slice region: [`WARP_PRODUCT_ROWS`] rows of [`k_slices::SLICE_PARTS_WIDTH`] partial sums.
 const fn slice_region_bytes() -> u64 {
-    SLICED_DECODE_ROWS as u64 * k_slices::SLICE_PARTS_WIDTH as u64 * 4
+    WARP_PRODUCT_ROWS as u64 * k_slices::SLICE_PARTS_WIDTH as u64 * 4
 }
 
 /// **The rows of the indexer's scores buffer** (`step::score_slices`): it holds this many rows at the engine's whole
@@ -750,7 +781,7 @@ pub(crate) struct Buffers {
     pub(crate) rotary: HostRotaryTable,
     pub(crate) route_logits: DeviceBuffer,
     pub(crate) x_bf16: DeviceBuffer,
-    /// A decode pass's products' partial sums, one plane a slice (`[slices][m][n]`, at most [`SLICED_DECODE_ROWS`] rows
+    /// A decode pass's products' partial sums, one plane a slice (`[slices][m][n]`, at most [`WARP_PRODUCT_ROWS`] rows
     /// of [`k_slices::SLICE_PARTS_WIDTH`]), in [`SLICE_REGIONS`] regions so several products' planes stand until one
     /// launch reads them all; held for [`Self::slice_regions`], which alias it.
     pub(crate) _slice_parts: DeviceBuffer,
@@ -2144,11 +2175,16 @@ impl NvidiaStreamEngine {
                 e_(q8_gemm::q8_gemm_s8_decode_f16_scales(t))?,
                 &mut keep,
             )?,
-            q8_sliced: load_kernel(
-                card,
-                e_(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, 1))?,
-                &mut keep,
-            )?,
+            q8_sliced: SLICED_GROUPS
+                .iter()
+                .map(|groups| {
+                    load_kernel(
+                        card,
+                        e_(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, *groups))?,
+                        &mut keep,
+                    )
+                })
+                .collect::<R<_>>()?,
             q8_tiled: load_kernel(
                 card,
                 e_(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(

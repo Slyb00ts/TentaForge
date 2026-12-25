@@ -173,7 +173,7 @@ pub(crate) fn decode_graph_nodes(
     // slices the next read's)
     let heads = e.value_heads;
     let halves = k_slices::k_slices(target, hidden, heads);
-    let beta_alpha = if m <= SLICED_DECODE_ROWS
+    let beta_alpha = if m <= super::WARP_PRODUCT_ROWS
         && halves > 1
         && halves == k_slices::k_slices(target, hidden, 2 * heads)
     {

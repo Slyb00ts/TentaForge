@@ -357,7 +357,7 @@ mod tests {
     }
 }
 
-/// **Card tests**: the Stream engine's roads of a sliced product (a pass of up to `SLICED_DECODE_ROWS` rows: the decode
+/// **Card tests**: the Stream engine's roads of a sliced product (a pass of up to `WARP_PRODUCT_ROWS` rows: the warp
 /// kernel's planes summed by [`sum_slices`]; a wider pass: the tiled kernel, the slices summed in the block) answer a
 /// row's bits alone, in a decode group and in a tiled prompt pass, and hold the oracle: the `Q8_0` product the host's
 /// restatement bit for bit, the `BF16` product an `f64` sum within the accumulation's rounding. Run: `cargo test
@@ -368,7 +368,7 @@ mod card {
     use crate::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
     use crate::emitter::kernels::{bf16_gemm, q8_gemm};
     use crate::engine::load_kernel;
-    use crate::stream::SLICED_DECODE_ROWS;
+    use crate::stream::{SLICED_GROUPS, WARP_PRODUCT_ROWS, warp_groups};
     use std::sync::Arc;
 
     /// The stages of the Stream engine's `Q8` ring on the GB10.
@@ -409,7 +409,7 @@ mod card {
     }
 
     struct Kernels {
-        q8: Function,
+        q8: Vec<Function>,
         q8_tiled: Function,
         bf16: Function,
         bf16_tiled: Vec<(bf16_gemm::TiledBlock, Function)>,
@@ -427,7 +427,10 @@ mod card {
         let mut keep = Vec::new();
         let mut load = |kernel| load_kernel(card, kernel, &mut keep).expect("load");
         let ks = Kernels {
-            q8: load(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, 1).unwrap()),
+            q8: SLICED_GROUPS
+                .iter()
+                .map(|g| load(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, *g).unwrap()))
+                .collect(),
             q8_tiled: load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(t, Q8_STAGES).unwrap()),
             bf16: load(bf16_gemm::bf16_gemm_sliced(t).unwrap()),
             bf16_tiled: bf16_gemm::TiledBlock::ALL
@@ -529,14 +532,16 @@ mod card {
         }
     }
 
-    /// The Stream engine's road of a `Q8_0` product over tokens `first .. first + m`.
+    /// The Stream engine's road of a `Q8_0` product over tokens `first .. first + m`, in the warp up to `warp` rows
+    /// ([`WARP_PRODUCT_ROWS`], for a residual read the target's
+    /// `warp_read_rows`).
     fn q8_road(
         card: &Arc<Card>,
         ks: &Kernels,
         t: Target,
         case: &Q8Case,
-        first: usize,
-        m: usize,
+        (first, m): (usize, usize),
+        warp: u32,
     ) -> Vec<f32> {
         let (k, n) = (case.k as u32, case.n as u32);
         let slices = k_slices(t, k, n);
@@ -556,14 +561,14 @@ mod card {
         out.fill(0x5a).unwrap();
         let m32 = m as u32;
         let args = |out| q8_args(case, (&x_codes, &x_scales), out, (k, n, m32));
-        if m32 > SLICED_DECODE_ROWS {
+        if m32 > warp {
             let c = q8_gemm::tiled_stages_launch_config(k, n, m32, Q8_STAGES).unwrap();
             let mut a = args(&out);
             a.push(Arg::U32(k / 64 / slices));
             ks.q8_tiled
                 .launch(c.grid, c.block, c.dynamic_shared_bytes, &a, None)
                 .unwrap();
-        } else if slices == 1 {
+        } else if slices == 1 && m32 <= q8_gemm::DECODE_MOST_TOKENS {
             // the engine's one-slice decode: the decode product, one output
             let c = q8_gemm::decode_launch_config(k, n, m32, n).unwrap();
             let mut a = args(&out);
@@ -571,12 +576,16 @@ mod card {
             a.push(Arg::U32(n));
             ks.q8_decode.launch(c.grid, c.block, 0, &a, None).unwrap();
         } else {
-            let c = q8_gemm::sliced_launch_config(k, n, m32, 1, slices).unwrap();
+            let at = warp_groups(m32);
+            let c = q8_gemm::sliced_launch_config(k, n, m32, SLICED_GROUPS[at], slices).unwrap();
             let parts = card.alloc(slices as usize * m * case.n * 4).expect("alloc");
-            ks.q8
-                .launch(c.grid, c.block, 0, &args(&parts), None)
+            let target = if slices > 1 { &parts } else { &out };
+            ks.q8[at]
+                .launch(c.grid, c.block, 0, &args(target), None)
                 .unwrap();
-            sum(ks, &parts, &out, n * m32, slices);
+            if slices > 1 {
+                sum(ks, &parts, &out, n * m32, slices);
+            }
         }
         card.synchronize().unwrap();
         floats(&out, m * case.n)
@@ -653,7 +662,7 @@ mod card {
         let xb = upload(card, &bytes_f32(&x[first * k..(first + m) * k]));
         let out = card.alloc(m * n * 4).expect("alloc");
         out.fill(0x5a).unwrap();
-        if mm > SLICED_DECODE_ROWS {
+        if mm > WARP_PRODUCT_ROWS {
             let xh = card.alloc(m * k * 2).expect("alloc");
             let pairs = mm * kk / 2;
             let c = bf16_gemm::round_rows_launch_config(pairs).unwrap();
@@ -713,10 +722,14 @@ mod card {
         floats(&out, m * n)
     }
 
-    /// The windows of a pass of 70 tokens each road is run over: a lone row (two places), decode groups of three and
-    /// eight, and tiled prompt passes of 9, 33 and 64 rows.
-    const WINDOWS: [(usize, usize); 7] =
-        [(0, 1), (33, 1), (5, 3), (17, 8), (61, 9), (9, 33), (6, 64)];
+    /// The windows of a pass of 70 tokens each road is run over: every row count from 1 to 33 (a lone row, a warp's one, two
+    /// and four groups, the first tiled count), each at a place of its own, a lone row at a second place and a tiled pass of
+    /// 64 rows.
+    fn windows() -> impl Iterator<Item = (usize, usize)> {
+        (1..=33)
+            .map(|m| (m * 23 % (TOKENS + 1 - m), m))
+            .chain([(33, 1), (6, 64)])
+    }
     const TOKENS: usize = 70;
 
     fn bits(values: &[f32]) -> Vec<u32> {
@@ -742,7 +755,7 @@ mod card {
         ] {
             let case = Q8Case::new(&card, &mut rng, shape, TOKENS);
             let slices = k_slices(t, shape.0 as u32, shape.1 as u32) as usize;
-            let whole = q8_road(&card, &ks, t, &case, 0, TOKENS);
+            let whole = q8_road(&card, &ks, t, &case, (0, TOKENS), WARP_PRODUCT_ROWS);
             for token in 0..TOKENS {
                 for row in 0..shape.1 {
                     let want = case.reference(slices, row, token);
@@ -753,12 +766,15 @@ mod card {
                     );
                 }
             }
-            for (first, m) in WINDOWS {
-                let part = q8_road(&card, &ks, t, &case, first, m);
+            // (the whole pass and its wide windows in the warp too, as a residual read takes them)
+            let roads = windows().map(|window| (window, WARP_PRODUCT_ROWS));
+            let reads = [(0, TOKENS), (9, 33), (6, 64)].map(|window| (window, TOKENS as u32));
+            for ((first, m), warp) in roads.chain(reads) {
+                let part = q8_road(&card, &ks, t, &case, (first, m), warp);
                 assert_eq!(
                     bits(&part),
                     bits(&whole[first * shape.1..(first + m) * shape.1]),
-                    "{shape:?} ({slices} slices) tokens {first}..{}",
+                    "{shape:?} ({slices} slices) tokens {first}..{} warp {warp}",
                     first + m
                 );
             }
@@ -817,7 +833,7 @@ mod card {
                     );
                 }
             }
-            for (first, m) in WINDOWS {
+            for (first, m) in windows() {
                 let part = bf16_road(&card, &ks, t, &w, (k, n), &x, first, m);
                 assert_eq!(
                     bits(&part),
@@ -881,7 +897,9 @@ mod card {
             let sliced = time(&|| {
                 let c = q8_gemm::sliced_launch_config(k, n, 1, 1, slices).unwrap();
                 let o = if slices > 1 { &parts } else { &out };
-                ks.q8.launch(c.grid, c.block, 0, &q8_args(o), None).unwrap();
+                ks.q8[0]
+                    .launch(c.grid, c.block, 0, &q8_args(o), None)
+                    .unwrap();
                 if slices > 1 {
                     sum(&ks, &parts, &out, n, slices);
                 }

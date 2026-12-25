@@ -20,8 +20,8 @@ use crate::engine::{
 };
 
 use super::{
-    Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, SLICED_DECODE_ROWS, StreamMatrix,
-    StreamMixer,
+    Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, SLICED_DECODE_ROWS, SLICED_GROUPS,
+    StreamMatrix, StreamMixer, WARP_PRODUCT_ROWS, warp_groups, warp_read_rows,
 };
 
 /// The passes that staged their seat's stored history (the store card tests' proof that the staged road was taken).
@@ -685,7 +685,7 @@ impl NvidiaStreamEngine {
         let slices = k_slices::k_slices(self.target, w.k, w.n);
         let whole = Planes::whole(out, w.n, m);
         let [codes, scale] = x;
-        if m > SLICED_DECODE_ROWS
+        if m > WARP_PRODUCT_ROWS
             && let Some(c) =
                 q8_gemm::tiled_stages_launch_config(w.k, w.n, m, self.kernels.q8_tiled_stages)
         {
@@ -708,33 +708,72 @@ impl NvidiaStreamEngine {
             )?;
             return Ok(whole);
         }
-        if m <= SLICED_DECODE_ROWS
-            && slices > 1
-            && let Some(c) = q8_gemm::sliced_launch_config(w.k, w.n, m, 1, slices)
-        {
+        if slices > 1 || m > q8_gemm::DECODE_MOST_TOKENS {
             let planes = self.slice_parts(w.n, m, slices, region)?.unwrap_or(whole);
-            self.kernels.q8_sliced.launch(
-                c.grid,
-                c.block,
-                0,
-                &[
-                    w.codes,
-                    w.scales,
-                    codes,
-                    scale,
-                    planes.at,
-                    Arg::U32(w.k),
-                    Arg::U32(w.n),
-                    Arg::U32(m),
-                ],
-                Some(&self.stream),
-            )?;
+            self.q8_warp(w, [codes, scale], planes, m)?;
             return Ok(planes);
         }
         // one slice (`k_slices`: a wide product): the decode product, the sliced one's chain whole (a decode row 4.1
         // against 5.4 us at 256 x 8,192 on the GB10, `k_slices`' diagnostic)
         self.q8_decode(w, [codes, scale], [out, out], w.n, m)?;
         Ok(whole)
+    }
+
+    /// **A `Q8` product in the warp** (`q8_gemm_s8_sliced`), its slices written to `planes`: the weights read once for the
+    /// rows of [`warp_groups`]' groups.
+    fn q8_warp(
+        &self,
+        w: &Q8Rows<'_>,
+        [codes, scale]: [Arg<'_>; 2],
+        planes: Planes<'_>,
+        m: u32,
+    ) -> R<()> {
+        let at = warp_groups(m);
+        let c = q8_gemm::sliced_launch_config(w.k, w.n, m, SLICED_GROUPS[at], planes.slices)
+            .ok_or("q8 warp launch")?;
+        self.kernels.q8_sliced[at].launch(
+            c.grid,
+            c.block,
+            0,
+            &[
+                w.codes,
+                w.scales,
+                codes,
+                scale,
+                planes.at,
+                Arg::U32(w.k),
+                Arg::U32(w.n),
+                Arg::U32(m),
+            ],
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
+    /// **A `Q8` product in the warp of a pass wider than the slice regions hold** ([`warp_read_rows`]), its slices left in
+    /// `room`'s planes; `None` for any other pass or matrix, or where `room` does not hold them.
+    fn wide_read<'a>(
+        &self,
+        w: &StreamMatrix,
+        [codes, scale]: [&DeviceBuffer; 2],
+        room: &'a DeviceBuffer,
+        m: u32,
+    ) -> R<Option<Planes<'a>>> {
+        let StreamMatrix::Q8(w) = w else {
+            return Ok(None);
+        };
+        let slices = k_slices::k_slices(self.target, w.k, w.n);
+        let bytes = u64::from(slices) * u64::from(w.n) * u64::from(m) * 4;
+        if m <= WARP_PRODUCT_ROWS || m > warp_read_rows(self.target) || bytes > room.len() as u64 {
+            return Ok(None);
+        }
+        let planes = Planes {
+            at: Arg::Ptr(room),
+            slices,
+            plane: w.n * m,
+        };
+        self.q8_warp(&w.whole(), [Arg::Ptr(codes), Arg::Ptr(scale)], planes, m)?;
+        Ok(Some(planes))
     }
 
     /// **A decode pass's `Q8` product of one slice** (`q8_gemm_s8_decode`): rows below `split` to `outs[0]`, the rest to
@@ -781,7 +820,7 @@ impl NvidiaStreamEngine {
             .get(region)
             .ok_or("a slice region past the engine's")?;
         let bytes = u64::from(slices) * u64::from(n) * u64::from(m) * 4;
-        if m > SLICED_DECODE_ROWS || bytes > at.len() as u64 {
+        if m > WARP_PRODUCT_ROWS || bytes > at.len() as u64 {
             return Err(EngineError(format!(
                 "a product's {slices} slices of {m} rows of {n} pass the slices' buffer"
             )));
@@ -884,9 +923,9 @@ impl NvidiaStreamEngine {
     }
 
     /// **`x`'s rows rounded to `BF16` once for the tiled products that read them** (`round_rows_bf16` into `x_bf16`):
-    /// a pass of more than [`SLICED_DECODE_ROWS`] rows; `None` for a decode pass, whose products round in the warp.
+    /// a pass of more than [`WARP_PRODUCT_ROWS`] rows; `None` for a narrower one, whose products round in the warp.
     fn rounded(&self, x: &DeviceBuffer, k: u32, m: u32) -> R<Option<&DeviceBuffer>> {
-        if m <= SLICED_DECODE_ROWS {
+        if m <= WARP_PRODUCT_ROWS {
             return Ok(None);
         }
         let pairs = k * m / 2;
@@ -1071,7 +1110,11 @@ impl NvidiaStreamEngine {
                 )?;
             }
         }
-        let di = self.product_planes(&res.down_inject, &b.n, [&b.n_codes, &b.n_scale], &b.di, m)?;
+        let codes = [&b.n_codes, &b.n_scale];
+        let di = match self.wide_read(&res.down_inject, codes, &b.mixed, m)? {
+            Some(di) => di,
+            None => self.product_planes(&res.down_inject, &b.n, codes, &b.di, m)?,
+        };
         let up_q8 = res.up.q8();
         let c = stream_residual::row_launch_config(m, rank, if injects { branches } else { 0 })
             .ok_or("stream mix launch")?;
@@ -1379,7 +1422,7 @@ impl NvidiaStreamEngine {
         let hidden = e.hidden;
         let heads = e.value_heads;
         let halves = k_slices::k_slices(self.target, hidden, heads);
-        if s.m <= SLICED_DECODE_ROWS
+        if s.m <= WARP_PRODUCT_ROWS
             && halves > 1
             && halves == k_slices::k_slices(self.target, hidden, 2 * heads)
         {
