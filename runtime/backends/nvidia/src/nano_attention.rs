@@ -152,18 +152,29 @@ fn gathered(visible: &[usize], room: usize, blocks: usize) -> usize {
     let work = |n: usize| tiles(n) * (TILE_SCORES + TILE_PEAKS) + list(n);
     let rest: usize = visible.iter().copied().map(work).sum();
     let share = rest.div_ceil(rest.div_ceil(room).max(1));
-    let [mut used, mut scored, mut count] = [0; 3];
+    let [mut used, mut lists, mut closed, mut count] = [0; 4];
+    // The rows of the last scan and what its last row sees.
+    let mut scan = [0; 2];
     for &n in visible {
-        // The index scores of the group lie behind its lists too, the rows of a seat as far apart as its last one sees.
-        let scores = if n > PICKS { LIST + 4 * n } else { 0 };
-        let needs = (used + work(n)).max(scored + scores);
+        // The index scores of the group lie behind its lists too, the rows of a scan as far apart as its last one sees. The
+        // next position goes on with the scan before, also where it is another seat's, which only counts too much.
+        let [rows, last] = scan;
+        let picks = usize::from(n > PICKS);
+        let (before, rows) = if rows > 0 && n == last + 1 {
+            (closed, rows + 1)
+        } else {
+            (closed + rows * last, picks)
+        };
+        let scored = lists + picks * LIST + 4 * (before + rows * n);
+        let needs = (used + work(n)).max(scored);
         // A group stops at its share on a full launch, so that no rows of the share are cut off again.
         let shared = used >= share && (blocks == 0 || count % blocks == 0);
         if count > 0 && (shared || needs > room) {
             break;
         }
         used += work(n);
-        scored += scores;
+        lists += picks * LIST;
+        (closed, scan) = (before, [rows, n]);
         count += 1;
     }
     if blocks > 0 && count > blocks && count < visible.len() {
@@ -695,11 +706,14 @@ mod tests {
                 let count = gathered(&seen[done..], room, blocks);
                 assert!(count > 0);
                 let group = &seen[done..done + count];
-                let picks = group.iter().filter(|&&n| n > PICKS);
-                let lists = picks.clone().count() * LIST;
+                let picks: Vec<_> = { group.iter().copied() }.filter(|&n| n > PICKS).collect();
+                let lists = picks.len() * LIST;
                 let used: usize = group.iter().map(|&n| tiles(n)).sum();
                 assert!(lists + used * (TILE_SCORES + TILE_PEAKS) <= room);
-                assert!(lists + 4 * picks.sum::<usize>() <= room);
+                // The scores as `stage` lays them out: a seat's rows as far apart as the last of them sees.
+                let scans = picks.chunk_by(|a, b| a + 1 == *b);
+                let scored: usize = scans.map(|scan| scan.len() * scan[scan.len() - 1]).sum();
+                assert!(lists + 4 * scored <= room, "{count} rows from {}", group[0]);
                 groups.push(count);
                 done += count;
             }
@@ -718,6 +732,34 @@ mod tests {
             cut(&vec![1 << 20; 32], 1 << 20, 48).iter().sum::<usize>(),
             32
         );
+        // Every pass of a prompt that fills its window, from the window's start or from behind a cached beginning, by the
+        // most rows of a pass.
+        let walks = [
+            (0, 1),
+            (0, 48),
+            (0, 256),
+            (0, 448),
+            (0, 1024),
+            (0, 2048),
+            (0, 8192),
+            (777, 48),
+            (777, 1024),
+            (777, 2048),
+        ];
+        for window in [32_768, 100_000, 262_144, 1 << 20] {
+            for (start, rows) in walks {
+                for first in (start..window).step_by(rows) {
+                    cut(&run(first, rows.min(window - first)), window, 48);
+                }
+            }
+            for first in (0..window).step_by(2048) {
+                cut(&run(first, 2048.min(window - first)), window, 82);
+            }
+        }
+        // Two long prompts in one pass.
+        for (one, other) in [(47_104, 90_112), (172_032, 3000), (1 << 19, 1 << 19)] {
+            cut(&[run(one, 1024), run(other, 1024)].concat(), 1 << 20, 48);
+        }
         for window in [16, 64, 1280, 2048, 2064, 8192, 300_000, 1 << 20] {
             for first in [0, 1, 40, 960, 1984, 2047, 2048, 8128, 262_000] {
                 for rows in [2, 64, 2048] {
