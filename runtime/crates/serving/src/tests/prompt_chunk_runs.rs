@@ -51,9 +51,20 @@ fn serve(prompts: &[usize], chunk_run: bool, runs: Option<Option<usize>>) -> Ser
     serve_with(prompts, chunk_run, runs, (0, 0))
 }
 
-/// [`serve`] over an executor whose handles attach only at their own end (ABI 73, a ring's).
-fn serve_at_own_end(prompts: &[usize], chunk_run: bool) -> Served {
-    serve_over(prompts, chunk_run, Some(None), (0, 0), true)
+/// Where the handles of the scripted executor stand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handles {
+    /// Nowhere in particular: a tree of blocks, if any.
+    Anywhere,
+    /// Only at their own end (ABI 73, a ring's).
+    OwnEnd,
+    /// Where a recurrence that folds its rows one by one keeps one snapshot inside the prompt's last passes.
+    KeptInAPass,
+}
+
+/// [`serve`] over an executor whose handles stand as `handles` says.
+fn serve_publishing(prompts: &[usize], chunk_run: bool, handles: Handles) -> Served {
+    serve_over(prompts, chunk_run, Some(None), (0, 0), handles)
 }
 
 /// [`serve`] with `queued` requests told queued before every turn, and an executor whose run answers count `overcount`
@@ -64,16 +75,16 @@ fn serve_with(
     runs: Option<Option<usize>>,
     counts: (usize, usize),
 ) -> Served {
-    serve_over(prompts, chunk_run, runs, counts, false)
+    serve_over(prompts, chunk_run, runs, counts, Handles::Anywhere)
 }
 
-/// [`serve_with`] over an executor whose handles attach only at their own end where `own_end`.
+/// [`serve_with`] over an executor whose handles stand as `handles` says.
 fn serve_over(
     prompts: &[usize],
     chunk_run: bool,
     runs: Option<Option<usize>>,
     (queued, overcount): (usize, usize),
-    own_end: bool,
+    handles: Handles,
 ) -> Served {
     // two seats at least: the world declares two
     let scripts: Vec<Vec<u32>> = (0..prompts.len().max(2))
@@ -86,9 +97,13 @@ fn serve_over(
         steps = steps.running_chunks(stop);
     }
     steps.chunk_run_overcount = overcount;
-    if own_end {
-        steps = steps.sharing_at_own_end();
-    }
+    steps = match handles {
+        Handles::Anywhere => steps,
+        Handles::OwnEnd => steps.sharing_at_own_end(),
+        Handles::KeptInAPass => { steps.not_rewinding().snapshotting(8) }
+            .on_snapshot_grid(32)
+            .folding_row_by_row(),
+    };
     let mut world = ConcurrentWorld::over(steps).expect("a world");
     world.serving.set_prefill_slice(Duration::from_secs(3600));
     world.serving.set_rules(&crate::concurrent::BackendRules {
@@ -224,8 +239,8 @@ fn a_count_past_the_run_commits_no_more_than_the_run() {
 /// stands there when its chunk lands, and the handle is published nowhere.
 #[test]
 fn a_run_ends_where_a_handle_at_its_own_end_stands() {
-    let one_a_word = serve_at_own_end(&[120], false);
-    let run = serve_at_own_end(&[120], true);
+    let one_a_word = serve_publishing(&[120], false, Handles::OwnEnd);
+    let run = serve_publishing(&[120], true, Handles::OwnEnd);
     assert_eq!(
         one_a_word.published,
         vec![640],
@@ -237,6 +252,24 @@ fn a_run_ends_where_a_handle_at_its_own_end_stands() {
     assert_eq!(chunks.iter().map(|chunk| chunk.2).sum::<usize>(), 640);
     assert_eq!(run.published, one_a_word.published);
     assert_eq!(run.prefilled, one_a_word.prefilled);
+    assert_eq!(run.wrote, one_a_word.wrote);
+    assert_eq!(run.answers, one_a_word.answers);
+}
+
+/// **A run goes on past the snapshot the device keeps inside a pass, on a chunk's end too**: the kept point of this
+/// prompt, 660 letters and its markers, is 640, its last chunk point. One run writes all six chunks, and the snapshot
+/// is published there as by the road with no run.
+///
+/// **Mutation.** `publishes_at` answering for the kept point: the run ends at 640 and the rest is a pass of its own.
+#[test]
+fn a_run_goes_on_past_the_snapshot_kept_at_a_chunks_end() {
+    let one_a_word = serve_publishing(&[110], false, Handles::KeptInAPass);
+    let run = serve_publishing(&[110], true, Handles::KeptInAPass);
+    assert_eq!(one_a_word.published, vec![640]);
+    assert_eq!(run.runs.len(), 1, "{:?}", run.runs);
+    assert_eq!(run.runs[0].len(), 6, "{:?}", run.runs);
+    assert!(run.runs[0].last().is_some_and(|chunk| chunk.3));
+    assert_eq!(run.published, one_a_word.published);
     assert_eq!(run.wrote, one_a_word.wrote);
     assert_eq!(run.answers, one_a_word.answers);
 }

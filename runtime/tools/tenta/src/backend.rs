@@ -2311,6 +2311,12 @@ pub(crate) fn stated_seat_records(
     }
 }
 
+/// **Whether `backend` takes a snapshot of a GDP model's seat** (NemoChonk Nano: groups 28 and 29 for it), so the host keeps
+/// its prompts' prefixes and a store for the pages. A backend joins with the words that take one and give it back.
+pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
+    backend.is_nvidia()
+}
+
 /// **Whether `backend` draws a model's recurrent snapshot pages from the one byte budget `P`** (the coordinator's ruling of
 /// 2026-11-22 on the page kept where weights stream on one memory): where it does, a kept page is a record of `P` and stands
 /// in the pool's floor; where it does not, the page is held beside `P` and charged there.

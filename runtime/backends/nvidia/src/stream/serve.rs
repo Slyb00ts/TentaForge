@@ -17,6 +17,7 @@ use crate::driver::{Event, PinnedBuffer, PinnedPageMaker};
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::StepEngine;
 use crate::plugin::serving::SnapshotCopy;
+use std::sync::Arc;
 use tenta_execution_artifact::DFlashShape;
 
 /// **The way of a snapshot page's copy** ([`NvidiaStreamEngine::queue_page`]).
@@ -616,7 +617,7 @@ impl StepEngine for NvidiaStreamEngine {
     fn snapshot_slot_async(
         &self,
         slot: usize,
-        into: &PinnedBuffer,
+        into: &Arc<PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         self.queue_page(slot, PageWay::Out, into, 0)
             .map(|event| Some(SnapshotCopy::Card(event)))
@@ -625,7 +626,7 @@ impl StepEngine for NvidiaStreamEngine {
     fn restore_slot_async(
         &self,
         slot: usize,
-        from: &PinnedBuffer,
+        from: &Arc<PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         // a record written over the seat gives up a cut walking it (ABI 80)
         self.drop_cut_naming([slot]);

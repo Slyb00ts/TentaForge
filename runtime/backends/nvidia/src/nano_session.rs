@@ -12,7 +12,7 @@ use super::super::{
 use super::{
     MODEL, NanoOperators, RowToken, UNSURE_ROWS, context::SparseContext, residual::ResidualSource,
 };
-use crate::driver::{Card, DeviceBuffer};
+use crate::driver::{Card, DeviceBuffer, DeviceView};
 #[path = "nano_head.rs"]
 mod head;
 #[path = "nano_recorded.rs"]
@@ -67,6 +67,14 @@ pub(super) struct KeptRows {
     pub(super) kept: usize,
     /// Where the seat stands behind them.
     pub(super) position: usize,
+}
+
+/// A state that a prompt pass keeps: that of its `run`th run behind the first `rows` of its rows, in this copy of a record.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StateKept {
+    pub(super) run: usize,
+    pub(super) rows: usize,
+    pub(super) copy: usize,
 }
 
 /// Bytes of a region of staged uploads: what a pass of the most rows names, and the blocks that its seats gained.
@@ -322,15 +330,41 @@ impl NanoSession {
         self.guarded(|session| session.seats.clear(seat))
     }
 
-    /// Let the next passes of the seat walk a copy of its record, which [`Self::adopt`] makes its own and
-    /// [`Self::give_shadow`] forgets. `false` where no memory is left for one, and then they run on its own.
-    pub fn shadow(&mut self, seat: usize) -> Result<bool, EngineError> {
-        let walks = self.guarded(|session| session.seats.shadow(seat))?;
+    /// The seat's state behind its last pass that stays.
+    pub(super) fn state(&self, seat: usize) -> Result<DeviceView<'_>, EngineError> {
+        self.seats.state(seat)
+    }
+
+    /// Let the seat stand at `position`, on the state that is written into this next.
+    pub(super) fn state_at(
+        &mut self,
+        seat: usize,
+        position: usize,
+    ) -> Result<DeviceView<'_>, EngineError> {
+        self.leave_pass(seat);
+        self.seats.give_shadow(seat);
+        *self.standing.get_mut(seat).ok_or_else(invalid)? = Standing {
+            position,
+            kept: None,
+        };
+        self.seats.state(seat)
+    }
+
+    /// Let the next passes of the seat walk its record in `copy`, which [`Self::adopt`] makes its own and
+    /// [`Self::give_shadow`] forgets.
+    ///
+    /// # Errors
+    /// A copy that another seat walks, or a seat that walks one.
+    pub fn shadow(&mut self, seat: usize, copy: usize) -> Result<(), EngineError> {
+        self.guarded(|session| session.seats.shadow(seat, copy))?;
         let standing = self.standing.get_mut(seat).ok_or_else(invalid)?;
-        if walks {
-            standing.kept.get_or_insert(standing.position);
-        }
-        Ok(walks)
+        standing.kept = Some(standing.position);
+        Ok(())
+    }
+
+    /// The state that a pass kept in `copy`.
+    pub(super) fn kept(&self, copy: usize) -> Result<DeviceView<'_>, EngineError> {
+        self.seats.kept(copy)
     }
 
     /// Let the seat stand on the walked copy, behind its last pass.
@@ -505,7 +539,7 @@ impl NanoSession {
         pass: impl FnOnce(&mut Self) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         self.guarded(|session| {
-            session.open(runs)?;
+            session.open(runs, &[])?;
             pass(session)
         })?;
         for run in runs {
@@ -516,8 +550,8 @@ impl NanoSession {
 
     /// Tell the card which seats the next pass has and where they stand, and lower the words that the last one may have
     /// raised. The default stream lowers them: it waits for the stream that copies them to the host, and that of the uploads
-    /// does not.
-    fn open(&mut self, runs: &[SeatRows<'_>]) -> Result<(), EngineError> {
+    /// does not. The pass keeps the states of `inside` before the last rows of their runs.
+    fn open(&mut self, runs: &[SeatRows<'_>], inside: &[StateKept]) -> Result<(), EngineError> {
         self.scored = 0;
         self.uploads.begin()?;
         self.sparse.faults(self.rows.max(1))?.fill(0)?;
@@ -535,7 +569,8 @@ impl NanoSession {
             .iter()
             .map(|run| Ok((self.seats.record(run.seat)?, run.rows)));
         let records = records.collect::<Result<Vec<_>, EngineError>>()?;
-        self.ops.seat_runs(&records, &mut self.uploads)
+        let cuts: Vec<_> = inside.iter().map(|kept| (kept.run, kept.rows)).collect();
+        self.ops.seat_runs(&records, &cuts, &mut self.uploads)
     }
 
     fn decode(
@@ -592,7 +627,7 @@ impl NanoSession {
         for cut in cuts.flat_map(super::context::split_selection) {
             let tokens = &rows.tokens[cut.start - start..cut.end - start];
             let scored: &[usize] = if scores && cut.end == end { &[0] } else { &[] };
-            self.walk_pass(&[SeatRows { tokens, ..rows }], scored, None)?;
+            self.walk_pass(&[SeatRows { tokens, ..rows }], (scored, &[]), None)?;
         }
         Ok(())
     }
@@ -606,8 +641,14 @@ impl NanoSession {
         }
     }
 
-    /// Queue one operator of the open prompt pass: a layer's mixer, or the feed-forward behind it.
-    fn prompt_operator(&mut self, own: ResidualSource, rows: usize) -> Result<(), EngineError> {
+    /// Queue one operator of the open prompt pass: a layer's mixer, or the feed-forward behind it. The mixer leaves its part
+    /// of the states that are kept inside the pass, each of a seat and in a copy.
+    fn prompt_operator(
+        &mut self,
+        own: ResidualSource,
+        rows: usize,
+        inside: &[(usize, usize)],
+    ) -> Result<(), EngineError> {
         let (id, feeds) = own;
         if feeds {
             let feed = |ops: &mut NanoOperators| ops.queue_feed_forward_rows(id, rows);
@@ -623,7 +664,9 @@ impl NanoSession {
                 self.sparse.attend(ops, id, &self.seats.planes(id)?, pass)?;
                 ops.output(id, pass)
             } else {
-                ops.queue_recurrent_rows(id, pass)
+                let seats = &self.seats;
+                let keep = |&(seat, copy): &(usize, usize)| seats.keep(seat, copy, Some(id));
+                ops.queue_recurrent_rows(id, pass, || inside.iter().try_for_each(keep))
             }
         })
     }

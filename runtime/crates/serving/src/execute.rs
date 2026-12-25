@@ -9485,12 +9485,20 @@ impl AdapterModelStepExecutor {
             .execution()
             .get_snapshot_store(&seat)
             .map_err(refused("reading the snapshot store"))?;
+        let cut_exact = answer.flags & SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT != 0;
+        let in_pass = answer.flags & SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS != 0;
         let store = crate::prefix_cache::SnapshotStore {
             page_bytes: answer.page_bytes,
             pages: usize::try_from(answer.pages).unwrap_or(usize::MAX),
             grid: usize::try_from(answer.grid_positions).unwrap_or(usize::MAX),
-            in_pass: answer.flags & SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS != 0,
-            cut_exact: answer.flags & SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT != 0,
+            in_pass,
+            cut_exact,
+            row_by_row: cut_exact
+                && in_pass
+                && self
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.folds_row_by_row()),
         };
         self.snapshot_store = (store.pages > 0).then_some(store);
         self.sharing_offered = self.snapshot_store.is_some();
@@ -15384,6 +15392,9 @@ pub(crate) struct PromptPublisher {
     pub(crate) grid: usize,
     /// The prompt's last grid point, the furthest it publishes.
     pub(crate) end: usize,
+    /// Whether the store keeps the snapshot at `end` itself while the prompt is read on
+    /// ([`crate::prefix_cache::SnapshotStore::row_by_row`]), so the seat need not stand there.
+    pub(crate) kept: bool,
     /// **The pin on its seat while it publishes** (ABI 53): lifted when it goes, whatever ended it.
     pub(crate) pin: Option<SeatPin>,
     /// **Whether its request opened over earlier context** (a warm seat's positions, an attach, an import, a seat
@@ -15407,6 +15418,15 @@ impl Drop for PublishedHandles {
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
             shared.ended(&self.handles);
         }
+    }
+}
+
+impl PromptPublisher {
+    /// The next point past `point` it could publish at ([`crate::prefix_cache::SnapshotWant::next`]).
+    fn next_after(&self, point: usize) -> usize {
+        { self.boundaries.iter().map(|(at, _)| *at) }
+            .find(|at| *at > point)
+            .unwrap_or(point + self.grid)
     }
 }
 
@@ -19409,9 +19429,10 @@ impl ExecutorBackend {
             };
             // a point a prompt chunk run wrote past (one its plan did not weigh as wanted) is not published: its seat no
             // longer stands there (ADR-0013 amendment of 2026-12-08)
-            let passed = self.executor.try_borrow().map_or(true, |executor| {
-                executor.written_past(self.slot, through as u64)
-            });
+            let passed = !(publisher.kept && through == publisher.end)
+                && self.executor.try_borrow().map_or(true, |executor| {
+                    executor.written_past(self.slot, through as u64)
+                });
             due.into_iter()
                 .filter_map(|(point, branch)| {
                     if passed {
@@ -19425,6 +19446,7 @@ impl ExecutorBackend {
                         prompt: publisher.prompt,
                         point,
                         chunk: publisher.grid,
+                        next: publisher.next_after(point),
                         end: publisher.end,
                         leader: publisher.leader,
                     };
@@ -21063,7 +21085,8 @@ impl FlowBackend for ExecutorBackend {
     /// **Whether a handle of this request stands at `through`** (ADR-0013 amendment of 2026-12-08): a tree of snapshots
     /// (a recurrent model's, or a ring's that attaches at its own end, ABI 73) publishes a boundary the moment the chunk
     /// ending exactly there lands, so a prompt chunk run ends at every boundary still owed. A tree of blocks alone
-    /// publishes once the prompt is written, past every chunk of a run.
+    /// publishes once the prompt is written, past every chunk of a run, and the point a store keeps inside a pass
+    /// ([`PromptPublisher::kept`]) ends no run where it falls on a chunk's end.
     fn publishes_at(&self, through: u64) -> bool {
         let Some(publisher) = self.publisher.as_ref() else {
             return false;
@@ -21071,7 +21094,10 @@ impl FlowBackend for ExecutorBackend {
         let Ok(point) = usize::try_from(through) else {
             return false;
         };
-        if !publisher.snapshots || !publisher.boundaries.iter().any(|(at, _)| *at == point) {
+        if !publisher.snapshots
+            || !publisher.boundaries.iter().any(|(at, _)| *at == point)
+            || publisher.kept && point == publisher.end
+        {
             return false;
         }
         // weighed as its landing will weigh it (no prompt is opened inside a run: a run is planned only where nothing
@@ -21084,6 +21110,7 @@ impl FlowBackend for ExecutorBackend {
                 prompt: publisher.prompt,
                 point,
                 chunk: publisher.grid,
+                next: publisher.next_after(point),
                 end: publisher.end,
                 leader: publisher.leader,
             })
@@ -27567,6 +27594,7 @@ impl ExecutorFlowRuntime {
                 prompt: prompt_tokens.len(),
                 point,
                 chunk: grid,
+                next: point + grid,
                 end: point,
                 leader: u64::MAX,
             })
@@ -27577,7 +27605,7 @@ impl ExecutorFlowRuntime {
     /// pass** ([`crate::prefix_cache::SnapshotStore::cut_exact`]): a snapshot there is taken only where the seat
     /// stands, so a point of it inside a chunk is published only where the host ends a chunk on it, which it does
     /// once a prompt, at the prompt's last such point ([`PREFIX_END_CUT_WORTH`]). `None` without the promise
-    /// (every backend today: a finer grid alone was stated long before it meant this), for a store that snapshots
+    /// (a finer grid alone was stated long before it meant this), for a store that snapshots
     /// in a pass, for a tree of blocks and where the grid is the chunk's.
     fn standing_snapshot_grid(&self, chunk: usize) -> Option<usize> {
         let snapshots = self
@@ -27793,7 +27821,9 @@ impl ExecutorFlowRuntime {
         // a turn's prompt that continues everything the seat holds steps from its end, off the chunk grid as a decode
         // left it, with no cut; any other prompt reuses none of it (a turn's answer seldom ends on the grid, so the
         // grid's rounding below reused nothing on nearly every turn)
-        if self.seats_stand_only_at_their_end() {
+        // **So is a seat that cannot rewind, where a prompt may start anywhere** ([`crate::prefix_cache::SnapshotStore::row_by_row`]):
+        // rounded to the chunk it went on only where its last answer happened to end on one
+        if self.seats_stand_only_at_their_end() || self.seats_go_on_where_they_stand() {
             return if !held.is_empty()
                 && held.len() < tokens.len()
                 && tokens.starts_with(held)
@@ -27851,7 +27881,10 @@ impl ExecutorFlowRuntime {
         let rule = executor.tail_balance()?;
         let rewinds_anywhere = executor.seats_rewind() && !executor.seats_stand_only_at_their_end();
         let in_pass_on_the_grid = executor.snapshot_store().is_some_and(|store| {
-            store.in_pass && store.grid > 0 && rule.grid.is_multiple_of(store.grid)
+            store.in_pass
+                && !store.row_by_row
+                && store.grid > 0
+                && rule.grid.is_multiple_of(store.grid)
         });
         // with no live cache nothing attaches or publishes, so the cut has no publication to keep
         let cached = self.cache_live();
@@ -27872,6 +27905,17 @@ impl ExecutorFlowRuntime {
     fn seats_stand_only_at_their_end(&self) -> bool {
         self.executor.try_borrow().is_ok_and(|executor| {
             executor.seats_rewind() && executor.seats_stand_only_at_their_end()
+        })
+    }
+
+    /// **Whether a seat that cannot rewind takes a prompt from wherever it stands**, by its backend's word
+    /// ([`crate::prefix_cache::SnapshotStore::row_by_row`]). `false` when the executor cannot be asked.
+    fn seats_go_on_where_they_stand(&self) -> bool {
+        self.executor.try_borrow().is_ok_and(|executor| {
+            !executor.seats_rewind()
+                && executor
+                    .snapshot_store()
+                    .is_some_and(|store| store.row_by_row)
         })
     }
 
@@ -28692,6 +28736,7 @@ impl ExecutorFlowRuntime {
                 prompt: stands,
                 point: stands,
                 chunk: grid,
+                next: stands + grid,
                 end: stands,
                 // No in-flight leader is numbered zero: the seat's request is over.
                 leader: 0,
@@ -29420,10 +29465,26 @@ impl ExecutorFlowRuntime {
             .and_then(|rule| {
                 tenta_schedule::planner::balanced_tail_cut(prompt_tokens.len(), chunk, rule)
             });
-        let publishing = match (standing, end_cut) {
+        // **A store that keeps one snapshot inside a pass needs no cut** ([`crate::prefix_cache::SnapshotStore::row_by_row`]):
+        // it is asked for that one, before the answer's opening, and for the chunk points the seat stands on
+        let keeps_one = self.executor.try_borrow().is_ok_and(|executor| {
+            { executor.snapshot_store() }.is_some_and(|store| store.row_by_row)
+        });
+        let kept = keeps_one
+            .then(|| tenta_schedule::nemochonk::kept_snapshot(prompt_tokens.len() as u64))
+            .flatten()
+            .and_then(|point| usize::try_from(point).ok())
+            .filter(|point| {
+                *point > reusable
+                    && *point <= frontier.of_prompt(shared_tokens)
+                    && point.is_multiple_of(grid)
+            });
+        let publishing = match (standing, end_cut.or(kept)) {
             (_, Some(point)) => point,
-            (Some(_), None) => on_chunk,
-            (None, None) => crate::prefix_cache::publish_positions(frontier, shared_tokens, grid),
+            (None, None) if !keeps_one => {
+                crate::prefix_cache::publish_positions(frontier, shared_tokens, grid)
+            }
+            _ => on_chunk,
         };
         // **Every prompt opened on a tree of snapshots is counted among the prompts seen**
         // (TF-P02-133), a full hit included, and its arrival note consumed: the keys are hashed once
@@ -29474,11 +29535,12 @@ impl ExecutorFlowRuntime {
                     let keys = seen_keys
                         .unwrap_or_else(|| crate::prefix_cache::block_keys(&key.1, prompt_tokens));
                     let first = reusable - reusable % grid + grid;
-                    // a standing store is snapshotted only where a chunk ends: the chunk points and the end cut
+                    // a standing store is snapshotted only where a chunk ends: the chunk points and the end cut (or
+                    // the one point kept inside a pass)
                     let points: Vec<(usize, bool)> = (first..=publishing)
                         .step_by(grid)
                         .filter(|point| {
-                            standing.is_none()
+                            (standing.is_none() && !keeps_one)
                                 || point.is_multiple_of(chunk)
                                 || *point == publishing
                         })
@@ -29523,6 +29585,7 @@ impl ExecutorFlowRuntime {
                     prompt: prompt_tokens.len(),
                     grid,
                     end: publishing,
+                    kept: kept.is_some(),
                     pin: SeatPin::take(&self.executor, leader_slot),
                 })
             }

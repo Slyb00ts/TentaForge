@@ -6,7 +6,10 @@
 
 //! The seats of [`NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
 //! several (ADR-0049 amendment of 2026-12-23 on Nano's span). The key/value cache is FP8 E4M3 alone and the plan has to
-//! require it. A seat is not rewound, copied, parked or verified, and every such word is refused by name.
+//! require it. A seat is not rewound or parked, and every such word is refused by name.
+//!
+//! **Snapshots.** A seat's recurrent state is a page that is copied out behind its prompt and into another seat, which goes
+//! on from there on the same cache blocks. The copies run on the cards' own threads ([`crate::nano_arena::PageCopy`]).
 //!
 //! **Pictures.** A row of a picture is read where its tower left it, in the memory of the first layer's card ([`PlacedRow`]),
 //! and stands at the next position like a row of text. So a prompt with pictures runs in the blocks of any prompt, and no
@@ -20,7 +23,8 @@
 //! The upload authenticates every chunk against the manifest itself, so a chunk is hashed once.
 
 use crate::driver::{
-    CLASS_GRANULE, Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, Stream, StreamKind,
+    CLASS_GRANULE, Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, PinnedPageMaker, Stream,
+    StreamKind,
 };
 use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
 use crate::engine::pages::PageTake;
@@ -39,7 +43,9 @@ use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
 use crate::plugin::placement;
-use crate::plugin::serving::{ServedPoolDevice, StepEngine, WidePass, engine_failed};
+use crate::plugin::serving::{
+    ServedPoolDevice, SnapshotCopy, SnapshotGrid, StepEngine, WidePass, engine_failed,
+};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
@@ -55,6 +61,7 @@ use tenta_device::plugin::repr::{
 };
 use tenta_execution_artifact::{DFlashEncoding, DFlashShape, ExecutionManifest, NanoMtpHead};
 use tenta_pool_runtime::{InFlight, SeatRecords, WorkingParts};
+use tenta_schedule::nemochonk::{SNAPSHOT_GRID as KEPT_GRID, kept_snapshot};
 
 mod drafting;
 
@@ -62,6 +69,15 @@ use drafting::{NanoDrafting, drafts_on};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
+
+/// Where a seat may be published, with its state there: at the end of every other block, which is behind the last whole
+/// question of a chat with few rows left to run. No row's bits depend on the block it runs in, so a prompt may be cut there,
+/// and a run may start at any position (`nano_span`'s test `a_prompt_leaves_the_same_bits_wherever_it_is_cut`).
+const SNAPSHOT_GRID: SnapshotGrid = SnapshotGrid {
+    positions: 2 * BLOCK as u64,
+    cuts_exact: true,
+};
+const _: () = assert!(SNAPSHOT_GRID.positions == KEPT_GRID);
 
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
@@ -84,6 +100,13 @@ pub const fn nano_prompt_call(stages: usize) -> (usize, usize) {
     } else {
         (4, NANO_BLOCK_ROWS)
     }
+}
+
+/// The copies of a seat's record on the cards of so many `stages`: a chunk of a call that may stop walks one, and the state
+/// that a prompt keeps on its way stands in another. Over several cards a call has seldom as many chunks beside decode rows.
+const fn record_copies(stages: usize) -> usize {
+    let (chunks, _) = nano_prompt_call(stages);
+    if stages > 1 { chunks } else { 2 * chunks }
 }
 
 /// Whether a placement word names the model.
@@ -345,7 +368,7 @@ fn asked_places(
         seats,
         window,
         blocks: seats * window,
-        copies: nano_prompt_call(stages).0,
+        copies: record_copies(stages),
         grows,
     })
 }
@@ -778,7 +801,7 @@ impl CudaNanoLoad {
             seats: limits.seats,
             window: limits.max_blocks.min(limits.pool_blocks),
             blocks: limits.pool_blocks,
-            copies: nano_prompt_call(cards.len()).0,
+            copies: record_copies(cards.len()),
             grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
         };
         let seat = seat_plan(places, answers, ends.as_deref());
@@ -791,10 +814,12 @@ impl CudaNanoLoad {
             room.hold(held)?;
         }
         let address = manifest.content_address().map_err(refused)?;
+        audit_stages("before-the-target", &cards);
         let upload = session.with_metadata(|context, metadata| {
             NanoTargetUpload::open(context, &address, metadata, &cards, &free, host, seat)
                 .map_err(|error| NvidiaRefusal::ModelManifest(error.0))
         })?;
+        audit_stages("target-allocated", &cards);
         Ok((Box::new(upload), held))
     }
 
@@ -816,11 +841,33 @@ impl CudaNanoLoad {
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         span.suppress(suppressed)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
+        let stages = held.len();
         let mut engine = CudaNanoEngine::over(span, held, *limits)?;
+        let cards = |engine: &CudaNanoEngine| -> Vec<_> {
+            (0..stages)
+                .filter_map(|stage| engine.span.card(stage).cloned())
+                .collect()
+        };
+        audit_stages("programs-loaded", &cards(&engine));
         engine
             .first_passes()
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
+        audit_stages("first-passes", &cards(&engine));
         Ok(engine)
+    }
+}
+
+/// One line a stage under `--diagnostics nvidia-memory-audit`: what its card has free `when`, for the parts of a load that
+/// no allocation names (the programs, and what the driver takes behind the first passes).
+fn audit_stages<'a>(when: &str, cards: impl IntoIterator<Item = &'a Arc<Card>>) {
+    if !crate::diagnostics::memory_audit_on() {
+        return;
+    }
+    for (stage, card) in cards.into_iter().enumerate() {
+        eprintln!(
+            "tenta-backend-nvidia memory_audit nano stage={stage} free={} when={when}",
+            card.free_memory().unwrap_or(0)
+        );
     }
 }
 
@@ -1256,6 +1303,15 @@ fn with_chunks<T>(
     body(&chunks.collect::<Vec<_>>())
 }
 
+/// Whether a seat has its record.
+fn took_record(taken: PageTake) -> Result<(), EngineError> {
+    match taken {
+        PageTake::Taken(_) => Ok(()),
+        PageTake::NoPage => Err(NO_STATE_PAGE.into()),
+        PageTake::NoRoom => Err(NO_STATE_PAGE_ROOM.into()),
+    }
+}
+
 impl StepEngine for CudaNanoEngine {
     fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
         self.place(slot, row)
@@ -1279,11 +1335,7 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn acquire_state(&self, slot: usize) -> Result<(), EngineError> {
-        match self.span.take(slot)? {
-            PageTake::Taken(_) => Ok(()),
-            PageTake::NoPage => Err(NO_STATE_PAGE.into()),
-            PageTake::NoRoom => Err(NO_STATE_PAGE_ROOM.into()),
-        }
+        took_record(self.span.take(slot)?)
     }
 
     fn step(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
@@ -1520,21 +1572,90 @@ impl StepEngine for CudaNanoEngine {
         self.state_page_bytes()
     }
 
-    fn snapshot_slot(&self, _slot: usize) -> Result<Vec<u8>, EngineError> {
-        Err(no_road("snapshot"))
+    /// The seat's state behind its last row. What the prediction head knows of the seat is no part of it.
+    fn snapshot_slot(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
+        self.span.page(slot)
     }
 
     fn snapshot_slot_window(
         &self,
-        _slot: usize,
-        _offset: usize,
-        _window: &mut [u8],
+        slot: usize,
+        offset: usize,
+        window: &mut [u8],
     ) -> Result<(), EngineError> {
-        Err(no_road("snapshot"))
+        let page = self.span.page(slot)?;
+        let part = offset
+            .checked_add(window.len())
+            .and_then(|end| page.get(offset..end));
+        window.copy_from_slice(part.ok_or("a window past the snapshot page")?);
+        Ok(())
     }
 
-    fn restore_slot(&self, _slot: usize, _page: &[u8]) -> Result<(), EngineError> {
-        Err(no_road("snapshot"))
+    fn snapshot_grid(&self) -> SnapshotGrid {
+        SNAPSHOT_GRID
+    }
+
+    fn snapshot_page_maker(&self) -> Result<Option<PinnedPageMaker>, EngineError> {
+        let bytes = self.span.page_bytes();
+        Ok(self.span.card(0).map(|card| card.pinned_page_maker(bytes)))
+    }
+
+    fn snapshot_slot_async(
+        &self,
+        slot: usize,
+        into: &Arc<PinnedBuffer>,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        let copy = self.span.read_page(slot, into)?;
+        Ok(Some(SnapshotCopy::Nano(copy)))
+    }
+
+    /// The one place of each prompt that [`Self::prompt_ends_at`] names.
+    fn interior_snapshots(&self) -> bool {
+        true
+    }
+
+    /// A seat's next question goes on from here, however many calls the prompt's last rows took.
+    fn prompt_ends_at(&mut self, slot: usize, end: u64) {
+        let at = kept_snapshot(end).and_then(|at| usize::try_from(at).ok());
+        self.span.keeps_at(slot, at);
+    }
+
+    fn interior_rows(&self, slot: usize, position: u64) -> Option<u32> {
+        let at = u32::try_from(position).ok()?;
+        self.span.has_kept(slot, at as usize).then_some(at)
+    }
+
+    fn snapshot_interior(&self, slot: usize, rows: u32) -> Result<Vec<u8>, EngineError> {
+        self.span.kept_page(slot, rows as usize)
+    }
+
+    fn snapshot_interior_async(
+        &self,
+        slot: usize,
+        rows: u32,
+        into: &Arc<PinnedBuffer>,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        let copy = self.span.read_kept_page((slot, rows as usize), into)?;
+        Ok(Some(SnapshotCopy::Nano(copy)))
+    }
+
+    /// The head starts with nothing of the seat.
+    fn stands_on_page(&mut self, slot: usize, positions: usize) -> Result<(), EngineError> {
+        self.dflash_release(slot);
+        took_record(self.span.start_at(slot, positions)?)
+    }
+
+    fn restore_slot(&self, slot: usize, page: &[u8]) -> Result<(), EngineError> {
+        self.span.put_page(slot, page)
+    }
+
+    fn restore_slot_async(
+        &self,
+        slot: usize,
+        from: &Arc<PinnedBuffer>,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        let copy = self.span.write_page(slot, from)?;
+        Ok(Some(SnapshotCopy::Nano(copy)))
     }
 
     fn card_steps(&self) -> Option<&crate::driver::CardSteps> {

@@ -1047,10 +1047,13 @@ struct Arguments {
     /// Whether this run publishes and attaches shared prompt prefixes (ADR-0052). `true` unless an
     /// operator wrote `--prefix-cache off`; `--prefix-reuse off` switches it off too.
     prefix_cache: bool,
-    /// **Set once the served models were read and no seat of any has an image** ([`note_models_without_a_seat_image`]): the
-    /// run then plans and serves as under `--prefix-cache off` ([`Arguments::keeps_prefixes`]), and an unwritten swap store
-    /// is none ([`default_swap_host_bytes`]).
+    /// **Set once the served models were read and no seat of any has an image** ([`note_models_without_a_seat_image`]): no
+    /// tier is opened below the prefix cache ([`cache_tiers_of`]), and an unwritten swap store is none
+    /// ([`default_swap_host_bytes`]).
     models_keep_no_image: std::sync::OnceLock<()>,
+    /// **Set beside it where the backend also takes no snapshot of such a seat** ([`backend::gives_gdp_snapshots`]): the run
+    /// then plans and serves as under `--prefix-cache off` ([`Arguments::keeps_prefixes`]).
+    models_keep_no_snapshot: std::sync::OnceLock<()>,
     /// Whether this run splices a stored span past the first mismatch. `ADR-0010`: off by default,
     /// because it changes the answer and no default may decide that.
     blend: bool,
@@ -1565,7 +1568,7 @@ impl Arguments {
     /// **Whether this run keeps prompt prefixes**: the operator switched neither `--prefix-cache` nor `--prefix-reuse`
     /// off, and a served model keeps one ([`note_models_without_a_seat_image`]).
     fn keeps_prefixes(&self) -> bool {
-        self.prefix_cache && self.prefix_reuse && self.models_keep_no_image.get().is_none()
+        self.prefix_cache && self.prefix_reuse && self.models_keep_no_snapshot.get().is_none()
     }
 
     /// **The one model a command that serves one is about.**
@@ -2524,32 +2527,50 @@ fn default_snapshot_host_bytes(arguments: &Arguments) -> u64 {
 }
 
 /// **Tells the run that no seat of a model it serves has an image**, before anything is planned beside the models: the seats
-/// of a GDP model (NemoChonk Nano) have no snapshot and no image on any backend, so a prefix cache and a swap store would
-/// hold nothing, and the host memory its tiers, its move pool (plan role 20) and the parked seats take would be taken for
-/// nothing (8 GiB page-locked on the GB10 for the parked seats alone). AMD's pair refuses a plan that names the pool. A run
-/// with one other model keeps both for that model.
+/// of a GDP model (NemoChonk Nano) have no image on any backend, so a swap store and the tiers below a prefix cache would
+/// hold nothing, and the host memory the tiers, their move pool (plan role 20) and the parked seats take would be taken for
+/// nothing (8 GiB page-locked on the GB10 for the parked seats alone). AMD's pair refuses a plan that names the pool. **The
+/// prefix cache itself stays where the backend takes a snapshot of such a seat** ([`backend::gives_gdp_snapshots`]), and is
+/// off elsewhere. A run with one other model keeps all of it for that model.
 fn note_models_without_a_seat_image(
     arguments: &Arguments,
     shapes: &[tenta_serving::plugin::ModelShapeRepr],
 ) {
-    if !shapes.is_empty()
-        && shapes.iter().all(|shape| shape.gdp != [0; 4])
-        && arguments.models_keep_no_image.set(()).is_ok()
-    {
+    if shapes.is_empty() || shapes.iter().any(|shape| shape.gdp == [0; 4]) {
+        return;
+    }
+    let snapshots = backend::gives_gdp_snapshots(arguments.backend);
+    if !snapshots {
+        let _said = arguments.models_keep_no_snapshot.set(());
+    }
+    if arguments.models_keep_no_image.set(()).is_ok() {
         println!(
-            "tenta {} prefix_cache=off swap_ram={} reason=the-model-keeps-no-seat-image",
+            "tenta {} prefix_cache={} swap_ram={} reason=the-model-keeps-no-seat-image",
             arguments.command.as_str(),
+            if arguments.keeps_prefixes() {
+                "without-tiers"
+            } else {
+                "off"
+            },
             arguments.swap_ram.as_deref().unwrap_or("0")
         );
     }
 }
 
 // The Metal and CUDA Nano engines charge their exact GDP buffers and sparse extents to P.
-// The state has no snapshot or lower-tier representation.
+// The state has no lower-tier representation.
 fn nano_budget(backend: backend::Backend, shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
     (backend.is_apple_gpu() || backend.is_nvidia())
         && shape.gdp != [0; 4]
         && *shape == tenta_serving::plugin::ModelShapeRepr::nemochonk_nano()
+}
+
+/// Whether a model of `shape` keeps no store beside its seats: a GDP model where its backend takes no snapshot of a seat.
+fn keeps_no_store(
+    backend: backend::Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    nano_budget(backend, shape) && !backend::gives_gdp_snapshots(backend)
 }
 
 fn require_periodic_budget(shape: &tenta_serving::plugin::ModelShapeRepr) -> io::Result<()> {
@@ -2783,10 +2804,10 @@ fn cache_tiers_of(arguments: &Arguments) -> io::Result<tenta_serving::prefix_tie
     if !arguments.command.answers_requests() {
         return Ok(tenta_serving::prefix_tiers::TierBudgets::default());
     }
-    if !arguments.keeps_prefixes() {
-        // No prefix is published, so no tier is opened. The seat-level idle road needs no prefix cache: a seat that stands
-        // only at its end is parked at its end through the device's own store, so the device timer the operator wrote (or
-        // the default) runs; a seat the device's store cannot keep stays warm.
+    if !arguments.keeps_prefixes() || arguments.models_keep_no_image.get().is_some() {
+        // No prefix is published, or none a tier could take, so no tier is opened. The seat-level idle road needs no prefix
+        // cache: a seat that stands only at its end is parked at its end through the device's own store, so the device timer
+        // the operator wrote (or the default) runs; a seat the device's store cannot keep stays warm.
         let mut idle = idle_demotion_of(arguments)?;
         // the disk timer moves only the prefix cache's images, and there are none: a written duration would do nothing
         if arguments
@@ -2796,7 +2817,7 @@ fn cache_tiers_of(arguments: &Arguments) -> io::Result<tenta_serving::prefix_tie
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--demote-to-disk-after was given with the prefix cache off (--prefix-cache off, --prefix-reuse off or a model that keeps no prefix): it moves the prefix cache's images from host \
+                "--demote-to-disk-after was given with no tier below the prefix cache (--prefix-cache off, --prefix-reuse off or a model whose seats have no image): it moves the prefix cache's images from host \
                  memory to the disk, and none is kept, so it would never act (--demote-to-ram-after still parks an idle seat that stands only at its end)",
             ));
         }
@@ -5406,6 +5427,7 @@ where
     let arguments = Arguments {
         agreement_ram: std::sync::OnceLock::new(),
         models_keep_no_image: std::sync::OnceLock::new(),
+        models_keep_no_snapshot: std::sync::OnceLock::new(),
         models: std::mem::take(&mut parser.models),
         command,
         prompt,
@@ -6463,6 +6485,13 @@ fn resident_composition(
     };
     // the grid a shared prefix of this model ends on, as its backend declared it in this model's own plan
     let radix_grid = precision::reuse_grid_of(session.precision_plan()?.as_deref());
+    // (beside another model a run keeps its tiers, and a GDP model's prefixes have no image one could take)
+    let tiers = cache_tiers_announced(arguments)?;
+    let tiers = if session.model_shape().is_ok_and(|shape| shape.gdp != [0; 4]) {
+        tenta_serving::prefix_tiers::TierBudgets::default().idling(tiers.idle)
+    } else {
+        per_model_disk(tiers.for_model(name), name)?
+    };
     // the operator's word for an encoder whose file declares no pooling: this model's, or the one model's of a command
     // that serves one
     let encoder_role = arguments
@@ -6491,14 +6520,13 @@ fn resident_composition(
     Ok(resident
         .with_max_output_tokens(composition_output_ceiling(arguments))
         .sharing_prefixes(prefix_sharing_of(arguments)?)
-        .over_cache_tiers(per_model_disk(
-            cache_tiers_announced(arguments)?.for_model(name),
-            name,
-        )?)
+        .over_cache_tiers(tiers)
         .on_live_grid(arguments.prefix_grid)
         .on_radix_grid(radix_grid)
         .reusing_prefixes(arguments.prefix_reuse)
-        .caching_prefixes(arguments.prefix_cache && arguments.models_keep_no_image.get().is_none())
+        .caching_prefixes(
+            arguments.prefix_cache && arguments.models_keep_no_snapshot.get().is_none(),
+        )
         .swapping_seats(swap_host_bytes(arguments)? > 0)
         // a counted exception's seats are counted at their smallest promise and swap nothing out: a request on seats laid
         // out by lanes takes its whole reach at its open there (`counted_slots`)
@@ -6892,8 +6920,9 @@ fn name_the_move_pool(
 }
 
 /// **Names the host memory one workspace's start registers with its card** (the move pool, role 20, [`name_the_move_pool`];
-/// what the process's other workspaces and the parked-seat store register beside it, role 22, [`host_registrations_of`])
-/// for a workspace on the loading card that registers `host_held` bytes itself, and answers whether anything was named: a
+/// what the process's other workspaces, and this one once it is loaded, register beside it, role 22,
+/// [`host_registrations_of`]) for a model of `shape` on the loading card whose working set registers `host_held` bytes, and
+/// answers whether anything was named: a
 /// backend prices the card's page tables of that memory in its working set from these entries (NVIDIA's), so a plan names
 /// them before it reads the working set it cuts `P` beside.
 ///
@@ -6903,18 +6932,40 @@ fn name_the_move_pool(
 fn name_the_registered_host_memory(
     arguments: &Arguments,
     host: &impl plugin_session::PlanReadings,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
     host_held: u64,
 ) -> io::Result<bool> {
     let moves = name_the_move_pool(arguments, host)?.is_some_and(|bytes| bytes > 0);
-    let parked = host_registrations_of(
+    let beside = host_registrations_of(
         host,
         &[(host.loading_card(), host_held)],
-        swap_host_bytes(arguments)?,
+        &[registered_after_the_load(arguments, shape)?],
     )?
     .and_then(|beside| beside.first().copied())
     .inspect(|beside| precision::set_host_registrations(*beside))
     .is_some();
-    Ok(moves || parked)
+    Ok(moves || beside)
+}
+
+/// **The host bytes a served model of `shape` registers once it is loaded**, which no working set holds: its parked-seat
+/// store (ADR-0055's swap store, the budget group 16 sets) and, for a model whose seats cannot rewind, its snapshot store
+/// (ADR-0053, the budget group 29 sets). NVIDIA reserves both page-locked then, and every card maps them: UD-IQ2_XXS of
+/// NemoChonk Nano on two RTX 3090s, whose pool is cut to the ceiling, was refused after its load for the 8 MiB of page tables
+/// of its 4 GiB of snapshots (2026-12-25).
+///
+/// # Errors
+///
+/// A size flag that does not parse.
+fn registered_after_the_load(
+    arguments: &Arguments,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> io::Result<u64> {
+    let snapshots = if shape.recurrence_present != 0 {
+        snapshot_store_host_bytes(arguments)?
+    } else {
+        0
+    };
+    Ok(swap_host_bytes(arguments)?.saturating_add(snapshots))
 }
 
 /// **What each workspace's card pays for beside its own registrations** (role 22, `host-registrations`, ADR-0050
@@ -6949,11 +7000,11 @@ fn host_registrations_beside(workspaces: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// where the backend lists `host-registrations` (role 22): each workspace's `(card, host_held_bytes)` as its working set
 /// answered it once the stores below its card are named (role 19's store, and role 21's stage window and spill sets where a
 /// disk tier is planned), and the move pool every workspace is told (role 20), which each reserves after its load; and the
-/// `parked` bytes of each workspace's parked-seat store (ADR-0055's swap store, the budget group 16 sets after the load, which
-/// NVIDIA reserves page-locked then), every workspace's own among them, beside each: no working set holds them and every card
-/// maps every one, so the first workspace on a card prices them all and a later one, past what was before it there, none.
+/// bytes each workspace registers `after` its load ([`registered_after_the_load`]), every workspace's own among them, beside
+/// each: no working set holds them and every card maps every one, so the first workspace on a card prices them all and a
+/// later one, past what was before it there, none.
 /// The one computation of role 22 on every road. `None` where the role is not listed, or one workspace is all the process
-/// holds and it parks nothing: nothing is named and the readings stand.
+/// holds and it registers nothing more: nothing is named and the readings stand.
 ///
 /// # Errors
 ///
@@ -6961,15 +7012,15 @@ fn host_registrations_beside(workspaces: &[(u64, u64)]) -> Vec<(u64, u64)> {
 fn host_registrations_of(
     host: &impl plugin_session::PlanReadings,
     workspaces: &[(u64, u64)],
-    parked: u64,
+    after: &[u64],
 ) -> io::Result<Option<Vec<(u64, u64)>>> {
-    if (workspaces.len() < 2 && parked == 0)
+    let stores = { after.iter() }.fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+    if (workspaces.len() < 2 && stores == 0)
         || !host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)?
     {
         return Ok(None);
     }
     let move_pool = precision::planned_move_pool().unwrap_or(0);
-    let stores = parked.saturating_mul(workspaces.len() as u64);
     Ok(Some(
         host_registrations_beside(
             &workspaces
@@ -6996,6 +7047,7 @@ fn several_models_priced_reports(
     arguments: &Arguments,
     host: &impl plugin_session::PlanReadings,
     names: &[&str],
+    shapes: &[tenta_serving::plugin::ModelShapeRepr],
     stores: &[u64],
     read: impl Fn() -> io::Result<plugin_session::PlacementReports>,
 ) -> io::Result<Option<plugin_session::PlacementReports>> {
@@ -7007,14 +7059,16 @@ fn several_models_priced_reports(
     }
     precision::restore_selection(selection);
     let moves = name_the_move_pool(arguments, host)?.is_some_and(|bytes| bytes > 0);
-    // (named only to a backend that lists role 22, the one that reserves the store at its start)
-    let parked =
+    // (named only to a backend that lists role 22, the one that reserves these stores at its start)
+    let after =
         if host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)? {
-            swap_host_bytes(arguments)?
+            { shapes.iter() }
+                .map(|shape| registered_after_the_load(arguments, shape))
+                .collect::<io::Result<Vec<u64>>>()?
         } else {
-            0
+            Vec::new()
         };
-    if !moves && parked == 0 && stores.iter().all(|store| *store == 0) {
+    if !moves && after.iter().all(|bytes| *bytes == 0) && stores.iter().all(|store| *store == 0) {
         return Ok(None);
     }
     let named = read()?;
@@ -7031,7 +7085,7 @@ fn several_models_priced_reports(
             )
         })
         .collect();
-    let Some(beside) = host_registrations_of(host, &workspaces, parked)? else {
+    let Some(beside) = host_registrations_of(host, &workspaces, &after)? else {
         return Ok(Some(named));
     };
     for (name, beside) in names.iter().zip(beside) {
@@ -9683,7 +9737,7 @@ fn serve_over_http(
                 println!(
                     "tenta prefix_cache model={} lookups={} hits={} reused_tokens={} published={} \
                      subsumed={} evicted={} live={} branch_published={} snapshot_evicted={} \
-                     publish_skipped={} leader_waits={} pool_blocks={blocks} pool_free={free}",
+                     publish_skipped={} publish_missed={} leader_waits={} pool_blocks={blocks} pool_free={free}",
                     model.label(),
                     counts.lookups,
                     counts.hits,
@@ -9695,6 +9749,7 @@ fn serve_over_http(
                     counts.branch_published,
                     counts.snapshot_evicted,
                     counts.publish_skipped,
+                    counts.publish_missed,
                     counts.leader_waits,
                 );
             }
@@ -10528,6 +10583,12 @@ fn span_cards(
     let ordinals = backend::device_ordinals(arguments.backend, &arguments.devices)?;
     let (manifest, manifest_hash) = artifact.manifest();
     let shape = artifact.shape();
+    // **The stages are priced beside what the process registers once they are loaded**, as one card's plan is
+    // ([`registered_after_the_load`]): every card maps it. A tensor group's ranks answer their own figures and read no such
+    // entry
+    if !arguments.tensor_span {
+        name_the_registered_host_memory(arguments, host, &shape, 0)?;
+    }
     let encodings = backend::declared_cache_encodings(arguments.backend)?;
     let mut devices = Vec::with_capacity(ordinals.len());
     let mut headrooms = Vec::with_capacity(ordinals.len());
@@ -11225,7 +11286,7 @@ fn span_plan(
             host,
             host_store_of(
                 arguments.command.answers_requests()
-                    && !nano_budget(arguments.backend, &artifact.shape()),
+                    && !keeps_no_store(arguments.backend, &artifact.shape()),
                 mixed,
                 artifact.shape().recurrence_present != 0,
             ),
@@ -14347,7 +14408,12 @@ fn replicas_priced_beside_their_registrations(
     };
     precision::set_host_registrations((0, 0));
     let mut workspaces = Vec::with_capacity(planned.len());
+    let mut after = Vec::with_capacity(planned.len());
     for (ordinal, replica) in ordinals.iter().zip(planned.iter()) {
+        after.push(registered_after_the_load(
+            arguments,
+            &replica.artifact.shape(),
+        )?);
         let reports = read(*ordinal, replica)?;
         // (the embedding a replica's backend keeps in host memory is registered with its card too, so every card maps it:
         // the review of 022d03e41, its Medium 1)
@@ -14358,8 +14424,7 @@ fn replicas_priced_beside_their_registrations(
         });
         workspaces.push((*ordinal, held));
     }
-    let Some(beside) = host_registrations_of(host, &workspaces, swap_host_bytes(arguments)?)?
-    else {
+    let Some(beside) = host_registrations_of(host, &workspaces, &after)? else {
         return Ok(None);
     };
     for ((ordinal, replica), beside) in ordinals.iter().zip(planned.iter_mut()).zip(&beside) {
@@ -15320,6 +15385,9 @@ fn execute_admitted_server(
                     .iter()
                     .map(|(declared, ..)| declared.name.as_str())
                     .collect::<Vec<_>>(),
+                &{ admitted.iter() }
+                    .map(|(_, _, artifact)| artifact.shape())
+                    .collect::<Vec<_>>(),
                 &kv_stores,
                 || reports_of(&admitted.iter().collect::<Vec<_>>()),
             )?;
@@ -16216,10 +16284,12 @@ fn stores_beside_one_budget(
     let mut floors = 0_u64;
     let mut held = 0_u64;
     for (mixed, shape) in models {
-        if nano_budget(arguments.backend, shape) && *mixed {
+        if keeps_no_store(arguments.backend, shape) && *mixed {
             continue;
         }
-        require_periodic_budget(shape)?;
+        if !nano_budget(arguments.backend, shape) {
+            require_periodic_budget(shape)?;
+        }
         let store = host_store_of(true, *mixed, shape.recurrence_present != 0);
         let asked = host_store_shares(arguments, store)?;
         let floor = if store == HostStore::Snapshots && asked[2].1.is_none() {
@@ -17618,7 +17688,7 @@ fn one_model_plan(
     // and the window and the word were planned beside a `P` the load's own reading then refused): named as the defaults
     // stand, and again below once the stores are cut (one workspace: what it registers itself is its own working set's,
     // so nothing it holds is beside it)
-    name_the_registered_host_memory(arguments, host, 0)?;
+    name_the_registered_host_memory(arguments, host, &artifact.shape(), 0)?;
     let reports = {
         let (manifest, manifest_hash) = artifact.manifest();
         host.placement_reports(
@@ -17883,7 +17953,7 @@ fn one_model_plan(
         arguments,
         host,
         host_store_of(
-            need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()),
+            need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()),
             *mixed,
             artifact.shape().recurrence_present != 0,
         ),
@@ -17929,7 +17999,7 @@ fn one_model_plan(
             prefix_store_host_bound(
                 arguments,
                 host_store_of(
-                    need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()),
+                    need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()),
                     *mixed,
                     artifact.shape().recurrence_present != 0,
                 ),
@@ -17937,7 +18007,7 @@ fn one_model_plan(
             prefix_store_split(
                 arguments,
                 host_store_of(
-                    need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()),
+                    need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()),
                     *mixed,
                     artifact.shape().recurrence_present != 0,
                 ),
@@ -18032,7 +18102,7 @@ fn one_model_plan(
         (pool, _) => pool,
     };
     let store = host_store_of(
-        need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()),
+        need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()),
         *mixed,
         artifact.shape().recurrence_present != 0,
     );
@@ -18706,7 +18776,12 @@ fn one_model_plan(
     // the move pool the tiers reserve after the load (role 20) and the parked-seat store the backend reserves at its start
     // (role 22, [`host_registrations_of`]), named first as the stores' cut leaves them, since a backend prices what the host
     // memory it registers costs the card from those entries (NVIDIA's page tables, among the working set's code)
-    let priced = if name_the_registered_host_memory(arguments, host, working.host_held_bytes)? {
+    let priced = if name_the_registered_host_memory(
+        arguments,
+        host,
+        &artifact.shape(),
+        working.host_held_bytes,
+    )? {
         Some(read_reports()?)
     } else {
         reread
@@ -19111,7 +19186,7 @@ fn seal_served(
         session.vocabulary(),
         declared.name
     );
-    let snapshots = mixed && !nano_budget(arguments.backend, &session.model_shape()?);
+    let snapshots = mixed && !keeps_no_store(arguments.backend, &session.model_shape()?);
     let session = session
         .with_prefix_store_budget(prefix_store_budget)
         .with_snapshot_budget(
@@ -19640,7 +19715,8 @@ fn host_store_shares(
             default_swap_host_bytes(arguments),
         )?,
         share(
-            caching,
+            // (no tier is opened below the cache of models whose seats have no image, [`cache_tiers_of`])
+            caching && arguments.models_keep_no_image.get().is_none(),
             "--prefix-cache-ram",
             arguments.prefix_cache_ram.as_deref(),
             default_cache_tier_ram_bytes(),
@@ -19683,10 +19759,9 @@ fn yield_the_stores_to_the_pool(
     (budget, device_parts, pool_max): (u64, u64, u64),
     floor_before_pool: bool,
 ) -> io::Result<Option<memory_ceiling::StoreYield>> {
-    if store == HostStore::None && nano_budget(arguments.backend, shape) {
-        return Ok(None);
+    if !nano_budget(arguments.backend, shape) {
+        require_periodic_budget(shape)?;
     }
-    require_periodic_budget(shape)?;
     if store == HostStore::None || host.ram_ceiling().and_then(|ram| ram.bytes()).is_none() {
         return Ok(None);
     }
@@ -21170,7 +21245,8 @@ fn execute_one_model(
         session.vocabulary(),
         tokens.len()
     );
-    let snapshots = (stores && mixed) && !nano_budget(arguments.backend, &session.model_shape()?);
+    let snapshots =
+        (stores && mixed) && !keeps_no_store(arguments.backend, &session.model_shape()?);
     let session = session
         .with_prefix_store_budget(prefix_store_budget)
         .with_snapshot_budget(
@@ -24444,12 +24520,12 @@ mod tests {
         // weighs no swap store.
         assert_eq!(group.matches("let asks_a_kv_host_store = ").count(), 1);
         let cut = group
-            .find("cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests() && !nano_budget(")
+            .find("cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests() && !keeps_no_store(")
             .expect("the span's cut");
         let the_cut = &group[cut..];
         assert!(the_cut.starts_with(
             "cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests() && \
-             !nano_budget(arguments.backend, &artifact.shape()), mixed, \
+             !keeps_no_store(arguments.backend, &artifact.shape()), mixed, \
              artifact.shape().recurrence_present != 0, ), reports, HostPartsBeforeStores::default(), \
              match reports.models.first() { Some((blocks, _)) if asks_a_kv_host_store => kv_host_store_weight( \
              window_store_need(context, blocks, store_lanes(host, artifact)?.as_ref()), ), _ => 0, }, \
@@ -26661,7 +26737,7 @@ mod tests {
         // under this pool and weight ask, the declared figure and host budget, and the store bound.
         assert_eq!(
             decided.trim(),
-            "plan_the_kv_disk_store(arguments, host, &declared.name, *mixed, artifact.as_ref())?; // (its own tiers of an earlier plan are not the others': [`memory_ceiling::ram_tiers_placed`]) memory_ceiling::forget_ram_tiers(&declared.name, host.loading_card()); // and its streaming window of an earlier plan, noted again only where this plan places one (the review of d36b74dab, // its Low: a plan ending on the branch that streams nothing, or a first decision discarded, kept the note) memory_ceiling::note_nvme_window(&declared.name, host.loading_card(), 0); let declared_host = declared_kv_in_host(arguments)?; let weights_on_card = declared_weights_on_card(arguments)?; let resident_seats = if precision::names_pool_accounting() { 1 } else { seats }; let own_budget = cpu_resident_budget( arguments, host, &declared.name, artifact, resident_seats, (need.positions, need.one_shot), )?; // **the first reading prices the host memory the start registers** (the 31B on one 3090, 2026-12-08: read before the // move pool and the parked-seat store were named, its working set lacked the card's page tables of them, 25,165,824 B, // and the window and the word were planned beside a `P` the load's own reading then refused): named as the defaults // stand, and again below once the stores are cut (one workspace: what it registers itself is its own working set's, // so nothing it holds is beside it) name_the_registered_host_memory(arguments, host, 0)?; let reports = { let (manifest, manifest_hash) = artifact.manifest(); host.placement_reports( &[( declared.name.as_str(), artifact.shape(), seats as u64, need.positions as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )? }; let pool = asked_pool; let window = reports.window()?; let (blocks, working) = reports .models .first() .ok_or_else(|| io::Error::other(\"a placement report for no model\"))?; // under one byte budget the host key/value store streams what the card's blocks do not hold (role 19), so no pool is // stretched into host memory (AMD's decision (d) of 2026-11-16) let one_budget = need.one_budget && one_budget_applies(arguments, host, admitted)?; // **the smallest pool keeps one seat's state record beside its cache under one byte budget** (the Mac's abadd7a3d), one // rule for the split's own reserve and the unified arm's floor: a discrete card's split leaves it on the card too let state_record = one_budget_seat_records( one_budget, arguments.speculation, arguments.backend, &artifact.shape(), reports.capabilities.allocation_granule, )?; // **and, where a drafter is planned, one drafting seat's ring** (the Mac's design for drafters beside a streamed // hybrid, 2026-11-21: under one budget a seat's ring is a record of `P`, so a recurrent model whose floor held no ring // drafted nothing at its first draft, with no error and no gain), **on every model** (the coordinator's ruling of // 2026-11-21 on the Mac's Bielik 7B with DFlash at 3 GiB: a dense model's ring is a record of `P` too, and with `P` at // the 64-block floor the ring took 32 of them and every request was refused) let seat_records = state_record; let ring = if one_budget && arguments.speculation { host.planned_drafter_seat_ring(&declared.name) } else { 0 }; let state_record = state_record.saturating_add(ring); // **and, on a pool laid out by lanes, the device's extents** (the 31B on one 3090, 2026-12-07: the floor's 128 whole // blocks are the 1,408 lane blocks one request at one chunk is promised, and NVIDIA backs its pool in 256-block extents, // so a window cut to that floor backed 1,280 blocks and answered nothing): counted as the device promises and backs it // ([`lane_floor_beside`]) let lanes_beside = lane_floor_beside( blocks, window, store_lanes(host, artifact.as_ref())?.as_ref(), if one_budget { backend::pool_extent_blocks( arguments.backend, blocks.key_bytes_per_block, reports.capabilities.allocation_granule, ) } else { 1 }, need.lane_reach, ); if lanes_beside > 0 { println!( \"tenta {} smallest_pool_lanes bytes_beside_whole_blocks={lanes_beside} model={}\", plan_word(), declared.name ); } let state_record = state_record.saturating_add(lanes_beside); // **what the smallest pool keeps for one seat, said** (the Mac's 27B beside DSpine at 12 GiB, 2026-11-21: every verify was // refused for its checkpoint's room, and the floor's figures were on no line): the seat's state, verify and ring records println!( \"tenta {} smallest_pool_records one_budget={one_budget} speculation={} recurrence={} seat_records={seat_records} drafter_ring={ring} model={}\", plan_word(), arguments.speculation, artifact.shape().recurrence_present, declared.name ); // **a weight ask below a page is refused by name before anything is split** (the review of 286edbf74: it was // admitted inside the host allowance's own split, which the plan's one split replaced, so `--weights-on-card` below a // page reached the backend) admit_weights_on_card_page(weights_on_card, reports.capabilities.allocation_granule)?; let split = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), weights_on_card, pool, state_record, )?; let ceiling = host.holds_a_ceiling(); let asked_fit = matches!(weights_on_card, WeightsOnCard::Fit); // **What the backend's arena holds beside the weights is placed by the split too** (the Mac's Bielik 7B at // `--vram 3GiB`, 2026-11-21: the split kept on the device exactly what left the smallest serving pool beside // the weights it read, the Apple GPU's arena then held the manifest's constants span and its rounding beside // them, `arena_beside_the_weights`, and the pool fit counted 1 block where the split had left 64; older than // the one-shot ceiling): where the weights do not fit whole, the split keeps that much less of them on the // device, the rest going where the weights past the device go (host memory or the disk tier) // (the arena's own span, the model's alone: the weights the split reads may hold more than the arena, the review of // 2722a5b91, its Medium) let beside = backend::arena_beside_the_weights( arguments.backend, artifact.as_ref(), reports.capabilities.allocation_granule, ); // (only under a ceiling, where the host cuts what the device keeps: every road into this plan holds one, `serve` // always and a one-shot command where its device's memory is the host's; the review of fe5216334, its L-1) let with_the_span = if ceiling && beside > 0 && matches!(weights_on_card, WeightsOnCard::Fit) { weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working).saturating_add(beside), weights_on_card, pool, state_record, )? } else { split }; let placed = ask_beside_the_arena( weights_on_card, (with_the_span.on_device(), with_the_span.in_host()), beside, reports.capabilities.allocation_granule, ) .ok_or_else(|| { need.refused_under_the_ceiling( host, &declared.name, format!( \"the backend's arena holds {beside} bytes beside the weights (the manifest's constants span and its \\ rounding), which takes the whole part of the device the weights could have\" ), ) })?; let (split, weights_on_card) = if placed == weights_on_card { (split, weights_on_card) } else { let again = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), placed, pool, state_record, )?; (again, placed) }; // **A need whose weights may not leave the device is refused here, by name, before anything else of the plan // can refuse** (the coordinator's ruling of 2026-11-20 for a one-shot command on a unified device: there is // nowhere else for them that is not the same memory, and a bench that reads weights from disk measures // something else; the review of 4e69c087d: this stood AFTER the host stores' cut and the host allowance, which // could refuse the same start first in generic words, or resolve a spill directory for weights that are then // refused). Run on the split once the arena's span is placed (the review of fe5216334, its Medium M-A: on the // split of the weights alone, a device instrument in the band between the weights and the weights with the span // passed it and then read weights from disk). if weights_must_stay_and_cannot( asked_fit && ceiling && !own_budget, split.in_host(), need.weights_may_leave, ) { return Err(need.refused_under_the_ceiling( host, &declared.name, format!( \"its weights do not fit the device beside its pool: {} of their {} bytes would have to leave it\", split.in_host(), split.in_host().saturating_add(split.on_device()) ), )); } let one_tier = reports.capabilities.tier_count == tenta_serving::plugin::PlacementCapabilitiesRepr::ONE_TIER; // a unified device with one memory: weights past it can only stream from disk (the review of 6aeeb506e, Low 5) let one_memory = one_tier && host.unified_card(host.loading_card()); // **The blocks the card's own pool holds beside the weights it keeps**, where the ceiling cuts // an undeclared pool (owner decision of 2026-11-12) let placed_charge = device_arena_charge( arguments.backend, &artifact.shape(), &reports.capabilities, split.arena(), split.on_device(), ); let card_pool_blocks = if pool == KvPoolSize::FitDevice && ceiling && !own_budget { Some( tenta_serving::placement::fitted_pool_blocks_of_reports( &reports.capabilities, blocks, working, placed_charge, 0, pool, )? .min(tenta_serving::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64), ) } else { None }; // **A card whose pool holds every slot's reference request but not one whole window reaches // host memory for the rest of that window** (TF-P02-139, \"the engine must fit itself\"): the // blocks past the card's own are host memory under `--ram`, read over the bus only by a request // long enough to reach them (the pool hands its lowest blocks out first), and a request of the // whole window is served instead of refused. No more than that window: a pool the card holds // whole keeps nothing in host memory. let window_share = match card_pool_blocks { // (a need that does not stretch into host memory takes no share: the arm's own guard below) Some(_) if !need.stretches_into_host => 0, Some(fitted) if slots_on_card && !one_tier && declared_host.is_none() && !one_budget => { host_share_for_one_window( fitted, need.positions, window, blocks, pool_arena_slack(blocks, reports.capabilities.allocation_granule), ) } _ => 0, }; let declared_host = if one_budget { Some(0) } else { card_only_when_it_holds(declared_host, slots_on_card).map(|bytes| bytes.max(window_share)) }; // **Whether this plan asks a host key/value store** (role 19): decided once, for the stores' cut, which leaves the // store its part of a `--ram` the defaults do not fit, and for the plan's ask below (replicas are given theirs // once every replica is planned, `load_and_serve_replicas`) let asks_a_kv_host_store = one_budget && !own_budget && !host.unified_card(host.loading_card()) // a model whose seats cannot rewind streams into a host store, and one whose seats rewind where its backend's // engine takes the store ([`offered_a_store_below`]; the 4090, 2026-11-16: a Bielik 7B start on NVIDIA refused // its seal past 7600540c0, the dense engine streaming nothing) && offered_a_store_below(arguments.backend, *mixed, artifact.plan_family(), &artifact.shape()) && host.lists_precision_role(tenta_serving::plugin::precision_role::KV_HOST_STORE)?; let host_split = host_projection( arguments, artifact.as_ref(), &reports, 0, PlannedSplit::of(split), match weights_on_card { WeightsOnCard::Fit if ceiling && !own_budget && split.in_host() > 0 => { WeightsOnCard::AtMost(split.on_device()) } ask => ask, }, )?; cut_the_host_stores( arguments, host, host_store_of( need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()), *mixed, artifact.shape().recurrence_present != 0, ), &reports, (artifact.weight_arena_bytes(), host_split), ( declared_host, if asks_a_kv_host_store { kv_host_store_weight(window_store_need( need.positions, blocks, store_lanes(host, artifact)?.as_ref(), )) } else { 0 }, need.replica, ), ( own_budget, need.positions, own_budget && need.one_shot && !ram_written(host), one_memory, ), )?; // the host allowance and the disk tier, decided on a split; asked again on the moved split where the unified arm below // moves weights past a one-memory device (the review of ae445858c, its High: the tier was decided before the move, so // the band the move opened loaded with `AtMost` and no disk tier, and the load was refused at its first chunk) let tier_pool = pool; let decide_the_tiers = |split: PlannedSplit, said: &mut Vec<String>| { if own_budget { return Ok((0, None)); } one_model_host_allowance( &reports, &declared.name, host.loading_card(), split, seats, tier_pool, declared_host, declared_host_budget(arguments, declared)?, prefix_store_host_bound( arguments, host_store_of( need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()), *mixed, artifact.shape().recurrence_present != 0, ), )?, prefix_store_split( arguments, host_store_of( need.keeps_stores && !nano_budget(arguments.backend, &artifact.shape()), *mixed, artifact.shape().recurrence_present != 0, ), )?, need.positions, nvme_disk_of(arguments)?.as_ref(), said, ) }; // the lines of the decision that stands, printed once the unified arm below has moved what it moves let mut tier_lines = Vec::new(); let (mut kv_in_host, mut tiers) = decide_the_tiers(host_split, &mut tier_lines)?;",
+            "plan_the_kv_disk_store(arguments, host, &declared.name, *mixed, artifact.as_ref())?; // (its own tiers of an earlier plan are not the others': [`memory_ceiling::ram_tiers_placed`]) memory_ceiling::forget_ram_tiers(&declared.name, host.loading_card()); // and its streaming window of an earlier plan, noted again only where this plan places one (the review of d36b74dab, // its Low: a plan ending on the branch that streams nothing, or a first decision discarded, kept the note) memory_ceiling::note_nvme_window(&declared.name, host.loading_card(), 0); let declared_host = declared_kv_in_host(arguments)?; let weights_on_card = declared_weights_on_card(arguments)?; let resident_seats = if precision::names_pool_accounting() { 1 } else { seats }; let own_budget = cpu_resident_budget( arguments, host, &declared.name, artifact, resident_seats, (need.positions, need.one_shot), )?; // **the first reading prices the host memory the start registers** (the 31B on one 3090, 2026-12-08: read before the // move pool and the parked-seat store were named, its working set lacked the card's page tables of them, 25,165,824 B, // and the window and the word were planned beside a `P` the load's own reading then refused): named as the defaults // stand, and again below once the stores are cut (one workspace: what it registers itself is its own working set's, // so nothing it holds is beside it) name_the_registered_host_memory(arguments, host, &artifact.shape(), 0)?; let reports = { let (manifest, manifest_hash) = artifact.manifest(); host.placement_reports( &[( declared.name.as_str(), artifact.shape(), seats as u64, need.positions as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )? }; let pool = asked_pool; let window = reports.window()?; let (blocks, working) = reports .models .first() .ok_or_else(|| io::Error::other(\"a placement report for no model\"))?; // under one byte budget the host key/value store streams what the card's blocks do not hold (role 19), so no pool is // stretched into host memory (AMD's decision (d) of 2026-11-16) let one_budget = need.one_budget && one_budget_applies(arguments, host, admitted)?; // **the smallest pool keeps one seat's state record beside its cache under one byte budget** (the Mac's abadd7a3d), one // rule for the split's own reserve and the unified arm's floor: a discrete card's split leaves it on the card too let state_record = one_budget_seat_records( one_budget, arguments.speculation, arguments.backend, &artifact.shape(), reports.capabilities.allocation_granule, )?; // **and, where a drafter is planned, one drafting seat's ring** (the Mac's design for drafters beside a streamed // hybrid, 2026-11-21: under one budget a seat's ring is a record of `P`, so a recurrent model whose floor held no ring // drafted nothing at its first draft, with no error and no gain), **on every model** (the coordinator's ruling of // 2026-11-21 on the Mac's Bielik 7B with DFlash at 3 GiB: a dense model's ring is a record of `P` too, and with `P` at // the 64-block floor the ring took 32 of them and every request was refused) let seat_records = state_record; let ring = if one_budget && arguments.speculation { host.planned_drafter_seat_ring(&declared.name) } else { 0 }; let state_record = state_record.saturating_add(ring); // **and, on a pool laid out by lanes, the device's extents** (the 31B on one 3090, 2026-12-07: the floor's 128 whole // blocks are the 1,408 lane blocks one request at one chunk is promised, and NVIDIA backs its pool in 256-block extents, // so a window cut to that floor backed 1,280 blocks and answered nothing): counted as the device promises and backs it // ([`lane_floor_beside`]) let lanes_beside = lane_floor_beside( blocks, window, store_lanes(host, artifact.as_ref())?.as_ref(), if one_budget { backend::pool_extent_blocks( arguments.backend, blocks.key_bytes_per_block, reports.capabilities.allocation_granule, ) } else { 1 }, need.lane_reach, ); if lanes_beside > 0 { println!( \"tenta {} smallest_pool_lanes bytes_beside_whole_blocks={lanes_beside} model={}\", plan_word(), declared.name ); } let state_record = state_record.saturating_add(lanes_beside); // **what the smallest pool keeps for one seat, said** (the Mac's 27B beside DSpine at 12 GiB, 2026-11-21: every verify was // refused for its checkpoint's room, and the floor's figures were on no line): the seat's state, verify and ring records println!( \"tenta {} smallest_pool_records one_budget={one_budget} speculation={} recurrence={} seat_records={seat_records} drafter_ring={ring} model={}\", plan_word(), arguments.speculation, artifact.shape().recurrence_present, declared.name ); // **a weight ask below a page is refused by name before anything is split** (the review of 286edbf74: it was // admitted inside the host allowance's own split, which the plan's one split replaced, so `--weights-on-card` below a // page reached the backend) admit_weights_on_card_page(weights_on_card, reports.capabilities.allocation_granule)?; let split = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), weights_on_card, pool, state_record, )?; let ceiling = host.holds_a_ceiling(); let asked_fit = matches!(weights_on_card, WeightsOnCard::Fit); // **What the backend's arena holds beside the weights is placed by the split too** (the Mac's Bielik 7B at // `--vram 3GiB`, 2026-11-21: the split kept on the device exactly what left the smallest serving pool beside // the weights it read, the Apple GPU's arena then held the manifest's constants span and its rounding beside // them, `arena_beside_the_weights`, and the pool fit counted 1 block where the split had left 64; older than // the one-shot ceiling): where the weights do not fit whole, the split keeps that much less of them on the // device, the rest going where the weights past the device go (host memory or the disk tier) // (the arena's own span, the model's alone: the weights the split reads may hold more than the arena, the review of // 2722a5b91, its Medium) let beside = backend::arena_beside_the_weights( arguments.backend, artifact.as_ref(), reports.capabilities.allocation_granule, ); // (only under a ceiling, where the host cuts what the device keeps: every road into this plan holds one, `serve` // always and a one-shot command where its device's memory is the host's; the review of fe5216334, its L-1) let with_the_span = if ceiling && beside > 0 && matches!(weights_on_card, WeightsOnCard::Fit) { weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working).saturating_add(beside), weights_on_card, pool, state_record, )? } else { split }; let placed = ask_beside_the_arena( weights_on_card, (with_the_span.on_device(), with_the_span.in_host()), beside, reports.capabilities.allocation_granule, ) .ok_or_else(|| { need.refused_under_the_ceiling( host, &declared.name, format!( \"the backend's arena holds {beside} bytes beside the weights (the manifest's constants span and its \\ rounding), which takes the whole part of the device the weights could have\" ), ) })?; let (split, weights_on_card) = if placed == weights_on_card { (split, weights_on_card) } else { let again = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), placed, pool, state_record, )?; (again, placed) }; // **A need whose weights may not leave the device is refused here, by name, before anything else of the plan // can refuse** (the coordinator's ruling of 2026-11-20 for a one-shot command on a unified device: there is // nowhere else for them that is not the same memory, and a bench that reads weights from disk measures // something else; the review of 4e69c087d: this stood AFTER the host stores' cut and the host allowance, which // could refuse the same start first in generic words, or resolve a spill directory for weights that are then // refused). Run on the split once the arena's span is placed (the review of fe5216334, its Medium M-A: on the // split of the weights alone, a device instrument in the band between the weights and the weights with the span // passed it and then read weights from disk). if weights_must_stay_and_cannot( asked_fit && ceiling && !own_budget, split.in_host(), need.weights_may_leave, ) { return Err(need.refused_under_the_ceiling( host, &declared.name, format!( \"its weights do not fit the device beside its pool: {} of their {} bytes would have to leave it\", split.in_host(), split.in_host().saturating_add(split.on_device()) ), )); } let one_tier = reports.capabilities.tier_count == tenta_serving::plugin::PlacementCapabilitiesRepr::ONE_TIER; // a unified device with one memory: weights past it can only stream from disk (the review of 6aeeb506e, Low 5) let one_memory = one_tier && host.unified_card(host.loading_card()); // **The blocks the card's own pool holds beside the weights it keeps**, where the ceiling cuts // an undeclared pool (owner decision of 2026-11-12) let placed_charge = device_arena_charge( arguments.backend, &artifact.shape(), &reports.capabilities, split.arena(), split.on_device(), ); let card_pool_blocks = if pool == KvPoolSize::FitDevice && ceiling && !own_budget { Some( tenta_serving::placement::fitted_pool_blocks_of_reports( &reports.capabilities, blocks, working, placed_charge, 0, pool, )? .min(tenta_serving::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64), ) } else { None }; // **A card whose pool holds every slot's reference request but not one whole window reaches // host memory for the rest of that window** (TF-P02-139, \"the engine must fit itself\"): the // blocks past the card's own are host memory under `--ram`, read over the bus only by a request // long enough to reach them (the pool hands its lowest blocks out first), and a request of the // whole window is served instead of refused. No more than that window: a pool the card holds // whole keeps nothing in host memory. let window_share = match card_pool_blocks { // (a need that does not stretch into host memory takes no share: the arm's own guard below) Some(_) if !need.stretches_into_host => 0, Some(fitted) if slots_on_card && !one_tier && declared_host.is_none() && !one_budget => { host_share_for_one_window( fitted, need.positions, window, blocks, pool_arena_slack(blocks, reports.capabilities.allocation_granule), ) } _ => 0, }; let declared_host = if one_budget { Some(0) } else { card_only_when_it_holds(declared_host, slots_on_card).map(|bytes| bytes.max(window_share)) }; // **Whether this plan asks a host key/value store** (role 19): decided once, for the stores' cut, which leaves the // store its part of a `--ram` the defaults do not fit, and for the plan's ask below (replicas are given theirs // once every replica is planned, `load_and_serve_replicas`) let asks_a_kv_host_store = one_budget && !own_budget && !host.unified_card(host.loading_card()) // a model whose seats cannot rewind streams into a host store, and one whose seats rewind where its backend's // engine takes the store ([`offered_a_store_below`]; the 4090, 2026-11-16: a Bielik 7B start on NVIDIA refused // its seal past 7600540c0, the dense engine streaming nothing) && offered_a_store_below(arguments.backend, *mixed, artifact.plan_family(), &artifact.shape()) && host.lists_precision_role(tenta_serving::plugin::precision_role::KV_HOST_STORE)?; let host_split = host_projection( arguments, artifact.as_ref(), &reports, 0, PlannedSplit::of(split), match weights_on_card { WeightsOnCard::Fit if ceiling && !own_budget && split.in_host() > 0 => { WeightsOnCard::AtMost(split.on_device()) } ask => ask, }, )?; cut_the_host_stores( arguments, host, host_store_of( need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()), *mixed, artifact.shape().recurrence_present != 0, ), &reports, (artifact.weight_arena_bytes(), host_split), ( declared_host, if asks_a_kv_host_store { kv_host_store_weight(window_store_need( need.positions, blocks, store_lanes(host, artifact)?.as_ref(), )) } else { 0 }, need.replica, ), ( own_budget, need.positions, own_budget && need.one_shot && !ram_written(host), one_memory, ), )?; // the host allowance and the disk tier, decided on a split; asked again on the moved split where the unified arm below // moves weights past a one-memory device (the review of ae445858c, its High: the tier was decided before the move, so // the band the move opened loaded with `AtMost` and no disk tier, and the load was refused at its first chunk) let tier_pool = pool; let decide_the_tiers = |split: PlannedSplit, said: &mut Vec<String>| { if own_budget { return Ok((0, None)); } one_model_host_allowance( &reports, &declared.name, host.loading_card(), split, seats, tier_pool, declared_host, declared_host_budget(arguments, declared)?, prefix_store_host_bound( arguments, host_store_of( need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()), *mixed, artifact.shape().recurrence_present != 0, ), )?, prefix_store_split( arguments, host_store_of( need.keeps_stores && !keeps_no_store(arguments.backend, &artifact.shape()), *mixed, artifact.shape().recurrence_present != 0, ), )?, need.positions, nvme_disk_of(arguments)?.as_ref(), said, ) }; // the lines of the decision that stands, printed once the unified arm below has moved what it moves let mut tier_lines = Vec::new(); let (mut kv_in_host, mut tiers) = decide_the_tiers(host_split, &mut tier_lines)?;",
             "the one model's host allowance is not decided as written"
         );
         let word = |text: &str, name: &str| {
@@ -29292,8 +29368,8 @@ mod ",
     /// part to its stage's, cuts the split again over them, and the cards' memory parts name each stage's own code and
     /// exchange; a backend that prices no stage keeps the model-wide figure.
     ///
-    /// **Mutation.** Leave the stage figures out of the cards' fixed parts, or cut the pool from a split the figures did not
-    /// price (the review of 7ff69473f, its H2): this fails.
+    /// **Mutation.** Leave the stage figures out of the cards' fixed parts, cut the pool from a split the figures did not
+    /// price (the review of 7ff69473f, its H2), or read the cards before the snapshot store is named: this fails.
     #[test]
     fn a_span_by_layers_charges_every_card_its_own_stage() {
         let source = include_str!("main.rs");
@@ -29314,6 +29390,13 @@ mod ",
             .0;
         assert!(cards.contains(
             ".stage_working_sets( &ordinals, &shape, artifact, (seats as u64, context as u64), &ends, )?"
+        ));
+        // the host memory registered after the load is named before a card or a stage is read
+        let (before, _) = cards
+            .split_once("host.placement_reports_on(")
+            .expect("the cards' reports");
+        assert!(before.contains(
+            "if !arguments.tensor_span { name_the_registered_host_memory(arguments, host, &shape, 0)?; }"
         ));
         assert!(cards.contains(
             "device.fixed = charged_working_set(answer, granule).saturating_add(*headroom);"
@@ -33266,7 +33349,11 @@ mod ",
         let mut shape = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
         for interval in [0, 4] {
             shape.recurrence_full_attention_interval = interval;
-            assert!(tenta_serving::placement::recurrent_seat_state_bytes(&shape).is_none());
+            // (its own rule prices the state: 32 layers of 24 matrices of 64 by 128, and three past rows of 16,896)
+            assert_eq!(
+                tenta_serving::placement::recurrent_seat_state_bytes(&shape),
+                Some(31_653_888)
+            );
             assert!(
                 one_budget_seat_records(true, false, backend::Backend::Cpu, &shape, 4096).is_err()
             );
@@ -34067,19 +34154,20 @@ mod ",
         precision::set_move_pool(0);
         let listed = host_of(&[HOST_REGISTRATIONS]);
         assert_eq!(
-            host_registrations_of(&listed, &[(1, GIB)], 8 * GIB).expect("read"),
+            host_registrations_of(&listed, &[(1, GIB)], &[8 * GIB]).expect("read"),
             Some(vec![(8 * GIB, 0)])
         );
         assert_eq!(
-            host_registrations_of(&listed, &[(1, GIB), (1, 14 * GIB)], 8 * GIB).expect("read"),
+            host_registrations_of(&listed, &[(1, GIB), (1, 14 * GIB)], &[8 * GIB; 2])
+                .expect("read"),
             Some(vec![(16 * GIB, 0), (17 * GIB, GIB)])
         );
         assert_eq!(
-            host_registrations_of(&listed, &[(1, GIB)], 0).expect("read"),
+            host_registrations_of(&listed, &[(1, GIB)], &[0]).expect("read"),
             None
         );
         assert_eq!(
-            host_registrations_of(&host_of(&[]), &[(1, GIB), (1, 14 * GIB)], 8 * GIB)
+            host_registrations_of(&host_of(&[]), &[(1, GIB), (1, 14 * GIB)], &[8 * GIB; 2])
                 .expect("read"),
             None
         );
@@ -34132,6 +34220,7 @@ mod ",
                 &arguments,
                 &host_of(roles),
                 &["a", "b"],
+                &[crate::backend::drafter_sizing_tests::qwen38_27b(); 2],
                 stores,
                 || {
                     reads.set(reads.get() + 1);
@@ -40121,16 +40210,35 @@ fn one_budget_applies(",
     /// **A run whose models' seats have no image plans as under `--prefix-cache off --swap-ram 0`** (AMD's default start of
     /// NemoChonk Nano, 2026-12-23: the plan named a 4 GiB move pool, which the pair refuses; the GB10's named 8 GiB of
     /// parked seats): no tier, so no move pool, no snapshot store and no swap store but a written one; one other model
-    /// beside it keeps them.
+    /// beside it keeps them. **Where the backend takes a snapshot of such a seat the cache and its snapshot store stay**,
+    /// and only the tiers and the swap store go.
     ///
-    /// **Mutation.** Leave the note out of [`Arguments::keeps_prefixes`], or of [`default_swap_host_bytes`]: the tiers or
-    /// the swap store stay and this fails.
+    /// **Mutations.** Leave the note out of [`Arguments::keeps_prefixes`], of [`cache_tiers_of`] or of
+    /// [`default_swap_host_bytes`]: the cache, the tiers or the swap store stay and this fails. Leave the snapshot store out
+    /// of [`registered_after_the_load`], or name it for a dense model: a figure of it fails.
     #[test]
     fn a_model_whose_seat_has_no_image_runs_without_a_cache_or_a_swap_store() {
         let words_of = ["--model", "/dev/null", "serve"];
         let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
         let hybrid = crate::backend::drafter_sizing_tests::qwen38_27b();
-        let served = parsed_arguments(words(&words_of)).expect("defaults");
+        let snapshots = parsed_arguments(words(&words_of)).expect("defaults");
+        // (as a backend that gives snapshots leaves it: `backend::gives_gdp_snapshots`)
+        snapshots.models_keep_no_image.set(()).expect("unset");
+        assert!(snapshots.keeps_prefixes());
+        assert!(!cache_tiers_of(&snapshots).expect("no tiers").any());
+        assert_eq!(swap_host_bytes(&snapshots).expect("no swap store"), 0);
+        let shares = host_store_shares(&snapshots, HostStore::Snapshots).expect("the shares");
+        assert_eq!(shares.map(|share| share.2), [0, 0, 4 << 30]);
+        // what the start registers after the load is what the card's page tables are priced for
+        let after = |arguments, shape| registered_after_the_load(arguments, shape).expect("sized");
+        assert_eq!(after(&snapshots, &nano), 4 << 30);
+        let plain = parsed_arguments(words(&words_of)).expect("defaults");
+        assert_eq!(after(&plain, &hybrid), 12 << 30);
+        let mut dense = hybrid;
+        dense.recurrence_present = 0;
+        assert_eq!(after(&plain, &dense), 8 << 30);
+        let mut served = parsed_arguments(words(&words_of)).expect("defaults");
+        served.backend = backend::Backend::Cpu;
         note_models_without_a_seat_image(&served, &[]);
         note_models_without_a_seat_image(&served, &[nano, hybrid]);
         assert!(served.keeps_prefixes() && cache_tiers_of(&served).expect("tiers").any());

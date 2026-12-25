@@ -47,8 +47,10 @@ const GDP: usize = TOKEN + GDP_LAYERS * LAYER_GAINS;
 /// The runs of a pass, behind the residual streams.
 const RUNS_AT: usize = GDP + residual::WORK;
 const RUNS: usize = MOST_RUNS * RUN;
+/// Behind it the rows of those runs that follow a kept state.
+const RESTS_AT: usize = RUNS_AT + RUNS;
 /// The address of the inputs of a pass whose rows may be taken back.
-const ROOM_AT: usize = RUNS_AT + RUNS;
+const ROOM_AT: usize = RESTS_AT + RUNS;
 /// The residual streams share the granule that the GDP work pays for.
 pub(super) const WORK: usize = ROOM_AT + 8;
 const _: () = assert!(GDP.is_multiple_of(16) && WORK as u64 <= CLASS_GRANULE);
@@ -75,10 +77,10 @@ pub(super) struct Recurrence {
     /// The gate of a prompt block in binary32, where the plan coded the prompt.
     gate_single: Option<Arc<LoadedKernel>>,
     work: DeviceBuffer,
-    /// The runs that the table on the card names.
-    runs: Vec<[u8; RUN]>,
-    /// Runs that the table was last given, each of a seat.
-    given: usize,
+    /// The runs that the tables on the card name: those of the pass, and what of them follows a kept state.
+    runs: [Vec<[u8; RUN]>; 2],
+    /// Runs that each table was last given, each of a seat.
+    given: [usize; 2],
     /// Where a drafter is attached, what its tokens need until they are accepted.
     unsure: Option<unsure::Unsure>,
 }
@@ -173,8 +175,8 @@ impl Recurrence {
             gate_rows,
             gate_single,
             work,
-            runs: Vec::new(),
-            given: 0,
+            runs: [const { Vec::new() }; 2],
+            given: [0; 2],
             unsure: None,
         })
     }
@@ -229,29 +231,50 @@ impl Recurrence {
 }
 
 impl NanoOperators {
-    /// Name where the records of the next pass's seats lie and the consecutive rows that each has in it. Call it before the
-    /// pass queues anything.
+    /// Name where the records of the next pass's seats lie and the consecutive rows that each has in it. The state behind
+    /// the first rows of a run in `cuts`, by its index and their number, is kept inside the pass. Call it before the pass
+    /// queues anything.
     pub(super) fn seat_runs(
         &mut self,
         runs: &[(u64, usize)],
+        cuts: &[(usize, usize)],
         uploads: &mut Uploads,
     ) -> Result<(), EngineError> {
-        if !(1..=MOST_RUNS).contains(&runs.len()) {
+        let cuts_a_run = |&(run, rows): &(usize, usize)| {
+            let own = runs.get(run).map_or(0, |&(_, rows)| rows);
+            (1..own).contains(&rows)
+        };
+        if !(1..=MOST_RUNS).contains(&runs.len())
+            || !cuts.is_sorted_by(|a, b| a.0 < b.0)
+            || !cuts.iter().all(cuts_a_run)
+        {
             return Err("invalid Nano runs".into());
         }
         let r = &mut self.recurrence;
         let mut first = 0;
         // A graph launches a block for every row that its pass may give a seat.
-        let mut table = vec![[0; RUN]; MOST_RUNS];
-        for (entry, &(record, rows)) in table.iter_mut().zip(runs) {
-            *entry = nano_run(record, [first, rows as u32]);
+        let mut tables = [const { [[0; RUN]; MOST_RUNS] }; 2];
+        let mut rests = 0;
+        for (index, &(record, rows)) in runs.iter().enumerate() {
+            let cut = cuts.iter().find(|(run, _)| *run == index);
+            let before = cut.map_or(rows, |&(_, before)| before);
+            tables[0][index] = nano_run(record, [first, before as u32]);
+            if before < rows {
+                let rest = [first + before as u32, (rows - before) as u32];
+                tables[1][rests] = nano_run(record, rest);
+                rests += 1;
+            }
             first += rows as u32;
         }
-        if table != r.runs {
-            uploads.put(&r.work.view(RUNS_AT, RUNS)?, table.as_flattened())?;
-            r.runs = table;
+        for ((table, known), at) in tables.iter().zip(&mut r.runs).zip([RUNS_AT, RESTS_AT]) {
+            // the passes that keep nothing leave the second one as it is
+            if at == RESTS_AT && rests == 0 || table.as_slice() == known.as_slice() {
+                continue;
+            }
+            uploads.put(&r.work.view(at, RUNS)?, table.as_flattened())?;
+            table.as_slice().clone_into(known);
         }
-        r.given = runs.len();
+        r.given = [runs.len(), rests];
         Ok(())
     }
 
@@ -301,11 +324,13 @@ impl NanoOperators {
     }
 
     /// `queue_recurrent` for the rows of a pass, whose input lies at the start of its scratch and whose seats
-    /// [`Self::seat_runs`] named. The updates and the planes of every seat have the bits of one call a row.
+    /// [`Self::seat_runs`] named. The updates and the planes of every seat have the bits of one call a row. `keep` queues the
+    /// copies of the states that are kept inside the pass, where the seats stand on them.
     pub(super) fn queue_recurrent_rows(
         &mut self,
         id: usize,
         pass: NanoTurn,
+        keep: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<Update, EngineError> {
         let tokens = pass.tokens();
         let invalid = || EngineError::from("invalid Nano recurrence block");
@@ -316,7 +341,7 @@ impl NanoOperators {
         // A graph serves every pass of its rows, each of which may be another seat's. A prompt knows its runs.
         let runs = match pass {
             NanoTurn::Rows(_) => tokens,
-            _ => r.given,
+            _ => r.given[0],
         };
         let runs = r.work.view(RUNS_AT, runs * RUN)?;
         let w = self.weights.buffers[0].view(layer.filter, MIXED * 4)?;
@@ -364,6 +389,13 @@ impl NanoOperators {
             if let Some(side) = side {
                 side.end()?;
             }
+        }
+        if matches!(pass, NanoTurn::Block(_)) && r.given[1] > 0 {
+            // the rows behind the kept states go on from them, as those of another pass would
+            keep()?;
+            let rests = r.work.view(RESTS_AT, r.given[1] * RUN)?;
+            r.queue_state([&b.qkv, &w, &rests, &b.rates, &result], places, tokens)?;
+            r.queue_history([&b.qkv, &rests], history, tokens, None)?;
         }
         let mut args = [&result, &b.gate, &norm, &b.gated].map(Arg::View).to_vec();
         args.extend(single.map(|_| count));

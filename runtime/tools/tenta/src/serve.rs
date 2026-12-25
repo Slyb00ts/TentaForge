@@ -14438,6 +14438,7 @@ pub(crate) mod tests {
             grid: tenta_serving::prefix_cache::SHARED_BLOCK_TOKENS,
             in_pass,
             cut_exact: true,
+            row_by_row: false,
         };
         for (store, measures) in [
             (None, false),

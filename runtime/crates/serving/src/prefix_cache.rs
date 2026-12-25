@@ -804,8 +804,15 @@ pub struct SnapshotStore {
     /// without the promise it would move bits by load, against the one-path rule (the review of 4b366670c: on the
     /// Apple hybrid engine a tail pass under 32 tokens takes other product kernels than the uncut chunk's).
     /// ABI 63's `SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT`, which names the test that proves it; per load
-    /// (AMD's exact prompt mode, never its FP8 prompt mode; never Apple's `w8a8`). No backend sets it yet.
+    /// (AMD's exact prompt mode, never its FP8 prompt mode; never Apple's `w8a8`).
     pub cut_exact: bool,
+    /// **The store of a recurrence that folds its rows one by one** (a GDP model's, with [`Self::in_pass`] and
+    /// [`Self::cut_exact`]). Inside a pass it keeps one snapshot alone, at [`tenta_schedule::nemochonk::kept_snapshot`] of the
+    /// prompt's end, until it is published or the seat takes another prompt: the host asks for that one, and for the ends of
+    /// chunks where the seat stands. A prompt may start at any position, so a warm seat goes on where its last answer ended
+    /// when the next prompt begins with all it holds. A delta recurrence folds in groups of
+    /// [`tenta_schedule::DELTA_GROUP_TOKENS`] from an origin, and its passes start there alone.
+    pub row_by_row: bool,
 }
 
 /// **The tokens one block of the backend's cache holds**, which is the unit a prefix is shared in.
@@ -1042,8 +1049,11 @@ pub(crate) struct SnapshotWant<'a> {
     pub(crate) prompt: usize,
     /// The point whose chunk just landed.
     pub(crate) point: usize,
-    /// The prompt's chunk grid.
+    /// The grid prompts are counted on.
     pub(crate) chunk: usize,
+    /// The next point this prompt could publish at: one unit of the grid on, or further where a store takes no snapshot
+    /// between.
+    pub(crate) next: usize,
     /// The prompt's last grid point.
     pub(crate) end: usize,
     /// The request's number among the in-flight leaders.
@@ -1215,6 +1225,9 @@ pub struct PrefixCacheCounts {
     /// **Snapshot points a request could have published and did not** (TF-P02-133): no other
     /// prompt seen shared them, nobody waited for them, and the store had no spare page.
     pub publish_skipped: u64,
+    /// **Publications the device was asked for and missed**, after the retry over a page given back: it holds no state at
+    /// the point, or had no room to keep one. A served chat that never attaches shows here why.
+    pub publish_missed: u64,
 }
 
 /// **The prefix cache of one served model**: its tree, the next handle number, the pins and the
@@ -1435,6 +1448,7 @@ impl SharedPrefixes {
     /// leader until one lands again.
     pub fn publication_missed(&mut self) {
         self.last_publication = Some(false);
+        self.counts.publish_missed = self.counts.publish_missed.saturating_add(1);
         self.leader_epoch = self.leader_epoch.wrapping_add(1);
     }
 
@@ -1809,7 +1823,7 @@ impl SharedPrefixes {
     ///
     /// - a newcomer was put off for this point ([`Self::want_from_leaders`]); or
     /// - **another prompt seen attaches here deepest**: more prompts other than this one could
-    ///   attach at `point` than at `point + chunk`, so at least one of them shares this prompt to
+    ///   attach at `point` than at the next point this prompt publishes, so at least one of them shares this prompt to
     ///   `point` and no further — a copy of the prompt, the next of a shared system message, a
     ///   prompt beside it in the queue. **Not where that one alone ended there and this prompt goes on**: it is the
     ///   turn before of the same conversation, and the turn after attaches where this prompt ends (ADR-0053 amendment
@@ -1840,6 +1854,7 @@ impl SharedPrefixes {
             prompt,
             point,
             chunk,
+            next,
             end,
             leader,
         } = want;
@@ -1875,8 +1890,12 @@ impl SharedPrefixes {
             { self.seen.at(key_at(at)) }.saturating_sub(u32::from(at < prompt))
         };
         let repeat = prompt.saturating_sub(1) / chunk * chunk;
-        let here = others(point).saturating_sub(others(point + chunk));
-        let turn_before = here == 1 && point < repeat && self.seen.one_answered_ends(key_at(point));
+        let here = others(point).saturating_sub(others(next));
+        let turn_before = here == 1
+            && point < repeat
+            && (point..next.max(point + 1))
+                .step_by(chunk)
+                .any(|at| self.seen.one_answered_ends(key_at(at)));
         if here > 0 && !turn_before {
             return Weight::Wanted;
         }
@@ -2738,6 +2757,7 @@ mod tests {
             prompt: tokens.len(),
             point,
             chunk: 256,
+            next: point + 256,
             end,
             leader,
         };
@@ -2867,6 +2887,7 @@ mod tests {
                     prompt: prompt.len(),
                     point,
                     chunk: 256,
+                    next: point + 256,
                     end,
                     leader: 0,
                 };
@@ -3043,6 +3064,7 @@ mod tests {
                     prompt: prompt.len(),
                     point,
                     chunk: 256,
+                    next: point + 256,
                     end: 512,
                     leader: 0,
                 })
@@ -3077,6 +3099,7 @@ mod tests {
                 prompt: exact.len(),
                 point,
                 chunk: 256,
+                next: point + 256,
                 end: 512,
                 leader: 0,
             })
@@ -3137,6 +3160,7 @@ mod tests {
                     prompt: prompt.len(),
                     point: 512,
                     chunk: 256,
+                    next: 768,
                     end: 512,
                     leader: 0,
                 }));
@@ -3353,6 +3377,7 @@ mod tests {
         // A missed publication holds nobody until one lands; each moves the epoch.
         let epoch = blocks.leader_epoch();
         blocks.publication_missed();
+        assert_eq!(blocks.counts.publish_missed, 1);
         assert_eq!(blocks.awaited(key, &longer, 128, 0, since), 0);
         assert_ne!(blocks.leader_epoch(), epoch);
         let epoch = blocks.leader_epoch();

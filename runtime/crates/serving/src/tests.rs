@@ -3271,8 +3271,10 @@ struct ScriptedSteps {
     /// The snapshot grid the store answers ([`PREFILL_CHUNK`] unless a test moves it).
     snapshot_grid: usize,
     snapshot_in_pass: bool,
-    /// The store promises exact cuts on its grid (`SnapshotStore::cut_exact`); no real backend does yet.
+    /// The store promises exact cuts on its grid (`SnapshotStore::cut_exact`).
     snapshot_cut_exact: bool,
+    /// ... of a recurrence that folds its rows one by one (`SnapshotStore::row_by_row`).
+    snapshot_row_by_row: bool,
     /// The engine's tail balance (`BackendRules::tail_balance`), `None` unless a test sets one.
     tail_balance: Option<crate::concurrent::TailBalance>,
     /// **Its handles attach only at their own end with no store** (ABI 73, a ring's handles): what the plugin executor
@@ -3677,6 +3679,7 @@ impl ScriptedSteps {
             snapshot_grid: PREFILL_CHUNK,
             snapshot_in_pass: false,
             snapshot_cut_exact: false,
+            snapshot_row_by_row: false,
             tail_balance: None,
             at_own_end: false,
             ends_only: false,
@@ -4035,6 +4038,12 @@ impl ScriptedSteps {
     fn promising_exact_cuts(mut self) -> Self {
         self.snapshot_cut_exact = true;
         self
+    }
+
+    /// The store of a recurrence that folds its rows one by one: both words, one snapshot kept inside a pass.
+    fn folding_row_by_row(mut self) -> Self {
+        self.snapshot_row_by_row = true;
+        self.promising_exact_cuts().snapshots_in_a_pass()
     }
 
     /// Refuses the next `drops` drops, the backend keeping the handles.
@@ -5645,6 +5654,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 grid: self.snapshot_grid,
                 in_pass: self.snapshot_in_pass,
                 cut_exact: self.snapshot_cut_exact,
+                row_by_row: self.snapshot_row_by_row,
             }
         })
     }
@@ -5681,9 +5691,15 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         // **A snapshot stands at exactly the seat's position, and takes a free page** (ADR-0053).
         if let Some(pages) = self.snapshot_pages.filter(|_| !self.rewinds)
             && (if self.snapshot_in_pass {
-                // ABI 34: any grid point the last pass crossed, the seat past it
-                self.held.get(seat).copied().unwrap_or(0) < positions
+                // ABI 34: any grid point the last pass crossed, the seat past it; of a recurrence that folds its rows
+                // one by one, only the point the device kept and the seat's own end
+                let held = self.held.get(seat).copied().unwrap_or(0);
+                let kept = tenta_schedule::nemochonk::kept_snapshot(held as u64);
+                held < positions
                     || !positions.is_multiple_of(self.snapshot_grid)
+                    || (self.snapshot_row_by_row
+                        && held != positions
+                        && kept != Some(positions as u64))
             } else {
                 // a standing store: only where the seat stands, on the grid the store states (the chunk's, or a
                 // finer one where the backend promises a cut there moves no bit)
@@ -11495,6 +11511,52 @@ fn a_seat_that_cannot_rewind_is_reused_whole_or_not_at_all() {
         PREFILL_CHUNK,
         "a model that can rewind stopped reusing the prefix it shares"
     );
+}
+
+/// **A seat that cannot rewind goes on where it stands where a prompt may start anywhere**: a turn's answer seldom ends on
+/// the chunk grid, so a prompt that continued all of a warm seat was read again from its first token. Its first pass starts
+/// at the seat's end and ends on the chunk grid, with no cut, and it answers as a cold run. Under the promise of
+/// exact cuts alone the seat is given up (a delta recurrence's passes start on a group's origin); a prompt that leaves the
+/// seat's context gives it up under both.
+///
+/// **Mutations.** Ask `seats_go_on_where_they_stand` for the exact cuts alone: the store of a delta recurrence reuses it.
+/// Round what the seat holds to the chunk: the store with it reuses nothing.
+#[test]
+fn a_seat_that_cannot_rewind_goes_on_where_it_stands_where_a_prompt_starts_anywhere() {
+    let prompt = prompt_tokens_of(&long_generation());
+    let held = &prompt[..2 * PREFILL_CHUNK + 13];
+    let world = |anywhere: bool| {
+        let steps = ScriptedSteps::new(vec![0; 64])
+            .not_rewinding()
+            .snapshotting(8)
+            .on_snapshot_grid(16);
+        ConcurrentWorld::over(if anywhere {
+            steps.folding_row_by_row()
+        } else {
+            steps.promising_exact_cuts()
+        })
+        .expect("a one-seat world")
+    };
+    let cold = run_one(&mut world(true), &long_generation()).expect("cold");
+    for (anywhere, reused) in [(true, held.len()), (false, 0)] {
+        let mut warm = world(anywhere);
+        hold_context(&warm, 0, held);
+        let answered = run_one(&mut warm, &long_generation()).expect("answered");
+        assert_eq!(answered.reused_prefix_tokens(), reused, "{anywhere}");
+        let (from, length, _) = warm.steps.borrow().prefilled[0];
+        assert_eq!(from as usize, reused);
+        assert_eq!(
+            from as usize + length,
+            (reused / PREFILL_CHUNK + 1) * PREFILL_CHUNK
+        );
+        assert_eq!(answered.committed_tokens(), cold.committed_tokens());
+        let mut left = world(anywhere);
+        let mut other = held.to_vec();
+        other[held.len() - 1] ^= 1;
+        hold_context(&left, 0, &other);
+        let answered = run_one(&mut left, &long_generation()).expect("answered");
+        assert_eq!(answered.reused_prefix_tokens(), 0, "{anywhere}");
+    }
 }
 
 /// **A seat that stands only at its own end is reused whole or not at all** (the review of AMD's ring switch, High): a
@@ -18699,6 +18761,7 @@ fn the_stats_report_writes_the_contract_shape() {
                     branch_published: 3,
                     snapshot_evicted: 4,
                     publish_skipped: 5,
+                    publish_missed: 6,
                 }),
                 drafter_attached: true,
                 start: Some(crate::stats::StartFigures {
@@ -18772,7 +18835,7 @@ fn the_stats_report_writes_the_contract_shape() {
          {\"name\":\"chat \\\"7b\\\"\",\"seats\":{\"total\":2,\"busy\":1},\
          \"kv\":{\"blocks_total\":1024,\"blocks_free\":700,\"blocks_used\":324,\"window_tokens\":8192},\
          \"prefix_cache\":{\"lookups\":9,\"hits\":7,\"reused_tokens\":14336,\"published\":2,\
-         \"subsumed\":1,\"evicted\":0,\"live\":1,\"branch_published\":3,\"snapshot_evicted\":4,\"publish_skipped\":5},\
+         \"subsumed\":1,\"evicted\":0,\"live\":1,\"branch_published\":3,\"snapshot_evicted\":4,\"publish_skipped\":5,\"publish_missed\":6},\
          \"drafter_attached\":true,\"start\":{\"placement\":{\"weights\":11,\"weights_on_card\":7,\
          \"weights_in_host\":3,\"weights_on_disk\":1,\"cache_bytes\":20,\"cache_on_card\":19,\"on_card_total\":40},\
          \"drafter\":{\"id\":\"d\\\"1\",\"kind\":\"dflash\",\"device_bytes\":500,\"rank_bytes\":[300,200],\
@@ -23358,6 +23421,113 @@ fn a_prompt_with_no_stable_prefix_makes_no_end_cut() {
     assert_eq!(published, vec![chunk_point]);
 }
 
+/// **A store that keeps one snapshot inside a pass is asked for that one alone, and no pass is cut for it**: a chat's
+/// prompt runs on its chunk grid as without a cache, whether the kept point lies in its last chunk, in the one before
+/// or on the grid between them, one snapshot is published there, and each later turn attaches where the turn before
+/// kept its own and answers as a cold run.
+///
+/// **Mutations.** Publish at every grid point of the store: the fixture refuses all but the kept one, so the asks
+/// outnumber the prompts. Cut the last chunk as for a standing store: the passes are not the chunk grid's.
+#[test]
+fn a_store_that_keeps_one_snapshot_inside_a_pass_is_asked_for_that_one_alone() {
+    let world = || {
+        let mut world = ConcurrentWorld::over(
+            ScriptedSteps::new(vec![0; 64])
+                .not_rewinding()
+                .snapshotting(8)
+                .on_snapshot_grid(32)
+                .folding_row_by_row(),
+        )
+        .expect("a one-seat world");
+        world.template = crate::fixture::FixtureTemplate::opening("");
+        world
+    };
+    let ask =
+        |turns: &[PromptTurn]| ServingRequest::generation(credential(), MODEL, turns.to_vec());
+    let around = "user:".len() + "\n".len();
+    for (prompt, kept) in [(485, 448), (517, 480), (540, 512)] {
+        let question = "Witaj ".repeat(90)[..prompt - around].to_owned();
+        let mut turns = vec![PromptTurn::of("user", &question)];
+        let mut chat = world();
+        let first = run_one(&mut chat, &ask(&turns)).expect("turn 1");
+        assert_eq!(first.prompt_tokens(), prompt);
+        let passes = chat.steps.borrow().prefilled.clone();
+        let ends: Vec<usize> = { passes.iter() }
+            .map(|(from, length, _)| *from as usize + *length)
+            .collect();
+        let whole: Vec<usize> = { (PREFILL_CHUNK..prompt).step_by(PREFILL_CHUNK) }
+            .chain([prompt])
+            .collect();
+        assert_eq!(ends, whole, "a pass was cut for the snapshot");
+        let mut stands = kept;
+        for (turn, (answer, next)) in [("a", "A dalej?"), ("b", "I co potem bylo?")]
+            .into_iter()
+            .enumerate()
+        {
+            let published = share_words(&chat, "publish");
+            assert_eq!(published.len(), turn + 1, "{prompt}: {published:?}");
+            let (handle, _, positions) = published[turn];
+            assert_eq!(positions, stands, "{prompt}");
+            turns.push(PromptTurn::of("assistant", answer));
+            turns.push(PromptTurn::of("user", next));
+            let later = run_one(&mut chat, &ask(&turns)).expect("a later turn");
+            let attached = share_words(&chat, "attach");
+            assert_eq!(attached.last(), Some(&(handle, 0, stands)), "{prompt}");
+            assert_eq!(later.reused_prefix_tokens(), stands);
+            let alone = run_one(&mut world(), &ask(&turns)).expect("the same turn, cold");
+            assert_eq!(later.committed_tokens(), alone.committed_tokens());
+            let end = later.prompt_tokens() as u64;
+            stands = tenta_schedule::nemochonk::kept_snapshot(end).expect("long enough") as usize;
+        }
+    }
+}
+
+/// **A beginning several chats share is published for the third where a snapshot stands only at chunk ends**: the second
+/// chat finds that the first shared its first chunk and parted before the second one's end, so it publishes the chunk
+/// point between, and the third attaches there. Weighed one unit of the store's finer grid on, where no snapshot can be
+/// taken, both shared that unit too and nobody ever published it. Held for a store cut at the prompt's end and for one
+/// that keeps a snapshot inside a pass.
+///
+/// **Mutation.** Weigh against one unit of the grid on: the third chat attaches nowhere.
+#[test]
+fn a_beginning_several_chats_share_is_published_at_the_chunk_end_it_covers() {
+    let ask = |question: &str| {
+        let shared = "Mow krotko. ".repeat(40)[..300].to_owned();
+        let turns = vec![
+            PromptTurn::of("system", &shared),
+            PromptTurn::of("user", &question.repeat(40)[..160]),
+        ];
+        ServingRequest::generation(credential(), MODEL, turns)
+    };
+    // the system message's 308 tokens cover two chunks and a part of the third
+    let covered = 2 * PREFILL_CHUNK;
+    for row_by_row in [false, true] {
+        let steps = ScriptedSteps::new(vec![0; 64])
+            .not_rewinding()
+            .snapshotting(8);
+        let mut world = ConcurrentWorld::over(if row_by_row {
+            steps.on_snapshot_grid(32).folding_row_by_row()
+        } else {
+            steps.on_snapshot_grid(16).promising_exact_cuts()
+        })
+        .expect("a one-seat world");
+        world.template = crate::fixture::FixtureTemplate::opening("");
+        for (question, reused) in [("Kto? ", 0), ("Gdzie? ", 0), ("Dlaczego? ", covered)] {
+            let answered = run_one(&mut world, &ask(question)).expect("answered");
+            assert_eq!(
+                answered.reused_prefix_tokens(),
+                reused,
+                "{question} {row_by_row}"
+            );
+        }
+        let published = share_words(&world, "publish");
+        let shared = { published.iter() }
+            .filter(|(_, _, positions)| *positions == covered)
+            .count();
+        assert_eq!(shared, 1, "the shared beginning is published once");
+    }
+}
+
 /// **A prompt whose last turn is not a user's is measured against one more user turn too** (the coordinator's
 /// ruling of 2026-11-20 on Qwen3.5 0.8B's last-query logic: an assistant turn after the last user query is
 /// rendered with its reasoning block and without it once a later user turn exists, so a following user turn shares
@@ -24812,8 +24982,13 @@ fn a_full_snapshot_store_gives_back_the_oldest_snapshot_first() {
     );
     let counts = world.runtime.prefix_cache_counts().expect("a live cache");
     assert_eq!(
-        (counts.published, counts.snapshot_evicted, counts.live),
-        (2, 1, 1)
+        (
+            counts.published,
+            counts.snapshot_evicted,
+            counts.publish_missed,
+            counts.live
+        ),
+        (2, 1, 0, 1)
     );
 }
 

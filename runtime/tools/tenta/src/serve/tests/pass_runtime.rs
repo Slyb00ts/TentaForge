@@ -257,6 +257,7 @@ impl ModelStepExecutor for PooledExecutor {
             grid: CHUNK_TOKENS,
             in_pass: false,
             cut_exact: false,
+            row_by_row: false,
         })
     }
 

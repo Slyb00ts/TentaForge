@@ -526,7 +526,31 @@ pub fn recurrent_seat_state_bytes(
     if shape.recurrence_present == 0 {
         return None;
     }
+    if shape.gdp != [0; 4] {
+        return gdp_seat_state_bytes(shape);
+    }
     resident_seat_parts(shape, 0, false).map(|(_, state)| state)
+}
+
+/// The same of a GDP shape (NemoChonk Nano): a matrix a head and the convolution's past rows, for every layer its schedule
+/// does not name as attending.
+fn gdp_seat_state_bytes(shape: &tenta_device::plugin::repr::ModelShapeRepr) -> Option<u64> {
+    let [attends, value, corrections, _] = shape.gdp;
+    let key = shape
+        .recurrence_key_heads
+        .checked_mul(shape.recurrence_state)?;
+    let rows = shape.recurrence_value_heads.checked_mul(value)?;
+    let matrices = rows.checked_mul(shape.recurrence_state)?;
+    let channels = key.checked_add(corrections.checked_mul(key.checked_add(rows)?)?)?;
+    let past = shape
+        .recurrence_conv_kernel
+        .saturating_sub(1)
+        .checked_mul(channels)?;
+    let recurrent = shape.layers.checked_sub(u64::from(attends.count_ones()))?;
+    matrices
+        .checked_add(past)?
+        .checked_mul(4)?
+        .checked_mul(recurrent)
 }
 
 /// **The reserve a CPU-only graph server leaves the operating system** (S4-4(b), S4d E1):

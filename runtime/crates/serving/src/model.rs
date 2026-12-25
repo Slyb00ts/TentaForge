@@ -838,6 +838,17 @@ impl AdmittedModel {
         self.declared_shape().is_ok_and(|shape| shape.rewinds())
     }
 
+    /// **Whether the admitted model's recurrence folds its rows one by one** (a GDP schedule): a delta recurrence folds a
+    /// prompt's rows in groups, so its passes start on a group's origin alone.
+    #[must_use]
+    pub fn folds_row_by_row(&self) -> bool {
+        self.declared_shape().is_ok_and(|shape| {
+            shape
+                .recurrence
+                .is_some_and(|recurrence| recurrence.gdp.is_some())
+        })
+    }
+
     /// **Whether any layer of the admitted model reads its keys and values through a window** (a sliding layer): the
     /// model a device declaring `prefix-at-own-end` (ABI 73) holds as rings, whose handles attach only at their own end.
     #[must_use]

@@ -369,7 +369,7 @@ impl NanoOperators {
                 }
                 Some((id, false)) => match pass {
                     NanoTurn::Row => self.queue_recurrent(id)?,
-                    _ => self.queue_recurrent_rows(id, pass)?,
+                    _ => self.queue_recurrent_rows(id, pass, || Ok(()))?,
                 },
             };
             self.follow(index, pass, &update)?;

@@ -22,7 +22,7 @@
 use super::super::STREAMS;
 use super::super::products::PromptShape;
 use super::passes::{Piece, packed};
-use super::session::PassEnd;
+use super::session::{PassEnd, StateKept};
 use super::{MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
 use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
@@ -45,6 +45,9 @@ use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParams
 #[path = "nano_drafts.rs"]
 mod drafts;
 pub use drafts::{HeadInput, Readout};
+#[path = "nano_pages.rs"]
+mod pages;
+pub(crate) use pages::PageCopy;
 #[path = "nano_verify.rs"]
 mod verify;
 pub use verify::SpanRun;
@@ -373,8 +376,10 @@ struct Run {
     scores: Option<usize>,
     /// The rows of the run whose readouts stay for the prediction head.
     left: drafts::LeftReadouts,
-    /// The run is the first of a chunk that may be given up, so it leaves the seat's record alone and walks a copy.
-    opens: bool,
+    /// The run is the first of a chunk that may be given up, so it leaves the seat's record alone and walks it in this copy.
+    walks: Option<usize>,
+    /// The state behind so many rows of the run is kept in this copy.
+    keeps: Option<(usize, usize)>,
     /// The chunk is committed behind this run: the copy becomes the seat's record.
     adopts: bool,
 }
@@ -425,6 +430,8 @@ struct StageCard {
     times: Vec<f32>,
     /// On the last of several stages.
     rounds: Option<RoundEnds>,
+    /// The parts of pages that wait for a prompt pass.
+    due: Vec<pages::DuePart>,
     shared: Arc<Shared>,
 }
 
@@ -675,9 +682,9 @@ impl PassRoad<Pass> for StageCard {
     }
 
     fn begin(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {
-        for run in pass.iter().filter(|run| run.opens) {
-            if !self.session.shadow(run.life.seat)? {
-                return Err("no Nano record is left for a prompt that may stop".into());
+        for run in pass {
+            if let Some(copy) = run.walks {
+                self.session.shadow(run.life.seat, copy)?;
             }
         }
         let rows = rows_of(pass);
@@ -689,7 +696,11 @@ impl PassRoad<Pass> for StageCard {
     fn go_on(&mut self, pass: &Pass, until: Option<Instant>) -> Result<bool, EngineError> {
         let scored = (0..pass.len()).filter(|&run| pass[run].scores.is_some());
         let scored: Vec<_> = scored.collect();
-        self.session.walk_pass(&runs_of(pass), &scored, until)
+        let kept =
+            |(run, own): (usize, &Run)| own.keeps.map(|(rows, copy)| StateKept { run, rows, copy });
+        let keeps: Vec<_> = pass.iter().enumerate().filter_map(kept).collect();
+        self.session
+            .walk_pass(&runs_of(pass), (&scored, &keeps), until)
     }
 
     fn end(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {
@@ -729,7 +740,7 @@ impl PassRoad<Pass> for StageCard {
         for run in pass.iter().filter(|run| run.adopts) {
             self.session.adopt(run.life.seat)?;
         }
-        Ok(())
+        self.parts_behind(number)
     }
 
     fn skip(&mut self, number: usize) {
@@ -773,19 +784,21 @@ struct Chunk {
     left: drafts::LeftReadouts,
     /// The numbers of the first and the last pass that have rows of it.
     passes: [usize; 2],
+    /// The copies that its passes walk and keep a state in.
+    copies: pages::ChunkCopies,
 }
 
 /// A prompt call that is not committed.
 struct Call {
     chunks: Vec<Chunk>,
     passes: Range<usize>,
-    /// The call may be given up, so its passes walk copies of the seats' records.
+    /// The call may be given up, so its passes walk the seats' records in copies.
     walks: bool,
 }
 
 /// The seats of a target over its stages. A target that is no span is one stage.
 pub struct NanoSpan {
-    queues: StageQueues<Stage>,
+    queues: Arc<StageQueues<Stage>>,
     /// `None` on no card.
     shared: Option<Arc<Shared>>,
     cards: Vec<Arc<Card>>,
@@ -801,8 +814,8 @@ pub struct NanoSpan {
     passes: usize,
     /// The last walk that each stage was given, and the decode groups that went before it.
     walks: (Vec<Queued>, usize),
-    /// The seats whose passes may walk a copy of their record at once.
-    copies: usize,
+    /// The copies of a seat's record.
+    copies: pages::Copies,
     memory: Mutex<SeatMemory>,
     /// The cache of the first stage.
     cache: Option<DeviceBuffer>,
@@ -893,6 +906,7 @@ impl NanoSpan {
                     link,
                     times: Vec::new(),
                     rounds: rounds.transpose()?,
+                    due: Vec::new(),
                     shared,
                 };
                 Ok(Stage::new(card))
@@ -904,7 +918,7 @@ impl NanoSpan {
             lanes.prompts.fail();
         };
         Ok(Self {
-            queues: StageQueues::new(stages, Stage::idle, ends)?,
+            queues: Arc::new(StageQueues::new(stages, Stage::idle, ends)?),
             shared: Some(shared),
             cards,
             block_rows,
@@ -915,7 +929,7 @@ impl NanoSpan {
             groups: 0,
             passes: 0,
             walks: (Vec::new(), 0),
-            copies: places.copies,
+            copies: pages::Copies::new(places.copies, places.seats),
             memory: Mutex::new(memory),
             cache,
             call: None,
@@ -930,7 +944,7 @@ impl NanoSpan {
     #[cfg(test)]
     pub(crate) fn of_no_stage(block_rows: usize) -> Self {
         Self {
-            queues: StageQueues::new(Vec::new(), Stage::idle, || {}).unwrap(),
+            queues: Arc::new(StageQueues::new(Vec::new(), Stage::idle, || {}).unwrap()),
             shared: None,
             cards: Vec::new(),
             block_rows,
@@ -941,7 +955,7 @@ impl NanoSpan {
             groups: 0,
             passes: 0,
             walks: (Vec::new(), 0),
-            copies: 0,
+            copies: pages::Copies::default(),
             memory: Mutex::new(SeatMemory::new(
                 &NanoSeatPlaces::alone(1),
                 0,
@@ -1127,6 +1141,7 @@ impl NanoSpan {
         self.leave_prompt(seat)?;
         self.end_prompts(&[seat])?;
         self.tries.forget(seat);
+        self.copies.forget(seat);
         let mut seats = self.seats()?;
         let seat = seats.get_mut(seat).ok_or_else(invalid)?;
         *seat = Seat {
@@ -1535,7 +1550,8 @@ impl NanoSpan {
     ) -> Result<bool, EngineError> {
         self.queues.standing()?;
         let asked = Instant::now();
-        let budget = budget.filter(|budget| *budget < NOBODY_WAITS && chunks.len() <= self.copies);
+        let budget =
+            budget.filter(|budget| *budget < NOBODY_WAITS && chunks.len() <= self.copies());
         if !self.goes_on(chunks, scored) {
             self.give_up()?;
             self.open_call(chunks, scored, budget.is_some())?;
@@ -1576,7 +1592,7 @@ impl NanoSpan {
     /// The most chunks of a call that may stop.
     #[must_use]
     pub const fn copies(&self) -> usize {
-        self.copies
+        self.copies.count()
     }
 
     /// The greedy picks of the kept rows of the last prompt call.
@@ -1679,8 +1695,10 @@ impl NanoSpan {
                 scores: scored.contains(&index),
                 left: Vec::new(),
                 passes: [0; 2],
+                copies: pages::ChunkCopies::default(),
             });
         }
+        self.copies.hand_out(&mut open, walks);
         for chunk in &mut open {
             let rows = chunk.tokens.len();
             chunk.left = self.drafts.left(chunk.life.seat, rows);
@@ -1714,12 +1732,13 @@ impl NanoSpan {
                     .filter(|(row, _)| piece.rows.contains(row));
                 let left = left.map(|(row, own)| (row - piece.rows.start, own.clone()));
                 Run {
+                    walks: chunk.copies.walks.filter(|_| opens),
+                    keeps: chunk.copies.keeps_in(&piece.rows, number),
                     life: chunk.life,
                     left: left.collect(),
                     tokens: Arc::clone(&chunk.tokens),
                     rows: piece.rows,
                     scores: place.filter(|_| ends).map(Shared::prompt_place),
-                    opens: walks && opens,
                     adopts: false,
                 }
             };
@@ -1748,6 +1767,7 @@ impl NanoSpan {
                 seats[seat].position += chunk.tokens.len();
                 seats[seat].behind = last + 1;
             }
+            self.copies.commit(chunk);
             if call.walks {
                 self.queues
                     .push_all(move |stage| stage.commit(seat, last))?;
@@ -1786,6 +1806,8 @@ impl NanoSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nano_attention::PICKS;
+    use crate::nano_seats::record_layout;
 
     /// More rows or fewer stages make wider passes, none is wider than a block, and a short prompt stays one pass.
     #[test]
@@ -1858,7 +1880,7 @@ mod tests {
                         seats: SEATS,
                         window: WINDOW,
                         blocks: SEATS * WINDOW,
-                        copies: SEATS,
+                        copies: 2 * SEATS,
                         grows: false,
                     },
                 };
@@ -2209,6 +2231,485 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// The rows of a prompt behind the last multiple of 32 under its end, on both sides of every tile that the products and
+    /// the recurrence cut so few rows into.
+    const TAILS: [usize; 2 * SEATS] = [1, 32, 7, 8, 9, 16, 17, 31];
+    /// Positions where another request may leave a seat, and how many rows of the next one come together there.
+    const TURNS: [(usize, usize); 2 * SEATS] = [
+        (1, 1),
+        (5, 63),
+        (333, 64),
+        (1031, 65),
+        (2047, 1),
+        (2049, 129),
+        (2051, 9),
+        (2390, 128),
+    ];
+
+    /// Run the next chunk of each seat in one call, up to `ends`, and answer the streams behind their last rows.
+    fn up_to(
+        span: &mut NanoSpan,
+        ends: &[(usize, usize)],
+        budget: Option<Duration>,
+        mut between: impl FnMut(&mut NanoSpan),
+    ) -> Vec<Vec<u8>> {
+        let starts: Vec<_> = ends.iter().map(|&(seat, _)| span.position(seat)).collect();
+        let spans: Vec<_> = starts
+            .iter()
+            .zip(ends)
+            .map(|(&s, &(_, end))| s..end)
+            .collect();
+        let own: Vec<_> = ends
+            .iter()
+            .zip(&starts)
+            .map(|(&(seat, end), start)| tokens(span, seat, end - start))
+            .collect();
+        let chunks = own.iter().zip(ends);
+        let chunks: Vec<_> = chunks
+            .map(|(tokens, &(seat, _))| SeatRows { seat, tokens })
+            .collect();
+        while span.prompt(&chunks, &[], budget).unwrap() {
+            between(span);
+        }
+        span.walk(None).unwrap();
+        let last = packed(&spans, span.block_rows()).pop().unwrap();
+        let rows: usize = last.iter().map(|piece| piece.rows.len()).sum();
+        let behind = last.iter().scan(0, |end, piece| {
+            *end += piece.rows.len();
+            Some(*end - 1)
+        });
+        let behind: Vec<_> = behind.collect();
+        let streams = span.ask(move |session| {
+            let streams = session.streams(session.prompt_turn(rows))?;
+            let read = |&row: &usize| {
+                let mut bytes = vec![0; STREAMS];
+                streams.view(row * STREAMS, STREAMS)?.read(&mut bytes)?;
+                Ok(bytes)
+            };
+            behind
+                .iter()
+                .map(read)
+                .collect::<Result<Vec<_>, EngineError>>()
+        });
+        let ended = last.iter().map(|piece| piece.chunk).collect::<Vec<_>>();
+        assert!(ended.is_sorted() && ended.last() == Some(&(ends.len() - 1)));
+        streams.unwrap().pop().unwrap()
+    }
+
+    /// The state in a page of `span`, in the order that one card would keep it in.
+    fn state(span: &NanoSpan, page: &[u8]) -> Vec<u8> {
+        let stages = span.queues.ask(|stage| Ok(stage.card.session.layers()));
+        let stages = stages.unwrap();
+        let whole = record_layout(&(0..stages.last().unwrap().end)).unwrap();
+        let mut state = vec![0; page.len()];
+        let (mut at, mut moved) = (0, 0);
+        for layers in stages {
+            let own = record_layout(&layers).unwrap();
+            for layer in layers {
+                // a layer without a recurrence has no state
+                let Ok(from) = own.ranges(layer) else {
+                    continue;
+                };
+                let to = whole.ranges(layer).unwrap();
+                let behind = [[0, 0], [own.lengths()[0], whole.lengths()[0]]];
+                for ((from, to), [own, whole]) in from.into_iter().zip(to).zip(behind) {
+                    moved += from.len();
+                    let from = at + own + from.start..at + own + from.end;
+                    state[whole + to.start..whole + to.end].copy_from_slice(&page[from]);
+                }
+            }
+            at += own.lengths().iter().sum::<usize>();
+        }
+        assert_eq!((at, moved), (page.len(), page.len()));
+        state
+    }
+
+    /// Everything that a prompt leaves of a seat: the stream of its last row, its state, and the streams of two rows more.
+    fn leaves(span: &mut NanoSpan, seats: &[usize], last: Vec<Vec<u8>>) -> Vec<[Vec<u8>; 4]> {
+        assert_eq!(last.len(), seats.len());
+        let read = |&seat: &usize| state(span, &span.page(seat).unwrap());
+        let states: Vec<_> = seats.iter().map(read).collect();
+        let mut rows = ends(span, seats.iter().copied());
+        let second = rows.split_off(seats.len());
+        let rows = rows.into_iter().zip(second);
+        let left = last.into_iter().zip(states).zip(rows);
+        left.map(|((last, state), (row, second))| [last, state, row, second])
+            .collect()
+    }
+
+    /// **A prompt leaves the same bits wherever it is cut**, which `SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT` promises the
+    /// host of the seats. Cut at the last multiple of 32 under its end, on either side of the selection's start, it leaves
+    /// what the whole prompt does: alone, with its last rows in a call of all seats, stopped at every layer beside another
+    /// seat's rows, and in another seat's life that goes on from the page and the cache blocks of the first. So does one that
+    /// goes on at any position.
+    #[test]
+    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    fn a_prompt_leaves_the_same_bits_wherever_it_is_cut() {
+        const GRID: usize = 32;
+        let none = |_: &mut NanoSpan| ();
+        let mut targets = targets(&[&[8], &[4, 8]]);
+        let card = Arc::clone(targets[0].card(0).unwrap());
+        let bytes = targets[0].page_bytes();
+        let page = Arc::new(card.alloc_pinned(bytes).unwrap());
+        for (base, tails) in [960, 2400]
+            .into_iter()
+            .flat_map(|base| TAILS.chunks(SEATS).map(move |t| (base, t)))
+        {
+            // seat, cut and end
+            let prompts: Vec<_> = tails
+                .iter()
+                .enumerate()
+                .map(|(seat, tail)| (seat, base + seat * GRID, base + seat * GRID + tail))
+                .collect();
+            let whole: Vec<_> = {
+                let span = &mut targets[0];
+                start(span);
+                let one = |&(seat, _, end): &(usize, usize, usize)| {
+                    let last = up_to(span, &[(seat, end)], None, none);
+                    leaves(span, &[seat], last).pop().unwrap()
+                };
+                prompts.iter().map(one).collect()
+            };
+            assert!((1..whole.len()).all(|n| !whole[..n].contains(&whole[n])));
+            for span in &mut targets {
+                let stages = span.queues.len();
+                let check = |seat: usize, left: &[Vec<u8>; 4], road: &str| {
+                    for (part, (left, whole)) in left.iter().zip(&whole[seat]).enumerate() {
+                        let (_, cut, end) = prompts[seat];
+                        assert!(
+                            left == whole,
+                            "part {part} of {cut} and {} rows, {road}, {stages} stages",
+                            end - cut
+                        );
+                    }
+                };
+                start(span);
+                for &(seat, cut, end) in &prompts {
+                    up_to(span, &[(seat, cut)], None, none);
+                    let last = up_to(span, &[(seat, end)], None, none);
+                    check(seat, &leaves(span, &[seat], last)[0], "alone");
+                }
+                start(span);
+                let every: Vec<_> = (0..SEATS).collect();
+                let cuts: Vec<_> = prompts.iter().map(|&(seat, cut, _)| (seat, cut)).collect();
+                let ends: Vec<_> = prompts.iter().map(|&(seat, _, end)| (seat, end)).collect();
+                up_to(span, &cuts, None, none);
+                let last = up_to(span, &ends, None, none);
+                for (seat, left) in leaves(span, &every, last).iter().enumerate() {
+                    check(seat, left, "in a call of all seats");
+                }
+                start(span);
+                let writer = SEATS - 1;
+                let beside = |span: &mut NanoSpan| {
+                    span.step(&[row(span, writer)]).unwrap();
+                };
+                let zero = Some(Duration::ZERO);
+                up_to(span, &cuts[..writer], zero, beside);
+                let last = up_to(span, &ends[..writer], zero, beside);
+                for (seat, left) in leaves(span, &every[..writer], last).iter().enumerate() {
+                    check(seat, left, "beside another seat's rows");
+                }
+                // a page asked for while the prompt waits on the later stages: another seat goes on from it, or somebody wants it
+                for &(seat, cut, _) in &prompts[..writer - 1] {
+                    start(span);
+                    let chunk = tokens(span, seat, cut);
+                    let chunk = [SeatRows {
+                        seat,
+                        tokens: &chunk,
+                    }];
+                    while span.prompt(&chunk, &[], zero).unwrap() {
+                        beside(span);
+                    }
+                    let out = span.read_page(seat, &page).unwrap();
+                    beside(span);
+                    let due = span.queues.ask(|stage| Ok(stage.card.due.len()));
+                    assert_eq!(due.unwrap().iter().sum::<usize>(), stages - 1);
+                    let other = writer - 1;
+                    if seat == 0 {
+                        out.wait().unwrap();
+                    } else {
+                        span.start_at(other, cut).unwrap();
+                        span.write_page(other, &page).unwrap().wait().unwrap();
+                        assert!(span.page(other).unwrap() == page.as_slice());
+                    }
+                    assert!(out.is_complete() && span.page(seat).unwrap() == page.as_slice());
+                }
+                for &(seat, cut, end) in &prompts {
+                    start(span);
+                    let known = cut / POSITIONS;
+                    let blocks = |n: usize| ((WINDOW - 1 - n) * SEATS + seat) as u32;
+                    let (first, others): (Vec<_>, Vec<_>) = (0..WINDOW)
+                        .map(blocks)
+                        .partition(|block| *block as usize / SEATS >= WINDOW - known);
+                    // the page is read behind the prompt, and what the seat does next is queued at once
+                    up_to(span, &[(seat, cut)], None, none);
+                    let clock = Instant::now();
+                    let out = span.read_page(seat, &page).unwrap();
+                    let read = clock.elapsed();
+                    span.place_seat(seat, &others).unwrap();
+                    span.reset(seat).unwrap();
+                    up_to(span, &[(seat, 333)], None, none);
+                    let mut again = first.clone();
+                    again.extend(others.iter().rev());
+                    span.place_seat(seat, &again).unwrap();
+                    let clock = Instant::now();
+                    assert!(matches!(
+                        span.start_at(seat, cut).unwrap(),
+                        PageTake::Taken(_)
+                    ));
+                    let back = span.write_page(seat, &page).unwrap();
+                    let written = clock.elapsed();
+                    let last = up_to(span, &[(seat, end)], None, none);
+                    eprintln!(
+                        "{stages} stages, {cut} and {} rows: a page read in {read:?} and written in {written:?} of the caller's time, with the rows behind it {:?}",
+                        end - cut,
+                        clock.elapsed()
+                    );
+                    out.wait().unwrap();
+                    back.wait().unwrap();
+                    assert!(out.is_complete() && back.is_complete());
+                    let page = page.as_slice().to_vec();
+                    check(seat, &leaves(span, &[seat], last)[0], "from a page");
+                    // the same page through ordinary memory
+                    span.start_at(seat, cut).unwrap();
+                    span.put_page(seat, &page).unwrap();
+                    assert!(span.page(seat).unwrap() == page);
+                    let last = up_to(span, &[(seat, end)], None, none);
+                    check(
+                        seat,
+                        &leaves(span, &[seat], last)[0],
+                        "from a page read at once",
+                    );
+                }
+            }
+        }
+        for turns in TURNS.chunks(SEATS) {
+            let turns: Vec<_> = turns.iter().enumerate().collect();
+            let whole: Vec<_> = {
+                let span = &mut targets[0];
+                start(span);
+                let one = |&(seat, &(at, rows)): &(usize, &(usize, usize))| {
+                    let last = up_to(span, &[(seat, at + rows)], None, none);
+                    leaves(span, &[seat], last).pop().unwrap()
+                };
+                turns.iter().map(one).collect()
+            };
+            for span in &mut targets {
+                start(span);
+                for &(seat, &(at, rows)) in &turns {
+                    up_to(span, &[(seat, at)], None, none);
+                    let last = up_to(span, &[(seat, at + rows)], None, none);
+                    let left = leaves(span, &[seat], last);
+                    assert!(
+                        left[0] == whole[seat],
+                        "{rows} rows from position {at}, alone"
+                    );
+                }
+                start(span);
+                let of = |seat: usize, end: usize| (seat, end);
+                let first: Vec<_> = turns.iter().map(|&(seat, &(at, _))| of(seat, at)).collect();
+                up_to(span, &first, None, none);
+                // the rows on one side of the selection's start share a pass, and the last pass alone is read
+                for side in [false, true] {
+                    let own = turns.iter().filter(|(_, (at, _))| (*at >= PICKS) == side);
+                    let own: Vec<_> = own
+                        .map(|&(seat, &(at, rows))| of(seat, at + rows))
+                        .collect();
+                    let seats: Vec<_> = own.iter().map(|&(seat, _)| seat).collect();
+                    if own.is_empty() {
+                        continue;
+                    }
+                    let last = up_to(span, &own, None, none);
+                    for (left, seat) in leaves(span, &seats, last).iter().zip(&seats) {
+                        assert!(
+                            *left == whole[*seat],
+                            "{:?} in a call of several",
+                            turns[*seat]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ends of the calls of some prompts. The state that each keeps lies inside a pass, in the call before the last, in the
+    /// second pass of a call and at the end of a call, then behind the first and the second row of a call, where the keys begin
+    /// to be selected, and behind a call of one row.
+    const KEEPING: [[&[usize]; SEATS]; 2] = [
+        [&[700], &[1024, 1034], &[2600], &[1056, 1072]],
+        [&[351, 370], &[350, 371], &[2070], &[351, 352, 375]],
+    ];
+
+    /// The seats whose prompts run together, and the one whose rows run beside them, stopped at every layer.
+    const KEPT_BESIDE: [(&[usize], Option<usize>); 7] = [
+        (&[0], None),
+        (&[1], None),
+        (&[2], None),
+        (&[3], None),
+        (&[0, 1, 2, 3], None),
+        (&[0, 1, 2], Some(3)),
+        (&[3], Some(0)),
+    ];
+
+    /// The place at which a prompt of so many rows keeps its state.
+    fn kept_of(prompt: &[usize]) -> usize {
+        let end = *prompt.last().unwrap() as u64;
+        tenta_schedule::nemochonk::kept_snapshot(end).unwrap() as usize
+    }
+
+    /// Read the prompts of some seats call by call, each told where it keeps its state.
+    fn read_keeping(
+        span: &mut NanoSpan,
+        prompts: &[&[usize]; SEATS],
+        (seats, writer): (&[usize], Option<usize>),
+    ) {
+        let calls = seats.iter().map(|&seat| prompts[seat].len()).max();
+        for call in 0..calls.unwrap() {
+            let mut own = Vec::new();
+            for &seat in seats {
+                if let Some(end) = prompts[seat].get(call) {
+                    span.keeps_at(seat, Some(kept_of(prompts[seat])));
+                    own.push((seat, tokens(span, seat, end - span.position(seat))));
+                }
+            }
+            let chunks = own.iter().map(|(seat, tokens)| SeatRows {
+                seat: *seat,
+                tokens,
+            });
+            let chunks: Vec<_> = chunks.collect();
+            while span
+                .prompt(&chunks, &[], writer.map(|_| Duration::ZERO))
+                .unwrap()
+            {
+                span.step(&[row(span, writer.unwrap())]).unwrap();
+            }
+        }
+    }
+
+    /// **The state that a prompt keeps on its way is that of a prompt which ends there**, layer by layer, and the prompt
+    /// leaves what it does where nothing is kept: alone, in a call of all seats, and stopped at every layer beside another
+    /// seat's rows. It stands behind later calls and decode rows, and one that is given up keeps nothing.
+    #[test]
+    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    fn a_prompt_keeps_the_state_of_a_row_that_it_passes() {
+        const LAYERS: usize = 8;
+        let none = |_: &mut NanoSpan| ();
+        let mut targets = targets(&[&[LAYERS], &[4, LAYERS]]);
+        let card = Arc::clone(targets[0].card(0).unwrap());
+        let bytes = targets[0].page_bytes();
+        let pages: Vec<_> = (0..SEATS)
+            .map(|_| Arc::new(card.alloc_pinned(bytes).unwrap()))
+            .collect();
+        let every: Vec<_> = (0..SEATS).collect();
+        let layout = record_layout(&(0..LAYERS)).unwrap();
+        // the layers whose parts of two states are not the same
+        let apart = |a: &[u8], b: &[u8]| -> Vec<usize> {
+            let differs = |layer: &usize| {
+                layout.ranges(*layer).is_ok_and(|[matrix, history]| {
+                    let behind = layout.lengths()[0];
+                    let history = behind + history.start..behind + history.end;
+                    [matrix, history]
+                        .into_iter()
+                        .any(|part| a[part.clone()] != b[part])
+                })
+            };
+            (0..LAYERS).filter(differs).collect()
+        };
+        for prompts in &KEEPING {
+            let (ended, whole) = {
+                let span = &mut targets[0];
+                let mut to = |ends: Vec<usize>| {
+                    start(span);
+                    for (seat, end) in ends.into_iter().enumerate() {
+                        up_to(span, &[(seat, end)], None, none);
+                    }
+                    leaves(span, &every, vec![Vec::new(); SEATS])
+                };
+                let ended = to(prompts.iter().map(|prompt| kept_of(prompt)).collect());
+                let whole = to(prompts.iter().map(|p| *p.last().unwrap()).collect());
+                (ended, whole)
+            };
+            for span in &mut targets {
+                let stages = span.queues.len();
+                for beside in KEPT_BESIDE {
+                    let seats = beside.0;
+                    let of = |seat: usize| {
+                        format!(
+                            "calls to {:?} of seat {seat} beside {beside:?}, {stages} stages",
+                            prompts[seat]
+                        )
+                    };
+                    start(span);
+                    read_keeping(span, prompts, beside);
+                    // asked for at once, while the later stages may still have the prompt before them
+                    let outs: Vec<_> = seats
+                        .iter()
+                        .map(|&seat| {
+                            let at = kept_of(prompts[seat]);
+                            assert!(span.has_kept(seat, at), "{}", of(seat));
+                            assert!(!span.has_kept(seat, at + 32));
+                            span.read_kept_page((seat, at), &pages[seat]).unwrap()
+                        })
+                        .collect();
+                    let left = leaves(span, seats, vec![Vec::new(); seats.len()]);
+                    for ((&seat, left), out) in seats.iter().zip(left).zip(outs) {
+                        out.wait().unwrap();
+                        assert!(out.is_complete());
+                        let page = pages[seat].as_slice();
+                        let wrong = apart(&state(span, page), &ended[seat][1]);
+                        assert!(wrong.is_empty(), "layers {wrong:?} of {}", of(seat));
+                        assert!(left == whole[seat], "the rows behind {}", of(seat));
+                        // behind the decode rows too
+                        let again = span.kept_page(seat, kept_of(prompts[seat])).unwrap();
+                        assert!(again == page, "a second time, {}", of(seat));
+                    }
+                }
+                // a seat that ends, and a prompt that is given up, keep nothing
+                span.reset(0).unwrap();
+                let at = kept_of(prompts[0]);
+                assert!(!span.has_kept(0, at));
+                span.keeps_at(0, Some(at));
+                let chunk = tokens(span, 0, *prompts[0].last().unwrap());
+                let chunk = [SeatRows {
+                    seat: 0,
+                    tokens: &chunk,
+                }];
+                // a call walks one layer, so the first ones have left their part of the state
+                for _ in 0..3 {
+                    assert!(span.prompt(&chunk, &[], Some(Duration::ZERO)).unwrap());
+                }
+                span.leave_prompt(0).unwrap();
+                assert!(!span.has_kept(0, at) && span.position(0) == 0);
+                assert!(!span.prompt(&chunk, &[], None).unwrap());
+                let page = span.kept_page(0, at).unwrap();
+                assert!(apart(&state(span, &page), &ended[0][1]).is_empty());
+            }
+        }
+        // what it costs, in turns
+        for span in &mut targets {
+            for rows in [1000, 2040] {
+                let mut took = [const { Vec::new() }; 2];
+                for turn in 0..14 {
+                    start(span);
+                    let at = kept_of(&[rows]);
+                    span.keeps_at(0, (turn % 2 == 1).then_some(at));
+                    span.settle().unwrap();
+                    let clock = Instant::now();
+                    up_to(span, &[(0, rows)], None, none);
+                    took[turn % 2].push(clock.elapsed());
+                    assert_eq!(span.has_kept(0, at), turn % 2 == 1);
+                }
+                took.iter_mut().for_each(|took| took.sort());
+                eprintln!(
+                    "{} stages, {rows} rows: {:?} with nothing kept and {:?} with a state",
+                    span.queues.len(),
+                    [took[0][0], took[0][3], took[0][6]],
+                    [took[1][0], took[1][3], took[1][6]]
+                );
             }
         }
     }

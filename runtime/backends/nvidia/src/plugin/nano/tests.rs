@@ -342,3 +342,21 @@ fn what_the_driver_takes_behind_the_load_is_priced_by_target_and_layers() {
     assert!(code_bytes(Some((8, 0)), LAYERS.len()).is_empty());
     assert!(code_bytes(None, LAYERS.len()).is_empty());
 }
+
+/// A seat is published at every other end of a cache block, and the host is told that a prompt may be cut there and that one
+/// place inside it is kept.
+#[test]
+fn a_seat_is_published_at_every_other_block() {
+    use tenta_device::plugin::repr::SnapshotStoreRepr as Store;
+    let engine = CudaNanoEngine::on_no_card();
+    let store = crate::plugin::sharing::PrefixShares::default().store(&engine);
+    assert_eq!(
+        (store.grid_positions, store.flags, store.residence),
+        (
+            32,
+            Store::FLAG_STANDING_CUT_EXACT | Store::FLAG_IN_PASS_SNAPSHOTS,
+            Store::RESIDENCE_HOST
+        )
+    );
+    assert!(store.grid_positions.is_multiple_of(BLOCK as u64));
+}

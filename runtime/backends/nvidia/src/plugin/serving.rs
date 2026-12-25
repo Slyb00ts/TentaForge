@@ -82,6 +82,24 @@ pub(crate) enum SnapshotCopy {
     Card(crate::driver::Event),
     Stages(Vec<crate::driver::Event>),
     Group(crate::tp::GroupSnapshotCopy),
+    /// The seats of NemoChonk Nano: each stage queues its part on its own thread.
+    Nano(crate::nano_arena::PageCopy),
+}
+
+/// The positions at which the seats of an engine are published ([`StepEngine::snapshot_grid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotGrid {
+    pub(crate) positions: u64,
+    /// Whether a prompt cut at any of them answers the uncut prompt's bits.
+    pub(crate) cuts_exact: bool,
+}
+
+impl SnapshotGrid {
+    /// Where the host's prompt passes end, and nothing said of another cut.
+    pub(crate) const PASSES: Self = Self {
+        positions: crate::plugin::placement::NVIDIA_PROMPT_PASS,
+        cuts_exact: false,
+    };
 }
 
 impl SnapshotCopy {
@@ -99,6 +117,7 @@ impl SnapshotCopy {
             Self::Card(event) => written(event),
             Self::Stages(events) => events.iter().try_for_each(written),
             Self::Group(copy) => copy.wait(),
+            Self::Nano(copy) => copy.wait(),
         }
     }
 
@@ -113,6 +132,7 @@ impl SnapshotCopy {
             Self::Card(event) => done(event),
             Self::Stages(events) => events.iter().all(done),
             Self::Group(copy) => copy.is_complete(),
+            Self::Nano(copy) => copy.is_complete(),
         }
     }
 }
@@ -483,6 +503,10 @@ pub(crate) trait StepEngine {
     /// Passes over the drafter for the next prompt pass (ABI 48): see `Engine::set_pass_over`. An engine without a
     /// single-card drafter ignores it.
     fn pass_over_drafter(&mut self, _on: bool) {}
+    /// The prompt that the seat reads in the next call ends behind so many positions. Told before every such call, one that
+    /// goes on with a stopped one too, by a workspace that publishes snapshots: an engine that keeps the state of one place
+    /// of a prompt ([`Self::interior_rows`]) knows it by its end.
+    fn prompt_ends_at(&mut self, _slot: usize, _end: u64) {}
     /// **One pass over runs of any length**, every run folded in place (decode rows are runs of one token, a prompt
     /// chunk one of its length), the vocabulary head read for `head_rows` only; [`Self::logits`]`(j)` answers the
     /// `j`-th of them.
@@ -657,6 +681,11 @@ pub(crate) trait StepEngine {
     }
     /// The bytes of one recurrent snapshot page of a seat.
     fn snapshot_page_bytes(&self) -> u64;
+    /// The positions between which a seat may be published, and whether a prompt cut at any multiple of them answers the
+    /// uncut prompt's bits (ABI 63 `FLAG_STANDING_CUT_EXACT`). A permanent card test of the engine holds the second.
+    fn snapshot_grid(&self) -> SnapshotGrid {
+        SnapshotGrid::PASSES
+    }
     /// Reads seat `slot`'s recurrent state and convolution window.
     ///
     /// # Errors
@@ -690,7 +719,7 @@ pub(crate) trait StepEngine {
     fn snapshot_slot_async(
         &self,
         _slot: usize,
-        _into: &crate::driver::PinnedBuffer,
+        _into: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         Ok(None)
     }
@@ -738,7 +767,8 @@ pub(crate) trait StepEngine {
         false
     }
     /// The rows from the start of the last prompt pass to absolute `position` when the engine still holds that
-    /// boundary's page for seat `slot`; `None` is a miss.
+    /// boundary's page for seat `slot`; `None` is a miss. An engine that keeps one place of a prompt counts them from the
+    /// prompt's first position.
     fn interior_rows(&self, _slot: usize, _position: u64) -> Option<u32> {
         None
     }
@@ -757,9 +787,17 @@ pub(crate) trait StepEngine {
         &self,
         _slot: usize,
         _rows: u32,
-        _into: &crate::driver::PinnedBuffer,
+        _into: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         Ok(None)
+    }
+    /// The seat ends what it was, and stands at `positions` on the page that is restored into it next. Only an engine that
+    /// knows by itself where its seats stand has anything to do.
+    ///
+    /// # Errors
+    /// No state page for the seat, or a driver refusal.
+    fn stands_on_page(&mut self, _slot: usize, _positions: usize) -> Result<(), EngineError> {
+        Ok(())
     }
     /// Writes a page `snapshot_slot` read into seat `slot`.
     ///
@@ -775,7 +813,7 @@ pub(crate) trait StepEngine {
     fn restore_slot_async(
         &self,
         _slot: usize,
-        _from: &crate::driver::PinnedBuffer,
+        _from: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         Ok(None)
     }
@@ -2096,7 +2134,7 @@ impl StepEngine for Engine {
     fn snapshot_slot_async(
         &self,
         slot: usize,
-        into: &crate::driver::PinnedBuffer,
+        into: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         if into.len() as u64 != Self::snapshot_page_bytes(self) {
             return Err(EngineError(
@@ -2161,7 +2199,7 @@ impl StepEngine for Engine {
         &self,
         slot: usize,
         rows: u32,
-        into: &crate::driver::PinnedBuffer,
+        into: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         if into.len() as u64 != Self::snapshot_page_bytes(self) {
             return Err(EngineError(
@@ -2179,7 +2217,7 @@ impl StepEngine for Engine {
     fn restore_slot_async(
         &self,
         slot: usize,
-        from: &crate::driver::PinnedBuffer,
+        from: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         if from.len() as u64 != Self::snapshot_page_bytes(self) {
             return Err(EngineError(
@@ -2353,7 +2391,7 @@ pub(super) fn take_interior_page<E: StepEngine>(
 }
 
 /// A seat's whole snapshot page.
-pub(super) fn take_page<E: StepEngine>(engine: &E, slot: usize) -> Result<Vec<u8>, EngineError> {
+pub(crate) fn take_page<E: StepEngine>(engine: &E, slot: usize) -> Result<Vec<u8>, EngineError> {
     let mut page = engine.snapshot_slot(slot)?;
     page.extend(engine.context_export(slot)?);
     Ok(page)
@@ -2361,7 +2399,7 @@ pub(super) fn take_page<E: StepEngine>(engine: &E, slot: usize) -> Result<Vec<u8
 
 /// Writes a whole snapshot page into a seat, and starts the drafter's context at `positions` where the page
 /// carried none that reaches them.
-pub(super) fn put_page<E: StepEngine>(
+pub(crate) fn put_page<E: StepEngine>(
     engine: &mut E,
     slot: usize,
     page: &[u8],
@@ -2373,6 +2411,7 @@ pub(super) fn put_page<E: StepEngine>(
         return Err(EngineError("a snapshot page of another size".into()));
     }
     let (state, context) = page.split_at(delta);
+    engine.stands_on_page(slot, positions)?;
     engine.restore_slot(slot, state)?;
     engine.context_import(slot, context)?;
     // The drafter's context holds nothing of the positions a prefix stands for where the page carried none:
@@ -2396,6 +2435,7 @@ pub(super) fn put_page_record<E: StepEngine>(
             "a snapshot record of another size, or beside a drafter's context".into(),
         ));
     }
+    engine.stands_on_page(slot, positions)?;
     let Some(copy) = engine.restore_slot_record(slot, record)? else {
         return Ok(None);
     };
@@ -2413,7 +2453,7 @@ pub(super) fn put_page_record<E: StepEngine>(
 pub(super) fn put_page_async<E: StepEngine>(
     engine: &mut E,
     slot: usize,
-    page: &crate::driver::PinnedBuffer,
+    page: &Arc<crate::driver::PinnedBuffer>,
     positions: usize,
 ) -> Result<Option<SnapshotCopy>, EngineError> {
     if page.len() as u64 != page_bytes(engine) || engine.context_bytes() != 0 {
@@ -2421,6 +2461,7 @@ pub(super) fn put_page_async<E: StepEngine>(
             "a page-locked snapshot page of another size, or beside a drafter's context".into(),
         ));
     }
+    engine.stands_on_page(slot, positions)?;
     let Some(copy) = engine.restore_slot_async(slot, page)? else {
         return Ok(None);
     };

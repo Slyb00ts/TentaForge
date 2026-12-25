@@ -313,7 +313,7 @@ impl StatsReport {
                         body,
                         "{{\"lookups\":{},\"hits\":{},\"reused_tokens\":{},\"published\":{},\
                          \"subsumed\":{},\"evicted\":{},\"live\":{},\"branch_published\":{},\
-                         \"snapshot_evicted\":{},\"publish_skipped\":{}}}",
+                         \"snapshot_evicted\":{},\"publish_skipped\":{},\"publish_missed\":{}}}",
                         counts.lookups,
                         counts.hits,
                         counts.reused_tokens,
@@ -323,7 +323,8 @@ impl StatsReport {
                         counts.live,
                         counts.branch_published,
                         counts.snapshot_evicted,
-                        counts.publish_skipped
+                        counts.publish_skipped,
+                        counts.publish_missed
                     );
                 }
                 None => body.push_str("null"),

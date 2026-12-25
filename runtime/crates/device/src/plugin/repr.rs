@@ -1696,6 +1696,11 @@ impl SnapshotStoreRepr {
     /// rows `[start, end)` on a seat, `publish_prefix` is valid for each such multiple in
     /// `(start, end]` until the seat's next state-changing word. A store without the flag is
     /// snapshotted only where a pass ended, so its grid is the pass.
+    ///
+    /// **On a shape with a GDP recurrence a store declares both flags and keeps one snapshot inside a pass alone**: at
+    /// `tenta_schedule::nemochonk::kept_snapshot` of the prompt's `prompt_end`, in whichever call of the prompt it lies. It is
+    /// kept past later calls, until it is published, the seat takes another prompt or is given back. Every other multiple
+    /// inside a pass is a miss.
     pub const FLAG_IN_PASS_SNAPSHOTS: u32 = 1;
 
     /// **For this load, a prompt cut at any multiple of [`Self::grid_positions`] answers the uncut prompt's bits,
@@ -1709,6 +1714,10 @@ impl SnapshotStoreRepr {
     /// **What proves it, the same test in every backend that sets the bit**: a permanent test of this backend
     /// that a prompt cut at the chunk grid and the same prompt cut at its last grid point under its end, the tail
     /// its own pass, answer the same rows, alone and in a batch.
+    ///
+    /// **On a shape with a GDP recurrence it also says that a prompt may start at any position a seat holds** (such a
+    /// recurrence folds its rows one by one; a delta recurrence's groups start on an origin): a warm seat goes on where its
+    /// last answer ended, and the same test starts a prompt off the grid too.
     ///
     /// Legal beside [`Self::FLAG_IN_PASS_SNAPSHOTS`], where a host needs no cut to snapshot on the grid and reads
     /// nothing from it.

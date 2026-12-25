@@ -40,7 +40,7 @@ use crate::plugin::model_load::{NvidiaArena, NvidiaSealedModel};
 use crate::plugin::models::models;
 use crate::plugin::placement;
 use crate::plugin::resident_weights::ResidentWeights;
-use crate::plugin::serving::{SnapshotCopy, StepEngine};
+use crate::plugin::serving::{SnapshotCopy, SnapshotGrid, StepEngine};
 use crate::tp::{GroupRank, TensorGroup};
 use tenta_device::plugin::api::{DeviceSpanApi, TensorSpanApi};
 use tenta_device::plugin::ffi as core_ffi;
@@ -2011,6 +2011,12 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn prompt_ends_at(&mut self, slot: usize, end: u64) {
+        if let Self::Nano(engine) = self {
+            StepEngine::prompt_ends_at(&mut **engine, slot, end);
+        }
+    }
+
     fn supports_images(&self) -> bool {
         match self {
             Self::Card(engine) => StepEngine::supports_images(&**engine),
@@ -3289,6 +3295,42 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn snapshot_grid(&self) -> SnapshotGrid {
+        match self {
+            Self::Nano(engine) => StepEngine::snapshot_grid(&**engine),
+            Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Stream(_)
+            | Self::StreamSpan(_)
+            | Self::StreamGroup(_)
+            | Self::Vision(_)
+            | Self::Group(_)
+            | Self::DenseGroup(_) => SnapshotGrid::PASSES,
+        }
+    }
+
+    fn stands_on_page(&mut self, slot: usize, positions: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Nano(engine) => StepEngine::stands_on_page(&mut **engine, slot, positions),
+            Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Stream(_)
+            | Self::StreamSpan(_)
+            | Self::StreamGroup(_)
+            | Self::Vision(_)
+            | Self::Group(_)
+            | Self::DenseGroup(_) => Ok(()),
+        }
+    }
+
     fn snapshot_page_maker(&self) -> Result<Option<crate::driver::PinnedPageMaker>, EngineError> {
         match self {
             // this wrapper's page is the engine's state alone, a drafter attached or not (it carries no drafter
@@ -3305,6 +3347,7 @@ impl StepEngine for NvidiaResidentEngine {
             }
             Self::Stream(engine) => StepEngine::snapshot_page_maker(&**engine),
             Self::StreamSpan(span) => StepEngine::snapshot_page_maker(&**span),
+            Self::Nano(engine) => StepEngine::snapshot_page_maker(&**engine),
             _ => Ok(None),
         }
     }
@@ -3348,7 +3391,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn snapshot_slot_async(
         &self,
         slot: usize,
-        into: &crate::driver::PinnedBuffer,
+        into: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::snapshot_slot_async(&**engine, slot, into),
@@ -3358,6 +3401,7 @@ impl StepEngine for NvidiaResidentEngine {
                 .map(|copy| Some(SnapshotCopy::Group(copy))),
             Self::Stream(engine) => StepEngine::snapshot_slot_async(&**engine, slot, into),
             Self::StreamSpan(span) => StepEngine::snapshot_slot_async(&**span, slot, into),
+            Self::Nano(engine) => StepEngine::snapshot_slot_async(&**engine, slot, into),
             _ => Ok(None),
         }
     }
@@ -3365,6 +3409,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn interior_snapshots(&self) -> bool {
         match self {
             Self::Card(engine) => StepEngine::interior_snapshots(&**engine),
+            Self::Nano(engine) => StepEngine::interior_snapshots(&**engine),
             Self::Group(group) => group.engine.interior_snapshots(),
             _ => false,
         }
@@ -3373,6 +3418,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn interior_rows(&self, slot: usize, position: u64) -> Option<u32> {
         match self {
             Self::Card(engine) => StepEngine::interior_rows(&**engine, slot, position),
+            Self::Nano(engine) => StepEngine::interior_rows(&**engine, slot, position),
             Self::Group(group) => group.engine.interior_rows(slot, position),
             _ => None,
         }
@@ -3381,6 +3427,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn snapshot_interior(&self, slot: usize, rows: u32) -> Result<Vec<u8>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::snapshot_interior(&**engine, slot, rows),
+            Self::Nano(engine) => StepEngine::snapshot_interior(&**engine, slot, rows),
             Self::Group(group) => group.engine.snapshot_interior(slot, rows),
             _ => Err(EngineError("no snapshot inside a pass".into())),
         }
@@ -3390,10 +3437,11 @@ impl StepEngine for NvidiaResidentEngine {
         &self,
         slot: usize,
         rows: u32,
-        into: &crate::driver::PinnedBuffer,
+        into: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::snapshot_interior_async(&**engine, slot, rows, into),
+            Self::Nano(engine) => StepEngine::snapshot_interior_async(&**engine, slot, rows, into),
             Self::Group(group) => group
                 .engine
                 .snapshot_interior_async(slot, rows, into)
@@ -3492,7 +3540,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn restore_slot_async(
         &self,
         slot: usize,
-        from: &crate::driver::PinnedBuffer,
+        from: &Arc<crate::driver::PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::restore_slot_async(&**engine, slot, from),
@@ -3502,6 +3550,7 @@ impl StepEngine for NvidiaResidentEngine {
                 .map(|copy| Some(SnapshotCopy::Group(copy))),
             Self::Stream(engine) => StepEngine::restore_slot_async(&**engine, slot, from),
             Self::StreamSpan(span) => StepEngine::restore_slot_async(&**span, slot, from),
+            Self::Nano(engine) => StepEngine::restore_slot_async(&**engine, slot, from),
             _ => Ok(None),
         }
     }

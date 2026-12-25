@@ -5,7 +5,7 @@
 // Example: let taken = memory.take(seat)?; seats.hold(seat, page, true)?; let record = seats.record(seat)?;
 // =============================================================================
 
-use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, DriverError, GrowableBuffer};
+use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, DeviceView, DriverError, GrowableBuffer};
 use crate::engine::EngineError;
 use crate::engine::pages::{PageMemory, PageTake, RecurrentPagePool};
 use crate::nano_attention::{CachePlanes, LAYER_BLOCK, POSITIONS};
@@ -33,7 +33,8 @@ pub struct NanoSeatPlaces {
     pub window: usize,
     /// Blocks of the cache over every seat.
     pub blocks: usize,
-    /// Records for the prompts that may stop: a pass of one walks a copy, so that the seat's own stays where it stands.
+    /// Records beside those of the seats: a pass of a prompt that may stop walks one, so that the seat's own stays where it
+    /// stands, and the others hold states that prompts keep on their way.
     pub copies: usize,
     /// Whether the cache and the records take memory as seats grow, which one card alone does. Otherwise they are whole from
     /// the start.
@@ -237,12 +238,13 @@ impl SeatMemory {
 /// The records and the cache of the seats of one stage, as its passes read them.
 pub(crate) struct NanoSeats {
     layers: Range<usize>,
+    layout: NanoGdpLayout,
     record: usize,
     places: NanoSeatPlaces,
     memory: DeviceBuffer,
     /// The record of each seat that holds one.
     held: Vec<Option<usize>>,
-    /// The records that the passes of prompts which may stop walk, and the seat whose copy each one is.
+    /// The copies of [`NanoSeatPlaces::copies`], and the seat whose passes walk each one.
     copies: DeviceBuffer,
     walks: Vec<Option<usize>>,
     /// Absent where no layer of the stage attends.
@@ -288,6 +290,7 @@ impl NanoSeats {
         };
         let seats = Self {
             layers: layers.clone(),
+            layout: record_layout(layers)?,
             record,
             memory,
             held: vec![None; places.seats],
@@ -324,11 +327,16 @@ impl NanoSeats {
         self.walks.iter().position(|walk| *walk == Some(seat))
     }
 
+    fn page(&self, seat: usize) -> Result<usize, EngineError> {
+        let page = self.held.get(seat).copied().flatten();
+        Ok(page.ok_or("a Nano seat without a record")?)
+    }
+
     /// The seat's own record.
     fn own(&self, seat: usize) -> Result<DeviceBuffer, EngineError> {
-        let page = self.held.get(seat).copied().flatten();
-        let page = page.ok_or("a Nano seat without a record")?;
-        Ok(self.memory.alias(page * self.record, self.record)?)
+        Ok(self
+            .memory
+            .alias(self.page(seat)? * self.record, self.record)?)
     }
 
     fn copy(&self, walk: usize) -> Result<DeviceBuffer, EngineError> {
@@ -361,18 +369,20 @@ impl NanoSeats {
     /// Zero the record of a seat that starts again.
     pub(crate) fn clear(&mut self, seat: usize) -> Result<(), EngineError> {
         self.give_shadow(seat);
-        self.own(seat)?;
-        let page = self.held[seat].ok_or_else(invalid)?;
-        let record = self.memory.view(page * self.record, self.record)?;
-        Ok(record.fill(0)?)
+        Ok(self.state(seat)?.fill(0)?)
+    }
+
+    /// The bytes of the seat's own record.
+    pub(crate) fn state(&self, seat: usize) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self
+            .memory
+            .view(self.page(seat)? * self.record, self.record)?)
     }
 
     /// Fill the seat's record with values that are no number.
     #[cfg(test)]
     pub(crate) fn spoil(&self, seat: usize) -> Result<(), EngineError> {
-        let page = self.held[seat].ok_or_else(invalid)?;
-        let record = self.memory.view(page * self.record, self.record)?;
-        Ok(record.fill(0xff)?)
+        Ok(self.state(seat)?.fill(0xff)?)
     }
 
     /// The seat holds no record any more.
@@ -383,19 +393,54 @@ impl NanoSeats {
         }
     }
 
-    /// Let the next passes of a seat walk a copy of its record, so that its own stays where the seat stands. `false` where
-    /// every copy is walked, and then the passes run on its own.
-    pub(crate) fn shadow(&mut self, seat: usize) -> Result<bool, EngineError> {
-        if self.walk(seat).is_some() {
-            return Ok(true);
+    /// Let the next passes of a seat walk its record in `copy`, so that its own stays where the seat stands.
+    ///
+    /// # Errors
+    /// A seat that walks another one, or a copy that another seat walks, before any effect.
+    pub(crate) fn shadow(&mut self, seat: usize, copy: usize) -> Result<(), EngineError> {
+        if self.walk(seat).is_some() || self.walks.get(copy) != Some(&None) {
+            return Err(invalid());
         }
-        let own = self.own(seat)?;
-        let Some(walk) = self.walks.iter().position(Option::is_none) else {
-            return Ok(false);
+        self.copy(copy)?.copy_from(&self.own(seat)?, self.record)?;
+        self.walks[copy] = Some(seat);
+        Ok(())
+    }
+
+    /// Queue the copy of the record that the seat's passes run on into `copy`: of one layer, or of all of them.
+    ///
+    /// # Errors
+    /// A copy that a seat walks, or a layer without a state.
+    pub(crate) fn keep(
+        &self,
+        seat: usize,
+        copy: usize,
+        layer: Option<usize>,
+    ) -> Result<(), EngineError> {
+        if self.walks.get(copy) != Some(&None) {
+            return Err(invalid());
+        }
+        let from = match self.walk(seat) {
+            Some(walk) => self.copy(walk)?,
+            None => self.own(seat)?,
         };
-        self.copy(walk)?.copy_from(&own, self.record)?;
-        self.walks[walk] = Some(seat);
-        Ok(true)
+        let to = self.copy(copy)?;
+        let part = |start: usize, bytes: usize| -> Result<(), EngineError> {
+            Ok(to
+                .alias(start, bytes)?
+                .copy_from(&from.alias(start, bytes)?, bytes)?)
+        };
+        let Some(layer) = layer else {
+            return part(0, self.record);
+        };
+        let [matrix, history] = self.layout.ranges(layer).map_err(error)?;
+        let [matrices, _] = self.layout.lengths();
+        part(matrix.start, matrix.len())?;
+        part(matrices + history.start, history.len())
+    }
+
+    /// The bytes of a copy.
+    pub(crate) fn kept(&self, copy: usize) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.copies.view(copy * self.record, self.record)?)
     }
 
     /// The copy that the seat's passes walked becomes its record.
@@ -492,13 +537,26 @@ mod tests {
             assert_eq!(memory.take(0).unwrap(), (PageTake::Taken(0), false));
             assert!(seats.hold(1, 0, false).is_err(), "another seat's record");
             for seat in [0, 1] {
-                assert!(seats.shadow(seat).unwrap());
+                seats.shadow(seat, 1 - seat).unwrap();
                 assert_eq!(stamp(&seats, seat, None), 10 + seat as u8, "a copy");
                 stamp(&seats, seat, Some(20 + seat as u8));
             }
-            assert!(!seats.shadow(2).unwrap(), "every copy is walked");
+            assert!(seats.shadow(2, 1).is_err(), "a copy that is walked");
+            assert!(seats.keep(2, 1, None).is_err(), "a copy that is walked");
             seats.adopt(0).unwrap();
+            // what a pass keeps is the record that it runs on
+            seats.keep(1, 1, None).unwrap();
             seats.give_shadow(1);
+            let kept = |seats: &NanoSeats| {
+                let mut read = vec![0; bytes];
+                seats.kept(1).unwrap().read(&mut read).unwrap();
+                read
+            };
+            assert!(kept(&seats).iter().all(|byte| *byte == 21));
+            seats.keep(1, 1, Some(0)).unwrap();
+            let layer = seats.layout.ranges(0).unwrap().map(|part| part.len());
+            let own = kept(&seats).iter().filter(|byte| **byte == 11).count();
+            assert_eq!(own, layer.iter().sum::<usize>());
             assert_eq!([0, 1].map(|seat| stamp(&seats, seat, None)), [20, 11]);
             seats.clear(1).unwrap();
             assert_eq!(stamp(&seats, 1, None), 0);

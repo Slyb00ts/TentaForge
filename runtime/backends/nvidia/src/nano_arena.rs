@@ -685,6 +685,7 @@ mod tables;
 
 #[path = "nano_operators.rs"]
 mod operators;
+pub(crate) use operators::PageCopy;
 use operators::{GROUP_ROWS, GROUP_SLOTS, HEAD_TOKENS, STREAMS, unsure_bytes};
 pub use operators::{
     HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout, RowToken,

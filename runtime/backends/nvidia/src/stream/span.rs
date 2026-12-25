@@ -16,6 +16,7 @@ use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::serving::SnapshotCopy;
 use crate::plugin::{StepEngine, WidePass};
 use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLinks};
+use std::sync::Arc;
 use tenta_execution_artifact::DFlashShape;
 
 /// The refusal of a word a span by layers has no part for.
@@ -487,7 +488,7 @@ impl StepEngine for NvidiaStreamSpan {
     fn snapshot_slot_async(
         &self,
         slot: usize,
-        into: &PinnedBuffer,
+        into: &Arc<PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         self.queue_pages(slot, PageWay::Out, into).map(Some)
     }
@@ -495,7 +496,7 @@ impl StepEngine for NvidiaStreamSpan {
     fn restore_slot_async(
         &self,
         slot: usize,
-        from: &PinnedBuffer,
+        from: &Arc<PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
         self.queue_pages(slot, PageWay::In, from).map(Some)
     }

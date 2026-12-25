@@ -6,7 +6,7 @@
 // =============================================================================
 
 use super::super::residual::{AsideRows, ResidualSource};
-use super::{NanoSession, NanoTurn, RowToken, SeatRows, invalid, rows_of};
+use super::{NanoSession, NanoTurn, RowToken, SeatRows, StateKept, invalid, rows_of};
 use crate::driver::Event;
 use crate::engine::EngineError;
 use crate::nano_attention::PICKS;
@@ -80,15 +80,16 @@ impl NanoSession {
     /// as end before it. `false` where the pass stopped. Decode passes of other seats may follow, and the same rows go on
     /// from there, with the bits of a pass that never stopped. The card has run what a call with `until` queued. A seat
     /// whose pass may stop walks a copy of its record ([`Self::shadow`]), because its layers move it. `scored` names the
-    /// runs, in their order, whose last rows leave the scores that [`Self::pass_end`] has.
+    /// runs, in their order, whose last rows leave the scores that [`Self::pass_end`] has, and `keeps` the states that the
+    /// pass keeps, one a run at the most and in the order of the runs. They stand in their copies once the pass has ended.
     ///
     /// # Errors
-    /// Rows that [`Self::accepts`] refuses, some that select their keys beside others that do not, or others than the
-    /// stopped ones, before any effect. A later failure fails every seat.
+    /// Rows that [`Self::accepts`] refuses, some that select their keys beside others that do not, others than the
+    /// stopped ones, or a state behind no row of its run, before any effect. A later failure fails every seat.
     pub(in super::super) fn walk_pass(
         &mut self,
         runs: &[SeatRows<'_>],
-        scored: &[usize],
+        (scored, keeps): (&[usize], &[StateKept]),
         until: Option<Instant>,
     ) -> Result<bool, EngineError> {
         let call = self.places(runs);
@@ -96,20 +97,34 @@ impl NanoSession {
             || call.iter().all(|[_, first, _]| *first >= PICKS);
         let same = |stopped: &Stopped| stopped.runs == call;
         let named = scored.is_sorted_by(|a, b| a < b) && scored.iter().all(|run| *run < runs.len());
-        if !self.accepts(runs) || !alike || !named || !self.stops.stopped.as_ref().is_none_or(same)
-        {
+        let row = |kept: &StateKept| {
+            let rows = runs.get(kept.run).map_or(0, |run| run.tokens.len());
+            (1..=rows).contains(&kept.rows)
+        };
+        let kept = keeps.is_sorted_by(|a, b| a.run < b.run) && keeps.iter().all(row);
+        let same = self.stops.stopped.as_ref().is_none_or(same);
+        if !self.accepts(runs) || !alike || !named || !kept || !same {
             return Err(invalid());
         }
+        // the state behind the last row of a run is the seat's behind the pass
+        let (behind, inside): (Vec<_>, Vec<_>) = keeps
+            .iter()
+            .copied()
+            .partition(|kept| kept.rows == runs[kept.run].tokens.len());
         let ended = self.guarded(|session| {
-            session.open(runs)?;
+            session.open(runs, &inside)?;
             match session.prompt_turn(rows_of(runs)) {
-                NanoTurn::Block(_) => session.walk_layers(runs, scored, until),
+                NanoTurn::Block(_) => session.walk_layers(runs, (scored, &inside), until),
                 pass => session
                     .decode(runs, pass, !scored.is_empty(), false)
                     .map(|()| true),
             }
         })?;
         if ended {
+            for kept in behind {
+                let seat = runs[kept.run].seat;
+                self.guarded(|session| session.seats.keep(seat, kept.copy, None))?;
+            }
             for run in runs {
                 self.standing[run.seat].position += run.tokens.len();
             }
@@ -134,9 +149,13 @@ impl NanoSession {
     fn walk_layers(
         &mut self,
         runs: &[SeatRows<'_>],
-        scored: &[usize],
+        (scored, inside): (&[usize], &[StateKept]),
         until: Option<Instant>,
     ) -> Result<bool, EngineError> {
+        let inside: Vec<_> = inside
+            .iter()
+            .map(|kept| (runs[kept.run].seat, kept.copy))
+            .collect();
         let rows = rows_of(runs);
         let operators = self.ops.operators();
         // Where the host chooses the experts of a decode row, its scores take the place of those that a stopped layer waits for.
@@ -186,7 +205,7 @@ impl NanoSession {
                     break;
                 }
             }
-            self.prompt_operator(own, rows)?;
+            self.prompt_operator(own, rows, &inside)?;
             if let Some(clock) = &mut clock {
                 self.mark(ran + 1 - first)?;
                 clock.runs(number, ran + 1 - first);

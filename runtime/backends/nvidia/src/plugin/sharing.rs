@@ -10,18 +10,18 @@
 //! **A hybrid seat cannot rewind**, so a prefix is only a hit together with the recurrent state at its
 //! last position. A handle of such a seat therefore has a snapshot page (a dense seat's handle is its blocks
 //! alone, with an empty page): published only for a seat that stands
-//! exactly at the handle's positions, on the prompt-pass grid, while the store has a free page; attached
-//! only at exactly its own positions. Pages live in host memory (`RESIDENCE_HOST`) and are counted
+//! exactly at the handle's positions, on the engine's own grid ([`StepEngine::snapshot_grid`]), while the store has a free
+//! page; attached only at exactly its own positions. Pages live in host memory (`RESIDENCE_HOST`) and are counted
 //! against the budget `set_snapshot_budget` states.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::driver::{DeviceBuffer, PinnedBuffer, PinnedPageMaker};
 use crate::engine::EngineError;
 use crate::plugin::error::{NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
 use crate::plugin::pinned_pool::{Filled, PinnedPagePool, PinnedPageSource};
-use crate::plugin::placement::NVIDIA_PROMPT_PASS;
 use crate::plugin::seats::NvidiaSeatPool;
 use crate::plugin::serving::{SnapshotCopy, StepEngine};
 use tenta_cache::one_budget::OneBudget;
@@ -38,12 +38,12 @@ const MAX_PREFIX_HANDLES: usize = 4096;
 /// so memory is never freed under a running copy. A copy that failed leaves the page unusable for good, and its buffer
 /// is never reused nor freed: it stays allocated and page-locked, and its pool loses that page for the budget's life.
 struct PinnedPage {
-    buffer: Option<PinnedBuffer>,
+    buffer: Option<Arc<PinnedBuffer>>,
     copies: Copies,
 }
 
 impl PinnedPage {
-    fn copying(buffer: PinnedBuffer, copy: SnapshotCopy) -> Self {
+    fn copying(buffer: Arc<PinnedBuffer>, copy: SnapshotCopy) -> Self {
         Self {
             buffer: Some(buffer),
             copies: Copies::publishing(copy),
@@ -78,12 +78,12 @@ impl PinnedPage {
         self.copies.settle()?;
         self.buffer
             .as_ref()
-            .map(PinnedBuffer::as_slice)
+            .map(|buffer| buffer.as_slice())
             .ok_or_else(|| EngineError("a pinned page without its buffer".into()))
     }
 
     /// The buffer, for the pool, once no copy writes or reads it.
-    fn into_buffer(mut self) -> Option<PinnedBuffer> {
+    fn into_buffer(mut self) -> Option<Arc<PinnedBuffer>> {
         self.copies.quiesce().ok()?;
         self.buffer.take()
     }
@@ -295,9 +295,10 @@ pub(crate) struct PinnedSnapshotPages {
 }
 
 impl PinnedPageSource for PinnedSnapshotPages {
-    type Page = PinnedBuffer;
+    /// Shared with the stages' threads that a copy runs on.
+    type Page = Arc<PinnedBuffer>;
 
-    fn make(&self) -> Result<PinnedBuffer, EngineError> {
+    fn make(&self) -> Result<Arc<PinnedBuffer>, EngineError> {
         #[cfg(test)]
         if self.refuse_registration {
             return Err(EngineError(
@@ -306,6 +307,7 @@ impl PinnedPageSource for PinnedSnapshotPages {
         }
         self.maker
             .make()
+            .map(Arc::new)
             .map_err(|error| EngineError(format!("{error}")))
     }
 }
@@ -443,6 +445,11 @@ impl PrefixShares {
                 }
             }
         }
+    }
+
+    /// Whether a snapshot may ever be published here.
+    pub(crate) const fn is_on(&self) -> bool {
+        self.budget > 0
     }
 
     /// The pages the budget holds at `page` bytes a page.
@@ -650,24 +657,25 @@ impl PrefixShares {
     /// **`get_snapshot_store`**.
     pub(crate) fn store<E: StepEngine>(&self, engine: &E) -> SnapshotStoreRepr {
         let page = crate::plugin::serving::page_bytes(engine);
+        let grid = engine.snapshot_grid();
+        let flag = |held: bool, flag: u32| if held { flag } else { 0 };
         SnapshotStoreRepr {
             struct_size: std::mem::size_of::<SnapshotStoreRepr>(),
             page_bytes: page,
             pages: self.pages(page),
             held: self.held.len() as u64,
-            grid_positions: NVIDIA_PROMPT_PASS,
+            grid_positions: grid.positions,
             residence: if self.records.is_some() {
                 SnapshotStoreRepr::RESIDENCE_DEVICE
             } else {
                 SnapshotStoreRepr::RESIDENCE_HOST
             },
             // In-pass snapshots are promised only where the engine keeps the staging: a pass wider than the grid
-            // (1,024 rows against 256), one card.
-            flags: if engine.interior_snapshots() {
-                SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS
-            } else {
-                0
-            },
+            // (1,024 rows against 256) on one card, or the one place of a Nano prompt.
+            flags: flag(
+                engine.interior_snapshots(),
+                SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS,
+            ) | flag(grid.cuts_exact, SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT),
         }
     }
 
@@ -694,7 +702,7 @@ impl PrefixShares {
         if self.held.len() >= MAX_PREFIX_HANDLES
             || positions == 0
             || !positions.is_multiple_of(block)
-            || !positions.is_multiple_of(NVIDIA_PROMPT_PASS)
+            || !positions.is_multiple_of(engine.snapshot_grid().positions)
         {
             return Ok(0);
         }

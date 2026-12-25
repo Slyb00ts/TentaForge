@@ -16,6 +16,21 @@ pub use rows::{
     RowOperators, RowSpace, advance_rows, prompt_cuts, route_rows, routed_rows, target_rows,
 };
 
+/// The positions a snapshot of a seat ends on a multiple of.
+pub const SNAPSHOT_GRID: u64 = 32;
+/// The positions under a prompt's end that a kept snapshot leaves out at least: an answer the server opens itself (an empty
+/// thought, a demanded call) opens there, and the next prompt does not contain it.
+const ANSWER_OPENING: u64 = 16;
+
+/// **The one position inside a prompt at which a device keeps its seat's state while it reads on**, from the prompt's end
+/// alone, which every call of the prompt names: the host asks for that snapshot once the prompt's rows are written, and for
+/// no other inside a call. `None` for a prompt too short for one.
+#[must_use]
+pub const fn kept_snapshot(prompt_end: u64) -> Option<u64> {
+    let point = prompt_end.saturating_sub(ANSWER_OPENING) / SNAPSHOT_GRID * SNAPSHOT_GRID;
+    if point == 0 { None } else { Some(point) }
+}
+
 /// Experts that a row takes.
 pub const PICKS: usize = 10;
 const LATENT: usize = 768;
@@ -361,6 +376,17 @@ pub fn routed_output<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The kept snapshot leaves the answer's opening out, and at most a unit more.
+    #[test]
+    fn a_kept_snapshot_ends_before_the_answers_opening() {
+        assert_eq!([0, 32, 47].map(super::kept_snapshot), [None; 3]);
+        for end in 48..5_000 {
+            let point = super::kept_snapshot(end).expect("a prompt long enough");
+            assert!(point.is_multiple_of(super::SNAPSHOT_GRID));
+            assert!((16..48).contains(&(end - point)), "{end}");
+        }
+    }
+
     #[test]
     fn mtp_uses_embedding_first_and_the_pre_attention_shortcut() {
         let gains = [1.; STREAM_WIDTH];

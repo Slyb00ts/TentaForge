@@ -582,6 +582,7 @@ pub(in crate::nano_arena) use session::HEAD_TOKENS;
 pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes, nano_head_ends_drafts};
 #[path = "nano_span.rs"]
 mod span;
+pub(crate) use span::PageCopy;
 pub(super) use span::{GROUP_ROWS, GROUP_SLOTS, beside, pinned_bytes};
 pub use span::{HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
 

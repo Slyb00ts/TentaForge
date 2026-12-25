@@ -215,7 +215,9 @@ mod tests {
         let present = driver.device_count().unwrap();
         let cards: Vec<_> = (0..present).map(|n| driver.open(n).unwrap()).collect();
         let limits: Vec<_> = cards.iter().map(|c| c.free_memory().unwrap()).collect();
-        let (whole, layers) = (60, MODEL.layers);
+        // the file, and 12 GiB for the caches, the workspace and the prediction head
+        let whole = path.metadata().map_or(0, |file| file.len() >> 30) + 12;
+        let layers = MODEL.layers;
         let least = if matches!(opens, Opens::Layers(_)) {
             20
         } else {
@@ -1271,6 +1273,105 @@ mod tests {
         });
         assert!(behind[0].iter().any(|own| !own.is_empty()));
         assert_eq!(behind[0], behind[1], "a ring told of its former owner");
+    }
+
+    /// **A seat that goes on behind its first row drafts**: from a page, and where its last request stood, whether the host let
+    /// that request go or not. The head starts with the rows that the seat gets then, and the text stays that of a prompt read
+    /// whole. The seat can draft in every round; what the head proposes may still be nothing, where it is unsure, so tokens
+    /// are asked for behind a page and behind rows that repeat.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (27 GB)"]
+    fn a_seat_that_goes_on_drafts_again() {
+        use crate::engine::{MixedRun, SpeculativeRun};
+        use crate::plugin::nano::CudaNanoEngine;
+        use crate::plugin::serving::{StepEngine, put_page, take_page};
+        const PAGE: usize = 672;
+        const PROMPT: usize = 700;
+        const ANSWERS: usize = 24;
+        let Some(image) = head_image() else { return };
+        let Some(span) = session("UD-IQ2_XXS", Opens::Spanned, [1, 4096], true) else {
+            return;
+        };
+        let mut engine = CudaNanoEngine::of_span(span, 1);
+        engine.enable_verify(1).unwrap();
+        engine.attach_head(&image.head, &image.bytes).unwrap();
+        let prompt: Vec<_> = (0..PROMPT)
+            .map(|i| (1000 + i * 7919 % 90_000) as u32)
+            .collect();
+        // the pick behind some rows of a prompt
+        let read = |engine: &mut CudaNanoEngine, first: usize, tokens: &[u32]| {
+            let run = MixedRun {
+                slot: 0,
+                first: first as u32,
+                tokens,
+                decode: false,
+            };
+            assert!(!engine.step_prompts(&[run], &[0], None).unwrap());
+            engine.greedy_picks(1).unwrap().unwrap()[0][0]
+        };
+        // the answer that begins with `token` at `position`, the tokens drafted for it, and where the seat stands then
+        let tell = |engine: &mut CudaNanoEngine, position: usize, token: u32| {
+            let (mut text, mut drafts) = (vec![token], 0);
+            while text.len() < ANSWERS {
+                let held = position + text.len() - 1;
+                assert!(engine.dflash_can_draft(0, held), "behind {held} rows");
+                let mut tokens = vec![text[text.len() - 1]];
+                tokens.extend(engine.dflash_draft(0, tokens[0], 2, &[held]).unwrap());
+                drafts += tokens.len() - 1;
+                let run = SpeculativeRun {
+                    slot: 0,
+                    first: held as u32,
+                    tokens: tokens.clone(),
+                };
+                engine.verify_step(&[run]).unwrap();
+                let picks = engine.greedy_picks(tokens.len()).unwrap().unwrap();
+                let right = tokens[1..].iter().zip(&picks);
+                let kept = 1 + right.take_while(|(draft, pick)| **draft == pick[0]).count();
+                text.extend(picks[..kept].iter().map(|pick| pick[0]));
+                if tokens.len() > 1 {
+                    engine.commit_verified(&[(0, kept)]).unwrap();
+                }
+            }
+            let held = position + text.len() - 1;
+            text.truncate(ANSWERS);
+            (text, drafts, held)
+        };
+        engine.dflash_take_in(0);
+        read(&mut engine, 0, &prompt[..PAGE]);
+        let page = take_page(&engine, 0).unwrap();
+        let first = read(&mut engine, PAGE, &prompt[PAGE..]);
+        let (whole, drafts, _) = tell(&mut engine, PROMPT, first);
+        assert!(drafts > 0);
+        for let_go in [false, true] {
+            // the next request of the seat begins, and attaches
+            let begins = |engine: &mut CudaNanoEngine| {
+                if let_go {
+                    engine.dflash_let_go(0);
+                }
+                engine.dflash_take_in(0);
+            };
+            begins(&mut engine);
+            put_page(&mut engine, 0, &page, PAGE).unwrap();
+            assert!(!engine.dflash_can_draft(0, PAGE), "of the request before");
+            let first = read(&mut engine, PAGE, &prompt[PAGE..]);
+            let (text, drafts, mut held) = tell(&mut engine, PROMPT, first);
+            assert_eq!(text, whole, "let go: {let_go}");
+            assert!(drafts > 0, "from a page, let go: {let_go}");
+            // the ones behind it go on where the one before ended: rows that are all unlike, and eight that repeat
+            let repeat: Vec<_> = prompt[..8].iter().copied().cycle().take(40).collect();
+            let [unlike, alike] = [&prompt[..40], &repeat[..]].map(|rows| {
+                begins(&mut engine);
+                let first = read(&mut engine, held, rows);
+                let (_, drafts, stands) = tell(&mut engine, held + rows.len(), first);
+                held = stands;
+                drafts
+            });
+            eprintln!(
+                "let go: {let_go}: {drafts} tokens drafted from a page, {unlike} behind unlike rows, {alike} behind rows that \
+                 repeat"
+            );
+            assert!(alike > 0, "behind a request, let go: {let_go}");
+        }
     }
 
     #[test]

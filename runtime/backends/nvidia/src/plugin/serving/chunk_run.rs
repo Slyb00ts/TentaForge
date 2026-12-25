@@ -347,6 +347,7 @@ impl<E: StepEngine> ServedModel<E> {
         let completed = std::cell::Cell::new(0_u64);
         let ran = std::cell::Cell::new(false);
         let started = Instant::now();
+        self.tell_prompt_ends(chunks);
         // beside a host store each pass makes its own room, the seat's own oldest blocks spilled as the run grows
         let per_pass = self.seats.card_spills();
         let width_of = |pass: &std::ops::Range<usize>| -> usize {

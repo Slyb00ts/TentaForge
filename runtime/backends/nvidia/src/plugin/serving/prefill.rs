@@ -133,6 +133,16 @@ impl<E: StepEngine> ServedModel<E> {
         })
     }
 
+    /// Tell the engine where the prompts of `chunks` end ([`StepEngine::prompt_ends_at`]), where snapshots are published.
+    pub(super) fn tell_prompt_ends(&mut self, chunks: &[PrefillChunkIn]) {
+        if self.shares.is_on() {
+            for chunk in chunks.iter().filter(|chunk| !chunk.decode_row) {
+                self.engine
+                    .prompt_ends_at(chunk.slot as usize, chunk.prompt_end);
+            }
+        }
+    }
+
     /// **`prefill_rows` under the call's cut budget** (ABI 80, ADR-0013 amendment of 2026-12-10): `cut_ms` milliseconds
     /// (zero: none, the pass runs whole). A lone prompt chunk of one pass on an engine that cuts may stop at a layer's
     /// end: the word then answers the ordinary `BUSY` recorded `a step is in flight: a-prompt-pass-cut`, nothing
@@ -311,6 +321,7 @@ impl<E: StepEngine> ServedModel<E> {
             runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
         let through = reaches.iter().map(|&(_, reach)| reach).max().unwrap_or(0);
         self.retake_staging_windows(&prompts, &reaches, through)?;
+        self.tell_prompt_ends(chunks);
         if let Some(road) = together {
             if matches!(road, Together::Prompts(Some(_))) {
                 self.make_cut_room(&seats)?;
