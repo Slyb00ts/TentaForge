@@ -58,7 +58,7 @@ use tenta_pool_runtime::{InFlight, SeatRecords, WorkingParts};
 
 mod drafting;
 
-use drafting::{DRAFTS, NanoDrafting};
+use drafting::{NanoDrafting, drafts_on};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -66,8 +66,11 @@ const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
 
-/// The most rows of a seat's verify: its token and what the model's prediction head drafts.
-pub const NANO_VERIFY_ROWS: usize = 1 + DRAFTS;
+/// The most rows of a seat's verify on a card of `target`: its token and what the model's prediction head drafts.
+#[must_use]
+pub const fn nano_verify_rows(target: Option<(u32, u32)>) -> usize {
+    1 + drafts_on(target)
+}
 
 /// **The seats and the rows of a packed prompt call** over `stages` cards. A call that may stop walks a copy of each seat's
 /// record, so as many copies are kept. The host sends the next call once every stage is through with this one, so a stage
@@ -1684,7 +1687,11 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn dflash_block(&self) -> usize {
-        if self.span.has_head() { DRAFTS } else { 0 }
+        if self.span.has_head() {
+            self.most_drafts()
+        } else {
+            0
+        }
     }
 
     /// A seat that did not see its own positions has nothing for the head.

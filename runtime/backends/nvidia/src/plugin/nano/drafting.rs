@@ -19,8 +19,15 @@ use tenta_pool_runtime::head_drafts::{
     HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, READ_ROWS, drafted_beside,
 };
 
-/// The most tokens of a draft. A verify's rows are the row a round begins with and these.
-pub(super) const DRAFTS: usize = 3;
+/// **The most tokens of a draft on a card of `target`**. A verify's rows are the row a round begins with and these. A lone
+/// client of one GB10 (sm_121a) drafts up to five, which its served cell measured
+/// (`evidence/TF-P02-142/nano-head-depth-20261225.md`); every other target drafts three.
+pub(super) const fn drafts_on(target: Option<(u32, u32)>) -> usize {
+    match target {
+        Some((12, 1)) => 5,
+        _ => 3,
+    }
+}
 /// The places that the rows of a prompt leave free, for the rows of decode rounds and verifies.
 const SPARE: usize = 256;
 /// The rounds that may be on the cards at once.
@@ -282,6 +289,11 @@ impl CudaNanoEngine {
             && own.seats.get(seat).is_some_and(can)
     }
 
+    /// The most tokens of a draft on this span's cards.
+    pub(super) fn most_drafts(&self) -> usize {
+        drafts_on(self.span.card(0).map(|card| card.info().compute_capability))
+    }
+
     /// **Up to `depth` tokens that the head proposes for the seat behind `token`**, and in the same passes for the other seats
     /// that have been drafting and whose next token their last pass picked, which are answered when those seats ask. `held` are
     /// the positions of every seat.
@@ -295,7 +307,8 @@ impl CudaNanoEngine {
         depth: usize,
         held: &[usize],
     ) -> Result<Vec<u32>, EngineError> {
-        let depth = depth.min(DRAFTS);
+        let most = self.most_drafts();
+        let depth = depth.min(most);
         let Some(&position) = held.get(seat) else {
             return Err("a draft of no seat".into());
         };
@@ -307,7 +320,7 @@ impl CudaNanoEngine {
         }
         loop {
             let own = &mut self.drafting.get_mut().seats[seat];
-            let Some(rows) = own.owes(DRAFTS, HEAD_ROWS) else {
+            let Some(rows) = own.owes(most, HEAD_ROWS) else {
                 break;
             };
             let count = rows.len();
