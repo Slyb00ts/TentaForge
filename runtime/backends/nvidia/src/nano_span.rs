@@ -1298,8 +1298,8 @@ impl NanoSpan {
         let stages = self.queues.len();
         let over = (stages, most_groups(stages));
         let count = {
-            let rounds = held(&shared.rounds);
-            let behind = chained.then_some(&*rounds);
+            let mut rounds = held(&shared.rounds);
+            let behind = chained.then_some(&mut *rounds);
             self.times.groups((rows.len(), GROUP_ROWS), over, behind)
         };
         let groups = deal(&kept, count);
@@ -1987,6 +1987,7 @@ mod tests {
                 let rows: Vec<_> = seats.iter().map(row).collect();
                 let (stages, cut) = (span.queues.len(), self.submitted % CUTS.len());
                 span.times = PassTimes::of(&[1, 2, 3], &vec![CUTS[cut].to_vec(); stages]);
+                *held(&span.shared().unwrap().rounds) = RoundTimes::default();
                 span.submit(&rows, round).unwrap();
                 let groups = span.rounds[round].as_ref().unwrap().numbers.len();
                 assert_eq!(groups, if stages > 1 { cut + 1 } else { 1 });
@@ -2076,8 +2077,9 @@ mod tests {
         assert!((1..whole.len()).all(|n| !whole[..n].contains(&whole[n])));
         for span in &mut targets {
             let stages = span.queues.len();
-            let nothing = RoundTimes::default();
-            assert_eq!(span.times.groups((1, 32), (stages, 4), Some(&nothing)), 1);
+            let mut nothing = RoundTimes::default();
+            let lone = span.times.groups((1, 32), (stages, 4), Some(&mut nothing));
+            assert_eq!(lone, 1);
             assert!(alone(span) == whole, "seats alone over {stages} stages");
             for ms in [None, Some(0), Some(5), Some(20)] {
                 let budget = ms.map(Duration::from_millis);
