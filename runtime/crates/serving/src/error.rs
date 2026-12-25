@@ -222,8 +222,8 @@ pub enum ServingRefusal {
     /// **A request's pictures need more rows than the vision tower's whole pool holds**: refused by name where no other
     /// request's pictures hold any of it, so waiting changes nothing. A `400`, as [`Self::KvPoolNeverFits`].
     PicturesNeverFit {
-        wanted_blocks: usize,
-        pool_blocks: usize,
+        wanted_rows: usize,
+        pool_rows: usize,
     },
 
     /// **The device's memory this request needs is held outside this server** (ADR-0013 amendment of 2026-12-05):
@@ -802,12 +802,12 @@ impl fmt::Display for ServingRefusal {
                  request's own blocks and a larger pool holds the rings; this one never will"
             ),
             Self::PicturesNeverFit {
-                wanted_blocks,
-                pool_blocks,
+                wanted_rows,
+                pool_rows,
             } => write!(
                 formatter,
-                "the pictures of this request need {wanted_blocks} blocks of the vision tower's rows and the tower has \
-                 {pool_blocks}; fewer or smaller pictures fit, these never will"
+                "the pictures of this request leave {wanted_rows} rows and the vision tower has room for {pool_rows}; fewer or \
+                 smaller pictures fit, these never will"
             ),
             Self::ConfigurationValueMissing { key } => write!(
                 formatter,

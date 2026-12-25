@@ -3658,7 +3658,6 @@ fn cut_engine(
     // **A vision tower** (kinds 10 and 20) is cut from its planes and vectors by source name; its seats are
     // the policy's and carry no window of positions.
     if model.metadata.vision.is_some() {
-        let seats = usize::try_from(policy.seats).map_err(|_| AppleRefusal::OutOfRange)?;
         return Ok(EngineRecord {
             engine: with_prompt_int8(
                 PlatformEngine::cut_vision(
@@ -3669,9 +3668,7 @@ fn cut_engine(
                         (constants_base, constants_length),
                     ],
                     &model.arena,
-                    (seats, model.precision.prompt_exact),
-                    (placement::pool_mode(policy) == placement::PoolMode::OneBudget)
-                        .then_some(policy.pool_value),
+                    (policy, model.precision.prompt_exact),
                     (model.precision.account_cap, owner),
                 )?,
                 model,

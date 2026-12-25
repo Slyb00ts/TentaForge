@@ -34,10 +34,11 @@ use std::ops::Range;
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
     CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr, FeatureWindowInput, WorkingSetRepr,
+    WorkspacePolicyRepr,
 };
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING};
 use tenta_quant::f32_to_fp16;
-use tenta_schedule::image_rows::WindowGrid;
+use tenta_schedule::image_rows::{ImageWindowRefusal, PromisedRows, WindowBounds, WindowGrid};
 use tenta_schedule::tower_walk::TowerWalk;
 use tenta_vision_tower::{BlockWeights, MERGE, StoredMatrix, TowerParts, TowerShape, position};
 
@@ -753,7 +754,7 @@ impl VisionEngine {
         )
     }
 
-    /// **Runs `parts` of one window**: `grid_w x grid_h` patches (both even, at most 128) in merge-group
+    /// **Runs `parts` of one window**: `grid_w x grid_h` patches (both even) in merge-group
     /// order, `patch_values` each. Answers the device's span in seconds; behind the last part ([`Self::parts`]) the merged
     /// rows, `grid_w / 2 * grid_h / 2` of `output_width` half values, are at the beginning of [`Self::rows`]. Parts that
     /// begin past the first go on with the window whose parts before them ran last: the caller holds that it is the same.
@@ -772,11 +773,9 @@ impl VisionEngine {
             || grid_h == 0
             || !grid_w.is_multiple_of(MERGE)
             || !grid_h.is_multiple_of(MERGE)
-            || grid_w > tenta_vision_tower::MAX_GRID_SIDE
-            || grid_h > tenta_vision_tower::MAX_GRID_SIDE
         {
             return Err(invalid(format!(
-                "a {grid_w}x{grid_h} patch grid is not a whole even grid of at most 128 a side"
+                "a {grid_w}x{grid_h} patch grid is not a whole even grid"
             )));
         }
         let tokens = grid_w * grid_h;
@@ -1111,11 +1110,17 @@ impl TowerEngine {
         }
     }
 
-    /// The rows a window of this patch grid leaves, as the text model's prompt meets them.
-    fn grid(&self, (width, height): (u16, u16)) -> WindowGrid {
-        match self {
-            Self::Qwen(_) => WindowGrid::of_patches(width, height),
-            Self::Nano(_) => WindowGrid::with_breaks(width, height),
+    /// What bounds the tower's windows, whose seats draw their rows from a pool of `pool_rows`.
+    fn bounds(&self, pool_rows: usize) -> WindowBounds {
+        let side = match self {
+            Self::Qwen(_) => None,
+            Self::Nano(engine) => Some(engine.side()),
+        };
+        WindowBounds {
+            patches: self.most_patches(),
+            side,
+            seat_rows: pool_rows,
+            breaks: side.is_some(),
         }
     }
 
@@ -1161,10 +1166,6 @@ impl TowerEngine {
     }
 }
 
-/// The images a request may carry (`tenta_serving::image_input::MAX_IMAGES_PER_REQUEST`), each of which may be the
-/// largest a NemoChonk Nano tower takes.
-const MOST_IMAGES: usize = 16;
-
 /// What a seat holds: its region of half rows (made at the first window, released with the rows) and
 /// each window's rows in call order.
 #[derive(Default)]
@@ -1181,8 +1182,10 @@ pub(crate) struct VisionTowerModel {
     walk: TowerWalk,
     /// The most rows of a window.
     max_rows: usize,
-    /// The most rows a seat holds over its windows.
-    seat_rows: usize,
+    /// What the tower takes of a window and lets a seat hold.
+    bounds: WindowBounds,
+    /// The rows the seats are promised, out of the pool the host planned. No memory is held for a row before a window needs it.
+    rows: PromisedRows,
     seats: Vec<VisionSeat>,
     /// **What each seat's region is charged to the pool's budget** (`OneBudget(P)`, ABI 50), in whole pages:
     /// taken at the window that makes or widens the seat's region, after the device's room held the region, and
@@ -1204,22 +1207,30 @@ impl VisionTowerModel {
         metadata: &ResidentMetadata,
         (weights, constants): (&[u8], &[u8]),
         (arena, bases): (&MetalBuffer, (usize, usize)),
-        (seats, exact): (usize, bool),
-        budget: Option<u64>,
+        (policy, exact): (&WorkspacePolicyRepr, bool),
         (account_cap, owner): (u64, u64),
     ) -> AppleResult<Self> {
         let max_rows = metadata
             .vision
             .as_ref()
             .map_or(0, |vision| vision.max_rows as usize);
-        let (engine, seat_rows) = if is_nano(metadata) {
+        let engine = if is_nano(metadata) {
             let engine =
                 crate::nano::NanoTower::of_resident(device, metadata, bases, arena, exact)?;
-            (TowerEngine::Nano(Box::new(engine)), max_rows * MOST_IMAGES)
+            TowerEngine::Nano(Box::new(engine))
         } else {
             let parts = parts_of(metadata, weights, constants)?;
-            let engine = VisionEngine::new(device, &parts)?;
-            (TowerEngine::Qwen(Box::new(engine)), max_rows)
+            TowerEngine::Qwen(Box::new(VisionEngine::new(device, &parts)?))
+        };
+        let narrow = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+        let seats = narrow(policy.seats.into())?;
+        let budget = (crate::placement::pool_mode(policy) == crate::placement::PoolMode::OneBudget)
+            .then_some(policy.pool_value);
+        // the rows the host planned; two of the largest pictures' where it named none
+        let pool_rows = if policy.pool_kind == WorkspacePolicyRepr::POOL_POSITIONS {
+            narrow(policy.pool_value)?.max(max_rows)
+        } else {
+            2 * max_rows
         };
         let mut pool = crate::seats::SeatPool::new(
             device,
@@ -1240,11 +1251,13 @@ impl VisionTowerModel {
             let page = crate::platform::page_bytes().ok_or(AppleRefusal::OutOfRange)?;
             pool.hold_records_under(device.budget_ledger(), bytes, page)?;
         }
+        let bounds = engine.bounds(pool_rows);
         Ok(Self {
             walk: engine.walk(),
             engine,
             max_rows,
-            seat_rows,
+            bounds,
+            rows: PromisedRows::of(pool_rows, seats),
             seats: (0..seats).map(|_| VisionSeat::default()).collect(),
             charged: vec![0; seats],
             pool,
@@ -1281,6 +1294,20 @@ impl VisionTowerModel {
         true
     }
 
+    /// **`reserve_seat`**: the rows of all of a request's pictures, promised out of the pool or not at all. The first window makes a
+    /// region of the promised rows, so no later one moves it.
+    pub(crate) fn reserve(
+        &mut self,
+        seat: usize,
+        rows: usize,
+    ) -> AppleResult<Option<(usize, usize)>> {
+        self.pool.admit(seat)?;
+        match self.rows.promise(seat, rows) {
+            None => self.pool.reserve(seat, rows),
+            short => Ok(short),
+        }
+    }
+
     /// Gives back what `seat` is charged past `record`.
     fn release_to(&mut self, seat: usize, record: u64) -> AppleResult<()> {
         let Some(charged) = self.charged.get_mut(seat).filter(|own| **own > record) else {
@@ -1306,10 +1333,11 @@ impl VisionTowerModel {
         Ok(seat)
     }
 
-    /// **Gives a seat's record back** to the budget (`drop_cross`, and `retire_seat` after it), and gives up a window of the
-    /// seat's the engine stopped in.
+    /// **Gives a seat's record back** to the budget (`drop_cross`, and `retire_seat` after it) with the rows it was promised, and
+    /// gives up a window of the seat's the engine stopped in.
     pub(crate) fn release_record(&mut self, seat: usize) -> AppleResult<()> {
         self.walk.give_up(seat as u32);
+        self.rows.promise(seat, 0);
         self.release_to(seat, 0)
     }
 
@@ -1346,13 +1374,16 @@ impl VisionTowerModel {
         self.max_rows * self.engine.row_width() * 2
     }
 
-    /// **The bytes of the region a seat of `rows` rows is given**: Qwen3-VL's its whole region at the first window,
-    /// NemoChonk Nano's what its windows left, for sixteen of them may be the largest.
-    fn region_of(&self, rows: usize) -> usize {
-        match self.engine {
-            TowerEngine::Qwen(_) => self.region_bytes(),
-            TowerEngine::Nano(_) => rows * self.engine.row_width() * 2,
-        }
+    /// **The bytes of the region a window that brings `seat` to `rows` rows needs**: the promised rows', so that one region serves all
+    /// of a request's pictures. A window that nothing was promised for makes room for the largest picture.
+    fn region_of(&self, seat: usize, rows: usize) -> usize {
+        let promised = self.rows.promised(seat);
+        let rows = if promised >= rows {
+            promised
+        } else {
+            rows.max(self.max_rows)
+        };
+        rows * self.engine.row_width() * 2
     }
 
     /// **`get_cross_region`**: rows of the projection's width, several image windows to a region.
@@ -1487,16 +1518,16 @@ impl VisionTowerModel {
             )));
         }
         let held = self.seats.get(seat).ok_or(AppleRefusal::OutOfRange)?;
-        let grid = self.engine.grid((window.grid_width, window.grid_height));
-        let added = grid.rows();
-        if held.rows + added > self.seat_rows {
-            return Err(AppleRefusal::InputRefused(format!(
-                "image-rows-past-the-region: {} rows held and {added} more exceed the {} a seat \
-                 holds",
-                held.rows, self.seat_rows
-            )));
-        }
-        let region_bytes = self.region_of(held.rows + added);
+        let sides = (window.grid_width, window.grid_height);
+        let added = self.bounds.admit(sides, held.rows).map_err(|refused| {
+            let why = refused.to_string();
+            match refused {
+                ImageWindowRefusal::PastTheSeat { .. } => AppleRefusal::InputRefused(why),
+                _ => AppleRefusal::NotComputed(why),
+            }
+        })?;
+        let grid = self.bounds.grid(sides);
+        let region_bytes = self.region_of(seat, held.rows + added);
         // a region this window makes, or widens
         let fresh = held
             .region

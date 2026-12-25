@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tenta_schedule::image_rows::{ImageWindowRefusal, WindowBounds};
 use tenta_schedule::tower_walk::{TowerSegment, TowerWalk};
 
 use crate::driver::{Card, DeviceBuffer, Stream};
@@ -48,6 +49,16 @@ pub(crate) struct TowerFrame {
 }
 
 impl TowerFrame {
+    /// What bounds the tower's windows, the rule every backend asks.
+    const fn bounds(&self) -> WindowBounds {
+        WindowBounds {
+            patches: self.max_patches,
+            side: Some(self.max_side),
+            seat_rows: self.seat_rows,
+            breaks: self.breaks,
+        }
+    }
+
     /// The rows a window of `grid` patches (across, down) leaves.
     #[must_use]
     pub const fn rows_of(&self, [across, down]: [usize; 2]) -> usize {
@@ -443,16 +454,19 @@ impl NvidiaVisionEngine {
         if slot >= self.seats {
             return Err(OUTSIDE);
         }
+        let held = self.rows(slot);
+        // a side past the word becomes an odd one, which is no grid
+        let sides = grid.map(|side| u16::try_from(side).unwrap_or(u16::MAX));
+        let rows = (self.frame.bounds())
+            .admit(sides.into(), held)
+            .map_err(|refused| {
+                NvidiaVisionError::Invalid(match refused {
+                    ImageWindowRefusal::PastTheSeat { .. } => "a region past the rows a seat holds",
+                    _ => "a grid the tower does not take",
+                })
+            })?;
         let [across, down] = grid;
-        let n = across
-            .checked_mul(down)
-            .ok_or(NvidiaVisionError::Invalid("a grid past the engine's"))?;
-        if grid.iter().any(|side| {
-            *side == 0 || !side.is_multiple_of(PATCH_MERGE) || *side > self.frame.max_side
-        }) || n > self.frame.max_patches
-        {
-            return Err(NvidiaVisionError::Invalid("a grid the tower does not take"));
-        }
+        let n = across * down;
         let window = (slot as u32, grid);
         let stood = self.walk.stands(window, patches);
         // a window that stopped here was looked through when it began
@@ -461,13 +475,6 @@ impl NvidiaVisionEngine {
         {
             return Err(NvidiaVisionError::Invalid(
                 "patch values that are not the grid's, or not finite",
-            ));
-        }
-        let rows = self.frame.rows_of(grid);
-        let held = self.rows(slot);
-        if held + rows > self.frame.seat_rows {
-            return Err(NvidiaVisionError::Invalid(
-                "a region past the rows a seat holds",
             ));
         }
         let blocks = held / REGION_BLOCK_ROWS..(held + rows).div_ceil(REGION_BLOCK_ROWS);

@@ -790,6 +790,17 @@ fn the_rows_do_not_depend_on_the_threads_and_the_fused_levels_agree() {
             "{participants} participants moved a bit"
         );
     }
+    // a side longer than 128 patches, each way, against the oracle
+    for (across, down) in [(146_u16, 6_u16), (6, 146)] {
+        let (w, h) = (usize::from(across), usize::from(down));
+        let patches = synthetic_patches(w, h, patch);
+        let window = FeatureWindowInput::image(across, down, values as u32, &patches);
+        let rows = rows_with(&model, 1024, &window, 16, isa);
+        let want = oracle.forward(w, h, &patches).expect("the oracle's rows");
+        assert_eq!(rows.len(), want.len());
+        let cosine = worst_cosine(&rows, &want, width);
+        assert!(cosine >= 0.999_999, "{w} x {h}: {cosine}");
+    }
     // the words' own road (the backend's participants) answers the same bits
     assert_eq!(host.encode(&tower, 0, &window), Ok(256));
     assert!(same_bits(&seat_rows(&tower, 0), &one), "the words' rows");
@@ -1161,7 +1172,7 @@ fn qwen38_mmproj() -> PathBuf {
 /// the ledger; the 128 x 96 reference image's 12 rows within cosine 0.9999 of libmtmd's and of the
 /// reference tower's; the 150 x 110 image's 15 rows against libmtmd's tip rows; a second window
 /// appended (9 rows) and the first alone on the other seat answering the same bits; every refusal by
-/// name (a mel window, another patch vector, an odd grid, a side past 128, a window past the load's
+/// name (a mel window, another patch vector, an odd grid, a window past the load's
 /// working set, a non-finite value); `drop_cross` and a refill answering the first bits; a Whisper
 /// model beside it refusing an image window; and the tower's time per image.
 #[test]
@@ -1340,12 +1351,6 @@ fn the_qwen38_tower_answers_libmtmds_rows_through_group_32() {
         host.encode(&tower, 0, &FeatureWindowInput::image(7, 6, 768, &odd)),
         Err(Status::INVALID),
         "an odd grid side"
-    );
-    let side = vec![0.0_f32; 260 * 768];
-    assert_eq!(
-        host.encode(&tower, 0, &FeatureWindowInput::image(130, 2, 768, &side)),
-        Err(Status::INVALID),
-        "a grid side past 128"
     );
     let largest = vec![0.0_f32; 128 * 128 * 768];
     assert_eq!(

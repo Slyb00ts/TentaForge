@@ -408,9 +408,15 @@ fn bad_windows_are_refused_before_any_work() {
         Err(VisionError::GridEmpty { .. })
     ));
     assert!(matches!(
-        tower.forward(130, 2, &[]),
+        tower.forward(130, 128, &[]),
         Err(VisionError::GridTooLarge { .. })
     ));
+    // a side is as long as its patches allow
+    for (grid_w, grid_h) in [(130, 2), (2, 130)] {
+        let rows = tower.forward(grid_w, grid_h, &vec![0.25; 260 * values]);
+        let width = tower.shape().output_width;
+        assert_eq!(rows.expect("a long picture").len(), 65 * width);
+    }
     assert!(matches!(
         tower.forward(2, 2, &vec![0.0; 4 * values - 1]),
         Err(VisionError::PatchLength { .. })

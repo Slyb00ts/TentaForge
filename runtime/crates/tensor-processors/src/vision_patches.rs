@@ -79,7 +79,8 @@ pub(crate) const MAX_FRAME_PIXELS: u64 = 1 << 24;
 /// (ceil) below the minimum. Returns `(width, height)`.
 ///
 /// # Errors
-/// [`VisionPatchRefusal::BadSpec`] for a spec with a zero bound.
+/// [`VisionPatchRefusal::BadSpec`] for a spec with a zero bound, [`VisionPatchRefusal::FrameTooLarge`] for a strip so long
+/// that it passes the maximum at one merged cell of height or width.
 pub fn smart_resize(
     width: u32,
     height: u32,
@@ -111,6 +112,10 @@ pub fn smart_resize(
         let beta = (min_pixels as f32 / (h * w) as f32).sqrt();
         h_bar = ceil_by(height as f32 * beta);
         w_bar = ceil_by(width as f32 * beta);
+    }
+    // a side is at least one cell, so a strip that long is no smaller for being scaled
+    if (h_bar * w_bar) as u64 > max_pixels {
+        return Err(VisionPatchRefusal::FrameTooLarge);
     }
     match (u32::try_from(w_bar), u32::try_from(h_bar)) {
         (Ok(w_bar), Ok(h_bar)) => Ok((w_bar, h_bar)),
@@ -390,6 +395,23 @@ mod tests {
         let (w, h) = smart_resize(8000, 6000, &QWEN3_VL_SPEC).expect("size");
         assert!(u64::from(w) * u64::from(h) <= 4096 * 1024, "{w}x{h}");
         assert_eq!((w % 32, h % 32), (0, 0));
+    }
+
+    /// **A long picture keeps its shape within the pixel budget**, whatever its longer side: 4,000 x 3,000 is scaled to
+    /// 2,336 x 1,760, a side of 146 patches. A strip that passes the budget at one cell of height is refused by name.
+    ///
+    /// **Mutation.** Answer such a strip its size: the tower then refuses it, a fault of the server to the client.
+    #[test]
+    fn a_long_image_keeps_its_shape_and_a_strip_past_the_budget_is_refused() {
+        assert_eq!(smart_resize(4000, 3000, &QWEN3_VL_SPEC), Ok((2336, 1760)));
+        assert_eq!(smart_resize(6000, 400, &QWEN3_VL_SPEC), Ok((6016, 416)));
+        assert_eq!(smart_resize(400, 6000, &QWEN3_VL_SPEC), Ok((416, 6016)));
+        for (width, height) in [(200_000, 20), (20, 200_000)] {
+            assert_eq!(
+                smart_resize(width, height, &QWEN3_VL_SPEC),
+                Err(VisionPatchRefusal::FrameTooLarge)
+            );
+        }
     }
 
     #[test]

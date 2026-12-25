@@ -3841,6 +3841,18 @@ impl<E: StepEngine> ServedModel<E> {
         positions: u64,
     ) -> NvidiaResult<SeatReservationRepr> {
         let seat = index(slot)?;
+        // pictures past the tower's whole pool take nothing and are answered in rows
+        if let Some((wanted, room)) = (self.engine.speech_region())
+            .and_then(|region| region.never_fit(usize::try_from(positions).unwrap_or(usize::MAX)))
+        {
+            return Ok(SeatReservationRepr {
+                struct_size: std::mem::size_of::<SeatReservationRepr>(),
+                granted: 0,
+                prompt_word: 0,
+                blocks_wanted: wanted as u64,
+                blocks_available: room as u64,
+            });
+        }
         let before = self.seats.promised_blocks(seat);
         let opening = before == 0 && self.seats.held(seat) == 0;
         if opening
@@ -6729,6 +6741,7 @@ mod tests {
         cross: Vec<bool>,
         /// A vision tower: a region of image rows several windows append to (ABI 37), refused to a mel window.
         images: bool,
+        pool_rows: usize,
         /// A tower whose region rows are drawn from the seat pool (the vision engine).
         pooled: bool,
         /// **Gemma 4's ring lanes the pool is laid out by** (`None`: one lane): a row reads every lane's table region at
@@ -8097,6 +8110,7 @@ mod tests {
                     bytes: 4096 * 5120 * 2,
                     flags: 7,
                     row_width: 5120,
+                    pool_rows: self.pool_rows,
                 });
             }
             self.speech.then_some(crate::plugin::NvidiaSpeechRegion {
@@ -8106,6 +8120,7 @@ mod tests {
                 bytes: 24_000_000,
                 flags: 0,
                 row_width: 0,
+                pool_rows: 0,
             })
         }
 
@@ -13591,7 +13606,30 @@ mod tests {
         let mut engine = FakeEngine::new(seats);
         engine.images = true;
         engine.pooled = true;
+        engine.pool_rows = pool_blocks * 16;
         ServedModel::new(engine, &small_shape(), &limits).expect("a served tower")
+    }
+
+    /// **Pictures past the tower's whole pool are answered with their rows and the pool's**, whatever a seat's table names: its
+    /// promise ends at the table's window, so without the pool asked first three pictures were promised and the third refused.
+    ///
+    /// **Mutation.** Leave the pool out of `reserve_seat`: the promise is granted and this fails.
+    #[test]
+    fn pictures_past_the_towers_pool_are_answered_with_both_figures() {
+        let mut tower = served_tower(2, 512, 512);
+        let answer = |tower: &mut ServedModel<FakeEngine>, seat, rows| {
+            let answer = tower.reserve_seat(seat, rows).expect("an answer");
+            (
+                answer.granted,
+                answer.blocks_wanted,
+                answer.blocks_available,
+            )
+        };
+        assert_eq!(answer(&mut tower, 0, 12_045), (0, 12_045, 8192));
+        assert_eq!(answer(&mut tower, 0, 8030).0, 1);
+        assert_eq!(answer(&mut tower, 1, 4015).0, 0, "it waits");
+        assert_eq!(answer(&mut tower, 0, 0).0, 1);
+        assert_eq!(answer(&mut tower, 1, 4015).0, 1);
     }
 
     /// **A refused image window leaves nothing held** (the "nothing taken" rule): a window whose table row the card

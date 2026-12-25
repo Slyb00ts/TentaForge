@@ -841,6 +841,21 @@ fn sealed_pool_blocks(
     usize::try_from(blocks).map_err(|_| NvidiaRefusal::TooLarge)
 }
 
+/// **The blocks of image rows a tower's seat names at the most, and those its largest picture leaves**, the fewest a pool holds. A
+/// seat holds the rows of all of a request's pictures, so it may hold the whole pool that the host plans: two of Qwen3-VL's
+/// largest pictures, whose most patches are `context`, and five of NemoChonk Nano's.
+const fn tower_blocks(nano: bool, context: u64, block: u64) -> (u64, u64) {
+    if nano {
+        (
+            crate::nano_vision::SEAT_BLOCKS as u64,
+            crate::nano_vision::IMAGE_BLOCKS as u64,
+        )
+    } else {
+        let image = (context / placement::VISION_PATCHES_PER_ROW).div_ceil(block);
+        (2 * image, image)
+    }
+}
+
 /// The workspace plan of a policy: the engine's limits, the window a request may hold, and whether the arena stays
 /// on the card while the engine is built. The arena is offered the card (`arena_on_card`) when it fits there twice;
 /// it keeps the card only if the engine's copy of the weights, the pool and the step buffers fit beside it under the
@@ -889,16 +904,10 @@ fn plan_workspace(
         .as_ref()
         .is_ok_and(|name| *name == crate::plugin::model_load::NVIDIA_NANO_TOWER_PROFILE);
     let vision = profile.is_ok_and(crate::plugin::model_load::is_tower);
-    // A tower's pool is its region: blocks of image rows, at the most `max_rows` rows (a merge group of patches a row) a seat.
+    // A tower's pool is its region: blocks of image rows.
+    let (tower_seat, tower_image) = tower_blocks(nano_tower, snapshot.shape.context, block);
     let (per_seat, block_bytes) = if vision {
-        (
-            if nano_tower {
-                crate::nano_vision::SEAT_BLOCKS as u64
-            } else {
-                (snapshot.shape.context / placement::VISION_PATCHES_PER_ROW).div_ceil(block)
-            },
-            block * snapshot.shape.vocabulary * 2,
-        )
+        (tower_seat, block * snapshot.shape.vocabulary * 2)
     } else {
         (
             window.div_ceil(block) + 1,
@@ -1038,16 +1047,11 @@ fn plan_workspace(
     if vision {
         // A pool left whole (the host named none) is the default of two maximal images, the same for any number of seats;
         // whatever the pool, it holds at least one image of the most rows, so an idle tower can take any image it is sent,
-        // and no more than the seats could ever address. A seat of Nano's tower may hold several.
+        // and no more than the seats could ever address.
         if policy.pool_kind == WorkspacePolicyRepr::POOL_WHOLE {
             blocks = placement::VISION_DEFAULT_POOL_BLOCKS;
         }
-        let image = if nano_tower {
-            crate::nano_vision::IMAGE_BLOCKS as u64
-        } else {
-            per_seat
-        };
-        blocks = blocks.max(image).min(seats.saturating_mul(per_seat));
+        blocks = (blocks.max(tower_image)).min(seats.saturating_mul(per_seat));
     }
     limits.pool_blocks = usize::try_from(blocks).map_err(|_| NvidiaRefusal::TooLarge)?;
     if integrated {
@@ -3789,6 +3793,17 @@ mod tests {
 
     use super::*;
     use crate::engine::{EngineError, SpeculativeRun, StepRow};
+
+    /// **A tower's seat may hold the pool the host plans for its largest pictures**: 512 blocks for Qwen3-VL's two, 965 for Nano's five.
+    ///
+    /// **Mutation.** Cut Qwen3-VL's seat at one picture: the second picture of a request that was promised both is refused.
+    #[test]
+    fn a_towers_seat_may_hold_the_whole_pool() {
+        let qwen = tower_blocks(false, 16_384, 16);
+        assert_eq!(qwen, (placement::VISION_DEFAULT_POOL_BLOCKS, 256));
+        let (seat, image) = tower_blocks(true, 12_100, 16);
+        assert!(seat >= 5 * image && image == 193);
+    }
 
     /// **A speech model takes no text step**: group 17, 22, 41, 42, 48 and 50 calls are refused before any effect, the
     /// words of group 51 and the seat words are not.

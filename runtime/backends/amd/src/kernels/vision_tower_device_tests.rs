@@ -251,6 +251,17 @@ fn engine_matches_reference_rows() {
         "32x32: a row's cosine with the oracle is {:.6}",
         worst.0
     );
+    // a side longer than 128 patches, each way
+    for (grid_w, grid_h) in [(146, 6), (6, 146)] {
+        let long = synthetic_patches(grid_w, grid_h);
+        let oracle = tower.forward(grid_w, grid_h, &long);
+        let oracle = oracle.expect("the oracle runs");
+        let got = engine.encode_image(grid_w, grid_h, &long);
+        let got = got.expect("the card runs");
+        let label = format!("{grid_w}x{grid_h} card-vs-oracle");
+        let worst = report(&label, &compare(&got, &oracle, width));
+        assert!(worst.0 >= 0.999, "{label}: cosine {:.6}", worst.0);
+    }
     // back to the small grid: the position rows and the rotary table are rebuilt, the transposed
     // values' padding is cleared, and the answer is the first call's bits
     let small = engine.encode_image(8, 6, &patches).expect("the card runs");

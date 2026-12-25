@@ -71,6 +71,7 @@ use std::time::Duration;
 use tenta_cpu_simd::{Isa, Lease, SimdKernel, WorkerPool};
 use tenta_device::plugin::repr::FeatureWindowInput;
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING, VisionMetadata};
+use tenta_schedule::image_rows::{ImageWindowRefusal, WindowBounds};
 use tenta_schedule::tower_walk::TowerWalk;
 
 #[cfg(target_arch = "aarch64")]
@@ -78,8 +79,6 @@ use tenta_cpu_simd::Neon;
 #[cfg(target_arch = "x86_64")]
 use tenta_cpu_simd::{Avx2, Avx512};
 
-/// The widest grid side an image window may have (128 patches, 2,048 pixels: the oracle's bound).
-pub(crate) const VISION_MAX_GRID_SIDE: usize = 128;
 /// The spatial merge of `qwen3vl_merger`: one row is a 2 x 2 group of patches.
 const MERGE: usize = 2;
 /// The most rows of a plane one product task takes; a product of few tasks takes a half or a
@@ -242,7 +241,7 @@ impl VisionShape {
         self.working_bytes(patches) + (patches / (MERGE * MERGE) * self.output * 4) as u64
     }
 
-    /// **The bytes one seat's region holds at most**: `max_rows` rows of `f32`, the CPU text
+    /// **The bytes the largest image leaves**: `max_rows` rows of `f32`, the CPU text
     /// engines' activation type (ADR-0065 Amendment A: rows are kept in the text model's activation
     /// type). `get_cross_region`'s figure; no seat holds it apart from the pool.
     pub(crate) const fn region_bytes(&self) -> u64 {
@@ -805,7 +804,7 @@ impl VisionStore {
         seat: &mut CpuVisionSeat,
         window: &FeatureWindowInput<'_>,
     ) -> Result<WindowPlan, VisionRefusal> {
-        if seat.rows > shape.max_rows || seat.range.is_some_and(|r| r.len < seat.rows) {
+        if seat.rows > shape.pool_rows() || seat.range.is_some_and(|r| r.len < seat.rows) {
             return Err(invalid("a seat of another vision model"));
         }
         let added = admit_window(window, shape, self.shared.patches, seat.rows)?;
@@ -886,10 +885,9 @@ pub(crate) struct VisionRegionFacts {
 }
 
 /// **Whether a window may be appended to a seat that holds `rows` rows**, and the rows it adds: an
-/// image window of the model's patch vector, on an even grid of at most
-/// [`VISION_MAX_GRID_SIDE`] a side whose product is its patches and its values, within the patches
-/// the load's working buffers hold, that stays within `max_rows`. A pure decision, so every refusal
-/// is reached without a model.
+/// image window of the model's patch vector whose grid is its patches and its values, within the patches the load's working
+/// buffers hold and the rows of the pool ([`WindowBounds::admit`]). A pure decision, so every refusal is reached without a
+/// model.
 pub(crate) fn admit_window(
     window: &FeatureWindowInput<'_>,
     shape: &VisionShape,
@@ -907,41 +905,27 @@ pub(crate) fn admit_window(
             window.bins, shape.patch_values
         )));
     }
-    let (w, h) = (
-        usize::from(window.grid_width),
-        usize::from(window.grid_height),
-    );
-    if w == 0
-        || h == 0
-        || !w.is_multiple_of(MERGE)
-        || !h.is_multiple_of(MERGE)
-        || w > VISION_MAX_GRID_SIDE
-        || h > VISION_MAX_GRID_SIDE
-        || w * h != window.frames as usize
-        || window.values.len() != w * h * shape.patch_values
-    {
+    let grid = (window.grid_width, window.grid_height);
+    let patches = usize::from(grid.0) * usize::from(grid.1);
+    if patches != window.frames as usize || window.values.len() != patches * shape.patch_values {
         return Err(invalid(format!(
-            "a {w} x {h} grid of {} patches: the sides are even, at most {VISION_MAX_GRID_SIDE}, \
-             and their product is the patches and the values",
-            window.frames
+            "a {} x {} grid of {} patches: the sides' product is the patches and the values",
+            grid.0, grid.1, window.frames
         )));
     }
-    if w * h > patches_bound {
-        return Err(invalid(format!(
-            "image-window-past-the-working-set: {} patches; this load's seats work on at most {}",
-            w * h,
-            patches_bound
-        )));
-    }
-    let added = w * h / (MERGE * MERGE);
-    if rows + added > shape.max_rows {
-        return Err(VisionRefusal::RowsPastTheRegion(format!(
-            "image-rows-past-the-region: {rows} rows held and {added} more exceed the {} a seat \
-             holds",
-            shape.max_rows
-        )));
-    }
-    Ok(added)
+    let bounds = WindowBounds {
+        patches: patches_bound,
+        side: None,
+        seat_rows: shape.pool_rows(),
+        breaks: false,
+    };
+    bounds.admit(grid, rows).map_err(|refused| {
+        let why = refused.to_string();
+        match refused {
+            ImageWindowRefusal::PastTheSeat { .. } => VisionRefusal::RowsPastTheRegion(why),
+            _ => invalid(why),
+        }
+    })
 }
 
 impl VisionModel {

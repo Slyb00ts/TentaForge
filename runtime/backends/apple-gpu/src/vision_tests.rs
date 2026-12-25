@@ -128,6 +128,8 @@ fn the_metal_tower_on_larger_windows() {
         (24, 20, true),
         (28, 28, false),
         (32, 32, true),
+        (146, 10, true),
+        (10, 146, true),
         (64, 48, false),
         (64, 64, false),
         (128, 128, false),

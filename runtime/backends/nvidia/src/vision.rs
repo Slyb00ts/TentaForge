@@ -187,7 +187,8 @@ impl NvidiaVisionShape {
             max_patches,
             max_side: max_patches,
             most_rows: self.max_rows,
-            seat_rows: self.max_rows,
+            // the pool's: two of the largest images
+            seat_rows: 2 * self.max_rows,
             breaks: false,
         }
     }

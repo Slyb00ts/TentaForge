@@ -97,6 +97,7 @@ impl StepEngine for NvidiaWhisperEngine {
             bytes: shape.cross_region_bytes() + shape.self_cache_bytes(shape.text_context),
             flags: 0,
             row_width: 0,
+            pool_rows: 0,
         })
     }
 

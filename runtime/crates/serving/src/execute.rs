@@ -21990,10 +21990,10 @@ struct ImagesWaiting {
 }
 
 /// The refusal of images that the tower's pool cannot hold with nobody else's in it.
-const fn images_never_fit((wanted_blocks, pool_blocks): (usize, usize)) -> ServingRefusal {
+const fn images_never_fit((wanted_rows, pool_rows): (usize, usize)) -> ServingRefusal {
     ServingRefusal::PicturesNeverFit {
-        wanted_blocks,
-        pool_blocks,
+        wanted_rows,
+        pool_rows,
     }
 }
 

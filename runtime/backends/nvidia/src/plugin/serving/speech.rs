@@ -14,6 +14,7 @@ use crate::plugin::serving::{ServedModel, StepEngine, engine_failed, index, malf
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_IMAGE_WINDOWS, CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr,
 };
+use tenta_schedule::image_rows::past_the_pool;
 
 /// Whether every value is one a half can hold: a thousand read at a time, because each segment of a picture asks.
 fn a_half_holds(values: &[f32]) -> bool {
@@ -40,6 +41,19 @@ pub(crate) struct NvidiaSpeechRegion {
     pub(crate) flags: u32,
     /// The elements one embedding row holds; zero without the rows flag.
     pub(crate) row_width: u32,
+    /// The rows of the one pool every seat of a picture tower draws from; zero where a seat has a region of its own.
+    pub(crate) pool_rows: usize,
+}
+
+impl NvidiaSpeechRegion {
+    /// The rows a request's pictures leave and the pool's, where the whole pool holds fewer ([`past_the_pool`]).
+    pub(crate) const fn never_fit(&self, rows: usize) -> Option<(usize, usize)> {
+        if self.pool_rows == 0 {
+            None
+        } else {
+            past_the_pool(rows, self.pool_rows)
+        }
+    }
 }
 
 impl<E: StepEngine> ServedModel<E> {

@@ -912,6 +912,11 @@ impl NanoTower {
         self.shape.output
     }
 
+    /// The most patches along a side of a window.
+    pub(crate) const fn side(&self) -> usize {
+        self.shape.side
+    }
+
     /// The most patches of a window.
     pub(crate) const fn most_patches(&self) -> usize {
         self.shape.side * self.shape.side

@@ -67,8 +67,8 @@ fn refused_with(result: Result<usize, VisionRefusal>, name: &str) -> bool {
 }
 
 /// **An image window adds a quarter of its patches as rows and appends up to the region's bound**:
-/// 8 x 6 adds 12; after 4,084 rows it still fits, after 4,085 it is refused by name; the largest
-/// window, 128 x 128, is the whole region at once when the load's working set holds it.
+/// 8 x 6 adds 12; after 8,180 rows it still fits, after 8,181 it is refused by name; two of the largest
+/// windows, 128 x 128, are the whole region when the load's working set holds one.
 ///
 /// **Mutation caught:** a bound checked with `>=`, rows counted as patches, the working set not
 /// checked.
@@ -76,13 +76,14 @@ fn refused_with(result: Result<usize, VisionRefusal>, name: &str) -> bool {
 fn an_image_window_adds_its_merged_rows_up_to_the_regions_bound() {
     let image = window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 8, 6);
     assert_eq!(admitted(image, 16_384, 0), Ok(12));
-    assert_eq!(admitted(image, 16_384, 4084), Ok(12));
+    assert_eq!(admitted(image, 16_384, 8180), Ok(12));
     assert!(matches!(
-        admitted(image, 16_384, 4085),
+        admitted(image, 16_384, 8181),
         Err(VisionRefusal::RowsPastTheRegion(why)) if why.contains("image-rows-past-the-region")
     ));
     let largest = window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 128, 128);
     assert_eq!(admitted(largest, 16_384, 0), Ok(4096));
+    assert_eq!(admitted(largest, 16_384, 4096), Ok(4096));
     assert!(refused_with(
         admitted(largest, 4096, 0),
         "image-window-past-the-working-set"
@@ -98,7 +99,7 @@ fn an_image_window_adds_its_merged_rows_up_to_the_regions_bound() {
 }
 
 /// **What the tower does not take is refused before any work**: a mel window, another patch
-/// vector, an odd or empty side, a side past 128, a grid that does not multiply to the patches and a
+/// vector, an odd or empty side, a grid that does not multiply to the patches and a
 /// buffer of another length.
 #[test]
 fn a_window_the_tower_does_not_take_is_refused() {
@@ -117,7 +118,12 @@ fn a_window_the_tower_does_not_take_is_refused() {
         admitted(image(1024, 8, 6), 16_384, 0),
         "patch of 1024"
     ));
-    for (w, h) in [(7, 6), (8, 5), (0, 6), (130, 2), (2, 130)] {
+    // a side is as long as its patches allow
+    for (w, h) in [(130, 2), (2, 130)] {
+        assert_eq!(admitted(image(768, w, h), 16_384, 0), Ok(65), "{w} x {h}");
+    }
+    assert!(admitted(image(768, 130, 128), 16_384, 0).is_err());
+    for (w, h) in [(7, 6), (8, 5), (0, 6)] {
         assert!(
             refused_with(admitted(image(768, w, h), 16_384, 0), "grid"),
             "{w} x {h}"
@@ -465,11 +471,12 @@ fn the_hosts_flow_writes_in_place_and_gives_everything_back() {
         before,
         (seat.range(), seat.rows_held(), seat.windows().to_vec())
     );
-    // past a seat's region: INVALID by name, nothing carved
-    store.release(&mut third);
-    let free = store.allocator().free_rows();
+    // a seat may take the whole pool; past it: INVALID by name, nothing carved
+    for mut held in [seat, other, third] {
+        store.release(&mut held);
+    }
     let mut full = CpuVisionSeat::default();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let plan = store.plan(&shape, &mut full, &b);
         match plan {
             Ok(plan) => store.settle(&mut full, plan, (8, 4), true),
@@ -480,8 +487,8 @@ fn the_hosts_flow_writes_in_place_and_gives_everything_back() {
         store.plan(&shape, &mut full, &b),
         Err(VisionRefusal::RowsPastTheRegion(why)) if why.contains("image-rows-past-the-region")
     ));
-    assert_eq!(full.range(), Some(range(24, 32)), "grown where it stands");
-    assert_eq!(store.allocator().free_rows(), free - 32);
+    assert_eq!(full.range(), Some(range(0, 64)), "grown where it stands");
+    assert_eq!(store.allocator().free_rows(), 0);
 }
 
 /// **A seat holding rows keeps them through `reserve_seat`**: its range grows only where it stands

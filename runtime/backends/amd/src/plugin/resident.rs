@@ -18041,11 +18041,11 @@ mod vision_word_refusal_tests {
     /// of 57a8f9503): the grid crosses as `SpeechInputRefused` and the width sentence records `OTHER`.
     #[test]
     fn rows_past_the_region_are_fixed_and_every_other_invalid_keeps_its_words() {
-        let past = vision_word_refusal(admitted(window(8, 6), 4085).expect_err("past the region"));
+        let past = vision_word_refusal(admitted(window(8, 6), 8181).expect_err("past the region"));
         assert_eq!(
             past,
             AmdPluginRefusal::SpeechInputRefused(
-                "image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"
+                "image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"
                     .to_owned()
             )
         );

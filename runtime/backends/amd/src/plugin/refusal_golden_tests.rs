@@ -270,7 +270,7 @@ fn every_variant() -> Vec<AmdPluginRefusal> {
         R::SpeechRefused(text("a window of another shape than the model's")),
         R::SpeechInputRefused(text("piper voice: 4294967296 does not fit a kernel word")),
         R::SpeechInputRefused(text(
-            "image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds",
+            "image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds",
         )),
         R::SpeechSeatHeld(text("a seat that holds a cross region")),
         R::StepInFlight("a plain step is in flight"),
@@ -841,7 +841,7 @@ fn vision_word_refusals() -> Vec<(
         .expect_err("refused")
     };
     vec![
-        ("rows-past-region", refused(window(8, 6), 4085)),
+        ("rows-past-region", refused(window(8, 6), 8181)),
         ("odd-grid", refused(window(7, 6), 0)),
         (
             "stopped",
@@ -1028,7 +1028,7 @@ variant:PrecisionRefused	invalid	other	"the precision plan refused: a second pla
 variant:PrecisionRefused	invalid	unsupported-encoding	"the precision plan refused: the key encoding 77 is not computed"	"the precision plan refused: the key encoding 77 is not computed"
 variant:SpeechRefused	invalid	other	"the speech word refused: a window of another shape than the model's"	"the speech word refused: a window of another shape than the model's"
 variant:SpeechInputRefused	invalid	other	"the speech word refused: piper voice: 4294967296 does not fit a kernel word"	"the speech word refused: piper voice: 4294967296 does not fit a kernel word"
-variant:SpeechInputRefused	invalid	other	"the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"	"the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"
+variant:SpeechInputRefused	invalid	other	"the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"	"the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"
 variant:SpeechSeatHeld	busy	-	-	"the speech seat is held: a seat that holds a cross region"
 variant:StepInFlight	busy	other	"a step is in flight: a plain step is in flight"	"a step is in flight: a plain step is in flight"
 variant:ChainedRoundBusy	busy	other	"a chained greedy round cannot be queued now: card 1: a seat that cannot chain"	"a chained greedy round cannot be queued now: card 1: a seat that cannot chain"
@@ -1437,8 +1437,8 @@ prefill_rows_failure:SpeechRefused:false	partial	other	"a batched prefill failed
 prefill_rows_failure:SpeechRefused:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: a window of another shape than the model's"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: a window of another shape than the model's"
 prefill_rows_failure:SpeechInputRefused:false	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: piper voice: 4294967296 does not fit a kernel word"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: piper voice: 4294967296 does not fit a kernel word"
 prefill_rows_failure:SpeechInputRefused:true	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: piper voice: 4294967296 does not fit a kernel word"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: piper voice: 4294967296 does not fit a kernel word"
-prefill_rows_failure:SpeechInputRefused:false	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"
-prefill_rows_failure:SpeechInputRefused:true	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"
+prefill_rows_failure:SpeechInputRefused:false	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"
+prefill_rows_failure:SpeechInputRefused:true	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"	"a batched prefill failed after it began to run and its seats are abandoned: the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"
 prefill_rows_failure:SpeechSeatHeld:false	busy	-	-	"the speech seat is held: a seat that holds a cross region"
 prefill_rows_failure:SpeechSeatHeld:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the speech seat is held: a seat that holds a cross region"	"a batched prefill failed after it began to run and its seats are abandoned: the speech seat is held: a seat that holds a cross region"
 prefill_rows_failure:StepInFlight:false	busy	other	"a step is in flight: a plain step is in flight"	"a step is in flight: a plain step is in flight"
@@ -1476,8 +1476,8 @@ synthesis_refusal:grid-width:SpeechRefused	invalid	unsupported-width	"the speech
 synthesis_refusal:argument-block:SpeechRefused	invalid	other	"the speech word refused: piper voice: Conv: an argument block past its bytes"	"the speech word refused: piper voice: Conv: an argument block past its bytes"
 synthesis_refusal:invalid-input:SpeechRefused	invalid	other	"the speech word refused: piper voice: a phoneme sequence this voice does not run"	"the speech word refused: piper voice: a phoneme sequence this voice does not run"
 synthesis_refusal:einval:Device	device-lost	other	"device refused: Invalid argument (os error 22)"	"device refused: Invalid argument (os error 22)"
-vision_word_refusal:rows-past-region:SpeechInputRefused	invalid	other	"the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"	"the speech word refused: image-rows-past-the-region: 4085 rows held and 12 more exceed the 4096 a seat holds"
-vision_word_refusal:odd-grid:SpeechRefused	invalid	other	"the speech word refused: a 7 x 6 grid of 42 patches: the sides are even, at most 128, and their product is the patches"	"the speech word refused: a 7 x 6 grid of 42 patches: the sides are even, at most 128, and their product is the patches"
+vision_word_refusal:rows-past-region:SpeechInputRefused	invalid	other	"the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"	"the speech word refused: image-rows-past-the-region: 8181 rows held and 12 more exceed the 8192 a seat holds"
+vision_word_refusal:odd-grid:SpeechRefused	invalid	other	"the speech word refused: a 7 x 6 grid: both sides are even"	"the speech word refused: a 7 x 6 grid: both sides are even"
 vision_word_refusal:stopped:StepInFlight	busy	other	"a step is in flight: a-tower-pass-cut"	"a step is in flight: a-tower-pass-cut"
 acquire_record:record-dry	3	RecordsShort	busy	memory	"records-short bytes=83886080 need=state"	"records-short bytes=83886080 need=state"
 acquire_record:no-slot	3	StateSlotsHeld	busy	other	"state-pages: every slot of the pool is held by an acquired seat"	"state-pages: every slot of the pool is held by an acquired seat"

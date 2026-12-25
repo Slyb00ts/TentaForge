@@ -406,6 +406,45 @@ fn a_sealed_vision_tower_leaves_the_rows_of_the_reference_through_group_32() {
     let again = stepping.held_rows(0);
     assert_eq!(again.len(), 12 * width);
     assert!(cosine(&again, &want_small, width) > 0.9999);
+
+    // One request of two pictures of 146 x 110 patches, more rows than the largest picture leaves: promised together, both are
+    // taken, the second with the bits of the first. Three are past the whole pool: answered with both figures and promised
+    // nothing.
+    let seat = stepping.seat(1);
+    stepping.adapter.drop_cross(&seat).expect("released");
+    let mut promise = |rows| {
+        let answer = stepping.adapter.reserve_seat(&seat, rows);
+        let answer = answer.expect("an answer");
+        (
+            answer.granted,
+            answer.blocks_wanted,
+            answer.blocks_available,
+        )
+    };
+    assert_eq!(promise(12_045), (0, 12_045, 8192));
+    assert_eq!(promise(8030).0, 1);
+    let large: Vec<f32> = (0..146 * 110 * 768)
+        .map(|at| (at as f32 * 0.37).sin())
+        .collect();
+    for _ in 0..2 {
+        assert_eq!(
+            stepping
+                .encode_image(1, (146, 110), &large)
+                .expect("encoded"),
+            4015
+        );
+    }
+    let both = stepping.held_rows(1);
+    let (first, second) = both.split_at(4015 * width);
+    assert_eq!(first.len(), second.len());
+    assert!(
+        first
+            .iter()
+            .zip(second)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert!(stepping.encode_image(1, (146, 110), &large).is_err());
+    assert_eq!(stepping.held_rows(1).len(), 8030 * width);
 }
 
 /// **The vision tower's seats are records of one budget** (ABI 50, `POOL_ONE_BUDGET`): 1,024 ids

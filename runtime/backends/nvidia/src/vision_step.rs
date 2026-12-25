@@ -9,7 +9,7 @@
 
 use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::{NvidiaSpeechRegion, StepEngine};
-use crate::vision_region::{NvidiaVisionEngine, NvidiaVisionError};
+use crate::vision_region::{NvidiaVisionEngine, NvidiaVisionError, REGION_BLOCK_ROWS};
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
     CROSS_REGION_FLAG_MULTI_WINDOW, FEATURE_WINDOW_IMAGE_MAX_FRAMES,
@@ -102,6 +102,7 @@ impl StepEngine for NvidiaVisionEngine {
                 | CROSS_REGION_FLAG_MULTI_WINDOW
                 | CROSS_REGION_FLAG_IMAGE_WINDOWS,
             row_width: u32::try_from(frame.projection).ok()?,
+            pool_rows: self.pool_blocks() * REGION_BLOCK_ROWS,
         })
     }
 

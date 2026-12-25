@@ -62,9 +62,8 @@ use std::path::Path;
 pub use nemochonk::nemochonk_rows;
 pub use weights::{BlockWeights, StoredMatrix, TowerParts};
 
-/// The largest patch grid side [`VisionTower::forward`] admits (ADR-0065: an image window has at most
-/// 16,384 patches).
-pub const MAX_GRID_SIDE: usize = 128;
+/// The most patches of a window [`VisionTower::forward`] admits (ADR-0065), whatever its sides are.
+pub const MAX_GRID_PATCHES: usize = 16_384;
 
 /// The spatial merge of `qwen3vl_merger`: a merged token is a 2 x 2 group of patches.
 pub const MERGE: usize = 2;
@@ -175,7 +174,7 @@ pub enum VisionError {
     GridEmpty { grid_w: usize, grid_h: usize },
     /// A grid side is odd, so the patches do not form whole 2 x 2 merge groups.
     GridNotEven { grid_w: usize, grid_h: usize },
-    /// A grid side is above [`MAX_GRID_SIDE`].
+    /// The grid has more patches than [`MAX_GRID_PATCHES`].
     GridTooLarge { grid_w: usize, grid_h: usize },
     /// The patch buffer does not hold `grid_w * grid_h` patch vectors.
     PatchLength { expected: usize, found: usize },
@@ -214,7 +213,7 @@ impl fmt::Display for VisionError {
             }
             Self::GridTooLarge { grid_w, grid_h } => write!(
                 f,
-                "patch grid {grid_w}x{grid_h} has a side above {MAX_GRID_SIDE}"
+                "patch grid {grid_w}x{grid_h} has more than {MAX_GRID_PATCHES} patches"
             ),
             Self::PatchLength { expected, found } => {
                 write!(f, "patch buffer holds {found} values, expected {expected}")
@@ -290,8 +289,8 @@ impl VisionTower {
 
     /// Runs the tower on one image window.
     ///
-    /// `grid_w` and `grid_h` are the patch grid before the merge (both even, at most
-    /// [`MAX_GRID_SIDE`]); `patches` holds `grid_w * grid_h` patch vectors of
+    /// `grid_w` and `grid_h` are the patch grid before the merge (both even, together at most
+    /// [`MAX_GRID_PATCHES`]); `patches` holds `grid_w * grid_h` patch vectors of
     /// [`TowerShape::patch_values`] values in merge-group order, exactly as
     /// `tenta_tensor_processors::vision_patches::qwen_vl_patches` writes them. The answer is
     /// `(grid_w / 2) * (grid_h / 2)` rows of [`TowerShape::output_width`] values, merged cells in
@@ -309,7 +308,7 @@ impl VisionTower {
         if grid_w == 0 || grid_h == 0 {
             return Err(VisionError::GridEmpty { grid_w, grid_h });
         }
-        if grid_w > MAX_GRID_SIDE || grid_h > MAX_GRID_SIDE {
+        if grid_w.saturating_mul(grid_h) > MAX_GRID_PATCHES {
             return Err(VisionError::GridTooLarge { grid_w, grid_h });
         }
         if !grid_w.is_multiple_of(MERGE) || !grid_h.is_multiple_of(MERGE) {

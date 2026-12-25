@@ -130,7 +130,7 @@ fn a_tower_load_is_admitted_written_sealed_and_its_arena_encodes_the_oracle_rows
     let mut limits: EngineLimits =
         placement::engine_limits_rows(2, 16_384, 64, placement::PACKED_PROMPT_ROWS, None)
             .expect("limits");
-    limits.max_blocks = 256;
+    limits.max_blocks = 512;
     limits.pool_blocks = 512;
     // what the build takes of the card, by the audit's reading, and what the card's ledger backs before it
     let (taken_before, backed_before) = (card.audit_before(), card.ledger().backed());
@@ -283,6 +283,36 @@ fn a_tower_load_is_admitted_written_sealed_and_its_arena_encodes_the_oracle_rows
     }
     served.drop_cross(1).expect("dropped");
     assert!(!served.engine().has_cross(1));
+
+    // one request of two pictures of 146 x 110 patches, more rows than the largest picture leaves: promised together, both are
+    // taken, the second with the bits of the first; three are past the whole pool and are promised nothing
+    let promise = |served: &mut ServedModel<NvidiaResidentEngine>, rows| {
+        let answer = served.reserve_seat(0, rows).expect("an answer");
+        (
+            answer.granted,
+            answer.blocks_wanted,
+            answer.blocks_available,
+        )
+    };
+    assert_eq!(promise(&mut served, 12_045), (0, 12_045, 8192));
+    assert_eq!(promise(&mut served, 8030).0, 1);
+    let large: Vec<f32> = (0..146 * 110 * 768)
+        .map(|at| (at as f32 * 0.37).sin())
+        .collect();
+    let picture = (768, 146 * 110);
+    for _ in 0..2 {
+        let rows = served.encode_image(0, picture, (146, 110), (&large, None));
+        assert_eq!(rows.expect("encoded"), 4015);
+    }
+    let third = served.encode_image(0, picture, (146, 110), (&large, None));
+    assert!(third.is_err(), "the pool is full");
+    let NvidiaResidentEngine::Vision(engine) = served.engine() else {
+        unreachable!()
+    };
+    let both = engine.read_rows(0).expect("rows");
+    assert_eq!(both.len(), 8030 * 5120);
+    let (first, second) = both.split_at(4015 * 5120);
+    assert!(first == second, "the second picture's bits are the first's");
 }
 
 /// A tower sealed from the mmproj at `path` on `card`, with `seats` seats.

@@ -842,14 +842,13 @@ mod imp {
 
         /// **Cuts the engine of a resident vision tower** (ADR-0016 amendments of 2026-11-01 and 2026-12-23): its
         /// matrices are read from the weights span and its vectors from the constants, each `(offset, length)` in the
-        /// sealed arena. `seats_exact` are its seats and whether the operator asked the exact products.
+        /// sealed arena. `policy_exact` are the workspace's policy and whether the operator asked the exact products.
         pub(crate) fn cut_vision(
             device: &PlatformDevice,
             metadata: &tenta_execution_artifact::ResidentMetadata,
             [weights, constants]: [(usize, usize); 2],
             arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            seats_exact: (usize, bool),
-            budget: Option<u64>,
+            policy_exact: (&tenta_device::plugin::repr::WorkspacePolicyRepr, bool),
             account: (u64, u64),
         ) -> crate::refusal::AppleResult<Self> {
             if arena.stream().is_some() {
@@ -867,8 +866,7 @@ mod imp {
                 metadata,
                 (bytes(weights)?, bytes(constants)?),
                 (arena.resident().metal(), (weights.0, constants.0)),
-                seats_exact,
-                budget,
+                policy_exact,
                 account,
             )
             .map(|engine| Self::Vision(Box::new(engine)))
@@ -2607,7 +2605,7 @@ mod imp {
                 Self::Encoder(engine) => engine.seat_pool_mut().reserve(seat, positions),
                 Self::PostNorm(engine) => engine.seat_pool_mut().reserve(seat, positions),
                 Self::Speech(engine) => engine.pool_mut().reserve(seat, positions),
-                Self::Vision(engine) => engine.pool_mut().reserve(seat, positions),
+                Self::Vision(engine) => engine.reserve(seat, positions),
                 Self::Nano(engine) => engine.reserve(device.metal(), seat, positions),
                 Self::Voice(_) | Self::Patches(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
@@ -4333,8 +4331,7 @@ mod imp {
             _metadata: &tenta_execution_artifact::ResidentMetadata,
             _spans: [(usize, usize); 2],
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            _seats_exact: (usize, bool),
-            _budget: Option<u64>,
+            _policy_exact: (&tenta_device::plugin::repr::WorkspacePolicyRepr, bool),
             _account: (u64, u64),
         ) -> crate::refusal::AppleResult<Self> {
             match *device {}

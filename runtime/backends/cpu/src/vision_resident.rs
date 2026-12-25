@@ -12,8 +12,7 @@
 //! **The served window is a patch count.** The policy's `selected_context` is the most patches one
 //! window of this load holds (at most the block's `max_rows x 4`, 16,384 for Qwen 3.8); the one
 //! working window is cut for it at the seal, and a larger window is refused by name. A seat's
-//! region is a range of the one pool and holds at most the block's `max_rows` rows, so several
-//! windows append to it.
+//! region is a range of the one pool and may be the whole of it, so several windows append to it.
 //!
 //! **Charges** (the encoder cache of vLLM: one fixed budget, none a slot). The workspace is the one
 //! pool (`2 x max_rows x projection` `f32` values, the CPU text engines' activation type) and the

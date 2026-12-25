@@ -86,6 +86,169 @@ impl WindowGrid {
     }
 }
 
+/// **What a tower takes of a window and lets one seat hold**, the same rule on every backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowBounds {
+    /// The most patches of one window.
+    pub patches: usize,
+    /// The most patches along a side, where the model's own metadata names one. A tower without one takes a picture as long as
+    /// its patches allow.
+    pub side: Option<usize>,
+    /// The most rows a seat holds over all its windows, **never fewer than the pool that every seat draws from**: the host
+    /// promises a request the rows of all its pictures out of that pool before the first is read, so a smaller bound would
+    /// refuse what was promised.
+    pub seat_rows: usize,
+    /// Whether the tower writes a break row between its merged rows ([`WindowGrid::with_breaks`]).
+    pub breaks: bool,
+}
+
+/// Why a tower does not take a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageWindowRefusal {
+    /// A side that is zero or odd: the merge takes 2 x 2 patches.
+    Uneven { across: u16, down: u16 },
+    /// More patches than a window holds, or a side past the model's.
+    PastTheWindow {
+        across: u16,
+        down: u16,
+        bounds: WindowBounds,
+    },
+    /// More rows than a seat holds, with those it has.
+    PastTheSeat {
+        held: usize,
+        added: usize,
+        seat_rows: usize,
+    },
+}
+
+impl std::fmt::Display for ImageWindowRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uneven { across, down } => {
+                write!(f, "a {across} x {down} grid: both sides are even")
+            }
+            Self::PastTheWindow {
+                across,
+                down,
+                bounds: WindowBounds { patches, side, .. },
+            } => {
+                write!(
+                    f,
+                    "image-window-past-the-working-set: a {across} x {down} grid; a window holds at most {patches} patches"
+                )?;
+                side.map_or(Ok(()), |side| write!(f, ", {side} along a side"))
+            }
+            Self::PastTheSeat {
+                held,
+                added,
+                seat_rows,
+            } => write!(
+                f,
+                "image-rows-past-the-region: {held} rows held and {added} more exceed the {seat_rows} a seat holds"
+            ),
+        }
+    }
+}
+
+impl WindowBounds {
+    /// The merged grid that a window of `across x down` patches leaves.
+    #[must_use]
+    pub const fn grid(&self, (across, down): (u16, u16)) -> WindowGrid {
+        if self.breaks {
+            WindowGrid::with_breaks(across, down)
+        } else {
+            WindowGrid::of_patches(across, down)
+        }
+    }
+
+    /// **The rows a window of `across x down` patches adds to a seat that holds `held` rows.** Asked before any work.
+    ///
+    /// # Errors
+    /// The bound the window passes.
+    pub fn admit(
+        &self,
+        (across, down): (u16, u16),
+        held: usize,
+    ) -> Result<usize, ImageWindowRefusal> {
+        let even = |side: u16| side > 0 && side.is_multiple_of(2);
+        if !even(across) || !even(down) {
+            return Err(ImageWindowRefusal::Uneven { across, down });
+        }
+        let longest = usize::from(across.max(down));
+        if usize::from(across) * usize::from(down) > self.patches
+            || self.side.is_some_and(|side| longest > side)
+        {
+            return Err(ImageWindowRefusal::PastTheWindow {
+                across,
+                down,
+                bounds: *self,
+            });
+        }
+        let added = self.grid((across, down)).rows();
+        if held + added > self.seat_rows {
+            return Err(ImageWindowRefusal::PastTheSeat {
+                held,
+                added,
+                seat_rows: self.seat_rows,
+            });
+        }
+        Ok(added)
+    }
+}
+
+/// **The rows a request's pictures leave and the rows of the whole pool, where they are more than it holds**: the shortfall
+/// `reserve_seat` answers for pictures that never fit. A seat's table promises no more than its own window, so it is asked before
+/// the table: the window past the end of the table would be refused in the middle of the request.
+#[must_use]
+pub const fn past_the_pool(rows: usize, pool: usize) -> Option<(usize, usize)> {
+    if rows > pool {
+        Some((rows, pool))
+    } else {
+        None
+    }
+}
+
+/// **The rows of a tower that makes room for a seat as its pictures come**, promised out of the pool that the host planned.
+#[derive(Clone, Debug)]
+pub struct PromisedRows {
+    rows: usize,
+    promised: Vec<usize>,
+}
+
+impl PromisedRows {
+    /// A pool of `rows` rows that `seats` seats draw from.
+    #[must_use]
+    pub fn of(rows: usize, seats: usize) -> Self {
+        Self {
+            rows,
+            promised: vec![0; seats],
+        }
+    }
+
+    /// **Promises `seat` the `rows` rows of all its pictures**, in place of what it was promised before, zero giving that back.
+    /// Answers the rows wanted and the rows there are, with nothing changed, where the other seats' promises leave fewer.
+    pub fn promise(&mut self, seat: usize, rows: usize) -> Option<(usize, usize)> {
+        let others = (self.promised.iter().enumerate())
+            .filter(|(other, _)| *other != seat)
+            .map(|(_, promised)| promised)
+            .sum();
+        let short = past_the_pool(rows, self.rows)
+            .or_else(|| past_the_pool(rows, self.rows.saturating_sub(others)));
+        if short.is_none()
+            && let Some(promised) = self.promised.get_mut(seat)
+        {
+            *promised = rows;
+        }
+        short
+    }
+
+    /// The rows `seat` is promised.
+    #[must_use]
+    pub fn promised(&self, seat: usize) -> usize {
+        self.promised.get(seat).copied().unwrap_or(0)
+    }
+}
+
 /// **What a text seat has taken of its paired tower seat's rows**: the consumed count and whether
 /// the last prompt token it took was a pad (two runs never touch: a run that ended exactly at a
 /// call's end is not continued by the next call's first pad). The default is a seat that took none,
@@ -297,6 +460,82 @@ mod tests {
 
     fn mismatched(result: Result<CallPlan, RowsRefusal>) -> bool {
         matches!(result, Err(RowsRefusal::Mismatch(_)))
+    }
+
+    /// **A window is bounded by its patches and a seat by the pool**: a picture of 146 x 110 patches is taken either way
+    /// round, two of them in one request, and the third is refused with the rows there are. NemoChonk Nano's tower keeps the side
+    /// its metadata names and five of its largest pictures a seat.
+    ///
+    /// **Mutation.** Bound a side by 128, or a seat by one largest picture (4,096 rows): the first assertions fail.
+    #[test]
+    fn a_window_is_bounded_by_its_patches_and_a_seat_by_the_pool() {
+        let qwen = WindowBounds {
+            patches: 16_384,
+            side: None,
+            seat_rows: 8192,
+            breaks: false,
+        };
+        for grid in [(146, 110), (110, 146), (8192, 2), (2, 8192)] {
+            let rows = usize::from(grid.0) * usize::from(grid.1) / 4;
+            assert_eq!(qwen.admit(grid, 0), Ok(rows), "{grid:?}");
+        }
+        assert_eq!(qwen.admit((146, 110), 4015), Ok(4015));
+        let third = qwen.admit((146, 110), 8030);
+        assert_eq!(
+            third.map_err(|refused| refused.to_string()),
+            Err(
+                "image-rows-past-the-region: 8030 rows held and 4015 more exceed the 8192 a seat holds"
+                    .to_owned()
+            )
+        );
+        for uneven in [(0, 2), (2, 0), (7, 6), (6, 7)] {
+            assert!(matches!(
+                qwen.admit(uneven, 0),
+                Err(ImageWindowRefusal::Uneven { .. })
+            ));
+        }
+        assert!(matches!(
+            qwen.admit((130, 128), 0),
+            Err(ImageWindowRefusal::PastTheWindow { .. })
+        ));
+
+        let nano = WindowBounds {
+            patches: 12_100,
+            side: Some(110),
+            seat_rows: 5 * 3079,
+            breaks: true,
+        };
+        assert_eq!(nano.admit((110, 110), 4 * 3079), Ok(3079));
+        assert!(matches!(
+            nano.admit((110, 110), 4 * 3079 + 1),
+            Err(ImageWindowRefusal::PastTheSeat { .. })
+        ));
+        assert_eq!(
+            nano.admit((112, 2), 0).map_err(|refused| refused.to_string()),
+            Err(
+                "image-window-past-the-working-set: a 112 x 2 grid; a window holds at most 12100 patches, 110 along a side"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// **Pictures past the whole pool are answered with both figures**, whoever holds rows; pictures that only wait are answered with
+    /// the rows left, and a promise given back is room again.
+    ///
+    /// **Mutation.** Ask the rows left first: the request that never fits reads as one that waits.
+    #[test]
+    fn a_pool_of_rows_promises_a_seat_all_its_pictures_or_nothing() {
+        assert_eq!(past_the_pool(8192, 8192), None);
+        assert_eq!(past_the_pool(12_045, 8192), Some((12_045, 8192)));
+        let mut pool = PromisedRows::of(8192, 3);
+        assert_eq!(pool.promise(0, 8030), None);
+        assert_eq!(pool.promise(1, 4015), Some((4015, 162)));
+        assert_eq!(pool.promise(1, 12_045), Some((12_045, 8192)));
+        assert_eq!((pool.promised(0), pool.promised(1)), (8030, 0));
+        assert_eq!(pool.promise(0, 4015), None, "its own promise is no other's");
+        assert_eq!(pool.promise(1, 4015), None);
+        assert_eq!(pool.promise(0, 0), None);
+        assert_eq!(pool.promise(2, 4177), None);
     }
 
     /// **A window with break rows is one run of all its rows**: 4 x 3 merged cells leave 12 rows and

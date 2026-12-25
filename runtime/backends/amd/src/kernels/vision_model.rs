@@ -25,8 +25,7 @@
 //! units), carries the rows already held into it, writes its own rows after them and gives the old
 //! range back. `drop_cross`, a seat's release and the model's release give the range back. No
 //! contiguous range for a window is an ordinary `BUSY` (`tower-region-exhausted`) that moves
-//! nothing; `max_rows` (4,096 rows, 40 MiB for Qwen 3.8) stays the most one seat may hold;
-//! a seat of Nano's may hold the whole pool.
+//! nothing; one seat may hold the whole pool.
 
 use std::io;
 use std::ops::Range;
@@ -46,11 +45,8 @@ use tenta_device::plugin::repr::{
 use tenta_execution_artifact::{
     NEMOCHONK_VISION_ARCHITECTURE, ResidentMetadata, VISION_PLANE_ENCODING, VisionMetadata,
 };
-use tenta_schedule::image_rows::WindowGrid;
+use tenta_schedule::image_rows::{ImageWindowRefusal, WindowBounds, WindowGrid};
 use tenta_schedule::tower_walk::TowerWalk;
-
-/// The widest grid side an image window may have (the oracle's bound: 128 patches, 4096 pixels).
-pub(crate) const VISION_MAX_GRID_SIDE: usize = 128;
 
 /// **Why a group 32 word on a tower seat was refused**: the seat's state (`BUSY`), the call
 /// (`INVALID`), both before any work, or the card's failure, which leaves the seat with no region.
@@ -90,45 +86,34 @@ fn is_nano(metadata: &ResidentMetadata) -> bool {
     metadata.architecture_name == NEMOCHONK_VISION_ARCHITECTURE
 }
 
-/// How many of the largest images the row pool of NemoChonk Nano's tower holds. A request may carry several, each read at
-/// its own size, and all of them are read before its prompt is, so one seat may hold the whole pool.
+/// How many of the largest images the row pool of a tower holds. A request may carry several, each read at its own size, and
+/// all of them are read before its prompt is, so one seat may hold the whole pool.
 const NANO_POOL_IMAGES: usize = 5;
+const QWEN_POOL_IMAGES: usize = 2;
 
 /// **What a tower takes and leaves**, as its windows are admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowFrame {
     /// Values of a patch.
     pub patch_values: usize,
-    /// The most rows one image leaves, and the most a seat holds over all its images.
+    /// The most rows one image leaves.
     pub max_rows: usize,
-    pub seat_rows: usize,
-    /// The most patches of one image and a side of it.
-    pub max_patches: usize,
-    pub max_side: usize,
-    /// Whether a row lies between two lines of merged cells.
-    pub breaks: bool,
+    pub bounds: WindowBounds,
 }
 
 impl WindowFrame {
-    /// That of a Qwen tower whose seats hold `max_rows`.
+    /// That of a Qwen tower whose largest image leaves `max_rows`.
     #[cfg(test)]
     pub(crate) const fn of_qwen(patch_values: usize, max_rows: usize) -> Self {
         Self {
             patch_values,
             max_rows,
-            seat_rows: max_rows,
-            max_patches: 4 * max_rows,
-            max_side: VISION_MAX_GRID_SIDE,
-            breaks: false,
-        }
-    }
-
-    /// The rows that a grid of patches leaves, as the text model's prompt meets them.
-    pub(crate) const fn grid_of(&self, (across, down): (u16, u16)) -> WindowGrid {
-        if self.breaks {
-            WindowGrid::with_breaks(across, down)
-        } else {
-            WindowGrid::of_patches(across, down)
+            bounds: WindowBounds {
+                patches: 4 * max_rows,
+                side: None,
+                seat_rows: QWEN_POOL_IMAGES * max_rows,
+                breaks: false,
+            },
         }
     }
 }
@@ -533,30 +518,36 @@ impl VisionCut {
             .as_ref()
             .ok_or_else(|| refused("a vision tower image carries the vision block"))?;
         let (max_rows, width) = (vision.max_rows as usize, vision.projection as usize);
-        let (engine, max_patches, max_side): (Box<dyn TowerEngine>, _, _) = match self.arriving {
+        let (engine, patches, side): (Box<dyn TowerEngine>, _, _) = match self.arriving {
             Arriving::Staged(staged) => {
                 let source = source_of(&self.metadata, &staged, constants)?;
                 drop(staged);
                 let max_patches = usize::try_from(vision.max_patches())
                     .map_err(|_| refused("the image bound"))?;
                 let engine = AmdVisionTowerEngine::new(&self.context, &source, max_patches)?;
-                (Box::new(engine), max_patches, VISION_MAX_GRID_SIDE)
+                (Box::new(engine), max_patches, None)
             }
             Arriving::Placed(weights) => {
                 let engine = NanoTowerCard::open(*weights, constants)?;
                 let shape = *engine.shape();
-                (Box::new(engine), shape.most_patches(), shape.side)
+                (Box::new(engine), shape.most_patches(), Some(shape.side))
             }
         };
         let breaks = is_nano(&self.metadata);
-        let images = if breaks { NANO_POOL_IMAGES } else { 2 };
+        let images = if breaks {
+            NANO_POOL_IMAGES
+        } else {
+            QWEN_POOL_IMAGES
+        };
         let frame = WindowFrame {
             patch_values: vision.patch_values() as usize,
             max_rows,
-            seat_rows: if breaks { images * max_rows } else { max_rows },
-            max_patches,
-            max_side,
-            breaks,
+            bounds: WindowBounds {
+                patches,
+                side,
+                seat_rows: images * max_rows,
+                breaks,
+            },
         };
         // one row pool for every seat, zeroed; no seat holds a range until a window is admitted
         let mut pool = MemoryBuffer::allocate(
@@ -969,8 +960,8 @@ pub struct AmdVisionModel {
 unsafe impl Send for AmdVisionModel {}
 
 /// **Whether a window may be appended to a seat that holds `seat`**, and the rows it adds: an image
-/// window of the model's patch vector on an even grid of at most `frame`'s side whose product is its
-/// patches, on a seat whose rows were not consumed, that stays within the rows of `frame`. A pure decision, so every refusal is reached without a card.
+/// window of the model's patch vector whose grid is its patches, on a seat whose rows were not consumed, within `frame`'s
+/// bounds ([`WindowBounds::admit`]). A pure decision, so every refusal is reached without a card.
 pub(crate) fn admit_window(
     window: &ImageWindow,
     values: usize,
@@ -979,8 +970,7 @@ pub(crate) fn admit_window(
 ) -> Result<usize, VisionWordRefusal> {
     let WindowFrame {
         patch_values,
-        seat_rows,
-        max_side,
+        bounds,
         ..
     } = *frame;
     if window.flags != FEATURE_WINDOW_FLAG_IMAGE_PATCHES {
@@ -995,23 +985,13 @@ pub(crate) fn admit_window(
             window.bins
         )));
     }
-    let (w, h) = (
-        usize::from(window.grid_width),
-        usize::from(window.grid_height),
-    );
-    if w == 0
-        || h == 0
-        || !w.is_multiple_of(2)
-        || !h.is_multiple_of(2)
-        || w > max_side
-        || h > max_side
-        || w * h != window.frames as usize
-        || values != w * h * patch_values
-    {
+    let grid = (window.grid_width, window.grid_height);
+    let patches = usize::from(grid.0) * usize::from(grid.1);
+    if patches != window.frames as usize || values != patches * patch_values {
         return Err(VisionWordRefusal::Invalid(format!(
-            "a {w} x {h} grid of {} patches: the sides are even, at most {max_side}, and \
-             their product is the patches",
-            window.frames
+            "a {} x {} grid of {} patches in {values} values: the sides' product is the patches, each of {patch_values} \
+             values",
+            grid.0, grid.1, window.frames
         )));
     }
     if seat.consumed > 0 {
@@ -1019,16 +999,13 @@ pub(crate) fn admit_window(
             "a prompt word consumed this region's rows: no window is appended after it".to_owned(),
         ));
     }
-    let grid = (window.grid_width, window.grid_height);
-    let added = frame.grid_of(grid).rows();
-    if seat.rows + added > seat_rows {
-        return Err(VisionWordRefusal::RowsPastRegion(format!(
-            "image-rows-past-the-region: {} rows held and {added} more exceed the {seat_rows} a seat \
-             holds",
-            seat.rows
-        )));
-    }
-    Ok(added)
+    bounds.admit(grid, seat.rows).map_err(|refused| {
+        let why = refused.to_string();
+        match refused {
+            ImageWindowRefusal::PastTheSeat { .. } => VisionWordRefusal::RowsPastRegion(why),
+            _ => VisionWordRefusal::Invalid(why),
+        }
+    })
 }
 
 impl AmdVisionModel {
@@ -1048,7 +1025,7 @@ impl AmdVisionModel {
             struct_size: std::mem::size_of::<CrossRegionRepr>(),
             needs_cross: 1,
             bins: self.frame.patch_values as u32,
-            frames: self.frame.max_patches as u32,
+            frames: self.frame.bounds.patches as u32,
             cross_positions: self.frame.max_rows as u32,
             bytes: self.region_bytes(),
             flags: CROSS_REGION_FLAG_EMBEDDING_ROWS
@@ -1058,7 +1035,7 @@ impl AmdVisionModel {
         }
     }
 
-    /// The most bytes one seat's region may hold: `max_rows` rows of half values.
+    /// The bytes the largest image leaves: `max_rows` rows of half values.
     #[must_use]
     pub(crate) const fn region_bytes(&self) -> u64 {
         (self.frame.max_rows * self.width * 2) as u64
@@ -1208,7 +1185,7 @@ impl AmdVisionModel {
     pub(crate) fn grids(&self, seat: usize) -> Vec<WindowGrid> {
         let windows = self.seats.get(seat).map(|held| held.windows.as_slice());
         let windows = windows.unwrap_or_default().iter();
-        windows.map(|&grid| self.frame.grid_of(grid)).collect()
+        windows.map(|&grid| self.frame.bounds.grid(grid)).collect()
     }
 
     /// The width of one row: the projection's, which an attached text model's hidden width must
@@ -1349,19 +1326,19 @@ mod tests {
     }
 
     /// **An image window adds a quarter of its patches as rows, and appends while nothing is
-    /// consumed**: 8 x 6 adds 12, after 4,084 rows it still fits, after 4,085 it is refused by
+    /// consumed**: 8 x 6 adds 12, after 8,180 rows it still fits, after 8,181 it is refused by
     /// name, and a consumed region takes no window (`BUSY`).
     #[test]
     fn an_image_window_adds_its_merged_rows_up_to_the_regions_bound() {
         let image = window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 8, 6);
         assert_eq!(admitted(image, &VisionSeat::default()).ok(), Some(12));
         let mut held = VisionSeat {
-            rows: 4084,
+            rows: 8180,
             windows: vec![(128, 128)],
             consumed: 0,
         };
         assert_eq!(admitted(image, &held).ok(), Some(12));
-        held.rows = 4085;
+        held.rows = 8181;
         assert!(matches!(
             admitted(image, &held),
             Err(VisionWordRefusal::RowsPastRegion(why)) if why.contains("image-rows-past-the-region")
@@ -1372,53 +1349,15 @@ mod tests {
             admitted(image, &held),
             Err(VisionWordRefusal::Busy(_))
         ));
-        // the largest window, 128 x 128, is the whole region at once
+        // two of the largest windows, 128 x 128, are the whole region
         let largest = window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 128, 128);
         assert_eq!(admitted(largest, &VisionSeat::default()).ok(), Some(4096));
-    }
-
-    /// **A seat of a tower whose requests carry several pictures holds them all** (NemoChonk Nano's): a page of 68 x 88
-    /// patches behind a map of 110 x 84, more rows together than the largest picture leaves, and the window that passes
-    /// the seat's rows is refused.
-    ///
-    /// **Mutation.** Hold a seat to the rows of one image: this fails.
-    #[test]
-    fn a_seat_holds_the_rows_of_several_pictures() {
-        let frame = WindowFrame {
-            patch_values: PATCH,
-            max_rows: 3079,
-            seat_rows: NANO_POOL_IMAGES * 3079,
-            max_patches: 12_100,
-            max_side: 110,
-            breaks: true,
-        };
-        let admit = |across, down, rows| {
-            let window = window(
-                FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
-                PATCH as u32,
-                across,
-                down,
-            );
-            let seat = VisionSeat {
-                rows,
-                ..VisionSeat::default()
-            };
-            let values = window.frames as usize * PATCH;
-            admit_window(&window, values, &frame, &seat)
-        };
-        let map = admit(110, 84, 0).expect("the first picture");
-        assert_eq!(map, 55 * 42 + 41);
-        let page = admit(68, 88, map).expect("the second picture");
-        assert!(map + page > frame.max_rows);
-        assert!(admit(110, 110, 4 * 3079).is_ok());
-        assert!(matches!(
-            admit(110, 110, 4 * 3079 + 1),
-            Err(VisionWordRefusal::RowsPastRegion(_))
-        ));
+        (held.rows, held.consumed) = (4096, 0);
+        assert_eq!(admitted(largest, &held).ok(), Some(4096));
     }
 
     /// **What the tower does not take is refused before any work**: a mel window, another patch
-    /// vector, an odd or empty side, a side past 128, a grid that does not multiply to the patches
+    /// vector, an odd or empty side, more patches than a window holds, a grid that does not multiply to the patches
     /// and a buffer of another length.
     #[test]
     fn a_window_the_tower_does_not_take_is_refused() {
@@ -1447,9 +1386,14 @@ mod tests {
             &seat
         )));
         assert!(invalid(admitted(
-            window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 130, 2),
+            window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 130, 128),
             &seat
         )));
+        // a side is as long as its patches allow
+        for (across, down) in [(130, 2), (2, 130)] {
+            let long = window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, across, down);
+            assert_eq!(admitted(long, &seat).ok(), Some(65));
+        }
         let mut lying = window(FEATURE_WINDOW_FLAG_IMAGE_PATCHES, 768, 8, 6);
         lying.frames = 50;
         assert!(invalid(admitted(lying, &seat)));

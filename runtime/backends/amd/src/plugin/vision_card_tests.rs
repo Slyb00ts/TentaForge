@@ -778,11 +778,11 @@ fn the_vision_tower_answers_image_windows_through_group_32() {
         Err(Status::INVALID),
         "an odd grid side"
     );
-    let wide = vec![0.0_f32; 260 * 768];
+    let past = vec![0.0_f32; 130 * 128 * 768];
     assert_eq!(
-        host.encode(&tower, 0, &FeatureWindowInput::image(130, 2, 768, &wide)),
+        host.encode(&tower, 0, &FeatureWindowInput::image(130, 128, 768, &past)),
         Err(Status::INVALID),
-        "a grid side past 128"
+        "more patches than a window holds"
     );
     assert_eq!(
         seat_rows(&tower, 0).len(),
@@ -843,7 +843,7 @@ fn the_vision_tower_answers_image_windows_through_group_32() {
     // 33 rows: 337,920 bytes in 83 pages
     assert_eq!(in_use(&mut host, &tower), 339_968 + 122_880);
     assert_eq!(range_of(&tower, 0), Some((83, 83)));
-    // the largest window fills a fresh region whole; one more window is past it
+    // the largest window takes half the pool; nothing was promised for one more, and no run is left to move the rows to
     host.adapter
         .drop_cross(&host.seat(&tower, 1))
         .expect("dropped");
@@ -873,14 +873,14 @@ fn the_vision_tower_answers_image_windows_through_group_32() {
     drop(largest);
     assert_eq!(
         host.encode(&tower, 1, &image),
-        Err(Status::INVALID),
-        "rows past the region"
+        Err(Status::BUSY),
+        "tower-region-exhausted"
     );
     assert_eq!(seat_rows(&tower, 1).len(), 4096 * width);
     assert_eq!(
         in_use(&mut host, &tower),
         339_968 + (40 << 20),
-        "a whole seat"
+        "half the pool"
     );
     // after drop_cross a seat takes a window again and answers the first call's bits
     host.adapter
@@ -1005,6 +1005,31 @@ fn the_vision_tower_answers_image_windows_through_group_32() {
     host.adapter.drop_cross(&seat0).expect("dropped");
     assert_eq!(reserve(&mut host, &seat0, 0), Ok((1, 0, 0)));
     assert_eq!(in_use(&mut host, &tower), 0, "every promise given back");
+
+    // ---- one request of two pictures of 146 x 110 patches: promised together, both are taken, the second with the bits of
+    // the first; a third is more than the pool holds ----------------------------------------------------------------------
+    let large = synthetic_patches(146, 110);
+    let picture = FeatureWindowInput::image(146, 110, 768, &large);
+    assert_eq!(reserve(&mut host, &seat0, 8030), Ok((1, 0, 0)));
+    for _ in 0..2 {
+        assert_eq!(host.encode(&tower, 0, &picture), Ok(4015));
+    }
+    let rows = seat_rows(&tower, 0);
+    let (first, second) = rows.split_at(4015 * width);
+    assert_eq!(first.len(), second.len());
+    assert!(
+        first
+            .iter()
+            .zip(second)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert_eq!(
+        host.encode(&tower, 0, &picture),
+        Err(Status::INVALID),
+        "image-rows-past-the-region"
+    );
+    assert_eq!(seat_rows(&tower, 0).len(), 8030 * width);
+    host.adapter.drop_cross(&seat0).expect("dropped");
     drop(host);
     executor::reset();
 }
