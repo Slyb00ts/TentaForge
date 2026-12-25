@@ -4,31 +4,47 @@
 // Example: let packets = [quantized(&rows, tiles)?, matrix_products(&mut parts, &list, tiles, Leaves::Rows { .. })?];
 // =============================================================================
 
-//! **The encoding.** An activation row is `Q8B32`: a block of 32 values has the scale `d = m / 127`, `m` its largest
-//! magnitude, and the codes `rne(x · (127 / m))` (`tenta_w4a8::quantize_row` is the definition). A result starts at
-//! `+0.0` and takes the blocks in ascending order, `acc = fma(f32(I) · d, w, acc)`, with `I` the exact integer dot of the
-//! block's codes and `w` the scale of the matrix row's block. `Q6_K`, `IQ2_S` and `IQ2_XS` store an integer scale for
+//! **The encoding.** An activation row has the scale `d = m / 127` for every [`SPAN_COLUMNS`], `m` their largest
+//! magnitude, and the codes `rne(x · (127 / m))`. It is stored with each block of 32 columns. A result starts at `+0.0` and
+//! takes the blocks in ascending order, `acc = fma(f32(I) · d, w, acc)`, with `I` the exact integer dot of the block's codes
+//! and `w` the scale of the matrix row's block. A `Q8_0` row takes the four blocks of a span before their one scale: with
+//! `M = 1.5 · 2^23`, `s = (M + I0) · w0`, then `s = fma(M + Ib, wb, s)`, `s = fma(((w0 + w1) + w2) + w3, -M, s)` and
+//! `acc = fma(s, d, acc)`. An MXFP4 row that lies by its rows takes a span as one integer sum: with `2^(e0 - 127)` to
+//! `2^(e3 - 127)` its blocks' scales and `E = max(e0 .. e3) - 3`, block `b` has twice its values times `2^(eb - E)` for codes, a
+//! finer one than `2^E` its codes rounded to it, and `acc = fma(f32(I) · d, 2^(E - 128), acc)`. One that lies by its columns
+//! takes a block after another. `Q6_K`, `IQ2_S` and `IQ2_XS` store an integer scale for
 //! every sixteen columns: there `I` is the sum of the dots of the block's two halves, each times its integer, and `w` the
 //! scale of the 256 columns. `Q5_K` and `Q4_K` store a minimum `m` below which no code lies: there
 //! `acc = fma(fma(f32(sum of the token's codes), -m, f32(I) · w), d, acc)`. So a result's bits depend on its matrix row
 //! and its token row alone, not on the tile, the block or the prompt cut they were computed in.
 //!
-//! [`CodeWidth::Int16`] is `Q16B32`: the scale `d = m / 32639` and the codes `rne(x · (32639 / m))`. A code is
+//! [`CodeWidth::Int16`] is `Q16B32`: of a block of 32 values the scale `d = m / 32639` and the codes `rne(x · (32639 / m))`. A code is
 //! `256 · upper + lower` of two signed bytes, and the matrix unit takes each half as it takes a `Q8B32` row. The two dots,
 //! joined the same way, are the one integer `I`, rounded once to FP32. The rest of the definition is the same.
 //!
 //! **A token tile** is sixteen rows. For every block of 32 columns it holds sixteen FP32 scales and then 32 lanes of
 //! sixteen codes: lane `16 h + t` has token `t`, and the columns [`column`] gives half `h`. Matrices of every type read
 //! the same tiles. Codes of two bytes have a second run of 32 lanes for their lower halves behind the first one.
+//!
+//! **Live neurons.** The activation of an expert is zero wherever its sum is not above zero, about four times of five. Its
+//! up product over codes of two bytes can put the live neurons of each block of 32 in front and list them ([`listing`]),
+//! and a down matrix that lies by its columns ([`turned`]) is then read at theirs alone ([`turned_products`]). A prompt's
+//! records of up to 64 rows have few neurons that are live in none, so their product reads such a matrix whole. No bit of a
+//! result changes by either. `nano_live` of the forge has the layout and the list.
 
-use super::plan::{Lines, ProductMatrix, past, tile_magic};
+use super::plan::{Lines, ProductMatrix, TileStorage, past, tile_magic};
 use super::refused;
-use crate::kernels::program::{Dispatch, NANO_INT8_TABLE_BYTES, Program};
+use crate::kernels::program::{
+    Dispatch, NANO_INT8_TABLE_BYTES, NANO_LIVE_LIST, NANO_LIVE_SCALES, Program,
+};
 use std::io;
 use std::ops::Range;
 
 /// Columns of one block.
 const BLOCK_COLUMNS: usize = 32;
+/// The columns whose codes of one byte have one scale. A product that leaves such codes makes it in a workgroup, whose rows
+/// they are.
+pub(super) const SPAN_COLUMNS: usize = 128;
 /// Token rows of a token tile, and the matrix rows of one wave.
 pub(super) const TILE_ROWS: usize = 16;
 const WAVE_ROWS: usize = 32;
@@ -71,11 +87,29 @@ impl CodeWidth {
     pub(super) const fn record_rows(self) -> usize {
         self.wave_tiles() * TILE_ROWS
     }
+    /// The same of a down of [`turned_products`].
+    pub(super) const fn turned_rows(self) -> usize {
+        match self {
+            Self::Int8 => self.record_rows(),
+            Self::Int16 => 4,
+        }
+    }
     const fn quantizer(self) -> Program {
         match self {
             Self::Int8 => Program::NanoInt8Quantize,
             Self::Int16 => Program::NanoInt16Quantize,
         }
+    }
+    /// The matrix rows of a workgroup, and the blocks of a turn of its loop. A type of 256 columns takes them all in one.
+    fn group(self, storage: TileStorage, leaves: Leaves) -> (usize, usize) {
+        let shares =
+            self == Self::Int8 && (matches!(storage.code, 8 | 39) || leaves == Leaves::Activated);
+        let together = if shares { SPAN_COLUMNS } else { WAVE_ROWS };
+        let least = match (self, storage.code) {
+            (Self::Int8, 8 | 39) => 2 * SPAN_COLUMNS / BLOCK_COLUMNS,
+            _ => TURN_BLOCKS,
+        };
+        (together, least.max(storage.elements / BLOCK_COLUMNS))
     }
     /// The program of a stored type that leaves FP32 rows, and the one that leaves the activations of its sums.
     pub(super) const fn programs(self, code: u32) -> Option<(Program, Option<Program>)> {
@@ -373,40 +407,43 @@ impl ProductParts {
 }
 
 impl Leaves {
-    /// Bytes from one token row's results to the next one's, or from one token tile's to the next one's, and from one
-    /// record's to the next one's.
-    fn pitches(self, rows: usize, width: CodeWidth) -> (usize, usize) {
+    /// Bytes from one token row's results to the next one's, or from one token tile's to the next one's.
+    const fn pitch(self, rows: usize, width: CodeWidth) -> usize {
         match self {
-            Self::Rows { stride } => (stride * 4, width.record_rows() * stride * 4),
-            Self::Activated => {
-                let tile = width.tile_bytes(rows);
-                (tile, width.wave_tiles() * tile)
-            }
+            Self::Rows { stride } => stride * 4,
+            Self::Activated => width.tile_bytes(rows),
         }
     }
 }
 
-/// The records of one part, whose weights and output lie `far` and `to` bytes behind those of its packet.
+/// The records of one part, of up to `most` token rows each. Its weights and its output lie `far` and `to` bytes behind
+/// those of its packet. A record ends with the place of its first row in its token tile, and the token tile that starts the
+/// record of the up product which has that row.
 pub(super) fn part_records(
     words: &mut Vec<u32>,
     (far, to): (u64, u64),
     (tile, rows): (usize, usize),
     (leaves, width): (Leaves, CodeWidth),
-    matrix_rows: usize,
+    (matrix_rows, most): (usize, usize),
 ) -> io::Result<()> {
-    let (_, step) = leaves.pitches(matrix_rows, width);
-    let most = width.record_rows();
-    for record in 0..rows.div_ceil(most) {
-        let to = to + (record * step) as u64;
+    let pitch = leaves.pitch(matrix_rows, width);
+    let word = |n: usize| u32::try_from(n).map_err(super::other);
+    for first in (0..rows).step_by(most) {
+        let lines = match leaves {
+            Leaves::Rows { .. } => first,
+            Leaves::Activated => first / TILE_ROWS,
+        };
+        let to = to + (lines * pitch) as u64;
+        let up = first / width.record_rows() * width.wave_tiles();
         words.extend([
             far as u32,
             (far >> 32) as u32,
             to as u32,
             (to >> 32) as u32,
-            u32::try_from(tile + record * width.wave_tiles()).map_err(super::other)?,
-            (rows - record * most).min(most) as u32,
-            0,
-            0,
+            word(tile + first / TILE_ROWS)?,
+            word((rows - first).min(most))?,
+            word(first % TILE_ROWS)?,
+            word(tile + up)?,
         ]);
     }
     Ok(())
@@ -431,22 +468,21 @@ pub(super) fn recorded_products(
     leaves: Leaves,
 ) -> io::Result<Dispatch> {
     let blocks = matrix.columns / BLOCK_COLUMNS;
-    // a type of 256 columns takes them all in one turn
-    let turn = TURN_BLOCKS.max(matrix.storage.elements / BLOCK_COLUMNS);
+    let (together, turn) = tiles.width.group(matrix.storage, leaves);
     let program = tiles
         .width
         .programs(matrix.storage.code)
         .filter(|_| {
             tiles.columns == matrix.columns
                 && blocks.is_multiple_of(turn)
-                && matrix.rows.is_multiple_of(WAVE_ROWS)
+                && matrix.rows.is_multiple_of(together)
         })
         .and_then(|(rows, activated)| match leaves {
             Leaves::Rows { .. } => Some(rows),
             Leaves::Activated => activated,
         })
         .ok_or_else(|| refused("a matrix the matrix unit cannot take"))?;
-    let groups = matrix.rows / WAVE_ROWS;
+    let groups = matrix.rows / together;
     let inner = if records.by_part {
         records.count
     } else {
@@ -456,7 +492,7 @@ pub(super) fn recorded_products(
     if workgroups == 0 || workgroups as u64 * inner as u64 > u64::from(u32::MAX) {
         return Err(refused("a launch of no or too many products"));
     }
-    let (pitch, _) = leaves.pitches(matrix.rows, tiles.width);
+    let pitch = leaves.pitch(matrix.rows, tiles.width);
     Ok(Dispatch {
         program,
         barrier: true,
@@ -476,6 +512,75 @@ pub(super) fn recorded_products(
                     lanes => lanes + TABLE_AT as u64,
                 },
             ),
+        ],
+    })
+}
+
+/// Matrix rows of a wave of [`turned_products`].
+const TURNED_GROUP: usize = 64;
+
+/// Bytes of the lists of an up product over so many token tiles.
+pub(super) const fn list_bytes(tiles: usize) -> usize {
+    tiles * NANO_LIVE_LIST
+}
+
+/// Whether a matrix has the shape and the type of those that lie by their columns.
+pub(super) const fn turns(matrix: &ProductMatrix) -> bool {
+    const BLOCKS: usize = super::PAIR_WORDS / BLOCK_COLUMNS;
+    matrix.storage.code == 39
+        && matrix.rows == super::LATENT_WORDS
+        && matrix.columns == super::PAIR_WORDS
+        && matrix.bytes() == NANO_LIVE_SCALES + matrix.rows * BLOCKS
+}
+
+/// A packet of activated MXFP4 products whose live neurons lie in front in each block of its token tiles, and are listed at
+/// `lists`, [`list_bytes`] for the token tiles it reads.
+pub(super) fn listing(mut packet: Dispatch, lists: u64) -> io::Result<Dispatch> {
+    let lists_at = packet.arguments.iter_mut().find(|(at, _)| *at == 0x38);
+    match (packet.program, lists_at) {
+        (Program::NanoInt16Mxfp4Up, Some((_, address))) => *address = lists,
+        _ => return Err(refused("a product that lists no neurons")),
+    }
+    Ok(packet)
+}
+
+/// The down products of matrices that lie by their columns, as rows `stride` words apart. A record has up to
+/// [`CodeWidth::turned_rows`]. Codes of two bytes are those of a [`listing`] packet with its `lists`, and codes of a byte
+/// have none.
+pub(super) fn turned_products(
+    matrix: ProductMatrix,
+    tiles: TokenTiles,
+    (output, stride): (u64, usize),
+    records: Records,
+    lists: Option<u64>,
+) -> io::Result<Dispatch> {
+    let groups = matrix.rows / TURNED_GROUP;
+    let workgroups = records.count * groups;
+    if !turns(&matrix)
+        || lists.is_some() != (tiles.width == CodeWidth::Int16)
+        || tiles.columns != matrix.columns
+        || records.by_part
+        || workgroups == 0
+        || workgroups as u64 * groups as u64 > u64::from(u32::MAX)
+    {
+        return Err(refused("a launch of no products by columns"));
+    }
+    Ok(Dispatch {
+        program: match tiles.width {
+            CodeWidth::Int8 => Program::NanoInt8Mxfp4Turned,
+            CodeWidth::Int16 => Program::NanoInt16Mxfp4Live,
+        },
+        barrier: true,
+        workgroups: u32::try_from(workgroups).map_err(super::other)?,
+        arguments: vec![
+            (0x00, matrix.weights),
+            (0x08, tiles.address),
+            (0x10, output),
+            (0x18, records.address),
+            (0x20, groups as u64 | (tile_magic(groups) << 32)),
+            (0x28, low_high(0, matrix.columns / BLOCK_COLUMNS)?),
+            (0x30, low_high(0, stride * 4)?),
+            (0x38, lists.unwrap_or(0)),
         ],
     })
 }
@@ -510,7 +615,7 @@ pub(super) fn matrix_products(
             (part.matrix.weights - shape.weights, part.output - output),
             (part.tile, part.rows),
             (leaves, tiles.width),
-            shape.rows,
+            (shape.rows, tiles.width.record_rows()),
         )?;
     }
     let count = parts.words.len() / PART_WORDS - before;

@@ -6757,6 +6757,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoInt16Q8Up
         | Program::NanoInt16Mxfp4
         | Program::NanoInt16Mxfp4Up
+        | Program::NanoInt8Mxfp4Turned
+        | Program::NanoInt16Mxfp4Live
         | Program::NanoInt16Q6k
         | Program::NanoInt16Q6kUp
         | Program::NanoInt16Iq3s
@@ -6781,6 +6783,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoStepRoute
         | Program::NanoStepRates
         | Program::NanoStepStore
+        | Program::NanoLoneVisit
+        | Program::NanoLoneCombine
         | Program::NanoStepVisit
         | Program::NanoStepCombine
         | Program::NanoStepMix
@@ -6795,6 +6799,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseNorm
         | Program::NanoSparseTurn
         | Program::NanoSparseScores
+        | Program::NanoSparseSeek
+        | Program::NanoSparseMatch
         | Program::NanoSparseSelect
         | Program::NanoSparseDots
         | Program::NanoSparseShares
@@ -6807,7 +6813,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoUnsureMix
         | Program::NanoUnsureDelta
         | Program::NanoCoarseCodes
-        | Program::NanoCoarsePools
+        | Program::NanoCoarseRanks
+        | Program::NanoCoarseList
         | Program::NanoCoarseRows
         | Program::NanoCoarsePick
         | Program::DeltaRule

@@ -8,7 +8,7 @@ use super::NANO;
 use super::block_device_tests::{SMALL_FILE, UNIT_FILE, apart};
 use super::device_tests::{ANSWERS, SEAT, digest, loaded, loaded_over, story};
 use super::matrix::CodeWidth;
-use super::step::MOST_STEP_ROWS;
+use super::step::MOST_STEP_SEATS;
 use super::target::NemochonkTarget;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -215,7 +215,7 @@ pub(super) fn coded(file: &str, seats: usize, positions: usize) -> NemochonkTarg
     let (target, _) = loaded_over(file, usize::MAX, true, (seats, positions));
     assert_eq!(
         target.most_seats(),
-        MOST_STEP_ROWS,
+        MOST_STEP_SEATS,
         "the cards have no room for coded steps"
     );
     target
@@ -278,7 +278,7 @@ fn a_coded_step_of_two_bit_types_is_near_a_wide_block_of_one_row() {
 
 /// How many tokens each of the seats holds before its steps: around the ends of the cards' runs and of a block, and on
 /// both sides of the choice.
-fn lengths() -> [usize; MOST_STEP_ROWS] {
+fn lengths() -> [usize; MOST_STEP_SEATS] {
     std::array::from_fn(|seat| match seat {
         0..8 => [1, 15, 16, 17, 31, 32, 33, 64][seat],
         8..16 => [2045, 2046, 2047, 2048, 2049, 2050, 2400, 3001][seat - 8],
@@ -310,10 +310,10 @@ pub(super) fn own(seat: usize, length: usize) -> Vec<u32> {
 /// Three steps of every seat, those of the `n`th step in rounds of `groups[n % groups.len()]` seats. A round takes every
 /// `apart`th seat, so it has gaps, is out of order and has other seats than the round before.
 fn told(target: &mut NemochonkTarget, groups: &[&[usize]], apart: usize) -> Vec<Told> {
-    let mut all = vec![(Vec::new(), Vec::new()); MOST_STEP_ROWS];
+    let mut all = vec![(Vec::new(), Vec::new()); MOST_STEP_SEATS];
     seated(target);
     for step in 0..3 {
-        let mut rest = (0..MOST_STEP_ROWS).map(|i| (i * apart + step) % MOST_STEP_ROWS);
+        let mut rest = (0..MOST_STEP_SEATS).map(|i| (i * apart + step) % MOST_STEP_SEATS);
         for &count in groups[step % groups.len()].iter().cycle() {
             let seats = rest.by_ref().take(count).collect::<Vec<_>>();
             if seats.is_empty() {
@@ -336,12 +336,16 @@ fn told(target: &mut NemochonkTarget, groups: &[&[usize]], apart: usize) -> Vec<
 
 /// Seats at different positions have the logits, the state and the cache they get alone, in groups of every size.
 fn seats_do_not_see_each_other(file: &str) {
-    let mut target = coded(file, MOST_STEP_ROWS, 3072);
+    let mut target = coded(file, MOST_STEP_SEATS, 3072);
     let alone = told(&mut target, &[&[1]], 1);
     let ways: [(&[&[usize]], usize); 4] = [
-        (&[&[MOST_STEP_ROWS]], 1),
+        (&[&[MOST_STEP_SEATS]], 1),
         (
-            &[&[MOST_STEP_ROWS - 1, 1], &[16, 8, 5, 3], &[MOST_STEP_ROWS]],
+            &[
+                &[MOST_STEP_SEATS - 1, 1],
+                &[16, 8, 5, 3],
+                &[MOST_STEP_SEATS],
+            ],
             7,
         ),
         (&[&[3], &[2]], 11),
@@ -379,7 +383,7 @@ fn a_seat_over_mixed_types_has_the_bits_it_gets_alone() {
 /// Rounds in which so many rows choose their positions and the others see all of theirs, the long ones spread over the round
 /// or behind the others: every row and every seat has the bits it gets alone.
 fn long_and_short_rows_share_a_round(file: &str) {
-    let mut target = coded(file, MOST_STEP_ROWS, 3072);
+    let mut target = coded(file, MOST_STEP_SEATS, 3072);
     for (long, count) in [(1, 8), (3, 8), (7, 8), (1, 32), (20, 32)] {
         // The states of 32 seats take minutes to read, and the second step's rows follow from them.
         let few = count == 8;
@@ -579,39 +583,31 @@ fn a_queue_that_stops_ends_the_model() {
 /// The time of a step by its rows, which starts when the last one's answer is there. A diagnostic, not a benchmark: no
 /// server is involved.
 fn paces(file: &str) {
-    let mut target = coded(file, MOST_STEP_ROWS, 4096);
-    for seat in 0..MOST_STEP_ROWS {
+    let mut target = coded(file, MOST_STEP_SEATS, 4096);
+    for seat in 0..MOST_STEP_SEATS {
         target
             .prompt_block(seat, &own(seat, 1000 + seat), false)
             .unwrap();
     }
-    for coded in [false, true] {
-        target.coded_steps(coded);
-        for count in [1, 2, 4, 8, 16, 32] {
-            if count > target.most_seats() {
-                continue;
+    for count in [1, 2, 4, 8, 16, 32] {
+        let mut picks = (0..count)
+            .map(|seat| (seat, 1000 + 77 * seat as u32))
+            .collect::<Vec<_>>();
+        let mut taken = Vec::new();
+        for round in 0..72 {
+            let clock = Instant::now();
+            let rows = target.decode(&picks).unwrap();
+            if round >= 8 {
+                taken.push(clock.elapsed().as_secs_f64() * 1e3);
             }
-            let mut picks = (0..count)
-                .map(|seat| (seat, 1000 + 77 * seat as u32))
-                .collect::<Vec<_>>();
-            let mut taken = Vec::new();
-            for round in 0..72 {
-                let clock = Instant::now();
-                let rows = target.decode(&picks).unwrap();
-                if round >= 8 {
-                    taken.push(clock.elapsed().as_secs_f64() * 1e3);
-                }
-                for (pick, row) in picks.iter_mut().zip(rows) {
-                    pick.1 = greedy(&row.unwrap());
-                }
+            for (pick, row) in picks.iter_mut().zip(rows) {
+                pick.1 = greedy(&row.unwrap());
             }
-            taken.sort_by(f64::total_cmp);
-            let median = taken[taken.len() / 2];
-            let rate = count as f64 / median * 1e3;
-            eprintln!(
-                "diagnostic pace: coded={coded} rows={count} median_ms={median:.3} tokens_a_second={rate:.0}"
-            );
         }
+        taken.sort_by(f64::total_cmp);
+        let median = taken[taken.len() / 2];
+        let rate = count as f64 / median * 1e3;
+        eprintln!("diagnostic pace: rows={count} median_ms={median:.3} tokens_a_second={rate:.0}");
     }
 }
 
@@ -628,21 +624,38 @@ fn the_pace_of_steps_over_other_types() {
     paces(SMALL_FILE);
 }
 
-/// The cards' own time of every stage of a step of one row behind 1,024 tokens, and of every wait in it (`--diagnostics
-/// gpu-stamps` and `gpu-timeline`; a diagnostic, never a gate).
-#[test]
-#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
-fn the_stages_of_a_step() {
+/// The cards' own time of every stage of a step of so many rows behind about 1,024 tokens, and of every wait in it
+/// (`--diagnostics gpu-stamps` and `gpu-timeline`; a diagnostic, never a gate).
+fn stages(rows: usize) {
     crate::diagnostics::gpu_stamps();
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
-    let mut target = coded(UNIT_FILE, 1, 2048);
-    let mut row = target.prompt_block(0, &story(1024), true).unwrap().unwrap();
+    let mut target = coded(UNIT_FILE, rows, 2048);
+    let mut picks = Vec::new();
+    for seat in 0..rows {
+        let row = target.prompt_block(seat, &own(seat, 1000 + seat), true);
+        picks.push((seat, greedy(&row.unwrap().unwrap())));
+    }
     for round in 0..12 {
         if round == 10 {
             // What was stamped so far goes, and the two steps behind it are printed in order.
             crate::kernels::restart_gpu_stamps();
         }
-        row = step(&mut target, greedy(&row));
+        let answers = target.decode(&picks).unwrap();
+        for (pick, row) in picks.iter_mut().zip(answers) {
+            pick.1 = greedy(&row.unwrap());
+        }
     }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_stages_of_a_step() {
+    stages(1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_stages_of_a_full_step() {
+    stages(MOST_STEP_SEATS);
 }

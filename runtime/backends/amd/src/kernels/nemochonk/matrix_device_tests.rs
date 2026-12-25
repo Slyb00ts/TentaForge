@@ -6,16 +6,19 @@
 
 use super::device_tests::blocks_of;
 use super::matrix::{
-    CodeWidth, Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, Records, SourceRows,
-    TILE_ROWS, TokenTiles, column, lane_table, matrix_products, quantized, recorded_products,
+    CodeWidth, Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, Records,
+    SPAN_COLUMNS, SourceRows, TILE_ROWS, TokenTiles, column, lane_table, list_bytes, listing,
+    matrix_products, part_records, quantized, recorded_products, turned_products,
 };
 use super::plan::{Product, ProductMatrix, TileStorage, copied_quads, lone_product};
 use super::plan_tests::Noise;
+use super::{LATENT_WORDS, PAIR_WORDS};
 use crate::discovery::Device;
-use crate::kernels::program::Dispatch;
+use crate::kernels::program::{Dispatch, NANO_LIVE_LIST};
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 use crate::submit::NativeContext;
+use tenta_execution_artifact::{LineOrder, turn_mxfp4_tiles};
 use tenta_quant::block_int16::{Int16Block, int16_halves, quantize_block_int16};
 
 pub(super) fn runner() -> DispatchRunner {
@@ -43,7 +46,7 @@ pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
 
 const WIDTHS: [CodeWidth; 2] = [CodeWidth::Int8, CodeWidth::Int16];
 
-/// One `Q8B32` or `Q16B32` row by the definition.
+/// One row of eight-bit codes or of `Q16B32` by the definition.
 #[derive(Clone)]
 struct Codes {
     width: CodeWidth,
@@ -51,13 +54,40 @@ struct Codes {
     scales: Vec<f32>,
 }
 
+/// Values under one scale of eight bits. Codes of the smallest numbers are zeros, and so are those of a span that holds no
+/// number, whose scale is none.
+fn coded_span(values: &[f32]) -> (Vec<i32>, f32) {
+    let most = values.iter().fold(0_f32, |most, own| match own.is_nan() {
+        true => f32::INFINITY,
+        false => most.max(own.abs()),
+    });
+    let none = |scale| (vec![0; values.len()], scale);
+    if most.is_infinite() {
+        return none(f32::from_bits(0x7fc0_0000));
+    }
+    if most < f32::from_bits(0x0d80_0000) {
+        return none(0.);
+    }
+    let back = 127. / most;
+    let codes = values.iter();
+    let codes = codes.map(|own| (own * back).round_ties_even() as i32);
+    (codes.collect(), most / 127.)
+}
+
 fn codes(row: &[f32], width: CodeWidth) -> Codes {
     let mut scales = vec![0.; row.len() / 32];
     let codes = match width {
         CodeWidth::Int8 => {
-            let mut codes = vec![0_i8; row.len()];
-            tenta_w4a8::quantize_row(row, &mut codes, &mut scales).unwrap();
-            codes.into_iter().map(i32::from).collect()
+            let mut codes = Vec::with_capacity(row.len());
+            for (span, scales) in row
+                .chunks(SPAN_COLUMNS)
+                .zip(scales.chunks_mut(SPAN_COLUMNS / 32))
+            {
+                let (own, scale) = coded_span(span);
+                codes.extend(own);
+                scales.fill(scale);
+            }
+            codes
         }
         CodeWidth::Int16 => {
             let mut codes = Vec::with_capacity(row.len());
@@ -258,8 +288,79 @@ fn tenta_numerics_f16(bits: u16) -> f32 {
     if sign == 1 { -size } else { size }
 }
 
+/// The definition of a result over a `Q8_0` row: the blocks of a span, then their one scale.
+fn product_by_spans(matrix: &StoredRow, token: &Codes) -> f32 {
+    const START: f32 = 12_582_912.;
+    let blocks = SPAN_COLUMNS / 32;
+    let spans = matrix
+        .scales
+        .chunks(blocks)
+        .zip(matrix.codes.chunks(SPAN_COLUMNS));
+    let tokens = token
+        .scales
+        .chunks(blocks)
+        .zip(token.codes.chunks(SPAN_COLUMNS));
+    spans
+        .zip(tokens)
+        .fold(0., |sum, ((scales, codes), (d, of))| {
+            let dots = codes.chunks(32).zip(of.chunks(32)).map(|(a, b)| {
+                let dot = a.iter().zip(b).map(|(a, b)| a * b).sum::<i32>();
+                f32::from_bits(START.to_bits() + dot as u32)
+            });
+            let mut dots = dots.zip(scales);
+            let first = dots.next().map_or(0., |(dot, w)| dot * w);
+            let part = dots.fold(first, |part, (dot, w)| dot.mul_add(*w, part));
+            let all = scales
+                .iter()
+                .copied()
+                .reduce(|all, w| all + w)
+                .unwrap_or(0.);
+            all.mul_add(-START, part).mul_add(d[0], sum)
+        })
+}
+
+/// The definition of a result over an MXFP4 row: one sum of a span, whose blocks' codes are shifted to one scale.
+fn product_by_shifts(matrix: &StoredRow, token: &Codes) -> f32 {
+    let blocks = SPAN_COLUMNS / 32;
+    let spans = matrix
+        .scales
+        .chunks(blocks)
+        .zip(matrix.codes.chunks(SPAN_COLUMNS));
+    let tokens = token
+        .scales
+        .chunks(blocks)
+        .zip(token.codes.chunks(SPAN_COLUMNS));
+    spans
+        .zip(tokens)
+        .fold(0., |sum, ((scales, codes), (d, of))| {
+            let powers = scales.iter().map(|w| f64::from(*w).log2() as i32);
+            let powers = powers.collect::<Vec<_>>();
+            let unit = powers.iter().max().unwrap() - 3;
+            let shifted = |(at, code): (usize, &i32)| match powers[at / 32] - unit {
+                up @ 0.. => code << up,
+                down if down < -6 => 0,
+                down => code.signum() * ((code.abs() + (1 << (-down - 1))) >> -down),
+            };
+            let codes = codes.iter().enumerate().map(shifted);
+            let dot = codes.zip(of).map(|(a, b)| a * b).sum::<i32>();
+            (dot as f32 * d[0]).mul_add(f64::from(unit).exp2() as f32, sum)
+        })
+}
+
 /// The definition of a result.
-fn product(matrix: &StoredRow, token: &Codes) -> f32 {
+fn product(matrix: &StoredRow, token: &Codes, code: u32) -> f32 {
+    if token.width == CodeWidth::Int8 && code == 8 {
+        return product_by_spans(matrix, token);
+    }
+    if token.width == CodeWidth::Int8 && code == 39 {
+        return product_by_shifts(matrix, token);
+    }
+    product_by_blocks(matrix, token)
+}
+
+/// The definition of a result that takes a block after another, each with its own scale: the products of the other types,
+/// those of codes of two bytes, and an MXFP4 matrix that lies by its columns.
+fn product_by_blocks(matrix: &StoredRow, token: &Codes) -> f32 {
     let mut sum = 0_f32;
     for (block, (w, d)) in matrix.scales.iter().zip(&token.scales).enumerate() {
         if token.width == CodeWidth::Int16 {
@@ -463,6 +564,16 @@ fn products_hold_the_definition() {
                 _ => (64, 0..128, 128, [9, 2, 30]),
             },
         ] {
+            // A workgroup of eight-bit codes has 128 rows, and the loop of its `Q8_0` and MXFP4 products a turn of 256
+            // columns.
+            let height = match width {
+                CodeWidth::Int8 => 4 * height,
+                CodeWidth::Int16 => height,
+            };
+            let (part, whole) = match (width, code) {
+                (CodeWidth::Int8, 8 | 39) => (part.start..part.end.max(256), whole.max(256)),
+                _ => (part, whole),
+            };
             let columns = part.len();
             let shape = ProductMatrix {
                 rank: 0,
@@ -563,7 +674,7 @@ fn products_hold_the_definition() {
                     let sums = (slot..slot + rows)
                         .map(|at| {
                             of.iter()
-                                .map(|row| product(row, &tokens[at]))
+                                .map(|row| product(row, &tokens[at], code))
                                 .collect::<Vec<_>>()
                         })
                         .collect::<Vec<_>>();
@@ -605,6 +716,274 @@ fn products_hold_the_definition() {
     }
 }
 
+/// Matrices of 768 rows by 4,096 columns as the load lays them out.
+fn by_columns(stored: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; stored.len()];
+    turn_mxfp4_tiles(LineOrder::Strided, stored, PAIR_WORDS, &mut out).unwrap();
+    out
+}
+
+/// The hidden rows of one record with the live neurons of each block in front, and the list that names them. A neuron is
+/// live if one of the rows has a code for it that is not zero.
+fn fronted(rows: &[Codes]) -> (Vec<Codes>, Vec<u8>) {
+    let mut out = rows.to_vec();
+    let mut list = vec![0; NANO_LIVE_LIST];
+    for block in 0..PAIR_WORDS / 32 {
+        let of = 32 * block;
+        let lives = |n: &usize| rows.iter().any(|row| row.codes[of + n] != 0);
+        let (live, dead): (Vec<_>, Vec<_>) = (0..32).partition(lives);
+        let first = live.first().copied().unwrap_or(0);
+        for (place, &neuron) in live.iter().chain(&dead).enumerate() {
+            for (to, row) in out.iter_mut().zip(rows) {
+                to.codes[of + place] = row.codes[of + neuron];
+            }
+            let named = if place < live.len() { neuron } else { first };
+            list[1024 * (place / 8) + 8 * block + place % 8] = (8 * named) as u8;
+        }
+        let ill = rows.iter().any(|row| row.scales[block].is_nan());
+        list[PAIR_WORDS + block] = live.len().div_ceil(8).max(usize::from(ill)) as u8;
+    }
+    (out, list)
+}
+
+/// The tiles and the lists of the hidden rows of several matrices, each of whose rows start a token tile.
+fn listed(parts: &[Vec<Codes>], width: CodeWidth) -> (Vec<u8>, Vec<u8>) {
+    let (mut tiles, mut lists) = (Vec::new(), Vec::new());
+    for part in parts {
+        for record in part.chunks(width.record_rows()) {
+            let (rows, list) = fronted(record);
+            tiles.extend(tiled(&rows, width));
+            lists.extend(list);
+            // A record has one list, at its first token tile.
+            lists.resize(
+                tiles.len() / width.tile_bytes(PAIR_WORDS) * NANO_LIVE_LIST,
+                0xee,
+            );
+        }
+    }
+    (tiles, lists)
+}
+
+const LIVE_COUNTS: [usize; 6] = [1, 4, 17, 38, 64, 71];
+
+/// A down product over matrices that lie by their columns has the bits of the definition, for any number of rows of a
+/// record and any share of live neurons, with blocks that have none, all or no numbers: a prompt's reads every column, a
+/// step's those of the live neurons alone.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn turned_products_hold_the_definition() {
+    let mut runner = runner();
+    let mut noise = Noise(23);
+    let shape = ProductMatrix {
+        rank: 0,
+        rows: LATENT_WORDS,
+        columns: PAIR_WORDS,
+        weights: 0,
+        map: 0,
+        storage: storage(39),
+        skipped: 0,
+    };
+    let bytes = shape.bytes();
+    let made = made_matrix(&mut noise, 39, LIVE_COUNTS.len() * bytes);
+    let mut weights = runner.allocate_device(made.len() as u64).unwrap();
+    weights.write(0, &by_columns(&made)).unwrap();
+    for width in WIDTHS {
+        let parts = LIVE_COUNTS.map(|rows| {
+            let kinds = (0..PAIR_WORDS / 32).map(|_| noise.next() % 8);
+            let kinds = kinds.collect::<Vec<_>>();
+            let rows = (0..rows).map(|at| {
+                let mut row = noise.row(PAIR_WORDS, 1.);
+                for (block, kind) in row.as_chunks_mut::<32>().0.iter_mut().zip(&kinds) {
+                    for value in block.iter_mut() {
+                        let lives = match kind {
+                            0 => false,
+                            1 => true,
+                            _ => noise.next().is_multiple_of(2 + 3 * kind),
+                        };
+                        *value = if lives { value.abs() } else { 0. };
+                    }
+                    if at == 2 && noise.next().is_multiple_of(16) {
+                        block[noise.next() as usize % 32] = f32::NAN;
+                    }
+                }
+                codes(&row, width)
+            });
+            rows.collect::<Vec<_>>()
+        });
+        // A step's rows come with their live neurons in front and the lists that name them, a prompt's as they are.
+        let steps = width == CodeWidth::Int16;
+        let (tiles, lists) = if steps {
+            listed(&parts, width)
+        } else {
+            let tiles = parts.iter().flat_map(|rows| tiled(rows, width));
+            (tiles.collect(), vec![0; 4])
+        };
+        let held = [&tiles, &lists].map(|bytes| {
+            let mut to = runner.allocate_device(bytes.len() as u64).unwrap();
+            to.write(0, bytes).unwrap();
+            to
+        });
+        let stride = LATENT_WORDS + 32;
+        let (mut words, mut tile, mut rows) = (Vec::new(), 0, 0);
+        for (index, part) in parts.iter().enumerate() {
+            let places = ((index * bytes) as u64, (rows * stride * 4) as u64);
+            let leaves = (Leaves::Rows { stride }, width);
+            let most = (LATENT_WORDS, width.turned_rows());
+            part_records(&mut words, places, (tile, part.len()), leaves, most).unwrap();
+            tile += part.len().div_ceil(TILE_ROWS);
+            rows += part.len();
+        }
+        // Records of no rows leave the first matrix's results alone.
+        words.resize(words.len() + 3 * PART_WORDS, 0);
+        let table = words.iter().flat_map(|v| v.to_le_bytes());
+        let table = table.collect::<Vec<_>>();
+        let mut records = runner.allocate_device(table.len() as u64).unwrap();
+        records.write(0, &table).unwrap();
+        let mut out = runner.allocate_device((rows * stride * 4) as u64).unwrap();
+        out.write(0, &vec![0xff; rows * stride * 4]).unwrap();
+        let matrix = ProductMatrix {
+            weights: weights.va(),
+            ..shape
+        };
+        let records = Records {
+            address: records.va(),
+            count: words.len() / PART_WORDS,
+            by_part: false,
+        };
+        let tiles = matrix.tiles(held[0].va(), width);
+        let to = (out.va(), stride);
+        let lists = steps.then(|| held[1].va());
+        let packet = turned_products(matrix, tiles, to, records, lists).unwrap();
+        runner.submit(&[packet]).unwrap();
+        let got = floats(&read(&mut runner, &out, rows * stride * 4));
+        let mut lines = got.chunks(stride);
+        for (index, (part, of)) in parts.iter().zip(made.chunks(bytes)).enumerate() {
+            let of = of.chunks(shape.stride()).map(|row| stored(row, 39));
+            let of = of.collect::<Vec<_>>();
+            for (token, codes) in part.iter().enumerate() {
+                let line = lines.next().unwrap();
+                for (row, matrix) in of.iter().enumerate() {
+                    let place = format!("{width:?}, matrix {index}, token {token}, row {row}");
+                    same(line[row], product_by_blocks(matrix, codes), &place);
+                }
+                assert!(line[LATENT_WORDS..].iter().all(|v| v.to_bits() == u32::MAX));
+            }
+        }
+        println!("{width:?}, {LIVE_COUNTS:?} token rows over matrices by their columns: exact");
+    }
+}
+
+/// A step's up product with an address for its lists leaves the live neurons of each block in front and names them, and
+/// leaves what the definition says otherwise.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn an_up_product_lists_its_live_neurons() {
+    let mut runner = runner();
+    let mut noise = Noise(29);
+    let shape = ProductMatrix {
+        rank: 0,
+        rows: PAIR_WORDS,
+        columns: LATENT_WORDS,
+        weights: 0,
+        map: 0,
+        storage: storage(39),
+        skipped: 0,
+    };
+    let bytes = shape.bytes();
+    let mut made = made_matrix(&mut noise, 39, LIVE_COUNTS.len() * bytes);
+    // Blocks of neurons of which none, few or all have a sum.
+    for block in made.chunks_mut(32 * shape.stride()) {
+        let share = [0, 1, 6, 12, 1][noise.next() as usize % 5];
+        for row in block.chunks_mut(shape.stride()) {
+            if share == 0 || !noise.next().is_multiple_of(share) {
+                let blocks = row.chunks_mut(shape.storage.bytes);
+                blocks.for_each(|block| block[1..].fill(0));
+            }
+        }
+    }
+    let mut weights = runner.allocate_device(made.len() as u64).unwrap();
+    weights.write(0, &made).unwrap();
+    let width = CodeWidth::Int16;
+    let latents = LIVE_COUNTS.map(|rows| {
+        let mut made = made_rows(&mut noise, rows, LATENT_WORDS, false);
+        if rows == 17 {
+            made[5 * LATENT_WORDS + 9] = f32::NAN;
+        }
+        let rows = made.chunks(LATENT_WORDS).map(|row| codes(row, width));
+        rows.collect::<Vec<_>>()
+    });
+    let tiles = latents.iter().flat_map(|rows| tiled(rows, width));
+    let tiles = tiles.collect::<Vec<_>>();
+    let mut held = runner.allocate_device(tiles.len() as u64).unwrap();
+    held.write(0, &tiles).unwrap();
+    let tile_bytes = width.tile_bytes(PAIR_WORDS);
+    let (mut words, mut tile) = (Vec::new(), 0);
+    for (index, rows) in LIVE_COUNTS.into_iter().enumerate() {
+        let places = ((index * bytes) as u64, (tile * tile_bytes) as u64);
+        let leaves = (Leaves::Activated, width);
+        let most = (PAIR_WORDS, width.record_rows());
+        part_records(&mut words, places, (tile, rows), leaves, most).unwrap();
+        tile += rows.div_ceil(TILE_ROWS);
+    }
+    let table = words.iter().flat_map(|v| v.to_le_bytes());
+    let table = table.collect::<Vec<_>>();
+    let mut records = runner.allocate_device(table.len() as u64).unwrap();
+    records.write(0, &table).unwrap();
+    let mut out = runner.allocate_device((tile * tile_bytes) as u64).unwrap();
+    out.write(0, &vec![0xa5; tile * tile_bytes]).unwrap();
+    let mut lists = runner.allocate_device(list_bytes(tile) as u64).unwrap();
+    lists.write(0, &vec![0xee; list_bytes(tile)]).unwrap();
+    let matrix = ProductMatrix {
+        weights: weights.va(),
+        ..shape
+    };
+    let records = Records {
+        address: records.va(),
+        count: words.len() / PART_WORDS,
+        by_part: false,
+    };
+    let from = matrix.tiles(held.va(), width);
+    let up = recorded_products(matrix, from, out.va(), records, Leaves::Activated);
+    let packet = listing(up.unwrap(), lists.va()).unwrap();
+    runner.submit(&[packet]).unwrap();
+    let parts = latents.iter().zip(made.chunks(bytes)).map(|(latents, of)| {
+        let of = of.chunks(shape.stride()).map(|row| stored(row, 39));
+        let of = of.collect::<Vec<_>>();
+        let rows = latents.iter().map(|token| {
+            let sums = of.iter().map(|row| product(row, token, 39));
+            let sums = sums.collect::<Vec<_>>();
+            codes(&activations(&mut runner, &sums), width)
+        });
+        rows.collect::<Vec<_>>()
+    });
+    let parts = parts.collect::<Vec<_>>();
+    let (want, want_lists) = listed(&parts, width);
+    let got_lists = read(&mut runner, &lists, want_lists.len());
+    let astray = got_lists.iter().zip(&want_lists);
+    let astray = astray.clone().position(|(a, b)| a != b);
+    assert_eq!(
+        astray.map(|at| (
+            at / NANO_LIVE_LIST,
+            at % NANO_LIVE_LIST,
+            got_lists[at],
+            want_lists[at]
+        )),
+        None,
+        "{width:?}: a list"
+    );
+    let got = read(&mut runner, &out, want.len());
+    for (at, (got, want)) in got.chunks(4).zip(want.chunks(4)).enumerate() {
+        let scale = at * 4 % width.step_bytes() < 64;
+        let [a, b] = [got, want].map(|word| f32::from_le_bytes(word.try_into().unwrap()));
+        assert!(
+            got == want || scale && a.is_nan() && b.is_nan(),
+            "{width:?}, tile {}, word {at}: {got:?}, not {want:?}",
+            at * 4 / tile_bytes
+        );
+    }
+    println!("{width:?}, {LIVE_COUNTS:?} token rows with their live neurons in front: exact");
+}
+
 /// The activation of sums by `NanoProduct`, whose bits the activated products take: a unit matrix row over each sum.
 pub(super) fn activations(runner: &mut DispatchRunner, sums: &[f32]) -> Vec<f32> {
     let columns = 256;
@@ -638,6 +1017,111 @@ pub(super) fn activations(runner: &mut DispatchRunner, sums: &[f32]) -> Vec<f32>
         .submit(&[lone_product(product, true).unwrap()])
         .unwrap();
     floats(&read(runner, &out, sums.len() * 4))
+}
+
+/// Rates of the experts' down products over matrices that lie by their columns, beside those over the file's rows. Of a
+/// step's rows one neuron in five is alive, the same ones in all rows of an expert, as real texts nearly have it.
+#[test]
+#[ignore = "a rate: opens /dev/kfd, the R9700, under the card's lock"]
+fn turned_product_rates() {
+    let mut runner = runner();
+    let mut noise = Noise(31);
+    let mut shape = ProductMatrix {
+        rank: 0,
+        rows: LATENT_WORDS,
+        columns: PAIR_WORDS,
+        weights: 0,
+        map: 0,
+        storage: storage(39),
+        skipped: 0,
+    };
+    let bytes = shape.bytes();
+    const MOST: usize = 256;
+    let made = made_matrix(&mut noise, 39, bytes);
+    let turned = by_columns(&made);
+    let [stored, weights] = [&made, &turned].map(|matrix| {
+        let mut to = runner.allocate_device((MOST * bytes) as u64).unwrap();
+        (0..MOST).for_each(|index| to.write(index * bytes, matrix).unwrap());
+        to
+    });
+    let shapes = [
+        (CodeWidth::Int16, 5, 1_usize),
+        (CodeWidth::Int16, 20, 1),
+        (CodeWidth::Int16, 120, 1),
+        (CodeWidth::Int16, 160, 2),
+        (CodeWidth::Int16, 256, 5),
+        (CodeWidth::Int8, 256, 20),
+        (CodeWidth::Int8, 256, 80),
+        (CodeWidth::Int8, 256, 320),
+    ];
+    for (width, matrices, rows) in shapes {
+        let live = (0..PAIR_WORDS)
+            .map(|_| width == CodeWidth::Int8 || noise.next().is_multiple_of(5))
+            .collect::<Vec<_>>();
+        let some = (0..rows).map(|_| {
+            let mut row = noise.row(PAIR_WORDS, 1.);
+            for (value, live) in row.iter_mut().zip(&live) {
+                *value = if *live { value.abs() } else { 0. };
+            }
+            codes(&row, width)
+        });
+        let some = [some.collect::<Vec<_>>()];
+        let (one, list) = listed(&some, width);
+        let (tile_count, slots) = (rows.div_ceil(TILE_ROWS), rows.next_multiple_of(TILE_ROWS));
+        let mut held = [&one, &list].map(|bytes| {
+            let size = (matrices * bytes.len()) as u64;
+            (runner.allocate_device(size).unwrap(), bytes)
+        });
+        for (to, bytes) in &mut held {
+            (0..matrices).for_each(|index| to.write(index * bytes.len(), bytes).unwrap());
+        }
+        let [tiles, lists] = held.map(|(buffer, _)| buffer);
+        let space = matrices * slots * LATENT_WORDS * 4;
+        let out = runner.allocate_device(space as u64).unwrap();
+        let leaves = Leaves::Rows {
+            stride: LATENT_WORDS,
+        };
+        let mut rates = Vec::new();
+        for (from, most) in [
+            (&stored, width.record_rows()),
+            (&weights, width.turned_rows()),
+        ] {
+            let mut words = Vec::new();
+            for index in 0..matrices {
+                let far = (index * bytes) as u64;
+                let to = (index * slots * LATENT_WORDS * 4) as u64;
+                let (first, sizes) = ((index * tile_count, rows), (LATENT_WORDS, most));
+                part_records(&mut words, (far, to), first, (leaves, width), sizes).unwrap();
+            }
+            let table = words.iter().flat_map(|v| v.to_le_bytes());
+            let table = table.collect::<Vec<_>>();
+            let mut records = runner.allocate_device(table.len() as u64).unwrap();
+            records.write(0, &table).unwrap();
+            let records = Records {
+                address: records.va(),
+                count: words.len() / PART_WORDS,
+                by_part: false,
+            };
+            shape.weights = from.va();
+            let tiles = shape.tiles(tiles.va(), width);
+            let packet = if from.va() == stored.va() {
+                recorded_products(shape, tiles, out.va(), records, leaves)
+            } else {
+                let lists = (width == CodeWidth::Int16).then(|| lists.va());
+                turned_products(shape, tiles, (out.va(), LATENT_WORDS), records, lists)
+            };
+            let packet = [packet.unwrap()];
+            let times = (0..12).map(|_| runner.submit(&packet).unwrap());
+            rates.push(times.min().unwrap().as_secs_f64() * 1e3);
+        }
+        let macs = (matrices * rows * LATENT_WORDS * PAIR_WORDS) as f64 / 1e9;
+        println!(
+            "{width:?}: {matrices} downs by {rows} rows: {:.3} ms by rows, {:.3} ms by columns, {:.1} TMAC/s",
+            rates[0],
+            rates[1],
+            macs / rates[1]
+        );
+    }
 }
 
 /// Rates of the shapes a prompt block of 1,024 rows runs.

@@ -13,7 +13,7 @@
         s_mov_b32 s40, 0x76543210
         s_mov_b32 s41, 0xfedcba98
         v_lshlrev_b32 v1, 7, v0
-        s_lshr_b32 s17, ttmp9, 10
+        s_lshr_b32 s17, ttmp9, 6
         s_mul_i32 s17, s17, 12288
         s_lshl_b32 s18, ttmp9, 5
         s_wait_kmcnt 0x0

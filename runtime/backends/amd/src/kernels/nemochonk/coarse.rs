@@ -5,21 +5,27 @@
 // =============================================================================
 
 //! The head's pass would spend four fifths of its time on the whole output matrix. So the card scores every row by one sign a
-//! weight first (`tenta_quant::coarse_rows`), and against their stored weights only the two best of every 64. The target
-//! verifies what the head proposes, so a token missed costs a draft and changes no text.
+//! weight first (`tenta_quant::coarse_rows`), on its matrix unit and for all readouts of a pass at once, keeps the best row
+//! of every 128, and multiplies the 512 best of those by their stored weights. The target verifies what the head proposes,
+//! so a token missed costs a draft and changes no text.
 
 use super::plan::ProductMatrix;
 use super::script::Shelf;
-use super::step::MOST_STEP_ROWS;
+use super::step::MOST_STEP_SEATS;
 use super::{NANO, STREAM_WORDS, other, refused};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::selection::PICK_RECORDS_OFFSET;
 use std::io;
-use tenta_quant::coarse_rows::{self, POOL};
+use tenta_quant::coarse_rows::{self, LISTED, RANKED};
 
-/// Bytes of a readout's codes, and its candidates.
-const CODE_BYTES: usize = 4096;
-pub(super) const CANDIDATES: usize = coarse_rows::count(NANO.vocabulary);
+/// Bytes of the codes of sixteen readouts, as the matrix unit reads them, and their totals.
+const CODE_TILE_BYTES: usize = 49_216;
+const CODE_TILE: usize = 16;
+/// The runs of rows a readout names a leader of, and the bytes of the leaders: a row's rank and its number.
+const RUNS: usize = NANO.vocabulary / RANKED;
+const LEADER_BYTES: usize = RUNS * 8;
+/// The candidates of a readout.
+pub(super) const CANDIDATES: usize = LISTED;
 /// Candidates a wave scores.
 const SHARE: usize = 8;
 /// The bytes of the coarse copy.
@@ -86,6 +92,7 @@ impl Vocabulary {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CoarsePlanes {
     codes: u64,
+    leaders: u64,
     pub(super) candidates: u64,
     pub(super) scores: u64,
 }
@@ -93,9 +100,10 @@ pub(super) struct CoarsePlanes {
 impl CoarsePlanes {
     pub(super) fn at(shelf: &mut Shelf) -> Self {
         Self {
-            codes: shelf.take(MOST_STEP_ROWS * CODE_BYTES),
-            candidates: shelf.take(MOST_STEP_ROWS * CANDIDATES * 4),
-            scores: shelf.take(MOST_STEP_ROWS * CANDIDATES * 4),
+            codes: shelf.take(MOST_STEP_SEATS.div_ceil(CODE_TILE) * CODE_TILE_BYTES),
+            leaders: shelf.take(MOST_STEP_SEATS * LEADER_BYTES),
+            candidates: shelf.take(MOST_STEP_SEATS * CANDIDATES * 4),
+            scores: shelf.take(MOST_STEP_SEATS * CANDIDATES * 4),
         }
     }
 }
@@ -113,14 +121,14 @@ pub(super) struct CoarsePick<'a> {
 
 impl CoarsePick<'_> {
     /// The packets, each behind the one before it.
-    pub(super) fn stages(&self) -> io::Result<[Dispatch; 4]> {
+    pub(super) fn stages(&self) -> io::Result<[Dispatch; 5]> {
         let Self {
             vocabulary,
             planes,
             rows,
             ..
         } = *self;
-        if !(1..=MOST_STEP_ROWS).contains(&rows) {
+        if !(1..=MOST_STEP_SEATS).contains(&rows) {
             return Err(refused("a pick for no or too many readouts"));
         }
         let packet = |program: Program, workgroups: usize, arguments: Vec<(usize, u64)>| {
@@ -141,14 +149,19 @@ impl CoarsePick<'_> {
                 vec![(0x00, self.readouts), (0x08, planes.codes)],
             )?,
             packet(
-                Program::NanoCoarsePools,
-                NANO.vocabulary / POOL,
+                Program::NanoCoarseRanks,
+                RUNS,
                 vec![
                     (0x00, vocabulary.copy),
                     (0x08, planes.codes),
-                    (0x10, planes.candidates),
+                    (0x10, planes.leaders),
                     (0x18, rows as u64),
                 ],
+            )?,
+            packet(
+                Program::NanoCoarseList,
+                rows,
+                vec![(0x00, planes.leaders), (0x08, planes.candidates)],
             )?,
             packet(
                 Program::NanoCoarseRows,

@@ -19,8 +19,10 @@ use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS};
 
-/// The most rows of one step.
-pub(crate) const MOST_STEP_ROWS: usize = 32;
+/// The most rows of one step: a next token of each of [`MOST_STEP_SEATS`] seats, and three drafts behind it.
+pub(crate) const MOST_STEP_ROWS: usize = 128;
+/// The most seats of one step.
+pub(crate) const MOST_STEP_SEATS: usize = 32;
 /// Waves of one head in the delta rule.
 pub(super) const HEAD_WAVES: usize = 16;
 
@@ -304,6 +306,8 @@ pub(super) struct StepGather {
     pub(super) first: usize,
     pub(super) count: usize,
     pub(super) rows: usize,
+    /// The most rows of a record of a down: all of an up's, or [`CodeWidth::turned_rows`].
+    pub(super) down_rows: usize,
 }
 
 /// Where a gathering leaves its records and the slots of its token tiles.
@@ -317,24 +321,44 @@ pub(super) struct GatheredRecords {
 /// Bytes of an own expert's entry: how far behind the lowest one its up and its down projection lie.
 pub(super) const OWN_EXPERT_BYTES: usize = 16;
 
-/// The records of a card's experts for a step of so many rows, and the token tiles of one.
+/// The most records of a card's `count` experts for a step of so many rows, and their token tiles: an expert has a tile for
+/// every sixteen of its rows, and a record for every two of its tiles.
 pub(super) const fn gathered(rows: usize, count: usize) -> (usize, usize) {
     let picks = GATES * rows;
-    let records = if picks < count { picks } else { count };
-    (records, rows.div_ceil(TILE_ROWS))
+    let some = if picks < count { picks } else { count };
+    (
+        filled(picks, some, CodeWidth::Int16.record_rows()),
+        filled(picks, some, TILE_ROWS),
+    )
+}
+
+/// The most records of up to `most` rows for the downs of the same.
+pub(super) const fn gathered_downs(rows: usize, count: usize, most: usize) -> usize {
+    let picks = GATES * rows;
+    filled(picks, if picks < count { picks } else { count }, most)
+}
+
+/// The most groups of `unit` picks that `picks` of `experts` fill: each expert begins one, and only full ones make more.
+const fn filled(picks: usize, experts: usize, unit: usize) -> usize {
+    let all = experts + (picks - experts) / unit;
+    if all < picks { all } else { picks }
 }
 
 /// Bytes of the records of a step's ups, or of its downs, and of the slots, at the most.
 pub(super) const RECORDS_BYTES: usize = NEMOCHONK_EXPERTS * PART_WORDS * 4;
-pub(super) const SLOTS_BYTES: usize =
-    NEMOCHONK_EXPERTS * gathered(MOST_STEP_ROWS, NEMOCHONK_EXPERTS).1 * TILE_ROWS * 4;
+pub(super) const SLOTS_BYTES: usize = NEMOCHONK_EXPERTS * TILE_ROWS * 4;
 
 impl StepGather {
     pub(super) fn packet(&self) -> io::Result<Dispatch> {
         let (records, tiles) = gathered(self.rows, self.count);
+        let width = CodeWidth::Int16;
+        let downs = gathered_downs(self.rows, self.count, self.down_rows);
         if !(1..=MOST_STEP_ROWS).contains(&self.rows)
             || self.count == 0
             || self.first + self.count > NEMOCHONK_EXPERTS
+            || tiles > NEMOCHONK_EXPERTS
+            || ![width.record_rows(), width.turned_rows()].contains(&self.down_rows)
+            || downs > NEMOCHONK_EXPERTS
         {
             return Err(refused("the experts of no or too many rows, or of no card"));
         }
@@ -350,10 +374,8 @@ impl StepGather {
                 (0x28, self.places),
                 (0x30, low_high(self.rows, self.first)?),
                 (0x38, low_high(self.count, records)?),
-                (
-                    0x40,
-                    low_high(tiles, CodeWidth::Int16.tile_bytes(PAIR_WORDS))?,
-                ),
+                (0x40, low_high(tiles, width.tile_bytes(PAIR_WORDS))?),
+                (0x48, low_high(self.down_rows.ilog2() as usize, downs)?),
             ],
         )
     }

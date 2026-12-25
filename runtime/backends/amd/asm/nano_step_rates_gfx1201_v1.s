@@ -98,7 +98,7 @@
         global_load_dword v129, v1, s[6:7] offset:992
         s_mov_b32 s15, 12
 .Lturn:
-        s_wait_loadcnt 0x20
+        s_wait_loadcnt 32
         v_cvt_f64_f32 v[4:5], v66
         v_cvt_f64_f32 v[6:7], v82
         v_fma_f64 v[62:63], v[4:5], v[6:7], v[62:63]
@@ -179,7 +179,7 @@
         global_load_dword v96, v1, s[6:7] offset:1472
         global_load_dword v81, v0, s[4:5] offset:1504
         global_load_dword v97, v1, s[6:7] offset:1504
-        s_wait_loadcnt 0x20
+        s_wait_loadcnt 32
         v_cvt_f64_f32 v[4:5], v98
         v_cvt_f64_f32 v[6:7], v114
         v_fma_f64 v[62:63], v[4:5], v[6:7], v[62:63]

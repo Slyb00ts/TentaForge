@@ -565,7 +565,13 @@ impl Runs {
             None => {
                 self.words.resize(self.of.len() * RUN_BYTES / 4, 0);
                 let leaves = Leaves::Rows { stride: width };
-                part_records(&mut self.words, (0, 0), (0, rows), (leaves, CODES), width)?;
+                part_records(
+                    &mut self.words,
+                    (0, 0),
+                    (0, rows),
+                    (leaves, CODES),
+                    (width, CODES.record_rows()),
+                )?;
                 self.of.push(own);
                 self.of.len() - 1
             }

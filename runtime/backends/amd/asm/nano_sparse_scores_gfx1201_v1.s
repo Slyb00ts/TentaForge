@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nano_sparse_scores_gfx1201_v1.s
-// Description: The scores of 128 positions of the Nano index for two rows a wave, as sorted words.
+// Description: The scores of 128 positions of the Nano index for two rows a wave, and the largest of every sixteen.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj nano_sparse_scores_gfx1201_v1.s
 // =============================================================================
 
@@ -2525,12 +2525,20 @@
         v_mul_f32 v46, 0x3d3504f3, s94
         v_mul_f32 v47, 0x3d3504f3, s95
         v_lshlrev_b32 v1, 2, v1
+        v_lshrrev_b32 v7, 4, v1
+        s_lshr_b32 s20, s13, 4
+        s_add_u32 s20, s20, s13
         s_add_u32 s16, s17, 0
         s_cmp_ge_u32 s16, s12
         s_cbranch_scc1 .Ldone
-        s_mul_i32 s16, s16, s13
+        s_mul_i32 s16, s16, s20
         s_lshl_b32 s16, s16, 2
         v_add_nc_u32 v2, s16, v1
+        s_lshl_b32 s18, s13, 2
+        s_wait_alu 0xfffe
+        s_add_u32 s18, s18, s16
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v6, s18, v7
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v8, 0, v4
@@ -2547,11 +2555,16 @@
         v_fma_f32 v3, v5, v43, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_mov_b32 v4, 0x7fc00000
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:0
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:0
+        s_mov_b32 exec_lo, -1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v12, 0, v4
@@ -2568,12 +2581,17 @@
         v_fma_f32 v3, v5, v43, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:128
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:8
+        s_mov_b32 exec_lo, -1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v16, 0, v4
@@ -2590,12 +2608,17 @@
         v_fma_f32 v3, v5, v43, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:256
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:16
+        s_mov_b32 exec_lo, -1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v20, 0, v4
@@ -2612,21 +2635,31 @@
         v_fma_f32 v3, v5, v43, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:384
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:24
+        s_mov_b32 exec_lo, -1
         s_add_u32 s16, s17, 1
         s_wait_alu 0xfffe
         s_cmp_ge_u32 s16, s12
         s_cbranch_scc1 .Ldone
-        s_mul_i32 s16, s16, s13
+        s_mul_i32 s16, s16, s20
         s_wait_alu 0xfffe
         s_lshl_b32 s16, s16, 2
         s_wait_alu 0xfffe
         v_add_nc_u32 v2, s16, v1
+        s_lshl_b32 s18, s13, 2
+        s_wait_alu 0xfffe
+        s_add_u32 s18, s18, s16
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v6, s18, v7
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v24, 0, v4
@@ -2643,12 +2676,17 @@
         v_fma_f32 v3, v5, v47, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:0
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:0
+        s_mov_b32 exec_lo, -1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v28, 0, v4
@@ -2665,12 +2703,17 @@
         v_fma_f32 v3, v5, v47, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:128
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:8
+        s_mov_b32 exec_lo, -1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v32, 0, v4
@@ -2687,12 +2730,17 @@
         v_fma_f32 v3, v5, v47, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:256
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:16
+        s_mov_b32 exec_lo, -1
         v_mov_b32 v3, 0
         v_mov_b32 v4, 0
         v_fma_f32 v4, v36, 0, v4
@@ -2709,11 +2757,16 @@
         v_fma_f32 v3, v5, v47, v3
         v_add_f32 v3, v3, v4
         v_cmp_class_f32 vcc_lo, v3, 0x207
-        v_ashrrev_i32 v4, 31, v3
-        v_or_b32 v4, 0x80000000, v4
-        v_xor_b32 v3, v4, v3
+        v_mov_b32 v4, 0x7fc00000
         s_wait_alu 0xfffd
-        v_cndmask_b32 v3, v3, -1, vcc_lo
+        v_cndmask_b32 v3, v3, v4, vcc_lo
         global_store_dword v2, v3, s[10:11] offset:384
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_max_num_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        s_mov_b32 exec_lo, 0x10001
+        global_store_dword v6, v3, s[10:11] offset:24
+        s_mov_b32 exec_lo, -1
 .Ldone:
         s_endpgm

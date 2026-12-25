@@ -297,6 +297,34 @@ pub(super) fn split_book(values: [i8; 16]) -> [u32; 4] {
     [word(0, 0), word(0, 1), word(1, 0), word(1, 1)]
 }
 
+/// Twice the values of MXFP4's codes without a sign.
+const TWICE: [i8; 8] = [0, 1, 2, 3, 4, 6, 8, 12];
+
+fn mxfp4_book(value: impl Fn(i8) -> i8) -> [u32; 4] {
+    split_book(std::array::from_fn(|n| {
+        let size = value(TWICE[n % 8]);
+        if n < 8 { size } else { -size }
+    }))
+}
+
+/// The books of twice MXFP4's values times `2^s`: for `s` of 0 to 3 word `i` is `(first[i][0] << s) + first[i][1]`, and for
+/// `s = -1 - k` they are `second[k]`, whose values are rounded, a half up in size. The last ones, which are all zeros, are
+/// those of every `s` further down.
+pub(super) fn shifted_books() -> ([[u32; 2]; 4], [[u32; 4]; 5]) {
+    let up = [0, 1, 2, 3].map(|s| mxfp4_book(|v| v << s));
+    let affine = std::array::from_fn(|i| {
+        let times = up[1][i].wrapping_sub(up[0][i]);
+        let plus = up[0][i].wrapping_sub(times);
+        for (s, words) in up.iter().enumerate() {
+            assert_eq!((times << s).wrapping_add(plus), words[i]);
+        }
+        [times, plus]
+    });
+    let down = std::array::from_fn(|k| mxfp4_book(|v| (v + (1 << k)) >> (k + 1)));
+    assert_eq!(down[4], split_book([0; 16]));
+    (affine, down)
+}
+
 /// `IQ3_S`: the offset of the lane's signs. `IQ3_XXS` and `IQ2_XXS`: where its signs begin in a word. `IQ1_S`: where the
 /// upper bits of its indices do.
 const SIGN: u32 = 6;
@@ -992,7 +1020,7 @@ fn negate(out: &mut Source, word: u32, mask: u32, one: u32) {
 }
 
 /// The four bits of sixteen columns out of two words, whose bytes hold a column of each half of a block.
-fn nibbles(out: &mut Source, words: u32, codes: u32, staged: bool) {
+pub(super) fn nibbles(out: &mut Source, words: u32, codes: u32, staged: bool) {
     let halves = [0, 1].map(|half| {
         let (from, to) = (words + half, codes + half);
         vec![

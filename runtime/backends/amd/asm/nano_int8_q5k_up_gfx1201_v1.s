@@ -8,6 +8,9 @@
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_mov_b32 s60, 0x4b400000
+        v_and_b32 v0, 0x3ff, v0
+        v_lshrrev_b32 v1, 5, v0
+        v_readfirstlane_b32 s43, v1
         v_and_b32 v0, 31, v0
         s_wait_kmcnt 0x0
         s_mul_hi_u32 s24, ttmp9, s13
@@ -19,6 +22,8 @@
         s_cmp_eq_u32 s14, 0
         s_cselect_b32 s26, s24, s25
         s_cselect_b32 s27, s25, s24
+        s_lshl_b32 s27, s27, 2
+        s_add_u32 s27, s27, s43
         s_lshl_b32 s28, s26, 5
         s_add_u32 s10, s10, s28
         s_addc_u32 s11, s11, 0
@@ -26,6 +31,7 @@
         s_mul_i32 s28, s27, s16
         s_lshl_b32 s28, s28, 5
         s_wait_kmcnt 0x0
+        s_mov_b32 s50, s43
         s_cmp_eq_u32 s49, 0
         s_cbranch_scc1 .Ldone
         s_add_u32 s4, s4, s44
@@ -2583,6 +2589,22 @@
         v_cmp_gt_u32 vcc_lo, s49, v89
         s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
+        v_lshlrev_b32 v110, 2, v0
+        s_lshl_b32 s28, s50, 7
+        v_add_nc_u32 v111, s28, v110
+        ds_store_b32 v111, v88 offset:0
+        s_wait_dscnt 0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        ds_load_b32 v112, v110 offset:0
+        ds_load_b32 v113, v110 offset:128
+        ds_load_b32 v114, v110 offset:256
+        ds_load_b32 v115, v110 offset:384
+        s_wait_dscnt 0
+        v_maximum_f32 v88, v88, v112
+        v_maximum_f32 v88, v88, v113
+        v_maximum_f32 v88, v88, v114
+        v_maximum_f32 v88, v88, v115
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
         v_xor_b32 v104, 0x80000000, v104
@@ -2959,6 +2981,23 @@
         v_cmp_gt_u32 vcc_lo, s49, v89
         s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
+        v_lshlrev_b32 v110, 2, v0
+        s_lshl_b32 s28, s50, 7
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v111, s28, v110
+        ds_store_b32 v111, v88 offset:512
+        s_wait_dscnt 0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        ds_load_b32 v112, v110 offset:512
+        ds_load_b32 v113, v110 offset:640
+        ds_load_b32 v114, v110 offset:768
+        ds_load_b32 v115, v110 offset:896
+        s_wait_dscnt 0
+        v_maximum_f32 v88, v88, v112
+        v_maximum_f32 v88, v88, v113
+        v_maximum_f32 v88, v88, v114
+        v_maximum_f32 v88, v88, v115
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
         v_xor_b32 v104, 0x80000000, v104
@@ -3336,6 +3375,23 @@
         v_cmp_gt_u32 vcc_lo, s49, v89
         s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
+        v_lshlrev_b32 v110, 2, v0
+        s_lshl_b32 s28, s50, 7
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v111, s28, v110
+        ds_store_b32 v111, v88 offset:1024
+        s_wait_dscnt 0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        ds_load_b32 v112, v110 offset:1024
+        ds_load_b32 v113, v110 offset:1152
+        ds_load_b32 v114, v110 offset:1280
+        ds_load_b32 v115, v110 offset:1408
+        s_wait_dscnt 0
+        v_maximum_f32 v88, v88, v112
+        v_maximum_f32 v88, v88, v113
+        v_maximum_f32 v88, v88, v114
+        v_maximum_f32 v88, v88, v115
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
         v_xor_b32 v104, 0x80000000, v104
@@ -3713,6 +3769,23 @@
         v_cmp_gt_u32 vcc_lo, s49, v89
         s_wait_alu 0xfffd
         v_cndmask_b32 v88, 0, v88, vcc_lo
+        v_lshlrev_b32 v110, 2, v0
+        s_lshl_b32 s28, s50, 7
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v111, s28, v110
+        ds_store_b32 v111, v88 offset:1536
+        s_wait_dscnt 0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        ds_load_b32 v112, v110 offset:1536
+        ds_load_b32 v113, v110 offset:1664
+        ds_load_b32 v114, v110 offset:1792
+        ds_load_b32 v115, v110 offset:1920
+        s_wait_dscnt 0
+        v_maximum_f32 v88, v88, v112
+        v_maximum_f32 v88, v88, v113
+        v_maximum_f32 v88, v88, v114
+        v_maximum_f32 v88, v88, v115
         v_div_scale_f32 v104, null, v95, v95, v88
         v_rcp_f32 v105, v104
         v_xor_b32 v104, 0x80000000, v104

@@ -10,8 +10,8 @@
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_load_dwordx4 s[60:63], s[0:1], 0x40
-        s_mov_b32 s19, 0
         s_wait_kmcnt 0x0
+        s_mov_b32 s19, 0
         // the row this workgroup serves and the identifier it serves it under
         s_mov_b32 s18, ttmp9
         s_cmp_eq_u32 s63, 0

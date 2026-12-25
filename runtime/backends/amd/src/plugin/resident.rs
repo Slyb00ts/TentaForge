@@ -598,6 +598,10 @@ impl ResidentEngine {
 /// 293.92 t/s over the wall, median 85.16, against 286.13 and 66.84 at 8 rows in one 64-row call,
 /// `evidence/TF-P02-141/amd-muse-glimmer-width-sweep-20261220.md`).
 pub const MUSE_GLIMMER_VERIFY_CALL_ROWS: u64 = 128;
+/// **The rows one verify call of NemoChonk Nano takes** (ABI 84): 128, one pass over 32 seats of three drafts each, which
+/// reads the experts once (`kernels::nemochonk::UNSURE_ROWS`).
+pub const NANO_VERIFY_CALL_ROWS: u64 = crate::kernels::nemochonk::UNSURE_ROWS as u64;
+
 /// A model this backend holds on the card.
 ///
 /// **Named `LoadedModel` and not `ResidentModel`**, for the reason `chunk::ResidentLayout`'s own
@@ -8856,8 +8860,8 @@ impl LoadedModel {
 
     /// **The rows one verify call of this model takes** (ABI 84): [`MUSE_GLIMMER_VERIFY_CALL_ROWS`] on Muse Glimmer's
     /// engine whole on one card (its table's eight live seats at sixteen rows each in one call,
-    /// `kernels::dflash::MUSE_GLIMMER_DFLASH_VERIFY`; the engine's head reads up to `GEMMA4_HEAD_ROWS` rows a pass), the
-    /// default on every other model, on a tensor group (where 128 rows moved nothing) and on a span by layers.
+    /// `kernels::dflash::MUSE_GLIMMER_DFLASH_VERIFY`; the engine's head reads up to `GEMMA4_HEAD_ROWS` rows a pass),
+    /// [`NANO_VERIFY_CALL_ROWS`] on NemoChonk Nano's pair, the default on every other model, on a tensor group (where 128 rows moved nothing) and on a span by layers.
     pub fn verify_call_rows(&self) -> u64 {
         let muse = !self.tensor
             && self.stages.is_empty()
@@ -8868,6 +8872,8 @@ impl LoadedModel {
             );
         if muse {
             MUSE_GLIMMER_VERIFY_CALL_ROWS
+        } else if matches!(&self.engine, ResidentEngine::Nano(_)) {
+            NANO_VERIFY_CALL_ROWS
         } else {
             tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS
         }

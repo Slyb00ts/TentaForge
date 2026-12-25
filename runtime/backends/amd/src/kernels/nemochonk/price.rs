@@ -190,7 +190,7 @@ pub(super) const SPARSE_MATRICES: [MatrixShape; 7] = [
     ("indexer.proj", NANO_INDEX_HEADS, STREAM_WORDS),
 ];
 
-/// The positions a layer's index has room for. A launch of its scores reads whole runs of them.
+/// The positions a layer's index has room for. A launch of the scores reads whole runs of them.
 pub(super) const fn index_room(positions: usize) -> usize {
     positions.next_multiple_of(SCORED_POSITIONS)
 }
@@ -328,7 +328,7 @@ pub(crate) struct NemochonkSeats<'a> {
     pub(crate) whole: usize,
     /// The window of each.
     pub(crate) positions: usize,
-    /// Whether the prompt is asked for `Q8B32` activations on the integer matrix unit.
+    /// Whether the prompt is asked for activations of eight bits on the integer matrix unit.
     pub(crate) units: bool,
     /// Whether the steps are to read codes there too.
     pub(crate) coded: bool,

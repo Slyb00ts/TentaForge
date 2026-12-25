@@ -30,7 +30,7 @@ use crate::kernels::chunk::{
     KvPool, KvPoolSize, Placement, settle_card,
 };
 use crate::kernels::nemochonk::{
-    BLOCK_POSITIONS, MOST_STEP_ROWS, NemochonkAllowance, NemochonkHolding, NemochonkQuote,
+    BLOCK_POSITIONS, MOST_STEP_SEATS, NemochonkAllowance, NemochonkHolding, NemochonkQuote,
     NemochonkSeats, NemochonkTarget, NemochonkUpload, PAIR_CARDS, SeatPrompt, Shortage, StepAnswer,
     StepAsk, StepAsked, StepToken, VocabularyRows, WINDOW,
 };
@@ -679,7 +679,7 @@ impl NanoResidentPair {
     pub(crate) fn verify_lanes(&self) -> usize {
         let (seats, _) = self.target.shape();
         if self.target.may_try() {
-            seats.min(MOST_STEP_ROWS)
+            seats.min(MOST_STEP_SEATS)
         } else {
             0
         }

@@ -546,6 +546,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "nano-step-route" => (kernels::nano_step::route(), "nano_step_route_gfx1201_v1.s"),
         "nano-step-rates" => (kernels::nano_step::rates(), "nano_step_rates_gfx1201_v1.s"),
         "nano-step-store" => (kernels::nano_step::store(), "nano_step_store_gfx1201_v1.s"),
+        "nano-lone-visit" => (
+            kernels::nano_step::lone_visit(),
+            "nano_lone_visit_gfx1201_v1.s",
+        ),
+        "nano-lone-combine" => (
+            kernels::nano_step::lone_combine(),
+            "nano_lone_combine_gfx1201_v1.s",
+        ),
         "nano-step-visit" => (kernels::nano_step::visit(), "nano_step_visit_gfx1201_v1.s"),
         "nano-step-combine" => (
             kernels::nano_step::combine(),
@@ -587,6 +595,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::nano_sparse::scores(),
             "nano_sparse_scores_gfx1201_v1.s",
         ),
+        "nano-sparse-seek" => (
+            kernels::nano_sparse::seek(),
+            "nano_sparse_seek_gfx1201_v1.s",
+        ),
+        "nano-sparse-match" => (
+            kernels::nano_sparse::matched(),
+            "nano_sparse_match_gfx1201_v1.s",
+        ),
         "nano-sparse-select" => (
             kernels::nano_sparse::select(),
             "nano_sparse_select_gfx1201_v1.s",
@@ -620,9 +636,13 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::nano_coarse::codes(),
             "nano_coarse_codes_gfx1201_v1.s",
         ),
-        "nano-coarse-pools" => (
-            kernels::nano_coarse::pools(),
-            "nano_coarse_pools_gfx1201_v1.s",
+        "nano-coarse-ranks" => (
+            kernels::nano_coarse::ranks(),
+            "nano_coarse_ranks_gfx1201_v1.s",
+        ),
+        "nano-coarse-list" => (
+            kernels::nano_coarse::list(),
+            "nano_coarse_list_gfx1201_v1.s",
         ),
         "nano-coarse-rows" => (
             kernels::nano_coarse::rows(),
@@ -1676,6 +1696,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             return kernels::q4k_step::source(other)
                 .or_else(|| kernels::q4k_int8::source(other))
                 .or_else(|| kernels::nano_int8::source(other))
+                .or_else(|| kernels::nano_live::source(other))
                 .or_else(|| kernels::mlx_affine::source(other));
         }
     })
@@ -1861,6 +1882,8 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-int16-q8-up", "nano_int16_q8_up"),
     ("nano-int16-mxfp4", "nano_int16_mxfp4"),
     ("nano-int16-mxfp4-up", "nano_int16_mxfp4_up"),
+    ("nano-int8-mxfp4-turned", "nano_int8_mxfp4_turned"),
+    ("nano-int16-mxfp4-live", "nano_int16_mxfp4_live"),
     ("nano-int16-q6k", "nano_int16_q6k"),
     ("nano-int16-q6k-up", "nano_int16_q6k_up"),
     ("nano-int16-q5k", "nano_int16_q5k"),
@@ -1894,6 +1917,8 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-step-route", "nano_step_route"),
     ("nano-step-rates", "nano_step_rates"),
     ("nano-step-store", "nano_step_store"),
+    ("nano-lone-visit", "nano_lone_visit"),
+    ("nano-lone-combine", "nano_lone_combine"),
     ("nano-step-visit", "nano_step_visit"),
     ("nano-step-combine", "nano_step_combine"),
     ("nano-step-mix", "nano_step_mix"),
@@ -1908,6 +1933,8 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-sparse-norm", "nano_sparse_norm"),
     ("nano-sparse-turn", "nano_sparse_turn"),
     ("nano-sparse-scores", "nano_sparse_scores"),
+    ("nano-sparse-seek", "nano_sparse_seek"),
+    ("nano-sparse-match", "nano_sparse_match"),
     ("nano-sparse-select", "nano_sparse_select"),
     ("nano-sparse-dots", "nano_sparse_dots"),
     ("nano-sparse-shares", "nano_sparse_shares"),
@@ -1920,7 +1947,8 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-unsure-mix", "nano_unsure_mix"),
     ("nano-unsure-delta", "nano_unsure_delta"),
     ("nano-coarse-codes", "nano_coarse_codes"),
-    ("nano-coarse-pools", "nano_coarse_pools"),
+    ("nano-coarse-ranks", "nano_coarse_ranks"),
+    ("nano-coarse-list", "nano_coarse_list"),
     ("nano-coarse-rows", "nano_coarse_rows"),
     ("nano-coarse-pick", "nano_coarse_pick"),
     ("nano-product", "nano_product"),
@@ -4273,19 +4301,54 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "NANO_SUM_RUN",
         },
         HostConstant {
-            generated: kernels::nano_step::NANO_STEP_VISIT_THREADS as u64,
-            host: "backends/amd/src/kernels/program.rs",
-            constant: "NANO_STEP_VISIT_THREADS",
+            generated: kernels::nano_sparse::SCORE_TILE as u64,
+            host: "backends/amd/src/kernels/nemochonk/sparse.rs",
+            constant: "SCORE_TILE",
         },
         HostConstant {
-            generated: kernels::nano_step::NANO_STEP_COMBINE_THREADS as u64,
-            host: "backends/amd/src/kernels/program.rs",
-            constant: "NANO_STEP_COMBINE_THREADS",
+            generated: kernels::nano_sparse::NANO_MATCHED_ROWS as u64,
+            host: "backends/amd/src/kernels/nemochonk/sparse.rs",
+            constant: "NANO_MATCHED_ROWS",
         },
         HostConstant {
-            generated: kernels::nano_step::NANO_STEP_NORM_SEGMENT as u64,
+            generated: kernels::nano_sparse::NANO_MATCHED_POSITIONS as u64,
+            host: "backends/amd/src/kernels/nemochonk/sparse.rs",
+            constant: "SCORED_POSITIONS",
+        },
+        HostConstant {
+            generated: kernels::nano_sparse::NANO_SPARSE_SELECT_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
-            constant: "NANO_STEP_NORM_SEGMENT",
+            constant: "NANO_SPARSE_SELECT_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_step::NANO_LONE_VISIT_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LONE_VISIT_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_step::NANO_LONE_COMBINE_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LONE_COMBINE_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_step::NANO_LONE_VISIT_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LONE_VISIT_THREADS",
+        },
+        HostConstant {
+            generated: kernels::nano_step::NANO_LONE_COMBINE_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LONE_COMBINE_THREADS",
+        },
+        HostConstant {
+            generated: kernels::nano_step::NANO_STEP_VISIT_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_STEP_VISIT_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_step::NANO_STEP_COMBINE_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_STEP_COMBINE_SEGMENT",
         },
         HostConstant {
             generated: kernels::nano_step::NANO_STEP_ORDER_THREADS as u64,
@@ -4293,14 +4356,44 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "NANO_STEP_ORDER_THREADS",
         },
         HostConstant {
-            generated: kernels::nano_step::NANO_STEP_GATHER_THREADS as u64,
-            host: "backends/amd/src/kernels/program.rs",
-            constant: "NANO_STEP_GATHER_THREADS",
-        },
-        HostConstant {
             generated: kernels::nano_step::NANO_STEP_GATHER_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "NANO_STEP_GATHER_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_staged::NANO_STAGED_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_STAGED_THREADS",
+        },
+        HostConstant {
+            generated: kernels::nano_staged::NANO_STAGED_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_STAGED_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_staged::NANO_LARGEST_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LARGEST_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_live::NANO_LIVE_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LIVE_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_live::NANO_LIVE_LIST as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LIVE_LIST",
+        },
+        HostConstant {
+            generated: kernels::nano_live::NANO_LIVE_SCALES as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_LIVE_SCALES",
+        },
+        HostConstant {
+            generated: kernels::nano_coarse::NANO_COARSE_TILE as u64,
+            host: "backends/amd/src/kernels/nemochonk/coarse.rs",
+            constant: "CODE_TILE_BYTES",
         },
         HostConstant {
             generated: kernels::nano_step::NANO_STEP_EMBED_THREADS as u64,

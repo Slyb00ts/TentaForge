@@ -18,6 +18,12 @@
 //! **The candidates** are the [`KEPT`] best rows of every [`POOL`], the lower one of two that are equal, in ascending order
 //! ([`candidates`]). Two of 64 miss a fifth of the tokens that one of 32 misses, 2 of 978 on NemoChonk Nano's own head
 //! (`evidence/TF-P02-142/apple-matrix-units-20261223.md`).
+//! This list is for a device whose pass answers one readout or a few: it misses the least, and a few readouts read little of
+//! the matrix.
+//!
+//! **A short list** holds fewer of them for a device whose passes answer many readouts: a whole product reads every row it
+//! names once a readout, so with the list above thirty-two readouts read as many bytes as the matrix has. Its rows are the
+//! [`LISTED`] best of those that lead their [`RANKED`] ([`short_list`]).
 
 /// The rows that lie together.
 pub const BAND: usize = 32;
@@ -25,6 +31,11 @@ pub const BAND: usize = 32;
 pub const POOL: usize = 2 * BAND;
 /// The candidates of a pool.
 pub const KEPT: usize = 2;
+
+/// The rows of which a short list looks at one: whole bands.
+pub const RANKED: usize = 4 * BAND;
+/// The rows of a short list.
+pub const LISTED: usize = 512;
 
 /// How many candidates a copy of `rows` rows names.
 #[must_use]
@@ -110,9 +121,8 @@ pub fn codes(readout: &[f32]) -> Vec<i8> {
         .collect()
 }
 
-/// **The candidates of a readout**: the rows of every pool whose signs and scale answer the most, ascending.
-#[must_use]
-pub fn candidates(copy: &[u8], width: usize, readout: &[f32]) -> Vec<u32> {
+/// The score of every row: its scale by the sum of the readout's codes under its signs.
+fn scores(copy: &[u8], width: usize, readout: &[f32]) -> Vec<f32> {
     let codes = codes(readout);
     let word = |band: &[u8], at: usize| {
         let own = band.get(at * 4..).and_then(<[u8]>::first_chunk::<4>);
@@ -129,18 +139,49 @@ pub fn candidates(copy: &[u8], width: usize, readout: &[f32]) -> Vec<u32> {
         };
         (0..BAND).map(score).collect::<Vec<_>>()
     });
-    let scores = scores.collect::<Vec<_>>();
+    scores.collect()
+}
+
+/// The `most` best of some rows, of two that are equal the one that stands before, in ascending order.
+fn best(mut rows: Vec<(f32, u32)>, most: usize) -> Vec<u32> {
+    // a stable order, so of two equal rows the lower one stands before
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut rows = rows.iter().take(most).map(|own| own.1).collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
+}
+
+/// **The candidates of a readout**: the rows of every pool whose signs and scale answer the most, ascending.
+#[must_use]
+pub fn candidates(copy: &[u8], width: usize, readout: &[f32]) -> Vec<u32> {
+    let scores = scores(copy, width, readout);
     let pools = scores.as_chunks::<POOL>().0.iter();
-    let pools = pools.zip((0_u32..).step_by(POOL));
-    let kept = pools.flat_map(|(own, first)| {
-        let mut rows = own.iter().zip(first..).collect::<Vec<_>>();
-        // a stable order, so of two equal rows the lower one stands before
-        rows.sort_by(|a, b| b.0.total_cmp(a.0));
-        let mut rows = rows.iter().take(KEPT).map(|own| own.1).collect::<Vec<_>>();
-        rows.sort_unstable();
-        rows
+    let kept = pools.zip((0_u32..).step_by(POOL)).flat_map(|(own, first)| {
+        let rows = own.iter().copied().zip(first..).collect();
+        best(rows, KEPT)
     });
     kept.collect()
+}
+
+/// **The short list of a readout**: of the best row of every [`RANKED`] the [`LISTED`] that answer the most, ascending, the
+/// lower one of two that are equal.
+#[must_use]
+pub fn short_list(copy: &[u8], width: usize, readout: &[f32]) -> Vec<u32> {
+    let scores = scores(copy, width, readout);
+    let runs = scores.as_chunks::<RANKED>().0.iter();
+    let leaders = runs
+        .zip((0_u32..).step_by(RANKED))
+        .filter_map(|(own, first)| {
+            let rows = own.iter().copied().zip(first..);
+            rows.reduce(|best, own| {
+                if own.0.total_cmp(&best.0).is_gt() {
+                    own
+                } else {
+                    best
+                }
+            })
+        });
+    best(leaders.collect(), LISTED)
 }
 
 #[cfg(test)]
@@ -203,6 +244,34 @@ mod tests {
         let mut copy = vec![0; bytes(ROWS, WIDTH)];
         assert_eq!(lay([ROWS, WIDTH], same, &mut copy), Some(()));
         assert_eq!(candidates(&copy, WIDTH, &[1.; WIDTH]), [0, 1, 64, 65]);
+        assert_eq!(short_list(&copy, WIDTH, &[1.; WIDTH]), [0]);
+    }
+
+    #[test]
+    fn a_short_list_has_the_best_of_the_rows_that_lead_their_run() {
+        const RUNS: usize = LISTED + 88;
+        let rows = RUNS * RANKED;
+        // Every row points along the readout, and by its scale the runs stand in an order of their own. At the list's
+        // end stand 91 equal ones for its last three places.
+        let place = |run: usize| (run * 7 % RUNS).max(RUNS - LISTED + 2);
+        let decode = |row: usize, out: &mut [f32]| {
+            let lead = row % RANKED == (row / RANKED * 5) % RANKED;
+            out.fill(1. + place(row / RANKED) as f32 * if lead { 1. } else { 0.5 });
+            Some(())
+        };
+        let mut copy = vec![0; bytes(rows, 32)];
+        assert_eq!(lay([rows, 32], decode, &mut copy), Some(()));
+        let own = short_list(&copy, 32, &[1.; 32]);
+        assert_eq!(own.len(), LISTED);
+        assert!(own.is_sorted());
+        let mut runs = (0..RUNS).collect::<Vec<_>>();
+        runs.sort_by_key(|run| (RUNS - place(*run), *run));
+        let mut wanted = runs[..LISTED]
+            .iter()
+            .map(|run| (run * RANKED + run * 5 % RANKED) as u32)
+            .collect::<Vec<_>>();
+        wanted.sort_unstable();
+        assert_eq!(own, wanted);
     }
 
     #[test]

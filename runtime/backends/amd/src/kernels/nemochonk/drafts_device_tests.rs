@@ -10,9 +10,9 @@ use super::drafts::{DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, Readout, Readouts, S
 use super::head_device_tests::published;
 use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
-use super::step::MOST_STEP_ROWS;
+use super::step::MOST_STEP_SEATS;
 use super::target::{NemochonkTarget, StepAsked};
-use super::unsure::CALL_ROWS;
+use super::unsure::UNSURE_ROWS;
 use crate::memory::MemoryBuffer;
 use std::time::{Duration, Instant};
 use tenta_pool_runtime::head_drafts::READ_ROWS;
@@ -236,8 +236,8 @@ fn drafted(
         let mut call = Vec::new();
         for (at, rows) in asked.iter().enumerate() {
             call.extend_from_slice(rows);
-            let next = asked.get(at + 1).map_or(CALL_ROWS + 1, Vec::len);
-            if call.len() + next > CALL_ROWS {
+            let next = asked.get(at + 1).map_or(UNSURE_ROWS + 1, Vec::len);
+            if call.len() + next > UNSURE_ROWS {
                 answers.extend(picks(target.verify(&call).unwrap()));
                 call.clear();
             }
@@ -295,10 +295,10 @@ fn prompts(seats: usize) -> Vec<Vec<u32>> {
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn drafted_texts_are_the_plain_ones() {
     const COUNT: usize = 40;
-    let (mut target, _image) = with_head(MOST_STEP_ROWS, 4096);
-    let prompts = prompts(MOST_STEP_ROWS);
+    let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
+    let prompts = prompts(MOST_STEP_SEATS);
     let known = plain(&mut target, &prompts, COUNT);
-    for seats in [1, 5, MOST_STEP_ROWS] {
+    for seats in [1, 5, MOST_STEP_SEATS] {
         let depth = |seat: usize, round: usize| {
             if seats == 1 {
                 DRAFTS
@@ -338,7 +338,7 @@ fn drafted_texts_are_the_plain_ones() {
 #[test]
 #[ignore = "a diagnostic: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn uneven_drafts_build_scripts() {
-    let (mut target, _image) = with_head(MOST_STEP_ROWS, 4096);
+    let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
     for seats in [2, 8, 32] {
         let prompts = (0..seats)
             .map(|seat| own(seat, 400 + 11 * seat))
@@ -364,7 +364,7 @@ fn uneven_drafts_build_scripts() {
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn the_pace_of_drafts() {
     const COUNT: usize = 160;
-    let (mut target, _image) = with_head(MOST_STEP_ROWS, 4096);
+    let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
     for seats in [1, 2, 4, 8, 32] {
         let prompts = (0..seats)
             .map(|seat| own(seat, 400 + 11 * seat))
@@ -393,7 +393,7 @@ fn the_pace_of_rounds_beside_a_resting_head() {
     const ROUNDS: usize = 40;
     const TURNS: usize = 10;
     const ARMS: [&str; 3] = ["none", "each", "together"];
-    let (mut target, _image) = with_head(MOST_STEP_ROWS, 4096);
+    let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
     for seats in [8, 16, 32] {
         let prompts = (0..seats)
             .map(|seat| own(seat, 300 + 11 * seat))
@@ -451,5 +451,28 @@ fn the_pace_of_rounds_beside_a_resting_head() {
                 took[TURNS - 1],
             );
         }
+    }
+}
+
+/// The cards' own time of every stage of one drafted round: the head's passes, the verify, and the rows that stay (a diagnostic).
+#[test]
+#[ignore = "a diagnostic: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn the_stages_of_drafts() {
+    crate::diagnostics::gpu_stamps();
+    crate::diagnostics::timing_grid();
+    crate::diagnostics::gpu_timeline(0);
+    let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
+    for (seats, depth) in [(1, 3), (8, 1), (32, 1), (32, 3)] {
+        let prompts = (0..seats)
+            .map(|seat| own(seat, 400 + 11 * seat))
+            .collect::<Vec<_>>();
+        let (_, pace) = drafted(&mut target, &prompts, 40, |seat, round| {
+            if (seat, round) == (0, 10) {
+                eprintln!("ROUND seats={seats} depth={depth}");
+                crate::kernels::restart_gpu_stamps();
+            }
+            depth
+        });
+        eprintln!("ENDED seats={seats} depth={depth} rounds={}", pace.rounds);
     }
 }

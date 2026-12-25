@@ -8,11 +8,11 @@ use super::matrix_device_tests::{floats, read, runner};
 use super::plan::past;
 use super::plan_tests::Noise;
 use super::rows::{ExpertSums, READ_BEHIND};
-use super::seats::{BLOCK_POSITIONS, CacheBlock};
+use super::seats::{BLOCK_POSITIONS, CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
-    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS, SeatsSeen,
-    normed, turned,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORE_TILE, SCORED_POSITIONS,
+    SeatsSeen, Sought, normed, scored_words, turned,
 };
 use super::sparse_tests::{self, COLUMNS, codes, wide};
 use super::{QUERY_WORDS, STREAM_WORDS};
@@ -168,8 +168,67 @@ impl Pooled {
     }
 }
 
+fn numbers(runner: &mut DispatchRunner, from: &MemoryBuffer, bytes: usize) -> Vec<u32> {
+    let bytes = read(runner, from, bytes);
+    let words = bytes.as_chunks::<4>().0.iter();
+    words.map(|word| u32::from_le_bytes(*word)).collect()
+}
+
+/// The codes and the factors of queries of many sizes are the host's, and a row that is no number says so in its factors.
+#[test]
+#[ignore = "runs on a card"]
+fn a_sought_row_has_the_codes_of_the_host() {
+    let mut runner = runner();
+    let mut noise = Noise(0x5ee4);
+    for rows in [1, 7, 130] {
+        let mut queries = wide(&mut noise, rows * INDEX_WORDS);
+        for (head, row) in queries.chunks_mut(NANO_INDEX_COLUMNS).enumerate() {
+            let size = [1., 1e-30, 1e30, 0., 1e-41, 3e4, 255.9][head % 7];
+            row.iter_mut().for_each(|q| *q *= size);
+        }
+        let mut weights = wide(&mut noise, rows * NANO_INDEX_HEADS);
+        if rows > 6 {
+            queries[3 * INDEX_WORDS + 5] = f32::NAN;
+            queries[4 * INDEX_WORDS + 300] = f32::NEG_INFINITY;
+            weights[5 * NANO_INDEX_HEADS + 1] = f32::INFINITY;
+        }
+        let on = [&queries, &weights].map(|words| on_card(&runner, &bytes_of(words)));
+        let left = [rows * INDEX_WORDS, rows * NANO_INDEX_HEADS * 4].map(|b| plane(&runner, b));
+        let sought = Sought::Codes {
+            codes: left[0].va(),
+            factors: left[1].va(),
+        };
+        let packet = sought.packet(on[0].va(), on[1].va(), rows).unwrap();
+        runner.submit(&[packet]).unwrap();
+        let codes = read(&mut runner, &left[0], rows * INDEX_WORDS);
+        let factors = numbers(&mut runner, &left[1], rows * NANO_INDEX_HEADS * 4);
+        for row in 0..rows {
+            let query = &queries[row * INDEX_WORDS..][..INDEX_WORDS];
+            let weights = &weights[row * NANO_INDEX_HEADS..][..NANO_INDEX_HEADS];
+            let (host, host_factors) = sparse_tests::sought(query, weights);
+            for head in 0..NANO_INDEX_HEADS {
+                let what = format!("head {head} of row {row} of {rows}");
+                let factor = factors[row * NANO_INDEX_HEADS + head];
+                assert_eq!(factor, host_factors[head].to_bits(), "{what}");
+                if f32::from_bits(factor).is_finite() {
+                    let own = head * NANO_INDEX_COLUMNS..(head + 1) * NANO_INDEX_COLUMNS;
+                    let card = &codes[row * INDEX_WORDS..][own.clone()];
+                    // a zero may keep its sign
+                    let plain = |code: &u8| if code & 0x7f == 0 { 0 } else { *code };
+                    assert!(
+                        card.iter().map(plain).eq(host[own].iter().map(plain)),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Rows of one seat and of a seat each that see from one position to many, over scores of many values, of a few, and of
-/// one. The lists name the places of the positions in blocks that lie in no order.
+/// one, asked with FP32 rows and on the matrix unit. The lists name the places of the positions in blocks that lie in no
+/// order. The scores of the FP32 rows are the host's, those of the matrix unit within its bound of them and each row's the
+/// bits it has alone. The choice is the host's over either.
 #[test]
 #[ignore = "runs on a card"]
 fn a_choice_has_the_positions_of_the_host() {
@@ -182,6 +241,8 @@ fn a_choice_has_the_positions_of_the_host() {
         (5000, 33, 0, false),
         (40_000, 2, 2, false),
         (40_001, 5, 0, false),
+        (100_003, 3, 0, false),
+        (70_000, 2, 1, false),
         (9000, 2, 3, false),
         (1, 1, 0, true),
         (2049, 1, 0, true),
@@ -215,100 +276,159 @@ fn a_choice_has_the_positions_of_the_host() {
         let pooled = Pooled::of(&runner, &mut noise, index, if each { rows } else { 1 });
         let queries = wide(&mut noise, rows * INDEX_WORDS);
         let weights = wide(&mut noise, rows * NANO_INDEX_HEADS);
-        let turned = queries
-            .chunks(INDEX_WORDS)
-            .flat_map(|row| sparse_tests::turned(row, NANO_INDEX_HEADS))
-            .collect::<Vec<_>>();
-        let on = [
-            on_card(&runner, &bytes_of(&turned)),
-            on_card(&runner, &bytes_of(&weights)),
-        ];
-        let visible = (0..rows).map(|row| behind(row) as u32).collect::<Vec<_>>();
-        let seen = on_card(&runner, &words_of(&visible));
-        let scores = plane(&runner, rows * stride * 4);
-        let fault = on_card(&runner, &vec![0; 4 * (rows + 1)]);
-        let chosen = Chosen::room(&runner, rows);
-        let choice = Choice {
-            index: pooled.index_va(),
-            entries: pooled.entries.va(),
-            seen: if each {
-                SeatsSeen::SeatEach
-            } else {
-                SeatsSeen::OneSeat
-            },
-            queries: on[0].va(),
+        for coded in [false, true] {
+            let what = format!("{rows} rows behind {first}, kind {flat}, {each}, coded {coded}");
+            chosen_for(
+                (&mut runner, &pooled, &what),
+                [&queries, &weights],
+                (stride, each, coded),
+                &(0..rows).map(behind).collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
+/// One choice for rows that see so many positions each, and once more with a last row that is no number.
+fn chosen_for(
+    (runner, pooled, what): (&mut DispatchRunner, &Pooled, &str),
+    [queries, weights]: [&[f32]; 2],
+    (stride, each, coded): (usize, bool, bool),
+    visible: &[usize],
+) {
+    let rows = visible.len();
+    let last = *visible.iter().max().unwrap();
+    let pitch = scored_words(stride);
+    let on = [queries, weights].map(|words| on_card(runner, &bytes_of(words)));
+    let room = rows + Sought::BEHIND;
+    let asked = [
+        plane(runner, room * INDEX_WORDS * 4),
+        plane(runner, room * NANO_INDEX_HEADS * 4),
+    ];
+    let sought = if coded {
+        Sought::Codes {
+            codes: asked[0].va(),
+            factors: asked[1].va(),
+        }
+    } else {
+        Sought::Rows {
+            queries: asked[0].va(),
             weights: on[1].va(),
-            scores: scores.va(),
-            stride,
-            visible: seen.va(),
-            lists: chosen.listed(),
-            fault: fault.va(),
-            rows,
-        };
-        let plan = |choice: &Choice| {
-            let (mut plan, select) = choice.packets(last).unwrap();
-            plan.push(select);
-            plan
-        };
-        runner.submit(&plan(&choice)).unwrap();
-        let words = |bytes: Vec<u8>| -> Vec<u32> {
-            let words = bytes.as_chunks::<4>().0.iter();
-            words.map(|word| u32::from_le_bytes(*word)).collect()
-        };
-        let scored = words(read(&mut runner, &scores, rows * stride * 4));
-        let counts = [0, 1].map(|card| words(read(&mut runner, &chosen.counts[card], rows * 4)));
-        let lists =
-            [0, 1].map(|card| words(read(&mut runner, &chosen.lists[card], rows * LIST_BYTES)));
-        for row in 0..rows {
-            let what = format!("row {row} behind {first}, kind {flat}, {each}");
-            let seat = if each { row } else { 0 };
-            let query = &queries[row * INDEX_WORDS..][..INDEX_WORDS];
-            let weights = &weights[row * NANO_INDEX_HEADS..][..NANO_INDEX_HEADS];
-            let host = (0..behind(row))
+        }
+    };
+    let words = visible.iter().map(|&seen| seen as u32).collect::<Vec<_>>();
+    let seen = on_card(runner, &words_of(&words));
+    let scores = plane(runner, rows * pitch * 4);
+    let fault = on_card(runner, &vec![0; 4 * (rows + 1)]);
+    let chosen = Chosen::room(runner, rows);
+    let choice = Choice {
+        index: pooled.index_va(),
+        entries: pooled.entries.va(),
+        seen: if each {
+            SeatsSeen::SeatEach
+        } else {
+            SeatsSeen::OneSeat
+        },
+        sought,
+        scores: scores.va(),
+        stride,
+        visible: seen.va(),
+        lists: chosen.listed(),
+        fault: fault.va(),
+        rows,
+    };
+    let ask = sought.packet(on[0].va(), on[1].va(), rows).unwrap();
+    let plan = |choice: &Choice| {
+        let (mut plan, select) = choice.packets(last).unwrap();
+        plan[1..]
+            .iter_mut()
+            .for_each(|packet| packet.barrier = false);
+        plan.push(select);
+        plan
+    };
+    runner.submit(&[ask]).unwrap();
+    runner.submit(&plan(&choice)).unwrap();
+    let scored = floats(&read(runner, &scores, rows * pitch * 4));
+    let counts = [0, 1].map(|card| numbers(runner, &chosen.counts[card], rows * 4));
+    let lists = [0, 1].map(|card| numbers(runner, &chosen.lists[card], rows * LIST_BYTES));
+    for row in 0..rows {
+        let what = format!("row {row} of {what}");
+        let seat = if each { row } else { 0 };
+        let query = &queries[row * INDEX_WORDS..][..INDEX_WORDS];
+        let weights = &weights[row * NANO_INDEX_HEADS..][..NANO_INDEX_HEADS];
+        let own = &scored[row * pitch..][..pitch];
+        let card = &own[..visible[row]];
+        if coded {
+            let (codes, factors) = sparse_tests::sought(query, weights);
+            for (at, &card) in card.iter().enumerate() {
+                let (host, bound) = sparse_tests::matched(&codes, &factors, pooled.row(seat, at));
+                let far = (f64::from(card) - host).abs();
+                assert!(far <= bound, "{what}: position {at} is {card}, not {host}");
+            }
+        } else {
+            let host = (0..visible[row])
                 .map(|at| sparse_tests::score(query, weights, pooled.row(seat, at)))
                 .collect::<Vec<_>>();
-            assert_eq!(
-                scored[row * stride..][..host.len()],
-                host[..],
-                "scores of {what}"
-            );
-            for (card, host) in sparse_tests::choice(&host).into_iter().enumerate() {
-                let shape = CacheBlock::of(card, 2);
-                let blocks = &pooled.lists[seat];
-                let host = host
-                    .iter()
-                    .map(|&own| shape.slot(blocks, own as usize).unwrap());
-                let host = host.collect::<Vec<_>>();
-                assert_eq!(
-                    counts[card][row] as usize,
-                    host.len(),
-                    "card {card} of {what}"
-                );
-                assert_eq!(
-                    lists[card][row * NANO_CHOSEN_POSITIONS..][..host.len()],
-                    host[..],
-                    "card {card} of {what}"
-                );
-            }
+            same(&format!("scores of {what}"), card, &host);
         }
-        assert_eq!(
-            read(&mut runner, &fault, 4 * (rows + 1)),
-            vec![0; 4 * (rows + 1)]
-        );
-        // a query that is no number: only the row's fault word says so, and only where its scores decide what it sees
-        let mut poisoned = turned.clone();
-        poisoned[(rows - 1) * INDEX_WORDS] = f32::NAN;
-        let poisoned = on_card(&runner, &bytes_of(&poisoned));
-        let choice = Choice {
-            queries: poisoned.va(),
+        for (tile, card) in card.as_chunks::<SCORE_TILE>().0.iter().enumerate() {
+            let top = card.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            assert_eq!(
+                own[stride + tile].to_bits(),
+                top.to_bits(),
+                "tile {tile} of {what}"
+            );
+        }
+        for (rank, host) in sparse_tests::choice(card).into_iter().enumerate() {
+            let shape = CacheBlock::of(rank, 2);
+            let blocks = &pooled.lists[seat];
+            let host = host
+                .iter()
+                .map(|&own| shape.slot(blocks, own as usize).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                counts[rank][row] as usize,
+                host.len(),
+                "card {rank} of {what}"
+            );
+            let card = &lists[rank][row * NANO_CHOSEN_POSITIONS..][..host.len()];
+            assert_eq!(card, &host[..], "card {rank} of {what}");
+        }
+    }
+    let faults = numbers(runner, &fault, 4 * (rows + 1));
+    assert_eq!(faults, vec![0; rows + 1], "{what}");
+    // each row alone, over the plane of the first one
+    for row in (0..rows).filter(|row| coded && (row % 5 == 1 || row + 1 == rows)) {
+        let alone = Choice {
+            entries: if each {
+                pooled.entries.va() + (row * ENTRY_BYTES) as u64
+            } else {
+                pooled.entries.va()
+            },
+            sought: sought.behind(row),
+            visible: past(seen.va(), row),
+            rows: 1,
             ..choice
         };
-        runner.submit(&plan(&choice)).unwrap();
-        let faults = words(read(&mut runner, &fault, 4 * (rows + 1)));
-        let decided = behind(rows - 1) > NANO_CHOSEN_POSITIONS;
-        let ill = (0..=rows).map(|row| u32::from(decided && row + 1 == rows));
-        assert_eq!(faults, ill.collect::<Vec<_>>(), "{first} {flat} {each}");
+        runner.submit(&plan(&alone)).unwrap();
+        let own = floats(&read(runner, &scores, pitch * 4));
+        let crowd = &scored[row * pitch..][..visible[row]];
+        same(
+            &format!("row {row} alone of {what}"),
+            &own[..visible[row]],
+            crowd,
+        );
     }
+    // a query that is no number: only the row's fault word says so, and only where its scores decide what it sees
+    let mut poisoned = queries.to_vec();
+    poisoned[(rows - 1) * INDEX_WORDS] = f32::NAN;
+    let poisoned = on_card(runner, &bytes_of(&poisoned));
+    let ask = sought.packet(poisoned.va(), on[1].va(), rows).unwrap();
+    runner.submit(&[ask]).unwrap();
+    runner.submit(&plan(&choice)).unwrap();
+    let faults = numbers(runner, &fault, 4 * (rows + 1));
+    let decided = visible[rows - 1] > NANO_CHOSEN_POSITIONS;
+    let ill = (0..=rows).map(|row| u32::from(decided && row + 1 == rows));
+    assert_eq!(faults, ill.collect::<Vec<_>>(), "{what}");
 }
 
 /// Lists of no positions, of a few and of the most, by themselves and as one shared list.
@@ -478,36 +598,59 @@ fn rates_of_the_sparse_attention() {
             &runner,
             &bytes_of(&wide(&mut noise, rows * NANO_INDEX_HEADS)),
         );
+        let codes = plane(&runner, (rows + Sought::BEHIND) * INDEX_WORDS);
+        let factors = plane(&runner, (rows + Sought::BEHIND) * NANO_INDEX_HEADS * 4);
         let visible = on_card(&runner, &words_of(&vec![positions as u32; rows]));
-        let scores = plane(&runner, rows * positions * 4);
+        let scores = plane(&runner, rows * scored_words(positions) * 4);
         let fault = on_card(&runner, &vec![0; 4 * rows]);
         let chosen = Chosen::room(&runner, rows);
-        let choice = Choice {
-            index: pooled.index_va(),
-            entries: pooled.entries.va(),
-            seen: SeatsSeen::OneSeat,
+        let exact = Sought::Rows {
             queries: queries.va(),
             weights: weights.va(),
-            scores: scores.va(),
-            stride: positions,
-            visible: visible.va(),
-            lists: chosen.listed(),
-            fault: fault.va(),
-            rows,
         };
-        let (scored, select) = choice.packets(positions).unwrap();
-        for (name, part) in [("scores", &scored[..]), ("choice", &[select])] {
-            time(
-                &mut runner,
-                &format!("{name} of {rows} rows over {positions}"),
-                part,
-            );
+        let coded = Sought::Codes {
+            codes: codes.va(),
+            factors: factors.va(),
+        };
+        let ask = coded.packet(queries.va(), weights.va(), rows).unwrap();
+        time(&mut runner, &format!("codes of {rows} rows"), &[ask]);
+        for (kind, sought) in [("FP32", exact), ("E4M3", coded)] {
+            // whole, and in choices of fewer rows, whose scores the card may keep near
+            for abreast in [rows, 128, 64, 32] {
+                if abreast > rows || (abreast < rows && positions < 32_768) {
+                    continue;
+                }
+                let mut plan = Vec::new();
+                let mut parts = [Vec::new(), Vec::new()];
+                for first in (0..rows).step_by(abreast) {
+                    let choice = Choice {
+                        index: pooled.index_va(),
+                        entries: pooled.entries.va(),
+                        seen: SeatsSeen::OneSeat,
+                        sought: sought.behind(first),
+                        scores: scores.va(),
+                        stride: positions,
+                        visible: past(visible.va(), first),
+                        lists: chosen.listed().map(|listed| listed.behind(first)),
+                        fault: past(fault.va(), first),
+                        rows: abreast,
+                    };
+                    let (scored, select) = choice.packets(positions).unwrap();
+                    parts[0].extend(scored.clone());
+                    parts[1].push(select.clone());
+                    plan.extend(scored);
+                    plan.push(select);
+                }
+                let what = format!("{rows} rows by {abreast} over {positions}, {kind}");
+                time(&mut runner, &format!("scores of {what}"), &parts[0]);
+                time(&mut runner, &format!("choice of {what}"), &parts[1][..1]);
+                time(&mut runner, &format!("both of {what}"), &plan);
+            }
         }
-        let mut home = plane(&runner, positions / 2 * COLUMNS);
-        home.zero().unwrap();
-        for at in (0..positions / 2 * COLUMNS).step_by(some.len()) {
-            home.write(at, &some).unwrap();
-        }
+        // the lists name positions by the distance of the pool's blocks
+        let (home, part) = (pooled.pool.va(), Pooled::PART);
+        let home =
+            [part.keys(Pooled::LAYER), part.values(Pooled::LAYER)].map(|at| home + at as u64);
         let left = [
             rows * DOT_BYTES,
             rows.max(16) * ExpertSums::ROW_BYTES,
@@ -517,7 +660,7 @@ fn rates_of_the_sparse_attention() {
         let runs = plane(&runner, 16 * ExpertSums::ROW_BYTES);
         let attention = ListedAttention {
             queries: queries.va(),
-            home: (home.va(), home.va()),
+            home: (home[0], home[1]),
             listed: chosen.listed()[0],
             dots: left[0].va(),
             to: ExpertSums {

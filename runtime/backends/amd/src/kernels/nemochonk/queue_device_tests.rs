@@ -8,7 +8,7 @@ use super::NANO;
 use super::block_device_tests::{SMALL_FILE, UNIT_FILE};
 use super::decode_device_tests::{coded, own};
 use super::round::{StepAnswer, StepAsk, StepToken};
-use super::step::MOST_STEP_ROWS;
+use super::step::MOST_STEP_SEATS;
 use super::target::{NemochonkTarget, StepAsked};
 use std::time::Instant;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
@@ -169,50 +169,44 @@ fn a_queued_step_over_two_bit_types_is_the_step_alone() {
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_pace_of_queued_steps() {
     const TURNS: usize = 60;
-    let mut target = coded(UNIT_FILE, MOST_STEP_ROWS, 4096);
-    for seat in 0..MOST_STEP_ROWS {
+    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 4096);
+    for seat in 0..MOST_STEP_SEATS {
         target
             .prompt_block(seat, &own(seat, 1000 + seat), false)
             .unwrap();
     }
-    for codes in [false, true] {
-        target.coded_steps(codes);
-        for count in [1, 2, 4, 8, 16, 32] {
-            if count > target.most_seats() {
-                continue;
+    for count in [1, 2, 4, 8, 16, 32] {
+        let rows = |token: &dyn Fn(usize) -> StepToken| {
+            let rows = (0..count).map(|seat| StepAsked {
+                seat,
+                token: token(seat),
+                ask: StepAsk::Greedy,
+                left: None,
+            });
+            rows.collect::<Vec<_>>()
+        };
+        let first =
+            rows(&|seat| StepToken::Given((1000 + 77 * seat) as u32 % NANO.vocabulary as u32));
+        let mut picks = first.clone();
+        let clock = Instant::now();
+        for _ in 0..TURNS {
+            let answers = target.step(&picks).unwrap();
+            for (row, answer) in picks.iter_mut().zip(&answers) {
+                row.token = StepToken::Given(picked(answer).unwrap().1);
             }
-            let rows = |token: &dyn Fn(usize) -> StepToken| {
-                let rows = (0..count).map(|seat| StepAsked {
-                    seat,
-                    token: token(seat),
-                    ask: StepAsk::Greedy,
-                    left: None,
-                });
-                rows.collect::<Vec<_>>()
-            };
-            let first =
-                rows(&|seat| StepToken::Given((1000 + 77 * seat) as u32 % NANO.vocabulary as u32));
-            let mut picks = first.clone();
-            let clock = Instant::now();
-            for _ in 0..TURNS {
-                let answers = target.step(&picks).unwrap();
-                for (row, answer) in picks.iter_mut().zip(&answers) {
-                    row.token = StepToken::Given(picked(answer).unwrap().1);
-                }
-            }
-            let alone = clock.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
-            let clock = Instant::now();
-            target.start(&first).unwrap();
-            for _ in 1..TURNS {
-                target.start(&rows(&StepToken::Picked)).unwrap();
-                target.finish().unwrap();
-            }
-            target.finish().unwrap();
-            let queued = clock.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
-            eprintln!(
-                "diagnostic queued: coded={codes} rows={count} alone_ms={alone:.3} queued_ms={queued:.3} per_s={:.0}",
-                count as f64 * 1e3 / queued
-            );
         }
+        let alone = clock.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
+        let clock = Instant::now();
+        target.start(&first).unwrap();
+        for _ in 1..TURNS {
+            target.start(&rows(&StepToken::Picked)).unwrap();
+            target.finish().unwrap();
+        }
+        target.finish().unwrap();
+        let queued = clock.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
+        eprintln!(
+            "diagnostic queued: rows={count} alone_ms={alone:.3} queued_ms={queued:.3} per_s={:.0}",
+            count as f64 * 1e3 / queued
+        );
     }
 }

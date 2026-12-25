@@ -10,9 +10,9 @@ use super::decode_device_tests::{coded, own};
 use super::device_tests::{digest, loaded_under};
 use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
-use super::step::MOST_STEP_ROWS;
+use super::step::MOST_STEP_SEATS;
 use super::target::{NemochonkTarget, StepAsked};
-use super::unsure::{CALL_ROWS, FEW_ROWS, dealt};
+use super::unsure::{FEW_ROWS, UNSURE_ROWS};
 use crate::kernels::qwen::JudgedProposal;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -104,6 +104,9 @@ fn known(target: &mut NemochonkTarget, seats: usize, length: fn(usize) -> usize)
     }
 }
 
+/// The most rows of a call where two of them wait at once.
+const CALL_ROWS: usize = UNSURE_ROWS / 2;
+
 /// Runs of up to `most` rows, of which some stay, in calls of up to [`CALL_ROWS`] rows, two of which wait at once.
 fn tried(target: &mut NemochonkTarget, known: &Known, (most, turn): (usize, usize)) {
     let (seats, length) = (known.rows.len(), known.length);
@@ -192,13 +195,13 @@ fn tried(target: &mut NemochonkTarget, known: &Known, (most, turn): (usize, usiz
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn rows_that_stay_are_as_many_steps() {
     let clock = Instant::now();
-    let mut target = coded(UNIT_FILE, MOST_STEP_ROWS, 3072);
+    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 3072);
     assert!(target.verify(&[row_of(0, 1)]).is_err(), "no room yet");
     target.tries().unwrap();
     eprintln!("loaded: {:.1} s", clock.elapsed().as_secs_f64());
-    let known = known(&mut target, MOST_STEP_ROWS, length);
+    let known = known(&mut target, MOST_STEP_SEATS, length);
     eprintln!("the steps: {:.1} s", clock.elapsed().as_secs_f64());
-    let behind = (0..MOST_STEP_ROWS)
+    let behind = (0..MOST_STEP_SEATS)
         .map(|seat| (seat, 7))
         .collect::<Vec<_>>();
     let digests = |rows: super::prompt::VocabularyRows| {
@@ -245,7 +248,7 @@ fn seats_take_the_memory_of_waiting_rows() {
     const DRAFTING: usize = 3;
     // Too little for every seat, also with nothing lent.
     const BUDGET: u64 = 560 << 20;
-    let shape = (MOST_STEP_ROWS, 3072);
+    let shape = (MOST_STEP_SEATS, 3072);
     let (mut target, _) = loaded_under(UNIT_FILE, usize::MAX, true, shape, Some(BUDGET));
     target.tries().unwrap();
     let known = known(&mut target, DRAFTING, length);
@@ -259,7 +262,7 @@ fn seats_take_the_memory_of_waiting_rows() {
 
         // A row waits, so its memory stays, and the seats have what is left beside it.
         target.verify(&[row_of(0, 1)]).unwrap();
-        let mut rest = DRAFTING..MOST_STEP_ROWS;
+        let mut rest = DRAFTING..MOST_STEP_SEATS;
         let refused = rest.find(|&seat| !target.acquire(seat).unwrap());
         let refused = refused.expect("a budget that is short of a seat");
         assert!(target.steps.lent());
@@ -282,7 +285,7 @@ fn seats_take_the_memory_of_waiting_rows() {
         assert_eq!(target.state_digests(0).unwrap(), state);
         tried(&mut target, &known, (4, turn));
         assert!(!target.steps.lent());
-        for seat in DRAFTING..MOST_STEP_ROWS {
+        for seat in DRAFTING..MOST_STEP_SEATS {
             target.retire(seat).unwrap();
         }
     }
@@ -495,9 +498,9 @@ fn proposals_are_judged_as_the_definition_judges_them() {
 #[test]
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_pace_of_verifies() {
-    let mut target = coded(UNIT_FILE, MOST_STEP_ROWS, 4096);
+    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 4096);
     target.tries().unwrap();
-    for seat in 0..MOST_STEP_ROWS {
+    for seat in 0..MOST_STEP_SEATS {
         let ids = own(seat, 1000 + seat);
         target.prompt_block(seat, &ids, false).unwrap();
     }
@@ -511,9 +514,12 @@ fn the_pace_of_verifies() {
         (8, 4),
         (16, 4),
         (32, 1),
+        (32, 2),
+        (32, 3),
+        (32, 4),
     ] {
         let mut times = BTreeMap::<&str, Vec<f64>>::new();
-        assert!(dealt(&vec![depth; seats]).len() <= 2);
+        assert!(depth * seats <= UNSURE_ROWS);
         for round in 0..48 {
             let mut asked = Vec::new();
             for seat in 0..seats {

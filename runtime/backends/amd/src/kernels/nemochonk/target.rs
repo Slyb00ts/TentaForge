@@ -8,7 +8,7 @@ use super::block::{ExpertBank, ForwardMatrices, MixerMatrices, RowMatrices, UNIT
 use super::drafts::{HeadRoom, LeftRows};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
-use super::matrix::{CodeWidth, lane_table};
+use super::matrix::{CodeWidth, lane_table, turns};
 use super::plan::{
     self, BlockBuffers, DECAYS, ENTRY_AT, FAULT, HEAD_BANDS, HEAD_WORDS, HeadPlanes, ProductMatrix,
     ProductPair, RECURRENT_MATRICES, RecurrentHome, Sheet, SparseHome, Stages, TILE_TOKENS,
@@ -20,16 +20,16 @@ use super::price::{
 };
 use super::prompt::{PlacedRows, PromptCall, VocabularyRows};
 use super::round::{
-    NextToken, Rounds, SeatRun, StepAnswer, StepAsk, StepRoom, StepSources, StepToken,
+    NextToken, Rounds, SeatRun, StepAnswer, StepAsk, StepRoom, StepSources, StepToken, WHOLE_ROWS,
 };
 use super::script::{Joint, LedPlaces, finished};
 use super::seats::{CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
 };
-use super::step::{MOST_STEP_ROWS, embeds};
+use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS, embeds};
 use super::tables::CardTables;
-use super::unsure::dealt;
+use super::unsure::{RUN_ROWS, dealt};
 use super::{
     BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, malformed, other,
     refused,
@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
-    COMPONENT_METADATA, ExecutionManifest, MAX_CHUNK_BYTES, NEMOCHONK_EXPERTS,
+    COMPONENT_METADATA, ExecutionManifest, LineOrder, MAX_CHUNK_BYTES, NEMOCHONK_EXPERTS,
     ResidentMetadataContext, chunk_hash, nemochonk_branches,
 };
 use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out};
@@ -363,6 +363,8 @@ pub(crate) struct NemochonkUpload {
     directory: Directory,
     /// Whether the price has room for rows that may be taken back.
     tries: bool,
+    /// Whether every product of the experts reads codes: then the load lays their MXFP4 downs out by their columns.
+    turned: bool,
 }
 
 impl NemochonkUpload {
@@ -394,6 +396,7 @@ impl NemochonkUpload {
         if [cards.len(), budgets.len()] != [price.cards.len(); 2] {
             return Err(refused("one card a rank of the price"));
         }
+        let turned = cards.len() == PAIR_CARDS && price.units() && price.coded();
         let fault = Fault::default();
         let writer: Writer = |arenas, rank, offset, bytes| {
             arenas.write(rank, offset, bytes).map_err(|error| {
@@ -472,6 +475,9 @@ impl NemochonkUpload {
         };
         let mut receiver = NanoUpload::open_with(context, address, metadata, cut, writer, open)
             .map_err(|error| refusal_of(&fault, error))?;
+        if turned {
+            receiver = receiver.turning(LineOrder::Strided);
+        }
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
             let hash = chunk_hash(piece).map_err(malformed)?;
             let offset = (i * MAX_CHUNK_BYTES) as u64;
@@ -484,6 +490,7 @@ impl NemochonkUpload {
             fault,
             directory,
             tries,
+            turned,
         })
     }
 
@@ -533,6 +540,7 @@ impl NemochonkUpload {
             vectors: &vectors,
             seats: &seats,
             readers,
+            turned: self.turned,
         };
         let layers = binder.layers(decays)?;
         let heads = grid.cards.iter().map(|card| card.heads.clone());
@@ -695,6 +703,8 @@ struct Binder<'a> {
     seats: &'a SeatRoom,
     /// How many cards have every matrix a row reads.
     readers: usize,
+    /// Whether the load laid the experts' MXFP4 downs out by their columns.
+    turned: bool,
 }
 
 impl Binder<'_> {
@@ -977,7 +987,13 @@ impl Binder<'_> {
         let [router, narrow, widen] = self.of_layer(0, id, &ROUTED_MATRICES)?;
         let experts = self.experts(id)?;
         let pair = (0..self.cards.len()).filter(|_| self.cards.len() == PAIR_CARDS);
-        let banks = pair.map(|rank| ExpertBank::of(rank, &experts));
+        let banks = pair.map(|rank| {
+            let bank = ExpertBank::of(rank, &experts)?;
+            Ok(ExpertBank {
+                turned: self.turned && turns(&bank.base.down),
+                ..bank
+            })
+        });
         Ok(ExpertLayer {
             banks: banks.collect::<io::Result<_>>()?,
             inputs: [router, narrow],
@@ -1883,6 +1899,18 @@ pub(crate) struct NemochonkTarget {
     pub(super) failed: bool,
 }
 
+/// The most rows of a round of a verify that asks for so many vocabulary rows: the host has room for those of
+/// [`WHOLE_ROWS`].
+const fn round_rows(whole: usize) -> usize {
+    if whole > WHOLE_ROWS {
+        RUN_ROWS
+    } else {
+        MOST_STEP_ROWS
+    }
+}
+
+const _: () = assert!(RUN_ROWS <= WHOLE_ROWS);
+
 impl NemochonkTarget {
     /// The tokens a seat holds.
     pub(crate) fn position(&self, seat: usize) -> usize {
@@ -1922,7 +1950,7 @@ impl NemochonkTarget {
 
     /// The most seats one step takes. More of them go one step after another.
     pub(crate) fn most_seats(&self) -> usize {
-        self.steps.most(self.coded)
+        self.steps.most(self.coded).min(MOST_STEP_SEATS)
     }
 
     /// Consumes the next token of each of several different seats, usually the one picked from its last row, and answers what
@@ -2039,9 +2067,10 @@ impl NemochonkTarget {
         self.steps.tries_rows()
     }
 
-    /// Whether the rows of a verify may be this many beside those that wait.
-    pub(crate) fn takes_tries(&self, rows: &[usize]) -> bool {
-        self.places(&dealt(rows), rows).is_some()
+    /// Whether the rows of a verify may be this many beside those that wait, `whole` of which are asked for their
+    /// vocabulary rows.
+    pub(crate) fn takes_tries(&self, rows: &[usize], whole: usize) -> bool {
+        self.places(&dealt(rows, round_rows(whole)), rows).is_some()
     }
 
     /// The first row of each round among all that wait, or none where the room is held.
@@ -2081,7 +2110,8 @@ impl NemochonkTarget {
         let counts = runs.iter().map(|run| run.len()).collect::<Vec<_>>();
         self.admit_tries(&runs)?;
         self.lend()?;
-        let rounds = dealt(&counts);
+        let whole = rows.iter().filter(|row| matches!(row.ask, StepAsk::Row));
+        let rounds = dealt(&counts, round_rows(whole.count()));
         let places = self.places(&rounds, &counts);
         let places = places.ok_or_else(|| refused("no room beside the rows that wait"))?;
         for run in &runs {
@@ -2184,7 +2214,7 @@ impl NemochonkTarget {
             let seat = run[0].seat;
             self.admit(seat, &tokens.collect::<io::Result<Vec<_>>>()?)?;
             if self.held[seat].position == 0
-                || run.len() > MOST_STEP_ROWS
+                || run.len() > RUN_ROWS
                 || runs[..i].iter().any(|before| before[0].seat == seat)
             {
                 return Err(refused(
@@ -2652,11 +2682,6 @@ impl NemochonkTarget {
         }
     }
 
-    /// Takes the blocks on the matrix units out, so prompts run the exact products, or puts them back.
-    pub(super) fn with_units(&mut self, units: Option<Units>) -> Option<Units> {
-        std::mem::replace(&mut self.units, units)
-    }
-
     /// How many cards step heads of the recurrent layers.
     pub(super) fn stepping(&self) -> usize {
         let cards = self.grid.cards.iter();
@@ -2759,10 +2784,5 @@ impl NemochonkTarget {
     /// Writes a value that is no number into a card's part of a seat's record.
     pub(super) fn spoil(&mut self, rank: usize, seat: usize) -> io::Result<()> {
         self.seats.spoil(rank, seat)
-    }
-
-    /// Whether the next steps read codes, which takes a load that has the planes for them.
-    pub(super) fn coded_steps(&mut self, coded: bool) {
-        self.coded = coded && self.steps.most(true) > 1;
     }
 }

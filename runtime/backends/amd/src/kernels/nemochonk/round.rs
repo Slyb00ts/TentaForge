@@ -26,7 +26,7 @@ use super::price::mapped_bytes;
 use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, submitted};
 use super::seats::SeatRoom;
 use super::sparse::NANO_CHOSEN_POSITIONS;
-use super::step::MOST_STEP_ROWS;
+use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::tables::{CardTables, align};
 use super::target::{EmbeddingRows, PairCard, TargetLayer, recurrent_layers};
 use super::unsure::{FEW_ROWS, Run, UNSURE_ROWS, UnsurePlanes};
@@ -51,6 +51,9 @@ use tenta_tensor_parallel::partition::slice_positions;
 /// A bound on the host memory of the scripts, for each card. The load refuses a step that takes more than its part.
 pub(super) const PLAN_BYTES: u64 = (SCRIPTS * QUEUES) as u64 * SCRIPT_BYTES;
 const SCRIPT_BYTES: u64 = 1 << 19;
+
+/// The most rows of a round that are asked for their vocabulary rows.
+pub(super) const WHOLE_ROWS: usize = MOST_STEP_SEATS;
 
 /// Where the token of a row comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +198,7 @@ impl Left {
         let mut shelf = Shelf(0);
         let rows = StepPlanes::most(coded);
         let faults = [0; BANKS].map(|_| shelf.take(rows * 4) as usize);
-        let logits = shelf.take(rows * NANO.vocabulary * 4) as usize;
+        let logits = shelf.take(rows.min(WHOLE_ROWS) * NANO.vocabulary * 4) as usize;
         Self {
             faults,
             logits,
@@ -416,7 +419,7 @@ impl Rounds {
         // A file the steps cannot take is refused here and not inside an answer.
         for (rows, coded) in [(1, false), (1, true), (MOST_STEP_ROWS, true)] {
             for chosen in [false, true] {
-                if coded <= rounds.room.coded && (!chosen || chooses) {
+                if coded == rounds.room.coded && (!chosen || chooses) {
                     let kind = StepForm {
                         bank: 0,
                         rows,
@@ -617,6 +620,11 @@ impl Rounds {
         if !(1..=self.most(coded)).contains(&rows.len())
             || !self.takes_another()
             || !rows.iter().all(named)
+            || rows
+                .iter()
+                .filter(|row| matches!(row.ask, StepAsk::Row))
+                .count()
+                > WHOLE_ROWS
         {
             return Err(refused("a round of no or too many rows, or one too many"));
         }
@@ -875,6 +883,7 @@ impl Rounds {
         let near = self.room.planes[0].near;
         let logits = self.room.host.buffer.va() + self.room.left.logits as u64;
         let page = self.room.picks.va();
+        let mut whole = 0;
         let packets = rows.iter().enumerate().map(|(at, row)| {
             let from = past(near.logits, at * NANO.vocabulary);
             let word = page + (at * 4) as u64;
@@ -882,7 +891,8 @@ impl Rounds {
             let record = self.room.picks.pick_va(at).ok_or_else(absent)?;
             let (program, (workgroups, arguments)) = match &row.ask {
                 StepAsk::Row => {
-                    let to = past(logits, at * NANO.vocabulary);
+                    let to = past(logits, whole * NANO.vocabulary);
+                    whole += 1;
                     return copied_quads(to, from, NANO.vocabulary / 4);
                 }
                 StepAsk::Greedy => {
@@ -976,13 +986,16 @@ impl Rounds {
         let (host, left) = (&self.room.host.buffer, &self.room.left);
         let absent = || refused("a pick the first card did not make");
         let words = NANO.vocabulary as u32;
+        let mut whole = 0;
         let answers = asks.iter().enumerate().map(|(row, ask)| {
+            // The vocabulary rows lie beside each other, also those of rows that met no number.
+            let place = left.logits + whole * NANO.vocabulary * 4;
+            whole += usize::from(matches!(ask, StepAsk::Row));
             if host.read_u32_volatile(left.faults[bank] + row * 4)? != 0 {
                 return Ok(StepAnswer::NoNumber);
             }
             Ok(match ask {
                 StepAsk::Row => {
-                    let place = left.logits + row * NANO.vocabulary * 4;
                     let row = host.read_f32(place, NANO.vocabulary)?;
                     if super::host::finite(&row) {
                         StepAnswer::Row(row)

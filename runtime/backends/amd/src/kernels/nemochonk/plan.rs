@@ -449,6 +449,10 @@ impl ProductMatrix {
     pub(super) const fn stride(&self) -> usize {
         self.columns / self.storage.elements * self.storage.bytes + self.skipped
     }
+    /// Bytes of its stored rows.
+    pub(super) const fn bytes(&self) -> usize {
+        self.rows * self.stride()
+    }
     /// Instructions the waves of [`products`] issue for the matrix over `count` token rows.
     pub(super) fn cost(&self, count: usize) -> u64 {
         let turns = (self.columns / TURN_COLUMNS) as u64;

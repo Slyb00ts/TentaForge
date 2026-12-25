@@ -22,7 +22,7 @@ use super::nano_int8::{CodedColumns, WIDE_STEP_BYTES};
 use super::nano_product::ops;
 use super::nano_recurrent::over_lanes;
 use super::nano_rows::{exp2_constants, powered, split_exponent, sqrt_f32};
-use super::nano_sparse::{lanes, tree};
+use super::nano_sparse::lanes;
 use super::sampling::divide_f32;
 use crate::asm::Source;
 
@@ -33,7 +33,7 @@ const PICKS: u32 = 10;
 /// Columns of a residual row.
 const WIDTH: u32 = 3072;
 /// The most rows of a pass, and the bytes of a row's entry.
-pub const NANO_STEP_ROWS: usize = 32;
+pub const NANO_STEP_ROWS: usize = 128;
 pub const NANO_ENTRY: usize = 32;
 /// Where an entry has the addresses of the seat's record and of its list of blocks, and those of the new position.
 const ENTRY_RECORD: usize = 0;
@@ -356,7 +356,7 @@ v_add_nc_u32 v3, s18, v3",
     out.line(&format!("s_mov_b32 s15, {}", turns / 2));
     out.label(".Lturn");
     for of in 0..2 {
-        out.line(&format!("s_waitcnt vmcnt({})", 2 * TURN));
+        out.line(&format!("s_wait_loadcnt {}", 2 * TURN));
         for i in 0..TURN {
             let x = slot(of) + i;
             // the product of two binary32 numbers is exact, so one rounding is the sum's
@@ -633,21 +633,17 @@ s_endpgm",
 
 /// Rounds that move every start by all the misses before it, before each start becomes the end it has to meet.
 const LEAPS: u32 = 8;
-/// Where a visit's and a reduction's waves leave the scales of their rows, behind the squares of two residual rows.
-const SCALES: u32 = 2 * WIDTH * 4;
-/// Local memory of the two, and the threads of each: four columns a lane.
-pub const NANO_STEP_NORM_SEGMENT: usize = SCALES as usize + 16;
-pub const NANO_STEP_VISIT_THREADS: usize = WIDTH as usize / 4;
-pub const NANO_STEP_COMBINE_THREADS: usize = LATENT as usize / 4;
+/// Local memory of a visit, its two reads, and of a reduction, the sum.
+pub const NANO_STEP_VISIT_SEGMENT: usize = 2 * WIDTH as usize * 4;
+pub const NANO_STEP_COMBINE_SEGMENT: usize = LATENT as usize * 4;
+/// Those of [`lone_visit`] and of [`lone_combine`], which tell all waves a row's scale behind its values, and the threads of
+/// a row: four columns a lane.
+pub const NANO_LONE_VISIT_SEGMENT: usize = NANO_STEP_VISIT_SEGMENT + 16;
+pub const NANO_LONE_COMBINE_SEGMENT: usize = NANO_STEP_COMBINE_SEGMENT + 16;
+pub const NANO_LONE_VISIT_THREADS: usize = WIDTH as usize / 4;
+pub const NANO_LONE_COMBINE_THREADS: usize = LATENT as usize / 4;
 /// Words of an expert's row.
 const LATENT: u32 = 768;
-
-fn barrier(out: &mut Source) {
-    ops(
-        out,
-        "s_wait_dscnt 0x0\ns_barrier_signal -1\ns_barrier_wait 0xffff",
-    );
-}
 
 /// The sum of the lanes' values of `v` up to each lane. It names no rounding: it only guesses.
 fn running(out: &mut Source, v: u32, scratch: u32) {
@@ -728,8 +724,8 @@ v_sub_f32 v{miss}, v{miss}, v{start}"
     out.label(".Lsettled");
 }
 
-/// The scale of the row whose squares lie at byte `s45` of the local memory, into word `s44` of [`SCALES`]:
-/// `1 / sqrt(energy / width + 1e-5)`. A one in the fault word at `s[word]` where the energy is no number.
+/// The scale of the row whose values lie at byte `s45` of the local memory, `1 / sqrt(energy / width + 1e-5)`, as
+/// `v5` of every lane. A one in the fault word at `s[word]` where the energy is no number.
 fn scale_of(out: &mut Source, width: u32, word: u32) {
     const VALUES: u32 = 80;
     let count = width / WAVE_LANES;
@@ -751,6 +747,9 @@ v_add_nc_u32 v3, s45, v3",
         ));
     }
     out.line("s_wait_dscnt 0x0");
+    for v in VALUES..VALUES + count {
+        out.line(&format!("v_mul_f32 v{v}, v{v}, v{v}"));
+    }
     strict_sum(out, (VALUES, count), [4, 5, 6, 7]);
     out.line("v_readlane_b32 s47, v4, 31");
     out.line("v_mov_b32 v4, s47");
@@ -761,15 +760,26 @@ v_add_nc_u32 v3, s45, v3",
     sqrt_f32(out, 7, 6, 8);
     out.line("v_mov_b32 v6, 1.0");
     divide_f32(out, 5, 6, 7, [8, 9, 10, 11, 12]);
+}
+
+/// The scale of [`scale_of`] to the waves of the workgroup, into word `s44` behind the values.
+fn scale_told(out: &mut Source, behind: u32) {
     ops(
         out,
         &format!(
             "s_mov_b32 exec_lo, 1
 v_mov_b32 v3, s44
 v_lshlrev_b32 v3, 2, v3
-ds_store_b32 v3, v5 offset:{SCALES}
+ds_store_b32 v3, v5 offset:{behind}
 s_mov_b32 exec_lo, -1"
         ),
+    );
+}
+
+fn barrier(out: &mut Source) {
+    ops(
+        out,
+        "s_wait_dscnt 0x0\ns_barrier_signal -1\ns_barrier_wait 0xffff",
     );
 }
 
@@ -791,8 +801,8 @@ fn weighed(out: &mut Source, to: u32, first: u32, rows: u32, term: u32) {
     }
 }
 
-/// `x · scale · gain` of four columns a lane, to byte `v2` of the row at `s[plane]`.
-fn scaled(out: &mut Source, row: u32, scale: u32, gain: u32, plane: u32) {
+/// `x · scale · gain` of four columns a lane, to byte `v2 + offset` of the row at `s[plane]`.
+fn scaled(out: &mut Source, row: u32, scale: u32, gain: u32, plane: u32, offset: u32) {
     for c in 0..4 {
         out.line(&format!("v_mul_f32 v{0}, v{0}, v{scale}", row + c));
     }
@@ -800,7 +810,7 @@ fn scaled(out: &mut Source, row: u32, scale: u32, gain: u32, plane: u32) {
         out.line(&format!("v_mul_f32 v{0}, v{0}, v{1}", row + c, gain + c));
     }
     out.line(&format!(
-        "global_store_dwordx4 v2, v[{row}:{}], s[{plane}:{}]",
+        "global_store_dwordx4 v2, v[{row}:{}], s[{plane}:{}] offset:{offset}",
         row + 3,
         plane + 1
     ));
@@ -817,15 +827,483 @@ fn tile_of(out: &mut Source, base: u32, width: u32) {
     row_of(out, base, "s45", tile_bytes(width), true);
 }
 
+/// Bytes of a turn's columns in a row, where a wave goes over it with four columns a lane.
+const ROW_TURN: u32 = 4 * WAVE_LANES * 4;
+
+/// **How one wave goes over the columns of its row**: in `turns`, of which `ahead` have their loads under way together.
+/// `places` are registers that hold a place in the memory, and the bytes they move on by a turn. `s[58]` counts the rounds.
+pub(super) struct Over<'a> {
+    pub(super) turns: u32,
+    pub(super) ahead: u32,
+    pub(super) places: &'a [(u32, u32)],
+    /// The loads of the memory that the issue of a turn has at least. Of the local memory it has as many or none.
+    pub(super) least: u32,
+}
+
+impl Over<'_> {
+    /// `issue(k, turn)` starts the loads of the turn `turn` behind the places, into the registers of `k`, and `then(k)` has
+    /// them. Behind it the places are where they were.
+    pub(super) fn run(
+        &self,
+        out: &mut Source,
+        name: &str,
+        issue: impl Fn(&mut Source, u32, u32),
+        then: impl Fn(&mut Source, u32),
+    ) {
+        let rounds = self.turns / self.ahead;
+        out.line("s_mov_b32 s58, 0");
+        for k in 0..self.ahead {
+            issue(out, k, k);
+        }
+        out.label(&format!(".L{name}"));
+        for k in 0..self.ahead {
+            // loads come back in their order: with a round behind it a turn has the loads of all others after its own
+            ops(
+                out,
+                &format!(
+                    "s_cmp_eq_u32 s58, {1}
+s_cbranch_scc1 .L{name}_last{k}
+s_wait_loadcnt {0}
+s_wait_dscnt {0}
+s_branch .L{name}_there{k}",
+                    self.least * (self.ahead - 1),
+                    rounds - 1,
+                ),
+            );
+            out.label(&format!(".L{name}_last{k}"));
+            out.line("s_wait_loadcnt 0");
+            out.line("s_wait_dscnt 0");
+            out.label(&format!(".L{name}_there{k}"));
+            then(out, k);
+            out.line(&format!("s_cmp_eq_u32 s58, {}", rounds - 1));
+            out.line(&format!("s_cbranch_scc1 .L{name}_past{k}"));
+            issue(out, k, k + self.ahead);
+            out.label(&format!(".L{name}_past{k}"));
+        }
+        for (place, bytes) in self.places {
+            let bytes = self.ahead * bytes;
+            out.line(&format!("v_add_nc_u32 v{place}, {bytes}, v{place}"));
+        }
+        ops(
+            out,
+            &format!(
+                "s_add_u32 s58, s58, 1
+s_cmp_lt_u32 s58, {rounds}
+s_cbranch_scc1 .L{name}"
+            ),
+        );
+        for (place, bytes) in self.places {
+            let bytes = self.turns * bytes;
+            out.line(&format!("v_subrev_nc_u32 v{place}, {bytes}, v{place}"));
+        }
+    }
+}
+
 /// **The visit of the residual streams of a row**, with the arguments and the bits of `nano_rows::visit`, and a fault word
 /// a row. Behind them `0x50` and `0x58` are token tiles of the first read or zero, the second ones another card's, `0x60`
 /// those of the second read, `0x68` a third addend of the update or zero, and `0x70` the first read once more, on another
-/// card, or zero. A workgroup is a row, 24 waves with four columns a lane. Mix, update and reads need a column's own values
-/// only. A wave a read then sums the squares of all columns in their order ([`strict_sum`]), and every wave scales and codes
-/// its own columns.
+/// card, or zero.
+///
+/// **A row is one wave**, which goes over its columns twice ([`Over`]): the mix, the update and the reads, which wait in
+/// local memory, and then their scales, copies and codes. Between the two it sums the squares of each read in the order of
+/// the columns ([`strict_sum`]). A workgroup of many waves would be faster by itself. But beside a queue whose
+/// workgroups are one wave each it does not start: they take every place that comes free before there is room for all of
+/// its waves together.
 pub fn visit() -> String {
     let mut out = Source::new(
         "nano_step_visit_gfx1201_v1.s",
+        "The update of Nano's three residual streams and one or two normalized reads of one row, in one wave.",
+    );
+    /// A turn's loads: three streams, the update, and two more addends.
+    const LOADS: u32 = 16;
+    const PLACE: u32 = 24;
+    const UPDATE: u32 = 12;
+    const SECOND: u32 = 16;
+    const THIRD: u32 = 20;
+    const AHEAD: u32 = 4;
+    const NEW: u32 = LOADS + PLACE * AHEAD;
+    const TERM: u32 = NEW + 12;
+    const READ: u32 = TERM + 4;
+    /// The second pass: the gains of the two reads, in the places of the loads, and the reads.
+    const GAINS: u32 = 8;
+    const SCALE: u32 = 14;
+    const VALUES: u32 = LOADS + GAINS * AHEAD;
+    /// The places of a lane's codes in the tiles of the first read and of the second.
+    const CODED: u32 = 128;
+    ops(
+        &mut out,
+        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+s_load_dwordx8 s[12:19], s[0:1], 0x20
+s_load_dwordx4 s[20:23], s[0:1], 0x40
+s_load_dwordx4 s[48:51], s[0:1], 0x50
+s_load_dwordx4 s[52:55], s[0:1], 0x60
+s_load_dwordx2 s[56:57], s[0:1], 0x70
+v_and_b32 v0, 31, v0
+v_lshrrev_b32 v1, 2, v0
+v_mul_u32_u24 v1, 192, v1
+v_and_b32 v2, 3, v0
+v_lshlrev_b32 v2, 4, v2
+v_add_nc_u32 v1, v1, v2
+v_lshlrev_b32 v2, 4, v0
+s_waitcnt lgkmcnt(0)
+s_load_dwordx16 s[24:39], s[14:15], 0x0
+s_load_dwordx2 s[40:41], s[14:15], 0x40",
+    );
+    row_of(&mut out, 4, "ttmp9", 3 * WIDTH * 4, false);
+    row_of(&mut out, 20, "ttmp9", 4, false);
+    for (base, kept) in [
+        (6, false),
+        (8, true),
+        (10, false),
+        (12, true),
+        (54, true),
+        (56, true),
+    ] {
+        row_of(&mut out, base, "ttmp9", WIDTH * 4, kept);
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    let skipped = |out: &mut Source, pair: u32, label: &str| {
+        out.line(&format!("s_cmp_eq_u64 s[{pair}:{}], 0", pair + 1));
+        out.line(&format!("s_cbranch_scc1 .L{label}"));
+    };
+    let issue = |out: &mut Source, k: u32, turn: u32| {
+        let to = LOADS + PLACE * k;
+        for stream in 0..3 {
+            let v = to + 4 * stream;
+            out.line(&format!(
+                "global_load_dwordx4 v[{v}:{}], v1, s[4:5] offset:{}",
+                v + 3,
+                3 * ROW_TURN * turn + 64 * stream
+            ));
+        }
+        for (place, plane) in [(UPDATE, 6), (SECOND, 8), (THIRD, 54)] {
+            let past = format!("unasked{plane}_{turn}");
+            if plane != 6 {
+                skipped(out, plane, &past);
+            }
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v2, s[{plane}:{}] offset:{}",
+                to + place,
+                to + place + 3,
+                plane + 1,
+                ROW_TURN * turn
+            ));
+            if plane != 6 {
+                out.label(&format!(".L{past}"));
+            }
+        }
+    };
+    let mixed = |out: &mut Source, k: u32| {
+        let at = LOADS + PLACE * k;
+        for (place, plane) in [(SECOND, 8), (THIRD, 54)] {
+            let past = format!("alone{plane}_{k}");
+            skipped(out, plane, &past);
+            for c in 0..4 {
+                out.line(&format!(
+                    "v_add_f32 v{0}, v{0}, v{1}",
+                    at + UPDATE + c,
+                    at + place + c
+                ));
+            }
+            out.label(&format!(".L{past}"));
+        }
+        out.line("s_cmp_eq_u32 s23, 0");
+        out.line(&format!("s_cbranch_scc1 .Lmix{k}"));
+        for c in 0..12 {
+            out.line(&format!("v_mov_b32 v{}, v{}", NEW + c, at + UPDATE + c % 4));
+        }
+        out.line(&format!("s_branch .Lmixed{k}"));
+        out.label(&format!(".Lmix{k}"));
+        for stream in 0..3 {
+            let new = NEW + 4 * stream;
+            weighed(out, new, 24 + 3 * stream, at, TERM);
+            for c in 0..4 {
+                out.line(&format!(
+                    "v_mul_f32 v{}, s{}, v{}",
+                    TERM + c,
+                    33 + stream,
+                    at + UPDATE + c
+                ));
+            }
+            for c in 0..4 {
+                out.line(&format!("v_add_f32 v{0}, v{0}, v{1}", new + c, TERM + c));
+            }
+        }
+        out.label(&format!(".Lmixed{k}"));
+        for stream in 0..3 {
+            let v = NEW + 4 * stream;
+            out.line(&format!(
+                "global_store_dwordx4 v1, v[{v}:{}], s[4:5] offset:{}",
+                v + 3,
+                3 * ROW_TURN * k + 64 * stream
+            ));
+        }
+        for read in 0..2 {
+            if read == 1 {
+                skipped(out, 12, &format!("read{k}"));
+            }
+            weighed(out, READ, 36 + 3 * read, NEW, TERM);
+            out.line(&format!(
+                "ds_store_b128 v2, v[{READ}:{}] offset:{}",
+                READ + 3,
+                read * WIDTH * 4 + ROW_TURN * k
+            ));
+        }
+        out.label(&format!(".Lread{k}"));
+    };
+    let over = |least: u32| Over {
+        turns: WIDTH / (4 * WAVE_LANES),
+        ahead: AHEAD,
+        places: &[(1, 3 * ROW_TURN), (2, ROW_TURN)],
+        least,
+    };
+    over(4).run(&mut out, "mixing", issue, mixed);
+    out.comment("v14 and v15 the scales of the reads");
+    out.line("s_mov_b32 s45, 0");
+    out.label(".Lscale");
+    out.line(&format!("v_mov_b32 v{SCALE}, v{}", SCALE + 1));
+    scale_of(&mut out, WIDTH, 20);
+    out.line(&format!("v_mov_b32 v{}, v5", SCALE + 1));
+    skipped(&mut out, 12, "alone");
+    ops(
+        &mut out,
+        &format!(
+            "s_cmp_lg_u32 s45, 0
+s_cbranch_scc1 .Lsummed
+s_mov_b32 s45, {}
+s_branch .Lscale",
+            WIDTH * 4
+        ),
+    );
+    out.label(".Lalone");
+    out.line(&format!("v_mov_b32 v{SCALE}, v{}", SCALE + 1));
+    out.label(".Lsummed");
+    let coded = |read: u32, values: u32| CodedColumns {
+        values,
+        count: 4,
+        scratch: CODED + 16 * read,
+        scalars: [46, 47],
+    };
+    out.line("v_lshlrev_b32 v3, 2, v0");
+    for read in 0..2 {
+        coded(read, VALUES).placed(&mut out, 3, "ttmp9");
+    }
+    for tiles in [48, 50, 52] {
+        tile_of(&mut out, tiles, WIDTH);
+    }
+    out.comment("s[60:61] is zero where no tile takes the codes of the first read");
+    out.line("s_or_b64 s[60:61], s[48:49], s[50:51]");
+    let issue = |out: &mut Source, k: u32, turn: u32| {
+        for read in 0..2 {
+            let past = format!("gain{read}_{turn}");
+            if read == 1 {
+                skipped(out, 12, &past);
+            }
+            let v = LOADS + GAINS * k + 4 * read;
+            let own = VALUES + GAINS * k + 4 * read;
+            out.line(&format!(
+                "ds_load_b128 v[{own}:{}], v2 offset:{}",
+                own + 3,
+                read * WIDTH * 4 + ROW_TURN * turn
+            ));
+            out.line(&format!(
+                "global_load_dwordx4 v[{v}:{}], v2, s[{}:{}] offset:{}",
+                v + 3,
+                16 + 2 * read,
+                17 + 2 * read,
+                ROW_TURN * turn
+            ));
+            if read == 1 {
+                out.label(&format!(".L{past}"));
+            }
+        }
+    };
+    let left = |out: &mut Source, k: u32| {
+        for read in 0..2 {
+            let own = VALUES + GAINS * k + 4 * read;
+            let (row, tiles): (u32, &[u32]) = if read == 0 {
+                (10, &[48, 50])
+            } else {
+                skipped(out, 12, &format!("left{k}"));
+                (12, &[52])
+            };
+            let gain = LOADS + GAINS * k + 4 * read;
+            scaled(out, own, SCALE + read, gain, row, ROW_TURN * k);
+            if read == 0 {
+                skipped(out, 56, &format!("here{k}"));
+                out.line(&format!(
+                    "global_store_dwordx4 v2, v[{own}:{}], s[56:57] offset:{}",
+                    own + 3,
+                    ROW_TURN * k
+                ));
+                out.label(&format!(".Lhere{k}"));
+            }
+            let codes = coded(read, own);
+            skipped(
+                out,
+                if read == 0 { 60 } else { 52 },
+                &format!("plain{read}_{k}"),
+            );
+            codes.code(out);
+            for &tiles in tiles {
+                if read == 0 {
+                    skipped(out, tiles, &format!("past{tiles}_{k}"));
+                }
+                codes.stored(out, tiles);
+                if read == 0 {
+                    out.label(&format!(".Lpast{tiles}_{k}"));
+                }
+            }
+            codes.moved(out, 4);
+            out.label(&format!(".Lplain{read}_{k}"));
+        }
+        out.label(&format!(".Lleft{k}"));
+    };
+    over(1).run(&mut out, "leaving", issue, left);
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **The weighted sum of a row's experts**, with the arguments and the bits of `nano_rows::combine`, and a fault word a row.
+/// Behind them `0x38` is the token tiles of the sums or zero.
+/// A row is one wave, as in [`visit`]: the sums, which wait in local memory, and then their scale, gain and codes.
+pub fn combine() -> String {
+    let mut out = Source::new(
+        "nano_step_combine_gfx1201_v1.s",
+        "The weighted and normalized sum of the ten expert rows of one token, in one wave.",
+    );
+    const PLACES: u32 = 16;
+    const WEIGHTS: u32 = 28;
+    const SUM: u32 = 48;
+    const SCALE: u32 = 14;
+    /// The gains and the sums of the second pass.
+    const GAINS: u32 = 52;
+    /// The expert rows of the first.
+    const ROWS: u32 = 104;
+    const AHEAD: u32 = 2;
+    ops(
+        &mut out,
+        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+s_load_dwordx4 s[12:15], s[0:1], 0x20
+s_load_dwordx2 s[48:49], s[0:1], 0x38
+v_and_b32 v0, 31, v0
+v_lshlrev_b32 v2, 4, v0
+v_mov_b32 v1, 0
+s_waitcnt lgkmcnt(0)",
+    );
+    for (base, bytes) in [(6, PICKS * 4), (8, PICKS * 4), (10, LATENT * 4), (14, 4)] {
+        row_of(&mut out, base, "ttmp9", bytes, false);
+    }
+    for (to, base) in [(PLACES, 6), (WEIGHTS, 8)] {
+        for (at, words) in [(0, 4), (4, 4), (8, 2)] {
+            out.line(&format!(
+                "global_load_dwordx{words} v[{}:{}], v1, s[{base}:{}] offset:{}",
+                to + at,
+                to + at + words - 1,
+                base + 1,
+                4 * at
+            ));
+        }
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    for place in PLACES..PLACES + PICKS {
+        ops(
+            &mut out,
+            &format!(
+                "v_mul_u32_u24 v{place}, {}, v{place}
+v_add_nc_u32 v{place}, v{place}, v2",
+                LATENT * 4
+            ),
+        );
+    }
+    let mut places: Vec<_> = (PLACES..PLACES + PICKS).map(|v| (v, ROW_TURN)).collect();
+    places.push((2, ROW_TURN));
+    let over = |least: u32| Over {
+        turns: LATENT / (4 * WAVE_LANES),
+        ahead: AHEAD,
+        places: &places,
+        least,
+    };
+    let row = |k: u32, pick: u32| ROWS + 4 * (PICKS * k + pick);
+    let issue = |out: &mut Source, k: u32, turn: u32| {
+        for pick in 0..PICKS {
+            let v = row(k, pick);
+            out.line(&format!(
+                "global_load_dwordx4 v[{v}:{}], v{}, s[4:5] offset:{}",
+                v + 3,
+                PLACES + pick,
+                ROW_TURN * turn
+            ));
+        }
+    };
+    let summed = |out: &mut Source, k: u32| {
+        for c in 0..4 {
+            out.line(&format!("v_mov_b32 v{}, 0", SUM + c));
+        }
+        for pick in 0..PICKS {
+            let v = row(k, pick);
+            for c in v..v + 4 {
+                out.line(&format!("v_mul_f32 v{c}, v{c}, v{}", WEIGHTS + pick));
+            }
+            for c in 0..4 {
+                out.line(&format!("v_add_f32 v{0}, v{0}, v{1}", SUM + c, v + c));
+            }
+        }
+        out.line(&format!(
+            "ds_store_b128 v2, v[{SUM}:{}] offset:{}",
+            SUM + 3,
+            ROW_TURN * k
+        ));
+    };
+    over(PICKS).run(&mut out, "summing", issue, summed);
+    out.line("s_mov_b32 s45, 0");
+    scale_of(&mut out, LATENT, 14);
+    out.line(&format!("v_mov_b32 v{SCALE}, v5"));
+    let coded = |values: u32| CodedColumns {
+        values,
+        count: 4,
+        scratch: 80,
+        scalars: [46, 47],
+    };
+    out.line("v_lshlrev_b32 v3, 2, v0");
+    coded(SUM).placed(&mut out, 3, "ttmp9");
+    tile_of(&mut out, 48, LATENT);
+    let issue = |out: &mut Source, k: u32, turn: u32| {
+        let gain = GAINS + 8 * k;
+        ops(
+            out,
+            &format!(
+                "global_load_dwordx4 v[{gain}:{}], v2, s[12:13] offset:{at}
+ds_load_b128 v[{}:{}], v2 offset:{at}",
+                gain + 3,
+                gain + 4,
+                gain + 7,
+                at = ROW_TURN * turn
+            ),
+        );
+    };
+    let left = |out: &mut Source, k: u32| {
+        let gain = GAINS + 8 * k;
+        let codes = coded(gain + 4);
+        scaled(out, gain + 4, SCALE, gain, 10, ROW_TURN * k);
+        out.line("s_cmp_eq_u64 s[48:49], 0");
+        out.line(&format!("s_cbranch_scc1 .Lplain{k}"));
+        codes.code(out);
+        codes.stored(out, 48);
+        codes.moved(out, 4);
+        out.label(&format!(".Lplain{k}"));
+    };
+    over(1).run(&mut out, "leaving", issue, left);
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **[`visit`] with 24 waves a row**, four columns a lane, with its arguments and its bits: the one of a step of few rows,
+/// which leave the card room for such a workgroup. A wave a read sums the squares of all columns, and every wave scales and
+/// codes its own.
+pub fn lone_visit() -> String {
+    let mut out = Source::new(
+        "nano_lone_visit_gfx1201_v1.s",
         "The update of Nano's three residual streams and one or two normalized reads of one row, in one workgroup.",
     );
     const STREAMS: u32 = 16;
@@ -835,7 +1313,6 @@ pub fn visit() -> String {
     const NEW: u32 = 48;
     const TERM: u32 = 60;
     const READS: [u32; 2] = [64, 68];
-    const SQUARES: u32 = 72;
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
@@ -933,27 +1410,21 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
             64 * stream
         ));
     }
-    let squared = |out: &mut Source, read: usize| {
+    let told = |out: &mut Source, read: usize| {
         weighed(out, READS[read], 36 + 3 * read as u32, NEW, TERM);
-        for c in 0..4 {
-            out.line(&format!(
-                "v_mul_f32 v{}, v{1}, v{1}",
-                SQUARES + c,
-                READS[read] + c
-            ));
-        }
         out.line(&format!(
-            "ds_store_b128 v2, v[{SQUARES}:{}] offset:{}",
-            SQUARES + 3,
+            "ds_store_b128 v2, v[{}:{}] offset:{}",
+            READS[read],
+            READS[read] + 3,
             read as u32 * WIDTH * 4
         ));
     };
-    squared(&mut out, 0);
+    told(&mut out, 0);
     out.line("s_mov_b32 s42, 1");
     out.line("s_cmp_eq_u64 s[12:13], 0");
     out.line("s_cbranch_scc1 .Lread");
     loaded(&mut out, GAINS[1], 18);
-    squared(&mut out, 1);
+    told(&mut out, 1);
     out.line("s_mov_b32 s42, 2");
     out.label(".Lread");
     barrier(&mut out);
@@ -962,10 +1433,14 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
     out.line("s_cbranch_scc1 .Lsummed");
     out.line(&format!("s_mul_i32 s45, s44, {}", WIDTH * 4));
     scale_of(&mut out, WIDTH, 20);
+    scale_told(&mut out, 2 * WIDTH * 4);
     out.label(".Lsummed");
     barrier(&mut out);
     out.line("v_mov_b32 v3, 0");
-    out.line(&format!("ds_load_b64 v[14:15], v3 offset:{SCALES}"));
+    out.line(&format!(
+        "ds_load_b64 v[14:15], v3 offset:{}",
+        2 * WIDTH * 4
+    ));
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_wait_dscnt 0x0");
     let coded = |read: usize| CodedColumns {
@@ -974,7 +1449,7 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
         scratch: 80,
         scalars: [46, 47],
     };
-    scaled(&mut out, READS[0], 14, GAINS[0], 10);
+    scaled(&mut out, READS[0], 14, GAINS[0], 10, 0);
     out.line("s_cmp_eq_u64 s[56:57], 0");
     out.line("s_cbranch_scc1 .Lhere");
     out.line(&format!(
@@ -1003,7 +1478,7 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
     out.label(".Lrows");
     out.line("s_cmp_eq_u32 s42, 1");
     out.line("s_cbranch_scc1 .Ldone");
-    scaled(&mut out, READS[1], 15, GAINS[1], 12);
+    scaled(&mut out, READS[1], 15, GAINS[1], 12, 0);
     out.line("s_cmp_eq_u64 s[52:53], 0");
     out.line("s_cbranch_scc1 .Ldone");
     coded(1).code(&mut out);
@@ -1013,12 +1488,11 @@ s_load_dwordx2 s[40:41], s[14:15], 0x40",
     out.finish()
 }
 
-/// **The weighted sum of a row's experts**, with the arguments and the bits of `nano_rows::combine`, and a fault word a row.
-/// Behind them `0x38` is the token tiles of the sums or zero.
-/// A workgroup is a row, six waves with four columns a lane, summed and scaled as [`visit`] does.
-pub fn combine() -> String {
+/// **[`combine`] with six waves a row**, four columns a lane, with its arguments and its bits, as [`lone_visit`] is to the
+/// visit.
+pub fn lone_combine() -> String {
     let mut out = Source::new(
-        "nano_step_combine_gfx1201_v1.s",
+        "nano_lone_combine_gfx1201_v1.s",
         "The weighted and normalized sum of the ten expert rows of one token, in one workgroup.",
     );
     const PLACES: u32 = 16;
@@ -1026,7 +1500,6 @@ pub fn combine() -> String {
     const GAIN: u32 = 40;
     const ROWS: u32 = 104;
     const SUM: u32 = 48;
-    const SQUARES: u32 = 52;
     ops(
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
@@ -1094,21 +1567,19 @@ global_load_dwordx4 v[{v}:{}], v{place}, s[4:5]",
             out.line(&format!("v_add_f32 v{0}, v{0}, v{1}", SUM + c, v + c));
         }
     }
-    for c in 0..4 {
-        out.line(&format!("v_mul_f32 v{}, v{1}, v{1}", SQUARES + c, SUM + c));
-    }
-    out.line(&format!("ds_store_b128 v2, v[{SQUARES}:{}]", SQUARES + 3));
+    out.line(&format!("ds_store_b128 v2, v[{SUM}:{}]", SUM + 3));
     barrier(&mut out);
     out.line("s_cmp_eq_u32 s44, 0");
     out.line("s_cbranch_scc0 .Lsummed");
     out.line("s_mov_b32 s45, 0");
     scale_of(&mut out, LATENT, 14);
+    scale_told(&mut out, LATENT * 4);
     out.label(".Lsummed");
     barrier(&mut out);
     out.line("v_mov_b32 v3, 0");
-    out.line(&format!("ds_load_b32 v14, v3 offset:{SCALES}"));
+    out.line(&format!("ds_load_b32 v14, v3 offset:{}", LATENT * 4));
     out.line("s_wait_dscnt 0x0");
-    scaled(&mut out, SUM, 14, GAIN, 10);
+    scaled(&mut out, SUM, 14, GAIN, 10, 0);
     out.line("s_cmp_eq_u64 s[48:49], 0");
     out.line("s_cbranch_scc1 .Ldone");
     let coded = CodedColumns {
@@ -1633,11 +2104,16 @@ global_store_dword v0, v{block}, s[6:7] offset:{}",
     out.finish()
 }
 
-/// Local memory of [`gather`]: a word of rows an expert, where the rows of each begin, and two totals a wave.
-const BEGINS: u32 = SCORES * 4;
-const TOTALS: u32 = 2 * SCORES * 4;
-pub const NANO_STEP_GATHER_SEGMENT: usize = (TOTALS + SCORES / WAVE_LANES * 8) as usize;
-pub const NANO_STEP_GATHER_THREADS: usize = SCORES as usize;
+/// Local memory of [`gather`]: a bit for each row an expert has, where the picks and the token slots of each begin, and a
+/// byte a token slot.
+const MASK_WORDS: u32 = NANO_STEP_ROWS as u32 / 32;
+const BEGINS: u32 = SCORES * MASK_WORDS * 4;
+const FIRSTS: u32 = BEGINS + SCORES * 4;
+const HELD: u32 = FIRSTS + SCORES * 4;
+pub const NANO_STEP_GATHER_SEGMENT: usize = (HELD + SCORES * TILE) as usize;
+/// Rows of a token tile, and of a record.
+const TILE: u32 = 16;
+const RECORD_ROWS: u32 = 2 * TILE;
 /// Bytes of an own expert's entry: how far behind the lowest one its up and its down projection lie.
 pub const NANO_OWN_EXPERT: usize = 16;
 
@@ -1659,75 +2135,187 @@ s_mov_b32 exec_lo, -1"
     );
 }
 
+/// Runs `body` for the items `s[33]` to `s[count]`, a lane each: `v[item]` is the item, and `m0` moves on by `step` a turn.
+fn in_turns(out: &mut Source, name: &str, count: u32, item: u32, step: u32, body: &str) {
+    ops(
+        out,
+        &format!(
+            "s_cmp_ge_u32 s33, s{count}
+s_cbranch_scc1 {name}_done"
+        ),
+    );
+    out.label(name);
+    ops(
+        out,
+        &format!(
+            "v_add_nc_u32 v{item}, s33, v0
+v_cmpx_gt_u32 s{count}, v{item}
+{body}
+s_mov_b32 exec_lo, -1
+s_add_u32 m0, m0, {step}
+s_add_u32 s33, s33, {WAVE_LANES}
+s_cmp_lt_u32 s33, s{count}
+s_cbranch_scc1 {name}"
+        ),
+    );
+    out.label(&format!("{name}_done"));
+}
+
 /// **The rows of each expert.** An expert is read once however many rows picked it. Arguments: `0x00` the ten experts of
 /// each row, `0x08` the table of the card's own experts, [`NANO_OWN_EXPERT`] bytes each, `0x10` and `0x18` the records of
 /// their ups and downs, `0x20` the slots of the token tiles, `0x28` the places of the picks or zero, `0x30` the rows and
-/// the first own expert, `0x38` the own experts and the records, `0x40` the token tiles a record, a multiple of sixteen
-/// rows that holds all of the pass, and the bytes of a tile of activations.
+/// the first own expert, `0x38` the own experts and the records of the ups, `0x40` the token tiles, and the bytes of a tile
+/// of activations, `0x48` the binary logarithm of the most rows in a record of a down, 5 or 2, and those records.
 ///
-/// One workgroup, a thread an expert. The picks of a pass lie by expert and then by row, the experts of both cards in one
-/// count: that is the place an expert's down leaves a row at, and where the sum of the row finds it. An own expert that
-/// some row picked has a record, in the order of the experts, and its rows fill the slots of the record's tiles. The
-/// records behind them have no rows, and their slots name no tile.
+/// The picks of a pass lie by expert and then by row, the experts of both cards in one count: that is the place an expert's
+/// down leaves a row at, and where the sum of the row finds it. The rows of an own expert fill as many tiles as hold them,
+/// behind those of the own experts before it. It has a record of its up for every two of its tiles, and as many of its down
+/// as its rows fill. A down's record also has the place of its first row in its token tile, and the first tile of the up's
+/// record that has the row. The records behind the last one have no rows, and the slots behind the last tile name no tile.
+///
+/// **One wave**, which goes over the picks and the experts 32 at a time. One workgroup of sixteen took 15 us on a free card
+/// and 120 to 130 beside products that filled it, since it waits until sixteen waves have room at once.
 pub fn gather() -> String {
     let mut out = Source::new(
         "nano_step_gather_gfx1201_v1.s",
         "The rows of each Nano expert of a pass, as the records and the token slots of its two products.",
     );
-    const LANES: u32 = 24;
     const OWN: &str = "s30";
-    const ROWS: u32 = 7;
     const COUNT: u32 = 8;
+    const FIRST: u32 = 12;
     const BEGIN: u32 = 13;
     const RECORD: u32 = 14;
-    const UP: u32 = 40;
-    const DOWN: u32 = 48;
-    const SLOTS: u32 = 64;
+    const DOWNED: u32 = 16;
+    const MASKS: u32 = 24;
+    /// The picks of all rows, and the entries of all experts.
+    const PICKED: u32 = 32;
+    const PICK_TURNS: u32 = NANO_STEP_ROWS as u32 * PICKS / WAVE_LANES;
+    const ENTRIES: u32 = PICKED + PICK_TURNS;
+    const EXPERT_TURNS: u32 = SCORES / WAVE_LANES;
+    const UP: u32 = ENTRIES + 4 * EXPERT_TURNS;
+    const DOWN: u32 = UP + 8;
     ops(
         &mut out,
-        &format!(
-            "s_load_dwordx16 s[4:19], s[0:1], 0x0
+        "s_load_dwordx16 s[4:19], s[0:1], 0x0
 s_load_dwordx2 s[20:21], s[0:1], 0x40
-v_and_b32 v0, 0x3ff, v0
-v_lshrrev_b32 v1, 5, v0
-v_readfirstlane_b32 s22, v1
-v_and_b32 v1, 31, v0
+s_load_dwordx2 s[24:25], s[0:1], 0x48
+v_and_b32 v0, 31, v0
 v_lshlrev_b32 v2, 2, v0
-v_mov_b32 v3, 0
-ds_store_b32 v2, v3
-s_waitcnt lgkmcnt(0)
-s_mul_i32 s23, s16, {PICKS}"
+v_lshlrev_b32 v3, 4, v0",
+    );
+    for v in 0..4 {
+        out.line(&format!("v_mov_b32 v{}, 0", 4 + v));
+        out.line(&format!("v_mov_b32 v{}, -1", 8 + v));
+    }
+    for turn in 0..EXPERT_TURNS {
+        let at = turn * WAVE_LANES * 16;
+        out.line(&format!("ds_store_b128 v3, v[4:7] offset:{at}"));
+        out.line(&format!("ds_store_b128 v3, v[8:11] offset:{}", HELD + at));
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line(&format!("s_mul_i32 s23, s16, {PICKS}"));
+    out.line("s_lshl_b32 s31, 1, s24");
+    out.comment(&format!(
+        "the picks and the own experts' entries: m0 reaches v[{PICKED}:{}]",
+        UP - 1
+    ));
+    for turn in 0..PICK_TURNS {
+        out.line(&format!(
+            "global_load_dword v{}, v2, s[4:5] offset:{}",
+            PICKED + turn,
+            turn * WAVE_LANES * 4
+        ));
+        out.line(&format!("s_cmp_le_u32 s23, {}", (turn + 1) * WAVE_LANES));
+        out.line("s_cbranch_scc1 .Lasked");
+    }
+    out.label(".Lasked");
+    for turn in 0..EXPERT_TURNS {
+        let v = ENTRIES + 4 * turn;
+        ops(
+            &mut out,
+            &format!(
+                "v_add_nc_u32 v5, {}, v0
+v_subrev_nc_u32 v5, s17, v5
+v_cmpx_gt_u32 s18, v5
+v_lshlrev_b32 v5, {}, v5
+global_load_dwordx4 v[{v}:{}], v5, s[6:7]
+s_mov_b32 exec_lo, -1",
+                turn * WAVE_LANES,
+                NANO_OWN_EXPERT.trailing_zeros(),
+                v + 3
+            ),
+        );
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    out.comment("a lane is a pick: its row is a bit of its expert's");
+    out.line("s_mov_b32 s33, 0");
+    out.line("s_mov_b32 m0, 0");
+    in_turns(
+        &mut out,
+        ".Lpicked",
+        23,
+        6,
+        1,
+        &format!(
+            "v_movrels_b32 v4, v{PICKED}
+v_mul_hi_u32 v5, 0x1999999a, v6
+v_and_b32 v9, 31, v5
+v_lshlrev_b32_e64 v9, v9, 1
+v_lshrrev_b32 v10, 5, v5
+v_lshlrev_b32 v4, 4, v4
+v_lshl_add_u32 v4, v10, 2, v4
+ds_or_b32 v4, v9"
         ),
     );
-    lanes(&mut out, LANES);
-    barrier(&mut out);
-    out.comment("a thread is a pick: v4 the expert's word, v5 the row");
-    ops(
-        &mut out,
-        "v_cmpx_gt_u32 s23, v0
-global_load_dword v4, v2, s[4:5]
-v_mul_hi_u32 v5, 0x1999999a, v0
-v_lshlrev_b32_e64 v6, v5, 1
-s_waitcnt vmcnt(0)
-v_lshlrev_b32 v4, 2, v4
-ds_or_b32 v4, v6
-s_mov_b32 exec_lo, -1",
+    out.comment(
+        "a lane is an expert: how many rows it has, and for an own one its records and tiles",
     );
-    barrier(&mut out);
-    out.comment("a thread is an expert: its rows, how many, and whether it is an own one of some");
+    out.comment("s26, s28, s27 and s29: the picks, the ups' and downs' records and the tiles of the turns before");
+    for s in [26, 27, 28, 29, 33] {
+        out.line(&format!("s_mov_b32 s{s}, 0"));
+    }
+    out.line("s_mov_b32 m0, 0");
+    out.label(".Lexperts");
     ops(
         &mut out,
         &format!(
-            "ds_load_b32 v{ROWS}, v2
-v_subrev_nc_u32 v9, s17, v0
+            "v_add_nc_u32 v6, s33, v0
+v_lshlrev_b32 v3, 4, v6
+ds_load_b128 v[{MASKS}:{}], v3
+v_subrev_nc_u32 v9, s17, v6
 v_cmp_gt_u32 {OWN}, s18, v9
-s_wait_dscnt 0x0
-v_bcnt_u32_b32 v{COUNT}, v{ROWS}, 0
-v_cmp_ne_u32 vcc_lo, 0, v{ROWS}
+v_mov_b32 v{COUNT}, 0
+s_wait_dscnt 0x0",
+            MASKS + 3
+        ),
+    );
+    for word in 0..MASK_WORDS {
+        out.line(&format!(
+            "v_bcnt_u32_b32 v{COUNT}, v{}, v{COUNT}",
+            MASKS + word
+        ));
+    }
+    ops(
+        &mut out,
+        &format!(
+            "v_cmp_ne_u32 vcc_lo, 0, v{COUNT}
 s_and_b32 {OWN}, {OWN}, vcc_lo
-v_cndmask_b32_e64 v10, 0, 1, {OWN}
 v_mov_b32 v{BEGIN}, v{COUNT}
-v_mov_b32 v{RECORD}, v10"
+v_add_nc_u32 v10, {}, v{COUNT}
+v_lshrrev_b32 v10, {}, v10
+v_add_nc_u32 v11, {}, v{COUNT}
+v_lshrrev_b32 v11, {}, v11
+v_lshl_or_b32 v11, v11, 20, v10
+v_add_nc_u32 v10, s31, v{COUNT}
+v_add_nc_u32 v10, -1, v10
+v_lshrrev_b32 v10, s24, v10
+v_lshl_or_b32 v11, v10, 10, v11
+v_cndmask_b32_e64 v11, 0, v11, {OWN}
+v_mov_b32 v{RECORD}, v11",
+            RECORD_ROWS - 1,
+            RECORD_ROWS.trailing_zeros(),
+            TILE - 1,
+            TILE.trailing_zeros(),
         ),
     );
     counted(&mut out, BEGIN, 3);
@@ -1735,191 +2323,205 @@ v_mov_b32 v{RECORD}, v10"
     ops(
         &mut out,
         &format!(
-            "v_mov_b32 v3, s22
-v_lshlrev_b32 v3, 3, v3
-v_readlane_b32 s26, v{BEGIN}, 31
-v_readlane_b32 s27, v{RECORD}, 31
-v_mov_b32 v16, s26
-v_mov_b32 v17, s27
-s_mov_b32 exec_lo, 1
-ds_store_b64 v3, v[16:17] offset:{TOTALS}
-s_mov_b32 exec_lo, -1
+            "v_readlane_b32 s34, v{BEGIN}, 31
+v_readlane_b32 s35, v{RECORD}, 31
 v_sub_nc_u32 v{BEGIN}, v{BEGIN}, v{COUNT}
-v_sub_nc_u32 v{RECORD}, v{RECORD}, v10"
+v_add_nc_u32 v{BEGIN}, s26, v{BEGIN}
+v_sub_nc_u32 v{RECORD}, v{RECORD}, v11
+v_lshrrev_b32 v{FIRST}, 20, v{RECORD}
+v_add_nc_u32 v{FIRST}, s29, v{FIRST}
+v_bfe_u32 v{DOWNED}, v{RECORD}, 10, 10
+v_add_nc_u32 v{DOWNED}, s27, v{DOWNED}
+v_and_b32 v{RECORD}, 0x3ff, v{RECORD}
+v_add_nc_u32 v{RECORD}, s28, v{RECORD}
+s_add_u32 s26, s26, s34
+s_lshr_b32 s34, s35, 20
+s_add_u32 s29, s29, s34
+s_bfe_u32 s34, s35, 0xa000a
+s_add_u32 s27, s27, s34
+s_and_b32 s35, s35, 0x3ff
+s_add_u32 s28, s28, s35
+v_lshlrev_b32 v2, 2, v6
+v_lshlrev_b32 v3, {}, v{FIRST}
+v_cndmask_b32_e64 v3, -1, v3, {OWN}
+ds_store_b32 v2, v{BEGIN} offset:{BEGINS}
+ds_store_b32 v2, v3 offset:{FIRSTS}
+s_mov_b32 exec_lo, {OWN}
+s_cbranch_execz .Lnone",
+            TILE.trailing_zeros()
         ),
     );
-    barrier(&mut out);
-    out.comment("the totals of the waves before this one, and all records");
-    ops(
-        &mut out,
-        &format!(
-            "v_mov_b32 v16, 0
-v_mov_b32 v17, 0
-v_lshlrev_b32 v3, 3, v1
-s_mov_b32 exec_lo, {:#x}
-ds_load_b64 v[16:17], v3 offset:{TOTALS}
-s_mov_b32 exec_lo, -1
-s_wait_dscnt 0x0
-v_cmp_gt_u32 vcc_lo, s22, v1
-v_cndmask_b32 v18, 0, v16, vcc_lo
-v_cndmask_b32 v19, 0, v17, vcc_lo",
-            (1_u32 << (SCORES / WAVE_LANES)) - 1
-        ),
-    );
-    for v in 17..20 {
-        tree(&mut out, v, 3, "nc_u32");
+    out.comment("the records of the own experts: v17 the rows that have one");
+    for (word, v) in [UP, UP + 1, DOWN, DOWN + 1].into_iter().enumerate() {
+        out.line(&format!("v_movrels_b32 v{v}, v{}", ENTRIES + word as u32));
     }
-    ops(
-        &mut out,
-        &format!(
-            "v_readfirstlane_b32 s28, v17
-v_add_nc_u32 v{BEGIN}, v18, v{BEGIN}
-v_add_nc_u32 v{RECORD}, v19, v{RECORD}
-ds_store_b32 v2, v{BEGIN} offset:{BEGINS}"
-        ),
-    );
-    out.comment("the records of the own experts");
-    ops(
-        &mut out,
-        &format!(
-            "s_mov_b32 exec_lo, {OWN}
-v_lshlrev_b32 v9, {}, v9
-global_load_dwordx4 v[32:35], v9, s[6:7]
-v_lshlrev_b32 v15, 5, v{RECORD}
-v_mul_lo_u32 v16, s20, v{RECORD}
-v_mul_lo_u32 v{}, s21, v16
-v_mul_hi_u32 v{}, s21, v16
-v_mul_u32_u24 v{}, {}, v{BEGIN}
-v_mov_b32 v{}, 0
-v_mov_b32 v{}, v16
-v_mov_b32 v{}, v{COUNT}
-v_mov_b32 v{}, 0
-v_mov_b32 v{}, 0
-s_waitcnt vmcnt(0)
-v_mov_b32 v{}, v32
-v_mov_b32 v{}, v33
-v_mov_b32 v{}, v34
-v_mov_b32 v{}, v35",
-            NANO_OWN_EXPERT.trailing_zeros(),
-            UP + 2,
-            UP + 3,
-            DOWN + 2,
-            LATENT * 4,
-            DOWN + 3,
-            UP + 4,
-            UP + 5,
-            UP + 6,
-            UP + 7,
-            UP,
-            UP + 1,
-            DOWN,
-            DOWN + 1
-        ),
-    );
-    let records = |out: &mut Source, at: u32, [up, down, rest]: [u32; 3]| {
-        for (base, quad) in [(8, up), (10, down)] {
-            for (half, v) in [quad, rest].into_iter().enumerate() {
-                out.line(&format!(
-                    "global_store_dwordx4 v{at}, v[{v}:{}], s[{base}:{}] offset:{}",
-                    v + 3,
-                    base + 1,
-                    16 * half
-                ));
-            }
-        }
-    };
-    records(&mut out, 15, [UP, DOWN, UP + 4]);
-    out.comment(
-        "their slots: the rows in ascending order, then none, and no tile where one stays empty",
-    );
-    out.line("v_lshlrev_b32 v16, 6, v16");
-    out.line("v_mov_b32 v20, -2");
-    let store = |out: &mut Source, at: u32, tile: u32| {
-        for quad in 0..4 {
-            let v = SLOTS + 4 * quad;
-            out.line(&format!(
-                "global_store_dwordx4 v{at}, v[{v}:{}], s[12:13] offset:{}",
-                v + 3,
-                64 * tile + 16 * quad
-            ));
-        }
-    };
-    for tile in 0..2 {
-        if tile > 0 {
-            out.line("s_cmp_le_u32 s20, 1");
-            out.line("s_cbranch_scc1 .Lslotted");
-        }
-        out.line(&format!("v_cmp_eq_u32 vcc_lo, 0, v{ROWS}"));
-        for slot in SLOTS..SLOTS + 16 {
-            ops(
-                &mut out,
-                &format!(
-                    "v_ctz_i32_b32 v{slot}, v{ROWS}
-v_add_nc_u32 v21, -1, v{ROWS}
-v_and_b32 v{ROWS}, v{ROWS}, v21
-v_cndmask_b32 v{slot}, v{slot}, v20, vcc_lo"
-                ),
-            );
-        }
-        store(&mut out, 16, tile);
-    }
-    out.label(".Lslotted");
-    out.comment("a thread is a record behind them: no rows, and slots of no tile");
-    ops(
-        &mut out,
-        "s_mov_b32 exec_lo, -1
-v_cmp_gt_u32 vcc_lo, s19, v0
-v_cmp_le_u32 s31, s28, v0
-s_and_b32 exec_lo, vcc_lo, s31
-v_lshlrev_b32 v15, 5, v0
-v_mul_lo_u32 v16, s20, v0
-v_lshlrev_b32 v16, 6, v16",
-    );
-    for v in UP..UP + 4 {
+    for v in [DOWN + 3, UP + 6, 17] {
         out.line(&format!("v_mov_b32 v{v}, 0"));
     }
-    for v in SLOTS..SLOTS + 4 {
-        out.line(&format!("v_mov_b32 v{v}, -2"));
-    }
-    records(&mut out, 15, [UP; 3]);
-    for tile in 0..2 {
-        if tile > 0 {
-            out.line("s_cmp_le_u32 s20, 1");
-            out.line("s_cbranch_scc1 .Lempty");
-        }
-        for quad in 0..4 {
+    let stored = |out: &mut Source, quads: [u32; 2], base: u32| {
+        for (half, v) in quads.into_iter().enumerate() {
             out.line(&format!(
-                "global_store_dwordx4 v16, v[{SLOTS}:{}], s[12:13] offset:{}",
-                SLOTS + 3,
-                64 * tile + 16 * quad
+                "global_store_dwordx4 v15, v[{v}:{}], s[{base}:{}] offset:{}",
+                v + 3,
+                base + 1,
+                16 * half
             ));
         }
-    }
-    out.label(".Lempty");
-    ops(
-        &mut out,
-        "s_mov_b32 exec_lo, -1
-s_cmp_eq_u64 s[14:15], 0
-s_cbranch_scc1 .Ldone",
-    );
-    barrier(&mut out);
-    out.comment(
-        "a thread is a pick again: its place is behind the rows of its expert before its own",
-    );
+    };
+    out.label(".Ldowned");
     ops(
         &mut out,
         &format!(
-            "v_cmpx_gt_u32 s23, v0
-ds_load_b32 v20, v4 offset:{BEGINS}
-ds_load_b32 v21, v4
-v_bfm_b32 v22, v5, 0
-s_wait_dscnt 0x0
-v_and_b32 v21, v21, v22
-v_bcnt_u32_b32 v20, v21, v20
-global_store_dword v2, v20, s[14:15]"
+            "v_lshlrev_b32 v15, 5, v{DOWNED}
+v_add_nc_u32 v18, v{BEGIN}, v17
+v_mul_u32_u24 v{}, {}, v18
+v_lshrrev_b32 v18, {}, v17
+v_add_nc_u32 v{}, v{FIRST}, v18
+v_sub_nc_u32 v18, v{COUNT}, v17
+v_min_u32 v{}, s31, v18
+v_and_b32 v{}, {}, v17
+v_lshrrev_b32 v18, {}, v17
+v_lshl_add_u32 v{}, v18, 1, v{FIRST}",
+            DOWN + 2,
+            LATENT * 4,
+            TILE.trailing_zeros(),
+            DOWN + 4,
+            DOWN + 5,
+            DOWN + 6,
+            TILE - 1,
+            RECORD_ROWS.trailing_zeros(),
+            DOWN + 7,
         ),
     );
-    out.label(".Ldone");
+    stored(&mut out, [DOWN, DOWN + 4], 10);
+    ops(
+        &mut out,
+        &format!(
+            "v_add_nc_u32 v{DOWNED}, 1, v{DOWNED}
+v_add_nc_u32 v17, s31, v17
+v_cmpx_lt_u32 v17, v{COUNT}
+s_cbranch_execnz .Ldowned
+s_mov_b32 exec_lo, {OWN}"
+        ),
+    );
+    out.label(".Lrecorded");
+    ops(
+        &mut out,
+        &format!(
+            "v_lshlrev_b32 v15, 5, v{RECORD}
+v_mul_lo_u32 v{}, s21, v{FIRST}
+v_mul_hi_u32 v{}, s21, v{FIRST}
+v_mov_b32 v{}, v{FIRST}
+v_min_u32 v{}, {RECORD_ROWS}, v{COUNT}
+v_mov_b32 v{}, v{FIRST}",
+            UP + 2,
+            UP + 3,
+            UP + 4,
+            UP + 5,
+            UP + 7
+        ),
+    );
+    stored(&mut out, [UP, UP + 4], 8);
+    ops(
+        &mut out,
+        &format!(
+            "v_add_nc_u32 v{RECORD}, 1, v{RECORD}
+v_add_nc_u32 v{FIRST}, 2, v{FIRST}
+v_cmpx_lt_u32 {RECORD_ROWS}, v{COUNT}
+v_subrev_nc_u32 v{COUNT}, {RECORD_ROWS}, v{COUNT}
+s_cbranch_execnz .Lrecorded"
+        ),
+    );
+    out.label(".Lnone");
+    ops(
+        &mut out,
+        &format!(
+            "s_mov_b32 exec_lo, -1
+s_add_u32 m0, m0, 4
+s_add_u32 s33, s33, {WAVE_LANES}
+s_cmp_lt_u32 s33, {SCORES}
+s_cbranch_scc1 .Lexperts"
+        ),
+    );
+    out.comment("a lane is a record behind them: no rows");
+    out.line("v_mov_b32 v4, 0");
+    for (name, first, count, base) in [(".Lempty", 28, 19, 8), (".Lunfed", 27, 25, 10)] {
+        out.line(&format!("s_mov_b32 s33, s{first}"));
+        let body = format!(
+            "v_lshlrev_b32 v7, 5, v6
+global_store_dword v7, v4, s[{base}:{}] offset:20",
+            base + 1
+        );
+        in_turns(&mut out, name, count, 6, 0, &body);
+    }
+    out.comment("a lane is a pick again: it lies behind the rows of its expert before its own");
+    let mut behind = format!(
+        "v_movrels_b32 v4, v{PICKED}
+v_lshlrev_b32 v7, 2, v6
+v_mul_hi_u32 v5, 0x1999999a, v6
+v_and_b32 v9, 31, v5
+v_bfm_b32 v9, v9, 0
+v_lshrrev_b32 v10, 5, v5
+v_lshlrev_b32 v11, 4, v4
+v_lshlrev_b32 v4, 2, v4
+ds_load_b128 v[{MASKS}:{}], v11
+ds_load_b32 v20, v4 offset:{BEGINS}
+ds_load_b32 v21, v4 offset:{FIRSTS}
+v_mov_b32 v22, 0
+s_wait_dscnt 0x0",
+        MASKS + 3
+    );
+    for word in 0..MASK_WORDS {
+        behind.push_str(&format!(
+            "\nv_cmp_lt_u32 vcc_lo, {word}, v10
+v_cndmask_b32 v23, 0, -1, vcc_lo
+v_cmp_eq_u32 vcc_lo, {word}, v10
+v_cndmask_b32 v23, v23, v9, vcc_lo
+v_and_b32 v23, v23, v{}
+v_bcnt_u32_b32 v22, v23, v22",
+            MASKS + word
+        ));
+    }
+    behind.push_str(&format!(
+        "\nv_add_nc_u32 v20, v20, v22
+v_add_nc_u32 v22, v21, v22
+s_mov_b32 s35, exec_lo
+v_cmpx_ne_u32 -1, v21
+ds_store_b8 v22, v5 offset:{HELD}
+s_mov_b32 exec_lo, s35
+s_cmp_eq_u64 s[14:15], 0
+s_cselect_b32 exec_lo, 0, exec_lo
+global_store_dword v7, v20, s[14:15]"
+    ));
+    out.line("s_mov_b32 s33, 0");
+    out.line("s_mov_b32 m0, 0");
+    in_turns(&mut out, ".Lplaced", 23, 6, 1, &behind);
+    out.comment("a lane is a tile: its slots have a row each, none, or no tile");
+    let mut slots = format!(
+        "v_lshlrev_b32 v7, 4, v6
+ds_load_b128 v[{MASKS}:{}], v7 offset:{HELD}
+v_cmp_gt_u32 vcc_lo, s29, v6
+v_lshlrev_b32 v7, 6, v6
+s_wait_dscnt 0x0",
+        MASKS + 3
+    );
+    for four in 0..TILE / 4 {
+        for slot in 0..4 {
+            slots.push_str(&format!(
+                "\nv_bfe_i32 v{0}, v{1}, {2}, 8
+v_cndmask_b32 v{0}, -2, v{0}, vcc_lo",
+                8 + slot,
+                MASKS + four,
+                8 * slot
+            ));
+        }
+        slots.push_str(&format!(
+            "\nglobal_store_dwordx4 v7, v[8:11], s[12:13] offset:{}",
+            16 * four
+        ));
+    }
+    out.line("s_mov_b32 s33, 0");
+    in_turns(&mut out, ".Lslotted", 20, 6, 0, &slots);
     out.line("s_endpgm");
     out.finish()
 }

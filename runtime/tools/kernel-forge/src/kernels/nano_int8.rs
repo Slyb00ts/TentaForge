@@ -4,15 +4,17 @@
 // Example: kernel-forge nano-int8-q8 backends/amd/asm/nano_int8_q8_gfx1201_v1.s
 // =============================================================================
 
-//! **The definition.** A row of activations is `Q8B32` (`tenta_w4a8::quantize_row`): a block of 32 values has the scale
-//! `d = m / 127` and the codes `rne(x · (127 / m))`, `m = max |x|`. A product of a matrix row and a token row starts at
-//! `+0.0` and takes the blocks in ascending order: `acc = fma(f32(I) · d, w, acc)`, where `I` is an exact integer and `w`
-//! the FP32 scale that goes with it. No value reads another row or token, so the bits of a result do not depend on the
-//! tile, the block or the wave it was computed in. By stored type:
+//! **The definition.** Of a row of activations 128 columns have the scale `d = m / 127` and the codes `rne(x · (127 / m))`,
+//! `m = max |x|`, and each of their four blocks of 32 columns is stored with it. A product of a matrix row and a token row
+//! starts at `+0.0` and takes the blocks in ascending order: `acc = fma(f32(I) · d, w, acc)`, where `I` is an exact integer
+//! and `w` the FP32 scale that goes with it. `Q8_0` and MXFP4 have orders of
+//! their own ([`super::nano_staged`]), of which this one keeps the codes of two bytes. No value reads
+//! another row or token, so the bits of a result do not depend on the tile, the block or the wave it was computed in. By
+//! stored type:
 //!
 //! | type | `I` | `w` |
 //! |---|---|---|
-//! | `Q8_0` | the dot of the codes | the block's scale |
+//! | `Q8_0`, codes of two bytes | the dot of the codes | the block's scale |
 //! | MXFP4 | the dot of twice the values | half the block's scale |
 //! | `Q6_K` | the dots of the block's two groups of sixteen columns, each times its group's integer scale, added up | the scale of the 256 columns |
 //! | `IQ3_S` | the dot of the signed grid values | that scale times `2 s + 1`, `s` the block's four bits |
@@ -36,8 +38,10 @@
 //! `1.5 · 2^23`, so behind it the accumulator holds the float `1.5 · 2^23 + I` (`|I| < 2^22`), and one subtraction
 //! leaves `f32(I)`.
 
-use super::nano_int8_codes::{NanoStored, table};
+use super::nano_int8_codes::{NANO_INT8_TABLE_BYTES, NanoStored, table};
+use super::nano_live::{COUNTS, NANO_LIVE_LIST};
 use super::nano_product::ops;
+use super::nano_staged;
 use super::sampling::divide_f32;
 use crate::asm::{LoadQueue, Source};
 
@@ -168,41 +172,48 @@ v_mov_b32 v61, 0",
             }
         }
     }
-    let mut left = 4 * QUANTIZE_BLOCKS;
+    // the blocks that have one scale
+    let span = if wide {
+        1
+    } else {
+        nano_staged::SCALE_COLUMNS / 32
+    };
     for block in 0..QUANTIZE_BLOCKS {
-        left -= 4;
-        out.line(&format!("s_waitcnt vmcnt({left})"));
         let x = 64 + 16 * block;
-        out.line(&format!(
-            "v_maximum3_f32 v8, |v{x}|, |v{}|, |v{}|",
-            x + 1,
-            x + 2
-        ));
-        for pair in 0..6 {
+        if block % span == 0 {
+            let left = 4 * (QUANTIZE_BLOCKS - block - span);
+            out.line(&format!("s_waitcnt vmcnt({left})"));
             out.line(&format!(
-                "v_maximum3_f32 v8, v8, |v{}|, |v{}|",
-                x + 3 + 2 * pair,
-                x + 4 + 2 * pair
+                "v_maximum3_f32 v8, |v{x}|, |v{}|, |v{}|",
+                x + 1,
+                x + 2
             ));
-        }
-        out.line(&format!("v_maximum_f32 v8, v8, |v{}|", x + 15));
-        ops(
-            &mut out,
-            "v_permlanex16_b32 v9, v8, s76, s77
+            for pair in 0..8 * span - 2 {
+                out.line(&format!(
+                    "v_maximum3_f32 v8, v8, |v{}|, |v{}|",
+                    x + 3 + 2 * pair,
+                    x + 4 + 2 * pair
+                ));
+            }
+            out.line(&format!("v_maximum_f32 v8, v8, |v{}|", x + 16 * span - 1));
+            ops(
+                &mut out,
+                "v_permlanex16_b32 v9, v8, s76, s77
 v_maximum_f32 v8, v8, v9
 v_cndmask_b32_e64 v8, 0, v8, s20",
-        );
-        divide_f32(&mut out, 10, 8, 60, [11, 12, 13, 14, 15]);
-        divide_f32(&mut out, 16, 60, 8, [11, 12, 13, 14, 15]);
-        ops(
-            &mut out,
-            "v_cmp_class_f32 s21, v8, 0x203
+            );
+            divide_f32(&mut out, 10, 8, 60, [11, 12, 13, 14, 15]);
+            divide_f32(&mut out, 16, 60, 8, [11, 12, 13, 14, 15]);
+            ops(
+                &mut out,
+                "v_cmp_class_f32 s21, v8, 0x203
 v_cmp_gt_f32 s22, 0x0d800000, v8
 s_or_b32 vcc_lo, s21, s22
 v_cndmask_b32_e64 v10, v10, 0, s22
 v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
 v_mov_b32 v17, v16",
-        );
+            );
+        }
         for i in (0..16).step_by(2) {
             let (a, b) = (x + i, x + i + 1);
             // the two sources of a pair must lie in different banks, so one reads a copy of the reciprocal
@@ -309,6 +320,14 @@ s_lshl_b32 s{bytes}, s{token}, 2
 v_add_nc_u32 v{scale}, s{bytes}, v{scale}"
             ),
         );
+    }
+
+    /// Moves the places on by so many blocks.
+    pub(super) fn moved(&self, out: &mut Source, blocks: usize) {
+        for place in [Self::PLACE, Self::PLACE + 1].map(|at| self.scratch + at) {
+            let bytes = blocks * WIDE_STEP_BYTES;
+            out.line(&format!("v_add_nc_u32 v{place}, {bytes}, v{place}"));
+        }
     }
 
     /// Makes the codes.
@@ -433,7 +452,7 @@ const SPARE: u32 = 32;
 pub(super) const RING: u32 = 96;
 
 /// The first register of the sums of row tile `rt` and token tile `tt`.
-const fn sums(rt: u32, tt: u32) -> u32 {
+pub(super) const fn sums(rt: u32, tt: u32) -> u32 {
     SUMS + 8 * (rt * 4 + tt)
 }
 
@@ -453,7 +472,7 @@ const LONE_DOTS: [[[u32; 2]; 2]; 2] = [
 const LONE_SUMS: [u32; 2] = [sums(0, 0), sums(1, 0) + 1];
 
 /// Sixteen columns of sixteen rows by those of sixteen tokens, on top of what `v[start]` and the seven behind it hold.
-fn dot_step(dots: u32, token: u32, codes: u32, start: u32) -> String {
+pub(super) fn dot_step(dots: u32, token: u32, codes: u32, start: u32) -> String {
     format!(
         "v_wmma_i32_16x16x16_iu8 v[{dots}:{}], v[{token}:{}], v[{codes}:{}], v[{start}:{}] neg_lo:[1,1,0]",
         dots + 7,
@@ -987,8 +1006,21 @@ fn product(file: &str, shape: Shape) -> String {
         &mut out,
         "s_load_dwordx8 s[4:11], s[0:1], 0x0
 s_load_dwordx8 s[12:19], s[0:1], 0x20
-s_mov_b32 s60, 0x4b400000
-v_and_b32 v0, 31, v0
+s_mov_b32 s60, 0x4b400000",
+    );
+    // the waves of a workgroup have one scale a token
+    let together = activated && !wide;
+    if together {
+        ops(
+            &mut out,
+            "v_and_b32 v0, 0x3ff, v0
+v_lshrrev_b32 v1, 5, v0
+v_readfirstlane_b32 s43, v1",
+        );
+    }
+    ops(
+        &mut out,
+        "v_and_b32 v0, 31, v0
 s_waitcnt lgkmcnt(0)
 s_mul_hi_u32 s24, ttmp9, s13
 s_cmp_eq_u32 s12, 1
@@ -1001,15 +1033,33 @@ s_sub_u32 s25, ttmp9, s25",
         &mut out,
         "s_cmp_eq_u32 s14, 0
 s_cselect_b32 s26, s24, s25
-s_cselect_b32 s27, s25, s24
-s_lshl_b32 s28, s26, 5
+s_cselect_b32 s27, s25, s24",
+    );
+    if together {
+        ops(
+            &mut out,
+            &format!(
+                "s_lshl_b32 s27, s27, {}\ns_add_u32 s27, s27, s43",
+                nano_staged::WAVES.trailing_zeros()
+            ),
+        );
+    }
+    ops(
+        &mut out,
+        "s_lshl_b32 s28, s26, 5
 s_add_u32 s10, s10, s28
 s_addc_u32 s11, s11, 0
 s_load_dwordx8 s[44:51], s[10:11], 0x0
 s_mul_i32 s28, s27, s16
 s_lshl_b32 s28, s28, 5
-s_waitcnt lgkmcnt(0)
-s_cmp_eq_u32 s49, 0
+s_waitcnt lgkmcnt(0)",
+    );
+    if together {
+        out.line("s_mov_b32 s50, s43");
+    }
+    ops(
+        &mut out,
+        "s_cmp_eq_u32 s49, 0
 s_cbranch_scc1 .Ldone
 s_add_u32 s4, s4, s44
 s_addc_u32 s5, s5, s45
@@ -1111,7 +1161,13 @@ s_cbranch_scc0 .Ltiles0",
         out.line(&format!("v_mbcnt_lo_u32_b32 v{LANE}, -1, 0"));
     }
     if activated {
-        store_tiles(&mut out, loops[0], wide);
+        let local = if weights.indexed() {
+            NANO_INT8_TABLE_BYTES
+        } else {
+            0
+        };
+        let lists = wide && weights == NanoStored::Mxfp4;
+        store_tiles(&mut out, loops[0], wide, together.then_some(local), lists);
     } else {
         store_rows(&mut out, loops[0]);
     }
@@ -1121,7 +1177,7 @@ s_cbranch_scc0 .Ltiles0",
 }
 
 /// The sums of the live tokens as FP32 rows.
-fn store_rows(out: &mut Source, tiles: u32) {
+pub(super) fn store_rows(out: &mut Source, tiles: u32) {
     ops(
         out,
         "s_lshl_b32 s28, s27, 7
@@ -1247,8 +1303,16 @@ fn activate(out: &mut Source, tt: u32) {
     pairs(out, &|_, v| format!("v_dual_mul_f32 v{v}, v{v}, v{v}"));
 }
 
-/// The activated sums as one block of the output's token tiles. The 32 rows of the wave are the block's columns.
-fn store_tiles(out: &mut Source, tiles: u32, wide: bool) {
+/// The activated sums as one block of the output's token tiles. The 32 rows of the wave are the block's columns. A token's
+/// scale is one for the blocks of all waves of a workgroup, which tell each other their largest values at `shared` in local
+/// memory: `s50` is the wave's number. Of a program that `lists`, the codes of a block may lie as [`live_places`] says.
+pub(super) fn store_tiles(
+    out: &mut Source,
+    tiles: u32,
+    wide: bool,
+    shared: Option<usize>,
+    lists: bool,
+) {
     // v5 the byte of the lane's column behind its token's lane in the first row tile, v6 its token's scale
     ops(
         out,
@@ -1271,6 +1335,19 @@ v_add_nc_u32 v5, v5, v9",
             largest_code(wide)
         ),
     );
+    if lists {
+        ops(
+            out,
+            &format!(
+                "s_mov_b32 s32, s8
+s_mov_b32 s33, s9
+s_mov_b32 s42, 0
+v_mov_b32 v{}, 0
+v_mov_b32 v{}, 0",
+                SEEN[0], SEEN[1]
+            ),
+        );
+    }
     for tt in 0..tiles {
         activate(out, tt);
         out.comment(
@@ -1309,6 +1386,30 @@ v_cndmask_b32 v88, 0, v88, vcc_lo",
                 16 * tt
             ),
         );
+        if let Some(local) = shared {
+            let waves = nano_staged::WAVES;
+            let at = local + 128 * waves * tt as usize;
+            ops(
+                out,
+                &format!(
+                    "v_lshlrev_b32 v110, 2, v{LANE}
+s_lshl_b32 s28, s50, 7
+v_add_nc_u32 v111, s28, v110
+ds_store_b32 v111, v88 offset:{at}
+s_wait_dscnt 0
+s_barrier_signal -1
+s_barrier_wait -1"
+                ),
+            );
+            for wave in 0..waves {
+                let of = at + 128 * wave;
+                out.line(&format!("ds_load_b32 v{}, v110 offset:{of}", 112 + wave));
+            }
+            out.line("s_wait_dscnt 0");
+            for wave in 0..waves {
+                out.line(&format!("v_maximum_f32 v88, v88, v{}", 112 + wave));
+            }
+        }
         divide_f32(out, 90, 88, 95, [104, 105, 106, 107, 108]);
         divide_f32(out, 91, 95, 88, [104, 105, 106, 107, 108]);
         ops(
@@ -1323,15 +1424,35 @@ s_mov_b32 exec_lo, 0x00ff00ff
 global_store_dword v6, v90, s[8:9]
 s_mov_b32 exec_lo, -1",
         );
+        if lists {
+            out.line("s_or_b32 s42, s42, s21");
+        }
         for e in 0..8 {
             let lanes = format!("dpp8:[{}]", vec![e.to_string(); 8].join(","));
             for rt in 0..2 {
                 let v = sums(rt, tt) + e;
-                out.line(&format!("v_mul_f32_dpp v{v}, v91, v{v} {lanes}"));
+                // a token with no number has the factor zero, and the codes that are looked for live ones are zeros then
+                let by = if lists {
+                    "v_mul_dx9_zero_f32"
+                } else {
+                    "v_mul_f32"
+                };
+                out.line(&format!("{by}_dpp v{v}, v91, v{v} {lanes}"));
             }
             for rt in 0..2 {
                 let v = sums(rt, tt) + e;
                 let at = 64 + 16 * e + 8 * rt;
+                if lists {
+                    let seen = SEEN[rt as usize];
+                    if wide {
+                        out.line(&format!("v_add_f32 v{v}, {ROUND_SGPR}, v{v}"));
+                        out.line(&format!("v_xor_b32 v{v}, 0x80, v{v}"));
+                    } else {
+                        out.line(&format!("v_add_f32 v{v}, s60, v{v}"));
+                    }
+                    out.line(&format!("v_or_b32 v{seen}, v{seen}, v{v}"));
+                    continue;
+                }
                 if wide {
                     // the second byte is the upper one, and the first the lower one plus 128
                     out.line(&format!("v_add_f32 v{v}, {ROUND_SGPR}, v{v}"));
@@ -1349,12 +1470,130 @@ s_mov_b32 exec_lo, -1",
             }
         }
         if tt + 1 < tiles {
+            let end = if lists { ".Lcoded" } else { ".Ldone" };
             out.line(&format!("s_cmp_le_u32 s49, {}", 16 * (tt + 1)));
-            out.line("s_cbranch_scc1 .Ldone");
+            out.line(&format!("s_cbranch_scc1 {end}"));
             out.line("s_add_u32 s8, s8, s17");
             out.line("s_addc_u32 s9, s9, 0");
         }
     }
+    if !lists {
+        return;
+    }
+    out.label(".Lcoded");
+    live_places(out, wide);
+    for tt in 0..tiles {
+        for e in 0..8 {
+            for (rt, place) in (0..2).zip([5, 13]) {
+                let (v, at) = (sums(rt, tt) + e, 64 + 16 * e);
+                if wide {
+                    out.line(&format!("v_lshrrev_b32 v92, 8, v{v}"));
+                    out.line(&format!(
+                        "global_store_byte v{place}, v92, s[32:33] offset:{at}"
+                    ));
+                }
+                out.line(&format!(
+                    "global_store_byte v{place}, v{v}, s[32:33] offset:{}",
+                    at + if wide { 512 } else { 0 }
+                ));
+            }
+        }
+        if tt + 1 < tiles {
+            out.line(&format!("s_cmp_le_u32 s49, {}", 16 * (tt + 1)));
+            out.line("s_cbranch_scc1 .Ldone");
+            out.line("s_add_u32 s32, s32, s17");
+            out.line("s_addc_u32 s33, s33, 0");
+        }
+    }
+}
+
+/// What the codes of the wave's rows have in common, a register a row tile: a bit that any of them has.
+const SEEN: [u32; 2] = [11, 12];
+
+/// **The live neurons of a block in front.** A neuron is live if one of its codes in the record is other than zero. With an
+/// address at `0x38` the live ones take the first places of the block in their order and the others the ones behind, and
+/// the list there says so ([`super::nano_live`]). Without one each neuron has its own place. Leaves in `v5` and `v13` the
+/// byte of the neuron of each row tile behind its token's lane. `s42` has a lane for each scale that is no number.
+fn live_places(out: &mut Source, wide: bool) {
+    let codes = if wide { "0xffff" } else { "0xff" };
+    let [first, second] = SEEN;
+    ops(
+        out,
+        &format!(
+            "v_and_b32 v{first}, {codes}, v{first}
+v_and_b32 v{second}, {codes}, v{second}
+v_cmp_ne_u32 s36, 0, v{first}
+v_cmp_ne_u32 s37, 0, v{second}
+s_lshr_b32 s38, s36, 16
+s_or_b32 s36, s36, s38
+s_lshr_b32 s38, s37, 16
+s_or_b32 s37, s37, s38
+s_pack_ll_b32_b16 s38, s36, s37
+s_cmp_eq_u64 s[18:19], 0
+s_cselect_b32 s38, -1, s38
+s_cselect_b32 s41, 0, -1
+s_pack_ll_b32_b16 s36, s38, s38
+s_pack_hh_b32_b16 s37, s38, s38
+s_bcnt1_i32_b32 s39, s38
+s_ctz_i32_b32 s40, s38
+s_max_i32 s40, s40, 0
+s_lshl_b32 s40, s40, 3
+s_mul_i32 s28, s48, {NANO_LIVE_LIST}
+s_add_u32 s34, s18, s28
+s_addc_u32 s35, s19, 0
+s_lshl_b32 s28, s27, 3
+s_add_u32 s34, s34, s28
+s_addc_u32 s35, s35, 0"
+        ),
+    );
+    for (rt, place) in [5, 13].into_iter().enumerate() {
+        out.comment("v15 the neuron's place, v14 what the list says of it");
+        ops(
+            out,
+            &format!(
+                "v_add_nc_u32 v14, {}, v7
+v_bfm_b32 v15, v14, 0
+v_and_b32 v15, s38, v15
+v_bcnt_u32_b32 v15, v15, 0
+v_sub_nc_u32 v8, v14, v15
+v_add_nc_u32 v8, s39, v8
+v_cndmask_b32_e64 v15, v8, v15, s{mask}
+v_lshlrev_b32 v14, 3, v14
+v_cndmask_b32_e64 v14, s40, v14, s{mask}
+v_lshrrev_b32 v8, 3, v15
+v_and_b32 v9, 7, v15
+v_lshl_add_u32 v8, v8, 10, v9
+s_and_b32 exec_lo, s41, 0xffff
+global_store_byte v8, v14, s[34:35]
+s_mov_b32 exec_lo, -1
+v_bfe_u32 v8, v15, 3, 1
+v_lshl_add_u32 v9, v8, 8, v9
+v_lshrrev_b32 v8, 4, v15
+v_lshl_add_u32 v9, v8, 3, v9
+v_lshl_add_u32 v{place}, v10, 7, v9",
+                16 * rt,
+                mask = 36 + rt
+            ),
+        );
+    }
+    out.comment("the eights of places the block has");
+    ops(
+        out,
+        &format!(
+            "s_add_u32 s39, s39, 7
+s_lshr_b32 s39, s39, 3
+s_cmp_lg_u32 s42, 0
+s_cselect_b32 s28, 1, 0
+s_max_u32 s39, s39, s28
+s_mul_i32 s28, s27, 7
+s_sub_u32 s28, {COUNTS}, s28
+v_mov_b32 v8, s28
+v_mov_b32 v9, s39
+s_and_b32 exec_lo, s41, 1
+global_store_byte v8, v9, s[34:35]
+s_mov_b32 exec_lo, -1"
+        ),
+    );
 }
 
 /// The products by their names: what they read, and whether they activate their sums and store them as codes.
@@ -1393,6 +1632,10 @@ pub fn source(name: &str) -> Option<(String, &'static str)> {
         activated,
         wide,
     };
-    let source = product(&file, shape);
+    let source = if matches!(weights, NanoStored::Q8 | NanoStored::Mxfp4) && !wide {
+        nano_staged::product(&file, weights, activated)
+    } else {
+        product(&file, shape)
+    };
     Some((source, Box::leak(file.into_boxed_str())))
 }

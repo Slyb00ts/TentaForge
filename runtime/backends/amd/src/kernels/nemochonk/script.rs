@@ -12,7 +12,7 @@
 use super::plan::{HIDDEN_WORDS, HeadPlanes};
 use super::refused;
 use super::rows::READ_BEHIND;
-use super::sparse::Choice;
+use super::sparse::{Choice, Sought};
 use crate::kernels::group::{SIGNAL_KIND_USER, SIGNAL_STRIDE};
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::{DispatchRunner, SubmittedPlan};
@@ -78,9 +78,9 @@ pub(super) struct Script {
     pub(super) gate: Option<u64>,
     /// Behind a packet: the signal it lowers, and the one the next packet waits for. Zero is none.
     pub(super) turns: Vec<(usize, u64, u64)>,
-    /// The packets that score positions, and the rows each scores them for. Their workgroups follow how many positions the
-    /// last of those rows sees.
-    scored: Vec<(usize, Range<usize>)>,
+    /// The packets that score positions, the rows each scores them for, and what it is asked with. Their workgroups follow
+    /// how many positions the last of those rows sees.
+    scored: Vec<(usize, Range<usize>, Sought)>,
     /// How many packets there are up to the end of each layer.
     ends: Vec<usize>,
     /// How many there are without those of [`Self::ask`].
@@ -157,8 +157,8 @@ impl Script {
 
     /// Sets the packets to rows of which each sees `visible` positions.
     pub(super) fn set(&mut self, visible: impl Fn(usize) -> usize) -> io::Result<()> {
-        for (packet, rows) in &self.scored {
-            let groups = Choice::groups(rows.len(), visible(rows.end - 1));
+        for (packet, rows, sought) in &self.scored {
+            let groups = sought.groups(rows.len(), visible(rows.end - 1));
             self.plan[*packet].workgroups = u32::try_from(groups).map_err(super::other)?;
         }
         Ok(())
@@ -182,7 +182,9 @@ impl Script {
         let each = choice.rows / scores.len();
         let packets = (self.plan.len()..).take(scores.len());
         let rows = (first..).step_by(each).map(|row| row..row + each);
-        self.scored.extend(packets.zip(rows));
+        let scored = packets.zip(rows);
+        self.scored
+            .extend(scored.map(|(packet, rows)| (packet, rows, choice.sought)));
         self.stage(scores);
         self.stage([lists]);
         Ok(())
@@ -193,7 +195,7 @@ impl Script {
         let bytes = self.plan.capacity() * size_of::<Dispatch>()
             + arguments.sum::<usize>() * size_of::<(usize, u64)>()
             + self.turns.capacity() * size_of::<(usize, u64, u64)>()
-            + self.scored.capacity() * size_of::<(usize, Range<usize>)>()
+            + self.scored.capacity() * size_of::<(usize, Range<usize>, Sought)>()
             + self.ends.capacity() * size_of::<usize>();
         bytes as u64
     }

@@ -32,7 +32,7 @@ use super::rows::{
 use super::script::{Room, Script, Shelf};
 use super::sparse::{DOT_BYTES, HEADS, NANO_CHOSEN_POSITIONS, NANO_SUM_RUN, turned};
 use super::step::{
-    GatheredRecords, MOST_STEP_ROWS, OWN_EXPERT_BYTES, RECORDS_BYTES, SLOTS_BYTES, StepGather,
+    GatheredRecords, MOST_STEP_SEATS, OWN_EXPERT_BYTES, RECORDS_BYTES, SLOTS_BYTES, StepGather,
     StepRoute, embedded, gathered,
 };
 use super::tables::align;
@@ -46,7 +46,7 @@ use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoMtpHead, NanoRowGeometry};
 const WIDTH: CodeWidth = CodeWidth::Int16;
 /// The most rows a pass reads into the rings, and the most it answers.
 pub(super) const MOST_READ: usize = 256;
-pub(super) const MOST_ANSWERED: usize = MOST_STEP_ROWS;
+pub(super) const MOST_ANSWERED: usize = MOST_STEP_SEATS;
 /// The most passes of one draft.
 pub(super) const TURNS: usize = 5;
 /// Words the head reads: an embedding, and the row before it.
@@ -320,7 +320,7 @@ impl HeadPlanes {
         let answered = |words: usize| MOST_ANSWERED * words * 4;
         let tiles =
             |rows: usize, columns: usize| rows.div_ceil(TILE_ROWS) * WIDTH.tile_bytes(columns);
-        let (records, each) = gathered(MOST_ANSWERED, NEMOCHONK_EXPERTS);
+        let (_, expert_tiles) = gathered(MOST_ANSWERED, NEMOCHONK_EXPERTS);
         Self {
             turns: [(); TURNS].map(|()| HeadTurn {
                 entries: keep(MOST_READ * HEAD_ENTRY_BYTES),
@@ -355,8 +355,8 @@ impl HeadPlanes {
                 downs: bytes(RECORDS_BYTES),
                 slots: bytes(SLOTS_BYTES),
             },
-            gathered: bytes(records * each * WIDTH.tile_bytes(LATENT_WORDS)),
-            hidden: bytes(records * each * WIDTH.tile_bytes(PAIR_WORDS)),
+            gathered: bytes(expert_tiles * WIDTH.tile_bytes(LATENT_WORDS)),
+            hidden: bytes(expert_tiles * WIDTH.tile_bytes(PAIR_WORDS)),
             picks: bytes(answered(GATES * LATENT_WORDS)),
             dots: bytes(MOST_ANSWERED * DOT_BYTES),
             runs: bytes(answered(NANO_CHOSEN_POSITIONS / NANO_SUM_RUN * QUERY_WORDS)),
@@ -619,6 +619,7 @@ impl HeadBench<'_> {
             first: 0,
             count: NEMOCHONK_EXPERTS,
             rows,
+            down_rows: WIDTH.record_rows(),
         };
         let (count, tiles) = gathered(rows, NEMOCHONK_EXPERTS);
         let latents = up.tiles(own.gathered, WIDTH);
@@ -626,7 +627,7 @@ impl HeadBench<'_> {
             address: own.latent,
             stride: LATENT_WORDS,
             list: Some(own.records.slots),
-            slots: count * tiles * TILE_ROWS,
+            slots: tiles * TILE_ROWS,
         };
         let records = |address: u64| Records {
             address,

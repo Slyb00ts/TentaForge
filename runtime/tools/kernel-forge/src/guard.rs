@@ -19,6 +19,10 @@
 //! `AMDGPUWaitSGPRHazards` does and puts one guard in front of the read; it takes none of that pass's shortcuts (a scalar
 //! memory load counts as a guard there), because the guide names none. Whether a program is guarded is judged by another
 //! walk, `tenta-backend-amd`'s `emitter::guard_tests`.
+//!
+//! The same walk refuses a program that names a register of a scalar load before an `s_wait_kmcnt 0x0` stands between the
+//! two on every road: a read finds the old value there where the load has missed its cache, and a write is overwritten. A
+//! load over a load is its author's own affair: a wave that has left a loop's work asks again for what it never reads.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -46,6 +50,11 @@ struct Step {
     writes: Scalars,
     /// The counters an `s_wait_alu` waits for.
     waits: Option<u32>,
+    /// The registers a scalar load writes when its answer comes, and whether every such answer is waited for.
+    asks: Scalars,
+    lands: bool,
+    /// Every register the line names, a load's own destination left out.
+    names: Scalars,
     flow: Flow,
 }
 
@@ -74,6 +83,8 @@ struct Watch {
     scalar: Scalars,
     /// Their registers a vector instruction wrote since.
     vector: Scalars,
+    /// The registers of scalar loads nobody has waited for.
+    coming: Scalars,
 }
 
 impl Watch {
@@ -82,6 +93,7 @@ impl Watch {
             read: self.read | other.read,
             scalar: self.scalar | other.scalar,
             vector: self.vector | other.vector,
+            coming: self.coming | other.coming,
         }
     }
 
@@ -119,6 +131,11 @@ impl Watch {
             self.waited(mask);
             return (0xffff, self);
         }
+        self.coming = if step.lands {
+            0
+        } else {
+            self.coming | step.asks
+        };
         // another program's body knows nothing of the writes still on their way, nor its caller of the body's
         let leaves = matches!(step.flow, Flow::Through | Flow::Return);
         let mask = if leaves {
@@ -270,11 +287,11 @@ fn step(code: &str) -> Step {
         if takes_vcc {
             step.reads |= VCC;
         }
-    } else if name.starts_with("s_load")
-        || name.starts_with("s_buffer")
-        || name.starts_with("s_prefetch")
-    {
+    } else if name.starts_with("s_load") || name.starts_with("s_buffer_load") {
         // the memory's answer is waited for by its own counter
+        step.asks = all(&named[..1]);
+    } else if name.starts_with("s_prefetch") {
+        // nothing comes back
     } else if name.starts_with("s_") {
         step.flow = match name {
             "s_branch" => Flow::Branch(label()),
@@ -302,6 +319,13 @@ fn step(code: &str) -> Step {
             }
         }
     }
+    step.lands = match name {
+        "s_wait_kmcnt" => matches!(rest.trim(), "0" | "0x0"),
+        "s_waitcnt" => rest.contains("lgkmcnt(0)"),
+        _ => name == "s_wait_idle",
+    };
+    let own = usize::from(step.asks != 0);
+    step.names = all(&named[own..]) | step.reads;
     step
 }
 
@@ -368,7 +392,8 @@ impl<'t> Unrolled<'t> {
 ///
 /// # Panics
 ///
-/// Where a branch names a label the program does not have.
+/// Where a branch names a label the program does not have, or a line names a register of a scalar load that has not been
+/// waited for.
 pub fn guarded(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut labels = BTreeMap::new();
@@ -395,6 +420,7 @@ pub fn guarded(text: &str) -> String {
             let both = halves.reduce(|own, other| Step {
                 reads: own.reads | other.reads,
                 writes: own.writes | other.writes,
+                names: own.names | other.names,
                 ..own
             });
             steps.push((at, both.expect("a line of code has a half")));
@@ -448,6 +474,16 @@ pub fn guarded(text: &str) -> String {
             Flow::Return => open.extend(returns.iter().map(|&own| (own, behind))),
             Flow::End => {}
         }
+    }
+    for ((at, step), watch) in steps.iter().zip(&watches) {
+        let early = watch.map_or(0, |own| own.coming & step.names);
+        assert!(
+            early == 0,
+            "a scalar load has not been waited for: line {}, {}, s{}",
+            at + 1,
+            lines[*at].trim(),
+            early.trailing_zeros()
+        );
     }
     // a macro's line is guarded for all its uses
     let mut guards = BTreeMap::new();
@@ -522,6 +558,39 @@ mod tests {
             "s_endpgm",
         ];
         assert_eq!(guards(&own), [format!("s_wait_alu 0xfffc | {read}")]);
+    }
+
+    /// **A scalar load is waited for on every road** before a line names one of its registers, by an index too.
+    #[test]
+    fn a_scalar_load_is_waited_for() {
+        let load = "s_load_dwordx2 s[4:5], s[0:1], 0x0";
+        let wait = "s_wait_kmcnt 0x0";
+        for named in [
+            "s_mov_b32 s5, 0",
+            "v_mov_b32 v0, s4",
+            "s_movrels_b32 s9, s2",
+            "global_load_dword v1, v0, s[4:5]",
+            "s_load_dword s6, s[4:5], 0x0",
+        ] {
+            let refused = |lines: &[&str]| {
+                let text = lines.join("\n") + "\n";
+                std::panic::catch_unwind(|| guarded(&text)).is_err()
+            };
+            assert!(refused(&[load, named, "s_endpgm"]), "{named}");
+            assert!(!refused(&[load, wait, named, "s_endpgm"]), "{named}");
+            let one_road = [
+                load,
+                "s_cbranch_scc1 .Lon",
+                wait,
+                ".Lon:",
+                named,
+                "s_endpgm",
+            ];
+            assert!(refused(&one_road), "{named} behind one road");
+        }
+        for free in ["s_mov_b32 s6, 0", "s_load_dword s5, s[0:1], 0x8"] {
+            assert_eq!(guards(&[load, free, "s_endpgm"]), [""; 0], "{free}");
+        }
     }
 
     /// **A pair stays watched around a loop**, and one guard serves the reads behind it.

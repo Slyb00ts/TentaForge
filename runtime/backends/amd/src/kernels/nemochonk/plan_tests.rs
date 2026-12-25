@@ -10,7 +10,7 @@ use super::rows::{POWERS, VISIT_WORDS};
 use super::seats::{BLOCK_POSITIONS, CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS,
-    NANO_SUM_RUN, SCORED_POSITIONS, listed_at,
+    NANO_SUM_RUN, SCORE_TILE, SCORED_POSITIONS, listed_at, scored_words,
 };
 use super::sparse_tests::{self, COLUMNS};
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS};
@@ -540,7 +540,7 @@ impl Memory {
                 let (rows, stride, pairs) = (word(32), word(36), word(40));
                 assert!(pairs == rows.div_ceil(2) && groups.is_multiple_of(pairs));
                 assert!((0..groups).all(|g| divided(g, pairs, word(44)) == g / pairs));
-                let positions = groups / pairs * SCORED_POSITIONS;
+                let positions = groups / pairs * 128;
                 assert!(positions <= stride);
                 let list = self.long(long(0x30) + 8);
                 for row in 0..rows {
@@ -548,13 +548,20 @@ impl Memory {
                     // turned back
                     let query = sparse_tests::turned(&query, NANO_INDEX_COLUMNS);
                     let weights = self.row(past(weights, row * NANO_INDEX_HEADS), NANO_INDEX_HEADS);
+                    let own = past(scores, row * scored_words(stride));
+                    let mut top = f32::NEG_INFINITY;
                     for at in 0..positions {
                         let block = u64::from(self.bits(past(list, at / BLOCK_POSITIONS)));
                         let within = at % BLOCK_POSITIONS * NANO_INDEX_COLUMNS;
                         let key = index + block * long(0x38) + within as u64;
                         let key = self.codes(key, NANO_INDEX_COLUMNS);
                         let score = sparse_tests::score(&query, &weights, &key);
-                        self.put_bits(past(scores, row * stride + at), score);
+                        self.put(past(own, at), score);
+                        top = top.max(score);
+                        if at % SCORE_TILE == SCORE_TILE - 1 {
+                            self.put(past(own, stride + at / SCORE_TILE), top);
+                            top = f32::NEG_INFINITY;
+                        }
                     }
                 }
             }
@@ -566,13 +573,17 @@ impl Memory {
                     let blocks = self.long(long(0x40) + row as u64 * long(0x48) + 8);
                     let seen = self.bits(past(visible, row)) as usize;
                     assert!(seen <= stride);
-                    let words = (0..seen).map(|at| self.bits(past(scores, row * stride + at)));
-                    let words = words.collect::<Vec<_>>();
-                    if words.contains(&u32::MAX) {
+                    let own = past(scores, row * scored_words(stride));
+                    let scores = self.row(own, seen);
+                    if scores.iter().any(|score| !score.is_finite()) {
                         self.put_bits(past(fault, row), 1);
                     }
+                    for (tile, scores) in scores.as_chunks::<SCORE_TILE>().0.iter().enumerate() {
+                        let top = scores.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                        assert_eq!(self.get(past(own, stride + tile)).to_bits(), top.to_bits());
+                    }
                     let cards = [(near, less), (far, more)].into_iter().zip(units);
-                    for (((lists, counts), units), list) in cards.zip(sparse_tests::choice(&words))
+                    for (((lists, counts), units), list) in cards.zip(sparse_tests::choice(&scores))
                     {
                         self.put_bits(past(counts, row), list.len() as u32);
                         for (i, at) in list.into_iter().enumerate() {
@@ -690,7 +701,7 @@ impl Memory {
                 let row = self.row(long(0), heads * columns);
                 self.put_row(long(8), &sparse_tests::turned(&row, heads));
             }
-            Program::NanoStepVisit => {
+            Program::NanoStepVisit | Program::NanoLoneVisit => {
                 let [streams, update, second, read, shortcut, constants] =
                     [0, 8, 16, 24, 32, 40].map(long);
                 assert!(groups == 1 && word(72) == 1);
@@ -735,7 +746,7 @@ impl Memory {
                     }
                 }
             }
-            Program::NanoStepCombine => {
+            Program::NanoStepCombine | Program::NanoLoneCombine => {
                 let [picks, places, weights, output, gain] = [0, 8, 16, 24, 32].map(long);
                 assert!(groups == 1 && word(48) == 1 && long(0x38) == 0);
                 let rows: [Vec<f32>; GATES] = std::array::from_fn(|gate| {
@@ -1517,7 +1528,7 @@ fn a_led_attention_follows_the_definition() {
         let queries = noise.row(rows * QUERY_WORDS, 1.);
         // without the index a row sees the positions up to its own
         let mut lists = (0..rows)
-            .map(|row| sparse_tests::choice(&vec![0; first + row + 1]))
+            .map(|row| sparse_tests::choice(&vec![0.; first + row + 1]))
             .collect::<Vec<_>>();
         if chosen {
             let led = LedPlanes(sides[1].buffers);
@@ -1541,7 +1552,7 @@ fn a_led_attention_follows_the_definition() {
             let left = sides[1].launch(&mut m, None, stages, used);
             assert_eq!(m.load(fault, 1)[0].to_bits(), 0);
             for (row, lists) in lists.iter_mut().enumerate() {
-                let words = (0..first + row + 1).map(|at| {
+                let scores = (0..first + row + 1).map(|at| {
                     let key = &own[at * NANO_INDEX_COLUMNS..][..NANO_INDEX_COLUMNS];
                     let asked = &asked[row * INDEX_WORDS..][..INDEX_WORDS];
                     sparse_tests::score(
@@ -1550,7 +1561,7 @@ fn a_led_attention_follows_the_definition() {
                         key,
                     )
                 });
-                *lists = sparse_tests::choice(&words.collect::<Vec<_>>());
+                *lists = sparse_tests::choice(&scores.collect::<Vec<_>>());
                 let near = &left[listed_at(rows) + row * NANO_CHOSEN_POSITIONS..][..lists[0].len()];
                 assert_eq!(left[row].to_bits() as usize, near.len());
                 let named = seat[0].slots(lists[0].iter().copied());

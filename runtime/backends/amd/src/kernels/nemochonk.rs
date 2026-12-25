@@ -122,7 +122,7 @@ pub(crate) use price::{
 pub(crate) use prompt::{SeatPrompt, VocabularyRows};
 pub(crate) use round::{StepAnswer, StepAsk, StepToken};
 pub(crate) use seats::{BLOCK_POSITIONS, SHADOWS as CUT_RUNS, Shortage};
-pub(crate) use step::MOST_STEP_ROWS;
+pub(crate) use step::MOST_STEP_SEATS;
 pub(crate) use target::{NemochonkTarget, NemochonkUpload, StepAsked};
 pub(crate) use unsure::{FEW_ROWS, UNSURE_ROWS};
 

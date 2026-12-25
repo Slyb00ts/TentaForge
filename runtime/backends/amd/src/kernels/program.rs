@@ -64,20 +64,33 @@ pub const QSA_INDEX_SCORES_THREADS: u16 = 256;
 pub const QSA_INDEX_SCORES_GROUP_SEGMENT: u32 = 0;
 pub const QSA_INDEX_SELECT_THREADS: u16 = 1_024;
 pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
-/// Threads and workgroup-local bytes of `nano_sparse_select`: seven histograms, then what each of its waves keeps.
+/// Threads and workgroup-local bytes of `nano_sparse_select`: eight histograms, what its waves tell each other, and the
+/// tiles that they read.
 pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
-pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 8_192;
-/// Threads of `nano_step_visit` and `nano_step_combine`, four columns each, and the local memory of either: the squares
-/// of two residual rows, then their scales.
-pub const NANO_STEP_VISIT_THREADS: u16 = 768;
-pub const NANO_STEP_COMBINE_THREADS: u16 = 192;
-pub const NANO_STEP_NORM_SEGMENT: u32 = 24_592;
-/// Threads of `nano_step_order`, two positions each; of `nano_step_gather`, an expert of the model each, with a word an
-/// expert in local memory; and of the embeddings, a column each.
+pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 17_552;
+/// Local memory of `nano_step_visit`, the two residual rows it reads, and of `nano_step_combine`, the sum of a row.
+pub const NANO_STEP_VISIT_SEGMENT: u32 = 24_576;
+pub const NANO_STEP_COMBINE_SEGMENT: u32 = 3_072;
+/// Threads and local memory of `nano_lone_visit` and `nano_lone_combine`, which have many waves a row.
+pub const NANO_LONE_VISIT_THREADS: u16 = 768;
+pub const NANO_LONE_COMBINE_THREADS: u16 = 192;
+pub const NANO_LONE_VISIT_SEGMENT: u32 = 24_592;
+pub const NANO_LONE_COMBINE_SEGMENT: u32 = 3_088;
+/// Threads of `nano_step_order`, two positions each, and of the embeddings, a column each; and the local memory of
+/// `nano_step_gather`, which is one wave.
 pub const NANO_STEP_ORDER_THREADS: u16 = 1_024;
-pub const NANO_STEP_GATHER_THREADS: u16 = 512;
-pub const NANO_STEP_GATHER_SEGMENT: u32 = 4_224;
+pub const NANO_STEP_GATHER_SEGMENT: u32 = 20_480;
 pub const NANO_STEP_EMBED_THREADS: u16 = 256;
+/// Threads of the `nano_int8` products of `Q8_0` and of every activated one: four waves. Those of `Q8_0` share the codes of
+/// sixty-four tokens in local memory, over two spans of 128 columns, and the others the largest value of each token.
+pub const NANO_STAGED_THREADS: u16 = 128;
+pub const NANO_STAGED_SEGMENT: u32 = 16_896;
+pub const NANO_LARGEST_SEGMENT: u32 = 2_048;
+/// Of the products that read live columns: the local memory of a wave, where the places of a record's neurons lie, the bytes
+/// of a record's list, and those of a matrix's codes, behind which its scales lie.
+pub const NANO_LIVE_SEGMENT: u32 = 4_096;
+pub const NANO_LIVE_LIST: usize = 4_224;
+pub const NANO_LIVE_SCALES: usize = 1_572_864;
 /// Bytes of the table of the `nano_int8` products of the `IQ1`, `IQ2` and `IQ3` types, which each of their waves keeps in
 /// local memory.
 pub const NANO_INT8_TABLE_BYTES: u32 = 4_096;
@@ -210,7 +223,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 239 * 65_536; // Includes the Nano programs, 424 slots.
+pub const CODE_BYTES: u64 = 243 * 65_536; // Includes the Nano programs, 431 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1179,6 +1192,10 @@ pub enum Program {
     NanoInt16Q8Up,
     NanoInt16Mxfp4,
     NanoInt16Mxfp4Up,
+    /// `NanoInt8Mxfp4` over a matrix that lies by its columns (`tenta_execution_artifact::turn_mxfp4_tiles`): 64 matrix rows by up to 64 token rows a wave.
+    NanoInt8Mxfp4Turned,
+    /// `NanoInt16Mxfp4` over such a matrix, of which it reads the columns of the live neurons of up to four token rows.
+    NanoInt16Mxfp4Live,
     NanoInt16Q6k,
     NanoInt16Q6kUp,
     NanoInt16Iq3s,
@@ -1211,6 +1228,9 @@ pub enum Program {
     NanoStepRates,
     /// A row's query, and its key, value and index row in the block its position stands in.
     NanoStepStore,
+    /// [`Self::NanoStepVisit`] and [`Self::NanoStepCombine`] with many waves a row, for a step of few.
+    NanoLoneVisit,
+    NanoLoneCombine,
     /// The residual streams of a token row past one block, and what the next one reads.
     NanoStepVisit,
     /// A row's ten expert rows, weighted, added up and normalized.
@@ -1239,6 +1259,10 @@ pub enum Program {
     NanoSparseTurn,
     /// The index scores of 128 positions for two rows a wave, as sorted words.
     NanoSparseScores,
+    /// The index's queries as E4M3 codes, a row a workgroup, and the scores over them on the matrix unit: 512 positions of
+    /// 32 rows a wave.
+    NanoSparseSeek,
+    NanoSparseMatch,
     /// The 2,048 visible positions of a row with the largest scores, as a list for each of two cards.
     NanoSparseSelect,
     /// The dots of a row's sixteen heads with 64 listed positions a wave.
@@ -1256,14 +1280,15 @@ pub enum Program {
     NanoUnsureMix,
     NanoUnsureDelta,
     NanoCoarseCodes,
-    NanoCoarsePools,
+    NanoCoarseRanks,
+    NanoCoarseList,
     NanoCoarseRows,
     NanoCoarsePick,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 424;
+    pub const COUNT: usize = 431;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1642,6 +1667,8 @@ impl Program {
         Self::NanoInt16Q8Up,
         Self::NanoInt16Mxfp4,
         Self::NanoInt16Mxfp4Up,
+        Self::NanoInt8Mxfp4Turned,
+        Self::NanoInt16Mxfp4Live,
         Self::NanoInt16Q6k,
         Self::NanoInt16Q6kUp,
         Self::NanoInt16Iq3s,
@@ -1666,6 +1693,8 @@ impl Program {
         Self::NanoStepRoute,
         Self::NanoStepRates,
         Self::NanoStepStore,
+        Self::NanoLoneVisit,
+        Self::NanoLoneCombine,
         Self::NanoStepVisit,
         Self::NanoStepCombine,
         Self::NanoStepMix,
@@ -1680,6 +1709,8 @@ impl Program {
         Self::NanoSparseNorm,
         Self::NanoSparseTurn,
         Self::NanoSparseScores,
+        Self::NanoSparseSeek,
+        Self::NanoSparseMatch,
         Self::NanoSparseSelect,
         Self::NanoSparseDots,
         Self::NanoSparseShares,
@@ -1692,7 +1723,8 @@ impl Program {
         Self::NanoUnsureMix,
         Self::NanoUnsureDelta,
         Self::NanoCoarseCodes,
-        Self::NanoCoarsePools,
+        Self::NanoCoarseRanks,
+        Self::NanoCoarseList,
         Self::NanoCoarseRows,
         Self::NanoCoarsePick,
     ];
@@ -1894,6 +1926,8 @@ impl Program {
             Self::NanoInt16Q8Up => "emit_nano_int16_q8_up",
             Self::NanoInt16Mxfp4 => "emit_nano_int16_mxfp4",
             Self::NanoInt16Mxfp4Up => "emit_nano_int16_mxfp4_up",
+            Self::NanoInt8Mxfp4Turned => "emit_nano_int8_mxfp4_turned",
+            Self::NanoInt16Mxfp4Live => "emit_nano_int16_mxfp4_live",
             Self::NanoInt16Q6k => "emit_nano_int16_q6k",
             Self::NanoInt16Q6kUp => "emit_nano_int16_q6k_up",
             Self::NanoInt16Iq3s => "emit_nano_int16_iq3s",
@@ -1918,6 +1952,8 @@ impl Program {
             Self::NanoStepRoute => "emit_nano_step_route",
             Self::NanoStepRates => "emit_nano_step_rates",
             Self::NanoStepStore => "emit_nano_step_store",
+            Self::NanoLoneVisit => "emit_nano_lone_visit",
+            Self::NanoLoneCombine => "emit_nano_lone_combine",
             Self::NanoStepVisit => "emit_nano_step_visit",
             Self::NanoStepCombine => "emit_nano_step_combine",
             Self::NanoStepMix => "emit_nano_step_mix",
@@ -1932,6 +1968,8 @@ impl Program {
             Self::NanoSparseNorm => "emit_nano_sparse_norm",
             Self::NanoSparseTurn => "emit_nano_sparse_turn",
             Self::NanoSparseScores => "emit_nano_sparse_scores",
+            Self::NanoSparseSeek => "emit_nano_sparse_seek",
+            Self::NanoSparseMatch => "emit_nano_sparse_match",
             Self::NanoSparseSelect => "emit_nano_sparse_select",
             Self::NanoSparseDots => "emit_nano_sparse_dots",
             Self::NanoSparseShares => "emit_nano_sparse_shares",
@@ -1944,7 +1982,8 @@ impl Program {
             Self::NanoUnsureMix => "emit_nano_unsure_mix",
             Self::NanoUnsureDelta => "emit_nano_unsure_delta",
             Self::NanoCoarseCodes => "emit_nano_coarse_codes",
-            Self::NanoCoarsePools => "emit_nano_coarse_pools",
+            Self::NanoCoarseRanks => "emit_nano_coarse_ranks",
+            Self::NanoCoarseList => "emit_nano_coarse_list",
             Self::NanoCoarseRows => "emit_nano_coarse_rows",
             Self::NanoCoarsePick => "emit_nano_coarse_pick",
             Self::DeltaRule => "emit_delta_rule",
@@ -2372,6 +2411,8 @@ impl Program {
             Self::NanoInt16Q8Up => emitter.emit_nano_int16_q8_up(),
             Self::NanoInt16Mxfp4 => emitter.emit_nano_int16_mxfp4(),
             Self::NanoInt16Mxfp4Up => emitter.emit_nano_int16_mxfp4_up(),
+            Self::NanoInt8Mxfp4Turned => emitter.emit_nano_int8_mxfp4_turned(),
+            Self::NanoInt16Mxfp4Live => emitter.emit_nano_int16_mxfp4_live(),
             Self::NanoInt16Q6k => emitter.emit_nano_int16_q6k(),
             Self::NanoInt16Q6kUp => emitter.emit_nano_int16_q6k_up(),
             Self::NanoInt16Iq3s => emitter.emit_nano_int16_iq3s(),
@@ -2396,6 +2437,8 @@ impl Program {
             Self::NanoStepRoute => emitter.emit_nano_step_route(),
             Self::NanoStepRates => emitter.emit_nano_step_rates(),
             Self::NanoStepStore => emitter.emit_nano_step_store(),
+            Self::NanoLoneVisit => emitter.emit_nano_lone_visit(),
+            Self::NanoLoneCombine => emitter.emit_nano_lone_combine(),
             Self::NanoStepVisit => emitter.emit_nano_step_visit(),
             Self::NanoStepCombine => emitter.emit_nano_step_combine(),
             Self::NanoStepMix => emitter.emit_nano_step_mix(),
@@ -2410,6 +2453,8 @@ impl Program {
             Self::NanoSparseNorm => emitter.emit_nano_sparse_norm(),
             Self::NanoSparseTurn => emitter.emit_nano_sparse_turn(),
             Self::NanoSparseScores => emitter.emit_nano_sparse_scores(),
+            Self::NanoSparseSeek => emitter.emit_nano_sparse_seek(),
+            Self::NanoSparseMatch => emitter.emit_nano_sparse_match(),
             Self::NanoSparseSelect => emitter.emit_nano_sparse_select(),
             Self::NanoSparseDots => emitter.emit_nano_sparse_dots(),
             Self::NanoSparseShares => emitter.emit_nano_sparse_shares(),
@@ -2422,7 +2467,8 @@ impl Program {
             Self::NanoUnsureMix => emitter.emit_nano_unsure_mix(),
             Self::NanoUnsureDelta => emitter.emit_nano_unsure_delta(),
             Self::NanoCoarseCodes => emitter.emit_nano_coarse_codes(),
-            Self::NanoCoarsePools => emitter.emit_nano_coarse_pools(),
+            Self::NanoCoarseRanks => emitter.emit_nano_coarse_ranks(),
+            Self::NanoCoarseList => emitter.emit_nano_coarse_list(),
             Self::NanoCoarseRows => emitter.emit_nano_coarse_rows(),
             Self::NanoCoarsePick => emitter.emit_nano_coarse_pick(),
             Self::DeltaRule => emitter.emit_delta_rule(),
@@ -2860,6 +2906,8 @@ impl Program {
             Self::NanoInt16Q8Up => Some("nano_int16_q8_up_gfx1201_v1.s"),
             Self::NanoInt16Mxfp4 => Some("nano_int16_mxfp4_gfx1201_v1.s"),
             Self::NanoInt16Mxfp4Up => Some("nano_int16_mxfp4_up_gfx1201_v1.s"),
+            Self::NanoInt8Mxfp4Turned => Some("nano_int8_mxfp4_turned_gfx1201_v1.s"),
+            Self::NanoInt16Mxfp4Live => Some("nano_int16_mxfp4_live_gfx1201_v1.s"),
             Self::NanoInt16Q6k => Some("nano_int16_q6k_gfx1201_v1.s"),
             Self::NanoInt16Q6kUp => Some("nano_int16_q6k_up_gfx1201_v1.s"),
             Self::NanoInt16Iq3s => Some("nano_int16_iq3s_gfx1201_v1.s"),
@@ -2884,6 +2932,8 @@ impl Program {
             Self::NanoStepRoute => Some("nano_step_route_gfx1201_v1.s"),
             Self::NanoStepRates => Some("nano_step_rates_gfx1201_v1.s"),
             Self::NanoStepStore => Some("nano_step_store_gfx1201_v1.s"),
+            Self::NanoLoneVisit => Some("nano_lone_visit_gfx1201_v1.s"),
+            Self::NanoLoneCombine => Some("nano_lone_combine_gfx1201_v1.s"),
             Self::NanoStepVisit => Some("nano_step_visit_gfx1201_v1.s"),
             Self::NanoStepCombine => Some("nano_step_combine_gfx1201_v1.s"),
             Self::NanoStepMix => Some("nano_step_mix_gfx1201_v1.s"),
@@ -2898,6 +2948,8 @@ impl Program {
             Self::NanoSparseNorm => Some("nano_sparse_norm_gfx1201_v1.s"),
             Self::NanoSparseTurn => Some("nano_sparse_turn_gfx1201_v1.s"),
             Self::NanoSparseScores => Some("nano_sparse_scores_gfx1201_v1.s"),
+            Self::NanoSparseSeek => Some("nano_sparse_seek_gfx1201_v1.s"),
+            Self::NanoSparseMatch => Some("nano_sparse_match_gfx1201_v1.s"),
             Self::NanoSparseSelect => Some("nano_sparse_select_gfx1201_v1.s"),
             Self::NanoSparseDots => Some("nano_sparse_dots_gfx1201_v1.s"),
             Self::NanoSparseShares => Some("nano_sparse_shares_gfx1201_v1.s"),
@@ -2910,7 +2962,8 @@ impl Program {
             Self::NanoUnsureMix => Some("nano_unsure_mix_gfx1201_v1.s"),
             Self::NanoUnsureDelta => Some("nano_unsure_delta_gfx1201_v1.s"),
             Self::NanoCoarseCodes => Some("nano_coarse_codes_gfx1201_v1.s"),
-            Self::NanoCoarsePools => Some("nano_coarse_pools_gfx1201_v1.s"),
+            Self::NanoCoarseRanks => Some("nano_coarse_ranks_gfx1201_v1.s"),
+            Self::NanoCoarseList => Some("nano_coarse_list_gfx1201_v1.s"),
             Self::NanoCoarseRows => Some("nano_coarse_rows_gfx1201_v1.s"),
             Self::NanoCoarsePick => Some("nano_coarse_pick_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
@@ -3324,31 +3377,33 @@ impl Program {
             Self::NanoExpertTiles => 32,
             Self::NanoWideTiles => 32,
             Self::NanoInt8Quantize => 32,
-            Self::NanoInt8Q8 => 32,
-            Self::NanoInt8Q8Up => 32,
-            Self::NanoInt8Mxfp4 => 32,
-            Self::NanoInt8Mxfp4Up => 32,
+            Self::NanoInt8Q8
+            | Self::NanoInt8Q8Up
+            | Self::NanoInt8Mxfp4
+            | Self::NanoInt8Mxfp4Up
+            | Self::NanoInt8Q6kUp
+            | Self::NanoInt8Q5kUp
+            | Self::NanoInt8Q4kUp
+            | Self::NanoInt8Iq4xsUp
+            | Self::NanoInt8Iq2xsUp
+            | Self::NanoInt8Iq2xxsUp => NANO_STAGED_THREADS,
             Self::NanoInt8Q6k => 32,
-            Self::NanoInt8Q6kUp => 32,
             Self::NanoInt8Iq3s => 32,
             Self::NanoInt8Iq3xxs => 32,
             Self::NanoInt8Q5k => 32,
-            Self::NanoInt8Q5kUp => 32,
             Self::NanoInt8Q4k => 32,
-            Self::NanoInt8Q4kUp => 32,
             Self::NanoInt8Iq4xs => 32,
-            Self::NanoInt8Iq4xsUp => 32,
             Self::NanoInt8Iq2s => 32,
             Self::NanoInt8Iq2xs => 32,
-            Self::NanoInt8Iq2xsUp => 32,
             Self::NanoInt8Iq2xxs => 32,
-            Self::NanoInt8Iq2xxsUp => 32,
             Self::NanoInt8Iq1s => 32,
             Self::NanoInt16Quantize => 32,
             Self::NanoInt16Q8 => 32,
             Self::NanoInt16Q8Up => 32,
             Self::NanoInt16Mxfp4 => 32,
             Self::NanoInt16Mxfp4Up => 32,
+            Self::NanoInt8Mxfp4Turned => 32,
+            Self::NanoInt16Mxfp4Live => 32,
             Self::NanoInt16Q6k => 32,
             Self::NanoInt16Q6kUp => 32,
             Self::NanoInt16Iq3s => 32,
@@ -3373,13 +3428,15 @@ impl Program {
             Self::NanoStepRoute => 32,
             Self::NanoStepRates => 32,
             Self::NanoStepStore => 32,
-            Self::NanoStepVisit => NANO_STEP_VISIT_THREADS,
-            Self::NanoStepCombine => NANO_STEP_COMBINE_THREADS,
+            Self::NanoLoneVisit => NANO_LONE_VISIT_THREADS,
+            Self::NanoLoneCombine => NANO_LONE_COMBINE_THREADS,
+            Self::NanoStepVisit => 32,
+            Self::NanoStepCombine => 32,
             Self::NanoStepMix => 32,
             Self::NanoStepDelta => 32,
             Self::NanoStepNorm => 32,
             Self::NanoStepOrder => NANO_STEP_ORDER_THREADS,
-            Self::NanoStepGather => NANO_STEP_GATHER_THREADS,
+            Self::NanoStepGather => 32,
             Self::NanoStepEmbedQ8 => NANO_STEP_EMBED_THREADS,
             Self::NanoStepEmbedQ4k => NANO_STEP_EMBED_THREADS,
             Self::NanoStepEmbedQ5k => NANO_STEP_EMBED_THREADS,
@@ -3387,6 +3444,8 @@ impl Program {
             Self::NanoSparseNorm => 32,
             Self::NanoSparseTurn => 32,
             Self::NanoSparseScores => 32,
+            Self::NanoSparseSeek => 32,
+            Self::NanoSparseMatch => 32,
             Self::NanoSparseSelect => NANO_SPARSE_SELECT_THREADS,
             Self::NanoSparseDots => 32,
             Self::NanoSparseShares => 32,
@@ -3399,7 +3458,8 @@ impl Program {
             Self::NanoUnsureMix => 32,
             Self::NanoUnsureDelta => 32,
             Self::NanoCoarseCodes => 32,
-            Self::NanoCoarsePools => 32,
+            Self::NanoCoarseRanks => 32,
+            Self::NanoCoarseList => 32,
             Self::NanoCoarseRows => 32,
             Self::NanoCoarsePick => 32,
             Self::DeltaRule => 128,
@@ -3765,31 +3825,33 @@ impl Program {
             Self::NanoExpertTiles => 0,
             Self::NanoWideTiles => 0,
             Self::NanoInt8Quantize => 0,
-            Self::NanoInt8Q8 => 0,
-            Self::NanoInt8Q8Up => 0,
-            Self::NanoInt8Mxfp4 => 0,
-            Self::NanoInt8Mxfp4Up => 0,
+            Self::NanoInt8Q8 | Self::NanoInt8Q8Up | Self::NanoInt8Mxfp4 | Self::NanoInt8Mxfp4Up => {
+                NANO_STAGED_SEGMENT
+            }
+            Self::NanoInt8Q6kUp
+            | Self::NanoInt8Q5kUp
+            | Self::NanoInt8Q4kUp
+            | Self::NanoInt8Iq4xsUp => NANO_LARGEST_SEGMENT,
+            Self::NanoInt8Iq2xsUp | Self::NanoInt8Iq2xxsUp => {
+                NANO_INT8_TABLE_BYTES + NANO_LARGEST_SEGMENT
+            }
             Self::NanoInt8Q6k => 0,
-            Self::NanoInt8Q6kUp => 0,
             Self::NanoInt8Iq3s => NANO_INT8_TABLE_BYTES,
             Self::NanoInt8Iq3xxs => NANO_INT8_TABLE_BYTES,
             Self::NanoInt8Q5k => 0,
-            Self::NanoInt8Q5kUp => 0,
             Self::NanoInt8Q4k => 0,
-            Self::NanoInt8Q4kUp => 0,
             Self::NanoInt8Iq4xs => 0,
-            Self::NanoInt8Iq4xsUp => 0,
             Self::NanoInt8Iq2s => NANO_INT8_TABLE_BYTES,
             Self::NanoInt8Iq2xs => NANO_INT8_TABLE_BYTES,
-            Self::NanoInt8Iq2xsUp => NANO_INT8_TABLE_BYTES,
             Self::NanoInt8Iq2xxs => NANO_INT8_TABLE_BYTES,
-            Self::NanoInt8Iq2xxsUp => NANO_INT8_TABLE_BYTES,
             Self::NanoInt8Iq1s => NANO_INT8_TABLE_BYTES,
             Self::NanoInt16Quantize => 0,
             Self::NanoInt16Q8 => 0,
             Self::NanoInt16Q8Up => 0,
             Self::NanoInt16Mxfp4 => 0,
             Self::NanoInt16Mxfp4Up => 0,
+            Self::NanoInt8Mxfp4Turned => 0,
+            Self::NanoInt16Mxfp4Live => NANO_LIVE_SEGMENT,
             Self::NanoInt16Q6k => 0,
             Self::NanoInt16Q6kUp => 0,
             Self::NanoInt16Iq3s => NANO_INT8_TABLE_BYTES,
@@ -3814,8 +3876,10 @@ impl Program {
             Self::NanoStepRoute => 0,
             Self::NanoStepRates => 0,
             Self::NanoStepStore => 0,
-            Self::NanoStepVisit => NANO_STEP_NORM_SEGMENT,
-            Self::NanoStepCombine => NANO_STEP_NORM_SEGMENT,
+            Self::NanoLoneVisit => NANO_LONE_VISIT_SEGMENT,
+            Self::NanoLoneCombine => NANO_LONE_COMBINE_SEGMENT,
+            Self::NanoStepVisit => NANO_STEP_VISIT_SEGMENT,
+            Self::NanoStepCombine => NANO_STEP_COMBINE_SEGMENT,
             Self::NanoStepMix => 0,
             Self::NanoStepDelta => 0,
             Self::NanoStepNorm => 0,
@@ -3828,6 +3892,8 @@ impl Program {
             Self::NanoSparseNorm => 0,
             Self::NanoSparseTurn => 0,
             Self::NanoSparseScores => 0,
+            Self::NanoSparseSeek => 0,
+            Self::NanoSparseMatch => 0,
             Self::NanoSparseSelect => NANO_SPARSE_SELECT_GROUP_SEGMENT,
             Self::NanoSparseDots => 0,
             Self::NanoSparseShares => 0,
@@ -3840,7 +3906,8 @@ impl Program {
             Self::NanoUnsureMix => 0,
             Self::NanoUnsureDelta => 0,
             Self::NanoCoarseCodes => 0,
-            Self::NanoCoarsePools => 0,
+            Self::NanoCoarseRanks => 0,
+            Self::NanoCoarseList => 0,
             Self::NanoCoarseRows => 0,
             Self::NanoCoarsePick => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,

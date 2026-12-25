@@ -6,8 +6,10 @@
 
 //! A row attends to every position it sees while they are no more than [`NANO_CHOSEN_POSITIONS`]. Past that the index picks as many:
 //! four heads of a normed query against a key of 128 codes a position, the positive dots weighed by a second
-//! projection of the row. The prompt blocks, the exact chain and the one-token step all run these programs, and
-//! `sparse_device_tests` states each as a host function and holds it to the same bits.
+//! projection of the row. The prompt blocks and the coded steps ask it with E4M3 queries on the matrix unit, as the model
+//! states its index, and the exact chain and the exact step with FP32 ones ([`Sought`]). The other programs are the same for
+//! all. `sparse_device_tests` states each as a host function and holds it to the same bits, but for the matrix unit's sums:
+//! their rounding is the card's, so a test holds them to a bound and a row to its own bits in any crowd.
 //!
 //! The index keys of all positions lie on the second card, which chooses for both. The keys and values lie on the card
 //! that owns the position, so each card walks its own list and leaves its heads' sums, peaks and masses, which
@@ -35,8 +37,12 @@ pub(super) const NANO_INDEX_HEADS: usize = 4;
 pub(super) const NANO_INDEX_COLUMNS: usize = 128;
 /// Words of the index's query.
 pub(super) const INDEX_WORDS: usize = NANO_INDEX_HEADS * NANO_INDEX_COLUMNS;
-/// Positions of one launch of the scores for two rows. The index and a row's scores end at a multiple of them.
-pub(super) const SCORED_POSITIONS: usize = 128;
+/// The most positions of one launch of the scores, which is the matrix unit's, and its rows. The index and a row's scores
+/// end at a multiple of these positions.
+pub(super) const SCORED_POSITIONS: usize = 512;
+pub(super) const NANO_MATCHED_ROWS: usize = 32;
+/// Positions whose scores have their largest beside them.
+pub(super) const SCORE_TILE: usize = 16;
 /// Listed positions of one chain of a sum.
 pub(super) const NANO_SUM_RUN: usize = 128;
 /// Positions of a list one wave of the dots takes.
@@ -95,6 +101,70 @@ pub(super) fn turned(
     )
 }
 
+/// The words of a row's scores with room for `stride` positions: the score of each, then the largest of every
+/// [`SCORE_TILE`].
+pub(super) const fn scored_words(stride: usize) -> usize {
+    stride + stride / SCORE_TILE
+}
+
+/// What the index is asked with.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Sought {
+    /// Turned FP32 queries, and the four weights of each row, which are their product's.
+    Rows { queries: u64, weights: u64 },
+    /// For the matrix unit: the E4M3 codes of a row's query, and the factors of their dots.
+    Codes { codes: u64, factors: u64 },
+}
+
+impl Sought {
+    /// Rows whose codes and factors a launch reads behind the last one's.
+    pub(super) const BEHIND: usize = 3;
+    /// Leaves here what `rows` queries, `[rows][4][128]` in FP32, and the weights of their heads ask the index with.
+    pub(super) fn packet(self, asked: u64, weighed: u64, rows: usize) -> io::Result<Dispatch> {
+        match self {
+            Self::Rows { queries, .. } => {
+                turned(asked, queries, (NANO_INDEX_HEADS, NANO_INDEX_COLUMNS), rows)
+            }
+            Self::Codes { codes, factors } => packet(
+                Program::NanoSparseSeek,
+                rows,
+                vec![
+                    (0x00, asked),
+                    (0x08, weighed),
+                    (0x10, codes),
+                    (0x18, factors),
+                ],
+            ),
+        }
+    }
+    /// The same from row `row` on.
+    pub(super) const fn behind(self, row: usize) -> Self {
+        let head = row * NANO_INDEX_HEADS;
+        match self {
+            Self::Rows { queries, weights } => Self::Rows {
+                queries: past(queries, row * INDEX_WORDS),
+                weights: past(weights, head),
+            },
+            Self::Codes { codes, factors } => Self::Codes {
+                codes: codes + (row * INDEX_WORDS) as u64,
+                factors: past(factors, head),
+            },
+        }
+    }
+    /// The rows and the positions of a launch of the scores.
+    const fn launch(self) -> [usize; 2] {
+        match self {
+            Self::Rows { .. } => [2, 128],
+            Self::Codes { .. } => [NANO_MATCHED_ROWS, SCORED_POSITIONS],
+        }
+    }
+    /// The workgroups that score `positions` for `rows`.
+    pub(super) const fn groups(self, rows: usize, positions: usize) -> usize {
+        let [abreast, run] = self.launch();
+        rows.div_ceil(abreast) * positions.div_ceil(run)
+    }
+}
+
 /// The lists of rows on one card, and how long each is.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Listed {
@@ -132,10 +202,8 @@ pub(super) struct Choice {
     /// The entries of the seats on this card.
     pub(super) entries: u64,
     pub(super) seen: SeatsSeen,
-    /// Turned queries of the index, and the four weights of each row.
-    pub(super) queries: u64,
-    pub(super) weights: u64,
-    /// The scores, `stride` words a row.
+    pub(super) sought: Sought,
+    /// The scores, [`scored_words`] of the stride a row.
     pub(super) scores: u64,
     pub(super) stride: usize,
     /// How many positions each row sees, over both cards.
@@ -152,25 +220,29 @@ const PARTS: [CacheBlock; PAIR_CARDS] =
     [CacheBlock::of(0, PAIR_CARDS), CacheBlock::of(1, PAIR_CARDS)];
 
 impl Choice {
-    /// The scores of the choice's rows. Those of one seat are one packet, of whose workgroups [`Self::groups`] tells.
+    /// The scores of the choice's rows. Those of one seat are one packet, of whose workgroups [`Sought::groups`] tells.
     /// Rows of several seats have a packet each.
     fn scored(&self, positions: usize) -> io::Result<Vec<Dispatch>> {
         let (packets, rows) = match self.seen {
             SeatsSeen::OneSeat => (1, self.rows),
             SeatsSeen::SeatEach => (self.rows, 1),
         };
-        let pairs = rows.div_ceil(2);
+        let bands = rows.div_ceil(self.sought.launch()[0]);
         let of = |first: usize| {
+            let (program, asked, weights) = match self.sought.behind(first) {
+                Sought::Rows { queries, weights } => (Program::NanoSparseScores, queries, weights),
+                Sought::Codes { codes, factors } => (Program::NanoSparseMatch, codes, factors),
+            };
             packet(
-                Program::NanoSparseScores,
-                Self::groups(rows, positions),
+                program,
+                self.sought.groups(rows, positions),
                 vec![
                     (0x00, self.index),
-                    (0x08, past(self.queries, first * INDEX_WORDS)),
-                    (0x10, past(self.weights, first * NANO_INDEX_HEADS)),
-                    (0x18, past(self.scores, first * self.stride)),
+                    (0x08, asked),
+                    (0x10, weights),
+                    (0x18, past(self.scores, first * scored_words(self.stride))),
                     (0x20, low_high(rows, self.stride)?),
-                    (0x28, pairs as u64 | (tile_magic(pairs) << 32)),
+                    (0x28, bands as u64 | (tile_magic(bands) << 32)),
                     (0x30, self.entries + (first * ENTRY_BYTES) as u64),
                     (0x38, PARTS[1].bytes() as u64),
                 ],
@@ -179,17 +251,17 @@ impl Choice {
         (0..packets).map(of).collect()
     }
     /// The packets of `positions` stored positions: the scores, which may run beside each other, then the choice. Only the
-    /// workgroups of the scores follow the positions, [`Self::groups`].
+    /// workgroups of the scores follow the positions, [`Sought::groups`].
     pub(super) fn packets(&self, positions: usize) -> io::Result<(Vec<Dispatch>, Dispatch)> {
         if self.rows == 0 {
             return Err(refused("a choice for no rows"));
         }
-        let pairs = self.rows.div_ceil(2);
-        let groups = Self::groups(self.rows, positions);
+        let bands = self.rows.div_ceil(self.sought.launch()[0]);
+        let groups = self.sought.groups(self.rows, positions);
         if positions > self.stride
             || !self.stride.is_multiple_of(SCORED_POSITIONS)
-            || groups as u64 * pairs as u64 > u64::from(u32::MAX)
-            || (self.rows * self.stride * 4) as u64 > u64::from(u32::MAX)
+            || groups as u64 * bands as u64 > u64::from(u32::MAX)
+            || (self.rows * scored_words(self.stride) * 4) as u64 > u64::from(u32::MAX)
             || self.lists.iter().any(|listed| listed.stride != LIST_BYTES)
         {
             return Err(refused("a choice among too many positions"));
@@ -217,10 +289,6 @@ impl Choice {
             ],
         )?;
         Ok((self.scored(positions)?, choice))
-    }
-    /// The workgroups that score `positions` for `rows`.
-    pub(super) const fn groups(rows: usize, positions: usize) -> usize {
-        rows.div_ceil(2) * positions.div_ceil(SCORED_POSITIONS)
     }
 }
 
@@ -326,7 +394,10 @@ const SOUGHT: usize = WEIGHTS + BLOCK_ROWS * NANO_INDEX_HEADS;
 const SCORES: usize = SOUGHT + BLOCK_ROWS * INDEX_WORDS;
 /// Room for the scores of the longest seat's row.
 const SCORE_WORDS: usize = HIDDEN_WORDS - SCORES;
-const _: () = assert!(SCORE_WORDS >= WINDOW && attended_words(BLOCK_ROWS) <= RESULT_WORDS);
+const _: () = assert!(
+    SCORE_WORDS >= scored_words(WINDOW.next_multiple_of(SCORED_POSITIONS))
+        && attended_words(BLOCK_ROWS) <= RESULT_WORDS
+);
 
 /// The words an attention of `rows` rows leaves in a card's results: each head's peak and mass, then its sums.
 pub(super) const fn attended_words(rows: usize) -> usize {
@@ -369,7 +440,7 @@ impl LedPlanes {
     }
     /// The rows of one choice among `positions` positions.
     pub(super) const fn chosen_at_once(positions: usize) -> usize {
-        let rows = SCORE_WORDS / positions.next_multiple_of(SCORED_POSITIONS);
+        let rows = SCORE_WORDS / scored_words(positions.next_multiple_of(SCORED_POSITIONS));
         if rows < BLOCK_ROWS { rows } else { BLOCK_ROWS }
     }
     /// The choice of positions for `rows` of the block among the first `positions` of the layer's `index`, on the card that
@@ -396,8 +467,7 @@ impl LedPlanes {
             index,
             entries: self.0.entry(),
             seen: SeatsSeen::OneSeat,
-            queries,
-            weights,
+            sought: Sought::Rows { queries, weights },
             scores: self.word(SCORES),
             stride: positions.next_multiple_of(SCORED_POSITIONS),
             visible,

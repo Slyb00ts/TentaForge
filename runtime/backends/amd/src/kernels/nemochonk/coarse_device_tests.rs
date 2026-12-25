@@ -18,8 +18,8 @@ use crate::memory::MemoryBuffer;
 use tenta_device::plugin::repr::GreedyPickRepr;
 use tenta_quant::coarse_rows;
 
-/// The first rows of the matrix's second and third part, whole pools in front of them.
-const CUTS: [usize; 2] = [64 * 1000, 64 * 3000];
+/// The first rows of the matrix's second and third part.
+const CUTS: [usize; 2] = [128 * 500, 128 * 1500];
 
 fn on_card(runner: &DispatchRunner, bytes: &[u8]) -> MemoryBuffer {
     let size = (bytes.len() + READ_BEHIND) as u64;
@@ -172,7 +172,8 @@ fn a_pick_is_its_definitions() {
     for code in [8, 13, 14] {
         let mut rig = Rig::open(code);
         let mut noise = Noise(0x9e11);
-        let mut readouts = (0..6)
+        // More than one tile of readouts, the second one not full.
+        let mut readouts = (0..21)
             .map(|_| noise.row(STREAM_WORDS, 1.))
             .collect::<Vec<_>>();
         // Four along a row of the matrix, in every part and at both sides of a cut, and one of which most codes are zero.
@@ -190,7 +191,7 @@ fn a_pick_is_its_definitions() {
             let copy = &rig.copy;
             let runs = readouts
                 .iter()
-                .map(|own| scope.spawn(|| coarse_rows::candidates(copy, STREAM_WORDS, own)));
+                .map(|own| scope.spawn(|| coarse_rows::short_list(copy, STREAM_WORDS, own)));
             let runs = runs.collect::<Vec<_>>().into_iter();
             runs.map(|own| own.join().unwrap()).collect::<Vec<_>>()
         });
@@ -226,6 +227,9 @@ fn a_pick_is_its_definitions() {
                 "type {code}, readout {row}: {far:.1e} off, token {} for {}",
                 record.token, best.1
             );
+            if (6..=15).contains(&row) {
+                continue;
+            }
             let alone = rig.picked(&readouts[row..=row]);
             assert_eq!(alone[0].0, *candidates);
             assert!(
@@ -241,6 +245,10 @@ fn a_pick_is_its_definitions() {
         for (own, token) in together.iter().zip(along).filter(|_| code != 13) {
             assert_eq!(own.2.token as usize, token, "type {code}");
         }
+        // Equal readouts name the lower ones of equal rows: of a readout of zeros every row is equal.
+        let zeros = rig.picked(&[vec![0.; STREAM_WORDS]]);
+        let first = (0..CANDIDATES as u32).map(|run| run * coarse_rows::RANKED as u32);
+        assert!(zeros[0].0.iter().copied().eq(first));
         let none = rig.picked(&[vec![f32::NAN; STREAM_WORDS]]);
         assert_eq!(
             (none[0].2.token, none[0].2.candidates),

@@ -21,6 +21,10 @@ mod metadata;
 pub use metadata::*;
 mod transcode;
 pub use transcode::*;
+mod mxfp4_columns;
+pub use mxfp4_columns::{
+    LineOrder, MOST_TURNED_SCALE, TURNED_LINE, TURNED_ROWS, turn_mxfp4_tiles, turned_tile_bytes,
+};
 mod affine;
 pub use affine::*;
 mod dflash;

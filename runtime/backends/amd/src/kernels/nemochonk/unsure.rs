@@ -22,11 +22,10 @@ use crate::kernels::program::{Dispatch, Program};
 use std::io;
 use std::ops::Range;
 
-/// The calls whose rows may wait at once for what stays of them, and the most rows of one.
-pub(super) const CALLS: usize = 2;
-pub(super) const CALL_ROWS: usize = 64;
-/// The rows of a layer that wait at the most.
-pub(crate) const UNSURE_ROWS: usize = CALLS * CALL_ROWS;
+/// The rows of a layer that wait for what stays of them at the most: those of one full pass.
+pub(crate) const UNSURE_ROWS: usize = MOST_STEP_ROWS;
+/// The most rows of one run.
+pub(super) const RUN_ROWS: usize = 32;
 /// The rows that a card has room for whatever its seats hold: a whole draft of one seat, or the three
 /// tokens that each of four seats drafts at the most, as many as gain by them.
 pub(crate) const FEW_ROWS: usize = 16;
@@ -197,15 +196,15 @@ impl UnsurePlanes {
     }
 }
 
-/// Deals runs of so many rows into rounds of up to [`MOST_STEP_ROWS`], as few as the longest ones first need. The answer is
-/// the runs of each round.
-pub(super) fn dealt(rows: &[usize]) -> Vec<Vec<usize>> {
+/// Deals runs of so many rows into rounds of up to `most`, as few as the longest ones first need. The answer is the runs of
+/// each round.
+pub(super) fn dealt(rows: &[usize], most: usize) -> Vec<Vec<usize>> {
     let mut order = (0..rows.len()).collect::<Vec<_>>();
     order.sort_by_key(|&run| std::cmp::Reverse(rows[run]));
     let mut rounds: Vec<(usize, Vec<usize>)> = Vec::new();
     for run in order {
         let mut open = rounds.iter_mut();
-        match open.find(|(held, _)| held + rows[run] <= MOST_STEP_ROWS) {
+        match open.find(|(held, _)| held + rows[run] <= most) {
             Some((held, round)) => {
                 *held += rows[run];
                 round.push(run);
@@ -304,7 +303,7 @@ impl UnsureDelta {
 
 #[test]
 fn a_calls_runs_go_into_as_few_rounds_as_hold_them() {
-    let rounds = dealt(&[3, 1, 4, 4, 2, 4, 4, 4, 4, 4, 2, 4]);
+    let rounds = dealt(&[3, 1, 4, 4, 2, 4, 4, 4, 4, 4, 2, 4], 32);
     let rows = |round: &Vec<usize>| {
         let own = [3, 1, 4, 4, 2, 4, 4, 4, 4, 4, 2, 4];
         round.iter().map(|&run| own[run]).sum::<usize>()
@@ -313,8 +312,8 @@ fn a_calls_runs_go_into_as_few_rounds_as_hold_them() {
     let mut named = rounds.concat();
     named.sort_unstable();
     assert_eq!(named, (0..12).collect::<Vec<_>>());
-    assert_eq!(dealt(&[4; 16]).len(), 2);
-    assert_eq!(dealt(&[1]), [[0]]);
+    assert_eq!(dealt(&[4; 32], MOST_STEP_ROWS).len(), 1);
+    assert_eq!(dealt(&[1], MOST_STEP_ROWS), [[0]]);
 }
 
 /// Every layer has its own inputs, the planes of a pass lie behind all of them, and no two passes share a row.

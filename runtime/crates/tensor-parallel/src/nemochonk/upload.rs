@@ -3,12 +3,12 @@
 // Description: Authenticate Nano component writes before rank-local placement.
 // Example: let (layout, arenas) = upload.finish()?;
 // =============================================================================
-use super::{NanoRankLayout, refuse};
+use super::{NanoRankLayout, refuse, turned::TurnedBanks};
 use crate::TensorParallelResult;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
     COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, ExecutionManifest, LeafLedger,
-    MAX_CHUNK_BYTES, ResidentMetadata, ResidentMetadataContext, chunk_hash,
+    LineOrder, MAX_CHUNK_BYTES, ResidentMetadata, ResidentMetadataContext, chunk_hash,
 };
 
 /// One private set of destinations. The allocating closure must bind its
@@ -18,6 +18,7 @@ pub struct NanoUpload<'a, A, W> {
     arenas: A,
     writer: W,
     pending: [LeafLedger; 2],
+    banks: TurnedBanks,
     metadata: &'a [u8],
     section: (u32, u64),
     cursor: usize,
@@ -66,17 +67,27 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
         let [weights, constants] =
             [0, 1].map(|s| LeafLedger::of_span(manifest, s).map_err(|e| refuse(&e.to_string())));
         let pending = [weights?, constants?];
+        let banks = TurnedBanks::of(manifest, &layout)?;
         let arenas = allocate(&layout).map_err(|e| refuse(&e))?;
         Ok(Self {
             layout,
             arenas,
             writer,
             pending,
+            banks,
             metadata,
             section: (section.span, section.offset),
             cursor: 0,
             poisoned: false,
         })
+    }
+
+    /// Turn the banks of [`super::nano_turns`] by columns on their way to the cards, with the lines in the order that the
+    /// backend's products read. It is chosen before the first chunk of the weights.
+    #[must_use]
+    pub fn turning(mut self, order: LineOrder) -> Self {
+        self.banks.order = Some(order);
+        self
     }
 
     /// End the metadata phase before returning from a plugin write callback.
@@ -91,6 +102,7 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
             arenas: self.arenas,
             writer: self.writer,
             pending: self.pending,
+            banks: self.banks,
             metadata: &[],
             section: self.section,
             cursor: 0,
@@ -153,11 +165,16 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
             }
             _ => return Err(refuse("unknown Nano component")),
         };
-        self.layout
-            .write_verified(span, start, bytes, |rank, at, part| {
-                (self.writer)(&mut self.arenas, rank, at, part)
-            })
-            .map_err(|e| refuse(&e))?;
+        let mut write = |at: u64, bytes: &[u8]| {
+            let put = |rank, at, part: &[u8]| (self.writer)(&mut self.arenas, rank, at, part);
+            self.layout.write_verified(span, at, bytes, put)
+        };
+        if component == COMPONENT_WEIGHTS {
+            self.banks.write(start, bytes, write)
+        } else {
+            write(start, bytes)
+        }
+        .map_err(|e| refuse(&e))?;
         if let Some((ledger, range)) = verified {
             ledger.mark(range);
         }
@@ -170,6 +187,7 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
         if self.poisoned
             || self.cursor != self.metadata.len()
             || !self.pending.iter().all(LeafLedger::is_complete)
+            || !self.banks.is_whole()
         {
             return Err(refuse("incomplete Nano upload"));
         }
@@ -199,6 +217,7 @@ mod tests {
                 LeafLedger::from_tensors(b.len() as u64, &[(0, b.len() as u64, chunk_leaves(b))])
                     .unwrap()
             }),
+            banks: TurnedBanks::default(),
             metadata: HEADER,
             section: (1, 64),
             cursor: 0,

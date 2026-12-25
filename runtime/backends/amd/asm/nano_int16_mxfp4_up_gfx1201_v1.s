@@ -1918,6 +1918,11 @@
         v_lshlrev_b32 v6, 2, v6
         v_lshl_add_u32 v5, v8, 8, v5
         v_add_nc_u32 v5, v5, v9
+        s_mov_b32 s32, s8
+        s_mov_b32 s33, s9
+        s_mov_b32 s42, 0
+        v_mov_b32 v11, 0
+        v_mov_b32 v12, 0
         v_maximum_f32 v16, v16, 0
         v_maximum_f32 v17, v17, 0
         v_maximum_f32 v18, v18, 0
@@ -2241,104 +2246,73 @@
         s_mov_b32 exec_lo, 0x00ff00ff
         global_store_dword v6, v90, s[8:9]
         s_mov_b32 exec_lo, -1
-        v_mul_f32_dpp v16, v91, v16 dpp8:[0,0,0,0,0,0,0,0]
-        v_mul_f32_dpp v48, v91, v48 dpp8:[0,0,0,0,0,0,0,0]
+        s_or_b32 s42, s42, s21
+        v_mul_dx9_zero_f32_dpp v16, v91, v16 dpp8:[0,0,0,0,0,0,0,0]
+        v_mul_dx9_zero_f32_dpp v48, v91, v48 dpp8:[0,0,0,0,0,0,0,0]
         v_add_f32 v16, s59, v16
-        v_lshrrev_b32 v92, 8, v16
-        global_store_byte v5, v92, s[8:9] offset:64
         v_xor_b32 v16, 0x80, v16
-        global_store_byte v5, v16, s[8:9] offset:576
+        v_or_b32 v11, v11, v16
         v_add_f32 v48, s59, v48
-        v_lshrrev_b32 v92, 8, v48
-        global_store_byte v5, v92, s[8:9] offset:72
         v_xor_b32 v48, 0x80, v48
-        global_store_byte v5, v48, s[8:9] offset:584
-        v_mul_f32_dpp v17, v91, v17 dpp8:[1,1,1,1,1,1,1,1]
-        v_mul_f32_dpp v49, v91, v49 dpp8:[1,1,1,1,1,1,1,1]
+        v_or_b32 v12, v12, v48
+        v_mul_dx9_zero_f32_dpp v17, v91, v17 dpp8:[1,1,1,1,1,1,1,1]
+        v_mul_dx9_zero_f32_dpp v49, v91, v49 dpp8:[1,1,1,1,1,1,1,1]
         v_add_f32 v17, s59, v17
-        v_lshrrev_b32 v92, 8, v17
-        global_store_byte v5, v92, s[8:9] offset:80
         v_xor_b32 v17, 0x80, v17
-        global_store_byte v5, v17, s[8:9] offset:592
+        v_or_b32 v11, v11, v17
         v_add_f32 v49, s59, v49
-        v_lshrrev_b32 v92, 8, v49
-        global_store_byte v5, v92, s[8:9] offset:88
         v_xor_b32 v49, 0x80, v49
-        global_store_byte v5, v49, s[8:9] offset:600
-        v_mul_f32_dpp v18, v91, v18 dpp8:[2,2,2,2,2,2,2,2]
-        v_mul_f32_dpp v50, v91, v50 dpp8:[2,2,2,2,2,2,2,2]
+        v_or_b32 v12, v12, v49
+        v_mul_dx9_zero_f32_dpp v18, v91, v18 dpp8:[2,2,2,2,2,2,2,2]
+        v_mul_dx9_zero_f32_dpp v50, v91, v50 dpp8:[2,2,2,2,2,2,2,2]
         v_add_f32 v18, s59, v18
-        v_lshrrev_b32 v92, 8, v18
-        global_store_byte v5, v92, s[8:9] offset:96
         v_xor_b32 v18, 0x80, v18
-        global_store_byte v5, v18, s[8:9] offset:608
+        v_or_b32 v11, v11, v18
         v_add_f32 v50, s59, v50
-        v_lshrrev_b32 v92, 8, v50
-        global_store_byte v5, v92, s[8:9] offset:104
         v_xor_b32 v50, 0x80, v50
-        global_store_byte v5, v50, s[8:9] offset:616
-        v_mul_f32_dpp v19, v91, v19 dpp8:[3,3,3,3,3,3,3,3]
-        v_mul_f32_dpp v51, v91, v51 dpp8:[3,3,3,3,3,3,3,3]
+        v_or_b32 v12, v12, v50
+        v_mul_dx9_zero_f32_dpp v19, v91, v19 dpp8:[3,3,3,3,3,3,3,3]
+        v_mul_dx9_zero_f32_dpp v51, v91, v51 dpp8:[3,3,3,3,3,3,3,3]
         v_add_f32 v19, s59, v19
-        v_lshrrev_b32 v92, 8, v19
-        global_store_byte v5, v92, s[8:9] offset:112
         v_xor_b32 v19, 0x80, v19
-        global_store_byte v5, v19, s[8:9] offset:624
+        v_or_b32 v11, v11, v19
         v_add_f32 v51, s59, v51
-        v_lshrrev_b32 v92, 8, v51
-        global_store_byte v5, v92, s[8:9] offset:120
         v_xor_b32 v51, 0x80, v51
-        global_store_byte v5, v51, s[8:9] offset:632
-        v_mul_f32_dpp v20, v91, v20 dpp8:[4,4,4,4,4,4,4,4]
-        v_mul_f32_dpp v52, v91, v52 dpp8:[4,4,4,4,4,4,4,4]
+        v_or_b32 v12, v12, v51
+        v_mul_dx9_zero_f32_dpp v20, v91, v20 dpp8:[4,4,4,4,4,4,4,4]
+        v_mul_dx9_zero_f32_dpp v52, v91, v52 dpp8:[4,4,4,4,4,4,4,4]
         v_add_f32 v20, s59, v20
-        v_lshrrev_b32 v92, 8, v20
-        global_store_byte v5, v92, s[8:9] offset:128
         v_xor_b32 v20, 0x80, v20
-        global_store_byte v5, v20, s[8:9] offset:640
+        v_or_b32 v11, v11, v20
         v_add_f32 v52, s59, v52
-        v_lshrrev_b32 v92, 8, v52
-        global_store_byte v5, v92, s[8:9] offset:136
         v_xor_b32 v52, 0x80, v52
-        global_store_byte v5, v52, s[8:9] offset:648
-        v_mul_f32_dpp v21, v91, v21 dpp8:[5,5,5,5,5,5,5,5]
-        v_mul_f32_dpp v53, v91, v53 dpp8:[5,5,5,5,5,5,5,5]
+        v_or_b32 v12, v12, v52
+        v_mul_dx9_zero_f32_dpp v21, v91, v21 dpp8:[5,5,5,5,5,5,5,5]
+        v_mul_dx9_zero_f32_dpp v53, v91, v53 dpp8:[5,5,5,5,5,5,5,5]
         v_add_f32 v21, s59, v21
-        v_lshrrev_b32 v92, 8, v21
-        global_store_byte v5, v92, s[8:9] offset:144
         v_xor_b32 v21, 0x80, v21
-        global_store_byte v5, v21, s[8:9] offset:656
+        v_or_b32 v11, v11, v21
         v_add_f32 v53, s59, v53
-        v_lshrrev_b32 v92, 8, v53
-        global_store_byte v5, v92, s[8:9] offset:152
         v_xor_b32 v53, 0x80, v53
-        global_store_byte v5, v53, s[8:9] offset:664
-        v_mul_f32_dpp v22, v91, v22 dpp8:[6,6,6,6,6,6,6,6]
-        v_mul_f32_dpp v54, v91, v54 dpp8:[6,6,6,6,6,6,6,6]
+        v_or_b32 v12, v12, v53
+        v_mul_dx9_zero_f32_dpp v22, v91, v22 dpp8:[6,6,6,6,6,6,6,6]
+        v_mul_dx9_zero_f32_dpp v54, v91, v54 dpp8:[6,6,6,6,6,6,6,6]
         v_add_f32 v22, s59, v22
-        v_lshrrev_b32 v92, 8, v22
-        global_store_byte v5, v92, s[8:9] offset:160
         v_xor_b32 v22, 0x80, v22
-        global_store_byte v5, v22, s[8:9] offset:672
+        v_or_b32 v11, v11, v22
         v_add_f32 v54, s59, v54
-        v_lshrrev_b32 v92, 8, v54
-        global_store_byte v5, v92, s[8:9] offset:168
         v_xor_b32 v54, 0x80, v54
-        global_store_byte v5, v54, s[8:9] offset:680
-        v_mul_f32_dpp v23, v91, v23 dpp8:[7,7,7,7,7,7,7,7]
-        v_mul_f32_dpp v55, v91, v55 dpp8:[7,7,7,7,7,7,7,7]
+        v_or_b32 v12, v12, v54
+        v_mul_dx9_zero_f32_dpp v23, v91, v23 dpp8:[7,7,7,7,7,7,7,7]
+        v_mul_dx9_zero_f32_dpp v55, v91, v55 dpp8:[7,7,7,7,7,7,7,7]
         v_add_f32 v23, s59, v23
-        v_lshrrev_b32 v92, 8, v23
-        global_store_byte v5, v92, s[8:9] offset:176
         v_xor_b32 v23, 0x80, v23
-        global_store_byte v5, v23, s[8:9] offset:688
+        v_or_b32 v11, v11, v23
         v_add_f32 v55, s59, v55
-        v_lshrrev_b32 v92, 8, v55
-        global_store_byte v5, v92, s[8:9] offset:184
         v_xor_b32 v55, 0x80, v55
-        global_store_byte v5, v55, s[8:9] offset:696
+        v_or_b32 v12, v12, v55
         s_cmp_le_u32 s49, 16
-        s_cbranch_scc1 .Ldone
+        s_cbranch_scc1 .Lcoded
         s_add_u32 s8, s8, s17
         s_addc_u32 s9, s9, 0
         v_maximum_f32 v24, v24, 0
@@ -2666,101 +2640,253 @@
         s_mov_b32 exec_lo, 0x00ff00ff
         global_store_dword v6, v90, s[8:9]
         s_mov_b32 exec_lo, -1
-        v_mul_f32_dpp v24, v91, v24 dpp8:[0,0,0,0,0,0,0,0]
-        v_mul_f32_dpp v56, v91, v56 dpp8:[0,0,0,0,0,0,0,0]
+        s_or_b32 s42, s42, s21
+        v_mul_dx9_zero_f32_dpp v24, v91, v24 dpp8:[0,0,0,0,0,0,0,0]
+        v_mul_dx9_zero_f32_dpp v56, v91, v56 dpp8:[0,0,0,0,0,0,0,0]
         v_add_f32 v24, s59, v24
-        v_lshrrev_b32 v92, 8, v24
-        global_store_byte v5, v92, s[8:9] offset:64
         v_xor_b32 v24, 0x80, v24
-        global_store_byte v5, v24, s[8:9] offset:576
+        v_or_b32 v11, v11, v24
         v_add_f32 v56, s59, v56
-        v_lshrrev_b32 v92, 8, v56
-        global_store_byte v5, v92, s[8:9] offset:72
         v_xor_b32 v56, 0x80, v56
-        global_store_byte v5, v56, s[8:9] offset:584
-        v_mul_f32_dpp v25, v91, v25 dpp8:[1,1,1,1,1,1,1,1]
-        v_mul_f32_dpp v57, v91, v57 dpp8:[1,1,1,1,1,1,1,1]
+        v_or_b32 v12, v12, v56
+        v_mul_dx9_zero_f32_dpp v25, v91, v25 dpp8:[1,1,1,1,1,1,1,1]
+        v_mul_dx9_zero_f32_dpp v57, v91, v57 dpp8:[1,1,1,1,1,1,1,1]
         v_add_f32 v25, s59, v25
-        v_lshrrev_b32 v92, 8, v25
-        global_store_byte v5, v92, s[8:9] offset:80
         v_xor_b32 v25, 0x80, v25
-        global_store_byte v5, v25, s[8:9] offset:592
+        v_or_b32 v11, v11, v25
         v_add_f32 v57, s59, v57
-        v_lshrrev_b32 v92, 8, v57
-        global_store_byte v5, v92, s[8:9] offset:88
         v_xor_b32 v57, 0x80, v57
-        global_store_byte v5, v57, s[8:9] offset:600
-        v_mul_f32_dpp v26, v91, v26 dpp8:[2,2,2,2,2,2,2,2]
-        v_mul_f32_dpp v58, v91, v58 dpp8:[2,2,2,2,2,2,2,2]
+        v_or_b32 v12, v12, v57
+        v_mul_dx9_zero_f32_dpp v26, v91, v26 dpp8:[2,2,2,2,2,2,2,2]
+        v_mul_dx9_zero_f32_dpp v58, v91, v58 dpp8:[2,2,2,2,2,2,2,2]
         v_add_f32 v26, s59, v26
-        v_lshrrev_b32 v92, 8, v26
-        global_store_byte v5, v92, s[8:9] offset:96
         v_xor_b32 v26, 0x80, v26
-        global_store_byte v5, v26, s[8:9] offset:608
+        v_or_b32 v11, v11, v26
         v_add_f32 v58, s59, v58
-        v_lshrrev_b32 v92, 8, v58
-        global_store_byte v5, v92, s[8:9] offset:104
         v_xor_b32 v58, 0x80, v58
-        global_store_byte v5, v58, s[8:9] offset:616
-        v_mul_f32_dpp v27, v91, v27 dpp8:[3,3,3,3,3,3,3,3]
-        v_mul_f32_dpp v59, v91, v59 dpp8:[3,3,3,3,3,3,3,3]
+        v_or_b32 v12, v12, v58
+        v_mul_dx9_zero_f32_dpp v27, v91, v27 dpp8:[3,3,3,3,3,3,3,3]
+        v_mul_dx9_zero_f32_dpp v59, v91, v59 dpp8:[3,3,3,3,3,3,3,3]
         v_add_f32 v27, s59, v27
-        v_lshrrev_b32 v92, 8, v27
-        global_store_byte v5, v92, s[8:9] offset:112
         v_xor_b32 v27, 0x80, v27
-        global_store_byte v5, v27, s[8:9] offset:624
+        v_or_b32 v11, v11, v27
         v_add_f32 v59, s59, v59
-        v_lshrrev_b32 v92, 8, v59
-        global_store_byte v5, v92, s[8:9] offset:120
         v_xor_b32 v59, 0x80, v59
-        global_store_byte v5, v59, s[8:9] offset:632
-        v_mul_f32_dpp v28, v91, v28 dpp8:[4,4,4,4,4,4,4,4]
-        v_mul_f32_dpp v60, v91, v60 dpp8:[4,4,4,4,4,4,4,4]
+        v_or_b32 v12, v12, v59
+        v_mul_dx9_zero_f32_dpp v28, v91, v28 dpp8:[4,4,4,4,4,4,4,4]
+        v_mul_dx9_zero_f32_dpp v60, v91, v60 dpp8:[4,4,4,4,4,4,4,4]
         v_add_f32 v28, s59, v28
-        v_lshrrev_b32 v92, 8, v28
-        global_store_byte v5, v92, s[8:9] offset:128
         v_xor_b32 v28, 0x80, v28
-        global_store_byte v5, v28, s[8:9] offset:640
+        v_or_b32 v11, v11, v28
         v_add_f32 v60, s59, v60
-        v_lshrrev_b32 v92, 8, v60
-        global_store_byte v5, v92, s[8:9] offset:136
         v_xor_b32 v60, 0x80, v60
-        global_store_byte v5, v60, s[8:9] offset:648
-        v_mul_f32_dpp v29, v91, v29 dpp8:[5,5,5,5,5,5,5,5]
-        v_mul_f32_dpp v61, v91, v61 dpp8:[5,5,5,5,5,5,5,5]
+        v_or_b32 v12, v12, v60
+        v_mul_dx9_zero_f32_dpp v29, v91, v29 dpp8:[5,5,5,5,5,5,5,5]
+        v_mul_dx9_zero_f32_dpp v61, v91, v61 dpp8:[5,5,5,5,5,5,5,5]
         v_add_f32 v29, s59, v29
-        v_lshrrev_b32 v92, 8, v29
-        global_store_byte v5, v92, s[8:9] offset:144
         v_xor_b32 v29, 0x80, v29
-        global_store_byte v5, v29, s[8:9] offset:656
+        v_or_b32 v11, v11, v29
         v_add_f32 v61, s59, v61
-        v_lshrrev_b32 v92, 8, v61
-        global_store_byte v5, v92, s[8:9] offset:152
         v_xor_b32 v61, 0x80, v61
-        global_store_byte v5, v61, s[8:9] offset:664
-        v_mul_f32_dpp v30, v91, v30 dpp8:[6,6,6,6,6,6,6,6]
-        v_mul_f32_dpp v62, v91, v62 dpp8:[6,6,6,6,6,6,6,6]
+        v_or_b32 v12, v12, v61
+        v_mul_dx9_zero_f32_dpp v30, v91, v30 dpp8:[6,6,6,6,6,6,6,6]
+        v_mul_dx9_zero_f32_dpp v62, v91, v62 dpp8:[6,6,6,6,6,6,6,6]
         v_add_f32 v30, s59, v30
-        v_lshrrev_b32 v92, 8, v30
-        global_store_byte v5, v92, s[8:9] offset:160
         v_xor_b32 v30, 0x80, v30
-        global_store_byte v5, v30, s[8:9] offset:672
+        v_or_b32 v11, v11, v30
         v_add_f32 v62, s59, v62
-        v_lshrrev_b32 v92, 8, v62
-        global_store_byte v5, v92, s[8:9] offset:168
         v_xor_b32 v62, 0x80, v62
-        global_store_byte v5, v62, s[8:9] offset:680
-        v_mul_f32_dpp v31, v91, v31 dpp8:[7,7,7,7,7,7,7,7]
-        v_mul_f32_dpp v63, v91, v63 dpp8:[7,7,7,7,7,7,7,7]
+        v_or_b32 v12, v12, v62
+        v_mul_dx9_zero_f32_dpp v31, v91, v31 dpp8:[7,7,7,7,7,7,7,7]
+        v_mul_dx9_zero_f32_dpp v63, v91, v63 dpp8:[7,7,7,7,7,7,7,7]
         v_add_f32 v31, s59, v31
-        v_lshrrev_b32 v92, 8, v31
-        global_store_byte v5, v92, s[8:9] offset:176
         v_xor_b32 v31, 0x80, v31
-        global_store_byte v5, v31, s[8:9] offset:688
+        v_or_b32 v11, v11, v31
         v_add_f32 v63, s59, v63
-        v_lshrrev_b32 v92, 8, v63
-        global_store_byte v5, v92, s[8:9] offset:184
         v_xor_b32 v63, 0x80, v63
-        global_store_byte v5, v63, s[8:9] offset:696
+        v_or_b32 v12, v12, v63
+.Lcoded:
+        v_and_b32 v11, 0xffff, v11
+        v_and_b32 v12, 0xffff, v12
+        v_cmp_ne_u32 s36, 0, v11
+        v_cmp_ne_u32 s37, 0, v12
+        s_lshr_b32 s38, s36, 16
+        s_or_b32 s36, s36, s38
+        s_lshr_b32 s38, s37, 16
+        s_or_b32 s37, s37, s38
+        s_pack_ll_b32_b16 s38, s36, s37
+        s_cmp_eq_u64 s[18:19], 0
+        s_cselect_b32 s38, -1, s38
+        s_cselect_b32 s41, 0, -1
+        s_pack_ll_b32_b16 s36, s38, s38
+        s_pack_hh_b32_b16 s37, s38, s38
+        s_bcnt1_i32_b32 s39, s38
+        s_ctz_i32_b32 s40, s38
+        s_max_i32 s40, s40, 0
+        s_lshl_b32 s40, s40, 3
+        s_mul_i32 s28, s48, 4224
+        s_add_u32 s34, s18, s28
+        s_addc_u32 s35, s19, 0
+        s_lshl_b32 s28, s27, 3
+        s_add_u32 s34, s34, s28
+        s_addc_u32 s35, s35, 0
+        // v15 the neuron's place, v14 what the list says of it
+        v_add_nc_u32 v14, 0, v7
+        v_bfm_b32 v15, v14, 0
+        v_and_b32 v15, s38, v15
+        v_bcnt_u32_b32 v15, v15, 0
+        v_sub_nc_u32 v8, v14, v15
+        v_add_nc_u32 v8, s39, v8
+        v_cndmask_b32_e64 v15, v8, v15, s36
+        v_lshlrev_b32 v14, 3, v14
+        v_cndmask_b32_e64 v14, s40, v14, s36
+        v_lshrrev_b32 v8, 3, v15
+        v_and_b32 v9, 7, v15
+        v_lshl_add_u32 v8, v8, 10, v9
+        s_and_b32 exec_lo, s41, 0xffff
+        global_store_byte v8, v14, s[34:35]
+        s_mov_b32 exec_lo, -1
+        v_bfe_u32 v8, v15, 3, 1
+        v_lshl_add_u32 v9, v8, 8, v9
+        v_lshrrev_b32 v8, 4, v15
+        v_lshl_add_u32 v9, v8, 3, v9
+        v_lshl_add_u32 v5, v10, 7, v9
+        // v15 the neuron's place, v14 what the list says of it
+        v_add_nc_u32 v14, 16, v7
+        v_bfm_b32 v15, v14, 0
+        v_and_b32 v15, s38, v15
+        v_bcnt_u32_b32 v15, v15, 0
+        v_sub_nc_u32 v8, v14, v15
+        v_add_nc_u32 v8, s39, v8
+        v_cndmask_b32_e64 v15, v8, v15, s37
+        v_lshlrev_b32 v14, 3, v14
+        v_cndmask_b32_e64 v14, s40, v14, s37
+        v_lshrrev_b32 v8, 3, v15
+        v_and_b32 v9, 7, v15
+        v_lshl_add_u32 v8, v8, 10, v9
+        s_and_b32 exec_lo, s41, 0xffff
+        global_store_byte v8, v14, s[34:35]
+        s_mov_b32 exec_lo, -1
+        v_bfe_u32 v8, v15, 3, 1
+        v_lshl_add_u32 v9, v8, 8, v9
+        v_lshrrev_b32 v8, 4, v15
+        v_lshl_add_u32 v9, v8, 3, v9
+        v_lshl_add_u32 v13, v10, 7, v9
+        // the eights of places the block has
+        s_add_u32 s39, s39, 7
+        s_wait_alu 0xfffe
+        s_lshr_b32 s39, s39, 3
+        s_cmp_lg_u32 s42, 0
+        s_cselect_b32 s28, 1, 0
+        s_wait_alu 0xfffe
+        s_max_u32 s39, s39, s28
+        s_mul_i32 s28, s27, 7
+        s_sub_u32 s28, 4096, s28
+        v_mov_b32 v8, s28
+        s_wait_alu 0xfffe
+        v_mov_b32 v9, s39
+        s_and_b32 exec_lo, s41, 1
+        global_store_byte v8, v9, s[34:35]
+        s_mov_b32 exec_lo, -1
+        v_lshrrev_b32 v92, 8, v16
+        global_store_byte v5, v92, s[32:33] offset:64
+        global_store_byte v5, v16, s[32:33] offset:576
+        v_lshrrev_b32 v92, 8, v48
+        global_store_byte v13, v92, s[32:33] offset:64
+        global_store_byte v13, v48, s[32:33] offset:576
+        v_lshrrev_b32 v92, 8, v17
+        global_store_byte v5, v92, s[32:33] offset:80
+        global_store_byte v5, v17, s[32:33] offset:592
+        v_lshrrev_b32 v92, 8, v49
+        global_store_byte v13, v92, s[32:33] offset:80
+        global_store_byte v13, v49, s[32:33] offset:592
+        v_lshrrev_b32 v92, 8, v18
+        global_store_byte v5, v92, s[32:33] offset:96
+        global_store_byte v5, v18, s[32:33] offset:608
+        v_lshrrev_b32 v92, 8, v50
+        global_store_byte v13, v92, s[32:33] offset:96
+        global_store_byte v13, v50, s[32:33] offset:608
+        v_lshrrev_b32 v92, 8, v19
+        global_store_byte v5, v92, s[32:33] offset:112
+        global_store_byte v5, v19, s[32:33] offset:624
+        v_lshrrev_b32 v92, 8, v51
+        global_store_byte v13, v92, s[32:33] offset:112
+        global_store_byte v13, v51, s[32:33] offset:624
+        v_lshrrev_b32 v92, 8, v20
+        global_store_byte v5, v92, s[32:33] offset:128
+        global_store_byte v5, v20, s[32:33] offset:640
+        v_lshrrev_b32 v92, 8, v52
+        global_store_byte v13, v92, s[32:33] offset:128
+        global_store_byte v13, v52, s[32:33] offset:640
+        v_lshrrev_b32 v92, 8, v21
+        global_store_byte v5, v92, s[32:33] offset:144
+        global_store_byte v5, v21, s[32:33] offset:656
+        v_lshrrev_b32 v92, 8, v53
+        global_store_byte v13, v92, s[32:33] offset:144
+        global_store_byte v13, v53, s[32:33] offset:656
+        v_lshrrev_b32 v92, 8, v22
+        global_store_byte v5, v92, s[32:33] offset:160
+        global_store_byte v5, v22, s[32:33] offset:672
+        v_lshrrev_b32 v92, 8, v54
+        global_store_byte v13, v92, s[32:33] offset:160
+        global_store_byte v13, v54, s[32:33] offset:672
+        v_lshrrev_b32 v92, 8, v23
+        global_store_byte v5, v92, s[32:33] offset:176
+        global_store_byte v5, v23, s[32:33] offset:688
+        v_lshrrev_b32 v92, 8, v55
+        global_store_byte v13, v92, s[32:33] offset:176
+        global_store_byte v13, v55, s[32:33] offset:688
+        s_cmp_le_u32 s49, 16
+        s_cbranch_scc1 .Ldone
+        s_add_u32 s32, s32, s17
+        s_addc_u32 s33, s33, 0
+        v_lshrrev_b32 v92, 8, v24
+        global_store_byte v5, v92, s[32:33] offset:64
+        global_store_byte v5, v24, s[32:33] offset:576
+        v_lshrrev_b32 v92, 8, v56
+        global_store_byte v13, v92, s[32:33] offset:64
+        global_store_byte v13, v56, s[32:33] offset:576
+        v_lshrrev_b32 v92, 8, v25
+        global_store_byte v5, v92, s[32:33] offset:80
+        global_store_byte v5, v25, s[32:33] offset:592
+        v_lshrrev_b32 v92, 8, v57
+        global_store_byte v13, v92, s[32:33] offset:80
+        global_store_byte v13, v57, s[32:33] offset:592
+        v_lshrrev_b32 v92, 8, v26
+        global_store_byte v5, v92, s[32:33] offset:96
+        global_store_byte v5, v26, s[32:33] offset:608
+        v_lshrrev_b32 v92, 8, v58
+        global_store_byte v13, v92, s[32:33] offset:96
+        global_store_byte v13, v58, s[32:33] offset:608
+        v_lshrrev_b32 v92, 8, v27
+        global_store_byte v5, v92, s[32:33] offset:112
+        global_store_byte v5, v27, s[32:33] offset:624
+        v_lshrrev_b32 v92, 8, v59
+        global_store_byte v13, v92, s[32:33] offset:112
+        global_store_byte v13, v59, s[32:33] offset:624
+        v_lshrrev_b32 v92, 8, v28
+        global_store_byte v5, v92, s[32:33] offset:128
+        global_store_byte v5, v28, s[32:33] offset:640
+        v_lshrrev_b32 v92, 8, v60
+        global_store_byte v13, v92, s[32:33] offset:128
+        global_store_byte v13, v60, s[32:33] offset:640
+        v_lshrrev_b32 v92, 8, v29
+        global_store_byte v5, v92, s[32:33] offset:144
+        global_store_byte v5, v29, s[32:33] offset:656
+        v_lshrrev_b32 v92, 8, v61
+        global_store_byte v13, v92, s[32:33] offset:144
+        global_store_byte v13, v61, s[32:33] offset:656
+        v_lshrrev_b32 v92, 8, v30
+        global_store_byte v5, v92, s[32:33] offset:160
+        global_store_byte v5, v30, s[32:33] offset:672
+        v_lshrrev_b32 v92, 8, v62
+        global_store_byte v13, v92, s[32:33] offset:160
+        global_store_byte v13, v62, s[32:33] offset:672
+        v_lshrrev_b32 v92, 8, v31
+        global_store_byte v5, v92, s[32:33] offset:176
+        global_store_byte v5, v31, s[32:33] offset:688
+        v_lshrrev_b32 v92, 8, v63
+        global_store_byte v13, v92, s[32:33] offset:176
+        global_store_byte v13, v63, s[32:33] offset:688
 .Ldone:
         s_endpgm

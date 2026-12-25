@@ -9,7 +9,7 @@ use super::decode_device_tests::{coded, own};
 use super::device_tests::digest;
 use super::prompt::SeatPrompt;
 use super::seats::SHADOWS;
-use super::step::MOST_STEP_ROWS;
+use super::step::MOST_STEP_SEATS;
 use super::target::NemochonkTarget;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ type Left = (Option<String>, Vec<[u8; 32]>, String);
 type Part = (usize, usize);
 
 /// Runs one call of `parts`, a seat each from the first on, and answers what it leaves of each. `left` is the time of each
-/// part of the call; between two of them the last [`MOST_STEP_ROWS`] seats take a step, which leaves nothing of the scratch.
+/// part of the call; between two of them the last [`MOST_STEP_SEATS`] seats take a step, which leaves nothing of the scratch.
 fn called(
     target: &mut NemochonkTarget,
     parts: &[(usize, Part)],
@@ -46,7 +46,7 @@ fn called(
             left: None,
         });
     let runs = runs.collect::<Vec<_>>();
-    let beside = target.shape().0 - MOST_STEP_ROWS..target.shape().0;
+    let beside = target.shape().0 - MOST_STEP_SEATS..target.shape().0;
     for seat in beside.clone() {
         target.reset(seat).unwrap();
     }
@@ -81,7 +81,7 @@ fn called(
 /// A seat's answer, state and next step are what it gets alone and in one go: beside others in a block, over several blocks,
 /// behind a stop at any layer, and with steps of another seat in between.
 fn prompts_do_not_see_each_other(file: &str) {
-    let mut target = coded(file, 9 + MOST_STEP_ROWS, 6000);
+    let mut target = coded(file, 9 + MOST_STEP_SEATS, 6000);
     let packs: [&[Part]; 5] = [
         &[(0, 39), (0, 1), (5, 300)],
         &[(0, 1000), (17, 900), (0, 200), (31, 40)],

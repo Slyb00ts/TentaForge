@@ -15,6 +15,11 @@ use super::{LATENT_WORDS, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, Program};
 use std::io;
 
+/// The rows up to which the visits and the reductions of a step have many waves a row. The programs for more rows have one
+/// wave a row, and a row has the same bits under both. A workgroup of many waves starts only once a unit has room for all of
+/// them together. On two R9700 a step or a verify of up to 32 rows is 1 to 6 % faster with them, and one of 64 rows or more 1
+/// to 1.5 % slower (`evidence/TF-P02-142/amd-nano-prompt-over-spans-20261225.md`).
+pub(super) const LONE_ROWS: usize = 32;
 /// Rows of one wave of the streams and of the reduction.
 const WAVE_ROWS: usize = 8;
 /// Bytes a walk may read behind the last row of a plane.
@@ -128,8 +133,8 @@ impl Visit {
         packet(Program::NanoRowsVisit, groups, self.arguments()?)
     }
 
-    /// The visit with many waves a row. It has the bits of [`Self::packet`]. `third` is one more row to add to the update
-    /// and its second one, or zero.
+    /// The visit of a step, a workgroup a row. It has the bits of [`Self::packet`]. `third` is one more row to add to the
+    /// update and its second one, or zero.
     pub(super) fn stepped(&self, copies: ReadCopies, third: u64) -> io::Result<Dispatch> {
         let mut arguments = self.arguments()?;
         arguments.extend([
@@ -139,7 +144,11 @@ impl Visit {
             (0x68, third),
             (0x70, copies.row),
         ]);
-        packet(Program::NanoStepVisit, self.rows, arguments)
+        let program = match self.rows {
+            ..=LONE_ROWS => Program::NanoLoneVisit,
+            _ => Program::NanoStepVisit,
+        };
+        packet(program, self.rows, arguments)
     }
 
     fn arguments(&self) -> io::Result<Vec<(usize, u64)>> {
@@ -219,7 +228,7 @@ impl ExpertJoin {
     }
 }
 
-/// The reduction of a step's rows to one normalized latent row each, with many waves a row.
+/// The reduction of a step's rows to one normalized latent row each, a workgroup a row.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StepReduction {
     /// Expert rows of 768 words.
@@ -247,7 +256,11 @@ impl StepReduction {
             (0x30, self.rows as u64),
             (0x38, tiles),
         ];
-        packet(Program::NanoStepCombine, self.rows, arguments)
+        let program = match self.rows {
+            ..=LONE_ROWS => Program::NanoLoneCombine,
+            _ => Program::NanoStepCombine,
+        };
+        packet(program, self.rows, arguments)
     }
 }
 

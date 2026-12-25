@@ -89,32 +89,80 @@ fn chain(query: &[f32], codes: &[u8]) -> f32 {
     values.fold(0., |sum, (q, &code)| q.mul_add(e4m3_value(code), sum))
 }
 
-/// The definition of `NanoSparseScores`: a word that orders as the score does.
-pub(super) fn score(query: &[f32], weights: &[f32], key: &[u8]) -> u32 {
+/// One over the root of 512, by which a dot of the index is scaled.
+const INDEX_SCALE: f32 = f32::from_bits(0x3d35_04f3);
+/// The score of a position no number came out for.
+pub(super) const NO_SCORE: f32 = f32::from_bits(0x7fc0_0000);
+
+/// The definition of `NanoSparseScores`.
+pub(super) fn score(query: &[f32], weights: &[f32], key: &[u8]) -> f32 {
     let mut score = 0f32;
     for (query, weight) in query.chunks(NANO_INDEX_COLUMNS).zip(weights) {
         let dot = chain(query, key);
         if !dot.is_finite() {
-            return u32::MAX;
+            return NO_SCORE;
         }
-        score = dot
-            .max(0.)
-            .mul_add(f32::from_bits(0x3d35_04f3) * weight, score);
+        score = dot.max(0.).mul_add(INDEX_SCALE * weight, score);
     }
-    score += 0.;
-    if !score.is_finite() {
-        u32::MAX
-    } else if score.is_sign_negative() {
-        !score.to_bits()
+    if score.is_finite() {
+        score + 0.
     } else {
-        score.to_bits() | 1 << 31
+        NO_SCORE
     }
 }
 
+/// The definition of `NanoSparseSeek`: the codes of a row's query, and the factors of its heads' dots.
+pub(super) fn sought(query: &[f32], weights: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let heads = query.chunks(NANO_INDEX_COLUMNS).zip(weights);
+    let heads = heads.map(|(head, weight)| {
+        if !weight.is_finite() || head.iter().any(|q| !q.is_finite()) {
+            return (vec![0; NANO_INDEX_COLUMNS], NO_SCORE);
+        }
+        let peak = head.iter().fold(0f32, |a, q| a.max(q.abs()));
+        // the power of two that brings the peak into [128, 256)
+        let power = if peak == 0. {
+            0
+        } else {
+            let (mut peak, mut power) = (f64::from(peak), 0);
+            while peak < 128. {
+                (peak, power) = (peak * 2., power + 1);
+            }
+            while peak >= 256. {
+                (peak, power) = (peak / 2., power - 1);
+            }
+            power
+        };
+        let mut row = [0f32; 640];
+        for (to, &q) in row.iter_mut().zip(head) {
+            *to = (f64::from(q) * 2f64.powi(power)) as f32;
+        }
+        let codes = tenta_numerics::nano_cache::target_row(&row).unwrap();
+        let factor =
+            f64::from(INDEX_SCALE * weight) * 2f64.powi(if peak == 0. { -8 } else { -power });
+        (codes[..NANO_INDEX_COLUMNS].to_vec(), factor as f32)
+    });
+    let (codes, factors) = heads.unzip::<_, _, Vec<_>, Vec<_>>();
+    (codes.concat(), factors)
+}
+
+/// The score of `NanoSparseMatch` over exact dots, and how far the one of a card may lie from it: the rounding of the matrix
+/// unit's sums is the card's own, at most two of them for each product, and that of the chain over the heads.
+pub(super) fn matched(codes: &[u8], factors: &[f32], key: &[u8]) -> (f64, f64) {
+    let (mut score, mut size) = (0f64, 0f64);
+    for (codes, &factor) in codes.chunks(NANO_INDEX_COLUMNS).zip(factors) {
+        let products = codes.iter().zip(key);
+        let products = products.map(|(&q, &k)| f64::from(e4m3_value(q)) * f64::from(e4m3_value(k)));
+        let (dot, all) = products.fold((0., 0.), |(dot, all), p| (dot + p, all + p.abs()));
+        score += dot.max(0.) * f64::from(factor);
+        size += all * f64::from(factor.abs());
+    }
+    (score, size * 16. * f64::from(f32::EPSILON))
+}
+
 /// The definition of `NanoSparseSelect`: each card's list.
-pub(super) fn choice(words: &[u32]) -> [Vec<u32>; 2] {
-    let mut order = (0..words.len()).collect::<Vec<_>>();
-    order.sort_by(|&a, &b| words[b].cmp(&words[a]).then(a.cmp(&b)));
+pub(super) fn choice(scores: &[f32]) -> [Vec<u32>; 2] {
+    let mut order = (0..scores.len()).collect::<Vec<_>>();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order.truncate(NANO_CHOSEN_POSITIONS);
     order.sort_unstable();
     let on = |card: usize| {
@@ -220,7 +268,7 @@ pub(super) fn folded(cards: &[(Vec<f32>, Vec<f32>)]) -> Vec<f32> {
     out
 }
 
-/// The words of the scores order as the numbers do, and the choice is the shared one, a tie to the earlier position.
+/// The choice is the shared one, a tie to the earlier position.
 #[test]
 fn a_choice_is_the_shared_selection() {
     let mut noise = Noise(0x5e1ec7);
@@ -229,33 +277,57 @@ fn a_choice_is_the_shared_selection() {
         let query = wide(&mut noise, INDEX_WORDS);
         let weights = wide(&mut noise, NANO_INDEX_HEADS);
         let key = |at: usize| &keys[at * 7919 % kinds * NANO_INDEX_COLUMNS..][..NANO_INDEX_COLUMNS];
-        let words = (0..visible)
+        let scores = (0..visible)
             .map(|at| score(&query, &weights, key(at)))
             .collect::<Vec<_>>();
-        let number = |word: u32| {
-            f32::from_bits(if word >> 31 == 1 {
-                word & !(1 << 31)
-            } else {
-                !word
-            })
-        };
         let mut cards = [Vec::new(), Vec::new()];
-        for (at, &word) in words.iter().enumerate() {
-            cards[at / 16 % 2].push(number(word));
+        for (at, &score) in scores.iter().enumerate() {
+            cards[at / 16 % 2].push(score);
         }
         let shared = selected_positions(&cards.each_ref().map(Vec::as_slice), visible).unwrap();
         let lists = selected_rows(&shared, visible, 2).unwrap();
         assert_eq!(
-            choice(&words)[..],
+            choice(&scores)[..],
             lists[..],
             "{visible} positions of {kinds} keys"
         );
     }
-    assert_eq!(
-        score(&[f32::NAN; INDEX_WORDS], &[1.; 4], &[8; 128]),
-        u32::MAX
-    );
-    assert!(score(&[1.; INDEX_WORDS], &[-1.; 4], &[8; 128]) < 1 << 31);
+    assert!(score(&[f32::NAN; INDEX_WORDS], &[1.; 4], &[8; 128]).is_nan());
+    assert!(score(&[1.; INDEX_WORDS], &[-1.; 4], &[8; 128]) < 0.);
+}
+
+/// A query in E4M3 at its own power of two scores as the FP32 one within the rounding of its codes, whatever its size.
+#[test]
+fn a_coded_query_scores_as_its_numbers() {
+    let mut noise = Noise(0xe4a3);
+    let key = codes(&mut noise, NANO_INDEX_COLUMNS);
+    for size in [1e-30, 1e-6, 1., 3e4] {
+        let query = noise.row(INDEX_WORDS, size);
+        let weights = noise.row(NANO_INDEX_HEADS, 1.);
+        let (codes, factors) = sought(&query, &weights);
+        let (coded, bound) = matched(&codes, &factors, &key);
+        let exact = f64::from(score(&query, &weights, &key));
+        // a code is at most a sixteenth off, or half its smallest step
+        let far = query
+            .chunks(NANO_INDEX_COLUMNS)
+            .zip(&weights)
+            .map(|(head, weight)| {
+                let peak = head.iter().fold(0f32, |a, q| a.max(q.abs()));
+                let of = |(&q, &k): (&f32, &u8)| {
+                    f64::from((q.abs() / 16.).max(peak * 2f32.powi(-17)) * e4m3_value(k).abs())
+                };
+                head.iter().zip(&key).map(of).sum::<f64>() * f64::from(INDEX_SCALE * weight.abs())
+            });
+        let far = far.sum::<f64>() + bound;
+        assert!((coded - exact).abs() <= far, "{size}: {coded} for {exact}");
+        assert!(far < 1e30 * f64::from(size));
+    }
+    let (codes, factors) = sought(&[0.; INDEX_WORDS], &[1.; 4]);
+    assert!(codes.iter().all(|&code| code == 0) && factors.iter().all(|f| f.is_finite()));
+    let mut ill = vec![1.; INDEX_WORDS];
+    ill[NANO_INDEX_COLUMNS] = f32::INFINITY;
+    let factors = sought(&ill, &[1.; 4]).1;
+    assert!(factors[0].is_finite() && factors[1].is_nan() && factors[2].is_finite());
 }
 
 /// The rows the host norms, turns and folds for a step have the bits of the programs that do it for a block.

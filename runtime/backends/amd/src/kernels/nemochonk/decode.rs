@@ -1,6 +1,6 @@
 // =============================================================================
 // File: decode.rs
-// Description: The next token of up to 32 NemoChonk seats as one submission a card: where its planes lie, and the packets of each card.
+// Description: The next tokens of up to 32 NemoChonk seats, up to 128 in all, as one submission a card: where its planes lie, and the packets of each card.
 // Example: let scripts = StepBench { layers: &layers, kind, .. }.scripts()?;
 // =============================================================================
 
@@ -35,8 +35,8 @@
 
 use super::block::POSITION_WORDS;
 use super::matrix::{
-    CodeWidth, Leaves, PART_WORDS, ProductParts, Records, SourceRows, TILE_ROWS, quantized,
-    recorded_products,
+    CodeWidth, Leaves, PART_WORDS, ProductParts, Records, SourceRows, TILE_ROWS, list_bytes,
+    listing, quantized, recorded_products, turned_products,
 };
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, ProductMatrix, ProductPair,
@@ -51,11 +51,12 @@ use super::script::{Room, Script, Shelf, signal_at};
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
-    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SeatsSeen, normed, turned,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, SeatsSeen, Sought, normed, scored_words, turned,
 };
 use super::step::{
     GatheredRecords, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES, StepDelta,
-    StepGather, StepMix, StepNorm, StepRates, StepRoute, StepStore, embedded, gathered, ordered,
+    StepGather, StepMix, StepNorm, StepRates, StepRoute, StepStore, embedded, gathered,
+    gathered_downs, ordered,
 };
 use super::tables::{CardTables, VisitPlace, table_bytes};
 use super::target::{
@@ -93,8 +94,9 @@ const _: () = assert!(NANO.feed_forward <= HIDDEN);
 const LISTED: usize = 2 * GATES;
 /// Which of a recurrent layer's projections has the strengths.
 const STRENGTHS: usize = 3;
-/// The products of one script, and the bytes of its records: those, and the FP32 tiles behind them.
-const PARTS: usize = 1024;
+/// The products of one script, each as often as it takes to hold its rows, and the bytes of its records: those, and the
+/// FP32 tiles behind them.
+const PARTS: usize = 1024 * MOST_STEP_ROWS.div_ceil(WIDTH.record_rows());
 const PART_BYTES: usize = PARTS * PART_WORDS * 4;
 const SCRIPT_BYTES: usize = PART_BYTES + TILE_LIMIT * TILE_RECORD * 4;
 /// The scripts whose records a card keeps.
@@ -170,6 +172,8 @@ pub(super) struct OwnRows {
     /// The token tiles of the experts' rows, and their records.
     gathered: u64,
     records: GatheredRecords,
+    /// Which neurons of the experts are live.
+    neurons: u64,
     /// The activations of the experts, and those of the shared or of a dense pair.
     hidden: u64,
     pair: u64,
@@ -248,12 +252,34 @@ pub(super) struct NearRows {
 /// What the second card holds beside them for the choice of positions, where the seat's window asks for one.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChoiceRows {
-    /// The turned queries of the index, and the weights of its heads.
+    /// The queries of the index, turned or as codes, and the weights of its heads.
     queries: u64,
     weights: u64,
+    /// The factors of a coded step's dots.
+    factors: u64,
     scores: u64,
-    /// The words of a row's scores.
+    /// The room of a row's scores in positions, and the rows of one choice.
     stride: usize,
+    at_once: usize,
+}
+
+/// Rows whose scores of the longest window the second card has room for. More rows of so long seats are chosen for in turn.
+const CHOSEN_ROWS: usize = 32;
+
+impl ChoiceRows {
+    const fn sought(&self, coded: bool) -> Sought {
+        if coded {
+            Sought::Codes {
+                codes: self.queries,
+                factors: self.factors,
+            }
+        } else {
+            Sought::Rows {
+                queries: self.queries,
+                weights: self.weights,
+            }
+        }
+    }
 }
 
 /// The planes of one card over its buffer.
@@ -305,7 +331,7 @@ impl StepPlanes {
             }
         };
         let near = |bytes: usize| if rank == 0 { bytes } else { 0 };
-        let (records, each) = gathered(MOST_STEP_ROWS, NEMOCHONK_EXPERTS / PAIR_CARDS);
+        let (_, expert_tiles) = gathered(MOST_STEP_ROWS, NEMOCHONK_EXPERTS / PAIR_CARDS);
         let only = |bytes: usize| if coded { bytes } else { 0 };
         let own = OwnRows {
             // In front, where every user of the scratch has them.
@@ -314,13 +340,14 @@ impl StepPlanes {
             row: bytes(rows(STREAM_WORDS)),
             tiles: bytes(tiles(STREAM_WORDS, TILES)),
             latent: bytes(rows(LATENT_WORDS)),
-            gathered: bytes(tiles(LATENT_WORDS, records * each)),
+            gathered: bytes(tiles(LATENT_WORDS, expert_tiles)),
             records: GatheredRecords {
                 ups: bytes(only(RECORDS_BYTES)),
                 downs: bytes(only(RECORDS_BYTES)),
                 slots: bytes(only(SLOTS_BYTES)),
             },
-            hidden: bytes(tiles(PAIR_WORDS, records * each).max(HIDDEN * 4)),
+            neurons: bytes(only(list_bytes(expert_tiles))),
+            hidden: bytes(tiles(PAIR_WORDS, expert_tiles).max(HIDDEN * 4)),
             // The larger part of a pair's units, the widest of a dense one.
             pair: bytes(tiles(first_units(NANO.feed_forward), TILES)),
             listed: keep(LISTED * LISTED_BYTES),
@@ -374,12 +401,18 @@ impl StepPlanes {
             logits: bytes(near(rows(NANO.vocabulary))),
             shares: keep(near(capacity * PICK_SHARE_BYTES)),
         };
-        let choice = chooses.then(|| ChoiceRows {
-            queries: bytes(rows(INDEX_WORDS)),
-            weights: bytes(rows(NANO_INDEX_HEADS)),
+        let choice = chooses.then(|| {
             // As for a block, the plane does not follow the window.
-            scores: bytes(rows(index_room(WINDOW))),
-            stride: index_room(window),
+            let room = CHOSEN_ROWS.min(capacity) * scored_words(index_room(WINDOW));
+            let stride = index_room(window);
+            ChoiceRows {
+                queries: bytes(rows(INDEX_WORDS)),
+                weights: bytes(rows(NANO_INDEX_HEADS)),
+                factors: bytes(only((capacity + Sought::BEHIND) * NANO_INDEX_HEADS * 4)),
+                scores: bytes(room * 4),
+                stride,
+                at_once: (room / scored_words(stride)).min(capacity),
+            }
         });
         let tables = table_bytes(rank, cards);
         let start = keep(tables);
@@ -953,6 +986,9 @@ impl StepBench<'_> {
     ) -> io::Result<VecDeque<Dispatch>> {
         let (own, near) = (self.own(rank), self.near());
         if !self.kind.coded {
+            if layer.banks.iter().any(|bank| bank.turned) {
+                return Err(refused("exact products of downs that lie by their columns"));
+            }
             let mut pairs = layer.experts.iter();
             let pair = pairs.find(|pair| pair.up.rank == rank);
             let ProductPair { up, down } = pair.ok_or_else(|| refused("a card without experts"))?;
@@ -973,6 +1009,7 @@ impl StepBench<'_> {
             first: bank.own.start,
             count: bank.own.len(),
             rows: self.rows(),
+            down_rows: bank.down_rows(WIDTH),
         };
         let (count, tiles) = gathered(self.rows(), bank.own.len());
         let ProductPair { up, down } = bank.base;
@@ -981,33 +1018,43 @@ impl StepBench<'_> {
             address: own.latent,
             stride: LATENT_WORDS,
             list: Some(own.records.slots),
-            slots: count * tiles * TILE_ROWS,
+            slots: tiles * TILE_ROWS,
         };
-        let records = |address: u64| Records {
+        let records = |address: u64, count: usize| Records {
             address,
             count,
             by_part: false,
         };
-        let leaves = Leaves::Rows {
-            stride: LATENT_WORDS,
+        let ups = recorded_products(
+            up,
+            latents,
+            own.hidden,
+            records(own.records.ups, count),
+            Leaves::Activated,
+        )?;
+        let hidden = down.tiles(own.hidden, WIDTH);
+        let count = gathered_downs(self.rows(), bank.own.len(), gather.down_rows);
+        let downs = records(own.records.downs, count);
+        let [ups, downs] = if bank.turned {
+            let to = (near.picks, LATENT_WORDS);
+            [
+                listing(ups, own.neurons)?,
+                turned_products(down, hidden, to, downs, Some(own.neurons))?,
+            ]
+        } else {
+            let leaves = Leaves::Rows {
+                stride: LATENT_WORDS,
+            };
+            [
+                ups,
+                recorded_products(down, hidden, near.picks, downs, leaves)?,
+            ]
         };
         Ok(VecDeque::from([
             gather.packet()?,
             quantized(&rows, latents)?,
-            recorded_products(
-                up,
-                latents,
-                own.hidden,
-                records(own.records.ups),
-                Leaves::Activated,
-            )?,
-            recorded_products(
-                down,
-                down.tiles(own.hidden, WIDTH),
-                near.picks,
-                records(own.records.downs),
-                leaves,
-            )?,
+            ups,
+            downs,
         ]))
     }
 
@@ -1521,25 +1568,27 @@ impl StepBench<'_> {
             turned(near.queries, own.queries, shape, self.rows())?,
         ];
         if let Some(choice) = &choice {
-            let shape = (NANO_INDEX_HEADS, NANO_INDEX_COLUMNS);
-            stage.push(turned(near.asked, choice.queries, shape, self.rows())?);
+            let sought = choice.sought(self.kind.coded);
+            stage.push(sought.packet(near.asked, choice.weights, self.rows())?);
         }
         desk.script.stage(stage);
         if let Some(planes) = &choice {
-            let choice = Choice {
-                index: layer.index,
-                entries: self.round(1).entries,
-                seen: SeatsSeen::SeatEach,
-                queries: planes.queries,
-                weights: planes.weights,
-                scores: planes.scores,
-                stride: planes.stride,
-                visible: self.round(1).visible,
-                lists: [0, 1].map(|rank| self.listed(rank)),
-                fault: self.host.fault,
-                rows: self.rows(),
-            };
-            desk.script.choose(&choice, 0)?;
+            let round = self.round(1);
+            for first in (0..self.rows()).step_by(planes.at_once) {
+                let choice = Choice {
+                    index: layer.index,
+                    entries: round.entries + (first * ENTRY_BYTES) as u64,
+                    seen: SeatsSeen::SeatEach,
+                    sought: planes.sought(self.kind.coded).behind(first),
+                    scores: planes.scores,
+                    stride: planes.stride,
+                    visible: past(round.visible, first),
+                    lists: [0, 1].map(|rank| self.listed(rank).behind(first)),
+                    fault: past(self.host.fault, first),
+                    rows: planes.at_once.min(self.rows() - first),
+                };
+                desk.script.choose(&choice, first)?;
+            }
             desk.script.post(self.signal(id, StepEvent::Chosen))?;
         }
         for packet in self.attention(1, layer)? {

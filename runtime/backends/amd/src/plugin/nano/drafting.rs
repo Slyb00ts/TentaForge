@@ -12,7 +12,7 @@
 
 use super::{NanoChunk, NanoResidentPair, lost, put};
 use crate::kernels::nemochonk::{
-    DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_ROWS, NANO,
+    DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS, NANO,
     NemochonkTarget, Readout, Readouts, SPARE_READOUTS, StepAnswer, StepAsk, StepAsked, StepToken,
     UNSURE_ROWS,
 };
@@ -74,7 +74,7 @@ pub(super) const fn depth_beside(rows: usize, seats: usize, depth: usize) -> usi
 const _: () = assert!(
     depth_beside(FEW_ROWS, 2, DRAFTS) == DRAFTS
         && depth_beside(FEW_ROWS, 4, DRAFTS) == 3
-        && depth_beside(UNSURE_ROWS, MOST_STEP_ROWS, DRAFTS) == 3
+        && depth_beside(UNSURE_ROWS, MOST_STEP_SEATS, DRAFTS) == 3
 );
 
 /// The token the target picked behind a row, where the row's answer says it.
@@ -372,7 +372,10 @@ impl NanoResidentPair {
             return Err(super::nano_refused("room for the rows of a verify"));
         }
         self.lend()?;
-        if !self.target.takes_tries(&counts) {
+        let whole = answers
+            .iter()
+            .filter(|row| matches!(row, RowAnswer::Row(_)));
+        if !self.target.takes_tries(&counts, whole.count()) {
             let why = if self.drafting.unsure.is_empty() {
                 // A draft had the memory, and a seat took it since.
                 self.drafting.full = true;

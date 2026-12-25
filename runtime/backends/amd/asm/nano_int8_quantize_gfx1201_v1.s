@@ -90,7 +90,7 @@
         global_load_dwordx4 v[180:183], v4, s[4:5] offset:912
         global_load_dwordx4 v[184:187], v5, s[4:5] offset:896
         global_load_dwordx4 v[188:191], v5, s[4:5] offset:912
-        s_wait_loadcnt 0x1c
+        s_wait_loadcnt 0x10
         v_maximum3_f32 v8, |v64|, |v65|, |v66|
         v_maximum3_f32 v8, v8, |v67|, |v68|
         v_maximum3_f32 v8, v8, |v69|, |v70|
@@ -98,7 +98,31 @@
         v_maximum3_f32 v8, v8, |v73|, |v74|
         v_maximum3_f32 v8, v8, |v75|, |v76|
         v_maximum3_f32 v8, v8, |v77|, |v78|
-        v_maximum_f32 v8, v8, |v79|
+        v_maximum3_f32 v8, v8, |v79|, |v80|
+        v_maximum3_f32 v8, v8, |v81|, |v82|
+        v_maximum3_f32 v8, v8, |v83|, |v84|
+        v_maximum3_f32 v8, v8, |v85|, |v86|
+        v_maximum3_f32 v8, v8, |v87|, |v88|
+        v_maximum3_f32 v8, v8, |v89|, |v90|
+        v_maximum3_f32 v8, v8, |v91|, |v92|
+        v_maximum3_f32 v8, v8, |v93|, |v94|
+        v_maximum3_f32 v8, v8, |v95|, |v96|
+        v_maximum3_f32 v8, v8, |v97|, |v98|
+        v_maximum3_f32 v8, v8, |v99|, |v100|
+        v_maximum3_f32 v8, v8, |v101|, |v102|
+        v_maximum3_f32 v8, v8, |v103|, |v104|
+        v_maximum3_f32 v8, v8, |v105|, |v106|
+        v_maximum3_f32 v8, v8, |v107|, |v108|
+        v_maximum3_f32 v8, v8, |v109|, |v110|
+        v_maximum3_f32 v8, v8, |v111|, |v112|
+        v_maximum3_f32 v8, v8, |v113|, |v114|
+        v_maximum3_f32 v8, v8, |v115|, |v116|
+        v_maximum3_f32 v8, v8, |v117|, |v118|
+        v_maximum3_f32 v8, v8, |v119|, |v120|
+        v_maximum3_f32 v8, v8, |v121|, |v122|
+        v_maximum3_f32 v8, v8, |v123|, |v124|
+        v_maximum3_f32 v8, v8, |v125|, |v126|
+        v_maximum_f32 v8, v8, |v127|
         v_permlanex16_b32 v9, v8, s76, s77
         v_maximum_f32 v8, v8, v9
         v_cndmask_b32_e64 v8, 0, v8, s20
@@ -172,51 +196,6 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:0
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0x18
-        v_maximum3_f32 v8, |v80|, |v81|, |v82|
-        v_maximum3_f32 v8, v8, |v83|, |v84|
-        v_maximum3_f32 v8, v8, |v85|, |v86|
-        v_maximum3_f32 v8, v8, |v87|, |v88|
-        v_maximum3_f32 v8, v8, |v89|, |v90|
-        v_maximum3_f32 v8, v8, |v91|, |v92|
-        v_maximum3_f32 v8, v8, |v93|, |v94|
-        v_maximum_f32 v8, v8, |v95|
-        v_permlanex16_b32 v9, v8, s76, s77
-        v_maximum_f32 v8, v8, v9
-        v_cndmask_b32_e64 v8, 0, v8, s20
-        v_div_scale_f32 v11, null, v60, v60, v8
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v8, v60, v8
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v10, v11, v60, v8
-        v_div_scale_f32 v11, null, v8, v8, v60
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v60, v8, v60
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v16, v11, v8, v60
-        v_cmp_class_f32 s21, v8, 0x203
-        v_cmp_gt_f32 s22, 0x0d800000, v8
-        s_or_b32 vcc_lo, s21, s22
-        s_wait_alu 0xf1ff
-        v_cndmask_b32_e64 v10, v10, 0, s22
-        v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
-        v_mov_b32 v17, v16
         v_dual_mul_f32 v80, v80, v16 :: v_dual_mul_f32 v81, v81, v17
         v_dual_mul_f32 v82, v82, v16 :: v_dual_mul_f32 v83, v83, v17
         v_dual_mul_f32 v84, v84, v16 :: v_dual_mul_f32 v85, v85, v17
@@ -236,7 +215,6 @@
         v_perm_b32 v80, v81, v80, 0x0c0c0400
         v_perm_b32 v82, v83, v82, 0x04000c0c
         v_or_b32 v20, v80, v82
-        s_wait_alu 0xfffe
         v_cndmask_b32 v20, v20, v61, vcc_lo
         v_perm_b32 v84, v85, v84, 0x0c0c0400
         v_perm_b32 v86, v87, v86, 0x04000c0c
@@ -254,51 +232,6 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:576
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0x14
-        v_maximum3_f32 v8, |v96|, |v97|, |v98|
-        v_maximum3_f32 v8, v8, |v99|, |v100|
-        v_maximum3_f32 v8, v8, |v101|, |v102|
-        v_maximum3_f32 v8, v8, |v103|, |v104|
-        v_maximum3_f32 v8, v8, |v105|, |v106|
-        v_maximum3_f32 v8, v8, |v107|, |v108|
-        v_maximum3_f32 v8, v8, |v109|, |v110|
-        v_maximum_f32 v8, v8, |v111|
-        v_permlanex16_b32 v9, v8, s76, s77
-        v_maximum_f32 v8, v8, v9
-        v_cndmask_b32_e64 v8, 0, v8, s20
-        v_div_scale_f32 v11, null, v60, v60, v8
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v8, v60, v8
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v10, v11, v60, v8
-        v_div_scale_f32 v11, null, v8, v8, v60
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v60, v8, v60
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v16, v11, v8, v60
-        v_cmp_class_f32 s21, v8, 0x203
-        v_cmp_gt_f32 s22, 0x0d800000, v8
-        s_or_b32 vcc_lo, s21, s22
-        s_wait_alu 0xf1ff
-        v_cndmask_b32_e64 v10, v10, 0, s22
-        v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
-        v_mov_b32 v17, v16
         v_dual_mul_f32 v96, v96, v16 :: v_dual_mul_f32 v97, v97, v17
         v_dual_mul_f32 v98, v98, v16 :: v_dual_mul_f32 v99, v99, v17
         v_dual_mul_f32 v100, v100, v16 :: v_dual_mul_f32 v101, v101, v17
@@ -318,7 +251,6 @@
         v_perm_b32 v96, v97, v96, 0x0c0c0400
         v_perm_b32 v98, v99, v98, 0x04000c0c
         v_or_b32 v20, v96, v98
-        s_wait_alu 0xfffe
         v_cndmask_b32 v20, v20, v61, vcc_lo
         v_perm_b32 v100, v101, v100, 0x0c0c0400
         v_perm_b32 v102, v103, v102, 0x04000c0c
@@ -336,51 +268,6 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:1152
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0x10
-        v_maximum3_f32 v8, |v112|, |v113|, |v114|
-        v_maximum3_f32 v8, v8, |v115|, |v116|
-        v_maximum3_f32 v8, v8, |v117|, |v118|
-        v_maximum3_f32 v8, v8, |v119|, |v120|
-        v_maximum3_f32 v8, v8, |v121|, |v122|
-        v_maximum3_f32 v8, v8, |v123|, |v124|
-        v_maximum3_f32 v8, v8, |v125|, |v126|
-        v_maximum_f32 v8, v8, |v127|
-        v_permlanex16_b32 v9, v8, s76, s77
-        v_maximum_f32 v8, v8, v9
-        v_cndmask_b32_e64 v8, 0, v8, s20
-        v_div_scale_f32 v11, null, v60, v60, v8
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v8, v60, v8
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v10, v11, v60, v8
-        v_div_scale_f32 v11, null, v8, v8, v60
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v60, v8, v60
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v16, v11, v8, v60
-        v_cmp_class_f32 s21, v8, 0x203
-        v_cmp_gt_f32 s22, 0x0d800000, v8
-        s_or_b32 vcc_lo, s21, s22
-        s_wait_alu 0xf1ff
-        v_cndmask_b32_e64 v10, v10, 0, s22
-        v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
-        v_mov_b32 v17, v16
         v_dual_mul_f32 v112, v112, v16 :: v_dual_mul_f32 v113, v113, v17
         v_dual_mul_f32 v114, v114, v16 :: v_dual_mul_f32 v115, v115, v17
         v_dual_mul_f32 v116, v116, v16 :: v_dual_mul_f32 v117, v117, v17
@@ -400,7 +287,6 @@
         v_perm_b32 v112, v113, v112, 0x0c0c0400
         v_perm_b32 v114, v115, v114, 0x04000c0c
         v_or_b32 v20, v112, v114
-        s_wait_alu 0xfffe
         v_cndmask_b32 v20, v20, v61, vcc_lo
         v_perm_b32 v116, v117, v116, 0x0c0c0400
         v_perm_b32 v118, v119, v118, 0x04000c0c
@@ -418,7 +304,8 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:1728
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0xc
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
         v_maximum3_f32 v8, |v128|, |v129|, |v130|
         v_maximum3_f32 v8, v8, |v131|, |v132|
         v_maximum3_f32 v8, v8, |v133|, |v134|
@@ -426,7 +313,31 @@
         v_maximum3_f32 v8, v8, |v137|, |v138|
         v_maximum3_f32 v8, v8, |v139|, |v140|
         v_maximum3_f32 v8, v8, |v141|, |v142|
-        v_maximum_f32 v8, v8, |v143|
+        v_maximum3_f32 v8, v8, |v143|, |v144|
+        v_maximum3_f32 v8, v8, |v145|, |v146|
+        v_maximum3_f32 v8, v8, |v147|, |v148|
+        v_maximum3_f32 v8, v8, |v149|, |v150|
+        v_maximum3_f32 v8, v8, |v151|, |v152|
+        v_maximum3_f32 v8, v8, |v153|, |v154|
+        v_maximum3_f32 v8, v8, |v155|, |v156|
+        v_maximum3_f32 v8, v8, |v157|, |v158|
+        v_maximum3_f32 v8, v8, |v159|, |v160|
+        v_maximum3_f32 v8, v8, |v161|, |v162|
+        v_maximum3_f32 v8, v8, |v163|, |v164|
+        v_maximum3_f32 v8, v8, |v165|, |v166|
+        v_maximum3_f32 v8, v8, |v167|, |v168|
+        v_maximum3_f32 v8, v8, |v169|, |v170|
+        v_maximum3_f32 v8, v8, |v171|, |v172|
+        v_maximum3_f32 v8, v8, |v173|, |v174|
+        v_maximum3_f32 v8, v8, |v175|, |v176|
+        v_maximum3_f32 v8, v8, |v177|, |v178|
+        v_maximum3_f32 v8, v8, |v179|, |v180|
+        v_maximum3_f32 v8, v8, |v181|, |v182|
+        v_maximum3_f32 v8, v8, |v183|, |v184|
+        v_maximum3_f32 v8, v8, |v185|, |v186|
+        v_maximum3_f32 v8, v8, |v187|, |v188|
+        v_maximum3_f32 v8, v8, |v189|, |v190|
+        v_maximum_f32 v8, v8, |v191|
         v_permlanex16_b32 v9, v8, s76, s77
         v_maximum_f32 v8, v8, v9
         v_cndmask_b32_e64 v8, 0, v8, s20
@@ -500,51 +411,6 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:2304
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0x8
-        v_maximum3_f32 v8, |v144|, |v145|, |v146|
-        v_maximum3_f32 v8, v8, |v147|, |v148|
-        v_maximum3_f32 v8, v8, |v149|, |v150|
-        v_maximum3_f32 v8, v8, |v151|, |v152|
-        v_maximum3_f32 v8, v8, |v153|, |v154|
-        v_maximum3_f32 v8, v8, |v155|, |v156|
-        v_maximum3_f32 v8, v8, |v157|, |v158|
-        v_maximum_f32 v8, v8, |v159|
-        v_permlanex16_b32 v9, v8, s76, s77
-        v_maximum_f32 v8, v8, v9
-        v_cndmask_b32_e64 v8, 0, v8, s20
-        v_div_scale_f32 v11, null, v60, v60, v8
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v8, v60, v8
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v10, v11, v60, v8
-        v_div_scale_f32 v11, null, v8, v8, v60
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v60, v8, v60
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v16, v11, v8, v60
-        v_cmp_class_f32 s21, v8, 0x203
-        v_cmp_gt_f32 s22, 0x0d800000, v8
-        s_or_b32 vcc_lo, s21, s22
-        s_wait_alu 0xf1ff
-        v_cndmask_b32_e64 v10, v10, 0, s22
-        v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
-        v_mov_b32 v17, v16
         v_dual_mul_f32 v144, v144, v16 :: v_dual_mul_f32 v145, v145, v17
         v_dual_mul_f32 v146, v146, v16 :: v_dual_mul_f32 v147, v147, v17
         v_dual_mul_f32 v148, v148, v16 :: v_dual_mul_f32 v149, v149, v17
@@ -564,7 +430,6 @@
         v_perm_b32 v144, v145, v144, 0x0c0c0400
         v_perm_b32 v146, v147, v146, 0x04000c0c
         v_or_b32 v20, v144, v146
-        s_wait_alu 0xfffe
         v_cndmask_b32 v20, v20, v61, vcc_lo
         v_perm_b32 v148, v149, v148, 0x0c0c0400
         v_perm_b32 v150, v151, v150, 0x04000c0c
@@ -582,51 +447,6 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:2880
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0x4
-        v_maximum3_f32 v8, |v160|, |v161|, |v162|
-        v_maximum3_f32 v8, v8, |v163|, |v164|
-        v_maximum3_f32 v8, v8, |v165|, |v166|
-        v_maximum3_f32 v8, v8, |v167|, |v168|
-        v_maximum3_f32 v8, v8, |v169|, |v170|
-        v_maximum3_f32 v8, v8, |v171|, |v172|
-        v_maximum3_f32 v8, v8, |v173|, |v174|
-        v_maximum_f32 v8, v8, |v175|
-        v_permlanex16_b32 v9, v8, s76, s77
-        v_maximum_f32 v8, v8, v9
-        v_cndmask_b32_e64 v8, 0, v8, s20
-        v_div_scale_f32 v11, null, v60, v60, v8
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v8, v60, v8
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v10, v11, v60, v8
-        v_div_scale_f32 v11, null, v8, v8, v60
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v60, v8, v60
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v16, v11, v8, v60
-        v_cmp_class_f32 s21, v8, 0x203
-        v_cmp_gt_f32 s22, 0x0d800000, v8
-        s_or_b32 vcc_lo, s21, s22
-        s_wait_alu 0xf1ff
-        v_cndmask_b32_e64 v10, v10, 0, s22
-        v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
-        v_mov_b32 v17, v16
         v_dual_mul_f32 v160, v160, v16 :: v_dual_mul_f32 v161, v161, v17
         v_dual_mul_f32 v162, v162, v16 :: v_dual_mul_f32 v163, v163, v17
         v_dual_mul_f32 v164, v164, v16 :: v_dual_mul_f32 v165, v165, v17
@@ -646,7 +466,6 @@
         v_perm_b32 v160, v161, v160, 0x0c0c0400
         v_perm_b32 v162, v163, v162, 0x04000c0c
         v_or_b32 v20, v160, v162
-        s_wait_alu 0xfffe
         v_cndmask_b32 v20, v20, v61, vcc_lo
         v_perm_b32 v164, v165, v164, 0x0c0c0400
         v_perm_b32 v166, v167, v166, 0x04000c0c
@@ -664,52 +483,6 @@
         s_mov_b32 exec_lo, 0xffff
         global_store_dword v7, v10, s[6:7] offset:3456
         s_mov_b32 exec_lo, -1
-        s_wait_loadcnt 0x0
-        s_wait_storecnt 0x0
-        v_maximum3_f32 v8, |v176|, |v177|, |v178|
-        v_maximum3_f32 v8, v8, |v179|, |v180|
-        v_maximum3_f32 v8, v8, |v181|, |v182|
-        v_maximum3_f32 v8, v8, |v183|, |v184|
-        v_maximum3_f32 v8, v8, |v185|, |v186|
-        v_maximum3_f32 v8, v8, |v187|, |v188|
-        v_maximum3_f32 v8, v8, |v189|, |v190|
-        v_maximum_f32 v8, v8, |v191|
-        v_permlanex16_b32 v9, v8, s76, s77
-        v_maximum_f32 v8, v8, v9
-        v_cndmask_b32_e64 v8, 0, v8, s20
-        v_div_scale_f32 v11, null, v60, v60, v8
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v8, v60, v8
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v10, v11, v60, v8
-        v_div_scale_f32 v11, null, v8, v8, v60
-        v_rcp_f32 v12, v11
-        v_xor_b32 v11, 0x80000000, v11
-        v_fma_f32 v13, v11, v12, 1.0
-        v_fmac_f32 v12, v13, v12
-        v_div_scale_f32 v13, vcc_lo, v60, v8, v60
-        v_mul_f32 v14, v13, v12
-        v_fma_f32 v15, v11, v14, v13
-        v_fmac_f32 v14, v15, v12
-        v_fmac_f32 v13, v11, v14
-        s_wait_alu 0xfffd
-        v_div_fmas_f32 v11, v13, v12, v14
-        v_div_fixup_f32 v16, v11, v8, v60
-        v_cmp_class_f32 s21, v8, 0x203
-        v_cmp_gt_f32 s22, 0x0d800000, v8
-        s_or_b32 vcc_lo, s21, s22
-        s_wait_alu 0xf1ff
-        v_cndmask_b32_e64 v10, v10, 0, s22
-        v_cndmask_b32_e64 v10, v10, 0x7fc00000, s21
-        v_mov_b32 v17, v16
         v_dual_mul_f32 v176, v176, v16 :: v_dual_mul_f32 v177, v177, v17
         v_dual_mul_f32 v178, v178, v16 :: v_dual_mul_f32 v179, v179, v17
         v_dual_mul_f32 v180, v180, v16 :: v_dual_mul_f32 v181, v181, v17
@@ -729,7 +502,6 @@
         v_perm_b32 v176, v177, v176, 0x0c0c0400
         v_perm_b32 v178, v179, v178, 0x04000c0c
         v_or_b32 v20, v176, v178
-        s_wait_alu 0xfffe
         v_cndmask_b32 v20, v20, v61, vcc_lo
         v_perm_b32 v180, v181, v180, 0x0c0c0400
         v_perm_b32 v182, v183, v182, 0x04000c0c

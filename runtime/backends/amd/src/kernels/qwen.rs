@@ -31,7 +31,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 356] = [
+pub const COMPARED_ELSEWHERE: [&str; 363] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // `kernels::nemochonk::device_tests::a_lone_row_holds_the_definition` holds both to the host's definition.
@@ -71,6 +71,8 @@ pub const COMPARED_ELSEWHERE: [&str; 356] = [
     "NanoInt16Q8Up",
     "NanoInt16Mxfp4",
     "NanoInt16Mxfp4Up",
+    "NanoInt8Mxfp4Turned",
+    "NanoInt16Mxfp4Live",
     "NanoInt16Q6k",
     "NanoInt16Q6kUp",
     "NanoInt16Iq3s",
@@ -96,6 +98,8 @@ pub const COMPARED_ELSEWHERE: [&str; 356] = [
     "NanoStepRoute",
     "NanoStepRates",
     "NanoStepStore",
+    "NanoLoneVisit",
+    "NanoLoneCombine",
     "NanoStepVisit",
     "NanoStepCombine",
     "NanoStepMix",
@@ -111,6 +115,8 @@ pub const COMPARED_ELSEWHERE: [&str; 356] = [
     "NanoSparseNorm",
     "NanoSparseTurn",
     "NanoSparseScores",
+    "NanoSparseSeek",
+    "NanoSparseMatch",
     "NanoSparseSelect",
     "NanoSparseDots",
     "NanoSparseShares",
@@ -126,7 +132,8 @@ pub const COMPARED_ELSEWHERE: [&str; 356] = [
     "NanoUnsureDelta",
     // `kernels::nemochonk::coarse_device_tests` holds them to the definition of the coarse pick.
     "NanoCoarseCodes",
-    "NanoCoarsePools",
+    "NanoCoarseRanks",
+    "NanoCoarseList",
     "NanoCoarseRows",
     "NanoCoarsePick",
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by

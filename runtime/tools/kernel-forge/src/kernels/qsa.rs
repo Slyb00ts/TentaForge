@@ -359,8 +359,9 @@ pub fn index_scores() -> String {
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
     out.row_fold_load(0x40);
-    out.line("s_mov_b32 s19, 0");
     out.line("s_waitcnt lgkmcnt(0)");
+    // the load behind s18 writes this one too, so it is cleared once that has landed
+    out.line("s_mov_b32 s19, 0");
     out.row_fold(18, &[(1, 8)], &[(0, 12), (3, 19)]);
     out.comment("s20 the tile, s21 the chunk");
     out.line("v_mov_b32 v1, s18");

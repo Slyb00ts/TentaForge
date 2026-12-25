@@ -10,7 +10,7 @@ use super::matrix::{CodeWidth, Leaves, NO_ROW, NO_TILE, PART_WORDS, TILE_ROWS, p
 use super::matrix_device_tests::{assert_tiled, floats, read, runner};
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, Product, ProductMatrix,
-    STORAGES, listed_products, lone_product, past,
+    STORAGES, copied_quads, listed_products, lone_product, past,
 };
 use super::plan_tests::Noise;
 use super::rows::{
@@ -19,7 +19,7 @@ use super::rows::{
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::step::{
     GatheredRecords, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES, StepGather, StepNorm,
-    StepRates, StepRoute, StepStore, embedded, embeds, gathered,
+    StepRates, StepRoute, StepStore, embedded, embeds, gathered, gathered_downs,
 };
 use super::{GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS};
 use crate::kernels::program::{Dispatch, Program};
@@ -287,15 +287,15 @@ fn a_route_has_the_bits_of_the_host() {
     }
 }
 
-/// Every expert that a row picked has one record on its own card, whose tiles have all of its rows in their order, and each
-/// pick has the place that the rows of all experts give it.
+/// Every expert that a row picked has a tile for sixteen of its rows on its own card, in their order, and a record for two
+/// tiles, and each pick has the place that the rows of all experts give it.
 #[test]
 #[ignore = "runs on a card"]
 fn the_rows_of_each_expert_lie_in_their_order() {
     let mut runner = runner();
     let mut noise = Noise(0x6a78);
     for case in 0..48 {
-        let rows = [1, 2, 13, 16, 17, 31, MOST_STEP_ROWS][case % 7];
+        let rows = [1, 2, 13, 17, 32, 33, 64, 97, MOST_STEP_ROWS][case % 9];
         // From rows that share all their experts to rows that share few.
         let reach = [10, 11, 24, 90, 512][case % 5];
         let picks = (0..rows).flat_map(|_| {
@@ -315,7 +315,15 @@ fn the_rows_of_each_expert_lie_in_their_order() {
             .map(|at| (picks[at], at / GATES, at))
             .collect::<Vec<_>>();
         order.sort_unstable();
-        for (first, count) in [(0, 256), (256, 256), (0, 512)] {
+        let banks = [(0, 256), (256, 256), (0, 512)];
+        let width = CodeWidth::Int16;
+        let most = [width.record_rows(), width.turned_rows()];
+        for ((first, count), down_rows) in banks.iter().flat_map(|&b| most.map(|rows| (b, rows))) {
+            let down_records = gathered_downs(rows, count, down_rows);
+            // A pair's card has half of the experts. All of them on one have more tiles than slots for this many rows.
+            if gathered(rows, count).1.max(down_records) > NEMOCHONK_EXPERTS {
+                continue;
+            }
             let own = (0..count).flat_map(|i| [(i as u64) << 20, ((i as u64) << 20) + 0x9_0000]);
             let own = own.flat_map(u64::to_le_bytes).collect::<Vec<_>>();
             let own = on_card(&runner, &own);
@@ -335,6 +343,7 @@ fn the_rows_of_each_expert_lie_in_their_order() {
                 first,
                 count,
                 rows,
+                down_rows,
             };
             runner.submit(&[gather.packet().unwrap()]).unwrap();
             let (records, tiles) = gathered(rows, count);
@@ -346,62 +355,50 @@ fn the_rows_of_each_expert_lie_in_their_order() {
                 assert_eq!(placed[at], place as u32, "case {case}, pick {at}");
             }
             assert_eq!(placed[rows * GATES..], [0x7777_7777; 2]);
-            let mut held = order
-                .iter()
-                .map(|(expert, ..)| *expert as usize)
-                .filter(|expert| (first..first + count).contains(expert))
-                .collect::<Vec<_>>();
-            held.dedup();
-            let width = tiles * TILE_ROWS;
-            for record in 0..records {
-                let own_slots = &slots[record * width..][..width];
-                let Some(&expert) = held.get(record) else {
-                    assert!(
-                        own_slots.iter().all(|&slot| slot == NO_TILE),
-                        "case {case}, record {record}"
-                    );
+            let latent = (LATENT_WORDS * 4) as u64;
+            let mut want = [const { Vec::new() }; 2];
+            let mut held = Vec::new();
+            let own = |expert: &u32| (first..first + count).contains(&(*expert as usize));
+            let mut base = 0;
+            for its in order.chunk_by(|a, b| a.0 == b.0) {
+                let behind = base;
+                base += its.len();
+                if !own(&its[0].0) {
                     continue;
-                };
-                let base = order
-                    .iter()
-                    .position(|(of, ..)| *of as usize == expert)
-                    .unwrap();
-                let its = order[base..]
-                    .iter()
-                    .take_while(|(of, ..)| *of as usize == expert);
-                let its = its.map(|(_, row, _)| *row as u32).collect::<Vec<_>>();
-                for (slot, &row) in own_slots.iter().enumerate() {
-                    let whole = its.len().next_multiple_of(TILE_ROWS);
-                    let want = match its.get(slot) {
-                        Some(&row) => row,
-                        None if slot < whole => NO_ROW,
-                        None => NO_TILE,
-                    };
-                    assert_eq!(row, want, "case {case}, expert {expert}, slot {slot}");
                 }
-                let place = (expert - first) as u64 * (1 << 20);
-                let (tile, latent) = (record * tiles, (LATENT_WORDS * 4) as u64);
-                let part = (tile, its.len());
-                let width = CodeWidth::Int16;
-                let to = (tile * width.tile_bytes(PAIR_WORDS)) as u64;
+                let place = (its[0].0 as usize - first) as u64 * (1 << 20);
+                let part = (held.len() / TILE_ROWS, its.len());
+                let up = (place, (part.0 * width.tile_bytes(PAIR_WORDS)) as u64);
+                let down = (place + 0x9_0000, behind as u64 * latent);
                 let rows = Leaves::Rows {
                     stride: LATENT_WORDS,
                 };
-                let mut want = [const { Vec::new() }; 2];
-                part_records(
-                    &mut want[0],
-                    (place, to),
-                    part,
-                    (Leaves::Activated, width),
-                    PAIR_WORDS,
-                )
-                .unwrap();
-                let (down, to) = (place + 0x9_0000, base as u64 * latent);
-                part_records(&mut want[1], (down, to), part, (rows, width), LATENT_WORDS).unwrap();
-                for (records, want) in [&ups, &downs].into_iter().zip(&want) {
-                    let own = &records[record * PART_WORDS..][..PART_WORDS];
-                    assert_eq!(own, want, "case {case}, expert {expert}");
-                }
+                let [ups, downs] = &mut want;
+                let up_rows = (PAIR_WORDS, width.record_rows());
+                part_records(ups, up, part, (Leaves::Activated, width), up_rows).unwrap();
+                let down_rows = (LATENT_WORDS, down_rows);
+                part_records(downs, down, part, (rows, width), down_rows).unwrap();
+                held.extend(its.iter().map(|&(_, row, _)| row as u32));
+                held.resize(held.len().next_multiple_of(TILE_ROWS), NO_ROW);
+            }
+            assert!(held.len() <= tiles * TILE_ROWS && want[0].len() <= records * PART_WORDS);
+            held.resize(tiles * TILE_ROWS, NO_TILE);
+            assert_eq!(slots[..held.len()], held, "case {case}: slots");
+            assert!(slots[held.len()..].iter().all(|&slot| slot == 0x7777_7777));
+            let all = [(&ups, records), (&downs, down_records)];
+            for ((records_of, records), mut want) in all.into_iter().zip(want) {
+                let filled = want.len();
+                want.resize(records * PART_WORDS, 0);
+                let own = &records_of[..want.len()];
+                assert_eq!(own[..filled], want[..filled], "case {case}: records");
+                // Behind them only the count of rows is read.
+                assert!(
+                    own[filled..]
+                        .chunks(PART_WORDS)
+                        .all(|record| record[5] == 0)
+                );
+                let behind = &records_of[want.len()..];
+                assert!(behind.iter().all(|&word| word == 0x7777_7777));
             }
         }
     }
@@ -660,7 +657,14 @@ fn uneven(noise: &mut Noise, words: usize, case: usize) -> Vec<f32> {
 fn a_visit_of_a_step_has_the_bits_of_the_host() {
     let mut runner = runner();
     let mut noise = Noise(0x7157);
-    for case in 0..64 {
+    for turn in 0..192 {
+        // Every case runs with one wave a row and with many.
+        let (case, program) = (
+            turn / 2,
+            [Program::NanoStepVisit, Program::NanoLoneVisit][turn % 2],
+        );
+        // The last cases have one read, and every other one of them starts the streams.
+        let (start, alone) = (case >= 64 && case % 8 >= 4, case >= 64);
         let count = COUNTS[case % 4];
         let ill = (count > 2).then_some(case % count);
         let words = noise.row(VISIT_WORDS, 1.);
@@ -671,11 +675,11 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
         let mut updates = (0..count).map(|row| uneven(&mut noise, STREAM_WORDS, case + row));
         let mut updates = updates.by_ref().collect::<Vec<_>>();
         if let Some(ill) = ill {
-            updates[ill][case * 40] = f32::NAN;
+            updates[ill][case * 40 % STREAM_WORDS] = f32::NAN;
         }
         // What other products left of the update: none, a second row, a third, or both, added in that order.
         let more = [1, 2].map(|bit| {
-            let asked = (case / 4) & bit != 0;
+            let asked = !start && (case / 4) & bit != 0;
             asked.then(|| {
                 { 0..count }
                     .map(|row| uneven(&mut noise, STREAM_WORDS, case + row + bit))
@@ -707,9 +711,13 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
         let visit = Visit {
             streams: streams.va(),
             update: update_at.va(),
-            change: Change::Update { second },
+            change: if start {
+                Change::Start
+            } else {
+                Change::Update { second }
+            },
             read: read_at,
-            shortcut: Some(shortcut),
+            shortcut: (!alone).then_some(shortcut),
             constants: words_at.va(),
             fault: fault.va(),
             rows: count,
@@ -725,10 +733,13 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
             row: if twice { twin.va() } else { 0 },
             shortcut,
         };
-        runner
-            .submit(&[visit.stepped(to, third.unwrap_or(0)).unwrap()])
-            .unwrap();
-        for (tiles, plane) in tiles.iter().zip([0, 0, 1]) {
+        let packet = Dispatch {
+            program,
+            ..visit.stepped(to, third.unwrap_or(0)).unwrap()
+        };
+        runner.submit(&[packet]).unwrap();
+        let asked = if alone { 2 } else { 3 };
+        for (tiles, plane) in tiles.iter().zip([0, 0, 1]).take(asked) {
             let rows = floats(&read(&mut runner, &reads[plane], count * STREAM_WORDS * 4));
             let tiles = read(&mut runner, tiles, tile_bytes);
             assert_tiled(
@@ -738,6 +749,13 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
                 STREAM_WORDS,
             );
         }
+        if alone {
+            let left = read(&mut runner, &reads[1], count * STREAM_WORDS * 4);
+            assert!(floats(&left).iter().all(|value| value.is_nan()), "{case}");
+            let left = read(&mut runner, &tiles[2], tile_bytes);
+            assert!(left.iter().all(|&byte| byte == 0), "{case}");
+        }
+        let written = floats(&read(&mut runner, &streams, count * stream_bytes(1)));
         let bytes = (count * STREAM_WORDS + 4) * 4;
         let [first, twin] = [&reads[0], &twin].map(|plane| read(&mut runner, plane, bytes));
         if twice {
@@ -763,9 +781,21 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
                 continue;
             }
             let old = old.each_ref().map(Vec::as_slice);
-            let new = write_streams(old, &words[..9], &words[9..12], update).unwrap();
-            let new = new.each_ref().map(<[f32; STREAM_WORDS]>::as_slice);
-            for (which, plane) in reads.iter().enumerate() {
+            let new = if start {
+                [(); 3].map(|()| update.clone())
+            } else {
+                let new = write_streams(old, &words[..9], &words[9..12], update).unwrap();
+                new.map(|row| row.to_vec())
+            };
+            let new = new.each_ref().map(Vec::as_slice);
+            for (stream, new) in new.iter().enumerate() {
+                for (column, host) in new.iter().enumerate() {
+                    let at = 3 * STREAM_WORDS * row + column / 16 * 48 + 16 * stream + column % 16;
+                    let what = format!("case {case}, row {row}, stream {stream}, column {column}");
+                    assert_eq!(written[at].to_bits(), host.to_bits(), "{what}");
+                }
+            }
+            for (which, plane) in reads.iter().enumerate().take(asked - 1) {
                 let card = floats(&read(&mut runner, plane, (count * STREAM_WORDS + 4) * 4));
                 let mix = &words[12 + 3 * which..][..3];
                 let host = read_streams(new, mix, &gain).unwrap();
@@ -780,7 +810,6 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
             }
         }
         assert_eq!(faults[count], 0, "case {case}");
-        assert_eq!(stream_bytes(1), 3 * STREAM_WORDS * 4);
     }
 }
 
@@ -789,7 +818,12 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
 fn a_reduction_of_a_step_has_the_bits_of_the_host() {
     let mut runner = runner();
     let mut noise = Noise(0x9a17);
-    for case in 0..64 {
+    for turn in 0..128 {
+        // Every case runs with one wave a row and with many.
+        let (case, program) = (
+            turn / 2,
+            [Program::NanoStepCombine, Program::NanoLoneCombine][turn % 2],
+        );
         let count = COUNTS[case % 4];
         let picks =
             (0..count * GATES).flat_map(|i| uneven(&mut noise, LATENT_WORDS, case + i / GATES));
@@ -825,9 +859,11 @@ fn a_reduction_of_a_step_has_the_bits_of_the_host() {
         };
         let tile_bytes = count.div_ceil(TILE_ROWS) * CodeWidth::Int16.tile_bytes(LATENT_WORDS);
         let tiles = on_card(&runner, &vec![0; tile_bytes]);
-        runner
-            .submit(&[reduction.packet(tiles.va()).unwrap()])
-            .unwrap();
+        let packet = Dispatch {
+            program,
+            ..reduction.packet(tiles.va()).unwrap()
+        };
+        runner.submit(&[packet]).unwrap();
         let rows = floats(&read(&mut runner, &output, count * LATENT_WORDS * 4));
         let tiles = read(&mut runner, &tiles, tile_bytes);
         assert_tiled(&format!("case {case}"), &tiles, &rows, LATENT_WORDS);
@@ -968,6 +1004,114 @@ fn a_normed_head_has_the_bits_of_the_gate_and_the_norm() {
         for tiles in &tiles {
             let tiles = read(&mut runner, tiles, count.div_ceil(TILE_ROWS) * tile);
             assert_tiled(&format!("case {case}"), &tiles, &mine, stride);
+        }
+    }
+}
+
+/// Diagnostic: what a launch of the small programs between the products of a step costs, in microseconds. `warm` is one of
+/// a row of launches, `cold` one behind a copy of 64 MB, which leaves nothing of it in a cache of the card.
+#[test]
+#[ignore = "runs on a card"]
+fn rates_of_the_programs_between_products() {
+    let mut runner = runner();
+    let zeros = |bytes: usize| {
+        let mut buffer = runner.allocate_device((bytes + BEHIND) as u64).unwrap();
+        buffer.zero().unwrap();
+        buffer
+    };
+    let most = MOST_STEP_ROWS;
+    let far = 64 << 20;
+    let [from, to] = [(); 2].map(|()| zeros(far));
+    let streams = zeros(stream_bytes(most));
+    let planes = [(); 6].map(|()| zeros(most * STREAM_WORDS * 4));
+    let picks = zeros(most * GATES * LATENT_WORDS * 4);
+    let mut noise = Noise(0x4a7e);
+    let scores = row_on_card(&runner, &noise.row(most * NEMOCHONK_EXPERTS, 6.));
+    let words = row_on_card(&runner, &noise.row(STREAM_WORDS, 1.));
+    let powers = POWERS.iter().flat_map(|word| word.to_le_bytes());
+    let powers = on_card(&runner, &powers.collect::<Vec<_>>());
+    let named = (0..most * GATES).map(|at| (at * 37 % NEMOCHONK_EXPERTS) as u32);
+    let named = words_on_card(&runner, &named.collect::<Vec<_>>());
+    let lines = [(); 4].map(|()| zeros(RECORDS_BYTES.max(SLOTS_BYTES)));
+    let own = zeros(NEMOCHONK_EXPERTS * 16);
+    let fault = zeros(most * 4);
+    let read_of = |at: usize| Read {
+        to: planes[at].va(),
+        gain: words.va(),
+    };
+    let steps = |rows: usize| {
+        let visit = Visit {
+            streams: streams.va(),
+            update: planes[2].va(),
+            change: Change::Update {
+                second: Some(planes[3].va()),
+            },
+            read: read_of(0),
+            shortcut: Some(read_of(1)),
+            constants: words.va(),
+            fault: fault.va(),
+            rows,
+        };
+        let copies = ReadCopies {
+            tiles: [planes[4].va(), 0],
+            row: 0,
+            shortcut: planes[5].va(),
+        };
+        let route = StepRoute {
+            scores: scores.va(),
+            corrections: scores.va(),
+            lists: None,
+            weights: planes[0].va(),
+            picks: planes[1].va(),
+            fault: fault.va(),
+            powers: powers.va(),
+            rows,
+        };
+        let gather = StepGather {
+            picks: named.va(),
+            own: own.va(),
+            records: GatheredRecords {
+                ups: lines[0].va(),
+                downs: lines[1].va(),
+                slots: lines[2].va(),
+            },
+            places: lines[3].va(),
+            first: 0,
+            count: NEMOCHONK_EXPERTS / 2,
+            rows,
+            down_rows: CodeWidth::Int16.turned_rows(),
+        };
+        let reduction = StepReduction {
+            picks: picks.va(),
+            places: named.va(),
+            weights: words.va(),
+            output: planes[0].va(),
+            gain: words.va(),
+            fault: fault.va(),
+            rows,
+        };
+        [
+            ("visit", visit.stepped(copies, 0)),
+            ("route", route.packet()),
+            ("gather", gather.packet()),
+            ("combine", reduction.packet(planes[4].va())),
+        ]
+    };
+    let mut best = |plan: &[Dispatch]| {
+        let took = (0..12).map(|_| runner.submit(plan).unwrap()).min();
+        took.unwrap().as_secs_f64() * 1e6
+    };
+    let copy = || copied_quads(to.va(), from.va(), far / 16).unwrap();
+    const TURNS: usize = 24;
+    let copies = best(&(0..TURNS).map(|_| copy()).collect::<Vec<_>>());
+    for rows in [1, 4, 32, 64, most] {
+        for (name, packet) in steps(rows) {
+            let packet = packet.unwrap();
+            let warm = |turns: usize| vec![packet.clone(); turns];
+            let warm = (best(&warm(TURNS + 1)) - best(&warm(1))) / TURNS as f64;
+            let cold = { 0..TURNS }.flat_map(|_| [copy(), packet.clone()]);
+            let cold = (best(&cold.collect::<Vec<_>>()) - copies) / TURNS as f64;
+            println!("{name}, {rows} rows: warm {warm:.1} us, cold {cold:.1} us");
         }
     }
 }

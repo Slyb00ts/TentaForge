@@ -538,8 +538,8 @@ impl World {
                             (INDEX_WORDS, NANO_INDEX_HEADS)
                         );
                         let keys = index.chunks(NANO_INDEX_COLUMNS).take(visible);
-                        let words = keys.map(|key| sparse_tests::score(&query, &weights, key));
-                        sparse_tests::choice(&words.collect::<Vec<_>>()).to_vec()
+                        let scores = keys.map(|key| sparse_tests::score(&query, &weights, key));
+                        sparse_tests::choice(&scores.collect::<Vec<_>>()).to_vec()
                     } else {
                         let counts = (0..ranks).map(|rank| slice_positions(visible, rank, ranks));
                         counts.map(|count| (0..count as u32).collect()).collect()

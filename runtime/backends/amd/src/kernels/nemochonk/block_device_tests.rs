@@ -38,9 +38,24 @@ pub(super) fn apart(row: &[f32], other: &[f32]) -> f64 {
     distance.sum()
 }
 
+/// The last rows of the exact products over prompts of these lengths. A target on the units cannot say them, since its
+/// experts' downs may lie by their columns.
+fn exact_rows<const N: usize>(file: &str, positions: usize, lengths: [usize; N]) -> [Vec<f32>; N] {
+    let (mut target, _) = loaded_over(file, usize::MAX, false, (1, positions));
+    lengths.map(|length| {
+        target.reset(0).unwrap();
+        let row = target.prompt_block(0, &story(length), true);
+        row.unwrap().unwrap()
+    })
+}
+
 /// The prompt of `length` tokens in one go and under every other cut has one answer and leaves one seat, and the answer is
-/// near the one of the exact products.
-fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usize])]) {
+/// near the `exact` one.
+fn cut_alike(
+    target: &mut NemochonkTarget,
+    (length, exact): (usize, &[f32]),
+    cuts: &[(usize, &[usize])],
+) {
     let ids = story(length);
     let mut known = None;
     for &(most, ends) in [(UNIT_ROWS, &[][..]), (UNIT_ROWS, &[])].iter().chain(cuts) {
@@ -68,11 +83,7 @@ fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usiz
         );
     }
     let (_, coded) = known.unwrap();
-    let units = target.with_units(None);
-    target.reset(0).unwrap();
-    let exact = target.prompt_block(0, &ids, true).unwrap().unwrap();
-    target.with_units(units);
-    let distance = apart(&exact, &coded);
+    let distance = apart(exact, &coded);
     eprintln!("units: {length} tokens: {distance:.6} nats from the exact products");
     assert!(distance < 0.1, "{length} tokens: {distance}");
 }
@@ -81,15 +92,17 @@ fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usiz
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_on_the_units_does_not_depend_on_its_cut() {
-    let mut target = on_units(UNIT_FILE, SEAT);
     // The second card has rows of its own from the 33rd one on.
-    for length in [39, 1024, 1792] {
+    let lengths = [39, 1024, 1792];
+    let exact = exact_rows(UNIT_FILE, SEAT, lengths);
+    let mut target = on_units(UNIT_FILE, SEAT);
+    for (length, exact) in lengths.into_iter().zip(&exact) {
         let cuts = [
             (100, &[][..]),
             (UNIT_ROWS, &[17, length - 1]),
             (1024, &[length / 2]),
         ];
-        cut_alike(&mut target, length, &cuts);
+        cut_alike(&mut target, (length, exact), &cuts);
     }
 }
 
@@ -97,11 +110,13 @@ fn a_block_on_the_units_does_not_depend_on_its_cut() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_that_chooses_does_not_depend_on_its_cut() {
+    let [short, long] = exact_rows(UNIT_FILE, 6000, [2049, 5003]);
     let mut target = on_units(UNIT_FILE, 6000);
-    cut_alike(&mut target, 2049, &[(1024, &[2048]), (300, &[1])]);
+    let cuts = [(1024, &[2048][..]), (300, &[1])];
+    cut_alike(&mut target, (2049, &short), &cuts);
     cut_alike(
         &mut target,
-        5003,
+        (5003, &long),
         &[
             (100, &[]),
             (1024, &[]),
@@ -113,13 +128,16 @@ fn a_block_that_chooses_does_not_depend_on_its_cut() {
 
 /// The same over a file whose matrices have many stored types, with prompts on both sides of the choice.
 fn mixed_types(file: &str) {
+    let lengths = [39, 1024, 2600];
+    let exact = exact_rows(file, 6000, lengths);
     let mut target = on_units(file, 6000);
-    for (length, cuts) in [
-        (39, [(100, &[17][..]), (UNIT_ROWS, &[38])]),
-        (1024, [(100, &[]), (UNIT_ROWS, &[17, 1023])]),
-        (2600, [(300, &[]), (UNIT_ROWS, &[2047, 2050])]),
-    ] {
-        cut_alike(&mut target, length, &cuts);
+    let cuts = [
+        [(100, &[17][..]), (UNIT_ROWS, &[38])],
+        [(100, &[]), (UNIT_ROWS, &[17, 1023])],
+        [(300, &[]), (UNIT_ROWS, &[2047, 2050])],
+    ];
+    for (row, cuts) in lengths.into_iter().zip(&exact).zip(cuts) {
+        cut_alike(&mut target, (row.0, row.1), &cuts);
     }
 }
 
@@ -141,7 +159,7 @@ fn a_block_of_two_bit_types_does_not_depend_on_its_cut() {
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_diagnostic_rate_of_the_units() {
     let mut target = on_units(UNIT_FILE, 8192 + 256);
-    for length in [39, 256, 1024, 2048, 8192] {
+    for length in [39, 256, 1024, 2048, 4096, 8192] {
         let ids = story(length);
         let mut taken = Vec::new();
         for round in 0..9 {
@@ -185,6 +203,7 @@ fn the_stages_of_a_block() {
 #[test]
 #[ignore = "opens /dev/kfd: the pair of R9700, under the cards' locks"]
 fn wide_blocks_do_not_depend_on_their_cut() {
+    let [exact] = exact_rows(UNIT_FILE, 8192, [200]);
     let mut target = on_units(UNIT_FILE, 8192);
     let ids = story(200);
     let mut known = None;
@@ -204,9 +223,6 @@ fn wide_blocks_do_not_depend_on_their_cut() {
     target.reset(0).unwrap();
     target.coded_by(CodeWidth::Int8);
     let narrow = target.prompt_block(0, &ids, true).unwrap().unwrap();
-    target.with_units(None);
-    target.reset(0).unwrap();
-    let exact = target.prompt_block(0, &ids, true).unwrap().unwrap();
     for (name, row) in [("two bytes", wide), ("one byte", narrow)] {
         let distance = apart(&exact, &row);
         eprintln!("wide: {name}: {distance:.9} nats from the exact products");

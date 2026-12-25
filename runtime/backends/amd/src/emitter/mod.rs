@@ -337,8 +337,9 @@ mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_book_product;
 mod nano_coarse_codes;
+mod nano_coarse_list;
 mod nano_coarse_pick;
-mod nano_coarse_pools;
+mod nano_coarse_ranks;
 mod nano_coarse_rows;
 mod nano_delta;
 mod nano_expert_tiles;
@@ -358,6 +359,7 @@ mod nano_int16_iq3xxs;
 mod nano_int16_iq4xs;
 mod nano_int16_iq4xs_up;
 mod nano_int16_mxfp4;
+mod nano_int16_mxfp4_live;
 mod nano_int16_mxfp4_up;
 mod nano_int16_q4k;
 mod nano_int16_q4k_up;
@@ -379,6 +381,7 @@ mod nano_int8_iq3xxs;
 mod nano_int8_iq4xs;
 mod nano_int8_iq4xs_up;
 mod nano_int8_mxfp4;
+mod nano_int8_mxfp4_turned;
 mod nano_int8_mxfp4_up;
 mod nano_int8_q4k;
 mod nano_int8_q4k_up;
@@ -389,6 +392,8 @@ mod nano_int8_q6k_up;
 mod nano_int8_q8;
 mod nano_int8_q8_up;
 mod nano_int8_quantize;
+mod nano_lone_combine;
+mod nano_lone_visit;
 mod nano_product;
 mod nano_product_tiles;
 mod nano_rows_combine;
@@ -398,8 +403,10 @@ mod nano_rows_mix;
 mod nano_rows_visit;
 mod nano_sparse_dots;
 mod nano_sparse_join;
+mod nano_sparse_match;
 mod nano_sparse_norm;
 mod nano_sparse_scores;
+mod nano_sparse_seek;
 mod nano_sparse_select;
 mod nano_sparse_shares;
 mod nano_sparse_sums;
@@ -951,6 +958,8 @@ pub enum Instruction {
     NanoInt16Q8UpProgram,
     NanoInt16Mxfp4Program,
     NanoInt16Mxfp4UpProgram,
+    NanoInt8Mxfp4TurnedProgram,
+    NanoInt16Mxfp4LiveProgram,
     NanoInt16Q6kProgram,
     NanoInt16Q6kUpProgram,
     NanoInt16Iq3sProgram,
@@ -975,6 +984,8 @@ pub enum Instruction {
     NanoStepRouteProgram,
     NanoStepRatesProgram,
     NanoStepStoreProgram,
+    NanoLoneVisitProgram,
+    NanoLoneCombineProgram,
     NanoStepVisitProgram,
     NanoStepCombineProgram,
     NanoStepMixProgram,
@@ -989,6 +1000,8 @@ pub enum Instruction {
     NanoSparseNormProgram,
     NanoSparseTurnProgram,
     NanoSparseScoresProgram,
+    NanoSparseSeekProgram,
+    NanoSparseMatchProgram,
     NanoSparseSelectProgram,
     NanoSparseDotsProgram,
     NanoSparseSharesProgram,
@@ -1002,7 +1015,8 @@ pub enum Instruction {
     NanoUnsureMixProgram,
     NanoUnsureDeltaProgram,
     NanoCoarseCodesProgram,
-    NanoCoarsePoolsProgram,
+    NanoCoarseRanksProgram,
+    NanoCoarseListProgram,
     NanoCoarseRowsProgram,
     NanoCoarsePickProgram,
     DeltaRuleProgram,
@@ -9628,6 +9642,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_int16_mxfp4_up::program());
                 return Ok(());
             }
+            Instruction::NanoInt8Mxfp4TurnedProgram => {
+                output.extend_from_slice(&nano_int8_mxfp4_turned::program());
+                return Ok(());
+            }
+            Instruction::NanoInt16Mxfp4LiveProgram => {
+                output.extend_from_slice(&nano_int16_mxfp4_live::program());
+                return Ok(());
+            }
             Instruction::NanoInt16Q6kProgram => {
                 output.extend_from_slice(&nano_int16_q6k::program());
                 return Ok(());
@@ -9724,6 +9746,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_step_store::program());
                 return Ok(());
             }
+            Instruction::NanoLoneVisitProgram => {
+                output.extend_from_slice(&nano_lone_visit::program());
+                return Ok(());
+            }
+            Instruction::NanoLoneCombineProgram => {
+                output.extend_from_slice(&nano_lone_combine::program());
+                return Ok(());
+            }
             Instruction::NanoStepVisitProgram => {
                 output.extend_from_slice(&nano_step_visit::program());
                 return Ok(());
@@ -9780,6 +9810,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_sparse_scores::program());
                 return Ok(());
             }
+            Instruction::NanoSparseSeekProgram => {
+                output.extend_from_slice(&nano_sparse_seek::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseMatchProgram => {
+                output.extend_from_slice(&nano_sparse_match::program());
+                return Ok(());
+            }
             Instruction::NanoSparseSelectProgram => {
                 output.extend_from_slice(&nano_sparse_select::program());
                 return Ok(());
@@ -9824,8 +9862,12 @@ impl Emitter {
                 output.extend_from_slice(&nano_coarse_codes::program());
                 return Ok(());
             }
-            Instruction::NanoCoarsePoolsProgram => {
-                output.extend_from_slice(&nano_coarse_pools::program());
+            Instruction::NanoCoarseRanksProgram => {
+                output.extend_from_slice(&nano_coarse_ranks::program());
+                return Ok(());
+            }
+            Instruction::NanoCoarseListProgram => {
+                output.extend_from_slice(&nano_coarse_list::program());
                 return Ok(());
             }
             Instruction::NanoCoarseRowsProgram => {
@@ -12174,6 +12216,12 @@ impl Emitter {
     pub fn emit_nano_int16_mxfp4_up(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_int16_mxfp4_up(self)
     }
+    pub fn emit_nano_int8_mxfp4_turned(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_mxfp4_turned(self)
+    }
+    pub fn emit_nano_int16_mxfp4_live(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_mxfp4_live(self)
+    }
     pub fn emit_nano_int16_q6k(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_int16_q6k(self)
     }
@@ -12246,6 +12294,12 @@ impl Emitter {
     pub fn emit_nano_step_store(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_step_store(self)
     }
+    pub fn emit_nano_lone_visit(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_visit(self)
+    }
+    pub fn emit_nano_lone_combine(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_combine(self)
+    }
     pub fn emit_nano_step_visit(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_step_visit(self)
     }
@@ -12288,6 +12342,12 @@ impl Emitter {
     pub fn emit_nano_sparse_scores(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_scores(self)
     }
+    pub fn emit_nano_sparse_seek(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_seek(self)
+    }
+    pub fn emit_nano_sparse_match(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_match(self)
+    }
     pub fn emit_nano_sparse_select(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_select(self)
     }
@@ -12321,8 +12381,11 @@ impl Emitter {
     pub fn emit_nano_coarse_codes(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_coarse_codes(self)
     }
-    pub fn emit_nano_coarse_pools(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_coarse_pools(self)
+    pub fn emit_nano_coarse_ranks(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_coarse_ranks(self)
+    }
+    pub fn emit_nano_coarse_list(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_coarse_list(self)
     }
     pub fn emit_nano_coarse_rows(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_coarse_rows(self)
@@ -14322,6 +14385,12 @@ fn nano_int16_mxfp4_program() -> [Instruction; 1] {
 fn nano_int16_mxfp4_up_program() -> [Instruction; 1] {
     [Instruction::NanoInt16Mxfp4UpProgram]
 }
+fn nano_int8_mxfp4_turned_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Mxfp4TurnedProgram]
+}
+fn nano_int16_mxfp4_live_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Mxfp4LiveProgram]
+}
 fn nano_int16_q6k_program() -> [Instruction; 1] {
     [Instruction::NanoInt16Q6kProgram]
 }
@@ -14394,6 +14463,12 @@ fn nano_step_rates_program() -> [Instruction; 1] {
 fn nano_step_store_program() -> [Instruction; 1] {
     [Instruction::NanoStepStoreProgram]
 }
+fn nano_lone_visit_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneVisitProgram]
+}
+fn nano_lone_combine_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneCombineProgram]
+}
 fn nano_step_visit_program() -> [Instruction; 1] {
     [Instruction::NanoStepVisitProgram]
 }
@@ -14436,6 +14511,12 @@ fn nano_sparse_turn_program() -> [Instruction; 1] {
 fn nano_sparse_scores_program() -> [Instruction; 1] {
     [Instruction::NanoSparseScoresProgram]
 }
+fn nano_sparse_seek_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseSeekProgram]
+}
+fn nano_sparse_match_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseMatchProgram]
+}
 fn nano_sparse_select_program() -> [Instruction; 1] {
     [Instruction::NanoSparseSelectProgram]
 }
@@ -14469,8 +14550,11 @@ fn nano_unsure_delta_program() -> [Instruction; 1] {
 fn nano_coarse_codes_program() -> [Instruction; 1] {
     [Instruction::NanoCoarseCodesProgram]
 }
-fn nano_coarse_pools_program() -> [Instruction; 1] {
-    [Instruction::NanoCoarsePoolsProgram]
+fn nano_coarse_ranks_program() -> [Instruction; 1] {
+    [Instruction::NanoCoarseRanksProgram]
+}
+fn nano_coarse_list_program() -> [Instruction; 1] {
+    [Instruction::NanoCoarseListProgram]
 }
 fn nano_coarse_rows_program() -> [Instruction; 1] {
     [Instruction::NanoCoarseRowsProgram]
