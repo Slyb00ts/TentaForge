@@ -8603,10 +8603,21 @@ fn encode_live_rows(segments: &[EncodeSegment<'_>]) -> usize {
         .unwrap_or(0)
 }
 
-/// **A packed encode pass computes the tiles that hold an input and not the power of two above
-/// them** (TF-P02-104): the wide `Q8_0` product indexes its token tiles by a shift and a mask, so a pass
-/// of 566 rows is cut as 1,024 and its products computed 1,024 rows, the request twice as long as one of
-/// 512 rows. A product (`Q4_0`, `Q5_K`, `Q6_K` or `Q8_0`, wide or the 32-token tile) whose live rows need fewer tiles than it has is replaced by one dispatch for
+/// **The rows of a prompt pass up to its last token's**: `real` for a lone prompt's, and in a packed one the end of its
+/// last run's tokens. The rows past them are padding.
+fn token_rows(pass: Pass<'_>, real: usize) -> usize {
+    let ends = pass
+        .runs()
+        .into_iter()
+        .flatten()
+        .map(|run| run.start + run.real);
+    ends.max().unwrap_or(real)
+}
+
+/// **A packed encode pass and a prompt's last pass compute the tiles that hold a token and not the power of two above
+/// them** (TF-P02-104; prompts since 2026-12-25, TF-P02-142): the wide `Q8_0` product indexes its token tiles by a shift
+/// and a mask, so a pass of 566 rows is cut as 1,024 and its products computed 1,024 rows, the request twice as long as one
+/// of 512 rows; 160 tokens of Qwen3.8 27B took the 157 ms of 256 on one R9700, where 128 take 85. A product (`Q4_0`, `Q5_K`, `Q6_K` or `Q8_0`, wide or the 32-token tile) whose live rows need fewer tiles than it has is replaced by one dispatch for
 /// each set bit of the tiles it needs (566 rows: 5 tiles of 128, a dispatch of 4 and one of 1), each a
 /// power of two of whole tiles, over its own span of the activation and of the output: the program,
 /// its steps and its sums are the product's, so every row is the bits the whole product answers
@@ -8614,7 +8625,7 @@ fn encode_live_rows(segments: &[EncodeSegment<'_>]) -> usize {
 /// `examples/product-row-exactness.rs`). The rows past the live ones are filler that no row of an input reads
 /// (the attention reads each input's own rows), so they are left as they were. The parts after the
 /// first start beside it: they read what the whole product read and write rows it does not.
-pub(super) fn split_encode_products(plan: &mut Vec<Dispatch>, live: usize) {
+pub(super) fn split_padded_products(plan: &mut Vec<Dispatch>, live: usize) {
     if live == 0 {
         return;
     }
@@ -8634,6 +8645,12 @@ pub(super) fn split_encode_products(plan: &mut Vec<Dispatch>, live: usize) {
         };
         let needed = (live as u64).div_ceil(tile);
         let tiles = word(&dispatch, 36) + 1;
+        // **a product of fewer rows than the pass is a part of one**: a chunk of a stream read, which its own planner
+        // cut to the chunk's rows (`stream_read_plan`), or a part this function made before
+        if needed > tiles {
+            split.push(dispatch);
+            continue;
+        }
         let whole = tiles.is_power_of_two()
             && word(&dispatch, 32) == u64::from(tiles.trailing_zeros())
             && u64::from(dispatch.workgroups).is_multiple_of(tiles);
@@ -8698,6 +8715,8 @@ pub(super) fn split_encode_products(plan: &mut Vec<Dispatch>, live: usize) {
             let (program, narrow_tile, one_tile) =
                 crate::kernels::product::matrix_program(plane, pass_tokens, false);
             let count = narrow_rest.div_ceil(narrow_tile as u64).next_power_of_two();
+            // a contraction cut into slices runs its grid once a slice (`product::slice_contraction`)
+            let slices = word(&dispatch, crate::kernels::product::SLICE_ARGUMENT) & 0xffff_ffff;
             let mut part = dispatch.clone();
             part.program = program;
             let moved = [
@@ -8713,7 +8732,8 @@ pub(super) fn split_encode_products(plan: &mut Vec<Dispatch>, live: usize) {
                     }
                 }
             }
-            part.workgroups = u32::try_from(u64::from(one_tile) * count).unwrap_or(u32::MAX);
+            part.workgroups =
+                u32::try_from((u64::from(one_tile) * count) << slices).unwrap_or(u32::MAX);
             part.barrier = dispatch.barrier && first;
             split.push(part);
         }
@@ -13859,13 +13879,20 @@ impl ScheduleEngine {
         // the `down`-and-inject contraction cut in slices by the plane's shape alone, every pass the same
         let shift = crate::kernels::product::contraction_slices(&down_plane);
         let slice_bytes = (scratch.layout.mix_slice * 4) as u32;
+        // a product's token tiles are a power of two of them: a prompt's rows, or its last chunk's, may be any whole
+        // number of key tiles, and the tiles past them are cut off
+        let wide = |rows: usize| if rows == 1 { 1 } else { batch_width(rows) };
         let down = move |activation: u64, output: u64, rows: usize| {
-            let mut product = gemm(&down_plane, output, activation, down_base, rows);
+            let mut product = gemm(&down_plane, output, activation, down_base, wide(rows));
             crate::kernels::product::slice_contraction(&mut product, shift, slice_bytes);
-            vec![product]
+            let mut products = vec![product];
+            split_padded_products(&mut products, rows);
+            products
         };
         let up = move |activation: u64, output: u64, rows: usize| {
-            vec![gemm(&up_plane, output, activation, up_base, rows)]
+            let mut products = vec![gemm(&up_plane, output, activation, up_base, wide(rows))];
+            split_padded_products(&mut products, rows);
+            products
         };
         stream_layer::read(
             scratch,
@@ -14396,12 +14423,14 @@ impl ScheduleEngine {
             scratch.at(layout.quarter),
             scratch.at(layout.quarter) + ((slice << shift) * 4) as u64,
         );
+        // (the products' token tiles are a power of two of them: the pass cuts off what lies past its rows)
+        let wide = if count == 1 { 1 } else { batch_width(count) };
         let mut gate_product = gemm(
             &gate,
             gate_at,
             self.working.core.half_hidden.va(),
             bases[0],
-            count,
+            wide,
         );
         crate::kernels::product::slice_contraction(&mut gate_product, shift, (slice * 4) as u32);
         // **The shared expert and the router are two chains that read the same input and nothing of each other**, so
@@ -14412,7 +14441,7 @@ impl ScheduleEngine {
             up_at,
             self.working.core.half_hidden.va(),
             bases[1],
-            count,
+            wide,
         );
         crate::kernels::product::slice_contraction(&mut up_product, shift, (slice * 4) as u32);
         up_product.barrier = false;
@@ -14421,7 +14450,7 @@ impl ScheduleEngine {
             self.working.core.projected.va(),
             self.working.core.half_feed.va(),
             bases[2],
-            count,
+            wide,
         );
         // **One row's shared expert folds its two elementwise steps into its products** (`gemm_q8::stream_fold`): the
         // last wave of the gate and up products to store a key writes `half(silu(gate) · up)` (`OP_SILU_MUL`'s bits),
@@ -16504,7 +16533,7 @@ impl ScheduleEngine {
         let cut_segment = if encode.is_none() && tokens.len() <= pass_rows {
             self.cut_segment_of(
                 &[(self.seat, base, tokens, decide_next_token)],
-                prefill_width(tokens.len(), pass_rows),
+                self.computed_rows(tokens.len(), prefill_width(tokens.len(), pass_rows)),
             )
         } else {
             None
@@ -16732,6 +16761,15 @@ impl ScheduleEngine {
         self.cut_layers = layers;
     }
 
+    /// **The rows a prompt pass of `count` computes**: up to its last token's ([`token_rows`]), to a whole key tile, which
+    /// is appended whole. A tensor group computes them all, whose ranks meet over the pass.
+    fn computed_rows(&self, tokens: usize, count: usize) -> usize {
+        if self.tensor.is_some() || crate::kernels::working::keeps_padding() {
+            return count;
+        }
+        tokens.next_multiple_of(KV_BLOCK_POSITIONS).min(count)
+    }
+
     /// **The layers a lone prompt pass of `tokens` from `base` on the selected seat runs before its cut** (ABI 80): where
     /// the word carries a budget ([`Self::prompt_cut`]) and the engine cuts the seat's pass ([`Self::cuts_prompt_passes`]),
     /// the layers from where a cut of the same call on the same record, blocks and folded positions left it (else the
@@ -16739,7 +16777,7 @@ impl ScheduleEngine {
     ///
     /// **A packed pass of several seats' chunks is cut alike** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed
     /// call's cut): `runs` (each chunk's seat, first position, tokens and whether it decides, in the pass's order) of
-    /// `rows` rows, at most the records the cut regions hold ([`stream_layer::CutRecord`]), every seat one the engine cuts.
+    /// `rows` rows without its padding, at most the records the cut regions hold ([`stream_layer::CutRecord`]), every seat one the engine cuts.
     fn cut_segment_of(
         &mut self,
         runs: &[(usize, usize, &[u32], bool)],
@@ -17179,6 +17217,17 @@ impl ScheduleEngine {
             .map(|_| crate::kernels::qwen::GEMM_MXFP4_SHARED_TOKENS_PER_TILE)
     }
 
+    /// **The rows a run of `tokens` takes of a packed prompt pass**: its tokens to a whole key tile, so the next run stands
+    /// right behind them (2026-12-25; before, its own pass's power of two, and a tail of 160 tokens took 256 rows). Under
+    /// the FP8 prompt mode still its own pass's width, by which that mode picks the run's arithmetic
+    /// ([`Self::packing_split`]).
+    fn packed_width(&self, tokens: usize) -> usize {
+        if self.packing_split().is_some() || crate::kernels::working::keeps_padding() {
+            return prefill_width(tokens, self.chunk());
+        }
+        tokens.next_multiple_of(KV_BLOCK_POSITIONS)
+    }
+
     /// **The rows one packed prompt pass of this engine holds**: the width its buffers are cut
     /// for, which is its prompt pass's.
     #[must_use]
@@ -17193,8 +17242,8 @@ impl ScheduleEngine {
     /// Every chunk is admitted as [`Self::prefill_span`] admits it — its tokens inside the
     /// vocabulary, its padded positions inside the cache, its seat not waiting for a verify's
     /// commit and holding exactly `base` positions — and the seats are distinct, before anything
-    /// moves. Each run is then cut at the width that chunk's own pass is cut at
-    /// ([`prefill_width`]), padded with its own last token, and stands at a whole tile of the
+    /// moves. Each run is then as wide as its tokens to a whole key tile ([`Self::packed_width`]),
+    /// padded with its own last token, and stands at a whole tile of the
     /// pass; the products and every per-row stage run over the whole pass, row by row, and every
     /// per-seat stage — the head preparation, the cache append, the prompt attention, the
     /// convolution and the recurrence — runs each run's own dispatch, so every row computes what
@@ -17260,7 +17309,7 @@ impl ScheduleEngine {
             }
             self.admit_not_pending(seat)?;
             self.admit_base(seat, *base)?;
-            let width = prefill_width(tokens.len(), chunk);
+            let width = self.packed_width(tokens.len());
             runs.push(PromptRun {
                 seat,
                 first: *base,
@@ -17306,7 +17355,9 @@ impl ScheduleEngine {
             .iter()
             .map(|(seat, tokens, base, decides)| (seat.index(), *base, *tokens, *decides))
             .collect();
-        let cut_segment = self.cut_segment_of(&cut_runs, count);
+        // (the runs stand in the pass's order, so the last one's tokens end the rows it computes)
+        let live = self.computed_rows(runs.last().map_or(at, |run| run.start + run.real), count);
+        let cut_segment = self.cut_segment_of(&cut_runs, live);
         let goes_on = cut_segment.as_ref().is_some_and(|segment| segment.from > 0);
         self.clear_at_submission(if goes_on { &[] } else { &starting });
         let started = Instant::now();
@@ -21493,6 +21544,12 @@ impl ScheduleEngine {
             crate::kernels::round_clock::mark("pass.framing", 0);
         }
         let mut tensor = self.tensor_frame(count, chain.as_ref().map(|next| next.page))?;
+        // the rows this pass computes: a stream's reads and writes, the experts and the products leave the rest out
+        let live = if encode.is_none() && pass.is_prompt() {
+            self.computed_rows(token_rows(pass, real), count)
+        } else {
+            count
+        };
         if verify.is_some() {
             crate::kernels::round_clock::mark("pass.met", 0);
         }
@@ -22038,7 +22095,7 @@ impl ScheduleEngine {
                     self.stream_read_plan(
                         2 * index,
                         &parts.attn,
-                        count,
+                        live,
                         work.core.normed.va(),
                         before,
                     )
@@ -24058,7 +24115,7 @@ impl ScheduleEngine {
                         combine,
                         pair_tiles: tensor.is_none(),
                     },
-                    count,
+                    live,
                     // **A batched step of up to eight requests routes its real rows alone**: the pass is padded to
                     // its sixteen-row tile, and the padding's experts (a copy of the last request's, never read)
                     // took the sixteen-row tile road; its real rows run a pair a tile over the one-row products,
@@ -24067,7 +24124,7 @@ impl ScheduleEngine {
                     // (a rank's shares run the pass's tile, as a routed group's do)
                     match pass.steps() {
                         Some(_) if real <= routed::PAIR_ROWS && tensor.is_none() => real,
-                        _ => count,
+                        _ => live,
                     },
                 );
                 match feed {
@@ -24186,7 +24243,7 @@ impl ScheduleEngine {
                         router: self.vector_va + routed.router * 4,
                         planes,
                     },
-                    count,
+                    live,
                 ));
                 continue;
             }
@@ -24421,7 +24478,7 @@ impl ScheduleEngine {
             match self.stream_read_plan(
                 2 * shape.layers,
                 &parts.final_mix,
-                count,
+                live,
                 work.core.hidden.va(),
                 pending_write.take(),
             ) {
@@ -24702,6 +24759,9 @@ impl ScheduleEngine {
         if tensor.is_none() {
             narrow_products(&mut plan, real);
         }
+        if live < count {
+            split_padded_products(&mut plan, live);
+        }
         if tensor.is_none()
             && let Some(tail) = encode.as_ref()
         {
@@ -24714,7 +24774,7 @@ impl ScheduleEngine {
             } else {
                 live.min(real)
             };
-            split_encode_products(&mut plan, live);
+            split_padded_products(&mut plan, live);
         }
         // **A pass with a row of the staged table is the staged road's** (`kv_stage`): one card's
         // whole pass, waited, cut at every attention layer. No other road reads the window, so a
@@ -24956,7 +25016,7 @@ impl ScheduleEngine {
                 let ran = segment.to - segment.from;
                 let deepest =
                     { segment.runs.iter() }.map(|(_, first, tokens, _)| first + tokens.len());
-                let call = (count, deepest.max().unwrap_or_default());
+                let call = (live, deepest.max().unwrap_or_default());
                 self.layer_prices.told(call, ran, segment_began.elapsed());
                 let runs = segment
                     .runs
@@ -24983,8 +25043,9 @@ impl ScheduleEngine {
         }
         // (and so does a pass that ran whole under its budget: a price that is too low stood until some pass stopped)
         if let Some(deepest) = whole.filter(|_| pass.is_prompt() && !deferring) {
+            let call = (live, deepest);
             self.layer_prices
-                .told((count, deepest), self.shape.layers, segment_began.elapsed());
+                .told(call, self.shape.layers, segment_began.elapsed());
         }
         // a tensor group's streamed pass ran: its copies are waited for (one card's, in its own road)
         if stream.is_some() && self.tensor.is_some() {
@@ -34170,7 +34231,7 @@ mod s18_rewrite_tests {
                 .map_or(0, |(_, value)| *value)
         };
         let mut plan = vec![product("Q8GemmF16", 8), product("Q8GemmF16T32", 8)];
-        split_encode_products(&mut plan, 566);
+        split_padded_products(&mut plan, 566);
         assert_eq!(
             plan.len(),
             3,
@@ -34208,7 +34269,7 @@ mod s18_rewrite_tests {
             (384, 2, 2),
         ] {
             let mut whole = vec![product("Q8GemmF16", 8)];
-            split_encode_products(&mut whole, live);
+            split_padded_products(&mut whole, live);
             assert_eq!(whole.len(), parts, "{live} live rows");
             assert_eq!(
                 word(&whole[0], 36) + 1,
@@ -34218,7 +34279,7 @@ mod s18_rewrite_tests {
         }
         // a ragged last tile of half the wide tile or fewer runs as the narrow tiles over the rows after the wide ones
         let mut ragged = vec![product("Q8GemmF16", 8)];
-        split_encode_products(&mut ragged, 131);
+        split_padded_products(&mut ragged, 131);
         assert_eq!(ragged.len(), 2);
         assert_eq!(ragged[0].program, by_name("Q8GemmF16"));
         assert_eq!(word(&ragged[0], 36) + 1, 1);
@@ -34231,13 +34292,47 @@ mod s18_rewrite_tests {
         assert_eq!(word(&ragged[1], 16), 0x30_0000 + 8 * 8 * 8_192);
         assert_eq!(word(&ragged[1], 36), 0, "one narrow tile");
         let mut wider = vec![product("Q8GemmF16", 8)];
-        split_encode_products(&mut wider, 128 + 40);
+        split_padded_products(&mut wider, 128 + 40);
         assert_eq!(
             wider[1].program,
             by_name("Q8GemmF16T32"),
             "40 rows past the tile: two 32-token tiles"
         );
         assert_eq!(word(&wider[1], 36), 1);
+        // a chunk of a stream read holds four tiles of a pass of 800 rows: it is no whole product of the pass, whose 32
+        // rows past the last tile are not the chunk's to compute (before, two tiles more ran past the chunk's rows)
+        let mut chunk = vec![product("Q8GemmF16", 4)];
+        split_padded_products(&mut chunk, 800);
+        assert_eq!(
+            chunk.len(),
+            1,
+            "a chunk's product is left as its planner cut it"
+        );
+        assert_eq!(word(&chunk[0], 36) + 1, 4);
+        // and so are the parts a first split made
+        for live in [88, 131, 300, 566, 600] {
+            let mut once = vec![product("Q8GemmF16", 8)];
+            split_padded_products(&mut once, live);
+            let parts: Vec<_> = once
+                .iter()
+                .map(|part| (part.workgroups, word(part, 36)))
+                .collect();
+            split_padded_products(&mut once, live);
+            let again: Vec<_> = once
+                .iter()
+                .map(|part| (part.workgroups, word(part, 36)))
+                .collect();
+            assert_eq!(again, parts, "{live} live rows, split twice");
+        }
+        // a contraction cut into four slices keeps them in every part, the narrow tiles' included
+        let mut sliced = vec![product("Q8GemmF16", 8)];
+        split_padded_products(&mut sliced, 131);
+        let whole: Vec<u32> = sliced.iter().map(|part| part.workgroups).collect();
+        let mut sliced = vec![product("Q8GemmF16", 8)];
+        crate::kernels::product::slice_contraction(&mut sliced[0], 2, 4_096);
+        split_padded_products(&mut sliced, 131);
+        let cut: Vec<u32> = sliced.iter().map(|part| part.workgroups >> 2).collect();
+        assert_eq!(cut, whole, "each part's grid once a slice");
     }
 
     #[test]

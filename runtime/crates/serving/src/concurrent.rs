@@ -839,6 +839,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     round_rows: [usize; 2],
     /// Whether the open round steps one client ahead of others' first tokens ([`Self::steps_before_first_tokens`]).
     round_leads: bool,
+    /// Whether the last round was over when it was asked for, and its time no price ([`Self::note_round_turn`]).
+    round_was_over: bool,
     /// The time the open round's own turns have taken so far ([`Self::round_cost`]); `None` outside a round.
     round_spent: Option<std::time::Duration>,
     /// **The runtime's device passes when the open round began** ([`crate::ports::FlowRuntime::device_passes`]): a
@@ -992,6 +994,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             row_prices: tenta_schedule::planner::RowPrices::default(),
             round_rows: [0; 2],
             round_leads: false,
+            round_was_over: false,
             round_spent: None,
             round_passes: 0,
             rounds_stepped: 0,
@@ -3166,6 +3169,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 self.last_offer = self.offer_before;
                 return;
             }
+            // **A client counts from text to text, the gap from offer to offer.** The text of a round that was over when it was
+            // asked for comes with the offer, so the gap to the next text began a round sooner, and the round's time is no price
+            // (32 writers of Gemma 4 31B beside a 12.6K prompt on one R9700: 2 ms of a round of 48 left the prompts the whole
+            // gap, and the next text came 171 ms behind it, TF-P02-142). Two such rounds in a row are a price that fell.
+            let over = { self.row_prices.over_before(self.round_rows[0], round) }
+                .filter(|_| !self.round_was_over);
+            self.round_was_over = over.is_some();
+            if let Some(sooner) = over {
+                self.last_offer = self.last_offer.and_then(|offer| offer.checked_sub(sooner));
+            }
             let share = self
                 .rules
                 .decode_gap
@@ -3179,7 +3192,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 });
             self.gap_owed = share.map_or(std::time::Duration::ZERO, |share| share.owes());
             self.gap_written = std::time::Duration::ZERO;
-            if round_was_walked(passes.wrapping_sub(self.round_passes)) {
+            if over.is_some() || round_was_walked(passes.wrapping_sub(self.round_passes)) {
                 return;
             }
             self.round_cost = Some(

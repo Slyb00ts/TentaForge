@@ -714,6 +714,70 @@ fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass_on_a_pair() {
     pass_width_bits(true);
 }
 
+/// **A Qwen4 prompt computes the rows that hold a token, and its padding moves no bit** (TF-P02-142): each length is
+/// prefilled with its padding computed (`working::KEEPS_PADDING`) and without, the reads, the products and the experts
+/// alike, and answers the same row and the same [`STEPS`] rows behind it. The lengths end in a read's first chunk, in a
+/// later one, a few rows into a tile (the narrow tiles) and far into one, within one pass and behind a whole one.
+///
+/// **Mutations caught:** a read's chunk split as if it were the pass (800 rows: the chunk of 512 ran two tiles past its
+/// rows), and a narrow tile without its contraction's slices (every length whose last tile is half empty).
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_prompts_leave_their_padding_out() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load_on(None, 4_096, &QUESTIONS, false) else {
+        return;
+    };
+    let mut moved = Vec::new();
+    for length in [40, 72, 136, 160, 300, 552, 600, 800, 1_100, 1_300, 2_600] {
+        let prompt: Vec<u32> = (0..)
+            .flat_map(|at| loaded.prompts[at % SEATS].clone())
+            .take(length)
+            .collect();
+        let (mut answers, mut least) = (Vec::new(), [f64::MAX; 2]);
+        for (at, keeps) in [true, false, false, true].into_iter().enumerate() {
+            crate::kernels::working::KEEPS_PADDING
+                .store(keeps, std::sync::atomic::Ordering::Relaxed);
+            let began = std::time::Instant::now();
+            let row = loaded.prompt_run(0, &prompt);
+            let took = began.elapsed().as_secs_f64() * 1e3;
+            least[usize::from(!keeps)] = least[usize::from(!keeps)].min(took);
+            assert!(
+                row.iter().all(|value| value.is_finite()),
+                "a row of numbers: start {at}"
+            );
+            let (mut token, mut rows) = (argmax(&row), vec![row]);
+            for step in 0..STEPS {
+                let row = loaded
+                    .steps(&[(0, token, (length + step) as u64)])
+                    .into_iter()
+                    .next()
+                    .expect("a row");
+                token = argmax(&row);
+                rows.push(row);
+            }
+            answers.push(rows);
+        }
+        crate::kernels::working::KEEPS_PADDING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let differ: usize = answers[1..]
+            .iter()
+            .flat_map(|rows| rows.iter().zip(&answers[0]))
+            .map(|(row, first)| differing(row, first))
+            .sum();
+        println!(
+            "qwen4 padding length={length} padded_ms={:.1} live_ms={:.1} values_apart={differ}",
+            least[0], least[1]
+        );
+        if differ > 0 {
+            moved.push(length);
+        }
+    }
+    drop(loaded);
+    executor::reset();
+    assert!(moved.is_empty(), "another bit at {moved:?} tokens");
+}
+
 /// The body of [`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`], on one card or the pair.
 fn pass_width_bits(pair: bool) {
     let _lock = executor::plugin_lock();

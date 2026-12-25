@@ -61,6 +61,19 @@ pub const fn longest_pass() -> usize {
     crate::kernels::precision::FP8_PROMPT_PASS
 }
 
+/// **Computes a prompt pass's padding too**, as every pass did before 2026-12-25: what a device test compares against.
+#[cfg(test)]
+pub(crate) static KEEPS_PADDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a device test asked for the padding ([`KEEPS_PADDING`]); never outside a test.
+pub(crate) fn keeps_padding() -> bool {
+    #[cfg(test)]
+    return KEEPS_PADDING.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
+
 /// **The widths one pass is cut for.**
 ///
 /// Every field is a fact about the model, and [`Widths::of`] is the one derivation of them from a

@@ -249,6 +249,16 @@ impl RowPrices {
         next.unwrap_or_default()
             .saturating_sub(last.unwrap_or_default())
     }
+
+    /// **How much sooner than its rows cost a round of `rows` ended that was over when it was asked for**: one that took
+    /// `spent`, under a quarter of their price or of the nearest smaller round's, which is no higher. It ran on the device
+    /// behind a prompt's call. `None` for every other round (one without drafts takes about half of one with them).
+    #[must_use]
+    pub fn over_before(&self, rows: usize, spent: Duration) -> Option<Duration> {
+        let seen = self.0.partition_point(|(seen, _)| *seen <= rows);
+        let (_, price) = self.0.get(seen.checked_sub(1)?)?;
+        (spent < *price / 4).then(|| *price - spent)
+    }
 }
 
 /// **What prompts get of one decode gap** where the backend cuts packed calls (ABI 82, the ADR-0013 amendment of 2026-12-11
@@ -3907,5 +3917,9 @@ mod tests {
         close.told(2, ms(34));
         assert_eq!(close.of(2), Some(ms(19)));
         assert_eq!(close.of(4), Some(ms(38)), "a row costs no more than it did");
+        // 1 row costs 9 and 2 rows 19: 3 rows cost no less than 2
+        let over = |rows, spent| close.over_before(rows, ms(spent));
+        assert_eq!([over(1, 2), over(3, 2)], [Some(ms(7)), Some(ms(17))]);
+        assert_eq!([over(1, 3), over(2, 5), over(0, 0)], [None; 3]);
     }
 }

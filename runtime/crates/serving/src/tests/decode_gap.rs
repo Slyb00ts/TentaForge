@@ -1355,6 +1355,83 @@ fn calls_of_one_gap_share_one_share_and_a_prompt_moves_in_every_gap() {
     }
 }
 
+/// **A round that was over when it was asked for leaves the prompts no more of the gap** (TF-P02-142): rounds take 48 ms
+/// beside a gap of 125, so every call behind a round is offered 77. One round in the middle ran behind the call before it and
+/// takes 2 ms. Its text came with the offer, so the call behind it is offered 77 as well, and the round's price stands.
+///
+/// **Mutation caught.** Measuring the gap from the offer whatever the round took (`over_before` left out) offers the call
+/// 123 ms, and the decoder's next text comes 171 ms behind its last; taking the 2 ms for a price leaves less than 48.
+#[test]
+fn a_round_that_was_over_when_asked_for_leaves_the_prompts_no_more_of_the_gap() {
+    let round = Duration::from_millis(48);
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600], vec![1, 0, 1, 0]])
+        .pausing_prefill_per_token(Duration::from_millis(1))
+        .pausing_decode(round)
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(2)
+        .cutting_packed_passes()
+        .counting_passes();
+    let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(125)),
+        prefill_call_rows: 128,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 1,
+            least: 1,
+            seats: 1,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    world.seat(&prompt_of(100)).expect("the prompt, seat 1");
+    let (mut early, mut offers) = (None, 0);
+    for _ in 0..100_000 {
+        // the round behind the third offer is over when it is asked for
+        let decoded = {
+            let steps = world.steps.borrow();
+            offers = steps.cut_offers.len();
+            steps
+                .order
+                .iter()
+                .filter(|step| **step == (0, StepKind::Decode))
+                .count()
+        };
+        if offers == 3 && early.is_none() {
+            early = Some(decoded);
+        }
+        let is_over = early == Some(decoded);
+        world.steps.borrow_mut().decode_pause = if is_over {
+            Duration::from_millis(2)
+        } else {
+            round
+        };
+        if world.advance().expect("a turn") == Turn::Idle || offers >= 8 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    let budgets: Vec<u16> = steps
+        .cut_offers
+        .iter()
+        .map(|(budget, _, _)| *budget)
+        .collect();
+    assert!(early.is_some() && offers >= 8, "{budgets:?}");
+    assert!(
+        budgets.iter().skip(1).all(|budget| *budget <= 77),
+        "{budgets:?}"
+    );
+    assert_eq!(world.serving.decode_gap_counts().2, Some(round));
+}
+
 /// **A slice beside decoders lasts as long as the gap's share, however short its hold**: a pass that spent the hold leaves
 /// the rest of the share to the next call, and so does the last pass of a prompt.
 ///

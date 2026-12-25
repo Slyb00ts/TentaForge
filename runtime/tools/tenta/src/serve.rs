@@ -7842,7 +7842,14 @@ impl ServingHost {
                 let mut put_off: Vec<Waiting> = Vec::new();
                 // A put-off request keeps its seat in the count (critic M2): the requests behind it
                 // do not take the seats it will be seated in once its leader published.
-                while open[index].len() + put_off.len() < room[index]
+                // **Nobody is seated inside a round**, between two of its rows: the words that seat a request wait for the
+                // round in flight behind it, and the rows not taken yet stood ready all that while. A turn waits on the
+                // device for most of a round, so a request that came meanwhile was seated right behind the round's first
+                // row: one client had its text, the others theirs a round later, two at once (36 rounds of 1,064 in the
+                // chats of 40 people on Qwen3.8 27B, one R9700, 2026-12-25).
+                let between_rounds = open[index].is_empty() || drivers[index].at_round_boundary();
+                while between_rounds
+                    && open[index].len() + put_off.len() < room[index]
                     && !seating.is_over(
                         pass_began.elapsed(),
                         a_decoder_waits,
@@ -10604,6 +10611,41 @@ pub(crate) mod tests {
         asked_promises: Option<Rc<RefCell<Vec<usize>>>>,
         /// The recurrent snapshot store this executor answers it holds: none by default, a dense model's answer.
         snapshot_store: Option<tenta_serving::prefix_cache::SnapshotStore>,
+        /// The batched rounds this executor takes: none by default, every step its own.
+        rounds: Option<ScriptedRounds>,
+    }
+
+    /// **The rounds of an executor that takes batched steps**, and a client that calls while one is being handed out.
+    #[derive(Debug, Default)]
+    struct ScriptedRounds {
+        /// The rounds offered so far, and the rows of the last one no step has taken.
+        offered: usize,
+        left: usize,
+        /// `left` as each request was opened.
+        left_at_open: Vec<usize>,
+        /// Who calls behind the first row of the third round, and that client once it called.
+        caller: Option<(SocketAddr, String)>,
+        called: Option<std::thread::JoinHandle<String>>,
+    }
+
+    impl ScriptedRounds {
+        /// A step took its row.
+        fn taken(&mut self) {
+            self.left = self.left.saturating_sub(1);
+            if self.offered < 3 {
+                return;
+            }
+            let Some((address, request)) = self.caller.take() else {
+                return;
+            };
+            let (arrived, client) = connected_client(address, request);
+            arrived
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the client reached the listener");
+            // (the listener's reader threads hand the request on before the next turn)
+            std::thread::sleep(Duration::from_millis(100));
+            self.called = Some(client);
+        }
     }
 
     impl ScriptedExecutor {
@@ -10642,6 +10684,7 @@ pub(crate) mod tests {
                 asked_lost: None,
                 least_chunk: 0,
                 asked_promises: None,
+                rounds: None,
                 snapshot_store: None,
             })
         }
@@ -10801,7 +10844,22 @@ pub(crate) mod tests {
         fn holds_prepared_step(&self, _slot: RequestSlotId) -> bool {
             false
         }
-        fn open_request(&mut self, _slot: RequestSlotId, _drafts: bool) {}
+        fn open_request(&mut self, _slot: RequestSlotId, _drafts: bool) {
+            if let Some(rounds) = &mut self.rounds {
+                rounds.left_at_open.push(rounds.left);
+            }
+        }
+        fn decode_batched(
+            &mut self,
+            steps: &[tenta_serving::execute::BatchedStep],
+        ) -> ServingResult<usize> {
+            let Some(rounds) = &mut self.rounds else {
+                return Ok(0);
+            };
+            rounds.offered += 1;
+            rounds.left = steps.len();
+            Ok(steps.len())
+        }
         fn stands_ahead(&self, _slot: RequestSlotId) -> bool {
             false
         }
@@ -10898,6 +10956,9 @@ pub(crate) mod tests {
         ) -> ServingResult<Vec<f32>> {
             self.admit_seat(slot)?;
             self.stepped.push(slot.get());
+            if let Some(rounds) = &mut self.rounds {
+                rounds.taken();
+            }
             self.prefilled_before_step.push(self.prefilled.len());
             if let Some((mark, log)) = &self.mark {
                 log.borrow_mut().push(*mark);
@@ -17302,6 +17363,61 @@ pub(crate) mod tests {
             "a decode step ran before every waiting prompt was written: {:?}",
             held.prefilled_before_step
         );
+    }
+
+    /// **A request that comes while a round is being handed out is seated behind the round, not between two of its rows**:
+    /// three clients decode together, and a fourth calls behind the first row of their third round. The words that seat it
+    /// wait for the round in flight, and the two rows not taken yet would stand ready for as long.
+    ///
+    /// **Mutation caught:** the round not asked for (`between_rounds` always true): the fourth is opened with two rows left.
+    #[test]
+    fn a_request_that_comes_inside_a_round_is_seated_behind_it() {
+        let executor = Rc::new(RefCell::new(
+            ScriptedExecutor::new(Vec::new())
+                .expect("a scripted executor")
+                .following_a_rule()
+                .seating(4),
+        ));
+        let resident = ResidentServing::over_ports(
+            ports().batching_decode(true),
+            Rc::clone(&executor) as tenta_serving::SharedExecutor,
+            versions(),
+            HOSTED_WINDOW,
+        );
+        let host = ServingHost::bound(
+            resident,
+            "127.0.0.1:0",
+            Selection::Greedy,
+            DeclaredFraming::of_token_identifiers(),
+            false,
+        )
+        .expect("a bound server");
+        let address = host.address().expect("the listener's address");
+        let credential = host.credential().to_owned();
+        let asked =
+            |first: usize| wire_request(&credential, &identifier_body(&[first, 1, 2], 8, ""));
+        executor.borrow_mut().rounds = Some(ScriptedRounds {
+            caller: Some((address, asked(3))),
+            ..ScriptedRounds::default()
+        });
+        let clients: Vec<_> = (0..3)
+            .map(|first| {
+                let (arrived, client) = connected_client(address, asked(first));
+                arrived
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the client reached the listener");
+                client
+            })
+            .collect();
+        let answers = host.serve_round(Some(4)).expect("the listener accepted");
+        let mut rounds = { executor.borrow_mut().rounds.take() }.expect("the rounds");
+        let fourth = rounds.called.take().expect("the fourth client called");
+        for client in clients.into_iter().chain([fourth]) {
+            let answer = client.join().expect("a client thread");
+            assert_eq!(status_of(&answer), 200, "{answer}");
+        }
+        assert_eq!(answers.len(), 4);
+        assert_eq!(rounds.left_at_open, [0; 4], "rows left as each was opened");
     }
 
     /// **Two requests are in flight at the same time, and the scheduler interleaves their steps.**
