@@ -641,7 +641,7 @@ mod tests {
     /// refuse a run whose first pass asks for its scores.
     ///
     /// **Mutation caught:** an arm that leaves the engine out of one of the four words, after which every chunk runs alone
-    /// and answers the same bits.
+    /// and answers the same bits, or out of the question for its room, after which a pass refuses in the middle of its work.
     #[test]
     fn a_run_of_nano_reaches_its_engine_in_whole_blocks() {
         use crate::plugin::nano::CudaNanoEngine;
@@ -650,6 +650,8 @@ mod tests {
         let widest = StepEngine::wide_pass_rows(&engine).unwrap();
         assert_eq!(widest, crate::plugin::NANO_BLOCK_ROWS);
         assert!(StepEngine::runs_wide_runs(&engine));
+        // the question of a word's admission, which an arm left out would answer with a yes: no card has no room
+        assert!(!StepEngine::has_room_for(&engine, 0, 1));
         let chunks: Vec<_> = (0..8).map(|i| chunk(1024 * i, 1024)).collect();
         let pieces = pieces_of(&chunks, 1024);
         assert_eq!(passes_of(&pieces, widest), vec![0..2, 2..4, 4..6, 6..8]);

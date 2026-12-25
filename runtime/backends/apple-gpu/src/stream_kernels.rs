@@ -22,7 +22,8 @@
 //! model's shape alone, and each kernel's sums run in an order no other row of the pass can move.
 
 use crate::device::{
-    KernelInput, KernelOutput, MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline,
+    KernelInput, KernelOutput, MetalBinding, MetalBuffer, MetalDevice, MetalDispatch,
+    MetalPipeline, STREAM_MOST_PLACES,
 };
 use crate::error::MetalError;
 use crate::shape::BlockFormat;
@@ -393,7 +394,7 @@ fn places_of<'a>(
             reason: format!("a place shorter than {bytes} bytes"),
         });
     }
-    MetalBinding::places(places).ok_or_else(|| MetalError::InvalidShape {
+    MetalBinding::places(places, STREAM_MOST_PLACES).ok_or_else(|| MetalError::InvalidShape {
         kernel,
         reason: "a table of places this device cannot bind".to_owned(),
     })
@@ -639,7 +640,7 @@ impl StreamKernels {
             lone_route_gate_up,
             lone_down_combine,
             seats: StreamSeats {
-                addresses: MetalBinding::places(vec![&mut probe]).is_some(),
+                addresses: MetalBinding::places(vec![&mut probe], STREAM_MOST_PLACES).is_some(),
                 qsa_prep: pipeline("stream_qsa_prep_seats_f32")?,
                 qsa_ring: pipeline("stream_qsa_ring_seats_f32")?,
                 kv_append: pipeline("stream_kv_append_rows_f16")?,

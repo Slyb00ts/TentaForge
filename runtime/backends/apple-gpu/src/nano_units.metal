@@ -47,7 +47,9 @@ struct NanoTile {
 };
 
 // Codes the units read where they lie: the columns of a run and its bytes, where its codes begin and its scale. Where
-// `near` holds a thread reads the scales of its own answers beside the codes, which spares a run two barriers.
+// `near` holds a thread reads the scales of its own answers beside the codes, which spares a run two barriers. `next` is the
+// bytes from a row of the tile to the one behind it, `step` from a run of the row to its next, `size` the byte of the scale,
+// and `lines` says that a line holds a column's codes and not a row's.
 struct NanoQ8 {
     using code = int8_t;
     using held = uchar;
@@ -56,11 +58,16 @@ struct NanoQ8 {
     static constant constexpr uint bytes = 34;
     static constant constexpr uint at = 2;
     static constant constexpr bool near = true;
+    static constant constexpr bool lines = false;
+    static constant constexpr uint size = 0;
+    static uint next(uint row) { return row; }
+    static constant constexpr uint step = bytes;
     static uint codes(uint bytes) { return bytes; }
     static float scale(device const uchar *run) { return float(*(device const half *)run); }
 };
 
-struct NanoFp4 {
+// An expert's up matrix of MXFP4 as nano/order.rs lays it: a tile's 64 rows are a band, whose blocks lie together.
+struct NanoBanded {
     using code = metal_fp4_e2m1_format;
     using held = uchar;
     static constant constexpr bool decoded = false;
@@ -68,11 +75,32 @@ struct NanoFp4 {
     static constant constexpr uint bytes = 17;
     static constant constexpr uint at = 1;
     static constant constexpr bool near = false;
+    static constant constexpr bool lines = false;
+    static constant constexpr uint size = 0;
+    static uint next(uint) { return bytes; }
+    static constant constexpr uint step = 64 * bytes;
     static uint codes(uint bytes) { return 2 * bytes; }
     static float scale(device const uchar *run) {
         const uint e = run[0];
         return as_type<float>(e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : e << 23);
     }
+};
+
+// A down matrix, whose bands are turned by columns: a line a column, then the scales.
+struct NanoColumns {
+    using code = metal_fp4_e2m1_format;
+    using held = uchar;
+    static constant constexpr bool decoded = false;
+    static constant constexpr uint columns = 32;
+    static constant constexpr uint bytes = 17;
+    static constant constexpr uint at = 0;
+    static constant constexpr bool near = false;
+    static constant constexpr bool lines = true;
+    static constant constexpr uint size = 1024;
+    static uint next(uint) { return 1; }
+    static constant constexpr uint step = 64 * bytes;
+    static uint codes(uint) { return 64; }
+    static float scale(device const uchar *run) { return NanoBanded::scale(run); }
 };
 
 struct NanoBf16 {
@@ -83,6 +111,10 @@ struct NanoBf16 {
     static constant constexpr uint bytes = 256;
     static constant constexpr uint at = 0;
     static constant constexpr bool near = true;
+    static constant constexpr bool lines = false;
+    static constant constexpr uint size = 0;
+    static uint next(uint row) { return row; }
+    static constant constexpr uint step = bytes;
     static uint codes(uint bytes) { return bytes / 2; }
     static float scale(device const uchar *) { return 1.0f; }
 };
@@ -95,6 +127,10 @@ struct NanoF16 {
     static constant constexpr uint bytes = 256;
     static constant constexpr uint at = 0;
     static constant constexpr bool near = true;
+    static constant constexpr bool lines = false;
+    static constant constexpr uint size = 0;
+    static uint next(uint row) { return row; }
+    static constant constexpr uint step = bytes;
     static uint codes(uint bytes) { return bytes / 2; }
     static float scale(device const uchar *) { return 1.0f; }
 };
@@ -354,12 +390,13 @@ inline void nano_unit(device const uchar *base,
         }
     } else {
         constexpr auto shape =
-            matmul2d_descriptor(BM, BN, W::columns, false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d_descriptor(BM, BN, W::columns, false, !W::lines, false, matmul2d_descriptor::mode::multiply);
         matmul2d<shape, execution_simdgroups<G>> unit;
         using Codes = tensor<device typename W::code, dextents<int32_t, 2>, tensor_inline>;
         using Handle = typename Codes::data_handle_type;
-        const uint stride = width / W::columns * W::bytes;
-        const auto extent = dextents<int32_t, 2>(int(W::columns), int(BN));
+        const uint stride = W::next(width / W::columns * W::bytes);
+        const auto extent = W::lines ? dextents<int32_t, 2>(int(BN), int(W::columns))
+                                     : dextents<int32_t, 2>(int(W::columns), int(BN));
         const auto steps = array<int32_t, 2>{1, int(W::codes(stride))};
         Codes first((Handle)(base + W::at), extent, steps);
         auto head = inputs.slice(0, 0);
@@ -372,9 +409,9 @@ inline void nano_unit(device const uchar *base,
             token[e] = valid ? ushort(at[1]) : 0xffff;
         }
         for (uint b = 0; b < width / W::columns; ++b) {
-            device const uchar *run = base + b * W::bytes;
+            device const uchar *run = base + b * W::step;
             if (!W::near) {
-                for (uint i = tid; i < BN; i += THREADS) scales[i] = W::scale(run + i * stride);
+                for (uint i = tid; i < BN; i += THREADS) scales[i] = W::scale(run + W::size + i * stride);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             Codes codes((Handle)(run + W::at), extent, steps);

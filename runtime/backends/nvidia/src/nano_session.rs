@@ -20,7 +20,7 @@ mod recorded;
 #[path = "nano_stops.rs"]
 mod stops;
 use crate::engine::EngineError;
-use crate::nano_attention::{self, AttentionShape, POSITIONS, SeatRun};
+use crate::nano_attention::{self, AnswerRoom, AttentionShape, POSITIONS, SeatRun};
 use crate::nano_seats::{NanoSeatPlaces, NanoSeats, SeatMaps, fixed_bytes};
 use crate::row_staging::Uploads;
 pub(in crate::nano_arena) use head::HEAD_TOKENS;
@@ -254,6 +254,11 @@ impl NanoSession {
     #[must_use]
     pub fn position(&self, seat: usize) -> usize {
         self.standing.get(seat).map_or(0, |seat| seat.position)
+    }
+
+    /// The room that the rows of a pass share.
+    pub(super) const fn room(&self) -> AnswerRoom {
+        self.sparse.room()
     }
 
     /// The most rows of a prompt that run as one block.

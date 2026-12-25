@@ -18,7 +18,7 @@ use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParams
 
 use super::narrow;
 use crate::device::{MetalBatch, MetalBuffer, MetalDevice};
-use crate::kernels::KernelSet;
+use crate::kernels::PickKernels;
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{PICK_RECORD_BYTES, PickRecord, PickShape, SAMPLE_PARAMS_BYTES, SampleShape};
@@ -215,7 +215,7 @@ impl SuppressedList {
 
 pub(crate) fn encode_picks<'s>(
     batch: &mut MetalBatch<'s>,
-    kernels: &'s KernelSet,
+    kernels: &'s PickKernels,
     picks: &StagedPicks,
     vocabulary: usize,
     params_offset: usize,

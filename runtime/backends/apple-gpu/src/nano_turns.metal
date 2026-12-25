@@ -30,8 +30,16 @@ constant uint NANO_LATENT = 768;
 constant uint NANO_LIMIT = 2048;
 // A stored position: 256 key codes, then 256 value codes.
 constant uint NANO_RECORD = 512;
-// Scores a row holds: the best of the positions before, then those of one wave.
-constant uint NANO_SCORES = 10240;
+// Positions of a wave of the index, and the words of its room: the best 2,048 scores, the wave's own, and the places of the
+// best where they are not the row's picks yet.
+constant uint NANO_WAVE = 8192;
+constant uint NANO_ROOM = 12288;
+// How the best positions of a row are taken: a wave merged into those of the waves before, every whole wave's beside one
+// another, five of those lists into one, or the last wave merged into the one list that is left.
+constant uint nano_picking [[function_constant(5)]];
+constant bool nano_each = nano_picking == 1;
+constant bool nano_lists = nano_picking == 2;
+constant bool nano_last = nano_picking == 3;
 
 // The value of E4M3 codes. The two codes that are no number stay none.
 inline float4 nano_codes(uchar4 codes) {
@@ -415,7 +423,8 @@ struct NanoCache {
     uint site;
 };
 
-// Each row's key, value and normalized index codes, behind the positions its extent holds. One SIMD group a row.
+// Each row's key, value and normalized index codes, behind the positions its extent holds. A row of the prediction head whose
+// place is past its ring joins none. One SIMD group a row.
 kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
                             device const float *values [[buffer(1)]],
                             device const float *raw [[buffer(2), function_constant(nano_indexed)]],
@@ -424,6 +433,7 @@ kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
                             constant NanoCache &args [[buffer(5)]],
                             uint row [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]]) {
+    if (!nano_indexed && args.position >= NANO_LIMIT) return;
     bool finite = true;
     device uchar *record = extent + args.plane + (args.position + row) * NANO_RECORD;
     for (uint i = lane; i < 256; i += 32) {
@@ -494,12 +504,14 @@ kernel void nano_norm_rows(device const uchar *rows [[buffer(0)]],
 }
 
 struct NanoScore {
-    // the first row's position and the rows; the first position scored and how many; the column its score lies in
+    // the first row's position and the rows; the first position scored and how many; the column its score lies in, and the
+    // words from a row's first column to the next row's
     uint base;
     uint rows;
     uint start;
     uint count;
     uint at;
+    uint next;
 };
 
 // The index scores of four rows over 128 neighbouring positions of an extent, a position a thread: over the four index
@@ -537,7 +549,7 @@ kernel void nano_score_rows(device const uchar4 *index [[buffer(0)]],
             score = fma(isfinite(dot) ? max(dot, 0.0f) : NAN, weight[h], score);
         }
         const bool seen = args.start + position <= args.base + row + r;
-        scores[NANO_SCORES * (row + r) + args.at + position] = seen ? score : -INFINITY;
+        scores[args.next * (row + r) + args.at + position] = seen ? score : -INFINITY;
     }
 }
 
@@ -548,17 +560,24 @@ struct NanoPick {
     uint count;
     uint kept;
     uint site;
+    // the words from a row's room to the next row's, those before the last wave's, the waves from one list to the next that
+    // is merged with it, and the whole waves
+    uint next;
+    uint behind;
+    uint apart;
+    uint whole;
 };
 
 // A row's best 2,048 positions of those kept from the waves before and of this wave, in position order, the earlier
-// first among equals, and their scores for the wave behind. One group of 256 threads a row. A score of the wave that is
+// first among equals, and their scores for the wave behind. One group of 256 threads a row, or a row and a wave, or a row
+// and five lists, which are in the order of their positions as the scores of a wave are. A score of the wave that is
 // not above the least one kept cannot enter, and deep in a context few are; of the others and the kept ones eight bits
 // of the least score that enters are fixed a round, by counting.
 kernel void nano_pick_rows(device float *scores [[buffer(0)]],
                            device uint *picked [[buffer(1)]],
                            device atomic_uint *status [[buffer(2)]],
                            constant NanoPick &args [[buffer(3)]],
-                           uint row [[threadgroup_position_in_grid]],
+                           uint2 group [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint part [[simdgroup_index_in_threadgroup]]) {
@@ -570,15 +589,21 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
     threadgroup uint missing;
     threadgroup uint places[NANO_LIMIT];
     threadgroup float held[NANO_LIMIT];
-    device float *own = scores + NANO_SCORES * row;
-    device uint *list = picked + NANO_LIMIT * row;
+    const uint row = group.y;
+    // the room of the wave or of the first of the lists, and the lists merged into that one
+    const uint first = nano_each ? group.x : nano_lists ? 5 * args.apart * group.x : 0;
+    const uint lists = nano_lists ? min(4u, (args.whole - 1 - first) / args.apart) : 0;
+    if (nano_lists && lists == 0) return;
+    device float *own = scores + args.next * row + NANO_ROOM * first;
+    device uint *begun = nano_picking == 0 ? picked + NANO_LIMIT * row : (device uint *)own + NANO_LIMIT + NANO_WAVE;
+    device uint *list = nano_last ? picked + NANO_LIMIT * row : begun;
     // larger scores have larger keys
     const auto key_of = [](float score) {
         const uint bits = as_type<uint>(score);
         return (bits >> 31) != 0 ? ~bits : bits | 0x80000000u;
     };
     // the kept scores, eight a thread
-    const bool later = args.kept != 0;
+    const bool later = nano_lists || nano_last || (!nano_each && args.kept != 0);
     float kept[8];
     uint low = 0xffffffff;
     NANO_EVERY for (uint i = 0; i < 8; ++i) {
@@ -596,15 +621,20 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
     NANO_EVERY for (uint i = 0; i < 8; ++i) low = min(low, parts[i]);
     // the wave's up to the row's own position, at most 32 a thread, and a bit for each that may enter
     const uint seen = args.base + row + 1;
-    const uint count = min(args.count, seen - min(seen, args.start));
+    const uint start = args.start + NANO_WAVE * first;
+    const uint count = nano_lists ? lists * NANO_LIMIT : min(args.count, seen - min(seen, start));
     const uint each = (count + 255) / 256;
     const uint from = min(count, tid * each);
     const uint turn = min(count, from + each) - from;
-    device const float *wave = own + NANO_LIMIT + from;
+    device const float *wave = own + (nano_last ? args.behind : 0) + NANO_LIMIT + from;
+    const auto listed = [&](uint i) {
+        return NANO_ROOM * args.apart * (1 + (from + i) / NANO_LIMIT) + (from + i) % NANO_LIMIT;
+    };
+    const auto score_of = [&](uint i) { return nano_lists ? own[listed(i)] : wave[i]; };
     uint above = 0;
     bool finite = true;
     for (uint i = 0; i < turn; ++i) {
-        const float score = wave[i];
+        const float score = score_of(i);
         finite = finite && isfinite(score);
         above |= uint(!later || key_of(score) > low) << i;
     }
@@ -616,7 +646,10 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint any = 0;
     NANO_EVERY for (uint i = 0; i < 8; ++i) any |= parts[i];
-    if (any == 0) return;
+    if (any == 0) {
+        for (uint i = tid; nano_last && i < NANO_LIMIT; i += 256) list[i] = begun[i];
+        return;
+    }
     for (uint shift = 32; shift != 0;) {
         shift -= 8;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -630,7 +663,7 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
         if (later) {
             NANO_EVERY for (uint i = 0; i < 8; ++i) counted(kept[i]);
         }
-        for (uint left = above; left != 0; left &= left - 1) counted(wave[ctz(left)]);
+        for (uint left = above; left != 0; left &= left - 1) counted(score_of(ctz(left)));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             uint bin = 255;
@@ -657,7 +690,7 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
     if (later) {
         NANO_EVERY for (uint i = 0; i < 8; ++i) old += ranked(kept[i]);
     }
-    for (uint left = above; left != 0; left &= left - 1) fresh += ranked(wave[ctz(left)]);
+    for (uint left = above; left != 0; left &= left - 1) fresh += ranked(score_of(ctz(left)));
     before[0][tid] = old;
     before[1][tid] = fresh;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -681,11 +714,12 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
     };
     uint2 at = before[0][tid];
     if (later) {
-        NANO_EVERY for (uint i = 0; i < 8; ++i) enters(at, kept[i], list[8 * tid + i]);
+        NANO_EVERY for (uint i = 0; i < 8; ++i) enters(at, kept[i], begun[8 * tid + i]);
     }
     at = before[1][tid];
     for (uint left = above; left != 0; left &= left - 1) {
-        enters(at, wave[ctz(left)], args.start + from + ctz(left));
+        const uint i = ctz(left);
+        enters(at, score_of(i), nano_lists ? ((device const uint *)own)[NANO_LIMIT + NANO_WAVE + listed(i)] : start + from + i);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < NANO_LIMIT; i += 256) {
@@ -694,9 +728,9 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
     }
 }
 
-// The extents of the seat, by address.
+// The extents of the seat, by address: as many as the longest window has.
 struct NanoPlaces {
-    device const uchar *at[128];
+    device const uchar *at[NANO_PLACES];
 };
 
 struct NanoAttend {

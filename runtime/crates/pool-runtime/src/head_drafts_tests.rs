@@ -207,6 +207,47 @@ fn the_head_reads_a_seats_own_rows_once_and_in_order() {
     assert!(kept > 300, "drafts were kept: {kept}");
 }
 
+/// **A draft behind a verify that has not run goes on where one asked for behind its commit does**, however many rows are kept;
+/// behind a row the head has not read there is none, nor for a seat nobody asks for drafts.
+///
+/// **Mutation:** count the verify's first row out: the draft is written over it.
+#[test]
+fn a_draft_goes_on_behind_a_verify_before_its_commit() {
+    for kept in 1..=DEPTH + 1 {
+        let mut seat = HeadSeat::<usize>::default();
+        for at in 0..5 {
+            seat.saw(at, told(0, at), at, Some(told(0, at + 1)));
+        }
+        let ask = |position: usize| HeadAsk {
+            seat: 0,
+            position,
+            token: told(0, position),
+            depth: DEPTH,
+        };
+        assert_eq!(seat.goes_on_behind(5, told(0, 5)), None, "nobody asked");
+        assert_eq!(seat.asks(5, told(0, 5), DEPTH), None);
+        assert_eq!(seat.goes_on_behind(5, told(0, 5)), None, "rows are owed");
+        let mut seats = [seat];
+        let (mut draft, _) = HeadDraft::begin(&mut seats, vec![ask(5)]).expect("a draft");
+        let tokens = (6..9).map(|at| told(0, at)).collect();
+        draft.told(&mut seats, vec![HeadTokens::to_the_length(tokens, DEPTH)]);
+        draft.end(&mut seats);
+        let (taken, wants) = seats[0].goes_on_behind(5, told(0, 5)).expect("it goes on");
+        assert_eq!(wants, DEPTH);
+        assert_eq!(seats[0].goes_on_behind(5, told(0, 5) + 1), None);
+        for at in 5..=5 + DEPTH {
+            seats[0].verified(told(0, at), at, Some(told(0, at + 1)));
+        }
+        seats[0].commit(5, kept);
+        let (_, parts) = HeadDraft::begin(&mut seats, vec![ask(5 + kept)]).expect("a draft");
+        assert_eq!(seats[0].written(), taken, "{kept} rows kept");
+        let rows = parts[0].rows.iter().map(|row| row.token);
+        assert!(rows.eq((6..=5 + kept).map(|at| told(0, at))));
+        seats[0].let_go();
+        assert_eq!(seats[0].goes_on_behind(5, told(0, 5)), None, "let go");
+    }
+}
+
 /// **A seat drafted for beside others is answered what it asks for itself**: a draft kept for it is never longer, and seats of
 /// uneven depths in the same passes answer what each answers alone.
 #[test]

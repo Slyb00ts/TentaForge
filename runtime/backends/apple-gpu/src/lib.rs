@@ -58,6 +58,8 @@ pub mod shape;
 mod voxcpm2_price;
 // NemoChonk Nano's, by the same rule
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+mod nano_order;
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
 mod nano_price;
 // the Stream program's host half is read by the Metal platform's cut, which a non-Apple build does not compile
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]

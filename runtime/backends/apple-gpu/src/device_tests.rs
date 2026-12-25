@@ -1385,6 +1385,7 @@ fn device_picks(
     let mut output = device.allocate(shape.output_bytes()).expect("the records");
     device
         .run(&[kernels
+            .picks
             .pick_rows_f32(shape, &values, &indices, &mut output)
             .expect("a dispatch")])
         .expect("it runs");
@@ -1516,12 +1517,14 @@ fn device_samples(
     if params.iter().any(|params| params.soft_cap.to_bits() != 0) {
         device
             .run(&[kernels
+                .picks
                 .soft_cap_rows_f32(shape, &mut values, &list)
                 .expect("a dispatch")])
             .expect("it runs");
     }
     device
         .run(&[kernels
+            .picks
             .sample_rows_f32(shape, &values, &list, &mut output)
             .expect("a dispatch")])
         .expect("it runs");
@@ -1714,6 +1717,7 @@ fn the_soft_cap_on_the_card_is_the_definitions_bits() {
             SampleShape::new(rows as u32 + 1, width as u32, 0, 0, params_offset).expect("a shape");
         device
             .run(&[kernels
+                .picks
                 .soft_cap_rows_f32(shape, &mut buffer, &list)
                 .expect("a dispatch")])
             .expect("it runs");
@@ -1893,9 +1897,13 @@ fn sample_rows_time_against_pick_rows() {
             for round in 0..12 {
                 let started = std::time::Instant::now();
                 let dispatch = if sample {
-                    kernels.sample_rows_f32(sample_shape, &values, &list, &mut sampled)
+                    kernels
+                        .picks
+                        .sample_rows_f32(sample_shape, &values, &list, &mut sampled)
                 } else {
-                    kernels.pick_rows_f32(pick_shape, &values, &indices, &mut picked)
+                    kernels
+                        .picks
+                        .pick_rows_f32(pick_shape, &values, &indices, &mut picked)
                 }
                 .expect("a dispatch");
                 device.run(&[dispatch]).expect("it runs");
@@ -1921,7 +1929,9 @@ fn pick_rows_refuse_a_row_outside_the_values() {
     let mut output = device.allocate(32).expect("the records");
     let shape = PickShape::new(2, 3, PickRecord::Whole).expect("two rows of three");
     assert!(matches!(
-        kernels.pick_rows_f32(shape, &values, &indices, &mut output),
+        kernels
+            .picks
+            .pick_rows_f32(shape, &values, &indices, &mut output),
         Err(MetalError::InvalidShape {
             kernel: "pick_rows_f32",
             ..
@@ -5808,6 +5818,7 @@ fn the_drafter_heads_mask_writes_out_only_the_never_proposed_words() {
     let list_buffer = filled(device, &words);
     device
         .run(&[kernels
+            .picks
             .dflash_mask_words_f32(
                 (rows as u32, vocabulary as u32, list.len() as u32),
                 &list_buffer,

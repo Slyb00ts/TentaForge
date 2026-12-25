@@ -327,7 +327,9 @@ impl Directory<'_> {
             let place = self.matrix(&name(part), [width, EXPERTS * rows])?;
             products::admit_experts(place)
                 .map_err(|reason| refused(format!("{}: {reason}", name(part))))?;
-            AppleResult::Ok(place)
+            // where the seal laid the bank in an order of its own
+            let code = crate::nano_order::laid(place.code, width == WIDE);
+            AppleResult::Ok(NanoPlace { code, ..place })
         };
         Ok(RoutedFeed {
             read: self.reading(

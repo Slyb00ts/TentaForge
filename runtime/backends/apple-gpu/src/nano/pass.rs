@@ -553,9 +553,15 @@ pub(super) fn watched<T>(
 ) -> (T, Vec<Option<u32>>) {
     room[status].as_bytes_mut().fill(CLEAN as u8);
     let ended = pass(room);
-    let words = room[status].as_bytes().as_chunks::<4>().0.iter();
+    let sites = sites(room[status].as_bytes());
+    (ended, sites)
+}
+
+/// The site each word of `reports` names, or none for a row whose numbers are finite.
+pub(super) fn sites(reports: &[u8]) -> Vec<Option<u32>> {
+    let words = reports.as_chunks::<4>().0.iter();
     let sites = words.map(|&word| Some(u32::from_le_bytes(word)).filter(|&site| site != CLEAN));
-    (ended, sites.collect())
+    sites.collect()
 }
 
 /// The pass itself. Every buffer a command buffer names is borrowed for the whole of it, and an early return drops the

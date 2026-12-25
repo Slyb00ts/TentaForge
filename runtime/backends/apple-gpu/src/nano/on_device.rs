@@ -26,6 +26,7 @@
 //! the next block's rows are read from them again, with the same bits. Decode passes that run in between have streams of
 //! their own; every other slot holds nothing a later block reads.
 
+mod ahead;
 mod drafts;
 mod picks;
 
@@ -33,19 +34,25 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr};
 use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows};
 
 use crate::device::{
     BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut,
 };
+use crate::engine::picks::{PickBuffers, StagedPicks, SuppressedList, encode_picks, stage_picks};
 use crate::error::MetalError;
-use crate::kernels::NanoDeltaWaits;
+use crate::kernels::{NanoDeltaWaits, PickKernels};
 use crate::nano_price::{
     BLOCKS, CHANNELS, LIMIT, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS,
-    ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, coded_type, extents, wide,
-    wide_bytes,
+    ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, VOCABULARY, coded_type, extents,
+    wide, wide_bytes,
 };
-use crate::refusal::AppleRefusal;
+use crate::platform::{PassAnswers, Pick};
+use crate::refusal::{AppleRefusal, AppleResult};
+use crate::shape::PICK_RECORD_BYTES;
+
+use ahead::Riding;
 
 use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::pass::{
@@ -59,8 +66,8 @@ use super::plan::{
 use super::products::{Inputs, NanoTiles, Run};
 use super::rows::{Waits, rows_at, rows_at_mut};
 use super::turns::{
-    Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, coder_grid, listed, shared_grid,
-    tallest,
+    Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, Stated, coder_grid, listed,
+    shared_grid, tallest,
 };
 use super::units::{NanoUnits, UnitAnswer, UnitMatrix, tiles_of};
 
@@ -79,6 +86,7 @@ where
     Box::new(dispatch)
 }
 
+pub(super) use ahead::{AheadDraft, Drafted};
 pub(super) use drafts::{HeadRows, NanoHead, placed};
 pub(super) use picks::HeadTarget;
 
@@ -219,7 +227,8 @@ fn bands_at(part: NanoPlace, jobs: usize, height: usize) -> usize {
         + CodedRows::whole(part.width, STEP_ROWS * jobs)
             .bytes()
             .next_multiple_of(16);
-    let before = (0..height).filter(|&own| CodedForm::of_jobs(SHARED_JOBS[own]).reads_bands());
+    let before =
+        (0..height).filter(|&own| CodedForm::of_jobs(part, SHARED_JOBS[own]).reads_bands());
     let before = before.map(|own| {
         let tiles = most_tiles(STEP_ROWS * ROUTE_PICKS, own);
         CodedRows::halves(part, 8 * tiles).bytes()
@@ -244,9 +253,111 @@ struct Kernels {
     norms: MetalBuffer,
 }
 
+/// **The picks of the rows a pass answers**, on the device by the shared rule ([`crate::engine::picks`]).
+struct RowPicks {
+    kernels: PickKernels,
+    /// The list of a pass's picks and their records, which lie in the pass's set while it runs.
+    held: Option<PickBuffers>,
+    suppressed: Option<SuppressedList>,
+    /// How the last pass's rows were picked, and the record of each: the greedy ones come first.
+    rows: Vec<(Pick, usize)>,
+}
+
+impl RowPicks {
+    fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        Ok(Self {
+            kernels: PickKernels::compile(device)?,
+            held: None,
+            suppressed: None,
+            rows: Vec::new(),
+        })
+    }
+
+    /// Notes the `picks` of a pass's rows and lists them, where the device makes any.
+    fn stage(&mut self, device: &MetalDevice, picks: &[Pick]) -> AppleResult<Option<StagedPicks>> {
+        let staged = stage_picks(picks)?;
+        let (mut greedy, mut sampled) = (0.., staged.greedy.len()..);
+        let rows = picks.iter().map(|&pick| {
+            let at = match pick {
+                Pick::Greedy => greedy.next(),
+                Pick::Sampled(_) => sampled.next(),
+                Pick::Logits | Pick::Nothing => None,
+            };
+            (pick, at.unwrap_or(usize::MAX))
+        });
+        self.rows = rows.collect();
+        if staged.len() == 0 {
+            return Ok(None);
+        }
+        self.held = Some(PickBuffers::staged(
+            self.held.take(),
+            device,
+            STEP_ROWS,
+            &staged,
+        )?);
+        Ok(Some(staged))
+    }
+
+    /// What the device picked of row `row`, or none for one whose logits the host reads.
+    fn answer(&self, row: usize) -> Option<PassAnswers> {
+        let &(pick, at) = self.rows.get(row)?;
+        let records = self.held.as_ref()?.records().as_bytes();
+        let record = records.as_chunks::<PICK_RECORD_BYTES>().0.get(at)?;
+        let mut words = record.as_chunks::<4>().0.iter();
+        let mut word = || words.next().map_or(0, |word| u32::from_le_bytes(*word));
+        let [token, candidates, value, reserved] = [word(), word(), word(), word()];
+        let mut own = PassAnswers {
+            picked: vec![pick.is_greedy()],
+            vocabulary: VOCABULARY,
+            read_bytes: PICK_RECORD_BYTES,
+            ..PassAnswers::default()
+        };
+        if pick.is_greedy() {
+            own.picks.push(GreedyPickRepr {
+                token,
+                candidates,
+                value,
+                reserved,
+            });
+        } else {
+            own.samples.push(SampledPickRepr {
+                token,
+                candidates,
+                draws: value,
+                reserved,
+            });
+        }
+        Some(own)
+    }
+}
+
+/// **Whether the device picks every one of these rows, and in one way**: then a row's record lies in its own place, its token
+/// first, whether it is the greedy pick or a draw.
+pub(super) fn in_rows(picks: &[Pick]) -> bool {
+    let drawn = |own: &Pick| matches!(own, Pick::Sampled(_));
+    picks.iter().all(|own| own.is_greedy()) || picks.iter().all(drawn)
+}
+
+/// The picks of a pass, encoded behind its logits: what they are, the first of the two slots they lie in, and where the
+/// list's parameters start.
+struct Picking<'s> {
+    own: &'s RowPicks,
+    staged: StagedPicks,
+    slots: [usize; 2],
+    params: usize,
+}
+
+/// **What the device does behind the logits of a pass**: the pick of every row that has them, or of none, and the draft that
+/// goes on from the pass, where it is the verify of a seat that drafts alone.
+pub(super) struct Behind<'a> {
+    pub(super) picks: &'a [Pick],
+    pub(super) ahead: Option<AheadDraft<'a>>,
+}
+
 /// The passes of one load, their kernels and their slots ([`wide`]).
 pub(super) struct NanoOnDevice {
     kernels: Kernels,
+    picks: RowPicks,
     room: Vec<MetalBuffer>,
     times: BlockTimes,
 }
@@ -269,6 +380,8 @@ pub(super) struct StretchRan {
     pub(super) lost: Vec<Option<Lost>>,
     /// For each seat its rows of [`NanoOnDevice::readouts`]: those before the ones whose logits are asked for, and theirs.
     pub(super) readouts: Vec<[Range<usize>; 2]>,
+    /// The draft made behind it, where one was asked for.
+    pub(super) drafted: Option<Drafted>,
 }
 
 /// **Where a seat's rows left the finite numbers**: the first of them that did, whose earlier ones have theirs, and the
@@ -287,6 +400,18 @@ impl Lost {
             site: words.iter().flatten().min().copied()?,
         })
     }
+}
+
+/// Where the device lays the words of a seat's rows, a slot and a byte of it, or none where the host states them.
+type LaidAt = Option<(usize, usize)>;
+
+/// The slot of such words, or `other`, which their dispatch reads in any case.
+fn slot_of(laid: LaidAt, other: usize) -> usize {
+    laid.map_or(other, |own| own.0)
+}
+
+fn stated(laid: LaidAt, words: &MetalBuffer) -> Stated<'_> {
+    laid.map_or(Stated::Host, |own| Stated::Laid(words, own.1))
 }
 
 /// One pass as its dispatches see it.
@@ -407,13 +532,14 @@ impl<'s> Pass<'s> {
         vec![build(move |set| {
             let ([x], [y]) = set.slots([x], [y])?;
             let written = part.rows * 4;
-            let at = if count == 1 {
+            let form = CodedForm::of_rows(part, count);
+            let at = if form.on_vectors() {
                 first * part.width * 4
             } else {
                 codes_at(part.width, 1)
             };
             own.answer(
-                CodedForm::of_rows(part, count),
+                form,
                 self.stored(part),
                 MetalView::new(x, at, x.byte_len() - at)?,
                 MetalViewMut::new(y, first * written, count * written)?,
@@ -435,7 +561,8 @@ impl<'s> Pass<'s> {
         parts: [NanoPlace; N],
         rows: Rows,
     ) -> Vec<Build<'s>> {
-        let part = parts.into_iter().filter(|_| rows.count > 1);
+        let units = |part: &NanoPlace| !CodedForm::of_rows(*part, rows.count).on_vectors();
+        let part = parts.into_iter().filter(units);
         let own = part
             .filter_map(|part| Some((self.coded_by(part)?, part)))
             .next();
@@ -735,11 +862,12 @@ impl<'s> Pass<'s> {
                 .cache(span, sides, (extent, at), own, status, site)
         })]);
         if listed {
-            for wave in span.waves() {
-                let first = wave.start;
-                lane.push_back(
-                    wave.clone()
-                        .map(|extent| {
+            for (scored, picks) in span.picking() {
+                ready(
+                    &mut lane,
+                    scored
+                        .into_iter()
+                        .map(|(extent, column)| {
                             build(move |set| {
                                 let ([stored, query, gate], [scores]) = set.slots(
                                     [seat.extent(extent), wide::INDEX_QUERY, wide::INDEX_GATE],
@@ -751,7 +879,7 @@ impl<'s> Pass<'s> {
                                     [query, gate],
                                     scores,
                                     extent,
-                                    extent - first,
+                                    column,
                                 )
                             })
                         })
@@ -759,7 +887,7 @@ impl<'s> Pass<'s> {
                 );
                 lane.push_back(vec![build(move |set| {
                     let ([], out) = set.slots([], [wide::SCORED, wide::PICKED, wide::STATUS])?;
-                    self.own.turns.pick(span, &wave, out, site)
+                    self.own.turns.pick(span, &picks, out, site)
                 })]);
             }
         }
@@ -774,7 +902,7 @@ impl<'s> Pass<'s> {
                 turns.attend(span, sides, (stored, at), listed, out, site)
             })]),
             RowKind::Decode => {
-                let steps = self.in_turns(span, seat.places(), (at, listed), site);
+                let steps = self.in_turns(span, seat.places(), (at, listed), (None, site));
                 lane.extend(steps.map(|step| vec![step]));
             }
         }
@@ -787,28 +915,42 @@ impl<'s> Pass<'s> {
         span: PassSpan,
         places: Vec<usize>,
         (at, listed): (usize, bool),
-        site: u32,
+        (laid, site): (LaidAt, u32),
     ) -> [Build<'s>; 3] {
         let seen = places.clone();
         [
             build(move |set| {
-                let (sides, [scores], stored) =
-                    set.slots_and_places([wide::QUERY_ROWS, wide::PICKED], [wide::WEIGHED], &seen)?;
-                let turns = &self.own.turns;
-                turns.weigh(span, sides, (stored, at), listed, scores)
+                let reads = [
+                    wide::QUERY_ROWS,
+                    wide::PICKED,
+                    slot_of(laid, wide::QUERY_ROWS),
+                ];
+                let ([query, picked, words], [scores], stored) =
+                    set.slots_and_places(reads, [wide::WEIGHED], &seen)?;
+                let (turns, words) = (&self.own.turns, stated(laid, words));
+                turns.weigh(span, [query, picked], (stored, at), listed, scores, words)
             }),
             build(move |set| {
-                let (sides, [sums], stored) =
-                    set.slots_and_places([wide::WEIGHED, wide::PICKED], [wide::GATHERED], &places)?;
-                let turns = &self.own.turns;
-                turns.gather(span, sides, (stored, at), listed, sums)
+                let reads = [wide::WEIGHED, wide::PICKED, slot_of(laid, wide::WEIGHED)];
+                let ([scores, picked, words], [sums], stored) =
+                    set.slots_and_places(reads, [wide::GATHERED], &places)?;
+                let (turns, words) = (&self.own.turns, stated(laid, words));
+                turns.gather(span, [scores, picked], (stored, at), listed, sums, words)
             }),
             build(move |set| {
-                let ([sums], out) =
-                    set.slots([wide::GATHERED], [wide::ATTENDED_HALF, wide::STATUS])?;
-                self.own.turns.join(span, sums, out, site)
+                let reads = [wide::GATHERED, slot_of(laid, wide::GATHERED)];
+                let ([sums, words], out) = set.slots(reads, [wide::ATTENDED_HALF, wide::STATUS])?;
+                let words = (stated(laid, words), site);
+                self.own.turns.join(span, sums, out, words)
             }),
         ]
+    }
+
+    /// The heights of [`SHARED_JOBS`] that a decode pass's tiles have: a row names an expert once, so none has more jobs than the
+    /// pass has rows.
+    fn heights(self) -> std::ops::Range<usize> {
+        let lower = SHARED_JOBS.iter().filter(|&&jobs| jobs < self.count);
+        0..(lower.count() + 1).min(SHARED_JOBS.len())
     }
 
     /// The jobs of one expert bank, `down` the second: listed by the device in tiles of [`TILE_JOBS`], or a decode row's, a
@@ -847,8 +989,8 @@ impl<'s> Pass<'s> {
             if self.count == 1 {
                 return vec![answer(wide::TILES, Run::single(jobs), None)];
             }
-            let heights = 0..SHARED_JOBS.len();
-            return heights
+            return self
+                .heights()
                 .map(|height| {
                     let grid = shared_grid(down, height);
                     answer(wide::ORDER, Run::shared(jobs, height), Some(grid))
@@ -883,11 +1025,11 @@ impl<'s> Pass<'s> {
         let (list, heights) = if self.count == 1 {
             (wide::TILES, 1)
         } else {
-            (wide::ORDER, SHARED_JOBS.len())
+            (wide::ORDER, self.heights().len())
         };
         let answer = |height: usize| {
             build(move |set| {
-                let form = CodedForm::of_jobs(SHARED_JOBS[height]);
+                let form = CodedForm::of_jobs(banks[usize::from(down)], SHARED_JOBS[height]);
                 let tiles = if form.reads_bands() {
                     most_tiles(STEP_ROWS * ROUTE_PICKS, height)
                 } else {
@@ -953,9 +1095,9 @@ impl<'s> Pass<'s> {
         let Some(own) = self.coded_banks(banks).filter(|_| self.count > 1) else {
             return Vec::new();
         };
-        let heights = 0..SHARED_JOBS.len();
-        let heights =
-            heights.filter(|&height| CodedForm::of_jobs(SHARED_JOBS[height]).reads_bands());
+        let heights = self
+            .heights()
+            .filter(|&height| CodedForm::of_jobs(up, SHARED_JOBS[height]).reads_bands());
         let bands = heights.map(|height| {
             build(move |set| {
                 let ([list, grids], [room]) =
@@ -1170,6 +1312,7 @@ impl NanoOnDevice {
                 coded: None,
                 norms,
             },
+            picks: RowPicks::compile(device)?,
             room: (0..wide::COUNT)
                 .map(|slot| device.allocate(wide_bytes(slot)))
                 .collect::<Result<_, _>>()?,
@@ -1206,6 +1349,16 @@ impl NanoOnDevice {
         self.room[wide::LOGITS].as_bytes()
     }
 
+    /// The tokens no pick of its rows answers.
+    pub(super) fn suppress(&mut self, list: Option<SuppressedList>) {
+        self.picks.suppressed = list;
+    }
+
+    /// What the last pass picked of row `row` of [`Self::logits`], or none where the host reads that row.
+    pub(super) fn picked(&self, row: usize) -> Option<PassAnswers> {
+        self.picks.answer(row)
+    }
+
     /// The readouts the last pass left, in `f32`: first those of the rows with logits, in their order.
     pub(super) fn readouts(&self) -> &[u8] {
         self.room[wide::INPUT_HALF].as_bytes()
@@ -1213,7 +1366,8 @@ impl NanoOnDevice {
 
     /// **Runs a `stretch` of one pass** whose rows' streams lie in [`Self::streams`] as the block before left them, or as the
     /// rows began. The records of `held` advance by their rows. Behind the last block the logits lie in [`Self::logits`],
-    /// those of every seat that asks for its last row's, in order.
+    /// those of every seat that asks for its last rows', in order, and what is asked of each in [`Self::picked`]; a pass whose
+    /// rows are picked by nobody answers logits alone.
     ///
     /// # Errors
     ///
@@ -1222,9 +1376,9 @@ impl NanoOnDevice {
     pub(super) fn run(
         &mut self,
         device: &MetalDevice,
-        parts: &Parts,
-        arena: &MetalBuffer,
+        (parts, arena): (&Parts, &MetalBuffer),
         held: &mut [SeatPass<'_>],
+        Behind { picks, mut ahead }: Behind<'_>,
         kind: RowKind,
         stretch: Stretch,
     ) -> Result<StretchRan, AppleRefusal> {
@@ -1252,21 +1406,34 @@ impl NanoOnDevice {
         let mut heads_of = heads(0, rows);
         let before = held.iter().map(|own| (own.span, own.readouts, own.heads));
         heads_of.extend(heads(asked, before));
+        let is_its_verify = |own: &AheadDraft<'_>| {
+            let picked = picks.len() == asked && in_rows(picks);
+            let whole = stretch.from == 0 && stretch.until.is_none();
+            picked
+                && whole
+                && held.len() == 1
+                && kind == RowKind::Decode
+                && own.stands_behind(count, asked)
+        };
         if count == 0
             || count > most_rows(kind)
             || walked > PROMPT_ROWS
             || asked > STEP_ROWS
             || kept > KEPT_ROWS
+            || !(picks.is_empty() || picks.len() == asked)
             || held.len() > STEP_ROWS
             || stretch.from >= BLOCKS
+            || !ahead.as_ref().is_none_or(is_its_verify)
         {
             return Err(AppleRefusal::OutOfRange);
         }
         let Self {
             kernels,
+            picks: row_picks,
             room,
             times,
         } = self;
+        let staged = row_picks.stage(device, picks)?;
         let rows = WalkRows {
             count,
             selects: held.iter().any(|own| own.span.base >= LIMIT),
@@ -1289,7 +1456,25 @@ impl NanoOnDevice {
             }
             room.append(own.held.extents);
         }
-        let (ended, sites) = watched(room, wide::STATUS, |room| {
+        let behind = room.len();
+        let staged = staged.zip(row_picks.held.take());
+        let picking = staged.map(|(staged, lists)| {
+            let params = lists.params_offset();
+            let capacity = lists.lend(room);
+            let picking = Picking {
+                own: row_picks,
+                staged,
+                slots: [behind, behind + 1],
+                params,
+            };
+            (picking, capacity)
+        });
+        let (picking, capacity) = picking.unzip();
+        // the picks a draft goes on from are the last buffer of theirs
+        let riding = ahead.as_mut().map(|own| own.lend(room, behind + 1));
+        let head = ahead.as_ref().map(|own| &*own.head);
+        let riding_with = riding.as_ref().zip(head);
+        let (ended, mut sites) = watched(room, wide::STATUS, |room| {
             room[wide::COUNTS].as_bytes_mut().fill(0);
             let pass = Pass {
                 own: kernels,
@@ -1302,8 +1487,15 @@ impl NanoOnDevice {
                 kind,
                 heads: &heads_of,
             };
-            walk(device, pass, (room, asked), stretch.from, clock)
+            let behind = (picking.as_ref(), riding_with);
+            walk(device, pass, (room, asked), behind, stretch.from, clock)
         });
+        let drafted = ahead
+            .zip(riding)
+            .map(|(own, riding)| own.take_back(room, &riding, ended.is_ok(), &mut sites));
+        if let Some(capacity) = capacity {
+            row_picks.held = PickBuffers::take_back(room, capacity);
+        }
         for (own, seat) in held.iter_mut().zip(&seats).rev() {
             own.held.extents.extend(room.drain(seat.extent(0)..));
             if let Some((_, kept)) = &mut own.waits {
@@ -1330,6 +1522,7 @@ impl NanoOnDevice {
             next,
             readouts: readouts.collect(),
             lost: sites.collect(),
+            drafted: drafted.transpose()?.flatten(),
         })
     }
 }
@@ -1352,9 +1545,10 @@ fn walk<'s>(
     device: &'s MetalDevice,
     pass: Pass<'s>,
     (room, asked): (&'s mut [MetalBuffer], usize),
+    (picking, riding): (Option<&'s Picking<'s>>, Option<(&Riding, &'s NanoHead)>),
     from: usize,
     mut clock: Option<Clock<'_>>,
-) -> Result<(f64, usize), MetalError> {
+) -> AppleResult<(f64, usize)> {
     let plan = &pass.parts.plan;
     let mut batch = device.batch_with(room, true)?;
     let reads = Pass::asks(&plan.blocks[from], from).into_iter();
@@ -1406,6 +1600,21 @@ fn walk<'s>(
     if next == BLOCKS && asked > 0 {
         let mut steps = pass.logits(plan, asked).into_iter();
         steps.try_for_each(|step| encode(&mut batch, step))?;
+        if let Some(own) = picking {
+            encode_picks(
+                &mut batch,
+                &own.own.kernels,
+                &own.staged,
+                VOCABULARY,
+                own.params,
+                (wide::LOGITS, own.slots[0], own.slots[1]),
+                (asked, own.own.suppressed.as_ref()),
+            )?;
+        }
+        if let Some((own, head)) = riding {
+            batch.flush()?;
+            own.encode(&mut batch, (pass.own, pass.parts, pass.arena), head)?;
+        }
     }
     let (_, spans) = batch.finish_spans()?;
     Ok((spans.iter().sum(), next))

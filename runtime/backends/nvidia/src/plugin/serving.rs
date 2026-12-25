@@ -473,6 +473,13 @@ pub(crate) trait StepEngine {
     fn admit_group_origin(&self, _firsts: &[u32]) -> Result<(), EngineError> {
         Ok(())
     }
+    /// Whether the engine's cards have the room for consecutive rows of a seat from position `first` on, in whatever passes
+    /// it cuts them. Every word that runs rows asks before it has an effect, so that rows which do not fit cost one request
+    /// an error and leave every other seat as it stands. An engine whose passes ask for nothing but blocks, pages and rows
+    /// has it always.
+    fn has_room_for(&self, _first: usize, _rows: usize) -> bool {
+        true
+    }
     /// Passes over the drafter for the next prompt pass (ABI 48): see `Engine::set_pass_over`. An engine without a
     /// single-card drafter ignores it.
     fn pass_over_drafter(&mut self, _on: bool) {}
@@ -6628,6 +6635,7 @@ impl<E: StepEngine> ServedModel<E> {
         {
             return Err(malformed("positions past the workspace's window"));
         }
+        self.admit_pass_room(first, tokens.len())?;
         if tokens
             .iter()
             .any(|token| *token as usize >= self.vocabulary)
@@ -6635,6 +6643,17 @@ impl<E: StepEngine> ServedModel<E> {
             return Err(malformed("a token outside the vocabulary"));
         }
         Ok(first)
+    }
+
+    /// Refuses rows from position `first` on that the engine's passes have no room for
+    /// ([`StepEngine::has_room_for`]), before any effect.
+    pub(crate) fn admit_pass_room(&self, first: usize, rows: usize) -> NvidiaResult<()> {
+        if self.engine.has_room_for(first, rows) {
+            return Ok(());
+        }
+        Err(malformed(
+            "pass-room: the card has no room for the scores of these rows",
+        ))
     }
 
     /// Maps `seat` through `reach` and hands its row to the engine; a run from zero zeroes the
@@ -6940,6 +6959,8 @@ mod tests {
         /// stands stopped, each chunk's seat, first position and rows, with the stops it has left.
         prompt_stops: Option<usize>,
         stopped: Option<(Vec<[usize; 3]>, usize)>,
+        /// The position whose row the card has no room for ([`StepEngine::has_room_for`]).
+        no_room_at: Option<usize>,
         /// An engine that reads image rows in place, on card zero: the rows named for the next call, and what each pass had.
         placed: Option<Vec<PlacedRow>>,
         placed_passes: Vec<Vec<PlacedRow>>,
@@ -8534,6 +8555,11 @@ mod tests {
 
         fn mixed_pass(&self) -> bool {
             self.mixed
+        }
+
+        fn has_room_for(&self, first: usize, rows: usize) -> bool {
+            let short = self.no_room_at;
+            short.is_none_or(|at| !(first..first + rows).contains(&at))
         }
 
         fn packs_prompts(&self, _rows: usize, _cut: bool) -> bool {
@@ -14561,6 +14587,75 @@ mod tests {
             together.prefill_rows(&fault, &mut views),
             Err(NvidiaRefusal::PrefillRowsPartial(_))
         ));
+    }
+
+    /// **Rows that the card has no room for cost their request an error and nobody else anything**, in the first, a middle and
+    /// the last pass of a prompt: every word that carries them is refused before it has an effect, alone, beside another
+    /// seat's rows, as a run, as a decode step and as a verify run. The other seat steps on to the rows of a server that never
+    /// met them, and the refused seat is released and serves the next request.
+    ///
+    /// **Mutation.** Take [`ServedModel::admit_pass_room`] out of a word: the fake engine runs it and this fails, where a card
+    /// refuses in the middle of the pass and ends the model for every seat.
+    #[test]
+    fn rows_without_room_cost_their_request_and_nobody_else() {
+        for (pass, no_room_at) in [(0, 2), (1, 5), (2, 11)] {
+            let [mut served, mut alone] = [0; 2].map(|_| served(2, 8, 16));
+            let row = served.row_bytes();
+            let prefix = chunk_of(1, true, 0, 6, 2);
+            for served in [&mut served, &mut alone] {
+                let answered = served.prefill(prefix.slot, prefix.first, &prefix.tokens, row);
+                answered.expect("the other seat's prompt");
+            }
+            served.engine.no_room_at = Some(no_room_at);
+            let chunk = |pass: u64| chunk_of(0, pass == 2, 4 * pass, 4, 1);
+            for before in 0..pass {
+                assert_eq!(served.prefill_rows(&[chunk(before)], &mut []), Ok(0));
+            }
+            let calls = served.engine.calls.len();
+            let short = chunk(pass);
+            let first = usize::try_from(short.first).unwrap();
+            let mut rows = vec![vec![0.0_f32; VOCABULARY]; 2];
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            let deciding = usize::from(short.decides);
+            let beside = [chunk(pass), chunk_of(1, true, 6, 2, 5)];
+            let run = served.prefill_chunk_run(&[chunk(pass)], &mut views[..deciding]);
+            let verify = run_in(0, short.first, &short.tokens);
+            let refused = [
+                served
+                    .prefill_rows(&[chunk(pass)], &mut views[..deciding])
+                    .err(),
+                served.prefill_rows(&beside, &mut views[..=deciding]).err(),
+                served.prefill(0, short.first, &short.tokens, row).err(),
+                run.1,
+                served.verify_rows(&[verify], 4 * row).err(),
+            ];
+            for refusal in refused {
+                let refusal = refusal.expect("refused");
+                assert!(refusal.to_string().contains("pass-room"), "{refusal}");
+                assert_eq!(refusal.status(), Status::INVALID);
+            }
+            assert_eq!(
+                (run.0, served.engine.calls.len()),
+                (0, calls),
+                "nothing ran"
+            );
+            assert_eq!([0, 1].map(|seat| served.seats().held(seat)), [first, 6]);
+
+            for position in 6..9 {
+                let [own, lone] = [&mut served, &mut alone]
+                    .map(|served| served.prefill(1, position, &[position as u32 % 8], row));
+                assert_eq!(own.expect("a step"), lone.expect("a step"));
+            }
+            served.release_seat(0).expect("the refused seat goes back");
+            served.engine.no_room_at = None;
+            let next = chunk_of(0, true, 0, 4, 3);
+            let [own, lone] = [&mut served, &mut alone]
+                .map(|served| served.prefill(next.slot, next.first, &next.tokens, row));
+            assert_eq!(
+                own.expect("the next request"),
+                lone.expect("the next request")
+            );
+        }
     }
 
     /// **An engine that packs the prompt chunks of a call takes them whole and stops the call under its budget** (ABI 82):

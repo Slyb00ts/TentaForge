@@ -12,7 +12,9 @@ use tenta_device::plugin::repr::{KvBlockBytesRepr, ModelShapeRepr, WorkingSetRep
 use tenta_pool_runtime::{Pricing, WorkingParts, price};
 use tenta_quant::coarse_rows;
 
-use crate::placement::{ApplePricing, METAL_BLOCK_POSITIONS, PoolMode, block_table_bytes};
+use crate::placement::{
+    ApplePricing, METAL_BLOCK_POSITIONS, PoolMode, block_table_bytes, pick_buffers,
+};
 use crate::refusal::{AppleRefusal, AppleResult};
 
 pub(crate) const BLOCKS: usize = 40;
@@ -116,7 +118,7 @@ pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest)
 pub(crate) const fn coded_type(code: u32, expert: bool) -> bool {
     match code {
         8 => true,
-        16 | 17 | 18 | 19 | 21 | 22 | 39 => expert,
+        16 | 17 | 18 | 19 | 21 | 22 | 39 | BANDED | COLUMNS => expert,
         _ => false,
     }
 }
@@ -372,9 +374,15 @@ pub(crate) const DECODED: [(u32, usize, usize); 14] = [
 /// and a text model's never.
 const UNIT_ALONE: [(u32, usize, usize); 1] = [(1, 512, 2)];
 
-/// The rows of [`DECODED`] and [`UNIT_ALONE`]: every type a product of the tower reads.
+/// **MXFP4 expert banks in the order the load lays them in** (`crate::nano::order`), types of their own: an up bank in bands,
+/// and a down bank whose bands are turned by columns. No file has them.
+pub(crate) const BANDED: u32 = 139;
+pub(crate) const COLUMNS: u32 = 239;
+const LAID: [(u32, usize, usize); 2] = [(BANDED, 136, 1), (COLUMNS, 136, 1)];
+
+/// The rows of [`DECODED`], [`UNIT_ALONE`] and [`LAID`]: every type a product reads.
 pub(crate) fn unit_types() -> impl Iterator<Item = &'static (u32, usize, usize)> {
-    DECODED.iter().chain(&UNIT_ALONE)
+    DECODED.iter().chain(&UNIT_ALONE).chain(&LAID)
 }
 
 /// Lane descriptions, sign masks and literal bytes for each IQ format.
@@ -393,10 +401,10 @@ pub(crate) const BOOKED: [(u32, usize); 7] = [
 pub(crate) const MATRIX_BYTES: usize = RECURRENT_HEADS * 64 * 128 * 4;
 pub(crate) const HISTORY_BYTES: usize = 3 * CHANNELS * 4;
 
-/// **The rows of a drafting seat that its state may not hold yet**: the row a round begins with and three drafts. A verify
+/// **The rows of a drafting seat that its state may not hold yet**: the row a round begins with and five drafts. A verify
 /// leaves its rows waiting, and the pass after it runs the kept ones first, so a draft the target refuses is never taken
 /// back out of a state.
-pub(crate) const WAITING_ROWS: usize = 4;
+pub(crate) const WAITING_ROWS: usize = 6;
 /// Where a recurrent block's part of the waiting rows keeps their rates, behind their projected channels, and its bytes:
 /// two planes of rates, of which a pass reads one and writes the other.
 pub(crate) const WAITING_RATES_AT: usize = WAITING_ROWS * CHANNELS * 4;
@@ -414,15 +422,25 @@ pub(crate) const DRAFT_PASSES: usize = WAITING_ROWS - 1;
 /// The words of a readout's codes on the device: eight planes of its columns' bits, and the codes' sum.
 pub(crate) const PLANE_WORDS: usize = MODEL_WIDTH / 4 + 1;
 /// **What the prediction head keeps on the device beside its image**, a buffer each: the coarse copy of the target's output
-/// matrix, the gains of its two input norms, and of a draft that runs its readouts' planes, their candidates and the tokens
-/// chosen.
-pub(crate) const HEAD_BESIDE: [usize; 5] = [
+/// matrix, the gains of its two input norms, and of a draft that runs its readouts' planes, their candidates, the tokens
+/// chosen, the words of a draft behind a verify that has not ended, that verify's readouts, the candidates' products, how sure
+/// the head was of each token, and the grids of the passes behind the first.
+pub(crate) const HEAD_BESIDE: [usize; 10] = [
     coarse_rows::bytes(VOCABULARY, MODEL_WIDTH),
     2 * MODEL_WIDTH * 4,
     STEP_ROWS * PLANE_WORDS * 4,
     STEP_ROWS * coarse_rows::count(VOCABULARY) * 4,
     DRAFT_PASSES * STEP_ROWS * 8,
+    AHEAD_BYTES,
+    WAITING_ROWS * MODEL_WIDTH * 4,
+    STEP_ROWS * coarse_rows::count(VOCABULARY) * 4,
+    (DRAFT_PASSES * STEP_ROWS + STEP_ROWS + DRAFT_PASSES + 1) * 4,
+    DRAFT_PASSES * DRAFT_LAUNCHES * 12,
 ];
+/// The most launches of one pass of a draft: four of every seat and those of the head's block.
+pub(crate) const DRAFT_LAUNCHES: usize = 192;
+/// The words a draft behind a verify is laid by (`nano/on_device/ahead.rs`).
+pub(crate) const AHEAD_BYTES: usize = 8192;
 
 /// Bytes of a stored position in one sparse block: 256 key codes, then 256 value codes. The index's 128 lie apart.
 pub(crate) const RECORD: usize = 2 * SIDE_WIDTH;
@@ -511,13 +529,16 @@ pub(crate) fn kv_block_bytes(
     })
 }
 
-/// **The buffers a load's passes hold**, the copies of a cut pass's states among them.
+/// **The buffers a load's passes hold**, the copies of a cut pass's states and the picks of its rows among them.
 pub(crate) fn pass_buffers(prompt: PromptUnits) -> Vec<usize> {
     match prompt {
         PromptUnits::Exact => (0..slot::COUNT).map(|slot| slot_words(slot) * 4).collect(),
         PromptUnits::Half => {
             let walked = [MATRIX_BYTES, HISTORY_BYTES].repeat(CUT_SEATS * RECURRENT_BLOCKS);
-            (0..wide::COUNT).map(wide_bytes).chain(walked).collect()
+            // the list of the rows a pass picks, and their records
+            let picked = pick_buffers(STEP_ROWS as u64).into_iter().flatten();
+            let slots = (0..wide::COUNT).map(wide_bytes).chain(walked);
+            slots.chain(picked.map(|bytes| bytes as usize)).collect()
         }
     }
 }

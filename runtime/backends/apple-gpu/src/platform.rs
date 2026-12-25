@@ -3238,7 +3238,7 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.suppressed = list,
                 Self::Hybrid(engine) => engine.suppressed = list,
-                Self::Nano(engine) => engine.set_suppressed(suppressed),
+                Self::Nano(engine) => engine.set_suppressed(suppressed, list),
                 _ => {}
             }
             Ok(())

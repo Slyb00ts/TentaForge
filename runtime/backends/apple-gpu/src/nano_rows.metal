@@ -209,7 +209,7 @@ kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
         own.weights[i] = float4(*(device const packed_float4 *)(weights + at * 4));
     }
     const uint waiting = nano_waits ? args.waiting : 0;
-    float held[4][4];
+    float held[6][4];  // the most rows that wait
     if (nano_waits) {
         for (uint t = 0; t < waiting; ++t) {
             for (uint i = 0; i < 4; ++i) held[t][i] = kept[t * planes + base + i * 32];

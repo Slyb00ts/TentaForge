@@ -15,7 +15,9 @@ use crate::device::{
     MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
-use crate::nano_price::{EXPERTS, ROUTE_PICKS, SHARED_JOBS, STEP_ROWS, TILE_WORDS};
+use crate::nano_price::{
+    BANDED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, STEP_ROWS, TILE_WORDS,
+};
 
 use super::plan::NanoPlace;
 use super::products::{NanoTiles, admit, admit_experts};
@@ -44,7 +46,8 @@ enum Code {
     Whole,
     /// Two signed bytes, for the matrix units beside `Q8_0` and beside every type a tile decodes to bytes.
     Bytes,
-    /// The same two numbers in FP16, beside `MXFP4`, whose codes no unit takes with bytes.
+    /// The same two numbers in FP16, beside an MXFP4 bank, whose codes no unit takes with bytes: columns `c` and `16 + c` beside
+    /// one another, as they lie there.
     Pairs,
 }
 
@@ -63,10 +66,9 @@ impl CodedRows {
         Self {
             rows: rows.next_multiple_of(ROOM),
             width: part.width,
-            code: if part.code == 39 {
-                Code::Pairs
-            } else {
-                Code::Bytes
+            code: match part.code {
+                BANDED | COLUMNS => Code::Pairs,
+                _ => Code::Bytes,
             },
         }
     }
@@ -99,6 +101,9 @@ impl CodedRows {
 pub(super) enum CodedForm {
     /// Eight lanes to a matrix row and `inputs` input rows, on the vector units.
     Few { inputs: usize },
+    /// Sixteen SIMD groups to 128 rows of a bank of [`COLUMNS`] and `inputs` input rows, on the vector units: they read the
+    /// columns alone that an input has a value for.
+    Lines { inputs: usize },
     /// `inputs` input rows by `tall` matrix rows of `Q8_0`, `groups` SIMD groups together on the matrix units.
     Many {
         inputs: usize,
@@ -144,9 +149,9 @@ impl CodedForm {
         let twelves = (part.width / BLOCK).is_multiple_of(12);
         let tall = part.rows >= 9216;
         match rows {
-            1 => Self::few(1),
-            2..=8 if !twelves || part.rows < part.width => Self::split(8, 16, 8, 1),
-            2..=8 => Self::split(8, 16, 4, 3),
+            1..=3 => Self::few(rows),
+            4..=8 if !twelves || part.rows < part.width => Self::split(8, 16, 8, 1),
+            4..=8 => Self::split(8, 16, 4, 3),
             9..=24 if tall => Self::many(16, 32, 2),
             9..=16 if !twelves || part.rows >= 4096 => Self::split(8, 32, 4, 1),
             9..=16 => Self::split(8, 16, 4, 3),
@@ -156,12 +161,26 @@ impl CodedForm {
         }
     }
 
-    /// The form of a listed tile of up to `jobs` jobs of one expert.
-    pub(super) const fn of_jobs(jobs: usize) -> Self {
+    /// The form of a listed tile of up to `jobs` jobs of one expert of the bank `part`.
+    pub(super) const fn of_jobs(part: NanoPlace, jobs: usize) -> Self {
         match jobs {
-            1 | 2 => Self::few(jobs),
+            1 | 2 => Self::vector(part, jobs),
             _ => Self::split(8, 32, 4, 1),
         }
+    }
+
+    /// The vector units' form for `inputs` rows of `part`.
+    pub(super) const fn vector(part: NanoPlace, inputs: usize) -> Self {
+        if part.code == COLUMNS {
+            Self::Lines { inputs }
+        } else {
+            Self::Few { inputs }
+        }
+    }
+
+    /// Whether it runs on the vector units, over whole codes or the rows themselves.
+    pub(super) const fn on_vectors(self) -> bool {
+        matches!(self, Self::Few { .. } | Self::Lines { .. })
     }
 
     /// Whether its listed tiles read the codes [`NanoCoded::banded`] lays, or a row's whole ones.
@@ -180,7 +199,10 @@ impl CodedForm {
 
     pub(super) const fn inputs(self) -> usize {
         match self {
-            Self::Few { inputs } | Self::Many { inputs, .. } | Self::Split { inputs, .. } => inputs,
+            Self::Few { inputs }
+            | Self::Lines { inputs }
+            | Self::Many { inputs, .. }
+            | Self::Split { inputs, .. } => inputs,
         }
     }
 
@@ -189,6 +211,7 @@ impl CodedForm {
         match self {
             Self::Few { .. } if leaves_codes => BLOCK,
             Self::Few { .. } => 4,
+            Self::Lines { .. } => 128,
             Self::Many { tall, .. } | Self::Split { tall, .. } => tall,
         }
     }
@@ -197,6 +220,7 @@ impl CodedForm {
     pub(super) const fn fills(self, width: usize) -> bool {
         match self {
             Self::Split { groups, turn, .. } => (width / BLOCK).is_multiple_of(groups * turn),
+            Self::Lines { .. } => (width / BLOCK).is_multiple_of(16),
             _ => true,
         }
     }
@@ -204,6 +228,7 @@ impl CodedForm {
     const fn threads(self, leaves_codes: bool) -> usize {
         match self {
             Self::Few { .. } => 32 * self.tall(leaves_codes) / 4,
+            Self::Lines { .. } => 32 * 16,
             Self::Many { groups, .. } | Self::Split { groups, .. } => 32 * groups,
         }
     }
@@ -236,7 +261,8 @@ type Key = (u32, bool, CodedForm, Option<Code>);
 fn function((code, _, form, leaves): Key) -> (String, String) {
     let stored = match code {
         8 => "NanoCodedQ8".to_owned(),
-        39 => "NanoCodedFp4".to_owned(),
+        BANDED => "NanoCodedBanded".to_owned(),
+        COLUMNS => "NanoCodedColumns".to_owned(),
         _ => format!("NanoCodedPacked<{code}>"),
     };
     match form {
@@ -247,6 +273,10 @@ fn function((code, _, form, leaves): Key) -> (String, String) {
                 format!("NANO_FEW({stored}, {code}, {inputs}, {groups})\n"),
             )
         }
+        CodedForm::Lines { inputs } => (
+            format!("nano_lines_{inputs}"),
+            format!("NANO_LINES({inputs})\n"),
+        ),
         CodedForm::Many {
             inputs,
             tall,
@@ -335,14 +365,15 @@ impl NanoCoded {
             forms.map(move |form| (part, false, form, CodedAnswer::Sums))
         });
         let jobs = banks.into_iter().flat_map(|[up, down]| {
-            let forms = SHARED_JOBS.map(CodedForm::of_jobs).into_iter();
-            forms.flat_map(move |form| {
-                let codes = CodedAnswer::Codes(form.read(down, 1));
+            SHARED_JOBS.into_iter().flat_map(move |jobs| {
+                let [first, second] = [up, down].map(|bank| CodedForm::of_jobs(bank, jobs));
+                let codes = CodedAnswer::Codes(second.read(down, 1));
                 [
-                    (up, true, form, codes),
-                    (down, true, form, CodedAnswer::Sums),
+                    (up, true, first, codes),
+                    (down, true, second, CodedAnswer::Sums),
                     // the known question's
-                    (down, false, form, CodedAnswer::Sums),
+                    (up, false, first, CodedAnswer::Sums),
+                    (down, false, second, CodedAnswer::Sums),
                 ]
             })
         });
@@ -358,7 +389,8 @@ impl NanoCoded {
         device: &MetalDevice,
         books: &NanoTiles,
     ) -> Result<(), MetalError> {
-        const WIDTH: usize = 768;
+        // whole turns of every form
+        const WIDTH: usize = 1536;
         const TALL: usize = 128;
         let mut draw = Draw::new();
         let x = super::words(draw.halves(ROOM * WIDTH).into_iter().map(f32::to_bits));
@@ -367,7 +399,7 @@ impl NanoCoded {
             own.filter(move |own| own.0 == code && !own.1)
                 .map(|own| own.2)
         };
-        let vector = |own: &&Key| !own.1 && own.2 == CodedForm::few(1);
+        let vector = |own: &&Key| !own.1 && own.2.on_vectors() && own.2.inputs() == 1;
         for code in self.pipelines.keys().filter(vector).map(|own| own.0) {
             let part = NanoPlace {
                 at: 0,
@@ -382,11 +414,7 @@ impl NanoCoded {
             room.as_bytes_mut()[..x.len()].copy_from_slice(&x);
             device.run(&[self.codes(&mut room, (0, x.len()), (ROOM, lay))?])?;
             let answers = |form: CodedForm| {
-                let from = if matches!(form, CodedForm::Few { .. }) {
-                    0
-                } else {
-                    x.len()
-                };
+                let from = if form.on_vectors() { 0 } else { x.len() };
                 let mut y = device.allocate(ROOM * TALL * 4)?;
                 let bytes = y.byte_len();
                 let job = self.answer(
@@ -404,7 +432,7 @@ impl NanoCoded {
                 device.run(&[job])?;
                 Ok::<_, MetalError>(y)
             };
-            let wanted = answers(CodedForm::few(1))?;
+            let wanted = answers(CodedForm::vector(part, 1))?;
             for form in asked(code) {
                 if answers(form)?.as_bytes() != wanted.as_bytes() {
                     return Err(MetalError::KernelSelfTest {
@@ -597,7 +625,7 @@ impl NanoCoded {
                 (0, first, picks, tiles, slots.div_ceil(picks), slots)
             }
         };
-        let few = matches!(form, CodedForm::Few { .. });
+        let few = form.on_vectors();
         let coded = match (few, listed) {
             (true, _) => CodedRows::whole(part.width, walked),
             (false, false) => CodedRows::halves(part, count),
@@ -614,10 +642,10 @@ impl NanoCoded {
             }
             _ => (0, answers * rows * 4, true),
         };
-        let whole = few
+        let whole = matches!(form, CodedForm::Few { .. })
             || rows.is_multiple_of(tall)
                 && form.fills(part.width)
-                && (!listed || form.inputs() == 8);
+                && (few || !listed || form.inputs() == 8);
         let read = if few && !listed {
             count * part.width * 4
         } else {

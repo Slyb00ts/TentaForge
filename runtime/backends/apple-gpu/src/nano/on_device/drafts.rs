@@ -16,9 +16,10 @@
 use std::sync::Arc;
 
 use tenta_execution_artifact::NanoMtpHead;
+use tenta_pool_runtime::head_drafts::HeadTokens;
 use tenta_pool_runtime::weights::StreamArena;
 
-use crate::device::{MetalBuffer, MetalDevice};
+use crate::device::{MetalBatch, MetalBuffer, MetalDevice};
 use crate::error::MetalError;
 use crate::nano_price::{DRAFT_PASSES, LIMIT, MODEL_WIDTH, STEP_ROWS, STREAMS, wide};
 use crate::platform::PlatformBuffer;
@@ -32,12 +33,15 @@ use super::super::plan::{NanoAttention, NanoHeadPlan, StreamsWrite};
 use super::super::products::NanoTiles;
 use super::super::turns::{PassSpan, RowKind};
 use super::super::units::UnitAnswer;
-use super::picks::{HeadTarget, NanoPicks, PickSlots, proposed};
+use super::ahead::{self, one_row};
+use super::picks::{HeadTarget, NanoPicks, PickSlots, Proposed, drafted};
 use super::{Asking, Build, Kernels, Lane, NanoCoded, NanoOnDevice, Pass, Wrote};
-use super::{build, encode, ready};
+use super::{build, encode, ready, slot_of, stated};
 
 /// The slot of the joined rows, `f32`: a prompt's expert inputs lie in it, and a decode pass has none there.
-const JOINED: usize = wide::JOBS_HALF;
+pub(super) const JOINED: usize = wide::JOBS_HALF;
+/// Where a row of the head that is not finite in its own sums reports.
+pub(super) const READ_SITE: u32 = site(DRAFTING, ATTENTION_READ);
 
 /// **The model's prediction head**, sealed: its image stays in its own arena, and is read there.
 pub(in crate::nano) struct NanoHead {
@@ -46,9 +50,9 @@ pub(in crate::nano) struct NanoHead {
     /// The products over 16-bit codes, where the target's decode rows take them.
     coded: Option<NanoCoded>,
     arena: Arc<StreamArena<PlatformBuffer>>,
-    picks: NanoPicks,
+    pub(super) picks: NanoPicks,
     /// The buffers of [`PickSlots`], which lie behind a draft's others while it runs.
-    room: Vec<MetalBuffer>,
+    pub(super) room: Vec<MetalBuffer>,
 }
 
 /// **A seat's rows of a pass**, one behind another.
@@ -63,13 +67,16 @@ pub(in crate::nano) struct HeadRows<'a> {
 }
 
 /// A seat of a pass: its ring in the pass's set, where its rows join it, and the row that asks.
-struct Placed {
+pub(super) struct SeatSpans {
     ring: usize,
-    joins: Vec<PassSpan>,
-    asks: Option<PassSpan>,
+    pub(super) joins: Vec<PassSpan>,
+    pub(super) asks: Option<PassSpan>,
     /// The rows it has written once the first pass ends, and the tokens it wants.
     taken: usize,
     wants: usize,
+    /// Behind a verify the slot the device lays its words in, and the draft's pass. Its rows join one a span there, at a place
+    /// the span does not know, and the row that asks sees no more than its span says.
+    laid: Option<(usize, usize)>,
 }
 
 impl NanoHead {
@@ -104,31 +111,23 @@ impl NanoHead {
         })
     }
 
+    /// Tests: a draft ends where the next token's chance is under `least`. Answers the least chance before.
+    #[cfg(test)]
+    pub(in crate::nano) fn ends_under(&mut self, least: f32) -> f32 {
+        std::mem::replace(&mut self.picks.least, least)
+    }
+
+    /// Tests: the first `most` tokens of the last draft's first row, however unsure the head was.
+    #[cfg(test)]
+    pub(in crate::nano) fn last_draft(&self, most: usize) -> Vec<u32> {
+        let chosen = self.room[PickSlots::CHOSEN].as_bytes();
+        let every = (0..most).map_while(|pass| super::picks::token(chosen, pass * STEP_ROWS));
+        every.collect()
+    }
+
     /// The arena its image lies in.
     pub(in crate::nano) fn arena(&self) -> &MetalBuffer {
         self.arena.resident().metal()
-    }
-
-    /// **A row of the head's input**: the embedding of a token beside the readout of the row before it, each under its norm.
-    /// `None` where either has no finite energy.
-    pub(in crate::nano) fn join(
-        &self,
-        embedding: &[f32],
-        readout: &[f32],
-        out: &mut [f32],
-    ) -> Option<()> {
-        let sides = [embedding, readout].into_iter().zip(&self.plan.gains);
-        for ((own, gain), out) in sides.zip(out.as_chunks_mut::<MODEL_WIDTH>().0) {
-            let energy = own.iter().map(|value| value * value).sum::<f32>();
-            let scale = (energy / MODEL_WIDTH as f32 + 1e-5).sqrt().recip();
-            if !energy.is_finite() {
-                return None;
-            }
-            for ((out, value), gain) in out.iter_mut().zip(own).zip(gain) {
-                *out = value * scale * gain;
-            }
-        }
-        Some(())
     }
 }
 
@@ -151,7 +150,7 @@ pub(in crate::nano) fn placed(seats: &[(usize, usize)]) -> Vec<Vec<usize>> {
     seats.collect()
 }
 
-impl Placed {
+impl SeatSpans {
     fn of(ring: usize, own: &HeadRows<'_>, at: &[usize]) -> Self {
         let span = |first: usize, base: usize, rows: usize| PassSpan {
             kind: RowKind::Decode,
@@ -181,23 +180,36 @@ impl Placed {
             asks,
             taken: own.taken + at.len(),
             wants: own.wants,
+            laid: None,
+        }
+    }
+
+    /// The seat of a draft behind a verify of `rows` rows, `taken` of its ring before them: as if the target kept them all.
+    pub(super) fn behind(
+        (ring, laid): (usize, usize),
+        taken: usize,
+        rows: usize,
+        wants: usize,
+    ) -> Self {
+        let taken = taken + rows;
+        Self {
+            ring,
+            joins: (0..rows).map(|row| one_row(row, 0)).collect(),
+            asks: Some(one_row(0, (taken - 1).min(LIMIT - 1))),
+            taken,
+            wants,
+            laid: Some((laid, 0)),
         }
     }
 
     /// Its one row of pass `step` of the draft, behind those of the passes before it, where it wants one.
-    fn later(&self, step: usize) -> Option<Self> {
+    pub(super) fn later(&self, step: usize) -> Option<Self> {
         let row = self.asks.filter(|_| self.wants > step)?.first;
         let taken = self.taken + step - 1;
-        let span = |base: usize| PassSpan {
-            kind: RowKind::Decode,
-            first: row,
-            base,
-            rows: 1,
-        };
         Some(Self {
-            ring: self.ring,
-            joins: vec![span(taken % LIMIT)],
-            asks: Some(span(taken.min(LIMIT - 1))),
+            joins: vec![one_row(row, taken % LIMIT)],
+            asks: Some(one_row(row, taken.min(LIMIT - 1))),
+            laid: self.laid.map(|(slot, _)| (slot, step)),
             ..*self
         })
     }
@@ -209,7 +221,7 @@ impl<'s> Pass<'s> {
     fn head(
         self,
         plan: &'s NanoHeadPlan,
-        seats: &[Placed],
+        seats: &[SeatSpans],
         asked: usize,
     ) -> ([Lane<'s>; 2], Vec<Build<'s>>) {
         let (mut lane, mut beside) = (Lane::new(), Lane::new());
@@ -248,18 +260,22 @@ impl<'s> Pass<'s> {
             }
         }
         lane.push_back(project);
-        let site_of = site(DRAFTING, ATTENTION_READ);
         let joins = seats.iter().flat_map(|own| {
-            let ring = own.ring;
-            own.joins.iter().map(move |&span| (ring, span))
+            let (ring, laid) = (own.ring, own.laid);
+            let joins = own.joins.iter().enumerate();
+            joins.map(move |(at, &span)| {
+                let laid = laid.map(|(slot, step)| (slot, ahead::place(step, at)));
+                (ring, span, laid)
+            })
         });
-        let joins = joins.map(|(ring, span)| {
+        let joins = joins.map(|(ring, span, laid)| {
             build(move |set| {
-                let (sides, [ring, status]) =
-                    set.slots([wide::KEY, wide::VALUE], [ring, wide::STATUS])?;
-                self.own
-                    .turns
-                    .cache_unlisted(span, sides, ring, status, site_of)
+                let words = slot_of(laid, wide::KEY);
+                let ([keys, values, words], [ring, status]) =
+                    set.slots([wide::KEY, wide::VALUE, words], [ring, wide::STATUS])?;
+                let words = (stated(laid, words), READ_SITE);
+                let turns = &self.own.turns;
+                turns.cache_unlisted(span, [keys, values], ring, status, words)
             })
         });
         lane.push_back(joins.collect());
@@ -273,8 +289,13 @@ impl<'s> Pass<'s> {
         // the experts read what the streams' first write leaves, beside the attention
         beside.extend((0..begins).map(|_| Vec::new()));
         own.experts(&mut beside, routed, site(DRAFTING, EXPERT_READ));
-        let asks = seats.iter().filter_map(|own| Some((own.ring, own.asks?)));
-        let steps = asks.map(|(ring, span)| self.in_turns(span, vec![ring], (0, false), site_of));
+        let asks = seats
+            .iter()
+            .filter_map(|own| Some((own.ring, own.asks?, own.laid)));
+        let steps = asks.map(|(ring, span, laid)| {
+            let laid = laid.map(|(slot, step)| (slot, ahead::asks(step)));
+            self.in_turns(span, vec![ring], (0, false), (laid, READ_SITE))
+        });
         let mut turns = [const { Vec::new() }; 3];
         for steps in steps {
             for (turn, step) in turns.iter_mut().zip(steps) {
@@ -309,14 +330,46 @@ impl<'s> Pass<'s> {
 }
 
 impl NanoOnDevice {
-    /// Where the joined rows of a pass of the head go ([`placed`]).
-    pub(in crate::nano) fn joined(&mut self) -> &mut [u8] {
-        self.room[JOINED].as_bytes_mut()
+    /// **Lays the rows a pass of `head` reads**, each in its place ([`placed`]): a token, and the readout of the position before it,
+    /// zeros where there is none. The device joins the two.
+    ///
+    /// # Errors
+    ///
+    /// A place past a pass, a token the embedding has no row of, or a readout of another width.
+    pub(in crate::nano) fn tell<'a>(
+        &mut self,
+        head: &mut NanoHead,
+        rows: impl Iterator<Item = (usize, u32, Option<&'a [f32]>)>,
+    ) -> AppleResult<()> {
+        const ROW: usize = MODEL_WIDTH * 4;
+        let readouts = self.room[wide::INPUT_HALF].as_bytes_mut();
+        let readouts = readouts.as_chunks_mut::<ROW>().0;
+        let told = &mut head.room[PickSlots::AHEAD].as_bytes_mut()[ahead::TOLD..];
+        let told = &mut told.as_chunks_mut::<8>().0[..STEP_ROWS];
+        for (at, token, before) in rows {
+            let whole = before.is_none_or(|own| own.len() == MODEL_WIDTH);
+            let (Some(word), Some(slot)) = (told.get_mut(at), readouts.get_mut(at)) else {
+                return Err(AppleRefusal::OutOfRange);
+            };
+            if !whole || !head.picks.names(token) {
+                return Err(AppleRefusal::OutOfRange);
+            }
+            *word = u64::from(!token).to_le_bytes();
+            match before {
+                None => slot.fill(0),
+                Some(own) => {
+                    for (bytes, value) in slot.as_chunks_mut::<4>().0.iter_mut().zip(own) {
+                        *bytes = value.to_le_bytes();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// **Runs the head over the rows of `seats`, and over the tokens it proposes behind them**, a pass a token, in one command
-    /// buffer. The rows lie in [`Self::joined`] in their places. Answers the device's seconds, and for each seat the tokens it
-    /// wanted, fewer where a row has no number; none for one whose rows were read alone and have none.
+    /// buffer. The rows are those last told ([`Self::tell`]). Answers the device's seconds, and for each seat the tokens it
+    /// wanted, fewer where the head was unsure or a row has no number.
     ///
     /// # Errors
     ///
@@ -327,7 +380,7 @@ impl NanoOnDevice {
         (parts, arena): (&Parts, &MetalBuffer),
         head: &mut NanoHead,
         seats: &mut [HeadRows<'_>],
-    ) -> AppleResult<(f64, Vec<Option<Vec<u32>>>)> {
+    ) -> AppleResult<(f64, Vec<HeadTokens>)> {
         const STREAMED: usize = STREAMS * MODEL_WIDTH * 4;
         let count = seats.iter().map(|own| own.rows).sum::<usize>();
         let whole =
@@ -340,13 +393,13 @@ impl NanoOnDevice {
         let Self { kernels, room, .. } = self;
         let first = room.len();
         let spans = seats.iter().zip(&at).enumerate();
-        let spans = spans.map(|(seat, (own, at))| Placed::of(first + seat, own, at));
+        let spans = spans.map(|(seat, (own, at))| SeatSpans::of(first + seat, own, at));
         let spans = spans.collect::<Vec<_>>();
         for own in seats.iter_mut() {
             room.append(own.ring);
         }
         let slots = PickSlots::behind(room.len());
-        head.room[PickSlots::CHOSEN].as_bytes_mut().fill(0);
+        PickSlots::clear(&mut head.room);
         room.append(&mut head.room);
         room[wide::STEP_STREAMS].as_bytes_mut()[..count * STREAMED].fill(0);
         let (ended, sites) = watched(room, wide::STATUS, |room| {
@@ -364,39 +417,66 @@ impl NanoOnDevice {
             own.ring.extend(room.pop());
         }
         let seconds = ended?;
-        let chosen = head.room[PickSlots::CHOSEN].as_bytes();
         let answers = seats.iter().zip(&at).map(|(own, rows)| {
             let mut words = rows.iter().filter_map(|&row| sites.get(row));
             let numbers = words.all(Option::is_none);
-            let last = rows.last().copied().filter(|_| numbers)?;
-            Some(proposed(chosen, last, own.wants))
+            let last = rows.last().filter(|_| numbers);
+            last.map_or_else(without_number, |&last| drafted(&head.room, last, own.wants))
         });
         Ok((seconds, answers.collect()))
+    }
+}
+
+/// The answer of a seat one of whose rows has no number.
+pub(super) const fn without_number() -> HeadTokens {
+    HeadTokens {
+        tokens: Vec::new(),
+        no_number: true,
     }
 }
 
 /// The passes of a draft, and the device's seconds. An early return drops the batch, which commits and waits.
 fn walk(
     device: &MetalDevice,
-    (own, parts, arena): (&Kernels, &Parts, &MetalBuffer),
+    target: (&Kernels, &Parts, &MetalBuffer),
     head: &NanoHead,
     (room, slots): (&mut [MetalBuffer], PickSlots),
-    seats: &[Placed],
+    seats: &[SeatSpans],
     count: usize,
 ) -> Result<f64, MetalError> {
+    let mut batch = device.batch_with(room, true)?;
+    let from = (&target.1.tiles, target.2);
+    let rows = (Proposed::Told, count);
+    encode(&mut batch, head.picks.next(from, slots, rows, JOINED))?;
+    draft(&mut batch, target, head, slots, (seats, count))?;
+    let (_, spans) = batch.finish_spans()?;
+    Ok(spans.iter().sum())
+}
+
+/// Encodes the passes of a draft, the first over the `count` rows of `seats` in the slot [`JOINED`]. **A later pass runs only where
+/// the one before it left a seat that goes on** ([`NanoPicks::ends`]).
+pub(super) fn draft<'s>(
+    batch: &mut MetalBatch<'s>,
+    (own, parts, arena): (&'s Kernels, &'s Parts, &'s MetalBuffer),
+    head: &'s NanoHead,
+    slots: PickSlots,
+    (seats, count): (&[SeatSpans], usize),
+) -> Result<(), MetalError> {
     let passes = seats.iter().map(|own| own.wants).max().unwrap_or(0);
     let later = (1..passes).map(|step| seats.iter().filter_map(|own| own.later(step)).collect());
     let later = later.collect::<Vec<Vec<_>>>();
     let target = (&parts.tiles, arena);
-    let mut batch = device.batch_with(room, true)?;
     let every =
         std::iter::once((seats, count)).chain(later.iter().map(|own| (&own[..], own.len())));
     for (step, (seats, count)) in every.enumerate() {
+        let mut gate = (step > 0).then(|| slots.gate(step));
+        let mut lay = |batch: &mut MetalBatch<'s>, step: Vec<Build<'s>>| match &mut gate {
+            Some(gate) => gate.encode(batch, step),
+            None => encode(batch, step),
+        };
         if step > 0 {
-            encode(
-                &mut batch,
-                head.picks.next(target, slots, (step - 1, count), JOINED),
-            )?;
+            let from = (Proposed::Pass(step - 1), count);
+            lay(batch, head.picks.next(target, slots, from, JOINED))?;
         }
         let pass = Pass {
             own,
@@ -414,18 +494,17 @@ fn walk(
         while !lane.is_empty() || !beside.is_empty() {
             let mut step = lane.pop_front().unwrap_or_default();
             step.extend(beside.pop_front().unwrap_or_default());
-            encode(&mut batch, step)?;
+            lay(batch, step)?;
         }
         if asked > 0 {
-            encode(&mut batch, last)?;
-            let tokens = head.picks.tokens(target, slots, (step, asked)).into_iter();
-            tokens
-                .into_iter()
-                .try_for_each(|step| encode(&mut batch, step))?;
+            lay(batch, last)?;
+            let mut tokens = head.picks.tokens(target, slots, (step, asked)).into_iter();
+            tokens.try_for_each(|step| lay(batch, step))?;
+            let next = later.get(step).map_or(0, Vec::len);
+            encode(batch, head.picks.ends(slots, (step, passes), (asked, next)))?;
         }
     }
-    let (_, spans) = batch.finish_spans()?;
-    Ok(spans.iter().sum())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -444,7 +523,7 @@ mod tests {
             wants: 2,
         };
         let spans = |own: &PassSpan| (own.first, own.base, own.rows);
-        let seat = Placed::of(7, &own, &at[0]);
+        let seat = SeatSpans::of(7, &own, &at[0]);
         let joins = seat.joins.iter().map(spans).collect::<Vec<_>>();
         assert_eq!(joins, [(2, LIMIT - 1, 1), (3, 0, 1), (1, 1, 1)]);
         assert_eq!(seat.asks.as_ref().map(spans), Some((1, LIMIT - 1, 1)));
@@ -457,7 +536,7 @@ mod tests {
         assert_eq!(later.asks.as_ref().map(spans), Some((1, LIMIT - 1, 1)));
         assert!(seat.later(2).is_none());
         own.taken = 4;
-        let seat = Placed::of(7, &own, &at[0]);
+        let seat = SeatSpans::of(7, &own, &at[0]);
         assert_eq!(seat.asks.as_ref().map(spans), Some((1, 6, 1)));
         let later = seat.later(1).expect("a second token");
         assert_eq!(later.asks.as_ref().map(spans), Some((1, 7, 1)));

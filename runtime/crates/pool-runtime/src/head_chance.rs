@@ -24,9 +24,9 @@
 /// The least chance that a draft's next token pays at.
 pub const LEAST_CHANCE: f32 = 0.3;
 /// What a next token holds on average where all before it held.
-const NEXT_HOLDS: f32 = 0.78;
+pub const NEXT_HOLDS: f32 = 0.78;
 /// How often a token holds by the head's own share for it.
-const HOLDS: [(f32, f32); 15] = [
+pub const HOLDS: [(f32, f32); 15] = [
     (0., 0.),
     (0.075, 0.05),
     (0.154, 0.113),
@@ -66,7 +66,7 @@ pub fn holds(share: f32) -> f32 {
 
 /// What becomes of a draft behind one more token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DraftStep {
+pub struct DraftStep {
     /// The token goes to the verify.
     pub verified: bool,
     /// Another token is worth a pass.
@@ -75,7 +75,7 @@ pub(crate) struct DraftStep {
 
 /// **The chance that a draft holds so far.**
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DraftChance(f32);
+pub struct DraftChance(f32);
 
 impl Default for DraftChance {
     fn default() -> Self {

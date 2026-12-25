@@ -18,7 +18,7 @@ use crate::error::MetalError;
 use crate::nano_price::{
     CHANNELS, EXPERTS, EXTENT_BYTES, INDEX, INDEX_PLANE_BYTES, INDEX_SIDES, LATENT_CHANNELS, LIMIT,
     LISTED, MODEL_WIDTH, RING_BYTES, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, SPARSE_BLOCKS,
-    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at,
+    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at, wide, wide_bytes,
 };
 
 use super::coded::{CodedForm, NanoCoded};
@@ -27,6 +27,8 @@ use super::products::Run;
 use super::rows::{admit_rows, fault_words, hold, rows_at, rows_at_mut};
 use super::units::{across, crossed};
 use super::words;
+
+pub(super) mod picked;
 
 /// Threads of a row's streams, and of its experts' sum: four channels each.
 const STREAMED: usize = 128;
@@ -47,8 +49,18 @@ const WEIGHED_TURN: usize = SIDES * (TURN_THREADS + 1) * 4;
 const GATHERED_TURN: usize = SIDES * (SIDE_WIDTH + 1) * 4;
 /// Bytes of a row's index scores: the best before a wave, then the wave's.
 const SCORED_ROW: usize = (1 + WAVE) * LIMIT * 4;
-/// The room of a decode row in either slot of them, with every turn full.
+/// The room of a decode row in the slot of the sums, with every turn full.
 pub(super) const TURNED: usize = LIMIT / TURN_THREADS * GATHERED_TURN;
+/// **The room of a wave of a decode row**: its [`SCORED_ROW`], then the places of its best; the waves a row has room for
+/// beside one another, and all their bytes, where the scores of its positions lie afterwards.
+const WAVE_ROOM: usize = SCORED_ROW + LIMIT * 4;
+const WAVES: usize = 64;
+pub(super) const DECODE_ROOM: usize = WAVES * WAVE_ROOM;
+/// The lists of best positions one step merges into one.
+const MERGED_LISTS: usize = 5;
+/// **The extents an attention names by address**: those of the longest window served, as many addresses as a command
+/// carries inline.
+pub(super) const PLACES: usize = 512;
 /// Positions a threadgroup scores for the index, and the rows it scores them for.
 const SCORED: usize = 128;
 const ASKING: usize = 4;
@@ -102,7 +114,7 @@ impl RowKind {
     const fn scored(self) -> usize {
         match self {
             Self::Prompt => SCORED_ROW,
-            Self::Decode => TURNED,
+            Self::Decode => DECODE_ROOM,
         }
     }
 }
@@ -138,7 +150,8 @@ pub(super) struct NanoTurns {
     cache: [MetalPipeline; 2],
     norm: [MetalPipeline; 2],
     score: [MetalPipeline; 2],
-    pick: MetalPipeline,
+    /// By [`PickStep`].
+    pick: [MetalPipeline; 4],
     /// A prompt's attention over every position a row sees, and over those picked for it.
     attend: [MetalPipeline; 2],
     /// A decode row's, in the same order: a turn's scores and its sums, then every turn's together.
@@ -154,6 +167,23 @@ pub(super) struct PassSpan {
     pub(super) first: usize,
     pub(super) base: usize,
     pub(super) rows: usize,
+}
+
+/// **Where a kernel reads the words of a seat's rows**: as the host states them, or at a byte of a buffer an earlier dispatch
+/// of the batch laid them in.
+#[derive(Clone, Copy)]
+pub(super) enum Stated<'a> {
+    Host,
+    Laid(&'a MetalBuffer, usize),
+}
+
+impl<'a> Stated<'a> {
+    fn bind(self, own: Vec<u8>) -> Result<MetalBinding<'a>, MetalError> {
+        match self {
+            Self::Host => Ok(MetalBinding::Inline(own)),
+            Self::Laid(laid, at) => MetalView::new(laid, at, own.len()).map(MetalBinding::ReadAt),
+        }
+    }
 }
 
 impl PassSpan {
@@ -177,14 +207,24 @@ impl PassSpan {
 
     /// Its rows' index scores: a decode row's in the room the scores of its positions take afterwards ([`Self::turned`]).
     fn scored(self, scores: &mut MetalBuffer) -> Result<MetalBinding<'_>, MetalError> {
-        let first = self.first * self.kind.scored();
-        MetalViewMut::new(scores, first, self.rows * SCORED_ROW).map(MetalBinding::WriteAt)
+        let own = self.kind.scored();
+        MetalViewMut::new(scores, self.first * own, self.rows * own).map(MetalBinding::WriteAt)
     }
 
-    /// Its room in a slot of scores or sums, `bytes` a turn of a row. Every seat's begins at a multiple of [`TURNED`], for
-    /// one may score its index while another weighs its positions in the same slot.
-    fn turned(self, bytes: usize) -> (usize, usize) {
-        (self.first * TURNED, self.rows * self.turns() * bytes)
+    /// Its room for its positions' scores, and for the sums. Every seat's begins where its first row's does, for one may
+    /// score its index while another weighs its positions in the same slot.
+    fn weighed(self) -> (usize, usize) {
+        (
+            self.first * DECODE_ROOM,
+            self.rows * self.turns() * WEIGHED_TURN,
+        )
+    }
+
+    fn gathered(self) -> (usize, usize) {
+        (
+            self.first * TURNED,
+            self.rows * self.turns() * GATHERED_TURN,
+        )
     }
 
     /// Turns of [`TURN_THREADS`] positions its last row attends in.
@@ -192,10 +232,16 @@ impl PassSpan {
         self.end().min(LIMIT).div_ceil(TURN_THREADS)
     }
 
-    /// The words of a decode row's attention.
-    fn parts<'a>(self, block: usize, site: u32) -> MetalBinding<'a> {
-        let words = [self.base, plane_at(block), self.turns()].map(|word| word as u32);
-        MetalBinding::Inline(super::words(words.into_iter().chain([site])))
+    /// The words of a decode row's attention, how many positions it sees before its own first.
+    pub(super) fn parts(self, block: usize, site: u32) -> Vec<u8> {
+        let own = [self.base, plane_at(block), self.turns()].map(|word| word as u32);
+        words(own.into_iter().chain([site]))
+    }
+
+    /// The words of rows that join a ring with no index: a norm nobody reads, then the first one's place.
+    pub(super) fn ring_words(self, site: u32) -> Vec<u8> {
+        let place = [self.base as u32, 0, 0, site];
+        words([0; 2 * INDEX].into_iter().chain(place))
     }
 
     pub(super) const fn end(self) -> usize {
@@ -209,15 +255,59 @@ impl PassSpan {
             .step_by(WAVE)
             .map(move |first| first..(first + WAVE).min(extents))
     }
+
+    /// **The steps that pick a row's best positions**: what each scores, by extent and column, and then picks. A prompt's rows
+    /// fill the device and take one wave behind the other. A decode row's few groups leave it idle, so its waves are scored
+    /// and picked beside one another, the whole ones' lists merged [`MERGED_LISTS`] at a time, and the last wave, which a row
+    /// may see a part of, goes into the one that is left. A best score is one of the best of every set that holds it, and
+    /// among equals the lists keep the earlier first, so both ways pick the same positions.
+    pub(super) fn picking(self) -> Vec<(Vec<(usize, usize)>, PickStep)> {
+        let extents = self.end().div_ceil(LIMIT);
+        let waves = extents.div_ceil(WAVE);
+        if self.kind == RowKind::Prompt || !(2..=WAVES).contains(&waves) {
+            let steps = self.waves().map(|wave| {
+                let first = wave.start;
+                let scored = wave
+                    .clone()
+                    .map(|extent| (extent, (1 + extent - first) * LIMIT));
+                (scored.collect(), PickStep::Wave(wave))
+            });
+            return steps.collect();
+        }
+        let column = |extent: usize| extent / WAVE * (WAVE_ROOM / 4) + (1 + extent % WAVE) * LIMIT;
+        let whole = waves - 1;
+        let scored = (0..extents).map(|extent| (extent, column(extent)));
+        let mut steps = vec![(scored.collect(), PickStep::Each { whole })];
+        let apart = std::iter::successors(Some(1), |apart| Some(apart * MERGED_LISTS));
+        let merged = apart.take_while(|&apart| apart < whole);
+        steps.extend(merged.map(|apart| (Vec::new(), PickStep::Lists { apart, whole })));
+        let last = whole * WAVE..extents;
+        steps.push((Vec::new(), PickStep::Last(last)));
+        steps
+    }
+}
+
+/// **What a step of the index picks from** ([`PassSpan::picking`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PickStep {
+    /// A wave's extents, and the best of the waves before it.
+    Wave(Range<usize>),
+    /// Every one of the first `whole` waves alone.
+    Each { whole: usize },
+    /// The lists of [`MERGED_LISTS`] of them that stand `apart` waves from one another.
+    Lists { apart: usize, whole: usize },
+    /// The last wave's extents, and the one list of those before it.
+    Last(Range<usize>),
 }
 
 impl NanoTurns {
     /// # Errors
     ///
-    /// A device that compiles no such kernel, or not at the threads its groups have.
+    /// A device that compiles no such kernel, or not at the threads its groups have, or whose matrix units answer a prompt's
+    /// index or attention otherwise than the definition ([`picked`]).
     pub(super) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
         let source = [
-            &format!("#define NANO_STEP_JOBS {STEP_JOBS}\n"),
+            &format!("#define NANO_STEP_JOBS {STEP_JOBS}\n#define NANO_PLACES {PLACES}\n"),
             include_str!("../nano_math.metal"),
             include_str!("../nano_turns.metal"),
             include_str!("../nano_picked.metal"),
@@ -244,7 +334,7 @@ impl NanoTurns {
             let own = |reads: u32| both("nano_advance_rows", STREAMED, [updates, reads]);
             Ok::<_, MetalError>([own(1)?, own(2)?])
         };
-        Ok(Self {
+        let own = Self {
             advance: [advance(0)?, advance(1)?, advance(2)?],
             route: [
                 kernel("nano_route_rows", 32, &[0, 0])?,
@@ -266,7 +356,12 @@ impl NanoTurns {
                 kernel("nano_score_tiles", TURN_THREADS, &[])?,
                 kernel("nano_score_rows", SCORED, &[])?,
             ],
-            pick: kernel("nano_pick_rows", 256, &[])?,
+            pick: [
+                kernel("nano_pick_rows", 256, &[0; 6])?,
+                kernel("nano_pick_rows", 256, &[0, 0, 0, 0, 0, 1])?,
+                kernel("nano_pick_rows", 256, &[0, 0, 0, 0, 0, 2])?,
+                kernel("nano_pick_rows", 256, &[0, 0, 0, 0, 0, 3])?,
+            ],
             attend: [
                 kernel("nano_attend_rows", TURN_THREADS, &[0])?,
                 kernel("nano_attend_rows", TURN_THREADS, &[1])?,
@@ -280,7 +375,9 @@ impl NanoTurns {
                 kernel("nano_gather_turns", TURN_THREADS, &[1])?,
             ],
             join: kernel("nano_join_turns", JOINED, &[])?,
-        })
+        };
+        own.answers_the_definition(device)?;
+        Ok(own)
     }
 
     /// **`rows` of the streams from row `first` on advanced**, where an update is given, and one or two rows read from each.
@@ -434,7 +531,7 @@ impl NanoTurns {
                 (0..SHARED_JOBS.len()).map(move |height| {
                     if coded {
                         // the up bank leaves the codes of its answers
-                        let tall = CodedForm::of_jobs(SHARED_JOBS[height]).tall(!down);
+                        let tall = CodedForm::of_jobs(bank, SHARED_JOBS[height]).tall(!down);
                         (bank.rows / EXPERTS).div_ceil(tall)
                     } else {
                         Run::shared(jobs, height).across(bank)
@@ -628,10 +725,9 @@ impl NanoTurns {
         [keys, values]: [&'a MetalBuffer; 2],
         ring: &'a mut MetalBuffer,
         status: &'a mut MetalBuffer,
-        site: u32,
+        (stated, site): (Stated<'a>, u32),
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_cache_rows";
-        const NORM: usize = 2 * INDEX;
         admit_rows(NAME, span.rows)?;
         hold(
             NAME,
@@ -640,7 +736,6 @@ impl NanoTurns {
                 ("rows", LIMIT, span.end()),
             ],
         )?;
-        let words = words([0; NORM].into_iter().chain([span.base as u32, 0, 0, site]));
         Ok(MetalDispatch::checked(
             &self.cache[1],
             vec![
@@ -650,7 +745,7 @@ impl NanoTurns {
                 span.of(values, INDEX * 4)?,
                 MetalBinding::Write(ring),
                 span.reports(status)?,
-                MetalBinding::Inline(words),
+                stated.bind(span.ring_words(site))?,
             ],
             [span.rows, 1, 1],
             [32, 1, 1],
@@ -691,7 +786,8 @@ impl NanoTurns {
         ))
     }
 
-    /// **The index scores of the rows of `span`** over extent `at` of the seat, the `place`th of its wave.
+    /// **The index scores of the rows of `span`** over extent `at` of the seat, from `column` of a row's room on
+    /// ([`PassSpan::picking`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn score<'a>(
         &'a self,
@@ -700,22 +796,22 @@ impl NanoTurns {
         [query, gate]: [&'a MetalBuffer; 2],
         scores: &'a mut MetalBuffer,
         at: usize,
-        place: usize,
+        column: usize,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_score_rows";
         admit_rows(NAME, span.rows)?;
         let start = at * LIMIT;
         let count = span.end().saturating_sub(start).min(LIMIT);
-        let column = (1 + place) * LIMIT;
+        let room = span.kind.scored() / 4;
         hold(
             NAME,
             &[
-                ("columns", (1 + WAVE) * LIMIT, column + LIMIT),
+                ("columns", room, column + LIMIT),
                 ("positions", count, 1),
                 ("blocks", SPARSE_BLOCKS, block + 1),
             ],
         )?;
-        let args = [span.base, span.rows, start, count, column].map(|word| word as u32);
+        let args = [span.base, span.rows, start, count, column, room].map(|word| word as u32);
         let index = MetalView::new(extent, index_at(block), INDEX_PLANE_BYTES)?;
         // a prompt's rows go to the matrix units, a tile of them a threadgroup
         let [positions, asking] = match span.kind {
@@ -736,34 +832,62 @@ impl NanoTurns {
         ))
     }
 
-    /// **A wave merged into the best positions of the rows of `span`**: `wave` is its extents ([`PassSpan::waves`]).
+    /// **The best positions of the rows of `span`** by one of the steps of [`PassSpan::picking`].
     pub(super) fn pick<'a>(
         &'a self,
         span: PassSpan,
-        wave: &Range<usize>,
+        picks: &PickStep,
         [scores, picked, status]: [&'a mut MetalBuffer; 3],
         site: u32,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_pick_rows";
         admit_rows(NAME, span.rows)?;
+        let full = WAVE * LIMIT;
+        let (form, across, wave, apart, whole) = match picks {
+            PickStep::Wave(wave) => (0, 1, wave.clone(), 1, 1),
+            &PickStep::Each { whole } => (1, whole, 0..WAVE, 1, whole),
+            &PickStep::Lists { apart, whole } => (
+                2,
+                whole.div_ceil(MERGED_LISTS * apart),
+                0..WAVE,
+                apart,
+                whole,
+            ),
+            PickStep::Last(wave) => (3, 1, wave.clone(), 1, wave.start / WAVE),
+        };
         let start = wave.start * LIMIT;
-        // the first wave alone gives every row its positions
-        let least = if start == 0 { span.base + 1 } else { LIMIT };
+        // the first wave alone gives every row its positions, and a whole one all of its own to pick from
+        let least = match picks {
+            PickStep::Wave(_) if start == 0 => span.base + 1,
+            PickStep::Wave(_) | PickStep::Last(_) => LIMIT,
+            _ => (span.base + 1).saturating_sub((whole - 1) * full),
+        };
+        let rooms = if form == 0 {
+            1
+        } else {
+            span.kind.scored() / WAVE_ROOM
+        };
         hold(
             NAME,
-            &[("wave", WAVE, wave.len()), ("positions", least, LIMIT)],
+            &[
+                ("wave", WAVE, wave.len()),
+                ("positions", least, LIMIT),
+                ("waves", rooms, whole + usize::from(form != 0)),
+            ],
         )?;
         let args = [span.base, start, wave.len() * LIMIT, usize::from(start > 0)];
         let args = args.map(|word| word as u32);
+        let rest = [span.kind.scored(), whole * WAVE_ROOM].map(|bytes| (bytes / 4) as u32);
+        let rest = rest.into_iter().chain([apart as u32, whole as u32]);
         Ok(MetalDispatch::checked(
-            &self.pick,
+            &self.pick[form],
             vec![
                 span.scored(scores)?,
                 span.of_mut(picked, LIMIT * 4)?,
                 span.reports(status)?,
-                MetalBinding::Inline(words(args.into_iter().chain([site]))),
+                MetalBinding::Inline(words(args.into_iter().chain([site]).chain(rest))),
             ],
-            [span.rows, 1, 1],
+            [across, span.rows, 1],
             [256, 1, 1],
         ))
     }
@@ -783,7 +907,7 @@ impl NanoTurns {
                 reason: format!("{} positions with none picked", span.end()),
             });
         }
-        MetalBinding::places(extents).ok_or_else(|| MetalError::InvalidShape {
+        MetalBinding::places(extents, PLACES).ok_or_else(|| MetalError::InvalidShape {
             kernel: name,
             reason: format!("{held} extents by address"),
         })
@@ -826,11 +950,12 @@ impl NanoTurns {
         (extents, block): (Vec<&'a mut MetalBuffer>, usize),
         listed: bool,
         scores: &'a mut MetalBuffer,
+        stated: Stated<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_weigh_turns";
         admit_rows(NAME, span.rows)?;
         hold(NAME, &[("blocks", SPARSE_BLOCKS, block + 1)])?;
-        let (at, bytes) = span.turned(WEIGHED_TURN);
+        let (at, bytes) = span.weighed();
         Ok(MetalDispatch::checked(
             &self.weigh[usize::from(listed)],
             vec![
@@ -838,7 +963,7 @@ impl NanoTurns {
                 Self::places(NAME, span, extents, listed)?,
                 span.of(picked, LIMIT * 4)?,
                 MetalBinding::WriteAt(MetalViewMut::new(scores, at, bytes)?),
-                span.parts(block, 0),
+                stated.bind(span.parts(block, 0))?,
             ],
             [SIDES / HEADS * span.turns(), span.rows, 1],
             [TURN_THREADS, 1, 1],
@@ -853,13 +978,14 @@ impl NanoTurns {
         (extents, block): (Vec<&'a mut MetalBuffer>, usize),
         listed: bool,
         sums: &'a mut MetalBuffer,
+        stated: Stated<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_gather_turns";
         admit_rows(NAME, span.rows)?;
         hold(NAME, &[("blocks", SPARSE_BLOCKS, block + 1)])?;
-        let (at, bytes) = span.turned(WEIGHED_TURN);
+        let (at, bytes) = span.weighed();
         let scores = MetalView::new(scores, at, bytes)?;
-        let (at, bytes) = span.turned(GATHERED_TURN);
+        let (at, bytes) = span.gathered();
         Ok(MetalDispatch::checked(
             &self.gather[usize::from(listed)],
             vec![
@@ -867,7 +993,7 @@ impl NanoTurns {
                 Self::places(NAME, span, extents, listed)?,
                 span.of(picked, LIMIT * 4)?,
                 MetalBinding::WriteAt(MetalViewMut::new(sums, at, bytes)?),
-                span.parts(block, 0),
+                stated.bind(span.parts(block, 0))?,
             ],
             [2 * span.turns(), span.rows, 1],
             [TURN_THREADS, 1, 1],
@@ -880,18 +1006,18 @@ impl NanoTurns {
         span: PassSpan,
         sums: &'a MetalBuffer,
         [out, status]: [&'a mut MetalBuffer; 2],
-        site: u32,
+        (stated, site): (Stated<'a>, u32),
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_join_turns";
         admit_rows(NAME, span.rows)?;
-        let (at, bytes) = span.turned(GATHERED_TURN);
+        let (at, bytes) = span.gathered();
         Ok(MetalDispatch::checked(
             &self.join,
             vec![
                 MetalBinding::ReadAt(MetalView::new(sums, at, bytes)?),
                 span.of_mut(out, ROW * 4)?,
                 span.reports(status)?,
-                span.parts(0, site),
+                stated.bind(span.parts(0, site))?,
             ],
             [ROW / 4 / JOINED, span.rows, 1],
             [JOINED, 1, 1],
@@ -903,8 +1029,12 @@ const _: () = {
     // the kernels' own words
     assert!(EXPERTS == 512 && ROUTE_PICKS == 10 && LATENT_CHANNELS == 768 && LIMIT == 2048);
     assert!((1 + WAVE) * LIMIT == 10_240 && 10_240 <= CHANNELS);
+    assert!(PLACES * LIMIT == tenta_core_types::ModelShape::nemochonk_nano().context);
     assert!(SIDES == 16 && plane_at(1).is_multiple_of(16));
     // a decode row's scores of either kind lie in its own room, which a `float4` begins
-    assert!(WEIGHED_TURN < GATHERED_TURN && SCORED_ROW <= TURNED && TURNED.is_multiple_of(16));
+    assert!(TURNED.is_multiple_of(16) && DECODE_ROOM.is_multiple_of(16));
+    assert!(LIMIT / TURN_THREADS * WEIGHED_TURN <= DECODE_ROOM && WAVE_ROOM == 12_288 * 4);
+    assert!(STEP_ROWS * DECODE_ROOM <= wide_bytes(wide::SCORED));
+    assert!(STEP_ROWS * TURNED <= wide_bytes(wide::GATHERED));
     assert!(SIDES * SIDE_WIDTH == 4096 && INDEX_SIDES * INDEX == 512 && MODEL_WIDTH == 3072);
 };

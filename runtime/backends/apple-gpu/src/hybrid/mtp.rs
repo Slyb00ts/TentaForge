@@ -1563,7 +1563,7 @@ impl HybridEngine {
                     let ([logits, indices], [out]) =
                         set.slots([slot(LOGITS), slot(picked_rows)], [token_out])?;
                     let logits = MetalView::new(logits, 0, rows * logits_row)?;
-                    kernels.pick_rows_f32(pick, logits, indices, out)
+                    kernels.picks.pick_rows_f32(pick, logits, indices, out)
                 })?;
             }
             batch.finish()?;

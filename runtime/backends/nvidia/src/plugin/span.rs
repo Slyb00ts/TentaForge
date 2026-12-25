@@ -2607,6 +2607,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn has_room_for(&self, first: usize, rows: usize) -> bool {
+        match self {
+            Self::Nano(engine) => engine.has_room_for(first, rows),
+            _ => true,
+        }
+    }
+
     fn packs_prompts(&self, rows: usize, cut: bool) -> bool {
         match self {
             Self::Nano(engine) => engine.packs_prompts(rows, cut),

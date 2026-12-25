@@ -17,10 +17,11 @@ use super::nemochonk_group31::{
 };
 use super::*;
 use crate::model_load::{DrafterShape, Sealed};
-use crate::platform::HeldAs;
+use crate::nano_price::LIMIT;
+use crate::platform::{HeldAs, PlatformEngine};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
-use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
 use tenta_serving::mtp::NanoMtpImage;
 
@@ -34,7 +35,7 @@ const CONTROL: &str = "whole/mxfp4-mtp.bin";
 const NEAR: f64 = 0.999;
 /// The tokens of each text, and the drafts a round.
 const ANSWERS: usize = 160;
-const DEPTH: usize = 3;
+const DEPTH: usize = 5;
 
 /// The target with the head of its sidecar attached.
 fn opened() -> Stepping {
@@ -76,9 +77,10 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) {
                 .write_chunk(chunk.component, chunk.offset, chunk.bytes, chunk.hash)
                 .expect("a verified write");
         }
-        let Sealed::Drafter(sealed) = writing.seal_any().expect("a seal") else {
+        let Sealed::Drafter(mut sealed) = writing.seal_any().expect("a seal") else {
             panic!("the head sealed as a model");
         };
+        sealed.lay_expert_banks().expect("whole bands");
         assert!(matches!(sealed.shape, DrafterShape::NanoMtp(head) if head == image.head));
         let at = sealed.image;
         let at = (at.0 as usize, at.1 as usize);
@@ -87,6 +89,16 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) {
     attached
         .expect("an engine")
         .expect("the head attaches to an engine whose seats hold nothing");
+}
+
+/// The head has read `rows` rows of nothing before those of `slot`.
+fn read_nothing(stepping: &mut Stepping, slot: u32, rows: usize) {
+    let bound = stepping.seat(0).model.0.raw;
+    let read = executor::backend().with_engine(bound, |engine, device, _| match engine {
+        PlatformEngine::Nano(engine) => engine.read_nothing(device.metal(), slot as usize, rows),
+        _ => panic!("another engine serves the file"),
+    });
+    read.expect("an engine").expect("a drafting record");
 }
 
 /// Up to `depth` drafts for `slot` behind `token`.
@@ -110,8 +122,12 @@ struct Telling {
     prompt: usize,
     ids: Vec<u32>,
     rounds: usize,
+    /// The tokens proposed for it, round by round.
+    proposed: Vec<Vec<u32>>,
     /// Whether it asks for drafts.
     drafts: bool,
+    /// How its rows are drawn, or none where the greedy pick answers them.
+    drawn: Option<SamplingParamsRepr>,
 }
 
 impl Telling {
@@ -122,7 +138,9 @@ impl Telling {
             prompt: tokens.len(),
             ids: vec![pick(&row)],
             rounds: 0,
+            proposed: Vec::new(),
             drafts: true,
+            drawn: None,
         }
     }
 
@@ -155,19 +173,34 @@ fn round(stepping: &mut Stepping, texts: &mut [Telling]) -> f64 {
         runs.push((own.slot, first as u64, tokens));
     }
     let took = started.elapsed().as_secs_f64();
-    let flags = vec![1; runs.len()];
-    let verified = stepping.verify_greedy_of(&runs, &flags);
-    let mut picks = ran("a verify", verified).1.into_iter();
+    let drawn = if alone { texts[0].drawn } else { None };
+    let picks = if let Some(params) = drawn {
+        let params = [params.at_row(runs[0].1)];
+        let drawn = ran(
+            "a drawn verify",
+            stepping.verify_sampled_of(&runs, &[2], &params),
+        )
+        .2;
+        let token =
+            |own: SampledPickRepr| (own.token != SampledPickRepr::NONE_TOKEN).then_some(own.token);
+        drawn.into_iter().map(token).collect::<Vec<_>>()
+    } else {
+        let verified = stepping.verify_greedy_of(&runs, &vec![1; runs.len()]);
+        let picks = ran("a verify", verified).1.into_iter();
+        picks.map(|own| own.chosen()).collect()
+    };
+    let mut picks = picks.into_iter();
     let mut commits = Vec::new();
     let telling = texts.iter_mut().filter(|own| !own.told());
     for (own, (slot, _, tokens)) in telling.zip(&runs) {
-        let row = |pick: GreedyPickRepr| pick.chosen().expect("a row with its numbers");
+        let row = |pick: Option<u32>| pick.expect("a row with its numbers");
         let picks = picks.by_ref().take(tokens.len()).map(row);
         let picks = picks.collect::<Vec<_>>();
         let right = tokens[1..].iter().zip(&picks);
         let right = right.take_while(|(draft, pick)| draft == pick).count();
         own.ids.extend(&picks[..=right]);
         own.rounds += 1;
+        own.proposed.push(tokens[1..].to_vec());
         commits.push((*slot, right as u64 + 1));
     }
     ran("the commits", stepping.commit(&commits));
@@ -263,18 +296,63 @@ pub(super) fn with_its_own_head() {
             format!("{what}: the text differs at token {at}")
         });
     };
-    for (tokens, wanted) in prompts.iter().zip(&plain) {
+    // the same prompts drawn a token at a time: a draw is its row's and its position's, so drafts change no token of it
+    let warm = SamplingParamsRepr {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 0,
+        soft_cap: 0.,
+        seed: 11,
+        position: 0,
+    };
+    let drawn = prompts.each_ref().map(|tokens| {
         let mut own = [Telling::begin(&mut stepping, 1, tokens)];
+        (own[0].drafts, own[0].drawn) = (false, Some(warm));
+        while !own[0].told() {
+            round(&mut stepping, &mut own);
+        }
+        let [own] = own;
+        own.ids[..ANSWERS].to_vec()
+    });
+    // alone a seat's drafts are made behind its verifies; with those dropped each runs when it is asked for, behind the commit of
+    // the rows the target took and no other. Both are the same drafts: one made behind a verify reads no row it refused, and
+    // where the rows are drawn it knows the draws the target kept and none to come. The last text's ring is full on its way
+    //
+    // **Mutation:** let the last row of a verify ask, taken or not, or lay a refused row in the full ring: the drafts differ
+    let mut behind_commits = Vec::new();
+    let greedy = prompts.iter().zip(&plain).map(|own| (own, None, 0));
+    let texts = greedy.chain(prompts.iter().zip(&drawn).map(|own| (own, Some(warm), 0)));
+    let full = ((&prompts[1], &plain[1]), None, LIMIT - 100);
+    let texts = texts.chain([full]);
+    for (((tokens, wanted), warm, read), behind) in
+        texts.flat_map(|own| [(own, false), (own, true)])
+    {
+        let mut own = [Telling::begin(&mut stepping, 1, tokens)];
+        own[0].drawn = warm;
+        if read > 0 {
+            read_nothing(&mut stepping, 1, read);
+        }
+        let before = with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind));
         let (started, mut drafts) = (Instant::now(), 0.);
         while !own[0].told() {
             drafts += round(&mut stepping, &mut own) * 1e3;
+            with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind));
         }
         let took = started.elapsed().as_secs_f64() * 1e3;
         let [own] = own;
+        let asked = own.proposed.iter().map(Vec::len).sum::<usize>() as f64 / own.rounds as f64;
+        let made = with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind)) - before;
+        report.holds(made == if behind { own.rounds - 1 } else { 0 }, || {
+            format!(
+                "{made} drafts of {} rounds were made behind a verify",
+                own.rounds
+            )
+        });
         eprintln!(
-            "nano drafted prompt={} tokens={} rounds={} tokens_a_round={:.2} ms_a_round={:.2} drafts_ms={:.2} ms_a_token={:.2} \
-             (harness diagnostic, sustained)",
+            "nano drafted prompt={} drawn={} read={read} behind={behind} tokens={} rounds={} drafts_a_round={asked:.2} tokens_a_round={:.2} ms_a_round={:.2} drafts_ms={:.2} \
+             ms_a_token={:.2} (harness diagnostic, sustained)",
             tokens.len(),
+            warm.is_some(),
             own.ids.len(),
             own.rounds,
             (own.ids.len() - 1) as f64 / own.rounds as f64,
@@ -288,6 +366,15 @@ pub(super) fn with_its_own_head() {
             wanted,
             &format!("a prompt of {} alone", tokens.len()),
         );
+        if behind {
+            report.holds(own.proposed == behind_commits, || {
+                format!(
+                    "a prompt of {}: other drafts behind a verify than behind its commit",
+                    tokens.len()
+                )
+            });
+        }
+        behind_commits = own.proposed;
     }
 
     // several draft in one pass; one is let go on its way, one never asks

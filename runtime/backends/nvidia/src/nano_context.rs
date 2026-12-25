@@ -8,7 +8,9 @@ use super::super::products::NanoTurn;
 use super::{NanoOperators, debit, vector};
 use crate::driver::DeviceBuffer;
 use crate::engine::EngineError;
-use crate::nano_attention::{AttentionShape, CachePlanes, PICKS, SeatAttention, SeatRun, work};
+use crate::nano_attention::{
+    AnswerRoom, AttentionShape, CachePlanes, PICKS, SeatAttention, SeatRun, work,
+};
 use crate::row_staging::Uploads;
 use std::ops::Range;
 
@@ -60,6 +62,11 @@ impl SparseContext {
         uploads: &mut Uploads,
     ) -> Result<(), EngineError> {
         self.attention.stage(runs, blocks, uploads)
+    }
+
+    /// The room that the rows of a pass share.
+    pub(super) const fn room(&self) -> AnswerRoom {
+        self.attention.room()
     }
 
     /// The positions of a seat that have their blocks.

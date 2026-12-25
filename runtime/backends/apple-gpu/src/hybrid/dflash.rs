@@ -2884,7 +2884,7 @@ pub(crate) trait DflashDrive: DrafterHost {
                 );
                 batch.encode(move |set| {
                     let ([list], [logits]) = set.slots([slot(NEVER_PROPOSED)], [slot(LOGITS)])?;
-                    kernels.dflash_mask_words_f32(mask, list, logits)
+                    kernels.picks.dflash_mask_words_f32(mask, list, logits)
                 })?;
             }
             // Each proposal is its row's greedy pick (`GreedyPickRepr::of_row`); a row of nothing
@@ -2894,7 +2894,7 @@ pub(crate) trait DflashDrive: DrafterHost {
                 batch.encode(move |set| {
                     let ([logits, indices], [out]) =
                         set.slots([slot(LOGITS), slot(PICKED_ROWS)], [slot(TOKENS)])?;
-                    kernels.pick_rows_f32(pick, logits, indices, out)
+                    kernels.picks.pick_rows_f32(pick, logits, indices, out)
                 })?;
             }
             batch.finish()?;

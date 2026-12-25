@@ -9,7 +9,7 @@ use tenta_quant::block_int16::{INT16_BLOCK, Int16Block, quantize_block_int16};
 
 use crate::device::{MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::device_tests::open;
-use crate::nano_price::{EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS};
+use crate::nano_price::{BANDED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS};
 
 use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::floats;
@@ -97,9 +97,11 @@ fn blocks_of(own: &UnitWeights, code: u32, row: &[u8]) -> Vec<Int16Block> {
 
 /// Every matrix row of `stored` times every row of `x`, a row of `x` behind another.
 fn wanted(part: NanoPlace, stored: &[u8], x: &[f32], square: bool) -> Vec<f32> {
-    let own = UnitWeights::of(part.code).expect("a type");
+    let stored = crate::nano_order::rows_of(part.code, part.width, stored);
+    let code = crate::nano_order::stored_as(part.code);
+    let own = UnitWeights::of(code).expect("a type");
     let rows = stored.chunks_exact(part.stride);
-    let rows = rows.map(|row| blocks_of(&own, part.code, row));
+    let rows = rows.map(|row| blocks_of(&own, code, row));
     let rows = rows.collect::<Vec<_>>();
     x.chunks_exact(part.width)
         .flat_map(|x| {
@@ -162,18 +164,16 @@ fn reads<'a>(
     few: (&'a MetalBuffer, usize),
     halves: (&'a MetalBuffer, usize),
 ) -> MetalView<'a> {
-    let (own, at) = if matches!(form, CodedForm::Few { .. }) {
-        few
-    } else {
-        halves
-    };
+    let (own, at) = if form.on_vectors() { few } else { halves };
     MetalView::new(own, at, own.byte_len() - at).expect("a view")
 }
 
 /// Every form some count of rows or jobs may be answered in.
-const FORMS: [CodedForm; 8] = [
+const FORMS: [CodedForm; 10] = [
     CodedForm::few(1),
     CodedForm::few(2),
+    CodedForm::Lines { inputs: 1 },
+    CodedForm::Lines { inputs: 2 },
     CodedForm::many(16, 32, 2),
     CodedForm::many(8, 32, 1),
     CodedForm::many(32, 64, 4),
@@ -197,17 +197,20 @@ fn coded_rows_are_the_definitions() {
         (8, 768, 64),
         (8, 3072, 64),
         (8, 4096, 192),
-        (39, 768, 70),
-        (39, 4096, 37),
+        (BANDED, 768, 192),
+        (BANDED, 4096, 64),
+        (COLUMNS, 4096, 256),
+        (COLUMNS, 512, 128),
     ];
     for (code, width, rows) in native.into_iter().chain(packed.concat()) {
         let part = place(code, width, rows);
         let forms = FORMS.into_iter().filter(|form| {
             let fits = rows.is_multiple_of(form.tall(false)) && form.fills(width);
             match form {
-                CodedForm::Few { .. } => true,
+                CodedForm::Few { .. } => code != COLUMNS,
+                CodedForm::Lines { .. } => code == COLUMNS && fits,
                 CodedForm::Many { .. } => code == 8 && fits,
-                CodedForm::Split { .. } => code != 39 && fits,
+                CodedForm::Split { .. } => fits,
             }
         });
         let forms = forms.collect::<Vec<_>>();
@@ -262,22 +265,28 @@ fn coded_jobs_are_the_definitions() {
     let device = &opened.device;
     let books = NanoTiles::compile(device, &[]).expect("the books");
     let mut draw = Draw::new();
-    let shapes = [(39, 768, 64), (39, 4096, 32), (39, 4096, 13), (8, 768, 64)];
+    let shapes = [
+        (BANDED, 768, 128),
+        (COLUMNS, 4096, 128),
+        (COLUMNS, 512, 256),
+        (8, 768, 64),
+    ];
     let packed = DECODED.map(|code| (code, 768, 32));
     for (code, width, tall) in shapes.into_iter().chain(packed) {
         let part = place(code, width, EXPERTS * tall);
         let forms = FORMS
             .into_iter()
             .filter(|form| match form {
-                CodedForm::Few { .. } => true,
+                CodedForm::Few { .. } => code != COLUMNS,
+                CodedForm::Lines { .. } => code == COLUMNS,
                 CodedForm::Many { .. } => false,
                 CodedForm::Split { inputs, .. } => {
                     *inputs == 8 && form.fills(width) && tall % form.tall(false) == 0
                 }
             })
             .collect::<Vec<_>>();
-        // what may read their codes behind them, a matrix of either type
-        let next = [39, 8].map(|code| NanoPlace {
+        // what may read their codes behind them, a matrix of each type
+        let next = [BANDED, COLUMNS, 8].map(|code| NanoPlace {
             code,
             width: tall,
             ..part

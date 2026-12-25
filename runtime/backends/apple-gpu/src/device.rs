@@ -1417,11 +1417,58 @@ impl<'s> MetalBatch<'s> {
     where
         F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
     {
-        let dispatch = build(BatchSet {
-            buffers: self.set,
+        self.launch((true, None), build)
+    }
+
+    /// **[`Self::encode_beside`] of a dispatch that an earlier one may take back.** Its threadgroups lie as three words at byte
+    /// `at` of the set's last buffer, `slot`: the host writes them now, and a kernel encoded before it may lay zeros there, which
+    /// run nothing. Such a kernel runs before the host writes only where a flush lies between the two, and then the dispatch runs.
+    /// It names no buffer from `slot` on. One whose grid the device counts keeps that grid, for the kernel to lay zeros in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::encode`], or words outside the buffer.
+    pub(crate) fn encode_gated<F>(
+        &mut self,
+        beside: bool,
+        gate: (usize, usize),
+        build: F,
+    ) -> Result<(), MetalError>
+    where
+        F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
+    {
+        self.launch((!beside, Some(gate)), build)
+    }
+
+    /// One dispatch, behind a barrier where it is `ordered`, under the grid at `gate` where one is named.
+    fn launch<F>(
+        &mut self,
+        (ordered, gate): (bool, Option<(usize, usize)>),
+        build: F,
+    ) -> Result<(), MetalError>
+    where
+        F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
+    {
+        let own = self.set.len();
+        let own = gate.map_or(own, |(slot, _)| slot.min(own));
+        let (buffers, behind) = self.set.split_at_mut(own);
+        let mut dispatch = build(BatchSet {
+            buffers,
             external: self.external,
             _scope: std::marker::PhantomData,
         })?;
+        if let Some((_, at)) = gate
+            && dispatch.grid.is_none()
+        {
+            let grid = behind.first_mut().ok_or(MetalError::EmptyGrid)?;
+            admit_view(grid.byte_len(), at, 12)?;
+            let words = grid.as_bytes_mut()[at..at + 12].as_chunks_mut::<4>().0;
+            for (word, count) in words.iter_mut().zip(dispatch.threadgroups) {
+                let count = u32::try_from(count).map_err(|_| MetalError::EmptyGrid)?;
+                *word = count.to_le_bytes();
+            }
+            dispatch.grid = Some((grid, at));
+        }
         let name = self.profiled.is_some().then(|| {
             (
                 dispatch.pipeline.function().to_string(),
@@ -1434,18 +1481,20 @@ impl<'s> MetalBatch<'s> {
             .then(|| dispatch.pipeline.function().to_string());
         if ablated(&dispatch) {
             // the group after it keeps the order the dispatch's own barrier gave it
-            self.batch.barrier();
+            if ordered {
+                self.batch.barrier();
+            }
             return Ok(());
         }
         let encoded = dispatch.encode()?;
         // a barrier ends a segment: under `apple-segments` its command buffer is committed here
-        if let Some(segments) = self.segments.as_mut()
+        if let Some(segments) = self.segments.as_mut().filter(|_| ordered)
             && !segments.open.is_empty()
         {
             self.batch.flush().map_err(MetalError::Execution)?;
             segments.cut();
         }
-        self.batch.encode(&encoded, true);
+        self.batch.encode(&encoded, ordered);
         self.dispatches += 1;
         if let (Some(segments), Some(kernel)) = (self.segments.as_mut(), segment_name) {
             segments.open.push(kernel);
@@ -1477,35 +1526,7 @@ impl<'s> MetalBatch<'s> {
     where
         F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
     {
-        let dispatch = build(BatchSet {
-            buffers: self.set,
-            external: self.external,
-            _scope: std::marker::PhantomData,
-        })?;
-        let name = self.profiled.is_some().then(|| {
-            (
-                dispatch.pipeline.function().to_string(),
-                largest_read(&dispatch),
-            )
-        });
-        let segment_name = self
-            .segments
-            .is_some()
-            .then(|| dispatch.pipeline.function().to_string());
-        if ablated(&dispatch) {
-            return Ok(());
-        }
-        let encoded = dispatch.encode()?;
-        self.batch.encode(&encoded, false);
-        self.dispatches += 1;
-        if let (Some(segments), Some(kernel)) = (self.segments.as_mut(), segment_name) {
-            segments.open.push(kernel);
-        }
-        if let (Some(names), Some(name)) = (self.profiled.as_mut(), name) {
-            names.push(name);
-            self.batch.flush().map_err(MetalError::Execution)?;
-        }
-        Ok(())
+        self.launch((false, None), build)
     }
 
     /// **Commits what is encoded so far without waiting**: the GPU starts on it while the CPU goes
@@ -2077,23 +2098,23 @@ pub enum MetalBinding<'a> {
     WriteAt(MetalViewMut<'a>),
     /// Up to 4 KiB copied into the command stream.
     Inline(Vec<u8>),
-    /// **A table of the pass's places** (the seats form of a decode step's kernels): [`STREAM_MOST_PLACES`] device
-    /// addresses, place `r` run `r`'s record buffer (zero past the last), copied into the command stream as
+    /// **A table of places** (the seats form of a decode step's kernels, a seat's extents): as many device addresses as the
+    /// kernel's table has, place `r` run `r`'s record buffer (zero past the last), copied into the command stream as
     /// [`Self::Inline`] is; every buffer it names is marked used by the dispatch, read and written.
     Places(Vec<u8>, Vec<&'a mut MetalBuffer>),
 }
 
-/// **The places a [`MetalBinding::Places`] table holds** (the kernels' `STREAM_MOST_PLACES`): a pass's rows at most.
+/// **The places a pass's [`MetalBinding::Places`] table holds** (the kernels' `STREAM_MOST_PLACES`): its rows at most.
 pub const STREAM_MOST_PLACES: usize = 128;
 
 impl<'a> MetalBinding<'a> {
-    /// **A table of `places`, one a run in run order** ([`MetalBinding::Places`]), or `None` where a place has no device
-    /// address (a system without Metal 3's) or there are more than [`STREAM_MOST_PLACES`].
-    pub(crate) fn places(places: Vec<&'a mut MetalBuffer>) -> Option<Self> {
-        if places.is_empty() || places.len() > STREAM_MOST_PLACES {
+    /// **A table of `places`, one a run in run order** ([`MetalBinding::Places`]), `most` of them in the kernel's own, or
+    /// `None` where a place has no device address (a system without Metal 3's) or there are more than those.
+    pub(crate) fn places(places: Vec<&'a mut MetalBuffer>, most: usize) -> Option<Self> {
+        if places.is_empty() || places.len() > most {
             return None;
         }
-        let mut table = vec![0_u8; STREAM_MOST_PLACES * 8];
+        let mut table = vec![0_u8; most * 8];
         for (index, place) in places.iter().enumerate() {
             let address = place.buffer.gpu_address()?;
             table[index * 8..index * 8 + 8].copy_from_slice(&address.to_le_bytes());

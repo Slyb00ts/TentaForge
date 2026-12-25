@@ -9,7 +9,7 @@ using namespace metal;
 // Every fused multiply-add below is written as fma. Nothing else may fuse.
 #pragma METAL fp contract(off)
 
-// The GGUF type: 0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30 or 39.
+// The GGUF type: 0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30 or 39, or an order of nano/order.rs, 139 or 239.
 constant uint nano_code [[function_constant(0)]];
 // Matrix rows a lane sums, or a threadgroup of nano_matrix.
 constant uint nano_lane_rows [[function_constant(1)]];
@@ -119,9 +119,22 @@ inline float4 nano_half_round(thread const NanoHalf &half_unit, uint i) {
     return fma(nano_codes(q, 1024.0h), float4(half_unit.s[i]), float4(half_unit.m[i]));
 }
 
+// The banks nano/order.rs lays: bands of 64 rows, a block of 32 columns of all of them behind the other.
+constant bool nano_laid = nano_code == 139 || nano_code == 239;
+constant constexpr uint NANO_BAND_BLOCK = 64 * 17;
+
+// Where matrix row `row` begins behind a matrix's first byte, and how far its next 256 columns are. Of a bank turned by
+// columns every row of a band begins where the band does, and nano_round takes its place there.
+inline uint nano_begins(uint row, uint units, uint stride) {
+    if (!nano_laid) return row * units * stride;
+    return row / 64 * units * 8 * NANO_BAND_BLOCK + (nano_code == 139 ? row % 64 * 17 : 0);
+}
+
+inline uint nano_next(uint stride) { return nano_laid ? 8 * NANO_BAND_BLOCK : stride; }
+
 // The lane's four weights of 32 columns, for every encoding that is no K block.
-// b counts them inside a unit.
-inline float4 nano_round(device const uchar *p, uint b, uint k, device const uchar *book) {
+// b counts them inside a unit, and `place` is the row's in its band.
+inline float4 nano_round(device const uchar *p, uint b, uint k, uint place, device const uchar *book) {
     if (nano_code == 0) return float4(*(device const packed_float4 *)(p + 128 * b + 16 * k));
     if (nano_code == 30) {
         const ushort4 high = ushort4(*(device const packed_ushort4 *)(p + 64 * b + 8 * k));
@@ -132,11 +145,21 @@ inline float4 nano_round(device const uchar *p, uint b, uint k, device const uch
         const char4 q = char4(*(device const packed_char4 *)(block + 2 + 4 * k));
         return float(*(device const half *)block) * float4(q);
     }
-    if (nano_code == 39) {
+    if (nano_code == 239) {
+        // a line of 32 bytes a column, two rows a byte, columns c and 16 + c beside one another, then the scales
+        device const uchar *lines = p + NANO_BAND_BLOCK * b;
+        device const uchar *own = lines + 256 * (k & 3) + 32 * (k / 4) + place / 2;
+        const ushort4 codes = ushort4(own[0], own[64], own[128], own[192]) >> (4 * (place & 1));
+        const ushort4 bits = ((codes & 8) << 12) | ((codes & 7) << 9);
+        const uint e = lines[1024 + place];
+        const uint power = e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : (e << 23);
+        return float4(as_type<half4>(bits) * 16384.0h) * as_type<float>(power);
+    }
+    if (nano_code == 39 || nano_code == 139) {
         // Columns 0 to 15 are the low digits of the sixteen bytes. Three
         // magnitude bits on a half's exponent are the digit times 2^-14, the
         // subnormal half of digit 1 included.
-        device const uchar *block = p + 17 * b;
+        device const uchar *block = p + (nano_laid ? NANO_BAND_BLOCK : 17) * b;
         const uchar4 pairs = uchar4(*(device const packed_uchar4 *)(block + 1 + 4 * (k & 3)));
         const uint2 placed = as_type<uint2>(ushort4(pairs)) << (k < 4 ? 12 : 8);
         const uint2 bits = (placed & 0x80008000u) | ((placed >> 3) & 0x0e000e00u);
@@ -263,11 +286,13 @@ kernel void nano_block_product(device const uchar *raw [[buffer(0)]],
     }
 
     device const uchar *p[4];
+    uint place[4];
     #pragma unroll
     for (uint r = 0; r < nano_lane_rows; ++r) {
         // A lane past the last row repeats that row and writes nothing.
         const uint row = min(first + r, shape.rows - 1);
-        p[r] = raw + base + row * shape.units * shape.stride;
+        p[r] = raw + base + nano_begins(row, shape.units, shape.stride);
+        place[r] = row % 64;
     }
     float4 sum[16];
     #pragma unroll
@@ -289,7 +314,7 @@ kernel void nano_block_product(device const uchar *raw [[buffer(0)]],
                     if (k_block) {
                         w[r] = nano_half_round(halves[r], i);
                     } else {
-                        w[r] = nano_round(p[r], 4 * h + i, k, nano_booked ? book : raw);
+                        w[r] = nano_round(p[r], 4 * h + i, k, place[r], nano_booked ? book : raw);
                     }
                 }
                 const uint column = 64 * n + 32 * h + 8 * i;
@@ -305,7 +330,7 @@ kernel void nano_block_product(device const uchar *raw [[buffer(0)]],
             }
         }
         #pragma unroll
-        for (uint r = 0; r < nano_lane_rows; ++r) p[r] += shape.stride;
+        for (uint r = 0; r < nano_lane_rows; ++r) p[r] += nano_next(shape.stride);
     }
 
     #pragma unroll
@@ -401,8 +426,8 @@ kernel void nano_shared_four(device const uchar *raw [[buffer(0)]],
     const uint k = lane & 7;
     const uint down = lane >> 3;
     // A row past the last one repeats it, and its answers are not written.
-    device const uchar *p =
-        raw + base + min(first + down, shape.rows - 1) * shape.units * shape.stride;
+    const uint row = min(first + down, shape.rows - 1);
+    device const uchar *p = raw + base + nano_begins(row, shape.units, shape.stride);
     float sum[32];
     #pragma unroll
     for (uint i = 0; i < 32; ++i) sum[i] = 0.0f;
@@ -419,11 +444,11 @@ kernel void nano_shared_four(device const uchar *raw [[buffer(0)]],
                 if (k_block) {
                     out[8 * i] = nano_half_round(half_unit, i);
                 } else {
-                    out[8 * i] = nano_round(p, 4 * h + i, k, nano_booked ? book : raw);
+                    out[8 * i] = nano_round(p, 4 * h + i, k, row % 64, nano_booked ? book : raw);
                 }
             }
         }
-        p += shape.stride;
+        p += nano_next(shape.stride);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint b = 0; b < 8; ++b) nano_shared_round(weights, x, from, 256 * n, b, sum);
@@ -570,11 +595,13 @@ kernel void nano_matrix(device const uchar *raw [[buffer(0)]],
     if (nano_listed) base += tiles[record].expert * shape.matrix;
     const uint first = group.x * nano_lane_rows + down;
     device const uchar *p[4];
+    uint band[4];
     NANO_WHOLE
     for (uint t = 0; t < tall; ++t) {
         // A row past the last one repeats it, and its answers are not written.
         const uint row = min(first + 8 * t, shape.rows - 1);
-        p[t] = raw + base + row * shape.units * shape.stride;
+        p[t] = raw + base + nano_begins(row, shape.units, shape.stride);
+        band[t] = row % 64;
     }
 
     // Four residues of each block, one accumulator each.
@@ -592,10 +619,10 @@ kernel void nano_matrix(device const uchar *raw [[buffer(0)]],
                 w[t][0] = nano_half_round(own, 0);
                 w[t][1] = nano_half_round(own, 1);
             } else {
-                w[t][0] = nano_round(p[t], begun, side, nano_booked ? book : raw);
-                w[t][1] = nano_round(p[t], next, side, nano_booked ? book : raw);
+                w[t][0] = nano_round(p[t], begun, side, band[t], nano_booked ? book : raw);
+                w[t][1] = nano_round(p[t], next, side, band[t], nano_booked ? book : raw);
             }
-            p[t] += shape.stride;
+            p[t] += nano_next(shape.stride);
         }
         float4 v[4][2];
         NANO_WHOLE

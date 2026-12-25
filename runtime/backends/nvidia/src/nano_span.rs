@@ -28,7 +28,7 @@ use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind}
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
 use crate::engine::pages::PageTake;
 use crate::engine::{EngineError, target_of};
-use crate::nano_attention::POSITIONS;
+use crate::nano_attention::{AnswerRoom, POSITIONS};
 #[cfg(test)]
 use crate::nano_seats::{NanoSeatPlaces, SeatMaps};
 use crate::nano_seats::{SeatMemory, record_bytes};
@@ -792,6 +792,8 @@ pub struct NanoSpan {
     /// The most rows of a prompt that run as one block on every stage.
     block_rows: usize,
     window: usize,
+    /// The room that the rows of a pass share on each stage.
+    rooms: Vec<AnswerRoom>,
     rounds: [Option<Round>; ROUNDS],
     times: PassTimes,
     /// The decode groups and the prompt passes so far.
@@ -839,6 +841,7 @@ impl NanoSpan {
         };
         let least = |of: fn(&NanoSession) -> usize| sessions.iter().map(of).min().unwrap_or(0);
         let block_rows = least(NanoSession::block_rows);
+        let rooms = sessions.iter().map(NanoSession::room).collect();
         let places = *sessions[0].seats().places();
         if places.grows && sessions.len() > 1 {
             return Err("the seats of a Nano span take their memory whole".into());
@@ -906,6 +909,7 @@ impl NanoSpan {
             cards,
             block_rows,
             window: places.window * POSITIONS,
+            rooms,
             rounds: [None, None],
             times: PassTimes::default(),
             groups: 0,
@@ -931,6 +935,7 @@ impl NanoSpan {
             cards: Vec::new(),
             block_rows,
             window: 0,
+            rooms: vec![AnswerRoom::NONE],
             rounds: [None, None],
             times: PassTimes::default(),
             groups: 0,
@@ -1265,6 +1270,7 @@ impl NanoSpan {
                 || self.tries.wait(row.seat)
                 || row.position != seat.position
                 || row.position >= self.window
+                || !self.takes(row.position, 1)
             {
                 return Err(invalid());
             }
@@ -1560,6 +1566,13 @@ impl NanoSpan {
         Ok(false)
     }
 
+    /// Whether every stage has the room for consecutive rows of a seat from position `first` on, in whatever passes they run.
+    /// The host asks before a word has any effect, because a stage that refuses its pass ends the span for every seat.
+    #[must_use]
+    pub fn takes(&self, first: usize, rows: usize) -> bool {
+        self.rooms.iter().all(|room| room.takes(first, rows))
+    }
+
     /// The most chunks of a call that may stop.
     #[must_use]
     pub const fn copies(&self) -> usize {
@@ -1653,7 +1666,8 @@ impl NanoSpan {
         for (index, chunk) in chunks.iter().enumerate() {
             let (life, start) = (self.life(chunk.seat)?, self.position(chunk.seat));
             let twice = chunks[..index].iter().any(|other| other.seat == chunk.seat);
-            let fits = chunk.tokens.len() <= self.window.saturating_sub(start);
+            let fits = chunk.tokens.len() <= self.window.saturating_sub(start)
+                && self.takes(start, chunk.tokens.len());
             let known = !chunk.tokens.is_empty() && chunk.tokens.iter().all(known);
             if twice || !fits || !known || busy.contains(&chunk.seat) {
                 return Err(invalid());

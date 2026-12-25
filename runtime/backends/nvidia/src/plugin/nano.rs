@@ -1343,6 +1343,10 @@ impl StepEngine for CudaNanoEngine {
         Ok(())
     }
 
+    fn has_room_for(&self, first: usize, rows: usize) -> bool {
+        self.span.takes(first, rows)
+    }
+
     fn packs_prompts(&self, _rows: usize, _cut: bool) -> bool {
         true
     }

@@ -215,6 +215,16 @@ impl<R: Clone> HeadSeat<R> {
         !self.let_go && self.last.as_ref().map(|own| own.0 + 1) == Some(held)
     }
 
+    /// **Where the head goes on behind a verify that has not run**, whose rows begin with `token` at `first`: how many rows it
+    /// will have read once that one is the seat's, and how many tokens the seat last asked for. None where a row before it is
+    /// owed or nobody asks. The backend that drafts so compares the rows it read with those the verify's commit leaves.
+    #[must_use]
+    pub fn goes_on_behind(&self, first: usize, token: u32) -> Option<(usize, usize)> {
+        let read = self.begun == Some((first, token)) && self.owed.is_empty();
+        (read && self.asked && self.wants > 0 && !self.let_go)
+            .then_some((self.read + 1, self.wants))
+    }
+
     /// **The seat asks for `depth` tokens behind `token` at `position`**: those kept for it, no more than it asks for, or `None`
     /// where a draft has to run. A kept draft may be empty: the head was unsure of its first token.
     pub fn asks(&mut self, position: usize, token: u32, depth: usize) -> Option<Vec<u32>> {

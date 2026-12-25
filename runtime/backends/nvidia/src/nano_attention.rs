@@ -183,6 +183,106 @@ fn gathered(visible: &[usize], room: usize, blocks: usize) -> usize {
     count
 }
 
+/// What the list, the index scores and the records of a row that sees `visible` positions take, where it is alone in its group.
+fn alone(visible: usize) -> usize {
+    let [list, scores] = if visible > PICKS {
+        [LIST, 4 * visible]
+    } else {
+        [0; 2]
+    };
+    list + scores.max(tiles(visible) * RECORDS)
+}
+
+/// The room that the groups of a pass share. [`group_of`] cuts a pass so that no group of it asks for more, whatever its
+/// rows are, as long as each of them has room alone. So the host knows before a pass has any effect that it runs.
+#[derive(Clone, Copy)]
+pub(crate) struct AnswerRoom {
+    window: usize,
+    ring: bool,
+    bytes: usize,
+}
+
+impl AnswerRoom {
+    /// No room for any row, on no card.
+    #[cfg(test)]
+    pub(crate) const NONE: Self = Self {
+        window: 0,
+        ring: false,
+        bytes: 0,
+    };
+
+    /// Whether consecutive rows of a seat from position `first` on have their room. The last one asks for the most.
+    pub(crate) fn takes(&self, first: usize, rows: usize) -> bool {
+        let end = first.checked_add(rows).filter(|_| rows > 0);
+        let end = end.filter(|&end| self.ring || end <= self.window);
+        end.is_some_and(|end| alone(end.min(self.window)) <= self.bytes)
+    }
+}
+
+/// The scores of a group behind its lists.
+struct Laid {
+    scans: Vec<Scan>,
+    /// Where the scores of each row begin.
+    starts: Vec<usize>,
+    /// What the group takes of the room.
+    bytes: usize,
+}
+
+/// Lay out a group of rows, each a seat and the positions that it sees: the rows of a seat lie as far apart as the last of
+/// them sees.
+fn laid(group: &[(usize, usize)]) -> Laid {
+    let mut scans: Vec<Scan> = Vec::new();
+    let [mut lists, mut used] = [0; 2];
+    for (row, &(seat, visible)) in group.iter().enumerate() {
+        used += tiles(visible) * (TILE_SCORES + TILE_PEAKS);
+        if visible <= PICKS {
+            continue;
+        }
+        lists += LIST;
+        match scans.last_mut() {
+            Some(scan) if scan.seat == seat && scan.rows.end == row => {
+                scan.rows.end += 1;
+                scan.visible = visible;
+            }
+            _ => scans.push(Scan {
+                rows: row..row + 1,
+                seat,
+                visible,
+                at: 0,
+            }),
+        }
+    }
+    let mut starts = vec![0; group.len()];
+    let mut scored = 0;
+    for scan in &mut scans {
+        scan.at = scored;
+        scored += scan.rows.len() * scan.visible;
+        for (i, row) in scan.rows.clone().enumerate() {
+            starts[row] = scan.at + i * scan.visible;
+        }
+    }
+    Laid {
+        scans,
+        starts,
+        bytes: lists + used.max(4 * scored),
+    }
+}
+
+/// The first `count` of `rows` as one group, or fewer where they do not fit in `room` bytes. `None` where one row does not.
+/// [`gathered`] counts so that all of them do, and a count that is wrong costs a pass some width and no request its answer.
+fn group_of(rows: &[(usize, usize)], mut count: usize, room: usize) -> Option<(usize, Laid)> {
+    loop {
+        let laid = laid(&rows[..count]);
+        if laid.bytes <= room {
+            return Some((count, laid));
+        }
+        if count <= 1 {
+            return None;
+        }
+        count = count.div_ceil(2);
+    }
+}
+
 /// What the seats of a card may ask of its attention.
 #[derive(Clone, Copy)]
 pub(crate) struct AttentionShape {
@@ -343,6 +443,15 @@ impl SeatAttention {
         Ok(())
     }
 
+    /// What the host asks before a pass has any effect.
+    pub(crate) const fn room(&self) -> AnswerRoom {
+        AnswerRoom {
+            window: self.shape.window,
+            ring: self.shape.ring,
+            bytes: self.at.room,
+        }
+    }
+
     /// The positions of a seat that have their blocks.
     pub(crate) fn placed(&self, seat: usize) -> usize {
         self.tables
@@ -388,58 +497,27 @@ impl SeatAttention {
         let mut done = 0;
         while done < rows.len() {
             let count = gathered(&seen[done..], self.at.room, self.side_by_side);
-            let group = &rows[done..done + count];
-            let picks = group.iter().filter(|(_, visible)| *visible > PICKS).count();
-            let mut scans: Vec<Scan> = Vec::new();
+            let (count, laid) = group_of(&rows[done..], count, self.at.room).ok_or_else(invalid)?;
             let mut lanes = Vec::with_capacity(count);
-            let [mut records, mut listed, mut scored] = [0; 3];
-            for (row, &(seat, visible)) in group.iter().enumerate() {
+            let [mut records, mut picks] = [0; 2];
+            for (&(seat, visible), start) in rows[done..done + count].iter().zip(laid.starts) {
                 let selected = visible.min(PICKS);
                 let list = if visible > PICKS {
-                    listed += 1;
-                    self.at.answers + (listed - 1) * LIST
+                    picks += 1;
+                    self.at.answers + (picks - 1) * LIST
                 } else {
                     self.at.heads + seat * LIST
                 };
-                lanes.push([selected, 0, list / 4, records].map(|n| n as u32));
+                lanes.push([selected, cap as usize, list / 4, records].map(|n| n as u32));
                 records += HEADS * selected.div_ceil(32);
-                if visible > PICKS {
-                    match scans.last_mut() {
-                        Some(scan) if scan.seat == seat && scan.rows.end == row => {
-                            scan.rows.end += 1;
-                            scan.visible = visible;
-                        }
-                        _ => scans.push(Scan {
-                            rows: row..row + 1,
-                            seat,
-                            visible,
-                            at: 0,
-                        }),
-                    }
-                }
-            }
-            let mut starts = vec![0; count];
-            for scan in &mut scans {
-                scan.at = scored;
-                scored += scan.rows.len() * scan.visible;
-                for (i, row) in scan.rows.clone().enumerate() {
-                    starts[row] = scan.at + i * scan.visible;
-                }
-            }
-            for (lane, (&(seat, visible), start)) in lanes.iter_mut().zip(group.iter().zip(starts))
-            {
-                lane[1] = cap;
                 let table = (self.at.tables + seat * self.at.table) / 4;
                 reach.push([visible, table, start, 0].map(|n| n as u32));
-            }
-            if picks * LIST + 4 * scored > self.at.room {
-                return Err(invalid());
             }
             groups.push(Group {
                 rows: done..done + count,
                 lanes,
                 picks,
-                scans,
+                scans: laid.scans,
             });
             done += count;
         }
@@ -695,43 +773,41 @@ mod tests {
         }
     }
 
-    /// The groups of a pass hold every row once, and their lists and scores fit in the room of the answers.
+    /// Consecutive rows of a seat from position `first` on, each with the positions that it sees.
+    fn run(seat: usize, first: usize, rows: usize) -> Vec<(usize, usize)> {
+        (first + 1..=first + rows).map(|n| (seat, n)).collect()
+    }
+
+    /// The groups of a pass hold every row once, and their lists and scores fit in the room of the answers as the cut counts
+    /// them: none of them has to be shortened.
     #[test]
     fn a_pass_is_a_few_groups_that_fit() {
-        let cut = |seen: &[usize], window: usize, blocks| {
-            let room = Places::of(shape(1, window, seen.len())).room;
+        let cut = |rows: &[(usize, usize)], window: usize, blocks| {
+            let room = Places::of(shape(1, window, rows.len())).room;
+            let seen: Vec<_> = rows.iter().map(|(_, visible)| *visible).collect();
             let mut done = 0;
             let mut groups = Vec::new();
-            while done < seen.len() {
+            while done < rows.len() {
                 let count = gathered(&seen[done..], room, blocks);
                 assert!(count > 0);
-                let group = &seen[done..done + count];
-                let picks: Vec<_> = { group.iter().copied() }.filter(|&n| n > PICKS).collect();
-                let lists = picks.len() * LIST;
-                let used: usize = group.iter().map(|&n| tiles(n)).sum();
-                assert!(lists + used * (TILE_SCORES + TILE_PEAKS) <= room);
-                // The scores as `stage` lays them out: a seat's rows as far apart as the last of them sees.
-                let scans = picks.chunk_by(|a, b| a + 1 == *b);
-                let scored: usize = scans.map(|scan| scan.len() * scan[scan.len() - 1]).sum();
-                assert!(lists + 4 * scored <= room, "{count} rows from {}", group[0]);
+                let fits = laid(&rows[done..done + count]).bytes <= room;
+                assert!(fits, "{count} rows from {}", seen[done]);
                 groups.push(count);
                 done += count;
             }
             groups
         };
-        let run = |first: usize, rows: usize| (first + 1..=first + rows).collect::<Vec<_>>();
+        let run = |first, rows| run(0, first, rows);
         assert_eq!(cut(&run(0, 1024), 8192, 1).len(), 3);
         assert_eq!(
             cut(&run(7168, 1024), 8192, 48),
             [vec![96; 10], vec![64]].concat()
         );
         // Seats at every depth in one pass of decode rows.
-        let mixed: Vec<_> = (0..32).map(|seat| 1 + seat * 1000).collect();
+        let mixed: Vec<_> = (0..32).map(|seat| (seat, 1 + seat * 1000)).collect();
         assert_eq!(cut(&mixed, 1 << 15, 48), [32]);
-        assert_eq!(
-            cut(&vec![1 << 20; 32], 1 << 20, 48).iter().sum::<usize>(),
-            32
-        );
+        let deep: Vec<_> = (0..32).map(|seat| (seat, 1 << 20)).collect();
+        assert_eq!(cut(&deep, 1 << 20, 48).iter().sum::<usize>(), 32);
         // Every pass of a prompt that fills its window, from the window's start or from behind a cached beginning, by the
         // most rows of a pass.
         let walks = [
@@ -758,7 +834,8 @@ mod tests {
         }
         // Two long prompts in one pass.
         for (one, other) in [(47_104, 90_112), (172_032, 3000), (1 << 19, 1 << 19)] {
-            cut(&[run(one, 1024), run(other, 1024)].concat(), 1 << 20, 48);
+            let rows = [run(one, 1024), super::tests::run(1, other, 1024)].concat();
+            cut(&rows, 1 << 20, 48);
         }
         for window in [16, 64, 1280, 2048, 2064, 8192, 300_000, 1 << 20] {
             for first in [0, 1, 40, 960, 1984, 2047, 2048, 8128, 262_000] {
@@ -771,6 +848,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A count that takes too many rows is cut until they fit, at the start of a prompt, in its middle and at the end of its
+    /// window, and a row that has no room alone is refused before its pass: the host's question answers as the cut does.
+    #[test]
+    fn a_wrong_count_costs_a_pass_width_and_no_row_its_room() {
+        let window = 100_000;
+        let at = Places::of(shape(2, window, 2048));
+        let room = |bytes| AnswerRoom {
+            window,
+            ring: false,
+            bytes,
+        };
+        for first in [0, 2048, 51_200, window - 2048] {
+            let rows = [run(0, first, 2047), run(1, first, 1)].concat();
+            // The room of a card, and one that the widest row fills alone.
+            for bytes in [at.room, alone(first + 2048)] {
+                assert!(room(bytes).takes(first, 2048));
+                let mut done = 0;
+                while done < rows.len() {
+                    let (count, group) = group_of(&rows[done..], rows.len() - done, bytes).unwrap();
+                    assert!((1..=rows.len() - done).contains(&count) && group.bytes <= bytes);
+                    done += count;
+                }
+            }
+            let short = 4 * (first + 2048).max(PICKS);
+            assert!(!room(short).takes(first, 2048) && group_of(&rows[..1], 1, 4).is_none());
+        }
+        assert!(!room(at.room).takes(window - 1, 2) && !room(at.room).takes(0, 0));
+        assert!(!room(at.room).takes(usize::MAX, 1));
+        let round = AnswerRoom {
+            ring: true,
+            ..room(at.room)
+        };
+        assert!(round.takes(window - 1, 2));
     }
 
     /// The parts of the work follow each other, and what a seat costs is its table and its first positions.

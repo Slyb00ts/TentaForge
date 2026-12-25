@@ -195,6 +195,7 @@ impl<E: StepEngine> ServedModel<E> {
                 .checked_add(run.tokens.len())
                 .filter(|reach| *reach <= self.seats.window())
                 .ok_or_else(|| malformed("positions past the workspace's window"))?;
+            self.admit_pass_room(first, run.tokens.len())?;
             if run
                 .tokens
                 .iter()

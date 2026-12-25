@@ -3093,8 +3093,9 @@ fn draft_verify_share(backend: Backend, facts: &PassFacts<'_>) -> f64 {
 /// (the medians of their served rounds) and one GB10 (sm_121a, its kernels' rounds), both with MXFP4
 /// (`evidence/TF-P02-142/nano-head-depth-20261225.md`), and a span of RTX 3090s (sm_86, UD-Q3_K_XL), served on three cards with
 /// the head ending its drafts; four take the same row, since their layers run one after the other as well
-/// (`evidence/TF-P02-142/nano-head-certainty-20261225.md`). Everywhere else a request drafts at most three tokens at one mean
-/// price.
+/// (`evidence/TF-P02-142/nano-head-certainty-20261225.md`), and the Apple GPU (one M5 Max, MXFP4, the least times of its own
+/// verifies and drafts, `evidence/TF-P02-142/apple-one-client-20261225.md`). Everywhere else a request drafts at most three
+/// tokens at one mean price.
 fn draft_rounds(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -3104,6 +3105,8 @@ fn draft_rounds(
         return None;
     }
     match (backend, compute_capability, facts.cards, facts.stages) {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, _, 1, 1) => Some([15.2, 17.4, 21.4, 21.8, 23.2]),
         (Backend::Amd, _, 2, _) => Some([9.9, 10.9, 12.1, 13.3, 14.5]),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((12, 1)), 1, 1) => Some([31.7, 35.7, 39.9, 43.7, 47.6]),
@@ -3115,7 +3118,8 @@ fn draft_rounds(
 
 /// **Whether the drafter ends a draft by itself where it is unsure**
 /// ([`tenta_serving::concurrent::BackendRules::drafter_ends_drafts`]): NemoChonk Nano's prediction head on the targets that
-/// NVIDIA's own table names (`nano_head_ends_drafts`), and nowhere else.
+/// NVIDIA's own table names (`nano_head_ends_drafts`) and on the Apple GPU, whose device ends the draft inside its one command
+/// buffer, and nowhere else.
 fn drafter_ends_drafts(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -3125,6 +3129,8 @@ fn drafter_ends_drafts(
         return false;
     }
     match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => true,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => tenta_backend_nvidia::plugin::nano_head_ends_drafts(compute_capability),
         _ => {
@@ -11578,12 +11584,12 @@ mod pass_rules_tests {
         }
     }
 
-    /// **A lone round of NemoChonk Nano's head has a price for each number of drafts on two R9700s, on one GB10 and on a span of
-    /// RTX 3090s alone** ([`draft_rounds`]), the row rises, so a longer draft never looks free, and a verify there holds as many
-    /// rows as the row prices.
+    /// **A lone round of NemoChonk Nano's head has a price for each number of drafts on two R9700s, on one GB10, on a span of
+    /// RTX 3090s and on the Apple GPU alone** ([`draft_rounds`]), the row rises, so a longer draft never looks
+    /// free, and a verify there holds as many rows as the row prices.
     ///
     /// **Mutation caught:** the row stated with no drafter, on one R9700, on a target whose longer drafts were not served (an
-    /// RTX 4090, the Apple GPU), or beside another model whose drafter runs a pass a token; an NVIDIA engine left at three.
+    /// RTX 4090), or beside another model whose drafter runs a pass a token; an NVIDIA engine left at three.
     #[test]
     fn nanos_head_has_a_price_for_every_depth_where_it_was_served() {
         let shape = qwen38_27b();
@@ -11601,6 +11607,8 @@ mod pass_rules_tests {
         let table = DrafterTable::PassAToken;
         let priced = [
             (Backend::Amd, (2, 1), None),
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, (1, 1), None),
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             (Backend::Nvidia, (1, 1), Some((12, 1))),
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -11617,6 +11625,12 @@ mod pass_rules_tests {
             drafter_ends_drafts(backend, &hybrid(shape, table), capability)
         };
         assert!(!ends(Backend::Amd, &nano, table, None));
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            assert!(ends(Backend::AppleGpu, &nano, table, None));
+            assert!(!ends(Backend::AppleGpu, &shape, table, None));
+            assert!(!ends(Backend::AppleGpu, &nano, DrafterTable::None, None));
+        }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         for capability in [(12, 1), (8, 6), (8, 9)] {
             let own = tenta_backend_nvidia::plugin::nano_head_ends_drafts(Some(capability));
@@ -11651,14 +11665,18 @@ mod pass_rules_tests {
             (Backend::Amd, &nano, table, 1),
             (Backend::Amd, &shape, table, 2),
             (Backend::Cpu, &nano, table, 2),
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, &nano, table, 2),
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, &nano, DrafterTable::None, 1),
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, &shape, table, 1),
         ] {
             assert_eq!(row(backend, shape, table, cards), None);
         }
         for cards in [1, 2] {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             assert_eq!(row(Backend::Nvidia, &nano, table, cards), None);
-            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-            assert_eq!(row(Backend::AppleGpu, &nano, table, cards), None);
             assert_eq!(row(Backend::Cpu, &nano, table, cards), None);
         }
     }

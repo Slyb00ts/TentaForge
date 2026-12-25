@@ -22,7 +22,7 @@ use std::sync::Once;
 
 use crate::device::MetalDevice;
 use crate::error::MetalError;
-use crate::kernels::{KernelSet, PICK_THREADS};
+use crate::kernels::{KernelSet, PICK_THREADS, PickKernels};
 use crate::shape::{
     AttentionShape, BlockFormat, GemmShape, GemvShape, KvPaging, PICK_RECORD_BYTES, PickRecord,
     PickShape,
@@ -358,7 +358,7 @@ fn pick_width_admitted(device: &str, maximum: usize) -> Result<(), MetalError> {
 /// nothing but NaN, and a row of 3,000 whose maximum sits past the first thread stride) answer
 /// `GreedyPickRepr::of_row` in all 16 bytes. A device that fails either is refused by name, on
 /// stderr and as the typed error.
-pub(crate) fn picks(device: &MetalDevice, kernels: &KernelSet) -> Result<(), MetalError> {
+pub(crate) fn picks(device: &MetalDevice, kernels: &PickKernels) -> Result<(), MetalError> {
     let name = device.identity().name.clone();
     let refuse = |error: MetalError| {
         eprintln!("tenta metal refuses this device: {error}");

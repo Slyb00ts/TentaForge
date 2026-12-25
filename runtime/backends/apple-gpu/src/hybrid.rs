@@ -5326,7 +5326,7 @@ impl HybridEngine {
                 )?;
                 encode_picks(
                     &mut batch,
-                    kernels,
+                    &kernels.picks,
                     &pick_list,
                     widths.vocabulary,
                     pick_params,

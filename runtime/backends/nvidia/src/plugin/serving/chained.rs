@@ -250,6 +250,7 @@ impl<E: StepEngine> ServedModel<E> {
             // a ring pool's fault, its dropped windows and its word refuse a step that reads the previous pick as they
             // refuse every other
             self.seats.admit_ring_step(seat, at, 1)?;
+            self.admit_pass_room(at, 1)?;
             step.position = at as u64;
             step.reach = at as u64 + 1;
             reaches.push((seat, at + 1));

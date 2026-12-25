@@ -381,6 +381,11 @@ impl<B: ArenaBuffer> StreamArena<B> {
         &self.resident
     }
 
+    /// The resident part, to lay what a backend reads in an order of its own once every byte is verified.
+    pub const fn resident_mut(&mut self) -> &mut B {
+        &mut self.resident
+    }
+
     /// The streamed parts, when layers stream.
     pub const fn stream(&self) -> Option<&StreamedParts<B>> {
         self.stream.as_ref()

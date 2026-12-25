@@ -56,7 +56,7 @@ kernel void nano_score_tiles(device const uchar *index [[buffer(0)]],
             score = fma(isfinite(dot) ? max(dot, 0.0f) : NAN, weight[h], score);
         }
         const bool seen = args.start + position <= args.base + row + r;
-        scores[NANO_SCORES * (row + r) + args.at + position] = seen ? score : -INFINITY;
+        scores[args.next * (row + r) + args.at + position] = seen ? score : -INFINITY;
     }
 }
 

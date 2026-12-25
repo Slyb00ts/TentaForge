@@ -193,13 +193,15 @@ struct NanoCodedStep {
     int2 groups;
 };
 
-// `row` begins a matrix row and `b` counts its blocks of 32 columns; `four` answers columns 4 i to 4 i + 3 of a block in
-// whole numbers. `Sum` holds a block's integer with a row's codes exactly: FP32 up to codes of 15, else 32 bits. A type
+// A matrix row of so many blocks of 32 columns starts at byte `start`, the next one of a tile lies `next` bytes behind it, and
+// `unit` is its block `b`; `four` answers columns 4 i to 4 i + 3 of a block in whole numbers. `Sum` holds a block's integer
+// with a row's codes exactly: FP32 up to codes of 15, else 32 bits. A type
 // with scales of sixteen columns has a sum for each.
 struct NanoCodedQ8 {
     using Sum = int;
     static constant constexpr bool grouped = false;
-    static uint length(uint blocks) { return blocks * 34; }
+    static uint start(uint r, uint blocks) { return r * blocks * 34; }
+    static uint next(uint blocks) { return blocks * 34; }
     static device const uchar *unit(device const uchar *row, uint b) { return row + b * 34; }
     static float4 four(device const uchar *unit, uint, uint i, device const uchar *) {
         return float4(char4(*(device const packed_char4 *)(unit + 2 + 4 * i)));
@@ -212,16 +214,19 @@ struct NanoCodedQ8 {
     using Stored = device int8_t;
     using Row = int8_t;
     using Answer = int32_t;
-    static constant constexpr uint at = 2;
+    static constant constexpr bool lines = false;
+    static uint codes(uint r, uint blocks) { return start(r, blocks) + 2; }
     static uint steps(uint bytes) { return bytes; }
     static constant constexpr float share = 1.0f;
 };
 
-struct NanoCodedFp4 {
+// MXFP4 as nano/order.rs lays an up bank: bands of 64 rows, a block of 32 columns of all of them behind the other.
+struct NanoCodedBanded {
     using Sum = float;
     static constant constexpr bool grouped = false;
-    static uint length(uint blocks) { return blocks * 17; }
-    static device const uchar *unit(device const uchar *row, uint b) { return row + b * 17; }
+    static uint start(uint r, uint blocks) { return r / 64 * blocks * 1088 + r % 64 * 17; }
+    static uint next(uint) { return 17; }
+    static device const uchar *unit(device const uchar *row, uint b) { return row + b * 1088; }
     // Columns 0 to 15 are the low digits of the sixteen bytes. Three magnitude bits on a half's exponent are the digit
     // times 2^-14; an integer is twice the digit.
     static float4 four(device const uchar *unit, uint, uint i, device const uchar *) {
@@ -240,8 +245,27 @@ struct NanoCodedFp4 {
     using Stored = device metal_fp4_e2m1_format;
     using Row = half;
     using Answer = float;
-    static constant constexpr uint at = 1;
+    static constant constexpr bool lines = false;
+    static uint codes(uint r, uint blocks) { return start(r, blocks) + 1; }
     static uint steps(uint bytes) { return 2 * bytes; }
+    static constant constexpr float share = 2.0f;
+};
+
+// And a down bank: of every block 32 lines, a column's codes two rows a byte, then the 64 scales, where a row starts.
+struct NanoCodedColumns {
+    static constant constexpr bool grouped = false;
+    static uint start(uint r, uint blocks) { return r / 64 * blocks * 1088 + 1024 + r % 64; }
+    static uint next(uint) { return 1; }
+    static device const uchar *unit(device const uchar *row, uint b) { return row + b * 1088; }
+    static NanoCodedStep step(device const uchar *unit, uint b) { return NanoCodedBanded::step(unit, b); }
+    static float4 four(device const uchar *, uint, uint, device const uchar *) { return float4(0.0f); }
+    static constant constexpr bool decoded = false;
+    using Stored = device metal_fp4_e2m1_format;
+    using Row = half;
+    using Answer = float;
+    static constant constexpr bool lines = true;
+    static uint codes(uint r, uint blocks) { return r / 64 * blocks * 1088 + r % 64 / 2; }
+    static uint steps(uint) { return 64; }
     static constant constexpr float share = 2.0f;
 };
 
@@ -266,13 +290,15 @@ struct NanoCodedPacked {
                                            : CODE == 19 ? 50
                                            : CODE == 21 ? 110
                                                         : 82;
-    static uint length(uint blocks) { return blocks / 8 * bytes; }
+    static uint start(uint r, uint blocks) { return r * next(blocks); }
+    static uint next(uint blocks) { return blocks / 8 * bytes; }
     static device const uchar *unit(device const uchar *row, uint b) { return row + b / 8 * bytes; }
     static constant constexpr bool decoded = true;
     using Stored = threadgroup int8_t;
     using Row = int8_t;
     using Answer = int32_t;
-    static constant constexpr uint at = 0;
+    static constant constexpr bool lines = false;
+    static uint codes(uint, uint) { return 0; }
     static uint steps(uint) { return 32; }
     static constant constexpr float share = 1.0f;
 
@@ -378,7 +404,7 @@ kernel void nano_coded_few(device const uchar *matrix [[buffer(0)]],
         NANO_EVERY for (uint j = 0; j < INPUTS; ++j) input[j] = min(start + j, shape.count - 1) * blocks;
     }
     // a lane past the last row repeats that row and writes nothing
-    device const uchar *row = matrix + min(r, shape.rows - 1) * W::length(blocks);
+    device const uchar *row = matrix + W::start(min(r, shape.rows - 1), blocks);
     float acc = 0.0f;
 
     for (uint round = 0; round < blocks; round += 8) {
@@ -445,6 +471,110 @@ kernel void nano_coded_few(device const uchar *matrix [[buffer(0)]],
         device const uchar *, device const uchar *, device float *, constant NanoCodedShape &,                       \
         device const NanoCodedTile *, device const uchar *, uint2, uint, uint);
 
+// The same of a down bank by its lines: sixteen SIMD groups answer two bands and deal a row's blocks among themselves. A lane
+// has four rows of every line whose column any of the inputs has a code in: behind an activation most have none, and a code
+// of nothing adds nothing to a sum of whole numbers. A block with no number has a scale that is none.
+template <uint INPUTS>
+kernel void nano_coded_lines(device const uchar *matrix [[buffer(0)]],
+                             device const uchar *x [[buffer(1)]],
+                             device float *y [[buffer(2)]],
+                             constant NanoCodedShape &shape [[buffer(3)]],
+                             device const NanoCodedTile *tiles [[buffer(4), function_constant(nano_listed)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint side [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint G = 16;
+    threadgroup float4 parts[INPUTS][G][32];
+    threadgroup float4 scales[G][32];
+    const uint blocks = shape.width / 32;
+    const uint r0 = 128 * group.x + 4 * lane;
+    const uint place = r0 % 64;
+    // the column whose codes the lane's line holds
+    const uint column = lane / 2 + 16 * (lane & 1);
+    uint input[INPUTS];
+    uint slot[INPUTS];
+    uint count;
+    if (nano_listed) {
+        device const NanoCodedTile &tile = tiles[shape.first + group.y];
+        matrix += tile.expert * shape.matrix;
+        count = tile.count;
+        NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
+            slot[j] = tile.slot[j];
+            input[j] = (shape.picks == 1 ? slot[j] : slot[j] / 10) * blocks;
+        }
+    } else {
+        const uint start = group.y * INPUTS;
+        count = shape.count - start;
+        NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
+            slot[j] = start + j;
+            input[j] = min(slot[j], shape.count - 1) * blocks;
+        }
+    }
+    matrix += r0 / 64 * blocks * 1088;
+    float4 acc = 0.0f;
+    for (uint turn = 0; turn < blocks; turn += G) {
+        const uint b = turn + side;
+        device const uchar *lines = matrix + b * 1088;
+        // the column of this lane's line, of every input
+        short own[INPUTS];
+        float size[INPUTS];
+        short some = 0;
+        NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
+            if (nano_listed) {
+                own[j] = ((device const short *)x)[(input[j] + b) * 32 + column];
+                size[j] = ((device const float *)(x + shape.sizes))[input[j] + b];
+            } else {
+                const float v = ((device const float *)x)[(input[j] + b) * 32 + column];
+                const NanoCodedBlock coded = nano_coded_block(simd_max(as_type<uint>(v) & 0x7fffffffu));
+                own[j] = short(nano_coded_four(float4(v), coded.back).x);
+                size[j] = coded.scale;
+            }
+            some |= own[j];
+        }
+        uint living = simd_or(some != 0 ? 1u << lane : 0u);
+        const uint4 e = uint4(*(device const packed_uchar4 *)(lines + 1024 + place));
+        const uint4 power = select(select(e << 23, uint4(0x7fc00000u), e == 255), uint4(0x00400000u), e == 0);
+        float4 sum[INPUTS];
+        NANO_EVERY for (uint j = 0; j < INPUTS; ++j) sum[j] = 0.0f;
+        while (living != 0) {
+            // four lines a turn, those past the last one taken by nothing
+            uint at[4];
+            float some_of[4];
+            ushort codes[4];
+            NANO_EVERY for (uint i = 0; i < 4; ++i) {
+                some_of[i] = living != 0 ? 1.0f : 0.0f;
+                at[i] = living != 0 ? ctz(living) : at[0];
+                living &= living - 1;
+                codes[i] = *(device const ushort *)(lines + 32 * at[i] + place / 2);
+            }
+            NANO_EVERY for (uint i = 0; i < 4; ++i) {
+                const ushort4 digits = ushort4(codes[i]) << ushort4(12, 8, 4, 0);
+                const ushort4 bits = (digits & ushort4(0x8000)) | ((digits >> 3) & ushort4(0x0e00));
+                const float4 whole = float4(as_type<half4>(bits) * 32768.0h);
+                NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
+                    sum[j] = fma(whole, some_of[i] * float(simd_shuffle(own[j], at[i])), sum[j]);
+                }
+            }
+        }
+        NANO_EVERY for (uint j = 0; j < INPUTS; ++j) parts[j][side][lane] = sum[j] * size[j];
+        scales[side][lane] = 0.5f * as_type<float4>(power);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (side < INPUTS) {
+            NANO_EVERY for (uint s = 0; s < G; ++s) acc = fma(parts[side][s][lane], scales[s][lane], acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (side >= INPUTS || side >= count) return;
+    NANO_EVERY for (uint i = 0; i < 4; ++i) {
+        y[slot[side] * shape.rows + r0 + i] = shape.square != 0 ? nano_clip(acc[i]) : acc[i];
+    }
+}
+
+#define NANO_LINES(inputs)                                                                                          \
+    template [[host_name("nano_lines_" #inputs)]] kernel void nano_coded_lines<inputs>(                              \
+        device const uchar *, device const uchar *, device float *, constant NanoCodedShape &,                       \
+        device const NanoCodedTile *, uint2, uint, uint);
+
 // ---- many input rows -----------------------------------------------------------
 
 // BM halves of BM / 2 input rows by BN rows of Q8_0, bytes by bytes into 32 bits, G SIMD groups together.
@@ -509,7 +639,7 @@ kernel void nano_coded_many(device const uchar *matrix [[buffer(0)]],
         device const uchar *, device const uchar *, device float *, constant NanoCodedShape &, uint2);
 // The matrix's codes of a tile: where they lie, or sixteen or thirty-two columns the SIMD group decoded.
 #define NANO_CODED_TENSOR(name, run, part)                                                                          \
-    Codes name(nano_coded_handle<Handle, W::decoded>(run + W::at, decoded + 4 * (part)), extent, steps)
+    Codes name(nano_coded_handle<Handle, W::decoded>(run, decoded + 4 * (part)), extent, steps)
 
 template <typename H, bool DECODED>
 inline H nano_coded_handle(device const uchar *run, threadgroup char4 *decoded) {
@@ -544,25 +674,27 @@ kernel void nano_coded_split(device const uchar *matrix [[buffer(0)]],
     threadgroup char4 held[W::decoded ? BN * 8 * S : 1];
     const uint lane = tid & 31;
     const uint blocks = shape.width / 32;
-    const uint stride = W::length(blocks);
+    const uint stride = W::next(blocks);
     const uint r0 = group.x * BN;
     const uint t0 = group.y * INPUTS;
     device const uchar *literals = nano_booked ? book : matrix;
     if (nano_listed) matrix += tiles[shape.first + group.y].expert * shape.matrix;
-    device const uchar *base = matrix + r0 * stride;
+    device const uchar *base = matrix + W::start(r0, blocks);
+    device const uchar *stands = matrix + W::codes(r0, blocks);
     device const float *sizes = (device const float *)(codes + shape.sizes) + t0 * blocks;
     constexpr auto operation =
-        matmul2d_descriptor(BM, BN, COLUMNS, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d_descriptor(BM, BN, COLUMNS, false, !W::lines, false, matmul2d_descriptor::mode::multiply);
     matmul2d<operation, execution_simdgroup> unit;
     using Rows = tensor<device typename W::Row, dextents<int32_t, 2>, tensor_inline>;
     using Codes = tensor<typename W::Stored, dextents<int32_t, 2>, tensor_inline>;
     using Handle = typename Codes::data_handle_type;
     device typename W::Row *halves = (device typename W::Row *)codes + t0 * 2 * shape.width;
     Rows rows(halves, dextents<int32_t, 2>(int(shape.width), int(BM)), array<int32_t, 2>{1, int(shape.width)});
-    const auto extent = dextents<int32_t, 2>(int(COLUMNS), int(BN));
+    const auto extent =
+        W::lines ? dextents<int32_t, 2>(int(BN), int(COLUMNS)) : dextents<int32_t, 2>(int(COLUMNS), int(BN));
     const auto steps = array<int32_t, 2>{1, int(W::steps(stride))};
     threadgroup char4 *decoded = held + side * BN * 8;
-    NANO_CODED_TENSOR(head, base, 0);
+    NANO_CODED_TENSOR(head, stands, 0);
     auto slice = rows.slice(0, 0);
     auto sums =
         unit.template get_destination_cooperative_tensor<decltype(slice), decltype(head), typename W::Answer>();
@@ -595,7 +727,7 @@ kernel void nano_coded_split(device const uchar *matrix [[buffer(0)]],
                 }
             }
             if (W::decoded) simdgroup_barrier(mem_flags::mem_threadgroup);
-            device const uchar *run = base + (W::decoded ? 0 : W::length(b));
+            device const uchar *run = W::decoded ? stands : W::unit(stands, b);
             float upper[OWN / 2], lower[OWN / 2];
             NANO_EVERY for (uint part = 0; part < 32 / COLUMNS; ++part) {
                 NANO_CODED_TENSOR(stored, run, part);

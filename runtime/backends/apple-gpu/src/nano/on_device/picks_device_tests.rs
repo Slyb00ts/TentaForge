@@ -9,15 +9,15 @@ use tenta_quant::coarse_rows;
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
-use crate::nano_price::{MODEL_WIDTH, STEP_ROWS, wide};
+use crate::nano_price::{DRAFT_LAUNCHES, DRAFT_PASSES, MODEL_WIDTH, STEP_ROWS, wide};
 
 use super::super::super::embed::Embedding;
 use super::super::super::floats;
 use super::super::super::plan::NanoPlace;
 use super::super::super::products::NanoTiles;
 use super::super::super::units::{Draw, held, stride};
-use super::super::encode;
-use super::{HeadTarget, NanoPicks, PickSlots, proposed};
+use super::super::{ahead, encode};
+use super::{HeadTarget, NanoPicks, PickSlots, Proposed, drafted, token};
 
 const TOKENS: usize = 4096;
 const READOUTS: usize = 7;
@@ -57,7 +57,7 @@ fn ran(
     let slots = PickSlots::behind(room.len());
     room.extend(NanoPicks::room(device).expect("a draft's buffers"));
     let chosen = slots.chosen;
-    room[chosen].as_bytes_mut().fill(0);
+    PickSlots::clear(&mut room[slots.planes..]);
     let mut batch = device.batch_with(&mut room, true).expect("a batch");
     let target = (tiles, arena);
     for step in own.tokens(target, slots, (at, rows)) {
@@ -65,7 +65,7 @@ fn ran(
     }
     encode(
         &mut batch,
-        own.next(target, slots, (at, rows), wide::JOBS_HALF),
+        own.next(target, slots, (Proposed::Pass(at), rows), wide::JOBS_HALF),
     )
     .expect("a step");
     batch.finish_spans().expect("it runs");
@@ -136,7 +136,9 @@ fn a_drafts_token_is_the_best_of_the_candidates() {
         for (at, readout) in readouts.as_chunks::<MODEL_WIDTH>().0.iter().enumerate() {
             let named = format!("readout {at} of types {code} and {}", embedding.code);
             let next = &next[at * 2 * MODEL_WIDTH..][..2 * MODEL_WIDTH];
-            let tokens = proposed(&chosen[STEP_ROWS * 8..], at, 1);
+            let tokens = token(&chosen, STEP_ROWS + at)
+                .into_iter()
+                .collect::<Vec<_>>();
             if at == 3 {
                 assert!(tokens.is_empty(), "{named}");
                 assert!(next.iter().all(|own| own.is_nan()), "{named}");
@@ -178,10 +180,294 @@ fn a_drafts_token_is_the_best_of_the_candidates() {
             assert_eq!(bits(&alone.2), bits(next), "{named} alone");
         }
         // the second readout's token, suppressed, is no pick
-        let best = proposed(&chosen[STEP_ROWS * 8..], 1, 1)[0];
+        let best = token(&chosen, STEP_ROWS + 1).expect("a token");
         let one = &readouts[MODEL_WIDTH..2 * MODEL_WIDTH];
         let picks = made(&[7, best]);
         let own = ran(device, &picks, (&tiles, &arena), one, 0);
-        assert_ne!(proposed(&own.1, 0, 1), [best]);
+        assert_ne!(token(&own.1, 0), Some(best));
     }
+}
+
+/// **The rows behind a verify are laid as its commit would lay them**, however many the target keeps, a full ring's too: the
+/// row that asks first, each row's token and readout, their places, none for a row it does not keep, how far each pass sees, and
+/// the verify's own reports aside.
+/// The next rows are those of the tokens and readouts named.
+///
+/// **Mutation:** keep a row whose token the target did not pick, lay the asking row last, or lay a refused row in the ring.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
+    use crate::nano_price::{LIMIT, WAITING_ROWS};
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let mut draw = Draw::new();
+    let (output, embedding) = (place(8, 0), place(8, place(8, 0).bytes()));
+    let tiles = NanoTiles::compile(device, &[(output, false), (embedding, false)]);
+    let tiles = tiles.expect("the books");
+    let mut stored = draw.weights(output);
+    stored.extend(draw.weights(embedding));
+    let arena = held(device, &stored).expect("the matrices");
+    let gains = [0, 1].map(|_| draw.halves(MODEL_WIDTH));
+    let target = HeadTarget {
+        arena: &arena,
+        output,
+        embedding,
+        suppressed: &[],
+    };
+    let own = NanoPicks::compile(device, &target, &gains).expect("the steps");
+    let readouts = draw.halves(WAITING_ROWS * MODEL_WIDTH);
+    let row_of = |readouts: &[f32], token: u32| {
+        // the same row laid behind a pass of the head that proposed the token
+        let mut room = room_of(device, readouts);
+        let slots = PickSlots::behind(room.len() - 9);
+        room[slots.chosen].as_bytes_mut()[..8].copy_from_slice(&u64::from(!token).to_le_bytes());
+        let mut batch = device.batch_with(&mut room, true).expect("a batch");
+        let step = own.next(
+            (&tiles, &arena),
+            slots,
+            (Proposed::Pass(0), 1),
+            wide::JOBS_HALF,
+        );
+        encode(&mut batch, step).expect("a step");
+        batch.finish_spans().expect("it runs");
+        room[wide::JOBS_HALF].as_bytes()[..2 * MODEL_WIDTH * 4].to_vec()
+    };
+    let picks = [31_u32, 7, 4095, 900, 2, 1777];
+    for (rows, kept, taken, wants) in [
+        (2, 1, 5, 1),
+        (2, 2, 5, 3),
+        (3, 2, LIMIT - 1, 2),
+        (4, 1, LIMIT - 2, 3),
+        (4, 3, 3 * LIMIT - 2, 3),
+        (4, 4, 40, 3),
+        (1, 1, 9, DRAFT_PASSES),
+        (WAITING_ROWS, 2, LIMIT - 1, 1),
+        (WAITING_ROWS, WAITING_ROWS, LIMIT - 3, DRAFT_PASSES),
+    ] {
+        let named = format!("{kept} of {rows} rows behind {taken}");
+        // the verify's own tokens: what the target picked before each, as far as it keeps them
+        let mut tokens = vec![11];
+        tokens.extend((1..rows).map(|row| picks[row - 1] + u32::from(row >= kept)));
+        let mut room = room_of(device, &readouts);
+        let slots = PickSlots::behind(room.len() - 9);
+        let records = room.len() - 1;
+        for (at, pick) in picks.iter().enumerate() {
+            room[records].as_bytes_mut()[at * 16..][..4].copy_from_slice(&pick.to_le_bytes());
+        }
+        let reported = [9_u32, u32::MAX, 3, u32::MAX, 8, u32::MAX];
+        let words = |own: &[u32]| super::super::super::words(own.iter().copied());
+        room[wide::STATUS].as_bytes_mut()[..24].copy_from_slice(&words(&reported));
+        let mut run = vec![rows as u32, wants as u32, taken as u32];
+        run.extend(&tokens);
+        run.resize(11, 0);
+        let mut batch = device.batch_with(&mut room, true).expect("a batch");
+        encode(&mut batch, own.lay(slots, records, words(&run))).expect("a step");
+        let mut step = own.next(
+            (&tiles, &arena),
+            slots,
+            (Proposed::Verify, rows),
+            wide::JOBS_HALF,
+        );
+        step.extend(own.aside(slots, rows));
+        encode(&mut batch, step).expect("a step");
+        batch.finish_spans().expect("it runs");
+
+        // the commit's own order: the rows kept, whose last one asks, then those that are none
+        let mut order = vec![kept - 1];
+        order.extend(0..kept - 1);
+        order.extend(kept..rows);
+        let laid = room[slots.ahead].as_bytes();
+        let own_order = &laid[ahead::ORDER..][..rows * 4];
+        let wanted = order.iter().map(|&row| row as u32).collect::<Vec<_>>();
+        assert_eq!(own_order, words(&wanted), "{named}");
+        let [places, sees] = ahead::laid_places(laid, rows, wants);
+        let asking = taken + kept - 1;
+        let place = |at: usize| (at % LIMIT) as u32;
+        let first = order.iter().map(|&row| {
+            if row < kept {
+                place(taken + row)
+            } else {
+                u32::MAX
+            }
+        });
+        let wanted = first.chain((1..wants).map(|step| place(asking + step)));
+        let wanted = wanted.collect::<Vec<_>>();
+        assert_eq!(places, wanted, "{named}: the places");
+        let wanted = (0..wants).map(|step| (asking + step).min(LIMIT - 1) as u32);
+        assert_eq!(sees, wanted.collect::<Vec<_>>(), "{named}");
+        assert_eq!(
+            &laid[224..][..rows * 4],
+            words(&reported[..rows]),
+            "{named}"
+        );
+        let status = &room[wide::STATUS].as_bytes()[..rows * 4];
+        assert!(status.iter().all(|&byte| byte == 0xff), "{named}");
+        let bytes = float_bytes(&readouts[..rows * MODEL_WIDTH]);
+        assert_eq!(
+            &room[slots.aside].as_bytes()[..bytes.len()],
+            bytes,
+            "{named}"
+        );
+        let next = room[wide::JOBS_HALF].as_bytes();
+        for (slot, &row) in order.iter().enumerate() {
+            let wanted = row_of(&readouts[row * MODEL_WIDTH..][..MODEL_WIDTH], picks[row]);
+            let own = &next[slot * wanted.len()..][..wanted.len()];
+            assert!(own == wanted, "{named}: the row in place {slot}");
+        }
+    }
+}
+
+/// **A draft ends where the shared rule ends it, and only then do the later passes' launches run nothing**: the share of each token is
+/// its part of the candidates' softmax, the host's walk of the shares gives the tokens, and the grids are zeros exactly where no
+/// seat of the next pass goes on. A row without a number ends its seat's draft.
+///
+/// **Mutation:** count a seat that asks for no further token among those that go on: a draft beside it never ends.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn a_draft_ends_where_the_head_is_unsure() {
+    use tenta_pool_runtime::head_chance::DraftChance;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let mut draw = Draw::new();
+    let (output, embedding) = (place(8, 0), place(8, place(8, 0).bytes()));
+    let mut stored = draw.weights(output);
+    stored.extend(draw.weights(embedding));
+    let arena = held(device, &stored).expect("the matrices");
+    let gains = [0, 1].map(|_| draw.halves(MODEL_WIDTH));
+    let target = HeadTarget {
+        arena: &arena,
+        output,
+        embedding,
+        suppressed: &[],
+    };
+    let own = NanoPicks::compile(device, &target, &gains).expect("the steps");
+    let count = coarse_rows::count(TOKENS);
+    let passes = 4;
+    // how far the best candidate stands above the others, by pass and row: ln(n) + 5 is a share of 0.993
+    let sure = (count as f32).ln() + 5.;
+    let half = (count as f32).ln() + 0.2;
+    let runs: [(&str, &[&[f32]]); 5] = [
+        ("one sure to its end", &[&[sure], &[sure], &[sure], &[sure]]),
+        (
+            "one unsure behind its second",
+            &[&[sure], &[half], &[sure], &[sure]],
+        ),
+        (
+            "two, the second unsure at once",
+            &[&[sure, 0.], &[half, sure], &[sure, sure], &[sure, sure]],
+        ),
+        (
+            "two, the second asks for one",
+            &[&[half, sure], &[sure], &[sure], &[sure]],
+        ),
+        (
+            "one of no number",
+            &[&[sure], &[f32::NAN], &[sure], &[sure]],
+        ),
+    ];
+    for (named, run) in runs {
+        let mut room = room_of(device, &[0.; MODEL_WIDTH]);
+        room.pop();
+        let slots = PickSlots::behind(room.len() - 8);
+        PickSlots::clear(&mut room[slots.planes..]);
+        room[slots.grids].as_bytes_mut().fill(1);
+        room[wide::GRIDS].as_bytes_mut().fill(1);
+        let mut chances = vec![(DraftChance::default(), true); run[0].len()];
+        let mut ended = false;
+        for (pass, rows) in run.iter().enumerate() {
+            let next = run.get(pass + 1).map_or(0, |own| own.len());
+            for (row, &above) in rows.iter().enumerate() {
+                let scores = room[slots.scores].as_bytes_mut().as_chunks_mut::<4>().0;
+                for (at, word) in scores[row * count..][..count].iter_mut().enumerate() {
+                    let own = if at == 77 { above } else { 0. };
+                    let own = if above.is_nan() {
+                        f32::NEG_INFINITY
+                    } else {
+                        3. + own
+                    };
+                    *word = own.to_le_bytes();
+                }
+                let word = if above.is_nan() {
+                    0
+                } else {
+                    u64::from(!(pass as u32))
+                };
+                let at = (pass * STEP_ROWS + row) * 8;
+                room[slots.chosen].as_bytes_mut()[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let mut batch = device.batch_with(&mut room, true).expect("a batch");
+            encode(
+                &mut batch,
+                own.ends(slots, (pass, passes), (rows.len(), next)),
+            )
+            .expect("a step");
+            batch.finish_spans().expect("it runs");
+            let words = room[slots.shares].as_bytes().as_chunks::<4>().0;
+            let scores = floats(&room[slots.scores].as_bytes()[..rows.len() * count * 4]);
+            for (row, (&above, scores)) in rows.iter().zip(scores.chunks(count)).enumerate() {
+                let share = f32::from_le_bytes(words[pass * STEP_ROWS + row]);
+                if ended {
+                    assert_eq!(share, -1., "{named}: pass {pass} did not run");
+                    continue;
+                }
+                let wanted = coarse_rows::share(scores);
+                let near = (f64::from(share) - wanted).abs() <= coarse_rows::SHARE_BOUND * wanted;
+                assert!(
+                    near || above.is_nan() && share.is_nan(),
+                    "{named}: {share} {wanted}"
+                );
+                let (chance, goes_on) = &mut chances[row];
+                *goes_on = chance.takes(share).goes_on;
+            }
+            ended |= next > 0 && !chances[..next].iter().any(|own| own.1);
+            let each = DRAFT_LAUNCHES * 12;
+            let grids = room[slots.grids].as_bytes();
+            let (before, later) = grids[..passes * each].split_at((pass + 1) * each);
+            let zeros = |own: &[u8]| own.iter().all(|&own| own == 0);
+            assert!(
+                !zeros(&before[pass * each..]) || ended,
+                "{named}: pass {pass}"
+            );
+            assert_eq!(
+                zeros(later),
+                ended || later.is_empty(),
+                "{named}: behind {pass}"
+            );
+            let listed = &room[wide::GRIDS].as_bytes()[..24];
+            assert_eq!(zeros(listed), ended, "{named}: the counted grids");
+        }
+        for row in 0..run[0].len() {
+            let wants = run.iter().filter(|own| own.len() > row).count();
+            let told = drafted(&room[slots.planes..], row, wants);
+            // a token's own pass is its number here
+            let mut chance = DraftChance::default();
+            let mut wanted = Vec::new();
+            for (pass, own) in run[..wants].iter().enumerate() {
+                if own[row].is_nan() {
+                    break;
+                }
+                let step = chance.takes(own[row].exp() / (own[row].exp() + (count - 1) as f32));
+                wanted.extend(step.verified.then_some(pass as u32));
+                if !step.goes_on {
+                    break;
+                }
+            }
+            assert_eq!(told.tokens, wanted, "{named}: row {row}");
+            assert_eq!(told.no_number, named == "one of no number", "{named}");
+        }
+    }
+}
+
+/// A pass's slots with `readouts` in theirs and the reports' words, behind them a draft's own buffers and one of records.
+fn room_of(device: &MetalDevice, readouts: &[f32]) -> Vec<MetalBuffer> {
+    let mut room = (0..wide::COUNT)
+        .map(|_| device.allocate(256))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("a pass's buffers");
+    room[wide::INPUT_HALF] = held(device, &float_bytes(readouts)).expect("readouts");
+    let bytes = 2 * STEP_ROWS * MODEL_WIDTH * 4;
+    room[wide::JOBS_HALF] = device.allocate(bytes).expect("the rows");
+    room.extend(NanoPicks::room(device).expect("a draft's buffers"));
+    room.push(device.allocate(256).expect("records"));
+    room
 }

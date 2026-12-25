@@ -1042,6 +1042,45 @@ pub(crate) struct SealedModel<A: tenta_pool_runtime::weights::ArenaBuffer> {
     pub(crate) suppressed: Vec<u32>,
 }
 
+/// The first byte of a tensor of the weights span at `start`, `offset` bytes into it.
+fn in_arena(start: u64, offset: u64) -> usize {
+    let at = start.checked_add(offset);
+    at.and_then(|at| usize::try_from(at).ok())
+        .unwrap_or(usize::MAX)
+}
+
+impl SealedModel<crate::platform::PlatformBuffer> {
+    /// **Puts NemoChonk Nano's MXFP4 expert banks in the order its products read** (`crate::nano_order`), once and before the
+    /// engine is cut. No other model has any.
+    pub(crate) fn lay_expert_banks(&mut self) -> AppleResult<()> {
+        let sources = self.metadata.sources.iter().zip(&self.nano_geometry);
+        let weights = sources.filter(|(source, _)| {
+            source.destination_span == tenta_execution_artifact::WEIGHTS_SPAN_KIND
+        });
+        let start = self.weights_span.0;
+        let tensors = weights.map(|(source, geometry)| {
+            let at = in_arena(start, source.destination_offset);
+            (source.name.as_str(), at, *geometry)
+        });
+        crate::nano_order::lay_banks(self.arena.resident_mut().bytes_mut(), tensors)
+    }
+}
+
+impl SealedDrafter<crate::platform::PlatformBuffer> {
+    /// The same of its prediction head's, before anything is lent the image.
+    pub(crate) fn lay_expert_banks(&mut self) -> AppleResult<()> {
+        let DrafterShape::NanoMtp(head) = &self.shape else {
+            return Ok(());
+        };
+        let start = self.image.0;
+        let tensors = head.tensors().into_iter();
+        let tensors =
+            tensors.map(|(name, offset, geometry)| (name, in_arena(start, offset), geometry));
+        let arena = std::sync::Arc::get_mut(&mut self.arena).ok_or(AppleRefusal::OutOfRange)?;
+        crate::nano_order::lay_banks(arena.resident_mut().bytes_mut(), tensors)
+    }
+}
+
 /// **The shape a drafter image declares**, by kind.
 // read only by the Metal platform module, which a non-Apple build does not compile
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]

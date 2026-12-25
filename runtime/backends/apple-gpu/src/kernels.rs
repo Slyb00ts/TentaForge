@@ -31,8 +31,8 @@ use crate::nano_price::WAITING_ROWS;
 use crate::shape::{
     AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape,
     GatherShape, GemmShape, GemvShape, KvCacheFormat, KvPaging, KvPlane, L2NormShape,
-    PagedAppendShape, PickShape, PreworkShape, RmsNormShape, RotaryPairing, RotaryShape,
-    SampleShape, ValueHeadOrder, fill_elements,
+    PagedAppendShape, PreworkShape, RmsNormShape, RotaryPairing, RotaryShape, ValueHeadOrder,
+    fill_elements,
 };
 use crate::shape::{
     ENCODER_TILE_ROWS, EncoderAttentionShape, GEMMA4_ATTENTION_WIDTHS, Gemma4AttentionShape,
@@ -56,8 +56,12 @@ const _: () = assert!(
     "the Apple GPU's attention reads past a row further than the block table's slack"
 );
 
-/// The source every kernel compiles from, at run time.
-pub const KERNEL_SOURCE: &str = include_str!("kernels.metal");
+/// The source every kernel compiles from, at run time: [`PICK_SOURCE`], whose order of a pick others read, then the rest.
+pub const KERNEL_SOURCE: &str = concat!(
+    include_str!("picks.metal"),
+    "\n",
+    include_str!("kernels.metal")
+);
 
 /// The matrix-unit kernels (Metal Performance Primitives), compiled after [`KERNEL_SOURCE`] and
 /// used only where the compiler accepts them (TF-P02-096).
@@ -69,7 +73,9 @@ const WIDE_STEPS_SOURCE: &str = include_str!("wide_steps_probe.metal");
 const NARROW_TILE_SOURCE: &str = include_str!("narrow_tile_probe.metal");
 
 // The token-int8 products (Muse Glimmer's int8 activations against one-run `Q4_K` planes), compiled after [`MPP_SOURCE`].
+mod picks;
 mod token_int8;
+pub(crate) use picks::{PICK_THREADS, PickKernels};
 pub use token_int8::{TOKEN_INT8_SOURCE, TokenInt8Kernel};
 
 /// **The weight rows a SIMD group of the lone-row `Q4_0` product answers** (`LONE_ROW_WEIGHT_ROWS` of
@@ -302,12 +308,8 @@ pub(crate) fn gemma4_post_norm_threads(columns: u32) -> usize {
 /// The columns a thread of `gemma4_post_norm_f32`'s narrow form holds in registers (`GEMMA4_POST_NORM_HELD` of
 /// `kernels.metal`): a row past this many a thread takes the wide form.
 const GEMMA4_POST_NORM_HELD: usize = 16;
-/// `PICK_THREADS` in the source: the one threadgroup width of a picked row. A device whose pick
-/// pipeline cannot run it is refused when the kernels are compiled (`selftest::picks`).
 /// A chained row's source that names no record: the token the host gave stays (`chain_tokens_u32`).
 pub const CHAIN_SOURCE_GIVEN: u32 = u32::MAX;
-
-pub(crate) const PICK_THREADS: usize = 1024;
 
 /// **Whether the matrix-unit prompt product reads `format` at `columns`**, the device's units aside
 /// ([`KernelSet::mpp_gemm_serves`] on a set that compiled them): a K-quant, a Q8 or affine step, a BF16/FP4 resident or a
@@ -361,9 +363,6 @@ pub(crate) fn bf16_mix_read_serves(
         && mix_read_folds_at(shape, read, product_split(shape.matrix()))
 }
 
-/// `SAMPLE_THREADS` in the source: the one threadgroup width of a sampled row. The definition's draw order has
-/// `SAMPLED_DRAW_LANES` (256) lanes; a lane's weight is the sum of its four threads'.
-pub(crate) const SAMPLE_THREADS: usize = 1024;
 /// The gather kernels write one element of every block per thread.
 const GATHER_THREADS: usize = 256;
 /// `ATTENTION_MAX_SIMD_GROUPS` in the source.
@@ -1201,7 +1200,6 @@ pub(crate) enum NormChain {
 /// Every pipeline of [`KERNEL_SOURCE`].
 pub struct KernelSet {
     copy_f32: MetalPipeline,
-    dflash_mask_words_f32: MetalPipeline,
     substitute_rows_f32: MetalPipeline,
     dflash_conv_f32: MetalPipeline,
     dflash_attention_f16: MetalPipeline,
@@ -1235,10 +1233,8 @@ pub struct KernelSet {
     gated_silu_f32: MetalPipeline,
     residual_add_f32: MetalPipeline,
     rotary_f32: MetalPipeline,
-    pick_rows_f32: MetalPipeline,
+    pub(crate) picks: PickKernels,
     chain_tokens_u32: MetalPipeline,
-    sample_rows_f32: MetalPipeline,
-    soft_cap_rows_f32: MetalPipeline,
     q4_k_rows_f32: MetalPipeline,
     q5_k_rows_f32: MetalPipeline,
     q6_k_rows_f32: MetalPipeline,
@@ -1815,7 +1811,6 @@ impl KernelSet {
         };
         let mut set = Self {
             copy_f32: pipeline("copy_f32")?,
-            dflash_mask_words_f32: pipeline("dflash_mask_words_f32")?,
             substitute_rows_f32: pipeline("substitute_rows_f32")?,
             dflash_conv_f32: pipeline("dflash_conv_f32")?,
             dflash_attention_f16: pipeline("dflash_attention_f16")?,
@@ -1876,10 +1871,8 @@ impl KernelSet {
             gated_silu_f32: pipeline("gated_silu_f32")?,
             residual_add_f32: pipeline("residual_add_f32")?,
             rotary_f32: pipeline("rotary_f32")?,
-            pick_rows_f32: pipeline("pick_rows_f32")?,
+            picks: PickKernels::of(pipeline)?,
             chain_tokens_u32: pipeline("chain_tokens_u32")?,
-            sample_rows_f32: pipeline("sample_rows_f32")?,
-            soft_cap_rows_f32: pipeline("soft_cap_rows_f32")?,
             q4_k_rows_f32: pipeline("q4_k_rows_f32")?,
             q5_k_rows_f32: pipeline("q5_k_rows_f32")?,
             q6_k_rows_f32: pipeline("q6_k_rows_f32")?,
@@ -1929,7 +1922,7 @@ impl KernelSet {
         if probe.is_some() {
             return Ok(set);
         }
-        crate::selftest::picks(device, &set)?;
+        crate::selftest::picks(device, &set.picks)?;
         // A device whose matrix units answer a known question wrong is refused here, by name.
         if set.mpp.is_some() {
             crate::selftest::run(device, &set)?;
@@ -3446,45 +3439,6 @@ impl KernelSet {
         ))
     }
 
-    /// **The words a draft never proposes written out of the drafter head's logits** (`dflash_mask_words_f32`, ADR-0016
-    /// amendment of 2026-12-16): of `rows` rows of `vocabulary` logits, each of the `count` words of `list` (`u32`, below
-    /// `vocabulary`) becomes negative infinity, so the row's greedy pick never takes it; every other logit keeps its bits.
-    /// NVIDIA's `dflash_mask_words_f32` over a window that holds the whole vocabulary, except that a listed logit that
-    /// holds no number stays NaN: a row of nothing but NaN still names no token (`GreedyPickRepr::of_row`).
-    pub fn dflash_mask_words_f32<'a>(
-        &'a self,
-        (rows, vocabulary, count): (u32, u32, u32),
-        list: impl KernelInput<'a>,
-        logits: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        if rows == 0 || vocabulary == 0 || count == 0 {
-            return Err(MetalError::InvalidShape {
-                kernel: "dflash_mask_words_f32",
-                reason: format!("{rows} rows of {vocabulary} logits, {count} words"),
-            });
-        }
-        let logits_bytes = (rows as usize)
-            .checked_mul(vocabulary as usize)
-            .and_then(|elements| elements.checked_mul(4))
-            .ok_or_else(|| MetalError::InvalidShape {
-                kernel: "dflash_mask_words_f32",
-                reason: format!("{rows} rows of {vocabulary} logits overflow a size"),
-            })?;
-        at_least("words", list.byte_len(), count as usize * 4)?;
-        at_least("logits", logits.byte_len(), logits_bytes)?;
-        let threads = 32.min(self.dflash_mask_words_f32.max_threads_per_threadgroup());
-        Ok(MetalDispatch::checked(
-            &self.dflash_mask_words_f32,
-            vec![
-                logits.bind(),
-                list.bind(),
-                MetalBinding::Inline(words(&[count, vocabulary, rows])),
-            ],
-            [(count as usize).div_ceil(threads), rows as usize, 1],
-            [threads, 1, 1],
-        ))
-    }
-
     /// **Image rows into embedding rows**: row `r` of `output` (`rows` rows of `width` floats)
     /// becomes the half row `map[r] - 1` of `source` where `map[r]` is not zero (widened exactly),
     /// and stays where it is zero.
@@ -4512,165 +4466,6 @@ impl KernelSet {
             [rows.div_ceil(threads), 1, 1],
             [threads, 1, 1],
         ))
-    }
-
-    /// **The greedy pick of each row `indices` names** (`GreedyPickRepr::of_row` of the row, the
-    /// one rule): one threadgroup of [`PICK_THREADS`] threads a pick, whatever the number of picks,
-    /// so a row's record has the same bits alone and among any others. `values` holds rows
-    /// `shape.width()` wide; every index is checked against the rows `values` holds before the
-    /// dispatch is made. Pick `p` writes `shape.record()`'s words at `p` of `output`.
-    pub fn pick_rows_f32<'a>(
-        &'a self,
-        shape: PickShape,
-        values: impl KernelInput<'a>,
-        indices: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        at_least("indices", indices.byte_len(), shape.index_bytes())?;
-        at_least("output", output.byte_len(), shape.output_bytes())?;
-        let rows = values.byte_len() / shape.row_bytes();
-        at_least("values", values.byte_len(), shape.row_bytes())?;
-        let named = indices.host_bytes()[..shape.index_bytes()]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word));
-        if let Some(index) = named.into_iter().find(|index| *index as usize >= rows) {
-            return Err(MetalError::InvalidShape {
-                kernel: "pick_rows_f32",
-                reason: format!("row {index} is outside {rows} rows of values"),
-            });
-        }
-        // `selftest::picks` refused, at compile, every device whose pipeline is narrower.
-        debug_assert!(
-            self.pick_rows_f32.max_threads_per_threadgroup() >= PICK_THREADS,
-            "a kernel set whose pick pipeline is narrower than {PICK_THREADS} threads passed the \
-             open-time self-test"
-        );
-        Ok(MetalDispatch::checked(
-            &self.pick_rows_f32,
-            vec![
-                values.bind(),
-                indices.bind(),
-                output.bind(),
-                MetalBinding::Inline(words(&[
-                    shape.picks(),
-                    shape.width(),
-                    shape.record().words(),
-                ])),
-            ],
-            [shape.picks() as usize, 1, 1],
-            [PICK_THREADS, 1, 1],
-        ))
-    }
-
-    /// **Caps the sampled rows of `shape` in place** (`soft_cap_rows_f32`, `tenta-soft-cap` v2): each pick's row of
-    /// `values` by its record's soft-cap, bit for bit `tenta_numerics::tenta_soft_cap`; a record with no cap leaves its
-    /// row as it is. The list and its records are [`Self::sample_rows_f32`]'s.
-    pub(crate) fn soft_cap_rows_f32<'a>(
-        &'a self,
-        shape: SampleShape,
-        values: impl KernelOutput<'a>,
-        list: impl KernelInput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        at_least("list", list.byte_len(), shape.list_bytes())?;
-        let rows = values.byte_len() / shape.row_bytes();
-        at_least("values", values.byte_len(), shape.row_bytes())?;
-        let first = shape.index_base() as usize * 4;
-        let named = list.host_bytes()[first..first + shape.picks() as usize * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word));
-        if let Some(index) = named.into_iter().find(|index| *index as usize >= rows) {
-            return Err(MetalError::InvalidShape {
-                kernel: "soft_cap_rows_f32",
-                reason: format!("row {index} is outside {rows} rows of values"),
-            });
-        }
-        Ok(MetalDispatch::checked(
-            &self.soft_cap_rows_f32,
-            vec![
-                values.bind(),
-                list.bind(),
-                MetalBinding::Inline(words(&[
-                    shape.picks(),
-                    shape.width(),
-                    shape.record_base(),
-                    shape.index_base(),
-                    shape.params_offset(),
-                ])),
-            ],
-            [
-                (shape.width() as usize).div_ceil(256),
-                shape.picks() as usize,
-                1,
-            ],
-            [fixed_threads(&self.soft_cap_rows_f32, 256)?, 1, 1],
-        ))
-    }
-
-    /// **The sampled pick of each row `list` names** (`SampledPickRepr::of_row` of the row under its
-    /// own parameters, ABI 45): one threadgroup of [`SAMPLE_THREADS`] threads a pick, whatever the
-    /// number of picks, so a row's record has the same bits alone and among any others. `list` holds
-    /// the row indices and, from `shape.params_offset()`, one `SampleParams` record
-    /// ([`SAMPLE_PARAMS_BYTES`]) a pick; every index is checked against the rows `values` holds
-    /// before the dispatch is made. Pick `p` writes its record at record `shape.record_base() + p`
-    /// of `output`.
-    pub fn sample_rows_f32<'a>(
-        &'a self,
-        shape: SampleShape,
-        values: impl KernelInput<'a>,
-        list: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        at_least("list", list.byte_len(), shape.list_bytes())?;
-        at_least("output", output.byte_len(), shape.output_bytes())?;
-        let rows = values.byte_len() / shape.row_bytes();
-        at_least("values", values.byte_len(), shape.row_bytes())?;
-        let first = shape.index_base() as usize * 4;
-        let named = list.host_bytes()[first..first + shape.picks() as usize * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word));
-        if let Some(index) = named.into_iter().find(|index| *index as usize >= rows) {
-            return Err(MetalError::InvalidShape {
-                kernel: "sample_rows_f32",
-                reason: format!("row {index} is outside {rows} rows of values"),
-            });
-        }
-        if self.sample_rows_f32.max_threads_per_threadgroup() < SAMPLE_THREADS {
-            return Err(MetalError::InvalidShape {
-                kernel: "sample_rows_f32",
-                reason: format!(
-                    "the pipeline allows {} threads and the draw order needs {SAMPLE_THREADS}",
-                    self.sample_rows_f32.max_threads_per_threadgroup()
-                ),
-            });
-        }
-        Ok(MetalDispatch::checked(
-            &self.sample_rows_f32,
-            vec![
-                values.bind(),
-                list.bind(),
-                output.bind(),
-                MetalBinding::Inline(words(&[
-                    shape.picks(),
-                    shape.width(),
-                    shape.record_base(),
-                    shape.index_base(),
-                    shape.params_offset(),
-                ])),
-            ],
-            [shape.picks() as usize, 1, 1],
-            [SAMPLE_THREADS, 1, 1],
-        ))
-    }
-
-    /// The most threads a threadgroup of the pick pipeline may have on this device.
-    pub(crate) fn pick_rows_threads(&self) -> usize {
-        self.pick_rows_f32.max_threads_per_threadgroup()
     }
 
     /// Dequantises the table rows named by `tokens` into consecutive `f32` rows of `output`.
@@ -7920,7 +7715,7 @@ mod soft_cap_tests {
     /// card's soft-cap cannot drift from the host's by a coefficient.
     #[test]
     fn soft_cap_constants_are_the_definitions() {
-        let source = super::KERNEL_SOURCE;
+        let source = super::picks::PICK_SOURCE;
         let line = |name: &str| -> String {
             let at = source
                 .find(&format!("constant uint {name}"))

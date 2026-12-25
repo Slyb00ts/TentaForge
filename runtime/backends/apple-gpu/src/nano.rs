@@ -30,6 +30,7 @@ mod on_device;
 mod pass;
 mod plan;
 mod products;
+mod ring;
 mod rows;
 mod sparse;
 mod tower;
@@ -51,6 +52,7 @@ use tenta_schedule::image_rows::{CallPlan, ImageCursor};
 use tenta_schedule::nemochonk::{Crew, hand_out, prompt_cuts};
 
 use crate::device::{MetalBuffer, MetalDevice};
+use crate::engine::picks::SuppressedList;
 use crate::error::MetalError;
 use crate::kernels::NanoDelta;
 use crate::nano_price::{
@@ -67,7 +69,7 @@ use crate::stream_program::PromptPacking;
 use drafting::Drafting;
 use embed::Embedding;
 pub(crate) use embed::Starts;
-use on_device::{NanoHead, NanoOnDevice, SeatPass, Stretch};
+use on_device::{Behind, NanoHead, NanoOnDevice, SeatPass, Stretch};
 use pass::{Asked, NanoHeld, Parts, Stop, named};
 use plan::NanoPlan;
 use products::NanoTiles;
@@ -137,7 +139,7 @@ impl Seat {
         self.standing = Standing::Whole;
         self.images = ImageCursor::default();
         self.waiting.forget();
-        self.drafting.head.begin();
+        self.drafting.begin();
     }
 }
 
@@ -373,6 +375,13 @@ fn passes(calls: &[(usize, usize)], cut: usize, most: usize, seats: usize) -> Ve
     passes
 }
 
+/// **Where `rows` from position `first` on end**, or none where there is no row, or one past `window`: a seat has no extent
+/// for it, and an attention no address.
+fn end_within(window: usize, first: usize, rows: usize) -> Option<usize> {
+    let end = first.checked_add(rows)?;
+    (end > first && end <= window).then_some(end)
+}
+
 /// Undo the packing in `fitted_blocks`. Each complete window needs its own final extent.
 fn most_extents(seats: &SeatPlan) -> usize {
     let positions = METAL_BLOCK_POSITIONS as usize;
@@ -442,6 +451,14 @@ impl Passes {
         match self {
             Self::Exact(room) => room[slot::LOGITS].as_bytes(),
             Self::OnDevice(own) => own.logits(),
+        }
+    }
+
+    /// What the last pass's device picked of row `row` of those logits, or none where the host does.
+    fn picked(&self, row: usize) -> Option<PassAnswers> {
+        match self {
+            Self::Exact(_) => None,
+            Self::OnDevice(own) => own.picked(row),
         }
     }
 }
@@ -653,7 +670,10 @@ impl NanoEngine {
         matches!(self.passes, Passes::OnDevice(_))
     }
 
-    pub(crate) fn set_suppressed(&mut self, tokens: &[u32]) {
+    pub(crate) fn set_suppressed(&mut self, tokens: &[u32], list: Option<SuppressedList>) {
+        if let Passes::OnDevice(own) = &mut self.passes {
+            own.suppress(list);
+        }
         self.suppressed = tokens.to_vec();
     }
 
@@ -945,12 +965,9 @@ impl NanoEngine {
         tokens: &[u32],
     ) -> AppleResult<()> {
         self.pool.admit(seat)?;
-        let end = first
-            .checked_add(tokens.len())
-            .filter(|&end| end > first && end <= self.window)
-            .ok_or(AppleRefusal::MalformedStepPayload(
-                "no token, or positions past the seat's window",
-            ))?;
+        let end = end_within(self.window, first, tokens.len()).ok_or(
+            AppleRefusal::MalformedStepPayload("no token, or positions past the seat's window"),
+        )?;
         if tokens.iter().any(|&token| token as usize >= VOCABULARY) {
             return Err(AppleRefusal::MalformedStepPayload(
                 "a token outside the vocabulary",
@@ -1358,10 +1375,16 @@ impl NanoEngine {
             Way::Copied(stretch) => (stretch, true),
         };
         let kind = self.kind();
+        let drafts = self.head.is_some();
+        // a seat that drafts alone has its next draft in the call of its verify; several share the passes of one
+        let holding = self.seats.iter().filter(|own| !own.waiting.room.is_empty());
+        let mut head = self.head.as_mut().filter(|_| holding.count() == 1);
+        let mut ahead = None;
         let mut seats = self.seats.iter_mut().map(Some).collect::<Vec<_>>();
         let mut walked = self.walked.iter_mut();
         let share = drafting::share(parts.len());
         let mut running = Vec::with_capacity(parts.len());
+        let mut picks = Vec::new();
         for (part, laid) in parts.iter().zip(laid) {
             let call = &calls[part.call];
             let own = seats.get_mut(call.seat).and_then(Option::take);
@@ -1373,13 +1396,23 @@ impl NanoEngine {
                 extents: &mut own.extents,
             };
             let waits = own.waiting.waits(span.rows);
-            let heads = call.heads_in(&part.positions).len();
-            let read = self.head.is_some().then(|| {
+            let heads = call.heads_in(&part.positions);
+            let own_picks = heads.clone().map(|at| call.picks[at - call.heads().start]);
+            picks.extend(own_picks);
+            let heads = heads.len();
+            let read = drafts.then(|| {
                 let positions = &part.positions;
                 own.drafting
                     .head
                     .reads(kind != RowKind::Decode, positions, share)
             });
+            own.drafting.behind = None;
+            let verify = own.waiting.pending.is_some_and(|own| own.ran == 0);
+            let plain = own.waiting.pending.is_none() && kind == RowKind::Decode;
+            let whole = (verify || plain && call.starts.tokens.len() == 1) && !copied;
+            if whole && parts.len() == 1 && part.positions == (call.first..call.end()) {
+                ahead = head.take().and_then(|head| own.drafting.ahead(head, call));
+            }
             let pass = SeatPass {
                 span,
                 heads,
@@ -1393,6 +1426,7 @@ impl NanoEngine {
             return Ok((0., BLOCKS));
         }
         let (mut held, notes): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+        let mut drafted = None;
         let (seconds, next, places, readouts) = match &mut self.passes {
             Passes::Exact(room) => {
                 let [
@@ -1423,7 +1457,10 @@ impl NanoEngine {
                 }
             }
             Passes::OnDevice(passes) => {
-                let ran = passes.run(device, &self.parts, arena, &mut held, kind, stretch)?;
+                let (target, picks) = ((&self.parts, arena), &picks[..]);
+                let behind = Behind { picks, ahead };
+                let ran = passes.run(device, target, &mut held, behind, kind, stretch)?;
+                drafted = ran.drafted;
                 let places = ran.lost.into_iter();
                 let places = places.map(|own| own.map(|own| (own.row, named(own.site))));
                 (ran.seconds, ran.next, places.collect(), ran.readouts)
@@ -1434,6 +1471,9 @@ impl NanoEngine {
             // a block that ran before was the first
             *lost = lost.take().or(place);
             *kept = readouts.next().unwrap_or([0..0, 0..0]);
+        }
+        if let (Some(drafted), [part]) = (drafted, parts) {
+            self.seats[calls[part.call].seat].drafting.behind = Some(drafted);
         }
         Ok((seconds, next))
     }
@@ -1485,13 +1525,21 @@ impl NanoEngine {
                 logits_row += usize::from(ran);
             }
         }
-        let (logits, suppressed) = (self.passes.logits(), &self.suppressed[..]);
+        let (passes, suppressed) = (&self.passes, &self.suppressed[..]);
+        let logits = passes.logits();
         let mut slots = answers.rows.iter_mut().map(Some).collect::<Vec<_>>();
         let asked = rows.into_iter().filter_map(|(at, row)| {
             let own = slots.get_mut(at)?.take()?;
             Some((own, row))
         });
-        hand_out(&Workers, asked, |_, (own, row)| {
+        let mut on_the_host = Vec::new();
+        for (own, row) in asked {
+            match row.and_then(|row| passes.picked(row)) {
+                Some(answer) => own.1 = answer,
+                None => on_the_host.push((own, row)),
+            }
+        }
+        hand_out(&Workers, on_the_host.into_iter(), |_, (own, row)| {
             let row = answered(logits, suppressed, row);
             own.1 = PassAnswers::picked_on_the_host(&row, VOCABULARY, &[own.0]);
             Some(())
@@ -1672,6 +1720,23 @@ mod tests {
         assert_eq!(cuts(255, 258, 256), [255..256, 256..258]);
         assert_eq!(cuts(256, 257, 256).len(), 1);
         assert_eq!(cuts(100, 1030, 1024), [100..1024, 1024..1030]);
+    }
+
+    #[test]
+    fn a_run_ends_inside_the_window_and_its_table_of_extents() {
+        let window = tenta_core_types::ModelShape::nemochonk_nano().context;
+        assert_eq!(extents(window), turns::PLACES);
+        // a step's row and the longest verify, from each of the last 512 positions
+        for first in window - 512..window {
+            for rows in [1, WAITING_ROWS] {
+                let end = end_within(window, first, rows);
+                assert_eq!(end, Some(first + rows).filter(|&end| end <= window));
+                assert!(end.is_none_or(|end| extents(end) <= turns::PLACES));
+            }
+        }
+        assert_eq!(end_within(window, window, 1), None);
+        assert_eq!(end_within(window, 7, 0), None);
+        assert_eq!(end_within(window, usize::MAX, 1), None);
     }
 
     #[test]
