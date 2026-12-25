@@ -179,7 +179,6 @@ struct World {
     vectors: Vec<Vectors>,
     embeddings: Vec<f32>,
     embedding: EmbeddingRows,
-    output: ProductMatrix,
     readout: Vec<ProductMatrix>,
     tables: CardTables,
     known: Vec<Known>,
@@ -421,7 +420,6 @@ impl World {
             vectors,
             embeddings,
             embedding,
-            output,
             readout,
             tables: tables.unwrap(),
             known,
@@ -583,7 +581,8 @@ impl World {
         }
         let held = &self.vectors[NANO.layers];
         let hidden = read(held, &streams, "hc_head_read.weight", "output_norm.weight");
-        made(&self.output, &hidden, false)
+        let parts = self.readout.iter();
+        parts.flat_map(|part| made(part, &hidden, false)).collect()
     }
 
     /// What the steps left behind: the states, the past rows and the stored positions.

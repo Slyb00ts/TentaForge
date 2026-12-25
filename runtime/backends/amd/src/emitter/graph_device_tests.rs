@@ -6660,8 +6660,7 @@ fn resize_linear_on_card(
 }
 
 /// **The linear Resize holds the definition's bits on the card** (profile version 8; ADR-0045 amendment of 2026-12-01):
-/// against the CPU oracle (`tenta_backend_cpu::graph_kernels::resize_linear_f32`, which is
-/// `tenta_schedule::graph::resize_linear_plane` plane by plane) in every bit, a NaN's payload too, on the palm detector's two planes,
+/// against `tenta_schedule::graph::resize_linear_bits` in every bit, a NaN's payload too, on the palm detector's two planes,
 /// MoveNet's, scales that differ by axis, a scale of one, planes of one row, one column and one element, and counts on
 /// both sides of a workgroup's edge; the values carry NaN, both infinities, both zeros, subnormals and the largest
 /// numbers, so a fused product, the other association and a tap read by a zero weight would each give other bits. A
@@ -6669,32 +6668,9 @@ fn resize_linear_on_card(
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_linear_resize_is_the_definition_on_the_card() {
-    use tenta_backend_cpu::graph_kernels as cpu;
+    /// The NaN gfx1201 answers for an infinity less an infinity.
+    const INVALID: u32 = 0xffc0_0000;
     let mut card = Card::open().expect("the card opens");
-    let dims_of = |dims: &[u64]| cpu::Dims::of(dims).expect("dims");
-    let oracle = |x: &[f32], dims: [u64; 4], scales: (u32, u32)| {
-        let out = [
-            dims[0],
-            dims[1],
-            dims[2] * u64::from(scales.0),
-            dims[3] * u64::from(scales.1),
-        ];
-        let mut want = vec![0_u8; out.iter().product::<u64>() as usize * 4];
-        let bits = [
-            1.0_f32.to_bits(),
-            1.0_f32.to_bits(),
-            (scales.0 as f32).to_bits(),
-            (scales.1 as f32).to_bits(),
-        ];
-        assert!(cpu::resize_linear_f32(
-            &bytes_of(x),
-            dims_of(&dims),
-            &bits,
-            &mut want,
-            dims_of(&out),
-        ));
-        (want, (out[2], out[3]))
-    };
     let mut seed = 0x8e51_0000_u64;
     for (dims, scales) in [
         ([1_u64, 256, 6, 6], (2_u32, 2_u32)),
@@ -6723,21 +6699,27 @@ fn the_linear_resize_is_the_definition_on_the_card() {
                 finite(seed, count)
             }),
         ] {
-            let (want, plane) = oracle(&x, dims, scales);
-            let got = resize_linear_on_card(
-                &mut card,
+            let plane = (dims[2] * u64::from(scales.0), dims[3] * u64::from(scales.1));
+            let by = (scales.0 as f32, scales.1 as f32);
+            let want = tenta_schedule::graph::resize_linear_bits(
                 &x,
-                dims,
-                plane,
-                (scales.0 as f32, scales.1 as f32),
+                [dims[2], dims[3]],
+                plane.into(),
+                by.into(),
+                INVALID,
             )
-            .expect("the linear Resize");
+            .expect("whole planes");
+            let got =
+                resize_linear_on_card(&mut card, &x, dims, plane, by).expect("the linear Resize");
             // every bit, a NaN's payload included: which operand of a sum is the first is the definition's
             bit_for_bit(
                 &format!("resize_linear_{dims:?}_x{scales:?}_{label}"),
                 GraphKernel::ResizeLinear,
                 &got,
-                &want,
+                &want
+                    .iter()
+                    .flat_map(|bits| bits.to_le_bytes())
+                    .collect::<Vec<u8>>(),
                 true,
             );
         }

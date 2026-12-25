@@ -1,6 +1,6 @@
 // =============================================================================
 // File: graph_resize_tests.rs
-// Description: The linear Resize kernel of the Metal graph engine (`g_resize_linear`, profile version 8) against the CPU oracle (`tenta_backend_cpu::graph_kernels::resize_linear_f32`, which is `tenta_schedule::graph::resize_linear_plane` plane by plane) on every bit, a NaN's payload included.
+// Description: The linear Resize kernel of the Metal graph engine (`g_resize_linear`, profile version 8) against the definition (`tenta_schedule::graph::resize_linear_bits`) on every bit, a NaN's payload included.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib graph_resize -- --include-ignored --nocapture
 // =============================================================================
 
@@ -58,37 +58,20 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// The CPU oracle's result bits for `x` (`[N, C, H, W]`) under integer scales.
+/// The NaN the Apple GPU answers for an infinity less an infinity.
+const INVALID: u32 = 0x7fc0_0000;
+
+/// The definition's result bits for `x` (`[N, C, H, W]`) under integer scales, and the result's plane.
 fn oracle(x: &[f32], dims: [u64; 4], rows: u32, columns: u32) -> (Vec<u32>, (u64, u64)) {
-    let scales = (rows, columns);
-    use tenta_backend_cpu::graph_kernels as cpu;
-    let out = [
-        dims[0],
-        dims[1],
-        dims[2] * u64::from(scales.0),
-        dims[3] * u64::from(scales.1),
-    ];
-    let mut want = vec![0_u8; out.iter().product::<u64>() as usize * 4];
-    let bits = [
-        1.0_f32.to_bits(),
-        1.0_f32.to_bits(),
-        (scales.0 as f32).to_bits(),
-        (scales.1 as f32).to_bits(),
-    ];
-    assert!(cpu::resize_linear_f32(
-        &bytes_of(x),
-        cpu::Dims::of(&dims).expect("dims"),
-        &bits,
-        &mut want,
-        cpu::Dims::of(&out).expect("dims"),
-    ));
-    let want = want
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect();
-    (want, (out[2], out[3]))
+    let plane = (dims[2] * u64::from(rows), dims[3] * u64::from(columns));
+    let want = tenta_schedule::graph::resize_linear_bits(
+        x,
+        [dims[2], dims[3]],
+        plane.into(),
+        [rows as f32, columns as f32],
+        INVALID,
+    );
+    (want.expect("whole planes"), plane)
 }
 
 /// A value with its subnormal made a zero of its sign (the Apple GPU's arithmetic, on operands and on results).
@@ -198,7 +181,7 @@ fn on_device(
 }
 
 /// **The linear Resize holds the definition's bits on the Apple GPU** (profile version 8; ADR-0045 amendment of
-/// 2026-12-01): every bit, a NaN's payload included, against the CPU oracle.
+/// 2026-12-01): every bit, a NaN's payload included, against `tenta_schedule::graph::resize_linear_bits`.
 #[test]
 #[ignore = "opens the Metal device"]
 fn the_linear_resize_is_the_definition_on_the_device() {

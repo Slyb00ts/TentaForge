@@ -6719,7 +6719,8 @@ pub struct LinearTap {
 ///
 /// A result element is `(a00 * wx0 + a01 * wx1) * wy0 + (a10 * wx0 + a11 * wx1) * wy1`: the two rows first, each
 /// product and each sum rounded to binary32, the first tap's term the left operand of every sum, no fused
-/// multiply-add. `None` for an empty axis or a scale that is not a positive finite number.
+/// multiply-add. A NaN's payload is [`resize_linear_bits`]' rule, never what a compiler made of these sums. `None` for an
+/// empty axis or a scale that is not a positive finite number.
 #[must_use]
 pub fn resize_linear_axis(extent: u64, result: u64, scale: f32) -> Option<Vec<LinearTap>> {
     if extent == 0 || !(scale.is_finite() && scale > 0.0) {
@@ -6767,14 +6768,7 @@ pub fn resize_linear_plane(
     rows: &[LinearTap],
     columns: &[LinearTap],
 ) -> Vec<f32> {
-    let at = |row: u64, column: u64| -> f32 {
-        usize::try_from(row)
-            .ok()
-            .zip(usize::try_from(column).ok())
-            .and_then(|(row, column)| x.get(row.checked_mul(width)?.checked_add(column)?))
-            .copied()
-            .unwrap_or(f32::NAN)
-    };
+    let at = |row: u64, column: u64| plane_element(x, width, row, column);
     let mut out = Vec::with_capacity(rows.len().saturating_mul(columns.len()));
     for row in rows {
         for column in columns {
@@ -6786,6 +6780,86 @@ pub fn resize_linear_plane(
         }
     }
     out
+}
+
+/// **The bits a device's linear Resize of the planes of `x` is held to**, one comparison for every backend: each number,
+/// and where a NaN stands, are [`resize_linear_plane`]'s; a NaN's payload is this rule's. An operation answers its first NaN
+/// operand, quieted, else its second, and `invalid`, the device's own NaN, where it is invalid itself (an infinity less an
+/// infinity); the operands stand in the definition's order ([`resize_linear_axis`]). Rust does not say which of two NaN
+/// operands a sum answers, and an optimised build exchanges the terms of a sum, so no build of [`resize_linear_plane`] says
+/// it either.
+///
+/// `x` holds planes of `height` by `width`, the result as many of `rows` by `columns` under the scales of the two axes.
+/// `None` where [`resize_linear_axis`] has no taps, or `x` is not whole planes.
+#[must_use]
+pub fn resize_linear_bits(
+    x: &[f32],
+    [height, width]: [u64; 2],
+    [rows, columns]: [u64; 2],
+    [row_scale, column_scale]: [f32; 2],
+    invalid: u32,
+) -> Option<Vec<u32>> {
+    const QUIET: u32 = 0x0040_0000;
+    let rows = resize_linear_axis(height, rows, row_scale)?;
+    let columns = resize_linear_axis(width, columns, column_scale)?;
+    let width = usize::try_from(width).ok()?;
+    let elements = usize::try_from(height).ok()?.checked_mul(width)?;
+    if !x.len().is_multiple_of(elements) {
+        return None;
+    }
+    let answer = |first: f32, second: f32, result: f32| {
+        let bits = match (first.is_nan(), second.is_nan()) {
+            (true, _) => first.to_bits() | QUIET,
+            (false, true) => second.to_bits() | QUIET,
+            (false, false) if result.is_nan() => invalid,
+            (false, false) => return result,
+        };
+        f32::from_bits(bits)
+    };
+    let sum = |[(a, wa), (b, wb)]: [(f32, f32); 2]| {
+        let (a, b) = (answer(a, wa, a * wa), answer(b, wb, b * wb));
+        answer(a, b, a + b)
+    };
+    let mut bits = Vec::new();
+    for plane in x.chunks_exact(elements) {
+        let numbers = resize_linear_plane(plane, width, &rows, &columns);
+        let taps = rows
+            .iter()
+            .flat_map(|row| columns.iter().map(move |column| (row, column)));
+        bits.extend(numbers.iter().zip(taps).map(|(number, (row, column))| {
+            if !number.is_nan() {
+                return number.to_bits();
+            }
+            let across = |line: u64| {
+                sum([
+                    (
+                        plane_element(plane, width, line, column.first),
+                        column.first_weight,
+                    ),
+                    (
+                        plane_element(plane, width, line, column.second),
+                        column.second_weight,
+                    ),
+                ])
+            };
+            sum([
+                (across(row.first), row.first_weight),
+                (across(row.second), row.second_weight),
+            ])
+            .to_bits()
+        }));
+    }
+    Some(bits)
+}
+
+/// The element of a plane of rows of `width`, a NaN outside it.
+fn plane_element(x: &[f32], width: usize, row: u64, column: u64) -> f32 {
+    usize::try_from(row)
+        .ok()
+        .zip(usize::try_from(column).ok())
+        .and_then(|(row, column)| x.get(row.checked_mul(width)?.checked_add(column)?))
+        .copied()
+        .unwrap_or(f32::NAN)
 }
 
 /// The Resize index-map entries a gather through `resize` can carry: one per result coordinate of
@@ -8068,6 +8142,37 @@ mod linear_resize_tests {
         // row 1 is 0.75 of row 0 and 0.25 of row 1, column 1 the same of the columns: (0.25) * 0.75 + (10.25) * 0.25
         assert_eq!(out[4 + 1], 2.75);
         assert_eq!(out[5 * 4 + 2], 20.75);
+    }
+
+    /// **A NaN's payload is the first NaN operand's, in the definition's order**: across a row, then between the rows; a
+    /// signalling one comes back quiet, an infinity less an infinity is the device's own NaN, and every number is the
+    /// plane's.
+    /// **Mutations caught:** the operands of either sum exchanged; `invalid` answered for an operand's NaN; a second plane
+    /// read from the first.
+    #[test]
+    fn a_nan_of_a_linear_resize_is_its_first_operands() {
+        const INVALID: u32 = 0xffc0_0000;
+        let nan = |payload: u32| f32::from_bits(0x7fc0_0000 | payload);
+        let of = |x: &[f32], dims: [u64; 2], out: [u64; 2], scales: [f32; 2]| {
+            resize_linear_bits(x, dims, out, scales, INVALID).expect("whole planes")
+        };
+        // one row of two: the second and the third result read both elements
+        let row = |a: f32, b: f32| of(&[a, b], [1, 2], [1, 4], [1.0, 2.0]);
+        let (one, two) = (nan(1).to_bits(), nan(2).to_bits());
+        assert_eq!(row(nan(1), nan(2)), [one, one, one, two]);
+        assert_eq!(row(3.0, nan(2)), [3.0_f32.to_bits(), two, two, two]);
+        let signalling = f32::from_bits(0xff80_0007);
+        assert_eq!(row(signalling, 1.0)[1], 0xffc0_0007);
+        let infinities = row(f32::INFINITY, f32::NEG_INFINITY);
+        assert_eq!(infinities[1..3], [INVALID; 2]);
+        // one column of two, then two planes of it: the upper row's before the lower row's
+        let column = [nan(1), nan(2), 1.0, 5.0];
+        let four = [1.0_f32, 2.0, 4.0, 5.0].map(f32::to_bits);
+        assert_eq!(
+            of(&column, [2, 1], [4, 1], [2.0, 1.0]),
+            [[one, one, one, two], four].concat()
+        );
+        assert!(resize_linear_bits(&[1.0; 3], [1, 2], [1, 4], [1.0, 2.0], INVALID).is_none());
     }
 
     /// **The record of a linear Resize is a version 8 record**: `linear` over `half_pixel`, whatever its

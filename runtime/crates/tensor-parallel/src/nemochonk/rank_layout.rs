@@ -24,6 +24,8 @@ enum Holder {
     One(usize),
     /// Every rank its share of the experts.
     Shares,
+    /// The first two ranks half of the rows each, the first half on the first.
+    Halves,
     Nobody,
 }
 
@@ -58,6 +60,23 @@ impl NanoRankLayout {
                 Holder::Shares
             } else {
                 Holder::One(0)
+            })
+        })
+    }
+
+    /// [`Self::new`] with the rows of the output matrix in halves on the first two ranks, each of which picks among its own.
+    ///
+    /// # Errors
+    /// One rank, or as [`Self::new`].
+    pub fn with_shared_readout(
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+    ) -> TensorParallelResult<Self> {
+        Self::place(manifest, limits, |name| {
+            Ok(match name {
+                "output.weight" => Holder::Halves,
+                name if name.ends_with("_exps.weight") => Holder::Shares,
+                _ => Holder::One(0),
             })
         })
     }
@@ -154,11 +173,11 @@ impl NanoRankLayout {
                     layout.add(tensor.span, start, part.end - part.start, Some(rank))?;
                 }
             } else {
-                let rank = match holder {
-                    Holder::One(rank) => Some(rank),
-                    Holder::Shares | Holder::Nobody => None,
-                };
-                layout.add(tensor.span, tensor.offset, tensor.length, rank)?;
+                let mut start = tensor.offset;
+                for (length, rank) in runs(holder, &geometry) {
+                    layout.add(tensor.span, start, length, rank)?;
+                    start += length;
+                }
             }
         }
         if banks != 56 {
@@ -311,6 +330,16 @@ impl NanoRankLayout {
     }
 }
 
+/// The bytes of a tensor that lie together, in their order, and the rank that holds them. The experts are divided elsewhere.
+fn runs(holder: Holder, tensor: &NanoRowGeometry) -> Vec<(u64, Option<usize>)> {
+    let half = tensor.rows / 2 * tensor.stride;
+    match holder {
+        Holder::Halves => vec![(half, Some(0)), (tensor.bytes() - half, Some(1))],
+        Holder::One(rank) => vec![(tensor.bytes(), Some(rank))],
+        Holder::Shares | Holder::Nobody => vec![(tensor.bytes(), None)],
+    }
+}
+
 /// The rank of a span whose stages end at `ends` that holds the tensor `name` of a model of `layers` layers.
 fn stage_of(name: &str, ends: &[usize], layers: usize) -> TensorParallelResult<Holder> {
     let place = |stage: Option<usize>| stage.map_or(Holder::Nobody, Holder::One);
@@ -361,6 +390,22 @@ mod tests {
         for (span, start) in [(0, 256), (1, 257), (1, 676), (1, 1306)] {
             assert!(layout.locate_rows(span, start, 0, 1).is_err());
         }
+    }
+
+    #[test]
+    fn halves_are_whole_rows_and_cover_the_tensor() {
+        let tensor = |rows| NanoRowGeometry {
+            ggml_type: 14,
+            columns: 256,
+            rows,
+            stride: 210,
+        };
+        assert_eq!(
+            runs(Holder::Halves, &tensor(5)),
+            [(420, Some(0)), (630, Some(1))]
+        );
+        assert_eq!(runs(Holder::One(1), &tensor(5)), [(1050, Some(1))]);
+        assert_eq!(runs(Holder::Nobody, &tensor(5)), [(1050, None)]);
     }
 
     #[test]

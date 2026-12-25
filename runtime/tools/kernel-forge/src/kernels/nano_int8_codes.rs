@@ -310,7 +310,51 @@ const COUNTED: [u32; 4] = [LANE, 7, 158, 159];
 pub const NANO_INT8_TABLE_BYTES: usize = 4096;
 const SIGNS: usize = 2048;
 
+/// Where the lone loop keeps a row tile's codes and four spare registers, and the scales of the second one.
+const LONE_CODES: u32 = 200;
+const LONE_GROUPS: [u32; 2] = [216, 217];
+
+/// Chains of instructions, each of which waits for the one before it: one behind the other, or the first of each, the
+/// second of each and so on, so that none waits long.
+fn chains(out: &mut Source, staged: bool, chains: &[Vec<String>]) {
+    if staged {
+        for stage in 0..chains.iter().map(Vec::len).max().unwrap_or(0) {
+            for line in chains.iter().filter_map(|chain| chain.get(stage)) {
+                out.line(line);
+            }
+        }
+    } else {
+        for line in chains.iter().flatten() {
+            out.line(line);
+        }
+    }
+}
+
 impl BlockWalk {
+    /// The registers of a row tile's codes.
+    fn decoded(&self, rt: u32) -> u32 {
+        if self.lone && !self.weights.indexed() {
+            LONE_CODES + 8 * rt
+        } else {
+            self.weights.decoded(rt)
+        }
+    }
+    /// Four registers a decoder may use.
+    fn spares(&self, rt: u32) -> u32 {
+        if self.lone {
+            LONE_CODES + 8 * rt + 4
+        } else {
+            DOTS
+        }
+    }
+    /// The scales of a block's two groups.
+    pub(super) fn groups(&self, rt: u32) -> [u32; 2] {
+        if self.lone && rt == 1 {
+            LONE_GROUPS
+        } else {
+            GROUPS
+        }
+    }
     fn slot(&self, slot: usize, rt: u32) -> u32 {
         RING + (slot as u32 * 2 + rt) * self.weights.slot()
     }
@@ -588,7 +632,8 @@ impl BlockWalk {
     /// its own, which the last value names.
     pub(super) fn decode(&self, out: &mut Source, slot: usize, rt: u32, at: u32) -> (u32, u32) {
         let w = self.slot(slot, rt);
-        let d = self.weights.decoded(rt);
+        let d = self.decoded(rt);
+        let spare = self.spares(rt);
         match self.weights {
             NanoStored::Q8 => {
                 out.line(&format!("v_cvt_f32_f16 v{0}, v{0}.l", w + 4));
@@ -596,16 +641,16 @@ impl BlockWalk {
             }
             NanoStored::Mxfp4 => {
                 out.line(&format!("v_subrev_nc_u32 v{0}, 128, v{0}", w + 2));
-                nibbles(out, w, d);
+                nibbles(out, w, d, self.lone);
                 out.line(&format!("v_ldexp_f32 v{0}, 1.0, v{0}", w + 2));
-                values(out, d);
+                values(out, d, self.lone.then_some(spare));
                 (d, w + 2)
             }
             // the codes as MXFP4's, and a scale of six bits a block, less 32
             NanoStored::Iq4Xs => {
-                let ([own, upper], kept) = (GROUPS, self.kept(rt));
-                nibbles(out, w + 2 * at, d);
-                values(out, d);
+                let ([own, upper], kept) = (self.groups(rt), self.kept(rt));
+                nibbles(out, w + 2 * at, d, self.lone);
+                values(out, d, self.lone.then_some(spare));
                 let block = 4 * slot as u32 + at;
                 out.line(&format!(
                     "v_bfe_u32 v{own}, v{}, {}, 4",
@@ -624,30 +669,35 @@ impl BlockWalk {
             }
             NanoStored::Q5K | NanoStored::Q4K => {
                 self.digits(out, (slot, rt, at), d);
-                (d, GROUPS[0])
+                (d, self.groups(rt)[0])
             }
             // four times the code less 32: the low bits at two, the high ones at six, the top one turned
             NanoStored::Q6K => {
-                for i in 0..4 {
+                let codes: [Vec<String>; 4] = std::array::from_fn(|i| {
+                    let i = i as u32;
                     let low = w + 4 * (at % 2) + i;
                     let high = w + 8 + i;
-                    let (code, t) = (d + i, DOTS + i);
-                    out.line(&if at < 2 {
-                        format!("v_lshlrev_b32 v{code}, 2, v{low}")
-                    } else {
-                        format!("v_lshrrev_b32 v{code}, 2, v{low}")
-                    });
-                    out.line(&format!("v_and_b32 v{code}, s61, v{code}"));
+                    let (code, t) = (d + i, spare + i);
+                    let mut chain = vec![
+                        if at < 2 {
+                            format!("v_lshlrev_b32 v{code}, 2, v{low}")
+                        } else {
+                            format!("v_lshrrev_b32 v{code}, 2, v{low}")
+                        },
+                        format!("v_and_b32 v{code}, s61, v{code}"),
+                    ];
                     let from = if at == 3 {
                         high
                     } else {
-                        out.line(&format!("v_lshlrev_b32 v{t}, {}, v{high}", 6 - 2 * at));
+                        chain.push(format!("v_lshlrev_b32 v{t}, {}, v{high}", 6 - 2 * at));
                         t
                     };
-                    out.line(&format!("v_and_b32 v{t}, s62, v{from}"));
-                    out.line(&format!("v_xor3_b32 v{code}, v{code}, v{t}, s63"));
-                }
-                for (step, group) in GROUPS.into_iter().enumerate() {
+                    chain.push(format!("v_and_b32 v{t}, s62, v{from}"));
+                    chain.push(format!("v_xor3_b32 v{code}, v{code}, v{t}, s63"));
+                    chain
+                });
+                chains(out, self.lone, &codes);
+                for (step, group) in self.groups(rt).into_iter().enumerate() {
                     let byte = 2 * at + step as u32;
                     let from = w + 12 + byte / 4;
                     out.line(&if byte % 4 == 3 {
@@ -665,7 +715,7 @@ impl BlockWalk {
                 } else {
                     8
                 };
-                for (step, group) in GROUPS.into_iter().enumerate() {
+                for (step, group) in self.groups(rt).into_iter().enumerate() {
                     let nibble = 4 * (2 * at + step as u32);
                     out.line(&format!("v_bfe_u32 v{group}, v{}, {nibble}, 4", w + scales));
                     out.line(&format!("v_cvt_f32_u32 v{group}, v{group}"));
@@ -674,7 +724,7 @@ impl BlockWalk {
                 (d, self.scale(rt))
             }
             NanoStored::Iq2Xxs | NanoStored::Iq1S => {
-                let own = GROUPS[0];
+                let own = self.groups(rt)[0];
                 out.line(&if self.weights == NanoStored::Iq2Xxs {
                     format!("v_lshrrev_b32 v{own}, 28, v{}", w + 2 * at + 1)
                 } else {
@@ -687,7 +737,7 @@ impl BlockWalk {
                 (d, own)
             }
             NanoStored::Iq3S | NanoStored::Iq3Xxs => {
-                let own = GROUPS[0];
+                let own = self.groups(rt)[0];
                 out.line(&if self.weights == NanoStored::Iq3S {
                     format!("v_bfe_u32 v{own}, v{}, {}, 4", w + 13, 4 * at)
                 } else {
@@ -734,7 +784,7 @@ impl BlockWalk {
     /// `Q5_K` and `Q4_K`: the codes of a block, and in [`GROUPS`] its scale and its minimum below zero.
     fn digits(&self, out: &mut Source, (slot, rt, at): (usize, u32, u32), codes: u32) {
         let (w, head, kept) = (self.slot(slot, rt), self.head(rt), self.kept(rt));
-        for (list, group) in GROUPS.into_iter().enumerate() {
+        for (list, group) in self.groups(rt).into_iter().enumerate() {
             let bytes = if slot == 0 { head } else { kept } + 1 + list as u32;
             let sign = ["", "-"][list];
             out.line(&format!("v_cvt_f32_ubyte{at} v{group}, v{bytes}"));
@@ -758,8 +808,8 @@ impl BlockWalk {
                 };
                 let mut from = high;
                 if bit != 4 {
-                    out.line(&moved(4 - bit as i32, high, DOTS));
-                    from = DOTS;
+                    out.line(&moved(4 - bit as i32, high, self.spares(rt)));
+                    from = self.spares(rt);
                 }
                 out.line(&format!("v_and_or_b32 v{code}, v{from}, s62, v{code}"));
             }
@@ -942,24 +992,32 @@ fn negate(out: &mut Source, word: u32, mask: u32, one: u32) {
 }
 
 /// The four bits of sixteen columns out of two words, whose bytes hold a column of each half of a block.
-fn nibbles(out: &mut Source, words: u32, codes: u32) {
-    for half in 0..2 {
+fn nibbles(out: &mut Source, words: u32, codes: u32, staged: bool) {
+    let halves = [0, 1].map(|half| {
         let (from, to) = (words + half, codes + half);
-        out.line(&format!("v_and_b32 v{to}, s61, v{from}"));
-        out.line(&format!("v_lshrrev_b32 v{from}, 4, v{from}"));
-        out.line(&format!("v_and_b32 v{}, s61, v{from}", to + 2));
-    }
+        vec![
+            format!("v_and_b32 v{to}, s61, v{from}"),
+            format!("v_lshrrev_b32 v{from}, 4, v{from}"),
+            format!("v_and_b32 v{}, s61, v{from}", to + 2),
+        ]
+    });
+    chains(out, staged, &halves);
 }
 
-/// The values of four words of such codes by the two books of [`split_book`].
-fn values(out: &mut Source, codes: u32) {
-    let t = codes + 4;
-    for n in codes..codes + 4 {
-        out.line(&format!("v_perm_b32 v{t}, s63, s64, v{n}"));
-        out.line(&format!("v_xor_b32 v{n}, s62, v{n}"));
-        out.line(&format!("v_perm_b32 v{n}, s65, s66, v{n}"));
-        out.line(&format!("v_xor_b32 v{n}, v{n}, v{t}"));
-    }
+/// The values of four words of such codes by the two books of [`split_book`], through the register behind them, or in
+/// stages through four spare ones.
+fn values(out: &mut Source, codes: u32, spares: Option<u32>) {
+    let words: [Vec<String>; 4] = std::array::from_fn(|i| {
+        let n = codes + i as u32;
+        let t = spares.map_or(codes + 4, |spare| spare + i as u32);
+        vec![
+            format!("v_perm_b32 v{t}, s63, s64, v{n}"),
+            format!("v_xor_b32 v{n}, s62, v{n}"),
+            format!("v_perm_b32 v{n}, s65, s66, v{n}"),
+            format!("v_xor_b32 v{n}, v{n}, v{t}"),
+        ]
+    });
+    chains(out, spares.is_some(), &words);
 }
 
 /// The table of an indexed type from memory to local memory, sixteen bytes a lane and load.

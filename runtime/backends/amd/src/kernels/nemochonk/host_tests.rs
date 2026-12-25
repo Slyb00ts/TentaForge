@@ -12,8 +12,8 @@ use super::matrix::lane_table;
 use super::plan::{DECAYS, HEAD_BANDS, Picks, STORAGES, TILE_TOKENS, TileStorage, head_runs};
 use super::plan_tests::{Noise, same};
 use super::price::{
-    Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeats, Piece, PlacedTensor,
-    Price, SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
+    Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeats, PlacedTensor, Price,
+    READOUT, SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
 };
 use super::seats::{BLOCK_POSITIONS, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::NANO_CHOSEN_POSITIONS;
@@ -567,7 +567,7 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
         weights: None,
         host: u64::MAX,
     };
-    let price = Price::admitted(&directory, &arena, &seat, &room, 2).unwrap();
+    let price = Price::admitted(&directory, (&arena, None), &seat, &room, 2).unwrap();
     NemochonkQuote {
         directory,
         arena,
@@ -679,6 +679,10 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     assert!(Price::of(&directory, &[1 << 30], &seat, 1).is_err());
 }
 
+fn stride_of_readout(directory: &Directory) -> u64 {
+    directory.get(READOUT.0).unwrap().geometry.stride
+}
+
 /// The heads of the recurrent layers go to every card that has room for its part of them, and a card without that
 /// room costs no start.
 #[test]
@@ -695,6 +699,8 @@ fn the_recurrent_heads_go_where_there_is_room() {
         effective: &plan,
     };
     let arena = [1 << 30, 3 << 28];
+    let half = NANO.vocabulary as u64 / 2 * stride_of_readout(&directory);
+    let halves = [arena[0] - half, arena[1] + half];
     let price = |stepping: usize| Price::of(&directory, &arena, &seat, stepping);
     let (one, two) = (price(1).unwrap(), price(2).unwrap());
     assert!(price(0).is_err() && price(3).is_err());
@@ -728,7 +734,7 @@ fn the_recurrent_heads_go_where_there_is_room() {
         let (cards, host) = (cards.to_vec(), one.host);
         Price::admitted(
             &directory,
-            &arena,
+            (&arena, Some(&halves)),
             &seat,
             &NemochonkAllowance {
                 cards,
@@ -740,11 +746,17 @@ fn the_recurrent_heads_go_where_there_is_room() {
         .ok()
     };
     let (alone, shared) = (room(&one), room(&two));
-    // The second card's half of the readout is priced behind the heads, and only where it fits as well.
-    let wide = |price: &Price| price.clone().sharing_readout(&directory).unwrap();
+    // The second card takes half of the readout behind the heads, and only where it fits as well.
+    let wide = |price: &Price| price.clone().halved(&halves);
     let ample = [alone[0].max(shared[0]), alone[1].max(shared[1])];
     let wider = room(&wide(&two))[1].max(room(&wide(&one))[1]);
     assert!(wider > ample[1]);
+    assert!(wide(&two).is_halved() && !two.is_halved());
+    assert_eq!(wide(&two).cards[0].readout, 0..NANO.vocabulary / 2);
+    assert_eq!(
+        wide(&two).cards[1].readout,
+        NANO.vocabulary / 2..NANO.vocabulary
+    );
     assert_eq!(placed(&ample, 9).as_ref(), Some(&two));
     assert_eq!(placed(&[ample[0], wider], 9), Some(wide(&two)));
     assert_eq!(placed(&[ample[0], wider], 1), Some(wide(&one)));
@@ -752,7 +764,13 @@ fn the_recurrent_heads_go_where_there_is_room() {
     assert_eq!(placed(&[ample[0], least - 1], 1).as_ref(), Some(&one));
     let kept = placed(&[ample[0], shared[1] - 1], 2).unwrap();
     assert_eq!(heads(&kept), heads(&one));
-    assert_eq!(placed(&[alone[0] - 1, shared[1] - 1], 2), None);
+    // A first card too short for the whole readout starts with the half of it.
+    let tight = [room(&wide(&two))[0], wider];
+    assert!(tight[0] < shared[0]);
+    assert_eq!(placed(&tight, 2), Some(wide(&two)));
+    // All heads on the first card take more of it than half of them and the packed taps, so nothing fits below that.
+    assert!(room(&wide(&one))[0] > tight[0]);
+    assert_eq!(placed(&[tight[0] - 1, wider], 2), None);
 }
 
 /// The prompt goes to the matrix units where it is asked to, the file's types have a product there and both cards have
@@ -778,7 +796,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
             weights: None,
             host: u64::MAX,
         };
-        Price::admitted(directory, &arena, &seat(asked), &allowance, most).unwrap()
+        Price::admitted(directory, (&arena, None), &seat(asked), &allowance, most).unwrap()
     };
     assert!(release.takes_units().unwrap());
     let (exact, coded) = (
@@ -806,7 +824,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
             weights: None,
             host: u64::MAX,
         };
-        Price::admitted(&release, &arena, &asked, &allowance, 2).unwrap()
+        Price::admitted(&release, (&arena, None), &asked, &allowance, 2).unwrap()
     };
     let trying = start(&ample);
     assert!(trying.tries() && trying.cards.iter().all(|card| card.unsure[1] > 0));
@@ -940,46 +958,6 @@ fn the_tables_hold_every_literal() {
     }
 }
 
-/// The second card's rows of the readout lie behind its other copies, and a lone card keeps the whole matrix.
-#[test]
-fn a_shared_readout_moves_no_other_copy() {
-    let (directory, plan) = (made_directory(), cache_plan());
-    let seat = NemochonkSeats {
-        units: false,
-        coded: false,
-        tries: false,
-        count: 1,
-        whole: 1,
-        positions: SEAT_POSITIONS,
-        requested: &plan,
-        effective: &plan,
-    };
-    let two = Price::of(&directory, &[1 << 30, 3 << 28], &seat, 2).unwrap();
-    let wide = two.clone().sharing_readout(&directory).unwrap();
-    assert_eq!(wide.cards[0], two.cards[0]);
-    let half = NANO.vocabulary / 2;
-    assert_eq!(wide.cards[1].readout, half..NANO.vocabulary);
-    let stride = directory.get("output.weight").unwrap().geometry.stride;
-    let place = two.cards[1].copies.next_multiple_of(256);
-    assert_eq!(wide.cards[1].copies, place + half as u64 * stride);
-    let (before, after) = (
-        two.cards[1].pieces(1).unwrap(),
-        wide.cards[1].pieces(1).unwrap(),
-    );
-    let names = |pieces: &[Piece]| {
-        let names = pieces.iter().map(|piece| piece.name.clone());
-        names.collect::<Vec<_>>()
-    };
-    assert_eq!(names(&after)[..before.len()], names(&before));
-    assert_eq!(names(&after)[before.len()..], ["output.weight"]);
-    let seat = NemochonkSeats {
-        positions: NANO_CHOSEN_POSITIONS,
-        ..seat
-    };
-    let one = Price::of(&directory, &[1 << 30], &seat, 1).unwrap();
-    assert_eq!(one.clone().sharing_readout(&directory).unwrap(), one);
-}
-
 /// A card copies what its heads read and nothing else, and the taps follow each other in its copies.
 #[test]
 fn a_card_copies_what_its_heads_read() {
@@ -1096,14 +1074,14 @@ fn cold_host_refusal_does_not_start_workers() {
         weights: None,
         host: cold.host - 1,
     };
-    assert!(Price::admitted(&directory, &arena, &seat, &limit, 2).is_err());
+    assert!(Price::admitted(&directory, (&arena, None), &seat, &limit, 2).is_err());
     assert!(!WorkerPool::global_started());
     limit.host += 1;
-    let admitted = Price::admitted(&directory, &arena, &seat, &limit, 2).unwrap();
+    let admitted = Price::admitted(&directory, (&arena, None), &seat, &limit, 2).unwrap();
     assert_eq!(cold.host, admitted.host);
     assert!(!WorkerPool::global_started());
     let reservation = WorkerPool::global_reservation_bytes() as u64;
     let actual = WorkerPool::global().held_bytes() as u64;
-    let warm = Price::admitted(&directory, &arena, &seat, &limit, 2).unwrap();
+    let warm = Price::admitted(&directory, (&arena, None), &seat, &limit, 2).unwrap();
     assert_eq!(cold.host - warm.host, reservation - actual);
 }

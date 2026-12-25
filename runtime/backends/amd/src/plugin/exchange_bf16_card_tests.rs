@@ -883,34 +883,12 @@ fn an_emulated_f32_gemma4_e2b_pair_answers_a_rows_bits_alone_and_in_any_batch() 
 /// greedy tokens differed off a near-tie; the caller asserts both zero.
 fn gemma4_group_against_oracle(name: &str, group: Group, exact: bool) -> (usize, usize) {
     use crate::kernels::gemma4_engine_device_tests::{
-        CAPITAL_OF_FRANCE, Image, argmax, relative_to, tokens, top_two,
+        CAPITAL_OF_FRANCE, Image, argmax, oracle_of, tokens,
     };
-    use tenta_backend_cpu::gemma4_oracle;
+    use tenta_backend_cpu::oracle_rows::relative_to;
     let image = Image::read(name);
-    let oracle = |prompt: &[u32], decodes: &[u32], flipped: Option<usize>| {
-        let (metadata, constants, weights) = (&image.metadata, &image.constants, &image.weights);
-        match flipped {
-            None => {
-                gemma4_oracle::model_logits(metadata, constants, weights, 2048, prompt, decodes)
-            }
-            Some(draw) => gemma4_oracle::model_logits_drawn(
-                metadata,
-                constants,
-                weights,
-                2048,
-                prompt,
-                decodes,
-                draw,
-                gemma4_oracle::declared_arithmetic_of("amd").expect("amd's declared arithmetic"),
-            ),
-        }
-        .expect("the oracle")
-    };
-    let mut answer = Vec::new();
-    for _ in 0..4 {
-        let rows = oracle(&CAPITAL_OF_FRANCE, &answer, None);
-        answer.push(argmax(rows.last().expect("a row")) as u32);
-    }
+    let oracle = oracle_of(&image);
+    let answer = oracle.greedy(&CAPITAL_OF_FRANCE, 4).expect("the oracle");
     let cases: [(&str, Vec<u32>, Vec<u32>); 3] = [
         ("capital-of-france", CAPITAL_OF_FRANCE.to_vec(), answer),
         ("tokens-64", tokens(64, 3), tokens(4, 5)),
@@ -976,39 +954,24 @@ fn gemma4_group_against_oracle(name: &str, group: Group, exact: bool) -> (usize,
             }
             got.extend(rows);
         }
-        let want = oracle(prompt, decodes, None);
-        let drifted: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
-            .map(|draw| oracle(prompt, decodes, Some(draw)))
-            .collect();
+        let want = oracle.held(prompt, decodes).expect("the oracle");
         assert_eq!(got.len(), want.len(), "{case}");
-        for (row, (got, want)) in got.iter().zip(&want).enumerate() {
+        for (row, (got, held)) in got.iter().zip(&want).enumerate() {
             assert!(
                 got.iter().all(|value| value.is_finite()),
                 "{case} row {row}"
             );
-            let (first, second) = top_two(want);
-            let gap = f64::from(want[first]) - f64::from(want[second]);
-            let (drift, gap_change) = drifted.iter().map(|run| &run[row]).fold(
-                (0.0_f64, 0.0_f64),
-                |(drift, change), drifted| {
-                    let moved = f64::from(drifted[first]) - f64::from(drifted[second]);
-                    (
-                        drift.max(relative_to(drifted, want)),
-                        change.max((gap - moved).abs()),
-                    )
-                },
-            );
+            let (want, drift, bound) = (&held.logits, held.drift, held.bound());
             let error = relative_to(got, want);
-            let near_tie = gap < 2.0 * gap_change;
+            let near_tie = held.near_tie();
             println!(
                 "gemma4_group_against_oracle model={name} group={group:?} f32={exact} case={case} row={row} \
-                 relative={error:.3e} oracle_drift={drift:.3e} bound={:.3e} greedy={} oracle_greedy={} \
+                 relative={error:.3e} oracle_drift={drift:.3e} bound={bound:.3e} greedy={} oracle_greedy={} \
                  near_tie={near_tie}",
-                2.0 * drift,
                 argmax(got),
                 argmax(want)
             );
-            past_the_bound += usize::from(error > 2.0 * drift);
+            past_the_bound += usize::from(error > bound);
             if near_tie {
                 near_ties += 1;
             } else {

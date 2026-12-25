@@ -437,10 +437,38 @@ const fn sums(rt: u32, tt: u32) -> u32 {
     SUMS + 8 * (rt * 4 + tt)
 }
 
+/// The blocks a turn of the lone loop takes: a token row has a whole number of turns there.
+const LONE_BLOCKS: usize = 8;
+/// The codes of the token row's blocks at hand, the upper bytes first, and their scales; those of the next turn.
+const LONE_TOKENS: u32 = 176;
+const LONE_SCALES: u32 = LONE_TOKENS + 8;
+const LONE_NEXT: u32 = LONE_TOKENS + 9;
+/// Of each row tile, the dots of the upper and of the lower bytes, each of a block's two groups. An instruction for both
+/// row tiles writes an even register of the one and an odd one of the other.
+const LONE_DOTS: [[[u32; 2]; 2]; 2] = [
+    [[DOTS, DOTS + 8], [SPARE, SPARE + 8]],
+    [[219, 227], [235, 243]],
+];
+/// The sums of each row tile.
+const LONE_SUMS: [u32; 2] = [sums(0, 0), sums(1, 0) + 1];
+
+/// Sixteen columns of sixteen rows by those of sixteen tokens, on top of what `v[start]` and the seven behind it hold.
+fn dot_step(dots: u32, token: u32, codes: u32, start: u32) -> String {
+    format!(
+        "v_wmma_i32_16x16x16_iu8 v[{dots}:{}], v[{token}:{}], v[{codes}:{}], v[{start}:{}] neg_lo:[1,1,0]",
+        dots + 7,
+        token + 1,
+        codes + 1,
+        start + 7
+    )
+}
+
 pub(super) struct BlockWalk {
     pub(super) weights: NanoStored,
     tiles: u32,
     wide: bool,
+    /// Whether it is the loop of a record of one token row, [`Self::run_lone`].
+    pub(super) lone: bool,
     /// Whether the loop passes over the token tiles a record has not.
     passes_over: bool,
     pub(super) queue: LoadQueue,
@@ -488,6 +516,217 @@ impl BlockWalk {
         }
         self.queue
             .issue(&format!("x{set}"), ((2 + halves) * self.tiles) as usize);
+    }
+
+    /// The dots of one block of a lone token row, and what they add to the row's sums. Every value comes of the operations
+    /// of [`Self::multiply`], in their order. The two row tiles go side by side: what one waits for, the other fills.
+    fn multiply_lone(&self, out: &mut Source, block: usize) {
+        let (chunk, _) = self.weights.strides();
+        let (slot, at) = (block / chunk, block % chunk);
+        if at == 0 {
+            self.open(out, slot);
+        }
+        if self.weights.indexed() {
+            self.look_up(out, slot, at as u32);
+        }
+        let (grouped, above_minimum) = (self.weights.grouped(), self.weights.above_minimum());
+        let read = [0, 1].map(|rt| self.decode(out, slot, rt, at as u32));
+        for step in 0..2 {
+            for (places, (codes, _)) in LONE_DOTS.into_iter().zip(read) {
+                for (of, half) in places.into_iter().zip(0..) {
+                    let token = LONE_TOKENS + 4 * half + 2 * step;
+                    let (dots, start) = match (step, grouped) {
+                        (0, _) => (of[0], START),
+                        // a group of sixteen columns has a scale of its own, so each step leaves its own dots
+                        (_, true) => (of[1], START),
+                        (_, false) => (of[0], of[0]),
+                    };
+                    out.line(&dot_step(dots, token, codes + 2 * step, start));
+                }
+            }
+        }
+        // the block is a row of the tile, whose dots with sixteen matrix rows lie in one register
+        let e = block as u32;
+        let both = |out: &mut Source, line: &dyn Fn(usize) -> String| {
+            out.line(&format!("{} :: {}", line(0), line(1)));
+        };
+        for half in 0..2 {
+            for group in 0..1 + usize::from(grouped) {
+                let of = LONE_DOTS.map(|tile| tile[half][group] + e);
+                both(out, &|rt| {
+                    format!("v_dual_subrev_f32 v{0}, {MAGIC_SGPR}, v{0}", of[rt])
+                });
+            }
+        }
+        let groups = [0, 1].map(|rt| self.groups(rt));
+        if grouped {
+            let dots = [0, 1].map(|half| LONE_DOTS.map(|tile| tile[half].map(|v| v + e)));
+            for of in dots {
+                both(out, &|rt| {
+                    format!("v_dual_mul_f32 v{0}, v{0}, v{1}", of[rt][0], groups[rt][0])
+                });
+            }
+            for of in dots {
+                both(out, &|rt| {
+                    let [of, second] = of[rt];
+                    format!("v_dual_fmac_f32 v{of}, v{second}, v{}", groups[rt][1])
+                });
+            }
+        }
+        let lower = LONE_DOTS.map(|[_, lower]| lower[0] + e);
+        both(out, &|rt| {
+            let upper = LONE_DOTS[rt][0][0] + e;
+            format!("v_dual_fmac_f32 v{}, {UPPER_SGPR}, v{upper}", lower[rt])
+        });
+        let shared = format!("row_share:{e} row_mask:0xf bank_mask:0xf");
+        let scales = read.map(|(_, scale)| scale);
+        if above_minimum {
+            both(out, &|rt| {
+                format!("v_dual_mul_f32 v{0}, v{0}, v{1}", lower[rt], scales[rt])
+            });
+            for rt in 0..2 {
+                out.line(&format!(
+                    "v_fmac_f32_dpp v{}, v{}, v{} {shared}",
+                    lower[rt],
+                    self.counted(1),
+                    groups[rt][1]
+                ));
+            }
+            for rt in 0..2 {
+                out.line(&format!(
+                    "v_fmac_f32_dpp v{}, v{LONE_SCALES}, v{} {shared}",
+                    LONE_SUMS[rt], lower[rt]
+                ));
+            }
+            return;
+        }
+        for of in lower {
+            out.line(&format!(
+                "v_mul_f32_dpp v{of}, v{LONE_SCALES}, v{of} {shared}"
+            ));
+        }
+        both(out, &|rt| {
+            format!(
+                "v_dual_fmac_f32 v{}, v{}, v{}",
+                LONE_SUMS[rt], lower[rt], scales[rt]
+            )
+        });
+    }
+
+    /// Eight blocks of the one token row from the block at hand on, each as a row of a token tile: its codes in the lanes of
+    /// that row, its scale in the lane of its number.
+    fn issue_lone_tokens(&mut self, out: &mut Source, to: u32) {
+        let half = (WIDE_STEP_BYTES - 64) / 2;
+        for (kind, words, from, at) in [
+            ("dwordx4", to..to + 4, AT_TOKENS, 64),
+            ("dwordx4", to + 4..to + 8, AT_TOKENS, 64 + half),
+            ("dword", to + 8..to + 9, AT_SCALES, 0),
+        ] {
+            out.line(&format!(
+                "global_load_{kind} v[{}:{}], v{from}, s[32:33] offset:{at}",
+                words.start,
+                words.end - 1
+            ));
+        }
+        self.queue.issue("tokens", 3);
+    }
+
+    /// **The walk of a record of one token row.** A token tile has sixteen rows, and here they are not sixteen tokens but
+    /// eight blocks of the one there is, so a load of tokens serves eight blocks and leaves its registers to the weights:
+    /// a turn of weights is in flight while the one before it is used.
+    fn run_lone(&mut self, out: &mut Source) {
+        let (bytes, stored) = self.weights.stored();
+        let (chunk, _) = self.weights.strides();
+        for e in (0..8).step_by(2) {
+            for of in [sums(0, 0), sums(1, 0)] {
+                let of = of + e;
+                out.line(&format!(
+                    "v_dual_mov_b32 v{of}, 0 :: v_dual_mov_b32 v{}, 0",
+                    of + 1
+                ));
+            }
+        }
+        out.comment("the lane's block of eight and its half");
+        let block = SPARE;
+        ops(
+            out,
+            &format!(
+                "v_and_b32 v{block}, 7, v{LANE}
+v_mul_u32_u24 v{AT_SCALES}, {WIDE_STEP_BYTES}, v{block}
+v_and_b32 v{block}, 16, v{LANE}
+v_lshl_add_u32 v{AT_TOKENS}, v{block}, 4, v{AT_SCALES}
+s_lshr_b32 s40, s15, 3"
+            ),
+        );
+        let advance = |out: &mut Source, registers: &[u32], bytes: usize| {
+            for register in registers {
+                out.line(&format!("v_add_nc_u32 v{register}, {bytes}, v{register}"));
+            }
+        };
+        let own = self.weights.offsets();
+        let (weights, tokens) = (LONE_BLOCKS / stored * bytes, LONE_BLOCKS * WIDE_STEP_BYTES);
+        self.issue_lone_tokens(out, LONE_TOKENS);
+        for slot in 0..LONE_BLOCKS / chunk {
+            self.issue_weights(out, slot);
+        }
+        advance(out, own, weights);
+        self.queue.wait(out, "tokens");
+        let found = self.queue.clone();
+        out.label(".Lturn0");
+        out.comment("the last turn loads nothing for the next one");
+        out.line("s_cmp_eq_u32 s40, 1");
+        out.line("s_cselect_b32 s42, 0, -1");
+        advance(out, &[AT_TOKENS, AT_SCALES], tokens);
+        out.line("s_mov_b32 exec_lo, s42");
+        self.issue_lone_tokens(out, LONE_NEXT);
+        out.line("s_mov_b32 exec_lo, -1");
+        if self.weights.above_minimum() {
+            for half in 0..2 {
+                self.count(out, half, LONE_TOKENS + 4 * half);
+            }
+            out.line(&format!(
+                "v_fmac_f32 v{}, {UPPER_SGPR}, v{}",
+                self.counted(1),
+                self.counted(0)
+            ));
+        }
+        for block in 0..LONE_BLOCKS {
+            let slot = block / chunk;
+            if block % chunk == 0 {
+                self.queue.wait(out, &format!("w{slot}"));
+            }
+            self.multiply_lone(out, block);
+            if (block + 1) % chunk == 0 {
+                out.line("s_mov_b32 exec_lo, s42");
+                self.issue_weights(out, slot);
+                out.line("s_mov_b32 exec_lo, -1");
+            }
+        }
+        advance(out, own, weights);
+        self.queue.wait(out, "tokens");
+        for i in (0..8).step_by(2) {
+            let (to, from) = (LONE_TOKENS + i, LONE_NEXT + i);
+            out.line(&format!(
+                "v_dual_mov_b32 v{to}, v{from} :: v_dual_mov_b32 v{}, v{}",
+                to + 1,
+                from + 1
+            ));
+        }
+        out.line(&format!("v_mov_b32 v{LONE_SCALES}, v{}", LONE_NEXT + 8));
+        out.line("s_sub_u32 s40, s40, 1");
+        out.line("s_cmp_eq_u32 s40, 0");
+        out.line("s_cbranch_scc0 .Lturn0");
+        assert!(
+            self.queue.ends(&found),
+            "a turn leaves other loads in flight than it found"
+        );
+        out.comment("the sums lie in the lower lanes, those of a token there is none of are zero");
+        out.line(&format!("v_mov_b32 v{}, v{}", sums(1, 0), LONE_SUMS[1]));
+        out.line(&format!("v_mov_b32 v{}, 0", LONE_SUMS[1]));
+        out.line("s_mov_b32 exec_lo, 0xffff0000");
+        out.line(&format!("v_mov_b32 v{}, 0", sums(0, 0)));
+        out.line(&format!("v_mov_b32 v{}, 0", sums(1, 0)));
+        out.line("s_mov_b32 exec_lo, -1");
     }
 
     fn multiply(&self, out: &mut Source, block: usize, set: usize) {
@@ -545,14 +784,7 @@ impl BlockWalk {
                     };
                     for (step, dots, start) in steps {
                         let token = x + 8 + 4 * half + step;
-                        out.line(&format!(
-                            "v_wmma_i32_16x16x16_iu8 v[{dots}:{}], v[{token}:{}], v[{}:{}], v[{start}:{}] neg_lo:[1,1,0]",
-                            dots + 7,
-                            token + 1,
-                            codes + step,
-                            codes + 1 + step,
-                            start + 7
-                        ));
+                        out.line(&dot_step(dots, token, codes + step, start));
                     }
                 }
                 let whole = |of: u32| {
@@ -715,6 +947,16 @@ impl BlockWalk {
     }
 }
 
+/// Whether a wide product has a loop for a record of one token row. With it the code of two of them would pass what a
+/// program may take.
+fn has_lone_loop(weights: NanoStored, activated: bool) -> bool {
+    match weights {
+        NanoStored::Q6K => !activated,
+        NanoStored::Iq2S => false,
+        _ => true,
+    }
+}
+
 /// **A product.** Arguments: `0x00` weights, `0x08` token tiles, `0x10` output, `0x18` records, `0x20` the count of the
 /// inner index, `0x24` `2^32` over it rounded up, `0x28` one where the inner index is the record and zero where it is
 /// the group of rows, `0x2c` blocks a matrix row (a multiple of four, or of eight for a type of 256 columns), `0x30`
@@ -825,23 +1067,42 @@ v_lshlrev_b32 v{AT_SCALES}, 5, v6"
     for e in 0..8 {
         out.line(&format!("v_mov_b32 v{}, {MAGIC_SGPR}", START + e));
     }
+    let lone = wide && has_lone_loop(weights, activated);
+    if lone {
+        out.comment("one token row of whole turns");
+        ops(
+            &mut out,
+            &format!(
+                "s_and_b32 s42, s15, {}
+s_xor_b32 s43, s49, 1
+s_or_b32 s42, s42, s43
+s_cbranch_scc0 .Ltiles0",
+                LONE_BLOCKS - 1
+            ),
+        );
+    }
     for tiles in loops.iter().rev().filter(|&&tiles| tiles < loops[0]) {
         out.line(&format!("s_cmp_le_u32 s49, {}", 16 * tiles));
         out.line(&format!("s_cbranch_scc1 .Ltiles{tiles}"));
     }
+    let walk = |tiles, lone| BlockWalk {
+        weights,
+        tiles,
+        wide,
+        lone,
+        passes_over: weights.passes_over() && loops.len() == 1,
+        queue: LoadQueue::default(),
+    };
     for &tiles in loops {
         out.label(&format!(".Ltiles{tiles}"));
-        let mut walk = BlockWalk {
-            weights,
-            tiles,
-            wide,
-            passes_over: weights.passes_over() && loops.len() == 1,
-            queue: LoadQueue::default(),
-        };
-        walk.run(&mut out);
-        if Some(&tiles) != loops.last() {
+        walk(tiles, false).run(&mut out);
+        if lone || Some(&tiles) != loops.last() {
             out.line("s_branch .Lstore");
         }
+    }
+    if lone {
+        out.label(".Ltiles0");
+        walk(1, true).run_lone(&mut out);
     }
     out.label(".Lstore");
     out.comment("the last turn's loads land in registers the stores use");

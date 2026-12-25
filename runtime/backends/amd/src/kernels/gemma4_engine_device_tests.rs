@@ -9,7 +9,7 @@ use super::gemma4::{
 };
 use crate::memory::{CacheArena, MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
-use tenta_backend_cpu::gemma4_oracle;
+use tenta_backend_cpu::oracle_rows::{OracleRows, relative_to};
 use tenta_device::plugin::repr::SamplingParamsRepr;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 use tenta_schedule::shared_kv::RowsRead;
@@ -644,29 +644,17 @@ pub(crate) const CAPITAL_OF_FRANCE: [u32; 16] = [
     2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236_881, 106, 107, 105, 4368, 107,
 ];
 
-/// A row's largest difference from `want` over `want`'s largest magnitude.
-pub(crate) fn relative_to(got: &[f32], want: &[f32]) -> f64 {
-    let largest = want
-        .iter()
-        .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
-    got.iter()
-        .zip(want)
-        .map(|(got, want)| f64::from(*got - *want).abs())
-        .fold(0.0_f64, f64::max)
-        / largest
-}
-
-/// The indices of a row's two largest values, the largest first.
-pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
-    let (mut first, mut second) = (0, usize::MAX);
-    for (index, value) in row.iter().enumerate().skip(1) {
-        if *value > row[first] {
-            (first, second) = (index, first);
-        } else if second == usize::MAX || *value > row[second] {
-            second = index;
-        }
-    }
-    (first, second)
+/// The oracle over `image` in a seat of 2,048 positions, its drift kept under the test-models directory.
+pub(crate) fn oracle_of(image: &Image) -> OracleRows<'_> {
+    OracleRows::of(
+        &image.metadata,
+        &image.constants,
+        &image.weights,
+        2048,
+        "amd",
+        tenta_test_models::path("oracle-rows").as_ref(),
+    )
+    .expect("the oracle")
 }
 
 /// **The engine answers each row of the CPU oracle's logits within twice the oracle's own drift on that row, and its
@@ -676,7 +664,8 @@ pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
 /// phases in the exact arithmetic, then at nine patterns in AMD's declared one, `gemma4_oracle::DECLARED_ARITHMETIC`;
 /// ADR-0016 amendment of 2026-12-05, one definition for every device), measured on the same rows. A row is a near-tie, reported and not failed, only where the
 /// gap between the oracle's top two logits is smaller than twice that gap's largest change over the draws;
-/// everywhere else the greedy token is equal. Prompts of 1, 2, 8 and 64 tokens, one of 530 (past the sliding window of
+/// everywhere else the greedy token is equal. The drift is kept between runs (`OracleRows`); [`the_oracles_drift_is_kept`]
+/// draws it without a card. Prompts of 1, 2, 8 and 64 tokens, one of 530 (past the sliding window of
 /// 512 and two tiles of 256) with four decode tokens, and the real question of [`CAPITAL_OF_FRANCE`] in the chat
 /// template with the oracle's own four greedy tokens after it, on E2B's image, on E4B's, on the 12B's and on the 31B's. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
 /// amended on 2026-12-03), the norms, the gates and the attention the card's own reductions.
@@ -692,81 +681,31 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 /// [`the_engine_answers_the_cpu_oracle_within_its_tolerance`] on `model`'s image.
 fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
     let image = Image::read(model);
+    let oracle = oracle_of(&image);
+    let cases = oracle_cases(&oracle, model);
     let mut engine = image.engine(context, POOL);
-    // the oracle, or (`Some(draw)`) one draw of its drift (`gemma4_oracle::model_logits_drawn`)
-    let oracle = |prompt: &[u32], decodes: &[u32], flipped: Option<usize>| {
-        let (metadata, constants, weights) = (&image.metadata, &image.constants, &image.weights);
-        match flipped {
-            None => {
-                gemma4_oracle::model_logits(metadata, constants, weights, 2048, prompt, decodes)
-            }
-            Some(draw) => gemma4_oracle::model_logits_drawn(
-                metadata,
-                constants,
-                weights,
-                2048,
-                prompt,
-                decodes,
-                draw,
-                gemma4_oracle::declared_arithmetic_of("amd").expect("amd's declared arithmetic"),
-            ),
-        }
-        .expect("the oracle")
-    };
-    let mut cases: Vec<(&str, Vec<u32>, Vec<u32>)> = [1_usize, 2, 8, 64]
-        .into_iter()
-        .map(|length| ("tokens", tokens(length, 3), Vec::new()))
-        .collect();
-    cases.push(("tokens", tokens(530, 3), tokens(4, 5)));
-    // past the 12B's and the 31B's sliding window of 1,024
-    if model == TWELVE || model == TWELVE_BF16 || model == THIRTY_ONE {
-        cases.push(("tokens", tokens(1100, 3), tokens(2, 5)));
-    }
-    // the oracle's own greedy answer to the question, four tokens
-    let mut answer = Vec::new();
-    for _ in 0..4 {
-        let rows = oracle(&CAPITAL_OF_FRANCE, &answer, None);
-        answer.push(argmax(rows.last().expect("a row")) as u32);
-    }
-    cases.push(("capital-of-france", CAPITAL_OF_FRANCE.to_vec(), answer));
     let (mut past_the_bound, mut greedy_differing, mut near_ties) = (0, 0, 0);
     for (name, prompt, decodes) in &cases {
         let got = seat_rows(&mut engine, prompt, prompt.len(), decodes);
-        let want = oracle(prompt, decodes, None);
-        let drifted: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
-            .map(|draw| oracle(prompt, decodes, Some(draw)))
-            .collect();
-        for (row, (got, want)) in got.iter().zip(&want).enumerate() {
+        let want = oracle.held(prompt, decodes).expect("the oracle");
+        for (row, (got, held)) in got.iter().zip(&want).enumerate() {
             assert!(
                 got.iter().all(|value| value.is_finite()),
                 "{name} row {row}"
             );
-            let (first, second) = top_two(want);
-            let gap = f64::from(want[first]) - f64::from(want[second]);
-            // the oracle's drift and its gap's change: the largest of the twelve draws
-            let (drift, gap_change) = drifted.iter().map(|run| &run[row]).fold(
-                (0.0_f64, 0.0_f64),
-                |(drift, change), drifted| {
-                    let moved = f64::from(drifted[first]) - f64::from(drifted[second]);
-                    (
-                        drift.max(relative_to(drifted, want)),
-                        change.max((gap - moved).abs()),
-                    )
-                },
-            );
+            let (want, drift, bound) = (&held.logits, held.drift, held.bound());
+            let (gap, gap_change, near_tie) = (held.gap(), held.gap_change, held.near_tie());
             let error = relative_to(got, want);
             let greedy_equal = argmax(got) == argmax(want);
-            let near_tie = gap < 2.0 * gap_change;
             println!(
                 "gemma4_engine_against_oracle model={model} case={name} prompt={} row={row} relative={error:.3e} \
-                 oracle_drift={drift:.3e} bound={:.3e} top_two_gap={gap:.3e} gap_change={gap_change:.3e} \
+                 oracle_drift={drift:.3e} bound={bound:.3e} top_two_gap={gap:.3e} gap_change={gap_change:.3e} \
                  greedy={} oracle_greedy={} near_tie={near_tie}",
                 prompt.len(),
-                2.0 * drift,
                 argmax(got),
                 argmax(want)
             );
-            past_the_bound += usize::from(error > 2.0 * drift);
+            past_the_bound += usize::from(error > bound);
             if near_tie {
                 near_ties += 1;
             } else {
@@ -780,6 +719,44 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
     );
     assert_eq!(past_the_bound, 0, "{model}");
     assert_eq!(greedy_differing, 0, "{model}");
+}
+
+/// A case's name, its prompt and the decode tokens after it.
+type OracleCase = (&'static str, Vec<u32>, Vec<u32>);
+
+/// The cases of [`the_engine_answers_the_cpu_oracle_within_its_tolerance`] on `model`.
+fn oracle_cases(oracle: &OracleRows<'_>, model: &str) -> Vec<OracleCase> {
+    let mut cases: Vec<OracleCase> = [1_usize, 2, 8, 64]
+        .into_iter()
+        .map(|length| ("tokens", tokens(length, 3), Vec::new()))
+        .collect();
+    cases.push(("tokens", tokens(530, 3), tokens(4, 5)));
+    // past the 12B's and the 31B's sliding window of 1,024
+    if [TWELVE, TWELVE_BF16, THIRTY_ONE].contains(&model) {
+        cases.push(("tokens", tokens(1100, 3), tokens(2, 5)));
+    }
+    let answer = oracle.greedy(&CAPITAL_OF_FRANCE, 4).expect("the oracle");
+    cases.push(("capital-of-france", CAPITAL_OF_FRANCE.to_vec(), answer));
+    cases
+}
+
+/// **The oracle's drift on every case of this module's tests is kept**: no card is opened, so an hour of the CPU's holds
+/// none.
+#[test]
+#[ignore = "an hour of the CPU's; reads six Gemma 4 images"]
+fn the_oracles_drift_is_kept() {
+    for model in [E2B, E4B, TWELVE, THIRTY_ONE, THIRTY_ONE_4BIT, TWELVE_BF16] {
+        let image = Image::read(model);
+        let oracle = oracle_of(&image);
+        for (name, prompt, decodes) in oracle_cases(&oracle, model) {
+            let rows = oracle.held(&prompt, &decodes).expect("the oracle");
+            let drift = rows.iter().fold(0.0_f64, |most, row| most.max(row.drift));
+            println!(
+                "oracle_drift model={model} case={name} prompt={} largest={drift:.3e}",
+                prompt.len()
+            );
+        }
+    }
 }
 
 /// **The gfx1201 golden**: the FNV-1a digest of every logits row's bits, each row finite, for the question of

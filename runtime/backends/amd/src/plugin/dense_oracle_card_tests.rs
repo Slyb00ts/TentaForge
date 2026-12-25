@@ -18,7 +18,7 @@
 use super::executor;
 use super::head_skip_card_tests::tokens;
 use super::vision_card_tests::{Host, argmax};
-use tenta_backend_cpu::gemma4_oracle;
+use tenta_backend_cpu::oracle_rows::{HeldRow, OracleRows, relative_to, top_two};
 use tenta_device::plugin::hosting::TrustedModelTransport;
 use tenta_device::plugin::repr::{PrecisionRoleRepr, precision_role as role};
 
@@ -128,29 +128,16 @@ impl Image {
         }
     }
 
-    /// The oracle's rows, or (`Some(draw)`) one draw of its drift (`gemma4_oracle::model_logits_drawn`).
-    pub(super) fn oracle(
-        &self,
-        prompt: &[u32],
-        decodes: &[u32],
-        draw: Option<usize>,
-    ) -> Vec<Vec<f32>> {
-        let (metadata, constants, weights) = (&self.metadata, &self.constants, &self.weights);
-        match draw {
-            None => {
-                gemma4_oracle::model_logits(metadata, constants, weights, WINDOW, prompt, decodes)
-            }
-            Some(draw) => gemma4_oracle::model_logits_drawn(
-                metadata,
-                constants,
-                weights,
-                WINDOW,
-                prompt,
-                decodes,
-                draw,
-                gemma4_oracle::declared_arithmetic_of("amd").expect("amd's declared arithmetic"),
-            ),
-        }
+    /// The oracle over this image, its drift kept under the test-models directory.
+    pub(super) fn oracle(&self) -> OracleRows<'_> {
+        OracleRows::of(
+            &self.metadata,
+            &self.constants,
+            &self.weights,
+            WINDOW,
+            "amd",
+            tenta_test_models::path("oracle-rows").as_ref(),
+        )
         .expect("the oracle")
     }
 }
@@ -203,35 +190,12 @@ pub(super) fn card_rows(
         .collect()
 }
 
-/// `got`'s largest distance from `want`, relative to `want`'s largest magnitude.
-fn relative_to(got: &[f32], want: &[f32]) -> f64 {
-    let largest = want
-        .iter()
-        .map(|value| f64::from(*value).abs())
-        .fold(0.0_f64, f64::max);
-    got.iter()
-        .zip(want)
-        .map(|(got, want)| f64::from(*got - *want).abs())
-        .fold(0.0_f64, f64::max)
-        / largest
-}
-
-/// The indices of a row's two largest values, the largest first.
-fn top_two(row: &[f32]) -> (usize, usize) {
-    let (mut first, mut second) = (0, usize::MAX);
-    for (index, value) in row.iter().enumerate().skip(1) {
-        if *value > row[first] {
-            (first, second) = (index, first);
-        } else if second == usize::MAX || *value > row[second] {
-            second = index;
-        }
-    }
-    (first, second)
-}
-
 /// The oracle's cases: random-token prompts of 1, 8, 64 and 530 tokens (530 past two passes and inside a third), each
 /// with [`DECODES`] decode tokens, and the question in the chat template with the oracle's own four greedy tokens.
-pub(super) fn cases(image: &Image) -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
+pub(super) fn cases(
+    image: &Image,
+    oracle: &OracleRows<'_>,
+) -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
     let mut cases: Vec<(&str, Vec<u32>, Vec<u32>)> = [1_usize, 8, 64, 530]
         .into_iter()
         .map(|length| {
@@ -239,11 +203,7 @@ pub(super) fn cases(image: &Image) -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
             ("tokens", drawn[..length].to_vec(), drawn[length..].to_vec())
         })
         .collect();
-    let mut answer = Vec::new();
-    for _ in 0..4 {
-        let rows = image.oracle(&image.question, &answer, None);
-        answer.push(argmax(rows.last().expect("a row")));
-    }
+    let answer = oracle.greedy(&image.question, 4).expect("the oracle");
     cases.push(("question", image.question.clone(), answer));
     cases
 }
@@ -264,18 +224,12 @@ fn bielik_answers_the_cpu_oracle_within_twice_its_drift() {
         return;
     }
     let image = Image::read(&file);
-    let cases = cases(&image);
-    // the oracle and its draws, once for every road
-    let references: Vec<Reference> = cases
+    let oracle = image.oracle();
+    let cases = cases(&image, &oracle);
+    // the oracle and its drift, once for every road
+    let references: Vec<Vec<HeldRow>> = cases
         .iter()
-        .map(|(_, prompt, decodes)| {
-            (
-                image.oracle(prompt, decodes, None),
-                (0..gemma4_oracle::DRIFT_DRAWS)
-                    .map(|draw| image.oracle(prompt, decodes, Some(draw)))
-                    .collect(),
-            )
-        })
+        .map(|(_, prompt, decodes)| oracle.held(prompt, decodes).expect("the oracle"))
         .collect();
     let inputs: Vec<(Vec<u32>, Vec<u32>)> = cases
         .iter()
@@ -286,28 +240,17 @@ fn bielik_answers_the_cpu_oracle_within_twice_its_drift() {
         let card = card_rows(&file, road, &inputs);
         let (mut past_the_bound, mut greedy_differing, mut near_ties, mut worst) =
             (0, 0, 0, 0.0_f64);
-        for ((name, prompt, _), (got_rows, (want_rows, drifted))) in
+        for ((name, prompt, _), (got_rows, want_rows)) in
             cases.iter().zip(card.iter().zip(&references))
         {
-            for (row, (got, want)) in got_rows.iter().zip(want_rows).enumerate() {
+            for (row, (got, held)) in got_rows.iter().zip(want_rows).enumerate() {
                 assert!(
                     got.iter().all(|value| value.is_finite()),
                     "{road:?} {name} row {row}"
                 );
-                let (first, second) = top_two(want);
-                let gap = f64::from(want[first]) - f64::from(want[second]);
-                let (drift, gap_change) = drifted.iter().map(|run| &run[row]).fold(
-                    (0.0_f64, 0.0_f64),
-                    |(drift, change), drifted| {
-                        let moved = f64::from(drifted[first]) - f64::from(drifted[second]);
-                        (
-                            drift.max(relative_to(drifted, want)),
-                            change.max((gap - moved).abs()),
-                        )
-                    },
-                );
+                let (want, drift) = (&held.logits, held.drift);
+                let (gap, gap_change, near_tie) = (held.gap(), held.gap_change, held.near_tie());
                 let error = relative_to(got, want);
-                let near_tie = gap < 2.0 * gap_change;
                 worst = worst.max(error / drift);
                 println!(
                     "dense_against_oracle road={road:?} case={name} prompt={} row={row} relative={error:.3e} \
@@ -318,7 +261,7 @@ fn bielik_answers_the_cpu_oracle_within_twice_its_drift() {
                     argmax(got),
                     argmax(want)
                 );
-                past_the_bound += usize::from(error > 2.0 * drift);
+                past_the_bound += usize::from(error > held.bound());
                 if near_tie {
                     near_ties += 1;
                 } else {
@@ -338,9 +281,6 @@ fn bielik_answers_the_cpu_oracle_within_twice_its_drift() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
-
-/// A case's oracle rows and its drift draws' rows.
-type Reference = (Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>);
 
 /// The roads the engine's decode rows take.
 const ROADS: [Road; 2] = [Road::Tile, Road::Lone];

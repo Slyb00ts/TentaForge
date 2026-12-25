@@ -45,8 +45,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
-    COMPONENT_METADATA, MAX_CHUNK_BYTES, NEMOCHONK_EXPERTS, ResidentMetadataContext, chunk_hash,
-    nemochonk_branches,
+    COMPONENT_METADATA, ExecutionManifest, MAX_CHUNK_BYTES, NEMOCHONK_EXPERTS,
+    ResidentMetadataContext, chunk_hash, nemochonk_branches,
 };
 use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out};
 use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, NanoUpload};
@@ -59,7 +59,7 @@ const SENT_WORDS: usize = TILE_TOKENS * STREAM_WORDS;
 pub(super) struct PairCard {
     /// The heads of the recurrent layers it steps.
     heads: Range<usize>,
-    /// The rows of the readout it takes in a one-token step, from its copy.
+    /// The rows of the readout among its weights.
     readout: Range<usize>,
     /// The last card reads the embeddings of its drafts from the first one's.
     arena: Joint,
@@ -456,14 +456,22 @@ impl NemochonkUpload {
                 fault: Arc::clone(&fault),
             })
         };
-        let mut receiver = NanoUpload::open(context, address, metadata, &arena, writer, |layout| {
+        let cut = |manifest: &ExecutionManifest| {
+            if price.is_halved() {
+                NanoRankLayout::with_shared_readout(manifest, &arena)
+            } else {
+                NanoRankLayout::new(manifest, &arena)
+            }
+        };
+        let open = |layout: &NanoRankLayout| {
             allocate(layout).map_err(|error| {
                 let text = error.to_string();
                 *fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
                 text
             })
-        })
-        .map_err(|error| refusal_of(&fault, error))?;
+        };
+        let mut receiver = NanoUpload::open_with(context, address, metadata, cut, writer, open)
+            .map_err(|error| refusal_of(&fault, error))?;
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
             let hash = chunk_hash(piece).map_err(malformed)?;
             let offset = (i * MAX_CHUNK_BYTES) as u64;
@@ -534,8 +542,6 @@ impl NemochonkUpload {
         })?;
         let units = room.map(|room| binder.units(room, &layers, &tables));
         let units = units.transpose()?;
-        let (name, rows, columns) = READOUT;
-        let output = binder.matrix(name, rows, columns)?;
         let readout = binder.readout()?;
         let embedding = binder.embedding()?;
         let bound = StepSources {
@@ -561,7 +567,6 @@ impl NemochonkUpload {
             under: VecDeque::new(),
             vectors,
             embedding,
-            output,
             readout,
             space: RowSpace::default(),
             retained: Retained::default(),
@@ -780,10 +785,6 @@ impl Binder<'_> {
             ..part
         }
         .checked()
-    }
-    /// A whole matrix, which lies on the first card.
-    fn matrix(&self, name: &str, rows: usize, columns: usize) -> io::Result<ProductMatrix> {
-        self.matrix_on(0, name, (rows, columns), 0..rows)
     }
     /// A layer's whole matrices where the card `rank` reads them.
     fn of_layer<const N: usize>(
@@ -1026,21 +1027,29 @@ impl Binder<'_> {
         }
         Ok(layers)
     }
-    /// The rows of the readout on each card that takes some, in the order of the vocabulary. The first card has the rows
-    /// before the others'.
+    /// The rows of the readout on each card that holds some, in the order of the vocabulary.
     fn readout(&self) -> io::Result<Vec<ProductMatrix>> {
         let (name, rows, columns) = READOUT;
-        let others = self.cards.iter().enumerate().skip(1);
-        let others = others.filter(|(_, card)| !card.readout.is_empty());
-        let mut parts = vec![(0, 0..rows)];
-        parts.extend(others.map(|(rank, card)| (rank, card.readout.clone())));
-        if let [(_, first), (_, second), ..] = parts.as_mut_slice() {
-            first.end = second.start;
-        }
-        let parts = parts.into_iter();
-        parts
-            .map(|(rank, run)| self.matrix_on(rank, name, (rows, columns), run))
-            .collect()
+        let (stored, storage) = self.directory.matrix(name, rows, columns)?;
+        let runs = self.cards.iter().map(|card| card.readout.clone());
+        let runs = runs.enumerate().filter(|(_, run)| !run.is_empty());
+        runs.map(|(rank, run)| {
+            let part = ProductMatrix {
+                rank,
+                rows: run.len(),
+                columns,
+                weights: 0,
+                map: 0,
+                storage,
+                skipped: 0,
+            };
+            let part = self.placed(stored, run.start, part)?;
+            if part.rank != rank {
+                return Err(refused("rows of the readout on another card"));
+            }
+            Ok(part)
+        })
+        .collect()
     }
     /// The blocks on the matrix units, and what they read beside the layers and the tables.
     fn units(
@@ -1323,19 +1332,33 @@ impl PairCards {
     /// The vocabulary rows of hidden rows, none for one that holds a value that is no number.
     pub(super) fn read_out(
         &mut self,
-        output: ProductMatrix,
+        readout: &[ProductMatrix],
         hidden: &[f32],
     ) -> io::Result<VocabularyRows> {
         if hidden.is_empty() {
             return Ok(Vec::new());
         }
-        self.multiply(&[output], hidden.len() / STREAM_WORDS, hidden)?;
-        let words = hidden.len() / STREAM_WORDS * NANO.vocabulary;
-        let rows: &[f32] = self.first()?.results.f32_window_mut(0, words)?;
-        let rows = rows.as_chunks::<{ NANO.vocabulary }>().0.iter();
-        Ok(rows
-            .map(|row| host::finite(row).then(|| row.to_vec()))
-            .collect())
+        let count = hidden.len() / STREAM_WORDS;
+        let mut plans = Vec::with_capacity(readout.len());
+        for part in readout {
+            let card = &mut self.cards[part.rank];
+            card.write_rows(0, hidden)?;
+            let mut sheet = card.sheet();
+            let own = std::slice::from_ref(part);
+            let (stage, used) = plan::product_stage(count, card.buffers(), own, &mut sheet)?;
+            plans.push((part.rank, card.landed(Some(&sheet), vec![stage], used)?));
+        }
+        self.launch(&plans)?;
+        let mut rows = vec![Vec::with_capacity(NANO.vocabulary); count];
+        for part in readout {
+            let results = &mut self.cards[part.rank].results;
+            let own: &[f32] = results.f32_window_mut(0, count * part.rows)?;
+            for (row, own) in rows.iter_mut().zip(own.chunks_exact(part.rows)) {
+                row.extend_from_slice(own);
+            }
+        }
+        let rows = rows.into_iter();
+        Ok(rows.map(|row| host::finite(&row).then_some(row)).collect())
     }
 
     /// Writes the same rows to the start of the rows of the first `count` cards, which are idle. The threads of the
@@ -1844,8 +1867,7 @@ pub(crate) struct NemochonkTarget {
     under: VecDeque<Under>,
     vectors: Vec<Vectors>,
     pub(super) embedding: EmbeddingRows,
-    pub(super) output: ProductMatrix,
-    /// Each card's rows of the output matrix in a step.
+    /// Each card's rows of the output matrix.
     pub(super) readout: Vec<ProductMatrix>,
     /// The host rows of a block, kept for their pages.
     space: RowSpace,

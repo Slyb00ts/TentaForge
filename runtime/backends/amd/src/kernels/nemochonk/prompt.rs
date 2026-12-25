@@ -460,7 +460,7 @@ impl NemochonkTarget {
         self.failed = true;
         let mut rows = Vec::with_capacity(hidden.len() / STREAM_WORDS);
         for hidden in hidden.chunks(BLOCK_RUNS * STREAM_WORDS) {
-            rows.extend(self.grid.read_out(self.output, hidden)?);
+            rows.extend(self.grid.read_out(&self.readout, hidden)?);
         }
         self.failed = false;
         let mut rows = rows.into_iter();
