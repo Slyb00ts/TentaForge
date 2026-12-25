@@ -8005,6 +8005,29 @@ pub(crate) fn attach_dspine_for_a_test(
         .map_err(|(error, _)| error)
 }
 
+/// **Attaches the catalogue's DFlash drafter `id`, read from `dir`, to model `raw`'s drafting card**, cut for that engine's
+/// seats and prompt pass.
+#[cfg(test)]
+pub(crate) fn attach_pinned_dflash_for_a_test(
+    raw: u64,
+    id: &str,
+    dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let entry = tenta_serving::dflash::drafter_by_id(tenta_serving::dflash::CATALOGUE, id)
+        .ok_or_else(|| std::io::Error::other("no such catalogue drafter"))?;
+    let image = tenta_serving::dflash::load_pinned(entry, dir, 8)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut guard = backend();
+    let model = guard
+        .models
+        .get_mut(&raw)
+        .ok_or_else(|| std::io::Error::other("no such model"))?;
+    let resident::ResidentEngine::Mixed(engine) = model.last_stage_for_a_test() else {
+        return Err(std::io::Error::other("not the mixed engine"));
+    };
+    engine.attach_dflash_image(image.shape.clone(), &image.bytes)
+}
+
 /// **A DSpine drafter model of the published drafter in `dir`, as the drafter load leaves it** (a
 /// [`resident::LoadedDrafter`] on the drafting card of `target`'s model, beside a workspace record that
 /// names it), answering its seat context: the card test's road to `attach_drafter` through the word,

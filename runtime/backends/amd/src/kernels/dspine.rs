@@ -2274,6 +2274,17 @@ impl DSpineDrafter {
         )])
     }
 
+    /// **What a prompt pass of `count` rows keeps between two captured layers**: the projected context's address and its
+    /// bytes. `None` for a pass whose captures wait in the stash, and for one the drafter does not follow.
+    #[must_use]
+    pub(crate) fn context_between_captures(&self, count: usize) -> Option<(u64, usize)> {
+        let pass = count.next_power_of_two().min(self.append.rows);
+        (self.captures(count) && !self.append.room.stashes(pass)).then(|| {
+            let bytes = pass * self.shape.model_dim * 4;
+            (self.append.accumulated.va(), bytes)
+        })
+    }
+
     /// **The context projection of captured layer `index`** over `pass` rows at `rows`: the layer's
     /// rows turned into the half-precision tile, the layer's context product over it into the
     /// accumulated row (the first layer) or the part, added into the accumulated row (every other).

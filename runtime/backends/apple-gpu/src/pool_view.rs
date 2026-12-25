@@ -12,10 +12,13 @@
 //! ([`back_pool`]), the shared pool lent out of the engine's seat pool for the call. The trims still go the engines'
 //! own way until A2-4.
 //!
-//! **What an arena is here.** One shared-storage buffer a cached attention layer's keys, one its values. A buffer
-//! cannot be extended in place and its pages cannot be given back in place (the arena probe of 2026-11-20: a pass
-//! that binds a buffer commits all of it, and no advice returns a page), so **a map and an unmap re-cut every
-//! arena**: a new buffer of the new size beside the old one, what lives copied, the old one dropped. An extent is
+//! **What an arena is here.** One shared-storage buffer a cached attention layer's keys, one its values, each over the
+//! start of a range reserved for the whole pool. A pass that binds a buffer commits all of it, so the pool is never bound
+//! past what the budget paid for: **a map makes every arena's buffer anew**, a longer one over the same pages, and nothing
+//! is copied ([`crate::seats::recut_set`]). Pages are not given back in place (no advice returns one, the arena probe of
+//! 2026-11-20, and a mapping laid over the end returned a third of it,
+//! `evidence/TF-P02-142/apple-pool-growth-20261225.md`): **an unmap builds smaller buffers beside the old ones**, what
+//! lives copied, the old ones dropped, as a map does on a device that does not grow a buffer in place. An extent is
 //! [`EXTENT_BLOCKS`] blocks, the multiple the pool's own growth is cut in.
 //!
 //! **What today's traits cannot say about this device**, and what the view answers instead (the asks of the
@@ -41,8 +44,8 @@
 //!   cuts every arena once for the extents kept and copies each moved block from the old buffers into the new ones
 //!   ([`ArenaHost::recut_moving`]), as the engines' own trim does; where nothing is given back, or the smaller buffers
 //!   cannot be made beside the old ones, the moves are made inside the buffers of the moment and nothing is given.
-//! - **Growth ahead of the ask** (ask 3, answered by `ExtentsMapped::mapped_to`). A growth copies the bytes that
-//!   live, so the view cuts a quarter past what is cut, a whole 256 blocks, within what the budget backs
+//! - **Growth ahead of the ask** (ask 3, answered by `ExtentsMapped::mapped_to`). A growth makes every
+//!   buffer resident anew, so the view cuts a quarter past what is cut, a whole 256 blocks, within what the budget backs
 //!   ([`SeatPool::growth_margin`]), and answers the extents past the range as `mapped_to`; the shared pool keeps them
 //!   as its `ahead`.
 //! - **A spill road only with a disk store** (ask 4, ADR-0069 B3). [`DeviceCaps::spill_road`] is the copy queue's
@@ -376,7 +379,7 @@ impl<H: ArenaHost> PoolArena for AppleArenas<'_, H> {
             });
         }
         // **a growth goes ahead of the ask** (the module's note, answered by `mapped_to`): a quarter past what is cut,
-        // within what the budget backs, since a re-cut copies every byte that lives
+        // within what the budget backs, since a re-cut makes the whole of every buffer resident anew
         let records = self.host.records_still_wanted(None, true);
         let cut = self.host.pool().growth_margin(target, records);
         let mapped_to = if cut >= pool_blocks {

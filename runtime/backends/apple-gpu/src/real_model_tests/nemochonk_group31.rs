@@ -1288,7 +1288,7 @@ fn portions_call(
 }
 
 /// Whether a word was answered with a pass that stopped at a block's end.
-fn stopped<T>(answer: &PluginResult<T>) -> bool {
+pub(super) fn stopped<T>(answer: &PluginResult<T>) -> bool {
     let busy = matches!(
         answer,
         Err(PluginRefusal::PluginRefused {

@@ -68,6 +68,21 @@ impl PageLayout {
     pub(crate) const fn ring_offset(&self) -> usize {
         self.bytes - self.ring
     }
+
+    /// **The runs every copy into the page writes**, each behind the one before from the page's start to the drafter
+    /// section: where it goes in the page, and the seat's run it is.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = (usize, PageRun)> {
+        let mut at = 0;
+        self.states
+            .iter()
+            .copied()
+            .chain([self.window])
+            .map(move |run| {
+                let to = at;
+                at += run.bytes;
+                (to, run)
+            })
+    }
 }
 
 /// **The shape a page is laid out from**, the engine's figures named so a test reaches the rule
@@ -165,7 +180,7 @@ pub(crate) fn page_layout(shape: PageShape) -> Result<PageLayout, String> {
 }
 
 /// **What a snapshot page is to the store**: host memory the card copies into and out of, which the
-/// store zeroes before it reuses or frees it. `MemoryBuffer` in the engine; a counting page in the
+/// store zeroes before it frees it. `MemoryBuffer` in the engine; a counting page in the
 /// tests, so the store's rules are reached without a card.
 pub(crate) trait PageBuffer {
     fn page_size(&self) -> usize;
@@ -189,22 +204,59 @@ impl PageBuffer for MemoryBuffer {
 
 /// **The pages this engine holds, by prefix handle, and the ones given back for reuse.**
 ///
-/// **A page a tenant's state was copied into is zeroed before it is reused or freed** (critic L7):
-/// every road a page leaves a handle by — a release, a failed copy, a trim — zeroes it first, and a
-/// page whose zeroing failed is never handed out again (it is dropped, its memory freed through the
-/// card's retention owner).
+/// **No page is freed, and none is held again, with a former state in it** (critic L7): a page given
+/// back says what is left in it ([`SparePage`]); the next copy writes its state and window whole and
+/// has the drafter positions behind its own zeroed ([`SparePage::stale_positions`]), and a trim, or the
+/// store's own end, zeroes the page before it is freed. Nothing reads a spare page. Zeroing it whole as
+/// it was given back took about 14 ms of the driver's thread for Qwen3.8 27B's 157 MB at every
+/// publication once the store was full (one R9700, 2026-12-25).
 #[derive(Debug)]
-pub(crate) struct SnapshotPages<P = MemoryBuffer> {
+pub(crate) struct SnapshotPages<P: PageBuffer = MemoryBuffer> {
     held: BTreeMap<u64, HeldPage<P>>,
-    spare: Vec<P>,
+    spare: Vec<SparePage<P>>,
 }
 
-impl<P> Default for SnapshotPages<P> {
+/// A page that holds nothing any more, or nothing yet, and what a former copy left in it.
+#[derive(Debug)]
+struct SparePage<P> {
+    buffer: P,
+    /// The layout's bytes of the last copy into it, zero for a page fresh from the system, which is zero.
+    bytes: usize,
+    /// The drafter positions that copy carried.
+    ring: usize,
+}
+
+impl<P> SparePage<P> {
+    /// **How many drafter positions a former copy may have left in the slots of a page of `bytes`**: what it
+    /// carried, and a whole section's under another layout.
+    const fn stale_positions(&self, bytes: usize) -> usize {
+        if self.bytes == 0 {
+            0
+        } else if self.bytes == bytes {
+            self.ring
+        } else {
+            crate::kernels::dflash::RING_SNAPSHOT_POSITIONS
+        }
+    }
+}
+
+impl<P: PageBuffer> Default for SnapshotPages<P> {
     fn default() -> Self {
         Self {
             held: BTreeMap::new(),
             spare: Vec::new(),
         }
+    }
+}
+
+/// **The store's end frees no page with a state in it either** (the engine dropped with its model): the pages
+/// still held go back first.
+impl<P: PageBuffer> Drop for SnapshotPages<P> {
+    fn drop(&mut self) {
+        for (_, page) in std::mem::take(&mut self.held) {
+            self.give_back(page.buffer, page.bytes, page.ring);
+        }
+        self.trim(0);
     }
 }
 
@@ -233,28 +285,38 @@ impl<P: PageBuffer> SnapshotPages<P> {
         bytes: usize,
         allocate: impl FnOnce(usize) -> io::Result<P>,
     ) -> io::Result<()> {
-        if self.spare.iter().any(|page| page.page_size() >= bytes) {
+        if self
+            .spare
+            .iter()
+            .any(|page| page.buffer.page_size() >= bytes)
+        {
             return Ok(());
         }
-        self.spare.push(allocate(bytes)?);
+        self.spare.push(SparePage {
+            buffer: allocate(bytes)?,
+            bytes: 0,
+            ring: 0,
+        });
         Ok(())
     }
 
     /// A staged spare page of at least `bytes`, taken out, or `None`.
-    fn take_spare(&mut self, bytes: usize) -> Option<P> {
+    fn take_spare(&mut self, bytes: usize) -> Option<SparePage<P>> {
         let index = self
             .spare
             .iter()
-            .position(|page| page.page_size() >= bytes)?;
+            .position(|page| page.buffer.page_size() >= bytes)?;
         Some(self.spare.swap_remove(index))
     }
 
-    /// **A page that holds nothing any more goes back as a spare, zeroed** — or, when it cannot be
-    /// zeroed, is dropped.
-    fn give_back(&mut self, mut page: P) {
-        if page.zero_page().is_ok() {
-            self.spare.push(page);
-        }
+    /// **A page that holds nothing any more goes back as a spare**, with what the last copy into it, of
+    /// `bytes` and `ring` drafter positions, left there.
+    fn give_back(&mut self, buffer: P, bytes: usize, ring: usize) {
+        self.spare.push(SparePage {
+            buffer,
+            bytes,
+            ring,
+        });
     }
 
     /// The position `handle`'s page stands at.
@@ -333,22 +395,25 @@ impl<P: PageBuffer> SnapshotPages<P> {
         self.spare.len()
     }
 
-    /// **Gives `handle`'s page back**, zeroed, as a spare; `true` when it held one.
+    /// **Gives `handle`'s page back** as a spare; `true` when it held one.
     pub(crate) fn release(&mut self, handle: u64) -> bool {
         match self.held.remove(&handle) {
             Some(page) => {
-                self.give_back(page.buffer);
+                self.give_back(page.buffer, page.bytes, page.ring);
                 true
             }
             None => false,
         }
     }
 
-    /// **Releases spare pages until at most `keep` remain**, each zeroed before it is freed.
+    /// **Releases spare pages until at most `keep` remain**, each zeroed before it is freed where a
+    /// state was copied into it.
     pub(crate) fn trim(&mut self, keep: usize) {
         while self.spare.len() > keep {
-            if let Some(mut page) = self.spare.pop() {
-                let _zeroed = page.zero_page();
+            if let Some(mut page) = self.spare.pop()
+                && page.bytes > 0
+            {
+                let _zeroed = page.buffer.zero_page();
             }
         }
     }
@@ -651,7 +716,7 @@ impl ScheduleEngine {
     ///
     /// One submission of the copy program, card to host, complete on return, into the page
     /// [`Self::stage_snapshot_page`] staged — nothing is allocated here. A copy that failed gives the
-    /// page back zeroed and holds nothing under the handle.
+    /// page back and holds nothing under the handle.
     pub fn take_snapshot(
         &mut self,
         seat: crate::kernels::chunk::Seat,
@@ -660,50 +725,55 @@ impl ScheduleEngine {
     ) -> io::Result<()> {
         self.admit_snapshot(seat, positions, handle)?;
         let layout = self.snapshot_layout(seat.index())?;
-        let buffer = self.snapshots.take_spare(layout.bytes).ok_or_else(|| {
+        let spare = self.snapshots.take_spare(layout.bytes).ok_or_else(|| {
             refused(
                 io::ErrorKind::InvalidInput,
                 "a snapshot was taken with no page staged for it",
             )
         })?;
-        let states = self.working.state_records.va();
-        let windows = self.working.state_records.va();
+        let stale = spare.stale_positions(layout.bytes);
+        let mut buffer = spare.buffer;
+        let records = self.working.state_records.va();
         let page = buffer.va();
-        let mut plan = Vec::with_capacity(layout.states.len() + 1);
-        let mut at = 0_u64;
-        for run in &layout.states {
-            plan.push(copy_dispatch(
-                page + at,
-                states + run.offset as u64,
-                run.bytes,
-                plan.is_empty(),
-            ));
-            at += run.bytes as u64;
-        }
-        plan.push(copy_dispatch(
-            page + at,
-            windows + layout.window.offset as u64,
-            layout.window.bytes,
-            false,
-        ));
+        let mut plan: Vec<_> = layout
+            .runs()
+            .enumerate()
+            .map(|(index, (to, run))| {
+                copy_dispatch(
+                    page + to as u64,
+                    records + run.offset as u64,
+                    run.bytes,
+                    index == 0,
+                )
+            })
+            .collect();
         // **The drafter's context with the state** (ADR-0053 amendment of 2026-10-25): what the
         // seat's window holds before `positions`, when it stands there.
         let mut ring = 0;
-        if layout.ring > 0
-            && let Some(drafter) = self.drafter.as_deref()
-        {
-            ring = drafter.ring_snapshot_positions(seat.index(), positions);
-            if ring > 0 {
-                plan.extend(drafter.ring_snapshot_plan(
-                    seat.index(),
-                    positions,
-                    ring,
-                    page + layout.ring_offset() as u64,
-                )?);
+        let copied = (|| {
+            if layout.ring > 0
+                && let Some(drafter) = self.drafter.as_deref()
+            {
+                ring = drafter.ring_snapshot_positions(seat.index(), positions);
+                if ring > 0 {
+                    plan.extend(drafter.ring_snapshot_plan(
+                        seat.index(),
+                        positions,
+                        ring,
+                        page + layout.ring_offset() as u64,
+                    )?);
+                }
             }
-        }
-        if let Err(error) = self.runner.submit(&plan) {
-            self.snapshots.give_back(buffer);
+            for (offset, bytes) in
+                crate::kernels::dflash::ring_section_left(layout.ring, ring, stale)
+            {
+                buffer.zero_range(layout.ring_offset() + offset, bytes)?;
+            }
+            self.runner.submit(&plan)
+        })();
+        if let Err(error) = copied {
+            let left = crate::kernels::dflash::RING_SNAPSHOT_POSITIONS;
+            self.snapshots.give_back(buffer, layout.bytes, left);
             return Err(error);
         }
         self.snapshots
@@ -909,7 +979,7 @@ impl ScheduleEngine {
         }
     }
 
-    /// **Gives `handle`'s page back**, zeroed, as a spare; `true` when this card held it.
+    /// **Gives `handle`'s page back** as a spare; `true` when this card held it.
     pub fn release_snapshot(&mut self, handle: u64) -> bool {
         self.snapshots.release(handle)
     }
@@ -1922,7 +1992,7 @@ impl ScheduleEngine {
         Ok(bytes)
     }
 
-    /// **Releases spare pages until at most `keep` remain**, each zeroed first: what a budget that
+    /// **Releases spare pages until at most `keep` remain**, a written one zeroed first: what a budget that
     /// shrank, a store switched off, or a publication that missed after staging leaves.
     pub fn trim_spare_pages(&mut self, keep: usize) {
         self.snapshots.trim(keep);
@@ -2294,14 +2364,15 @@ mod tests {
         }
     }
 
-    /// **A page leaves a handle zeroed, by every road** (critic L7): a release, a failed copy's
-    /// give-back and a trim each zero the page before it is reused or freed, and staging reuses a
-    /// spare rather than allocating.
+    /// **No page is freed with a state in it, and a page given back says what is left in it** (critic L7): a release and a
+    /// failed copy leave the zeroing to the copy that takes the page next; a trim zeroes a page that was written, and
+    /// staging reuses a spare rather than allocating.
     ///
-    /// **Mutation.** Push the released buffer without `zero_page` (in `give_back`), or truncate in
-    /// `trim` without zeroing: a count moves.
+    /// **Mutation.** Give a page back as a fresh one (in `give_back`), or drop it in `trim` without zeroing: what is left or
+    /// a count moves. Zero it as it is given back: the count is no longer zero there.
     #[test]
-    fn a_page_leaves_a_handle_zeroed_by_every_road() {
+    fn a_page_given_back_says_what_is_left_and_is_zeroed_before_it_is_freed() {
+        let whole = crate::kernels::dflash::RING_SNAPSHOT_POSITIONS;
         let zeroed = std::rc::Rc::new(std::cell::Cell::new(0));
         let page = |size| Counting {
             size,
@@ -2315,29 +2386,129 @@ mod tests {
             .stage(100, |_| Err(io::Error::other("not asked")))
             .unwrap();
         let taken = store.take_spare(100).unwrap();
-        store.hold(7, taken, 2048, 0, 100);
+        assert_eq!(taken.stale_positions(100), 0, "a fresh page holds nothing");
+        store.hold(7, taken.buffer, 2048, 64, 100);
         assert_eq!(store.positions_of(7), Some(2048));
         assert_eq!(store.slot_of(7), Some(0), "the lowest free slot");
         // Its drafter count is read only under the layout it was taken under.
-        store.held.get_mut(&7).unwrap().ring = 64;
         assert_eq!(store.ring_of(7, 100), Some(64));
         assert_eq!(store.ring_of(7, 140), Some(0));
         assert!(store.release(7));
-        assert_eq!(zeroed.get(), 1, "a released page is zeroed");
         assert!(!store.release(7));
-        // A failed copy's page goes back zeroed.
         let taken = store.take_spare(100).unwrap();
-        store.give_back(taken);
-        assert_eq!(zeroed.get(), 2);
+        assert_eq!(
+            [100, 90].map(|bytes| taken.stale_positions(bytes)),
+            [64, whole],
+            "what the last copy carried, a whole section's under another layout"
+        );
+        // A failed copy may have left anything.
+        store.give_back(taken.buffer, 100, whole);
+        assert_eq!(zeroed.get(), 0, "nothing is zeroed on the way back");
         store.stage(200, |size| Ok(page(size))).unwrap();
         assert_eq!(store.spare_count(), 2);
         store.trim(0);
         assert_eq!(store.spare_count(), 0);
         assert_eq!(
             zeroed.get(),
-            4,
-            "a trimmed page is zeroed before it is freed"
+            1,
+            "the written page is zeroed, the fresh one is not"
         );
+    }
+
+    /// **The store's end zeroes every page a state was copied into** (critic L7), the held ones and the spare ones, and
+    /// no fresh one.
+    ///
+    /// **Mutation.** Leave the trim or the held pages out of the drop: a count is short.
+    #[test]
+    fn a_dropped_store_frees_no_page_with_a_state_in_it() {
+        let zeroed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let page = || Counting {
+            size: 100,
+            zeroed: std::rc::Rc::clone(&zeroed),
+        };
+        let mut store = SnapshotPages::<Counting>::default();
+        store.hold(1, page(), 256, 0, 100);
+        store.hold(2, page(), 512, 0, 100);
+        assert!(store.release(2));
+        assert_eq!((store.held_count(), store.spare_count()), (1, 1));
+        store.stage(200, |_| Ok(page())).unwrap();
+        assert_eq!(zeroed.get(), 0);
+        drop(store);
+        assert_eq!(zeroed.get(), 2, "the held page and the spare one");
+    }
+
+    /// **A page handed to another request holds nothing of the one before it** (critic L7): one page of Qwen3.8 27B with its
+    /// drafter passes through seven requests whose drafter contexts are longer, shorter, absent and as long, one of them
+    /// a copy that failed. Behind each copy every row of the page is that request's own or zero.
+    ///
+    /// **Mutation.** Forget what a released page carried or a failed copy may have left (`stale_positions`), zero one
+    /// position or one slot fewer (`ring_section_left`), or leave a run out of the copies (`runs`): a row of an earlier
+    /// request stays.
+    #[test]
+    fn a_page_handed_on_holds_nothing_of_the_request_before() {
+        use crate::kernels::dflash::{
+            RING_SNAPSHOT_POSITIONS, RingWindow, ring_section_copies, ring_section_left,
+        };
+        const ROW: usize = 2_048;
+        let mut shape = qwen(2, None);
+        shape.ring = 10 * RING_SNAPSHOT_POSITIONS * ROW;
+        let layout = page_layout(shape).unwrap();
+        assert_eq!(layout.bytes % ROW, 0);
+        let zeroed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut store = SnapshotPages::<Counting>::default();
+        let size = layout.bytes;
+        store
+            .stage(size, |size| Ok(Counting { size, zeroed }))
+            .unwrap();
+        // (whose copy wrote a row of the page last, zero none)
+        let mut page = vec![0_u8; size / ROW];
+        let mut write = |at: usize, bytes: usize, whose: u8| {
+            page[at / ROW..(at + bytes) / ROW].fill(whose);
+            page.clone()
+        };
+        let whole = RING_SNAPSHOT_POSITIONS;
+        let requests = [
+            (whole, true),
+            (768, true),
+            (1_024, false),
+            (0, true),
+            (1_500, true),
+            (1_500, true),
+            (3, true),
+        ];
+        for (request, (carried, lands)) in (1_u8..).zip(requests) {
+            let spare = store.take_spare(size).unwrap();
+            let stale = spare.stale_positions(size);
+            for (offset, bytes) in ring_section_left(layout.ring, carried, stale) {
+                write(layout.ring_offset() + offset, bytes, 0);
+            }
+            let mut now = Vec::new();
+            for (at, run) in layout.runs() {
+                now = write(at, run.bytes, request);
+            }
+            let window = RingWindow {
+                seat_bytes: 0,
+                seat: 0,
+                first: 0,
+                carried,
+            };
+            let section = layout.ring_offset() as u64;
+            for (at, _, bytes) in ring_section_copies(&[(0, 0); 5], window, section, true) {
+                now = write(usize::try_from(at).unwrap(), bytes, request);
+            }
+            let own = now.iter().filter(|whose| **whose == request).count();
+            assert_eq!(own, layout.ring_offset() / ROW + 10 * carried);
+            assert!(
+                now.iter().all(|whose| [0, request].contains(whose)),
+                "request {request} was handed a page with rows of an earlier one"
+            );
+            if lands {
+                store.hold(u64::from(request), spare.buffer, 4_096, carried, size);
+                assert!(store.release(u64::from(request)));
+            } else {
+                store.give_back(spare.buffer, size, whole);
+            }
+        }
     }
 
     /// **A failed allocation stages nothing and holds nothing** (critic M1).

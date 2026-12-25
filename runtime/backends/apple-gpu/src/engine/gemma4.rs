@@ -35,6 +35,7 @@
 //! `logit_scale` (the soft cap still the pick definition's).
 
 use super::chained::PassOutcome;
+use super::cut::HeldCut;
 use super::{
     ATTENTION_PROMPT_MIN_ROWS, ArenaView, DenseEngine, EngineProgram, LayerSource, PassAnswers,
     Pick, PickBuffers, encode_picks, floats, kernel_block_bytes, narrow, read_answers, stage_picks,
@@ -140,7 +141,7 @@ pub(crate) struct Gemma4Program {
     figures: Figures,
     layers: Vec<Layer>,
     /// **The lanes the pool is laid out by** (`KvRows::lanes`, ADR-0069 amendment of 2026-12-05).
-    lanes: tenta_pool_runtime::KvLanes,
+    pub(super) lanes: tenta_pool_runtime::KvLanes,
     /// The word table: Gemma 4's `Q6_K` (its tied head too), Muse Glimmer's `Q4_K`.
     embedding: Plane,
     /// The head: Gemma 4's tied word table, Muse Glimmer's untied `output`.
@@ -167,7 +168,7 @@ pub(crate) struct Gemma4Program {
     full_frequencies: Vec<f64>,
     scales: PerLayerScales,
     /// The first layer past the last owning one (`tenta_schedule::shared_kv::skip_from`).
-    skip_from: Option<usize>,
+    pub(super) skip_from: Option<usize>,
     /// **Whether a pass carries only the last rows through the shared layers** (decision 7). Always on; a test turns it
     /// off to hold the rows read to the bits of a pass that carries every row.
     skip: bool,
@@ -734,126 +735,6 @@ pub(crate) const PARTIALS_ROLE: usize = 13;
 /// figures: about 11 MB at a 512-row pass of the 31B).
 pub(crate) const I8_ROLES: [usize; 3] = [19, 20, 21];
 
-/// **A Gemma 4 prompt pass a cut left at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
-/// by its layers): the call it goes on with (its seat, first position, tokens and pick), the seat's table row of every
-/// lane when it stopped (a word that moved a block gives the cut up), the layer it goes on from, and the rows the layers
-/// before it left, each with the role it goes back into: the residual rows (role `0`), their next layer's attention norm
-/// (role `2`) and the per-layer inputs (role `16`, where the model has them). The passes between its segments write over
-/// the scratch's own roles, so these live in buffers of their own ([`PromptCuts::spares`] took their places).
-pub(crate) struct Gemma4Cut {
-    seat: usize,
-    first: usize,
-    tokens: Vec<u32>,
-    pick: Pick,
-    rows: Vec<Vec<u8>>,
-    next: usize,
-    kept: Vec<(usize, MetalBuffer)>,
-    /// The drafter's taps its segments captured ([`PromptCuts::capture`]), where a drafter follows the pass.
-    capture: Option<MetalBuffer>,
-}
-
-/// **Gemma 4's prompt pass cut by its layers** (ABI 80): the word's budget, the segment the next pass runs, the cut held,
-/// the spares its kept rows trade places with, the drafter's second capture and the last segment's time a layer.
-#[derive(Default)]
-pub(crate) struct PromptCuts {
-    /// **The cut budget of the prompt word being run**: set by the plugin around a lone prompt chunk's `prefill_rows`,
-    /// `None` otherwise.
-    budget: Option<std::time::Duration>,
-    /// **The layers the next pass runs** (set by `step_from` for the one pass of a chunk it cuts, taken by that pass
-    /// whatever it answers), `None` every layer.
-    segment_next: Option<crate::hybrid::stream::CutSegment>,
-    /// **The prompt pass a cut left**, given up by any other pass naming its seat, by another cut's first segment and by
-    /// every word that moves the seat ([`DenseEngine::drop_cut_of`]).
-    held: Option<Gemma4Cut>,
-    /// **The buffers a cut's kept rows trade places with** ([`crate::placement::gemma4_cut_spare_buffers`]): held here
-    /// while no cut is held (a held cut keeps the scratch's own and the scratch these), so no pass between two segments
-    /// writes over the kept rows and none allocates.
-    spares: Vec<MetalBuffer>,
-    /// **The drafter's capture a cut pass writes its taps into** (a DFlash drafter attached, made at its attach and priced
-    /// with it): the passes between its segments capture into the scratch's own capture or the drafter's stash, and the
-    /// pass's last segment hands this one to the drafter's follow, the scratch's own becoming the next cut's.
-    capture: Option<MetalBuffer>,
-    /// **One layer's time on the last cut segment, and the rows of its pass**: how many layers the next segment runs.
-    layer_time: Option<(std::time::Duration, usize)>,
-    /// **The calls whose cuts were given up, and how often** (seat, first position, give-ups; one entry a seat): after
-    /// two the pass runs whole, so two calls that give each other's cuts up cannot do so for ever, and neither resets the
-    /// other's count.
-    given_up: Vec<(usize, usize, usize)>,
-    /// Tests: the layers every cut segment runs, in place of what its budget fits.
-    #[cfg(test)]
-    pub(crate) segment_layers: Option<usize>,
-    /// Tests: the segments the cut passes ran.
-    #[cfg(test)]
-    pub(crate) segments_run: usize,
-}
-
-impl PromptCuts {
-    /// **Gives up the cut held**: its kept rows go back among the spares, its drafter's taps to their buffer, and its call
-    /// counts one give-up more.
-    fn drop_held(&mut self) {
-        if let Some((seat, first)) = self.release_held() {
-            match self.given_up.iter_mut().find(|(held, ..)| *held == seat) {
-                Some(entry) if entry.1 == first => entry.2 += 1,
-                Some(entry) => *entry = (seat, first, 1),
-                None => self.given_up.push((seat, first, 1)),
-            }
-        }
-    }
-
-    /// **Lets the cut held go without counting it against its call**: its kept rows go back among the spares and its
-    /// drafter's taps to their buffer, as [`Self::drop_held`] gives them, for a word that moves no seat (a drafter's
-    /// attach or detach), so the call's next pass may cut again. Answers the call's `(seat, first position)`.
-    fn release_held(&mut self) -> Option<(usize, usize)> {
-        let cut = self.held.take()?;
-        self.spares
-            .extend(cut.kept.into_iter().map(|(_, buffer)| buffer));
-        if cut.capture.is_some() {
-            self.capture = cut.capture;
-        }
-        Some((cut.seat, cut.first))
-    }
-
-    /// Whether the cut held keeps the rows of `role`.
-    fn holds_kept(&self, role: usize) -> bool {
-        self.held
-            .as_ref()
-            .is_some_and(|cut| cut.kept.iter().any(|(at, _)| *at == role))
-    }
-
-    /// The rows of `role` the cut held keeps, taken out of it.
-    fn take_kept(&mut self, role: usize) -> Option<MetalBuffer> {
-        let cut = self.held.as_mut()?;
-        let at = cut.kept.iter().position(|(kept, _)| *kept == role)?;
-        Some(cut.kept.swap_remove(at).1)
-    }
-
-    /// **The spare that takes a kept role's place**: the smallest at least `bytes` wide (else the widest), so the spares
-    /// of unequal widths (the residual rows', the per-layer inputs') each go back into a role of their own width and no
-    /// later pass re-cuts a role short of its rows.
-    fn take_spare(&mut self, bytes: usize) -> Option<MetalBuffer> {
-        let fits = self
-            .spares
-            .iter()
-            .enumerate()
-            .filter(|(_, spare)| spare.byte_len() >= bytes)
-            .min_by_key(|(_, spare)| spare.byte_len())
-            .map(|(at, _)| at);
-        let at = fits.or_else(|| {
-            self.spares
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, spare)| spare.byte_len())
-                .map(|(at, _)| at)
-        })?;
-        Some(self.spares.swap_remove(at))
-    }
-
-    /// The spares and the kept rows together: what the scratch was cut with.
-    fn rows_held(&self) -> usize {
-        self.spares.len() + self.held.as_ref().map_or(0, |cut| cut.kept.len())
-    }
-}
-
 /// The kept bound of a Gemma 4 pass role: the decode attention's partials up to `partials`, their priced figure
 /// (`DenseEngine::partials_kept`); the W8A8 product's roles at their placeholder, so a pass under the plan cuts them
 /// for itself alone as the Llama-family program's does, except under Muse Glimmer's per-token INT8 road (`token_int8`),
@@ -1026,184 +907,6 @@ impl DenseEngine {
         }
     }
 
-    /// **Sets the cut budget of the prompt word about to run** (ABI 80), `None` after it.
-    pub(crate) fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
-        self.cuts.budget = budget;
-    }
-
-    /// **Gives up the prompt pass a cut left on `seat`** (ABI 80): a word moved the seat, so the call's next prompt pass
-    /// runs from the first layer. Nothing is given back: the cut wrote only positions past what the seat holds.
-    pub(crate) fn drop_cut_of(&mut self, seat: usize) {
-        if self.cuts.held.as_ref().is_some_and(|cut| cut.seat == seat) {
-            self.cuts.drop_held();
-        }
-    }
-
-    /// **Cuts the spares a cut pass's kept rows trade places with** ([`crate::placement::gemma4_cut_spare_buffers`], part
-    /// of the pass's kept scratch), giving up any cut held; nothing for the Llama-family program.
-    pub(super) fn cut_prompt_cut_spares(
-        &mut self,
-        device: &MetalDevice,
-        chunk: u64,
-    ) -> AppleResult<()> {
-        let EngineProgram::Gemma4(program) = &self.program else {
-            return Ok(());
-        };
-        let sizes = crate::placement::gemma4_cut_spare_buffers(program.block(), chunk)
-            .ok_or(AppleRefusal::OutOfRange)?;
-        self.cuts.drop_held();
-        self.cuts.given_up.clear();
-        self.cuts.spares.clear();
-        for bytes in sizes {
-            let bytes = usize::try_from(bytes).map_err(|_| AppleRefusal::OutOfRange)?;
-            self.cuts.spares.push(device.allocate(bytes.max(4))?);
-        }
-        Ok(())
-    }
-
-    /// **The bytes a cut pass keeps beside the scratch**: the spares and the rows a held cut keeps.
-    #[cfg(test)]
-    pub(super) fn prompt_cut_bytes(&self) -> usize {
-        self.cuts
-            .spares
-            .iter()
-            .chain(
-                self.cuts
-                    .held
-                    .iter()
-                    .flat_map(|cut| cut.kept.iter().map(|(_, buffer)| buffer)),
-            )
-            .map(MetalBuffer::allocated_bytes)
-            .sum()
-    }
-
-    /// **Keeps the drafter's second capture** a cut pass's segments write (made at the attach, priced with it), or lets
-    /// it go (`None`, the drafter detached). Either way a cut held is let go (its taps were the drafter's before),
-    /// counting no give-up against its call: the attach moved no seat.
-    pub(super) fn keep_cut_capture(&mut self, buffer: Option<MetalBuffer>) {
-        self.cuts.release_held();
-        self.cuts.capture = buffer;
-    }
-
-    /// The seat's table row of every lane, as a cut compares them.
-    fn seat_rows(&self, seat: usize) -> Option<Vec<Vec<u8>>> {
-        let lanes = self.gemma4().ok()?.lanes.lanes().len().max(1);
-        (0..lanes)
-            .map(|lane| {
-                self.pool
-                    .lane_row(seat, lane)
-                    .ok()
-                    .map(|row| row.as_bytes().to_vec())
-            })
-            .collect()
-    }
-
-    /// **The layers a lone prompt chunk of `tokens` from `first` (answering `pick`) runs before its cut** (ABI 80): where
-    /// the word carries a budget, the chunk is one pass of Gemma 4's program on a pool whole on the device (no streamed
-    /// weights, no stream window, no store below), no layer instrument is on, the spares are cut, a drafter that follows
-    /// has its second capture and the pass is too wide for its stash, and the call was not given up twice: the layers
-    /// from where a cut of the same call (the same seat, position, tokens and pick, over the same blocks) left it (else
-    /// the first) that fit the budget by the last cut's layer time, priced at this pass's rows (an eighth of the layers
-    /// before one was seen), at least one; a segment that would reach the prefill skip's layer runs to the end. `None`
-    /// runs every layer, as before. Read before the seat moves.
-    pub(super) fn gemma4_cut_segment(
-        &self,
-        seat: usize,
-        first: usize,
-        tokens: &[u32],
-        chunk: usize,
-        pick: Pick,
-    ) -> Option<crate::hybrid::stream::CutSegment> {
-        let budget = self.cuts.budget?;
-        let EngineProgram::Gemma4(program) = &self.program else {
-            return None;
-        };
-        let chunk = if self.pool.laned() {
-            chunk.min(self.pool.ring_word())
-        } else {
-            chunk
-        };
-        let figures = program.figures();
-        let spares = 2 + usize::from(figures.per_layer > 0);
-        let captured = self.dflash.is_none()
-            || (tokens.len() > crate::hybrid::DRAFTER_STASH_PASS_ROWS
-                && self
-                    .cuts
-                    .capture
-                    .as_ref()
-                    .or_else(|| self.cuts.held.as_ref().and_then(|cut| cut.capture.as_ref()))
-                    .is_some_and(|own| own.byte_len() as u64 >= self.capture_kept));
-        if tokens.is_empty()
-            || tokens.len() > chunk
-            || self.stream.is_some()
-            || self.stream_window.is_some()
-            || self.pool.jobs().has_store()
-            || tenta_execution_artifact::gemma4_layers::on()
-            || self.cuts.rows_held() != spares
-            || !captured
-            || self
-                .cuts
-                .given_up
-                .iter()
-                .any(|&(at, from, given)| at == seat && from == first && given >= 2)
-        {
-            return None;
-        }
-        let layers = figures.layers;
-        let from = match &self.cuts.held {
-            Some(cut)
-                if cut.seat == seat
-                    && cut.first == first
-                    && self.pool.held(seat) == first
-                    && cut.tokens == tokens
-                    && cut.pick == pick
-                    && self.seat_rows(seat).is_some_and(|rows| rows == cut.rows) =>
-            {
-                cut.next
-            }
-            _ => 0,
-        };
-        let fit = self.cuts.layer_time.map_or(layers / 8, |(layer, at_rows)| {
-            // a layer of this pass, priced from the last cut's layer at its rows
-            let layer = layer.as_nanos() * tokens.len() as u128 / at_rows.max(1) as u128;
-            usize::try_from(budget.as_nanos() / layer.max(1)).unwrap_or(layers)
-        });
-        #[cfg(test)]
-        let fit = self.cuts.segment_layers.unwrap_or(fit);
-        let mut to = from.saturating_add(fit.max(1)).min(layers);
-        // the layers from the skip's on run with the last segment (their rows compacted to each run's last)
-        if program.skip_from.is_some_and(|skip| to >= skip) {
-            to = layers;
-        }
-        (from > 0 || to < layers).then_some(crate::hybrid::stream::CutSegment { from, to })
-    }
-
-    /// **Sets the layers the next pass runs** (ABI 80), taken by that pass.
-    pub(super) fn set_cut_segment_next(
-        &mut self,
-        segment: Option<crate::hybrid::stream::CutSegment>,
-    ) {
-        self.cuts.segment_next = segment;
-    }
-
-    /// Tests: the layers every cut segment runs from now on (`None`: what its budget fits).
-    #[cfg(test)]
-    pub(crate) fn set_cut_segment_layers(&mut self, layers: Option<usize>) {
-        self.cuts.segment_layers = layers;
-    }
-
-    /// Tests: the segments the cut passes ran so far.
-    #[cfg(test)]
-    pub(crate) fn cut_segments_run(&self) -> usize {
-        self.cuts.segments_run
-    }
-
-    /// Tests: whether a cut is held.
-    #[cfg(test)]
-    pub(crate) fn holds_a_cut(&self) -> bool {
-        self.cuts.held.is_some()
-    }
-
     /// **Gemma 4's program**, or the refusal of an operation that program alone runs.
     pub(crate) fn gemma4(&self) -> AppleResult<&Gemma4Program> {
         match &self.program {
@@ -1253,9 +956,7 @@ impl DenseEngine {
         // pass answers
         let segment = self
             .cuts
-            .segment_next
-            .take()
-            .filter(|_| runs.len() == 1 && !verify && chain.is_none());
+            .take_segment(runs.len() == 1 && !verify && chain.is_none());
         let (infos, tokens) = self.admit_pass(device, runs)?;
         let count = tokens.len();
         let segment_began = std::time::Instant::now();
@@ -1263,13 +964,7 @@ impl DenseEngine {
         // layer: a short pass's into the drafter's stash at its row (its follow planned, run with the others before a
         // draft), a wider pass's into the capture role (followed at once); a chained round's into the stash alone
         // (a pass none of whose seats feeds the drafter, every one let go by the idle rule, captures nothing)
-        let mut capture_layers = if self.dflash_follows()
-            && self.dflash_pass_feeds(infos.iter().map(|info| (info.seat, info.first)))
-        {
-            self.dflash_capture_layers()
-        } else {
-            Vec::new()
-        };
+        let mut capture_layers = self.segment_captures(segment, &infos);
         self.capture_stash = None;
         let stash_at = if capture_layers.is_empty() {
             None
@@ -1312,31 +1007,16 @@ impl DenseEngine {
             ..
         } = figures;
         let wide = layer_count * per_layer;
-        // **A cut pass goes on, or is given up** (ABI 80): any other pass naming its seat gives it up, and so does another
-        // cut pass's first segment (one set of kept rows); a pass between its segments that names another seat keeps it
+        // **A cut pass goes on, or is given up** (ABI 80)
         let (from, to) = segment.map_or((0, layer_count), |segment| (segment.from, segment.to));
         let cutting = to < layer_count;
         let goes_on = from > 0;
-        if self.cuts.held.as_ref().is_some_and(|cut| {
-            (!goes_on && infos.iter().any(|info| info.seat == cut.seat))
-                || (segment.is_some() && !goes_on)
-        }) {
-            self.cuts.drop_held();
-        }
-        if goes_on && self.cuts.held.is_none() {
-            return Err(AppleRefusal::NotComputed(
-                "a prompt pass that goes on from a layer no cut left".to_owned(),
-            ));
-        }
+        self.cuts
+            .begin(infos.iter().map(|info| info.seat), segment)?;
         // the rows the cut kept stay held until each goes into its role's slot of the pass's set (the scratch's own
         // waiting among the spares), so a refusal before the set is built keeps the cut whole; and whether they hold the
         // next layer's attention norm
-        let resumed_normed = goes_on
-            && self
-                .cuts
-                .held
-                .as_ref()
-                .is_some_and(|cut| cut.kept.iter().any(|(role, _)| *role == 2));
+        let resumed_normed = goes_on && self.cuts.keeps(2);
         // a cut pass's taps go to its own capture, carried from segment to segment and handed to the drafter at the last
         let cuts_capture = segment.is_some() && !capture_layers.is_empty();
         let answered = if verify { count } else { runs.len() };
@@ -1585,14 +1265,8 @@ impl DenseEngine {
                 (10, (vocabulary * answered * 4).max(4)),
             ] {
                 // (ABI 80) a cut pass that goes on reads the rows its segment before kept
-                let buffer = if goes_on && self.cuts.holds_kept(role) {
-                    let own = self.scratch.take(device, role, bytes)?;
-                    self.cuts.spares.push(own);
-                    self.cuts.take_kept(role).ok_or(AppleRefusal::OutOfRange)?
-                } else {
-                    self.scratch.take(device, role, bytes)?
-                };
-                set.push(buffer);
+                let own = self.scratch.take(device, role, bytes)?;
+                set.push(self.cuts.resume(goes_on, role, own));
             }
             // the host's own words of the pass: the scratch's, or a chained round's lane (the round before it may still
             // read the other lane on the device)
@@ -1621,14 +1295,8 @@ impl DenseEngine {
             )?);
             set.push(upload!(15, &full_table)?);
             for role in 16..19 {
-                let buffer = if goes_on && self.cuts.holds_kept(role) {
-                    let own = self.scratch.take(device, role, rows_of(wide))?;
-                    self.cuts.spares.push(own);
-                    self.cuts.take_kept(role).ok_or(AppleRefusal::OutOfRange)?
-                } else {
-                    self.scratch.take(device, role, rows_of(wide))?
-                };
-                set.push(buffer);
+                let own = self.scratch.take(device, role, rows_of(wide))?;
+                set.push(self.cuts.resume(goes_on, role, own));
             }
             // the W8A8 product's codes, their blocks' scales and their blocks' sums
             for (role, bytes) in [
@@ -1652,23 +1320,8 @@ impl DenseEngine {
                 Some(stash) => stash,
                 None if stash_rows.is_some() => return Err(AppleRefusal::OutOfRange),
                 // (ABI 80) **the cut capture is the attach's, never one allocated while serving**: a cut pass that finds
-                // none as wide is refused by name (`gemma4_cut_segment` cuts only where one is held)
-                None if cuts_capture => match goes_on
-                    .then(|| self.cuts.held.as_mut().and_then(|cut| cut.capture.take()))
-                    .flatten()
-                    .or_else(|| self.cuts.capture.take())
-                {
-                    Some(own) if own.byte_len() >= capture_bytes => own,
-                    own => {
-                        if own.is_some() {
-                            self.cuts.capture = own;
-                        }
-                        return Err(AppleRefusal::NotComputed(
-                            "a cut prompt pass with no drafter's capture as wide as its taps"
-                                .to_owned(),
-                        ));
-                    }
-                },
+                // none as wide is refused by name (`cut_segment_of` cuts only where one is held)
+                None if cuts_capture => self.cuts.take_capture(goes_on, capture_bytes)?,
                 None => self.scratch.take_within(
                     device,
                     super::dflash::GEMMA4_CAPTURE_ROLE,
@@ -1681,15 +1334,8 @@ impl DenseEngine {
                     ),
                 )?,
             });
-            // (ABI 80) the cut this pass goes on with has put its rows and taps in the set: what it still holds (a row
-            // no role read) goes back among the spares, its taps to their buffer
-            if goes_on && let Some(cut) = self.cuts.held.take() {
-                self.cuts
-                    .spares
-                    .extend(cut.kept.into_iter().map(|(_, buffer)| buffer));
-                if cut.capture.is_some() {
-                    self.cuts.capture = cut.capture;
-                }
+            if goes_on {
+                self.cuts.resumed();
             }
             if let Some(buffer) = carry.take() {
                 set.push(buffer);
@@ -2620,24 +2266,12 @@ impl DenseEngine {
                 }
             } else if cuts_capture {
                 let buffer = set.remove(capture_slot);
-                if cutting && outcome.is_ok() {
-                    cut_taps = Some(buffer);
-                } else if outcome.is_ok() {
-                    // **the two captures swap**: the cut one, holding every segment's taps, is the one the drafter's
-                    // follow reads and gives back to the scratch; the scratch's own, untouched by the cut pass, is the
-                    // next cut pass's. Nothing is allocated or dropped: the attach's two buffers stay the only two (a
-                    // scratch's own not as wide is not taken, and the next cut pass then runs whole)
-                    let role = super::dflash::GEMMA4_CAPTURE_ROLE;
-                    self.cuts.capture = self
-                        .scratch
-                        .role_bytes(role)
-                        .is_some_and(|bytes| bytes >= buffer.byte_len())
-                        .then(|| self.scratch.take_kept(role))
-                        .flatten();
-                    self.capture = Some(buffer);
-                } else {
-                    self.cuts.capture = Some(buffer);
-                }
+                (cut_taps, self.capture) = self.cuts.land_capture(
+                    buffer,
+                    (cutting, outcome.is_ok()),
+                    &mut self.scratch,
+                    super::dflash::GEMMA4_CAPTURE_ROLE,
+                );
             } else if !capture_layers.is_empty() && outcome.is_ok() {
                 self.capture = Some(set.remove(capture_slot));
             }
@@ -2722,18 +2356,8 @@ impl DenseEngine {
                 self.cuts.segments_run += 1;
             }
             if cutting {
-                if cut_kept.len() != kept_roles.len() {
-                    self.cuts
-                        .spares
-                        .extend(cut_kept.into_iter().map(|(_, buffer)| buffer));
-                    return Err(AppleRefusal::NotComputed(
-                        "a cut prompt pass with fewer spares than the rows it keeps".to_owned(),
-                    ));
-                }
-                let ran = u32::try_from(segment.to - segment.from).unwrap_or(1).max(1);
-                self.cuts.layer_time = Some((segment_began.elapsed() / ran, count));
                 let info = infos[0];
-                self.cuts.held = Some(Gemma4Cut {
+                let cut = HeldCut {
                     seat: info.seat,
                     first: info.first,
                     tokens,
@@ -2742,14 +2366,16 @@ impl DenseEngine {
                     next: segment.to,
                     kept: cut_kept,
                     capture: cut_taps,
-                });
-                return Err(AppleRefusal::PromptPassCut);
+                };
+                return Err(self
+                    .cuts
+                    .stop(segment, (segment_began, count), cut, kept_roles.len()));
             }
+        } else {
+            // (from the skip's layer on a pass runs only the last row of each run)
+            let whole = self.gemma4()?.skip_from.unwrap_or(layer_count);
+            self.cuts.ran_whole(&infos, whole, segment_began);
         }
-        // a call that committed starts its give-ups again
-        self.cuts
-            .given_up
-            .retain(|(seat, ..)| infos.iter().all(|info| info.seat != *seat));
         self.commit_pass(&infos, gpu_seconds);
         // **the rings' marks** (ADR-0069 amendment of 2026-12-05, decision 3): a pass that ran drops each ring's head to
         // where the pass after it reads; a chained round's wait on the device until its chain drains
@@ -2789,45 +2415,5 @@ impl DenseEngine {
             self.follow_drafter(device, &counted, chain.is_some_and(|round| !round.prompt));
         }
         Ok(answer)
-    }
-}
-
-#[cfg(test)]
-mod cut_tests {
-    use super::{Gemma4Cut, Pick, PromptCuts};
-
-    fn held(seat: usize, first: usize) -> Gemma4Cut {
-        Gemma4Cut {
-            seat,
-            first,
-            tokens: Vec::new(),
-            pick: Pick::Nothing,
-            rows: Vec::new(),
-            next: 0,
-            kept: Vec::new(),
-            capture: None,
-        }
-    }
-
-    /// **A give-up counts against its call; a drafter's attach lets the cut go uncounted** (ABI 80): `drop_held` counts
-    /// one give-up of the held call each time, `release_held` (the attach's and the detach's) lets the cut go and counts
-    /// nothing, so an attach between two segments never pushes a call toward its whole pass.
-    #[test]
-    fn a_drafters_attach_lets_a_cut_go_uncounted() {
-        let mut cuts = PromptCuts {
-            held: Some(held(3, 512)),
-            ..PromptCuts::default()
-        };
-        cuts.drop_held();
-        assert!(cuts.held.is_none());
-        assert_eq!(cuts.given_up, [(3, 512, 1)]);
-        cuts.held = Some(held(3, 512));
-        assert_eq!(cuts.release_held(), Some((3, 512)));
-        assert!(cuts.held.is_none());
-        assert_eq!(cuts.given_up, [(3, 512, 1)], "a release counts nothing");
-        assert_eq!(cuts.release_held(), None);
-        cuts.held = Some(held(3, 512));
-        cuts.drop_held();
-        assert_eq!(cuts.given_up, [(3, 512, 2)]);
     }
 }

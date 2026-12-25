@@ -2912,6 +2912,15 @@ pub(crate) fn compose_pass_rules(
         }
         DrafterTable::PassAToken | DrafterTable::None => None,
     };
+    // (a call of several chunks only where calls pack; on AMD a drafter attached is fed too: the shared DFlash 2 drafter
+    // captures a cut pass's taps on its own lane and appends them at the last segment, `schedule::shared_drafter`)
+    let packed_cut = packed_cut(
+        backend,
+        facts.shape,
+        (prefill_chunk_tokens(), facts.plan.offered_word),
+        facts.cards,
+    )
+    .filter(|cut| cut.runs == 1 || prefill_call_rows > 0);
     let rules = tenta_serving::concurrent::BackendRules {
         pass_rows,
         prefill_call_rows,
@@ -2927,18 +2936,11 @@ pub(crate) fn compose_pass_rules(
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
         run_word: run_word(backend, facts.plan.offered_word, facts.shape),
         decode_gap: decode_gap(backend),
+        // (a call is offered the gap only where calls pack)
         prompt_cut: prompt_cut(backend).filter(|_| {
-            !a_long_prompt_takes_the_gap(backend, facts.shape, facts.plan.offered_word)
+            !packed_cut.is_some_and(|cut| a_long_prompt_takes_the_gap(backend, facts.shape, &cut))
         }),
-        // (a packed call only where calls pack; on AMD a drafter attached is fed too: the shared DFlash 2 drafter captures a
-        // cut pass's taps on its own lane and appends them at the last segment, `schedule::shared_drafter`)
-        packed_cut: packed_cut(
-            backend,
-            facts.shape,
-            (prefill_chunk_tokens(), facts.plan.offered_word),
-            facts.cards,
-        )
-        .filter(|_| prefill_call_rows > 0),
+        packed_cut,
         cut_share_percent: cut_share_percent(backend, facts.shape, facts.cards, compute_capability),
         share_outlasts_hold: share_outlasts_hold(backend),
         leaves_room_for_rows: leaves_room_for_rows(
@@ -3367,12 +3369,11 @@ fn verify_run_rows(
 /// **Whether the driver offers `backend`'s prompt calls a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
 /// of 2026-12-10 on a prompt pass cut by its layers; [`tenta_serving::concurrent::BackendRules::prompt_cut`], the line past
 /// which a prompt is cut): AMD, whose
-/// Gemma 4 engine and whose mixed engine's routed stream (Qwen4-35B-A3B) cut a lone seat's pass at a layer's end for a
-/// decode round and run every other pass whole (Gemma 4 31B on one R9700, eight own 64K prompts:
-/// `evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`; Qwen4-35B-A3B:
-/// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`); and the Apple GPU, whose Stream program (Qwen4-35B-A3B)
-/// cuts a lone prompt pass the same way and whose every other engine runs the pass whole
-/// (`evidence/TF-P02-140/apple-prompt-pass-cut-20261210.md`); and NVIDIA, whose `Stream` engine (Qwen4-35B-A3B) cuts a
+/// Gemma 4 engine and whose mixed engine (Qwen4-35B-A3B's routed stream, and Qwen3.8's schedule, drafter or not) cut a
+/// lone seat's pass at a layer's end for a decode round and run every other pass whole (Gemma 4 31B on one R9700, eight
+/// own 64K prompts: `evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`; Qwen4-35B-A3B:
+/// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`); and the Apple GPU, whose every text decoder cuts one
+/// the same way (`evidence/TF-P02-142/apple-waits-20261225.md`); and NVIDIA, whose `Stream` engine (Qwen4-35B-A3B) cuts a
 /// lone prompt pass with no drafter attached (`evidence/TF-P02-140/gb10-qwen4-prompt-pass-cut-20261211.md`) and whose
 /// dense engine's Gemma 4 program cuts one on one card whose pool streams no host store and on a dense tensor group, every
 /// rank at the same layer, its drafter's capture held across the segments (the 3090 pair, eight own 64K prompts:
@@ -3389,27 +3390,24 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
     }
 }
 
-/// **Whether a long prompt's lone chunk beside decoders is offered what the gap leaves, as a packed call is, and not a
-/// share of the last round** ([`prompt_cut`]): NemoChonk Nano on the Apple GPU's matrix units, whose every prompt pass
-/// stops at a block's end (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5), and on NVIDIA, where
-/// [`NVIDIA_NANO_CUT`] stops one at a layer's end (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 3), as
-/// [`AMD_NANO_CUT`] does on AMD's pair.
+/// **Whether a long prompt's lone chunk beside decoders is offered what the gap leaves, as every call of the row `cut` is, and
+/// not a share of the last round** ([`prompt_cut`]): under a row of one chunk a call ([`LONE_CHUNK_CUT`]; a share of 60 % of a
+/// round of eight wrote a prompt of 28.6K tokens on the Apple GPU's Gemma 4 31B in 183 s where the gap left four times as much,
+/// `evidence/TF-P02-142/apple-waits-20261225.md`), under every row of the Apple GPU, and for NemoChonk Nano, whose every
+/// prompt pass stops at a block's end on the Apple GPU (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5) and at
+/// a layer's end on NVIDIA ([`NVIDIA_NANO_CUT`]; `evidence/TF-P02-142/nvidia-seats-20261223.md`, section 3) and AMD's pair
+/// ([`AMD_NANO_CUT`]).
 pub(crate) fn a_long_prompt_takes_the_gap(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
-    offered: usize,
+    cut: &tenta_serving::concurrent::PackedCut,
 ) -> bool {
-    match backend {
-        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => shape.gdp[0] != 0 && offered > 0,
-        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => shape.gdp[0] != 0,
-        Backend::Amd => shape.gdp[0] != 0,
-        _ => {
-            let _ = (shape, offered);
-            false
-        }
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if backend == Backend::AppleGpu {
+        return true;
     }
+    let _ = backend;
+    cut.runs == 1 || shape.gdp[0] != 0
 }
 
 /// **The most seats one packed call beside decoders carries on AMD's mixed engine** (ABI 82,
@@ -3428,12 +3426,6 @@ pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
 /// (`evidence/TF-P02-140/raw/amd-scoreboard-20261215/qwen4-35b-a3b/`).
 pub(crate) const AMD_BURST_LEAD_TOKENS: usize = usize::MAX;
 
-/// **The prompt tokens a led burst's seats may have left for its calls to run whole beside the lead on AMD**
-/// ([`tenta_serving::concurrent::PackedCut::led_whole`]): seven 2K members (14,336 tokens, about 2.7 s of whole calls on one
-/// R9700) ride whole as the burst lead's cell measured them; a burst of longer prompts keeps the decode gap and its calls
-/// are cut beside the lead (`evidence/TF-P02-140/amd-decode-beside-a-led-burst-20261215.md`).
-pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
-
 /// **Whether `backend` cuts a packed prompt call's pass at its layers' ends for this model** (ABI 82, ADR-0013 amendment of
 /// 2026-12-11 on a packed call's cut; [`tenta_serving::concurrent::BackendRules::packed_cut`]): the Apple GPU's Stream
 /// program (a routed-stream model, Qwen4-35B-A3B), which walks a copy of every run's record through the segments of a
@@ -3445,14 +3437,16 @@ pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
 /// over 256 on an R9700), and packs a chunk of two tokens or more
 /// (`ScheduleEngine::prefill_packed_answers`), its drafter attached or not; it cuts a packed call on one whole card only
 /// (`cards`), so a tensor group, whose packed calls run whole, states no cut and its call stays capped at what the
-/// budget writes (the review of the pair's wide passes, its first Medium). NVIDIA cuts a lone chunk's pass only and
-/// runs a packed call whole (its `prefill_rows_cut` cuts a call of one chunk alone), so its call stays capped at what the
+/// budget writes (the review of the pair's wide passes, its first Medium; the row of one chunk a call shortened no wait of
+/// its bursts, whose calls of 256 rows take 47 ms, and took the eight writers beside a prompt of 12.3K tokens from 187 to
+/// 75 tokens a second, `evidence/TF-P02-142/amd-waits-20261225.md`). The dense programs of Gemma 4's sizes and Muse Glimmer
+/// and the mixed engine's schedule of Qwen3.8 have that row ([`LONE_CHUNK_CUT`]) on one AMD card. NVIDIA cuts a lone chunk's pass only and runs a packed call whole (its `prefill_rows_cut` cuts a call of one chunk alone), so its call stays capped at what the
 /// budget writes, **but for NemoChonk Nano** ([`NVIDIA_NANO_CUT`]), whose calls are cut, **and for Muse Glimmer's dense
 /// program on one card** ([`NVIDIA_MUSE_GLIMMER_CUT`]): that row cuts
 /// nothing either, it keeps the burst whole beside decoders, so eight clients seated together answer together and the
-/// eight-client median client is not stretched by prompts written one after another. Every other Apple GPU engine's call
-/// stays capped at what the budget writes. A call carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU). **The Apple
-/// GPU's row leads a burst with its shortest prompt** ([`tenta_serving::concurrent::PackedCut::burst_lead`]): under the
+/// eight-client median client is not stretched by prompts written one after another. Every other decoder of the Apple
+/// GPU but NemoChonk Nano has the row of one chunk a call. A call carries at most the backend's seats
+/// ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU). **The Apple GPU's row for the routed stream leads a burst with its shortest prompt** ([`tenta_serving::concurrent::PackedCut::burst_lead`]): under the
 /// 4,096-row word eight 1K clients seated at once filled both of the first two calls with eight chunks, so the first
 /// answered at 1.29 s against 0.70 s under 2,048 and the median 1.50 s
 /// (`evidence/TF-P02-140/apple-qwen4-omlx-series-20261214.md`); the head's prompt now crosses first, alone, and the seven
@@ -3506,6 +3500,21 @@ pub(crate) const AMD_NANO_CUT: tenta_serving::concurrent::PackedCut =
         led_whole: 0,
     };
 
+/// **The row of an engine that stops a pass of one chunk at a layer's end and no packed pass** ([`packed_cut`]): a call beside
+/// decoders carries one chunk, of a prompt of any length, and is offered what the gap leaves. Every decoder of the Apple GPU
+/// but the routed stream and NemoChonk Nano; and on one AMD card the dense programs of Gemma 4's sizes and Muse Glimmer and
+/// the mixed engine's schedule of Qwen3.8. Without it a prompt under
+/// [`tenta_serving::concurrent::CUT_PROMPT_PAST`] was never cut: eight readers of the 31B waited 780 ms on the Apple GPU in a
+/// burst of 1K prompts (`evidence/TF-P02-142/apple-waits-20261225.md`).
+pub(crate) const LONE_CHUNK_CUT: tenta_serving::concurrent::PackedCut =
+    tenta_serving::concurrent::PackedCut {
+        runs: 1,
+        least: 1,
+        seats: 1,
+        burst_lead: 0,
+        led_whole: 0,
+    };
+
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -3522,10 +3531,13 @@ pub(crate) fn packed_cut(
                     seats: runs,
                     // the head the call's rows hold (the word)
                     burst_lead: offered,
-                    led_whole: usize::MAX,
+                    // the burst's calls stop beside the lead as beside any reader: whole, they kept it waiting 877 ms
+                    led_whole: 0,
                 },
             )
         }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu if shape.gdp[0] == 0 => Some(LONE_CHUNK_CUT),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu if shape.gdp[0] != 0 && offered > 0 => {
             let chunks = tenta_backend_apple_gpu::capability::NANO_CUT_CHUNKS;
@@ -3538,6 +3550,13 @@ pub(crate) fn packed_cut(
             })
         }
         Backend::Amd if shape.gdp[0] != 0 => Some(AMD_NANO_CUT),
+        Backend::Amd
+            if cards <= 1
+                && (shape.kv_layout.layout_present == 1
+                    || (shape.recurrence_present == 1 && shape.stream.stream_present == 0)) =>
+        {
+            Some(LONE_CHUNK_CUT)
+        }
         Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 && cards <= 1 => {
             // (the smallest card present: the engine's pass is halved with its card)
             let card_total = tenta_backend_amd::discovery::Device::present()
@@ -3554,7 +3573,8 @@ pub(crate) fn packed_cut(
                 least: 2,
                 seats: AMD_PACKED_CUT_SEATS.min(runs),
                 burst_lead: AMD_BURST_LEAD_TOKENS,
-                led_whole: AMD_LED_WHOLE_TOKENS,
+                // (whole, a burst's calls kept its lead waiting 792 ms)
+                led_whole: 0,
             })
         }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -4614,22 +4634,20 @@ fn apple_drafter_follows_behind(shape: &tenta_serving::plugin::ModelShapeRepr) -
     shape.recurrence_present == 0
 }
 
-/// **The widest pass a target that cuts its prompt passes by layers captures a DFlash drafter's taps over** (ABI 80; the
-/// drafter's segments capture into a second capture, made at the attach): a Metal Stream program target (TF-P02-140,
-/// a shape that states a stream) at the wide word the start `offered` its seats (`prompt-pass` `parameters[2]`,
-/// [`crate::precision::planned_prompt_word`]; the engine's scratch and its captures are cut at it), else zero, the ordinary
-/// pass rows; Gemma 4's program of the dense engine (a shape of layer kinds and no recurrence) at zero, the ordinary pass
-/// rows ([`apple_dspine::dflash_cut_capture_bytes`] takes the wider of the two). `None` for every other target.
+/// **The widest pass whose DFlash drafter's taps a target captures** (ABI 80: every text decoder of the Apple GPU cuts its
+/// prompt passes by their layers, and the segments capture into a second capture made at the attach): a Metal Stream
+/// program target's (TF-P02-140, a shape that states a stream) the wide word the start `offered` its seats (`prompt-pass`
+/// `parameters[2]`, [`crate::precision::planned_prompt_word`]; the engine's scratch and its captures are cut at it), every
+/// other's zero, the ordinary pass rows ([`apple_dspine::dflash_cut_capture_bytes`] takes the wider of the two).
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 fn apple_cut_capture_rows(
     shape: &tenta_serving::plugin::ModelShapeRepr,
     offered: Option<usize>,
-) -> Option<usize> {
-    if shape.stream.stream_present != 0 {
-        return Some(offered.unwrap_or(0));
+) -> usize {
+    match shape.stream.stream_present {
+        0 => 0,
+        _ => offered.unwrap_or(0),
     }
-    (shape.recurrence_present == 0 && shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE)
-        .then_some(0)
 }
 
 /// **The device bytes a DFlash drafter takes on the Apple GPU beside a target with `seats` seats**,
@@ -4646,7 +4664,7 @@ fn dflash_apple_device_bytes(
     (shape, products): (&tenta_serving::dflash::DFlashShape, DFlashProducts),
     seats: usize,
     rings_charged: bool,
-    (stashes, behind, stream_rows): (bool, bool, Option<usize>),
+    (stashes, behind, cut_rows): (bool, bool, usize),
 ) -> std::io::Result<u64> {
     // the image as it keeps its projections: a GGUF drafter's `Q4_K` blocks (its passes' buffers are a `Q8_0` drafter's:
     // the Apple GPU's products read the activations' half copy either way, and its head the target's on the exact road)
@@ -4677,11 +4695,13 @@ fn dflash_apple_device_bytes(
             // the dense engine's follows go behind its passes, a second capture held for them
             behind,
         ))
-        // a target that cuts its prompt passes by layers: the capture at its wide word (a Stream program's, TF-P02-140)
-        // and the cut pass's own (ABI 80; Gemma 4's program of the dense engine too)
-        .saturating_add(stream_rows.map_or(0, |rows| {
-            apple_dspine::dflash_cut_capture_bytes(shape, prefill_chunk_tokens(), rows)
-        })))
+        // the capture at the widest pass (a Stream program's wide word, TF-P02-140) and the one a pass cut by its layers
+        // writes (ABI 80)
+        .saturating_add(apple_dspine::dflash_cut_capture_bytes(
+            shape,
+            prefill_chunk_tokens(),
+            cut_rows,
+        )))
 }
 
 /// Whether the NVIDIA card the process serves from shares the host's memory (a GB10): keeping the target's embedding in
@@ -8318,7 +8338,7 @@ pub(crate) mod drafter_sizing_tests {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let price = |products| {
-                dflash_apple_device_bytes((&shape, products), 8, true, (false, true, None))
+                dflash_apple_device_bytes((&shape, products), 8, true, (false, true, 0))
                     .expect("a plan")
             };
             assert_eq!(
@@ -8545,13 +8565,13 @@ pub(crate) mod drafter_sizing_tests {
     }
 
     /// **The Apple GPU offers Qwen4 35B-A3B's DFlash 2 drafter beside the Metal Stream program and prices its taps as
-    /// the engine holds them** (TF-P02-140): listed with every other Apple drafter; a stream target's charge is a
-    /// recurrent target's with the capture at the wide word's rows and a second one as wide for a cut pass
+    /// the engine holds them** (TF-P02-140): listed with every other Apple drafter; a recurrent target's charge holds a
+    /// second capture at the pass rows for a cut pass, a stream target's both captures at the wide word's rows
     /// (`apple_dspine::dflash_cut_capture_bytes`); its run feeds the drafter, a hybrid target's does not; and its
     /// verifies grow no partials at the window.
     ///
-    /// **Mutation caught:** the drafter left out of the Apple list; the stream's captures left out of its price, priced
-    /// for a hybrid target, or priced at the 2,048-row word where none is offered; the Apple arm of
+    /// **Mutation caught:** the drafter left out of the Apple list; either target's cut capture left out of its price,
+    /// the wide word's priced for a hybrid target, or priced at the 2,048-row word where none is offered; the Apple arm of
     /// `chunk_run_feeds_drafter` dropped; a stream target's partials priced as a hybrid's at the window.
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -8565,14 +8585,14 @@ pub(crate) mod drafter_sizing_tests {
         let mut stream = hybrid;
         stream.stream.stream_present = 1;
         let word = Some(2_048);
-        assert_eq!(apple_cut_capture_rows(&hybrid, word), None);
-        assert_eq!(apple_cut_capture_rows(&stream, word), Some(2_048));
-        assert_eq!(apple_cut_capture_rows(&stream, None), Some(0));
+        assert_eq!(apple_cut_capture_rows(&hybrid, word), 0);
+        assert_eq!(apple_cut_capture_rows(&stream, word), 2_048);
+        assert_eq!(apple_cut_capture_rows(&stream, None), 0);
         // Gemma 4's dense program cuts its prompt passes too (ABI 80): the cut capture at the pass rows
         let mut gemma4 = hybrid;
         gemma4.recurrence_present = 0;
         gemma4.kv_layout.layout_present = 1;
-        assert_eq!(apple_cut_capture_rows(&gemma4, word), Some(0));
+        assert_eq!(apple_cut_capture_rows(&gemma4, word), 0);
         let price = |target, offered| {
             dflash_apple_device_bytes(
                 (&shape, DFlashProducts::Q8),
@@ -8590,14 +8610,17 @@ pub(crate) mod drafter_sizing_tests {
             captures,
             2 * tap(2_048) - tap(prefill_chunk_tokens().max(128))
         );
-        assert_eq!(price(&stream, word), price(&hybrid, word) + captures);
         // no word offered: the capture at the pass rows the fixed part holds, and the cut capture as wide
         let pass = prefill_chunk_tokens().max(128);
         assert_eq!(
             apple_dspine::dflash_cut_capture_bytes(&shape, prefill_chunk_tokens(), 0),
             tap(pass)
         );
-        assert_eq!(price(&stream, None), price(&hybrid, None) + tap(pass));
+        assert_eq!(price(&stream, None), price(&hybrid, None));
+        assert_eq!(
+            price(&stream, word) + tap(pass),
+            price(&hybrid, word) + captures
+        );
         // Gemma 4's program: the production flags plan its stash, the second capture its follows behind the passes
         // hold (made at the attach at every seat count and under the one byte budget) and its cut capture
         let flags = |target| {
@@ -8607,8 +8630,8 @@ pub(crate) mod drafter_sizing_tests {
                 apple_cut_capture_rows(target, word),
             )
         };
-        assert_eq!(flags(&gemma4), (true, true, Some(0)));
-        assert_eq!(flags(&hybrid), (true, false, None));
+        assert_eq!(flags(&gemma4), (true, true, 0));
+        assert_eq!(flags(&hybrid), (true, false, 0));
         let spare = apple_dspine::dflash_behind_capture_bytes(&shape, prefill_chunk_tokens());
         assert_eq!(spare, tap(pass));
         for (seats, charged) in [(1, false), (8, false), (8, true), (128, false)] {
@@ -8628,7 +8651,7 @@ pub(crate) mod drafter_sizing_tests {
             .expect("a plan");
             assert_eq!(
                 gemma,
-                hybrid_price + spare + tap(pass),
+                hybrid_price + spare,
                 "{seats} seats, rings {charged}"
             );
         }
@@ -9198,6 +9221,8 @@ pub(crate) mod drafter_sizing_tests {
         const CARD_PART: u64 = 1_966_085_120;
         const STAGE: u64 = 2560 * 1024 * 2;
         const STASH: u64 = 5 * 256 * 5120 * 4;
+        // the capture a prompt pass cut by its layers writes: the five taps of the 256-row pass
+        const CAPTURE: u64 = 5 * 256 * 5120 * 4;
         let card = tenta_serving::dflash::device_image_bytes(
             &shape,
             tenta_serving::dflash::DFlashEncoding::Q8_0,
@@ -9213,7 +9238,8 @@ pub(crate) mod drafter_sizing_tests {
                 + (IMAGE - CARD_PART)
                 + ring
                 + STAGE
-                + STASH;
+                + STASH
+                + CAPTURE;
             // the passes' buffers at their widest (the backend's lists, held to the engine by its card tests), both sets
             // kept from pass to pass: the follow of a whole prompt pass with the rows it captured (58,343,424 B at this
             // test's 256-row pass) and the draft pass of the pool's rings (10,518,528 B at one ring, 83,345,408 B at
@@ -9234,7 +9260,7 @@ pub(crate) mod drafter_sizing_tests {
                 (&shape, DFlashProducts::Q8),
                 seats as usize,
                 true,
-                (true, false, None),
+                (true, false, 0),
             )
             .expect("a plan");
             assert_eq!(plan, held + working, "{seats} seats");
@@ -9243,20 +9269,19 @@ pub(crate) mod drafter_sizing_tests {
                 (&shape, DFlashProducts::Q8),
                 seats as usize,
                 false,
-                (true, false, None),
+                (true, false, 0),
             )
             .expect("a plan");
             assert_eq!(fixed, held - ring + working, "{seats} seats");
-            // a dense target plans no stash, and holds a second capture for the follow behind its pass (the five taps of
-            // the 256-row pass, 26,214,400 B)
+            // a dense target plans no stash, and holds one capture more for the follow behind its pass
             let dense = dflash_apple_device_bytes(
                 (&shape, DFlashProducts::Q8),
                 seats as usize,
                 false,
-                (false, true, None),
+                (false, true, 0),
             )
             .expect("a plan");
-            assert_eq!(dense, fixed - STASH + 5 * 256 * 5120 * 4, "{seats} seats");
+            assert_eq!(dense, fixed - STASH + CAPTURE, "{seats} seats");
         }
     }
 
@@ -10290,11 +10315,13 @@ mod pass_rules_tests {
     /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
     /// record walked) none; any other shape there none. On AMD a routed-stream shape states one run a whole 256-row
     /// chunk of its packed pass, of two tokens or more, no more than the pass holds words, and only where calls pack (its
-    /// shared drafter attached or not); a hybrid shape none. Both rows lead a burst with its shortest prompt.
+    /// shared drafter attached or not). Both rows lead a burst with its shortest prompt. An engine that
+    /// stops a pass of one chunk alone states one run, and a long prompt takes the whole gap there.
     ///
-    /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, withheld from AMD
-    /// with a drafter attached, stated on a load whose calls do not pack, stated on AMD's tensor group (whose packed calls
-    /// run whole), past the records the cut walks or the words the pass holds, or AMD's row leading no burst.
+    /// **Mutation caught:** the packed row stated for every Apple GPU shape or for AMD's hybrid shape, withheld from AMD
+    /// with a drafter attached, stated for a load whose calls do not pack or for AMD's tensor group (whose packed calls run
+    /// whole); the row of one chunk dropped where no calls pack or stated for a hybrid shape on a pair; a cut past the
+    /// records it walks or the words the pass holds, or AMD's row leading no burst.
     #[test]
     fn a_packed_call_is_cut_where_the_engine_walks_its_records() {
         let shape = qwen38_27b();
@@ -10304,14 +10331,14 @@ mod pass_rules_tests {
             least: 2,
             seats: AMD_PACKED_CUT_SEATS,
             burst_lead: AMD_BURST_LEAD_TOKENS,
-            led_whole: AMD_LED_WHOLE_TOKENS,
+            led_whole: 0,
         });
         let packing = |call: usize| DeviceFigures {
             prefill_call_rows: call,
             ..fixed()
         };
         for (shape, drafter, call, cut) in [
-            (&shape, DrafterTable::None, 2_048, None),
+            (&shape, DrafterTable::None, 2_048, Some(LONE_CHUNK_CUT)),
             (&stream, DrafterTable::None, 2_048, eight),
             (&stream, DrafterTable::None, 0, None),
             (&stream, DrafterTable::DFlash { devices: 1 }, 2_048, eight),
@@ -10332,7 +10359,6 @@ mod pass_rules_tests {
             .any(|bytes| bytes < 30 << 30);
         if !small_card {
             assert_eq!(packed_cut(Backend::Amd, &stream, (256, 0), 1), eight);
-            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 0), 2), None);
             assert_eq!(packed_cut(Backend::Amd, &stream, (256, 256), 1), eight);
             assert_eq!(
                 packed_cut(Backend::Amd, &stream, (256, 1_024), 1),
@@ -10341,11 +10367,11 @@ mod pass_rules_tests {
                     least: 2,
                     seats: 2,
                     burst_lead: AMD_BURST_LEAD_TOKENS,
-                    led_whole: AMD_LED_WHOLE_TOKENS,
+                    led_whole: 0,
                 })
             );
         }
-        assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0), 1), None);
+        assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0), 2), None);
         // NemoChonk Nano's calls on AMD's pair are cut whatever the start offers, beside a burst's lead too
         let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
         for offered in [0, 1_024] {
@@ -10353,8 +10379,31 @@ mod pass_rules_tests {
             assert_eq!(cut, Some(AMD_NANO_CUT));
         }
         assert_eq!(packed_prefill_rows(Backend::Amd, false, &nano, 2), 2_048);
-        assert!(a_long_prompt_takes_the_gap(Backend::Amd, &nano, 0));
-        assert!(!a_long_prompt_takes_the_gap(Backend::Amd, &stream, 1_024));
+        // an engine that stops a pass of one chunk alone takes one a call and every gap whole, though it packs no calls: the
+        // dense program of a model with layers of two kinds and the hybrid schedule on one card; a tensor group states no cut
+        let layered = tenta_serving::plugin::ModelShapeRepr {
+            kv_layout: tenta_serving::plugin::KvLayoutRepr {
+                layout_present: 1,
+                ..shape.kv_layout
+            },
+            ..shape
+        };
+        assert_eq!(packed_cut(Backend::Amd, &layered, (256, 0), 2), None);
+        let composed = |shape, cards, call| {
+            let facts = PassFacts {
+                cards,
+                ..hybrid(shape, DrafterTable::None)
+            };
+            let (rules, _) = compose_pass_rules(Backend::Amd, facts, packing(call));
+            (rules.packed_cut, rules.prompt_cut)
+        };
+        let past = prompt_cut(Backend::Amd);
+        assert_eq!(composed(&layered, 1, 0), (Some(LONE_CHUNK_CUT), None));
+        assert_eq!(composed(&stream, 2, 2_048), (None, past));
+        assert_eq!(composed(&stream, 1, 2_048), (eight, past));
+        assert_eq!(composed(&shape, 1, 2_048), (Some(LONE_CHUNK_CUT), None));
+        assert_eq!(composed(&shape, 2, 2_048), (None, past));
+        assert_eq!(composed(&nano, 2, 2_048), (Some(AMD_NANO_CUT), None));
         // NemoChonk Nano's calls on NVIDIA are cut on one card and on a span, beside a burst's lead too
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
@@ -10375,10 +10424,28 @@ mod pass_rules_tests {
                 least: 32,
                 seats: 4,
                 burst_lead: 2_048,
-                led_whole: usize::MAX,
+                led_whole: 0,
             });
+            let dense = tenta_serving::plugin::ModelShapeRepr {
+                recurrence_present: 0,
+                ..shape
+            };
+            for (shape, call, cut) in [
+                (&layered, 0, Some(LONE_CHUNK_CUT)),
+                (&shape, 0, Some(LONE_CHUNK_CUT)),
+                (&dense, 0, Some(LONE_CHUNK_CUT)),
+            ] {
+                let (rules, _) = compose_pass_rules(
+                    Backend::AppleGpu,
+                    hybrid(shape, DrafterTable::None),
+                    packing(call),
+                );
+                assert_eq!((rules.packed_cut, rules.prompt_cut), (cut, None));
+            }
             for (shape, words, cut) in [
-                (&shape, (512, 2_048), None),
+                (&shape, (512, 2_048), Some(LONE_CHUNK_CUT)),
+                (&dense, (512, 0), Some(LONE_CHUNK_CUT)),
+                (&layered, (256, 0), Some(LONE_CHUNK_CUT)),
                 (&stream, (512, 2_048), four),
                 (&stream, (512, 0), None),
                 (&stream, (512, 512), None),
@@ -10520,8 +10587,9 @@ mod pass_rules_tests {
         );
     }
 
-    /// **AMD's row is today's** (ADR-0069 step 6 S6-1a, behaviour-neutral) but for its decode gap: a chunk's pass, one
-    /// chunk a call, mixed rounds refused with the start line's words byte for byte, no mixed pass feeding the drafter, and the DSpine and
+    /// **AMD's row is today's** (ADR-0069 step 6 S6-1a, behaviour-neutral) but for its decode gap and its row of one chunk
+    /// a call beside decoders: a chunk's pass, mixed rounds refused with the start line's words byte for byte, no mixed pass
+    /// feeding the drafter, and the DSpine and
     /// DFlash 2 tables and the DSpine round cost the backend's own (the pair's cost row, none on one card).
     ///
     /// **Mutation (run).** Read the DFlash table for a DSpine drafter in `compose_pass_rules`: the DSpine rows differ
@@ -10535,7 +10603,7 @@ mod pass_rules_tests {
             rules,
             BackendRules {
                 decode_gap: decode_gap(Backend::Amd),
-                prompt_cut: Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
+                packed_cut: Some(LONE_CHUNK_CUT),
                 ..BackendRules::UNBATCHED
             }
         );

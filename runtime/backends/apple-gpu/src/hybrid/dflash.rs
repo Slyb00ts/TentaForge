@@ -676,14 +676,9 @@ pub(crate) trait DrafterHost {
     fn drafter_capture_rows(&self) -> usize {
         crate::placement::pass_rows(self.drafter_pass_chunk()) as usize
     }
-    /// Whether the target cuts a prompt pass by layers with the drafter following (ABI 80: the Stream program, and the
-    /// dense engine's Gemma 4 program): its segments capture into a second capture of [`Self::drafter_capture_rows`], kept
-    /// from the attach.
-    fn drafter_cuts_passes(&self) -> bool {
-        false
-    }
-    /// Keeps the second capture a cut pass's segments write ([`Self::drafter_cuts_passes`]).
-    fn drafter_keep_cut_capture(&mut self, _buffer: MetalBuffer) {}
+    /// **Keeps the second capture**, of [`Self::drafter_capture_rows`] and made at the attach: the segments of a prompt
+    /// pass cut by its layers (ABI 80) write their taps into it.
+    fn drafter_keep_cut_capture(&mut self, buffer: MetalBuffer);
     fn drafter_seats(&self) -> usize;
     fn drafter_held(&self, seat: usize) -> usize;
     fn drafter_verify_pending(&self, seat: usize) -> bool;
@@ -1106,11 +1101,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         let capture_bytes =
             crate::dspine::dflash_capture_bytes(declared, self.drafter_capture_rows().max(pass));
         let capture = device.allocate(capture_bytes.max(4))?;
-        let cut_capture = if self.drafter_cuts_passes() {
-            Some(device.allocate(capture_bytes.max(4))?)
-        } else {
-            None
-        };
+        let cut_capture = device.allocate(capture_bytes.max(4))?;
         // the second capture of a target whose follows go behind its passes (priced with the drafter,
         // `crate::dspine::dflash_fixed_past_image_bytes`)
         let capture_spare = if self.drafter_follows_behind() {
@@ -1129,9 +1120,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         // charged once every buffer is made, so a refused one leaves no charge and no kept capture behind
         self.drafter_hold_rings(charge)?;
         self.drafter_capture_at(capture);
-        if let Some(cut_capture) = cut_capture {
-            self.drafter_keep_cut_capture(cut_capture);
-        }
+        self.drafter_keep_cut_capture(cut_capture);
         *self.dflash_slot_mut() = Some(Box::new(DflashState {
             weights,
             keys,
@@ -3017,10 +3006,6 @@ impl DrafterHost for HybridEngine {
         } else {
             pass
         }
-    }
-
-    fn drafter_cuts_passes(&self) -> bool {
-        self.runs_stream_program()
     }
 
     fn drafter_keep_cut_capture(&mut self, buffer: MetalBuffer) {

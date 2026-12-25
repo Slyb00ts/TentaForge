@@ -515,9 +515,14 @@ impl VoxEngine {
         } else {
             crate::device::HeldAs::Fixed
         };
+        let whole = pool.paging_at(pool.pool_blocks())?;
         for _ in 0..cache_buffers / 2 {
-            set.push(device.allocate_as(held, paging.key_cache_bytes())?);
-            set.push(device.allocate_as(held, paging.value_cache_bytes())?);
+            for (bytes, reach) in [
+                (paging.key_cache_bytes(), whole.key_cache_bytes()),
+                (paging.value_cache_bytes(), whole.value_cache_bytes()),
+            ] {
+                set.push(device.allocate_growing(held, bytes, reach)?);
+            }
         }
         if let Some((bytes, page)) = budget {
             pool.hold_under(device.budget_ledger(), bytes, cache_buffers as u64, page)?;
@@ -3203,13 +3208,17 @@ impl VoxEngine {
                 .plan_down(target, || crate::seats::device_can_give(device))?;
             let regrown = self.recut_caches(device, paging, moves)?;
             self.pool.commit(target)?;
-            for (place, buffer) in regrown {
-                self.set[place] = buffer;
-            }
+            device.replace(&mut self.set, regrown);
             return Ok(());
         }
         let free = || crate::seats::device_can_give(device);
-        self.pool.plan_up(target, free)?;
+        let paging = self.pool.paging_at(target)?;
+        let in_place = crate::seats::grow_in_place(
+            self.cache_cuts(paging)
+                .iter()
+                .map(|&(cache, bytes, _)| (cache, bytes)),
+        );
+        self.pool.plan_up(target, in_place, free)?;
         let charged = self.pool.budget_caches();
         self.pool.commit(target)?;
         let grown = self
@@ -3225,9 +3234,7 @@ impl VoxEngine {
                 return self.pool.backed(grown, free, Err(error));
             }
         };
-        for (place, buffer) in regrown {
-            self.set[place] = buffer;
-        }
+        device.replace(&mut self.set, regrown);
         Ok(())
     }
 
@@ -3238,19 +3245,23 @@ impl VoxEngine {
         paging: crate::shape::KvPaging,
         moves: &[(u32, u32)],
     ) -> AppleResult<Vec<(usize, MetalBuffer)>> {
-        let mut regrown = Vec::new();
-        for place in CACHES..self.set.len() {
-            let (bytes, block) = if (place - CACHES).is_multiple_of(2) {
-                (paging.key_cache_bytes(), paging.key_block_bytes())
-            } else {
-                (paging.value_cache_bytes(), paging.value_block_bytes())
-            };
-            let old = self.set.get(place).ok_or(AppleRefusal::OutOfRange)?;
-            let mut new = crate::seats::regrown(device, self.pool.holding(), old, bytes)?;
-            crate::seats::copy_moved_blocks(old, &mut new, moves, block)?;
-            regrown.push((place, new));
-        }
-        Ok(regrown)
+        let cuts = self.cache_cuts(paging);
+        let regrown = crate::seats::recut_set(device, self.pool.holding(), &cuts, moves)?;
+        Ok((CACHES..).zip(regrown).collect())
+    }
+
+    /// Every key and value cache with its bytes under `paging` and those of a block of it.
+    fn cache_cuts(&self, paging: crate::shape::KvPaging) -> Vec<(&MetalBuffer, usize, usize)> {
+        let caches = self.set.iter().skip(CACHES).enumerate();
+        caches
+            .map(|(place, old)| {
+                if place % 2 == 0 {
+                    (old, paging.key_cache_bytes(), paging.key_block_bytes())
+                } else {
+                    (old, paging.value_cache_bytes(), paging.value_block_bytes())
+                }
+            })
+            .collect()
     }
 }
 

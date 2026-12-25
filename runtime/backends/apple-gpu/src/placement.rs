@@ -345,7 +345,7 @@ pub(crate) fn gemma4_pass_scratch_buffers(
 
 /// **The rows a Gemma 4 prompt pass cut at a layer's end keeps until its next segment** (ABI 80, ADR-0013 amendment of
 /// 2026-12-10 on a prompt pass cut by its layers): the spares the kept rows trade places with in the pass scratch, at the
-/// widest pass ([`pass_rows`]), in the order the engine cuts them (`engine::gemma4::PromptCuts`): the residual rows, their
+/// widest pass ([`pass_rows`]), in the order the engine cuts them (`engine::cut::PromptCuts`): the residual rows, their
 /// next layer's attention norm and, where the model has them, the per-layer inputs (E2B at a 512-row pass: 3.1, 3.1 and
 /// 18.4 MB; the 31B: 11.0 and 11.0 MB). Part of the pass's kept scratch. `None` past sixty-four bits.
 pub(crate) fn gemma4_cut_spare_buffers(
@@ -914,7 +914,16 @@ pub(crate) fn engine_buffers(
     buffers.push(block_table_bytes(seats, positions).ok_or_else(unanswered)?);
     buffers.extend(pick_buffers(seats).ok_or_else(unanswered)?);
     buffers.extend(dense_pass_scratch_buffers(shape, chunk).ok_or_else(unanswered)?);
+    buffers.extend(dense_cut_spare_buffers(hidden, chunk).ok_or_else(unanswered)?);
     Ok(buffers)
+}
+
+/// **The rows a prompt pass of the Llama-family program cut at a layer's end keeps until its next segment** (ABI 80): the one
+/// spare its residual rows trade places with in the pass scratch, at the widest pass ([`pass_rows`]). The next layer's
+/// norm is made again from them. `None` past sixty-four bits.
+pub(crate) fn dense_cut_spare_buffers(hidden: u64, chunk: u64) -> Option<Vec<u64>> {
+    let rows = hidden.checked_mul(pass_rows(chunk))?.checked_mul(4)?;
+    Some(vec![rows])
 }
 
 /// **The bytes of the split attention's partials an engine keeps from pass to pass with no drafter** (the memory contract's
@@ -1724,6 +1733,30 @@ pub(crate) fn hybrid_engine_buffers(
     buffers.push(block_table_bytes(seats, positions)?);
     buffers.extend(pick_buffers(seats)?);
     buffers.extend(hybrid_pass_scratch_buffers(widths, chunk)?);
+    buffers.extend(hybrid_cut_buffers(widths, recurrent_layers, chunk)?);
+    Some(buffers)
+}
+
+/// **The bytes of the rows a cut prompt pass keeps between two of its segments** (ABI 80): one row role of the hidden width
+/// at the widest pass an engine of prompt passes of at most `chunk` rows runs.
+pub(crate) fn cut_rows_bytes(widths: &HybridWidths, chunk: u64) -> Option<u64> {
+    u64::try_from(widths.hidden)
+        .ok()?
+        .checked_mul(4)?
+        .checked_mul(pass_rows(chunk))
+}
+
+/// **What a prompt pass cut at a layer's end keeps beside the pass scratch** (ABI 80, `crate::hybrid::cut::PassCuts`), in
+/// bytes before page rounding: the two spares its kept rows trade places with and the one record a lone chunk's pass walks
+/// in place of its seat's own ([`hybrid_seat_state_buffers`]).
+pub(crate) fn hybrid_cut_buffers(
+    widths: &HybridWidths,
+    recurrent_layers: u64,
+    chunk: u64,
+) -> Option<Vec<u64>> {
+    let rows = cut_rows_bytes(widths, chunk)?;
+    let mut buffers = vec![rows, rows];
+    buffers.extend(hybrid_seat_state_buffers(widths, recurrent_layers, false)?);
     Some(buffers)
 }
 
@@ -1986,13 +2019,15 @@ fn working_set_and_parts_of(
     });
     // **a routed-stream image's own vector arena and pass scratch** in place of the hybrid list's (its vector arena right
     // after the resident set, its pass scratch closing the list)
-    let hybrid_scratch_len = |widths: &HybridWidths| {
+    let hybrid_scratch_len = |(widths, attention_layers): &(HybridWidths, u64)| {
+        let recurrent = shape.layers.checked_sub(*attention_layers);
         hybrid_pass_scratch_buffers(widths, chunk)
-            .map(|scratch| scratch.len())
+            .zip(recurrent.and_then(|layers| hybrid_cut_buffers(widths, layers, chunk)))
+            .map(|(scratch, cut)| scratch.len() + cut.len())
             .ok_or_else(past_sixty_four)
     };
     if let Some(held) = stream {
-        let (widths, _) = hybrid_widths
+        let hybrid = hybrid_widths
             .as_ref()
             .ok_or(AppleRefusal::PlacementUnanswered(
                 "a routed-stream image of no recurrence",
@@ -2001,7 +2036,7 @@ fn working_set_and_parts_of(
             usize::try_from(cache_layers * 2 + resident).map_err(|_| past_sixty_four())?;
         let scratch_at = buffers
             .len()
-            .checked_sub(hybrid_scratch_len(widths)?)
+            .checked_sub(hybrid_scratch_len(hybrid)?)
             .filter(|at| *at > vector_at)
             .ok_or_else(past_sixty_four)?;
         buffers.truncate(scratch_at);
@@ -2051,7 +2086,7 @@ fn working_set_and_parts_of(
     // the pass's kept scratch closes every engine's list
     let pass_len = match (&hybrid_widths, encoder) {
         (Some(_), _) if stream.is_some() => stream.map_or(0, |held| held.pass_scratch.len()),
-        (Some((widths, _)), _) => hybrid_scratch_len(widths)?,
+        (Some(hybrid), _) => hybrid_scratch_len(hybrid)?,
         (None, Some(family)) => family
             .pass_bytes(
                 usize::try_from(positions.min(crate::encoder_layout::MAX_ENCODER_POSITIONS as u64))
@@ -2061,7 +2096,11 @@ fn working_set_and_parts_of(
             .len(),
         // (with the spares of a cut pass's kept rows after the roles)
         (None, None) if gemma.is_some() => GEMMA4_PASS_SCRATCH_ROLES.len() + gemma_spares,
-        (None, None) => DENSE_PASS_SCRATCH_ROLES.len(),
+        (None, None) => {
+            let spares =
+                dense_cut_spare_buffers(shape.hidden, chunk).ok_or_else(past_sixty_four)?;
+            DENSE_PASS_SCRATCH_ROLES.len() + spares.len()
+        }
     };
     let tables_from = if mode == PoolMode::Seats && hybrid {
         usize::try_from(resident).map_err(|_| past_sixty_four())?

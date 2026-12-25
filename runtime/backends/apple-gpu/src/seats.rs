@@ -24,7 +24,53 @@ use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::KvPaging;
 use tenta_cache::capacity::{BlockTable, CacheGeometry};
 
-/// **A cache buffer re-cut to `bytes`, holding what the old one held.** Done between command
+/// **A pool's cache buffers `old`, each cut for the `bytes` beside it in blocks of its last figure, with the blocks of
+/// `moves` in their new places.** Done between command buffers, so nothing reads either set; the caller puts the new ones in
+/// the old ones' places ([`MetalDevice::replace`]).
+///
+/// **A growth copies nothing** where the buffers grow in place ([`MetalDevice::lengthened`]): the pages stay, and the
+/// larger pool is resident before the next pass asks. A cut gives memory back, so its buffers are smaller ones of their own
+/// and what lives is copied.
+pub(crate) fn recut_set(
+    device: &MetalDevice,
+    holding: crate::device::HeldAs,
+    old: &[(&MetalBuffer, usize, usize)],
+    moves: &[(u32, u32)],
+) -> AppleResult<Vec<MetalBuffer>> {
+    if moves.is_empty() && grow_in_place(old.iter().map(|&(buffer, bytes, _)| (buffer, bytes))) {
+        let longer = old
+            .iter()
+            .filter_map(|&(buffer, bytes, _)| device.lengthened(buffer, bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        device.resident_at_once(&longer.iter().collect::<Vec<_>>());
+        return Ok(longer);
+    }
+    old.iter()
+        .map(|&(buffer, bytes, block)| {
+            let mut new = regrown(device, holding, buffer, bytes)?;
+            copy_moved_blocks(buffer, &mut new, moves, block)?;
+            Ok(new)
+        })
+        .collect()
+}
+
+/// **The blocks a pool of `asked` is cut over at the most**: those of one cache buffer, a layer's keys or values of
+/// `widest` bytes a block, within the longest buffer the device makes. So a pool reaches its end at the start, where the
+/// host reads its blocks, and no growth asks for a buffer the device refuses.
+fn blocks_of_a_buffer(asked: usize, widest: usize, longest: usize) -> usize {
+    asked.min(longest / widest.max(1))
+}
+
+/// Whether each of `buffers` reaches the bytes beside it over the pages it has.
+pub(crate) fn grow_in_place<'a>(
+    buffers: impl IntoIterator<Item = (&'a MetalBuffer, usize)>,
+) -> bool {
+    buffers.into_iter().all(|(buffer, bytes)| {
+        bytes >= buffer.byte_len() && buffer.reach().is_some_and(|reach| bytes <= reach)
+    })
+}
+
+/// **A buffer re-cut to `bytes`, holding what the old one held**, in pages of its own. Done between command
 /// buffers, so nothing is reading either; the old buffer is released when the caller drops it.
 pub(crate) fn regrown(
     device: &MetalDevice,
@@ -32,7 +78,10 @@ pub(crate) fn regrown(
     old: &MetalBuffer,
     bytes: usize,
 ) -> AppleResult<MetalBuffer> {
-    let mut new = device.allocate_as(holding, bytes)?;
+    let mut new = match old.reach() {
+        Some(reach) => device.allocate_growing(holding, bytes, reach)?,
+        None => device.allocate_as(holding, bytes)?,
+    };
     let kept = old.byte_len().min(bytes);
     new.as_bytes_mut()[..kept].copy_from_slice(&old.as_bytes()[..kept]);
     Ok(new)
@@ -854,16 +903,25 @@ impl SeatPool {
             .map_or(seats, tenta_pool_runtime::SeatLanes::regions);
         let geometry =
             CacheGeometry::new(window, regions, row_elements as usize, block).map_err(refused)?;
+        let cut = |blocks: usize| -> AppleResult<KvPaging> {
+            Ok(KvPaging::with_format(
+                row_elements,
+                CACHE_BLOCK_POSITIONS,
+                narrow(blocks.max(1), "pool blocks")?,
+                cache.format(head_width),
+            )?)
+        };
+        let one = cut(1)?;
+        let pool_blocks = blocks_of_a_buffer(
+            pool_blocks,
+            one.key_block_bytes().max(one.value_block_bytes()),
+            device.identity().max_buffer_bytes,
+        );
         let mut map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
         if let Some(lanes) = &seat_lanes {
             lanes.hold_rings(&mut map).map_err(refused)?;
         }
-        let paging = KvPaging::with_format(
-            row_elements,
-            CACHE_BLOCK_POSITIONS,
-            narrow(pool_blocks.max(1), "pool blocks")?,
-            cache.format(head_width),
-        )?;
+        let paging = cut(pool_blocks)?;
         let mut table = device.allocate(map.to_le_bytes().len().max(4))?;
         table.write(&map.to_le_bytes())?;
         let range = map.pool_blocks();
@@ -1540,6 +1598,13 @@ impl SeatPool {
             .collect()
     }
 
+    /// The paging of the cache buffers cut for `blocks` blocks.
+    pub(crate) fn paging_at(&self, blocks: usize) -> AppleResult<KvPaging> {
+        Ok(self
+            .paging
+            .with_blocks(narrow(blocks.max(1), "committed pool blocks")?)?)
+    }
+
     /// Blocks the cache buffers are cut for now.
     pub(crate) const fn committed_blocks(&self) -> usize {
         self.paging.blocks() as usize
@@ -1548,8 +1613,8 @@ impl SeatPool {
     /// **The blocks a growth asked for `target` blocks cuts the caches for** (ADR-0069 A2-3: the device view's
     /// `mapped_to`, past the range asked): a quarter past what is cut, and at least `target`, a whole number of 256
     /// blocks, never past what the budget's bytes back beside the records and the `records` bytes the promised seats
-    /// still want (A2-5: the margin goes ahead of the ask, never of a record), nor past the pool. A growth copies
-    /// every byte that lives, so it goes ahead of the ask.
+    /// still want (A2-5: the margin goes ahead of the ask, never of a record), nor past the pool. A growth makes
+    /// the whole of every buffer resident anew (4 ms a GB on an M5 Max), so it goes ahead of the ask.
     pub(crate) fn growth_margin(&self, target: usize, records: u64) -> usize {
         let committed = self.committed_blocks();
         let margin = target.max(committed + committed / 4).next_multiple_of(256);
@@ -1771,8 +1836,8 @@ impl SeatPool {
     }
 
     /// **A growth to `blocks` held to the device's room before anything is charged** (the engines' upward re-cut, plan
-    /// 3.5): the new buffers are cut while the old ones live, so their whole bytes are the peak, asked of the room as the
-    /// device stands, the old buffers backed and the growth not yet. Refused [`AppleRefusal::PoolShrunk`] with the budget
+    /// 3.5): what it adds where the buffers grow `in_place`, and else their whole new bytes, which then live beside the old
+    /// ones; asked of the room as the device stands, the old buffers backed and the growth not yet. Refused [`AppleRefusal::PoolShrunk`] with the budget
     /// told the growth was refused ([`Self::refuse_map`]). Nothing is charged here: the caller then commits
     /// ([`Self::commit`], which asks the budget).
     ///
@@ -1784,6 +1849,7 @@ impl SeatPool {
     pub(crate) fn plan_up(
         &mut self,
         blocks: usize,
+        in_place: bool,
         device_free: impl Fn() -> u64,
     ) -> AppleResult<()> {
         let Some((buffers, page, caches)) = self
@@ -1793,9 +1859,11 @@ impl SeatPool {
         else {
             return Ok(());
         };
-        let peak = self.cache_bytes_at(blocks, buffers, page)?;
+        let bytes = self.cache_bytes_at(blocks, buffers, page)?;
+        let grown = bytes.saturating_sub(caches);
+        let peak = if in_place { grown } else { bytes };
         if let Some(can_give) = self.past_device(peak, &device_free) {
-            return Err(self.refuse_map(peak.saturating_sub(caches), can_give));
+            return Err(self.refuse_map(grown, can_give));
         }
         Ok(())
     }
@@ -4269,7 +4337,7 @@ mod tests {
             .expect("16 MiB of caches under 64");
         let figures = |pool: &SeatPool| pool.budget_figures().expect("a budget");
         assert_eq!(figures(&pool).mapped, 16 * MIB);
-        pool.plan_up(512, || 0)
+        pool.plan_up(512, false, || 0)
             .expect("32 MiB of caches fit 40 MiB of room");
         pool.commit(512).expect("the growth charged");
         assert_eq!(
@@ -4277,7 +4345,7 @@ mod tests {
             (32 * MIB, 0)
         );
         assert!(matches!(
-            pool.plan_up(1024, || 0),
+            pool.plan_up(1024, false, || 0),
             Err(AppleRefusal::PoolShrunk { .. })
         ));
         let refused = figures(&pool);
@@ -4953,6 +5021,186 @@ mod tests {
         assert_eq!(grown.as_bytes().len(), 16384);
         assert_eq!(&grown.as_bytes()[..4096], old.as_bytes());
         assert!(grown.as_bytes()[4096..].iter().all(|byte| *byte == 0));
+    }
+
+    /// **A pool ends at the device's longest buffer**: 32 KiB a block within 4 GiB are 131,072 blocks, a block that does not
+    /// divide it is left out, and a pool that asked for less keeps what it asked.
+    ///
+    /// **Mutation.** The cap left out, or rounded up, asks for a buffer past the longest.
+    #[test]
+    fn a_pool_ends_at_the_devices_longest_buffer() {
+        let blocks = |asked| super::blocks_of_a_buffer(asked, 32 << 10, (4 << 30) + 1);
+        assert_eq!((blocks(200_000), blocks(2_048)), (131_072, 2_048));
+        assert_eq!(super::blocks_of_a_buffer(9, 3 << 10, 10 << 10), 3);
+    }
+
+    /// **A pool grown in place keeps its pages, its bytes and one charge**: the longer buffers begin at the old ones'
+    /// addresses, hold what those held and zero past it, and the ledger counts each page once, before and after the old
+    /// ones go. A cut takes pages of its own and gives the rest back.
+    ///
+    /// **Mutation.** Copying the caches on a growth moves them, charging the longer buffer whole counts the kept part twice,
+    /// dropping the old charge in [`MetalDevice::replace`] counts it never, and leaving `TWICE_COUNTED_BYTES` out counts
+    /// it twice while both buffers stand: each fails here.
+    #[test]
+    #[ignore = "opens the Metal device"]
+    fn a_pool_grown_in_place_keeps_its_pages_and_one_charge() {
+        let _turn = device_turn();
+        let device = MetalDevice::open_default().expect("a device").alone();
+        assert!(
+            device.grows_in_place(),
+            "this device grows a buffer in place"
+        );
+        let page = crate::platform::page_bytes().expect("a page") as usize;
+        let held = crate::device::HeldAs::Fixed;
+        let empty = device.ledger();
+        let mut caches: Vec<_> = (0..9)
+            .map(|_| {
+                device
+                    .allocate_growing(held, 2 * page, 64 * page)
+                    .expect("a cache")
+            })
+            .collect();
+        for (at, cache) in caches.iter_mut().enumerate() {
+            cache.write(&filled(at, 2 * page)).expect("written");
+        }
+        let addresses = |caches: &[super::MetalBuffer]| -> Vec<_> {
+            caches
+                .iter()
+                .map(|cache| cache.as_bytes().as_ptr())
+                .collect()
+        };
+        let recut = |caches: &[super::MetalBuffer], bytes: usize, moves: &[(u32, u32)]| {
+            let cuts: Vec<_> = caches.iter().map(|cache| (cache, bytes, page)).collect();
+            super::recut_set(&device, held, &cuts, moves)
+                .expect("re-cut")
+                .into_iter()
+                .enumerate()
+        };
+        let before = addresses(&caches);
+        let counted = device.device_allocated_bytes();
+        for pages in [5, 5, 64] {
+            let once = counted + 9 * (pages - 2) * page;
+            let longer = recut(&caches, pages * page, &[]);
+            assert_eq!(device.device_allocated_bytes(), once, "while both stand");
+            device.replace(&mut caches, longer);
+            assert_eq!(addresses(&caches), before, "{pages} pages");
+            let totals = device.ledger();
+            assert_eq!(totals.buffers, empty.buffers + 9);
+            assert_eq!(device.device_allocated_bytes(), once, "the old ones gone");
+            assert_eq!(
+                totals.requested_bytes,
+                empty.requested_bytes + 9 * pages * page
+            );
+            assert_eq!(
+                totals.allocated_bytes,
+                empty.allocated_bytes + 9 * pages * page
+            );
+        }
+        for (at, cache) in caches.iter_mut().enumerate() {
+            let (kept, fresh) = cache.as_bytes_mut().split_at_mut(2 * page);
+            assert_eq!(kept, filled(at, 2 * page));
+            assert!(fresh.iter().all(|byte| *byte == 0));
+            fresh[61 * page..].copy_from_slice(&filled(at + 9, page));
+        }
+        // block 63 moves to block 2 as the pool is cut to three
+        let cut = recut(&caches, 3 * page, &[(63, 2)]);
+        device.replace(&mut caches, cut);
+        assert_eq!(
+            device.ledger().allocated_bytes,
+            empty.allocated_bytes + 9 * 3 * page
+        );
+        for (at, cache) in caches.iter().enumerate() {
+            assert_eq!(cache.as_bytes()[..2 * page], filled(at, 2 * page));
+            assert_eq!(cache.as_bytes()[2 * page..], filled(at + 9, page));
+            assert_eq!(cache.reach(), Some(64 * page), "a cut pool grows again");
+        }
+        drop(caches);
+        assert_eq!(device.ledger(), empty);
+    }
+
+    /// **A pass behind a growth reads what the pass before it wrote.** Metal orders two passes by the buffers they name, and
+    /// the longer buffer is another one to it, so the last pass over the old one ends before the longer one takes its place:
+    /// a batch keeps its buffers borrowed until it was waited for, and a chained round, which does not, is refused where it
+    /// would grow the pool and completed before any other word. Each of 300 passes writes one buffer from every word of the
+    /// other, while the longer buffers of the next one lie over the same pages.
+    ///
+    /// **Mutation.** Longer buffers in pages of their own that copy the old ones as they are made: the pass is lost.
+    #[test]
+    #[ignore = "opens the Metal device"]
+    fn a_pass_behind_a_growth_reads_what_the_pass_before_it_wrote() {
+        const GROWTHS: usize = 300;
+        const FIRST: usize = 64;
+        let _turn = device_turn();
+        let device = MetalDevice::open_default().expect("a device").alone();
+        let page = crate::platform::page_bytes().expect("a page") as usize;
+        let held = crate::device::HeldAs::Fixed;
+        let library = device
+            .compile(
+                r"
+#include <metal_stdlib>
+using namespace metal;
+kernel void next_words(device const uint *from [[buffer(0)]], constant uint &words [[buffer(1)]],
+                       device uint *to [[buffer(2)]], uint at [[thread_position_in_grid]]) {
+    to[at] = from[(at * 7 + 1) % words] * 5 + at;
+}
+",
+            )
+            .expect("the source compiles");
+        let next = device.pipeline(&library, "next_words").expect("its kernel");
+        let mut caches: Vec<_> = (0..2)
+            .map(|_| {
+                device
+                    .allocate_growing(held, FIRST * page, (FIRST + GROWTHS) * page)
+                    .expect("a cache")
+            })
+            .collect();
+        let mut expected = [vec![0_u32; FIRST * page / 4], vec![0; FIRST * page / 4]];
+        for round in 0..GROWTHS {
+            let (from, to) = (round % 2, 1 - round % 2);
+            let bytes = caches[0].byte_len();
+            let words = bytes / 4;
+            let cuts: Vec<_> = caches.iter().map(|old| (old, bytes + page, page)).collect();
+            let longer = super::recut_set(&device, held, &cuts, &[]).expect("longer");
+            let mut batch = device.batch(&mut caches).expect("a batch");
+            batch
+                .encode(|set| {
+                    let ([from], [to]) = set.slots([from], [to])?;
+                    Ok(crate::device::MetalDispatch::checked(
+                        &next,
+                        vec![
+                            crate::device::MetalBinding::Read(from),
+                            crate::device::MetalBinding::Inline(
+                                (words as u32).to_le_bytes().to_vec(),
+                            ),
+                            crate::device::MetalBinding::Write(to),
+                        ],
+                        [words / 256, 1, 1],
+                        [256, 1, 1],
+                    ))
+                })
+                .expect("encoded");
+            batch.finish().expect("the pass");
+            device.replace(&mut caches, longer.into_iter().enumerate());
+            expected[to] = (0..words)
+                .map(|at| {
+                    expected[from][(at * 7 + 1) % words]
+                        .wrapping_mul(5)
+                        .wrapping_add(at as u32)
+                })
+                .collect();
+            for one in &mut expected {
+                one.resize(words + page / 4, 0);
+            }
+        }
+        for (cache, expected) in caches.iter().zip(&expected) {
+            let words = cache.as_bytes().as_chunks::<4>().0;
+            let wrong = words
+                .iter()
+                .zip(expected)
+                .filter(|(word, expected)| u32::from_le_bytes(**word) != **expected)
+                .count();
+            assert_eq!((words.len(), wrong), (expected.len(), 0));
+        }
     }
 
     /// A buffer of `len` bytes whose every byte names its buffer and place.

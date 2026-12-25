@@ -8216,7 +8216,7 @@ impl LoadedModel {
             }
             _ => None,
         };
-        // (and on the mixed engine's routed stream on one card, `ScheduleEngine::cuts_prompt_passes`)
+        // (and on the mixed engine on one card, `ScheduleEngine::cuts_prompt_passes`)
         self.set_prompt_cut(cut);
         let answered = self.prefill_admitted(chunks, &seats, rows);
         self.set_prompt_cut(None);

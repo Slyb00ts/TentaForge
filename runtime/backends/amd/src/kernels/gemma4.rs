@@ -1632,8 +1632,8 @@ pub(crate) struct Gemma4Engine {
     segment: Option<(usize, usize)>,
     /// Whether the last wave stopped at its segment's end ([`Self::wave`]).
     segment_cut: bool,
-    /// **One layer's time on the last cut wave**: how many layers the next segment runs within its budget.
-    layer_time: Option<std::time::Duration>,
+    /// **What a layer of a prompt wave under a budget takes**, by the wave's rows: how many layers the next segment runs.
+    layer_prices: tenta_schedule::layer_prices::LayerPrices,
     /// **The rows a cut wave keeps across the waves between its segments** (its residual rows, then its per-layer
     /// inputs), [`Self::cut_capacity`] rows of each, priced beside the scratch ([`cut_rows_bytes`]).
     cut_rows: MemoryBuffer,
@@ -4179,7 +4179,7 @@ impl Gemma4Engine {
             cut: None,
             segment: None,
             segment_cut: false,
-            layer_time: None,
+            layer_prices: tenta_schedule::layer_prices::LayerPrices::new(),
             cut_rows,
             cut_capacity: wave_rows,
             #[cfg(test)]
@@ -5335,19 +5335,26 @@ impl Gemma4Engine {
                     return Err(error);
                 }
             };
-            if let Some((from, to)) = cut {
-                let layer = segment_began.elapsed() / u32::try_from(to - from).unwrap_or(1).max(1);
-                self.layer_time = Some(layer);
-                if std::mem::take(&mut self.segment_cut) {
-                    let run = &runs[0];
-                    self.cut = Some(CutWave {
-                        first: run.first,
-                        tokens: run.tokens.to_vec(),
-                        reads_last: matches!(run.logits, RowsRead::Last),
-                        next: to,
-                    });
-                    return Err(prompt_pass_cut());
-                }
+            let deepest = runs.iter().map(|run| run.first + run.tokens.len()).max();
+            let call = (wave.len(), deepest.unwrap_or_default());
+            // (a wave under a budget that ran whole is timed too, over the layers that ran every row)
+            if cut.is_none() && may_stop && self.prompt_cut.is_some() {
+                let ran = self.whole_row_layers(0);
+                self.layer_prices.told(call, ran, segment_began.elapsed());
+            }
+            if let Some((from, to)) = cut
+                && std::mem::take(&mut self.segment_cut)
+            {
+                self.layer_prices
+                    .told(call, to - from, segment_began.elapsed());
+                let run = &runs[0];
+                self.cut = Some(CutWave {
+                    first: run.first,
+                    tokens: run.tokens.to_vec(),
+                    reads_last: matches!(run.logits, RowsRead::Last),
+                    next: to,
+                });
+                return Err(prompt_pass_cut());
             }
             // the drafter's context after the wave's rows, on its own queue behind the wave's completion
             self.append_wave(wave, seats, 0)?;
@@ -5376,7 +5383,7 @@ impl Gemma4Engine {
     /// **The layers a lone prompt wave runs before its cut** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
     /// by its layers): where the step carries a cut budget ([`Self::prompt_cut`]) and may stop ([`WaveTerms::waves_of`]),
     /// the layers from where a cut of the same run left it (else the first) that fit the budget by
-    /// the last cut's layer time (an eighth of them before one was seen), at least one; past the skip's layer (or at
+    /// [`LayerPrices::stop`](tenta_schedule::layer_prices::LayerPrices::stop); past the skip's layer (or at
     /// the last) the wave runs to its end. `None` runs every layer, as before. Any wave but the cut one's continuation
     /// gives the cut up. A cut moves no bit: the segments run the same layers over the same rows in the same order, the
     /// residual rows (and per-layer inputs) kept exactly across the waves between ([`Self::wave`]).
@@ -5398,16 +5405,22 @@ impl Gemma4Engine {
                     && cut.reads_last == matches!(run.logits, RowsRead::Last)
             })
             .map_or(0, |cut| cut.next);
-        let fit = self.layer_time.map_or(layers / 8, |layer| {
-            usize::try_from(budget.as_nanos() / layer.as_nanos().max(1)).unwrap_or(layers)
-        });
-        let limit = match self.skip_from {
-            Some(skip) if self.skip && skip > from => skip,
-            _ => layers,
+        let call = (run.tokens.len(), run.first + run.tokens.len());
+        let to = self.layer_prices.stop((from, layers), call, budget);
+        let to = if to >= self.whole_row_layers(from) {
+            layers
+        } else {
+            to
         };
-        let to = from.saturating_add(fit.max(1));
-        let to = if to >= limit { layers } else { to };
         (from > 0 || to < layers).then_some((from, to))
+    }
+
+    /// The layer behind which a wave that stands at layer `from` runs no longer all its rows: the skip's, or the last.
+    fn whole_row_layers(&self, from: usize) -> usize {
+        match self.skip_from {
+            Some(skip) if self.skip && skip > from => skip,
+            _ => self.layers.len(),
+        }
     }
 
     /// **Gives up the cut wave this engine holds** (ABI 80): its seat's next prompt step runs from the first layer.

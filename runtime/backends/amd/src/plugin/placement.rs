@@ -1435,29 +1435,27 @@ fn card_working_parts(
                     crate::kernels::schedule::stream_rows(pass, row_seats),
                     positions,
                 ));
-                // **the regions a cut prompt pass keeps** (ABI 80), only for a load that can cut, by the predicate the
-                // engine's `finish` cuts them by
-                engine.extend(crate::kernels::schedule::cut_working_bytes(
-                    &shape,
-                    crate::kernels::schedule::stream_rows(pass, row_seats),
-                    positions,
-                    crate::kernels::schedule::CutLoad {
-                        every_layer: stage.is_none(),
-                        group: group.is_some(),
-                        grid: match ranks {
-                            Some(ranks) => crate::kernels::schedule::group_is_grid(
-                                &shape,
-                                precision.cache,
-                                ranks,
-                            )
-                            .map_err(|error| unanswered(error.to_string()))?,
-                            None => false,
-                        },
-                        fp8_cache: fp8_cache_selected(&shape, precision.cache),
-                        disk_tier,
-                    },
-                ));
             }
+            // **the regions a cut prompt pass keeps** (ABI 80), only for a load that can cut, by the predicate the
+            // engine's `finish` cuts them by
+            engine.extend(crate::kernels::schedule::cut_working_bytes(
+                &shape,
+                (pass, crate::kernels::schedule::stream_rows(pass, row_seats)),
+                positions,
+                crate::kernels::schedule::CutLoad {
+                    every_layer: stage.is_none(),
+                    group: group.is_some(),
+                    grid: match ranks {
+                        Some(ranks) => {
+                            crate::kernels::schedule::group_is_grid(&shape, precision.cache, ranks)
+                                .map_err(|error| unanswered(error.to_string()))?
+                        }
+                        None => false,
+                    },
+                    fp8_cache: fp8_cache_selected(&shape, precision.cache),
+                    disk_tier,
+                },
+            ));
             // **A grid card's records and gate rows** (ADR-0049 S24-8), cut once by the engine's
             // `finish` at these figures, where the group's size is known: the busiest rank's
             if let Some(ranks) = ranks {
@@ -4334,8 +4332,12 @@ pub(crate) mod tests {
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
         // (384 KiB more since NemoChonk Nano drafts with its own prediction head: the head's rows, its ring's attention, the
         // coarse pick of its token and the rows of a verify that may go, ten programs, 2026-12-24)
-        assert_eq!(qwen.bytes, 964_308_992 + 3_342_336);
-        assert_eq!(qwen.allocations, 37);
+        // (167,383,040 bytes and one allocation more since a prompt pass of this shape stops at a layer's end: two passes'
+        // residual rows of 5,242,880 bytes, the pass's own and its drafter's, and a copy of the seat's record of
+        // 156,893,184, 2026-12-25)
+        let cut = 167_383_040;
+        assert_eq!(qwen.bytes, 964_308_992 + 3_342_336 + cut);
+        assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
         let one = working_set(&repr(&qwen38_27b()), 1, 4_096, 256, R9700_VRAM_TOTAL)
@@ -4356,7 +4358,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(one.bytes, 650_514_432 + 3_342_336);
+        assert_eq!(one.bytes, 650_514_432 + 3_342_336 + cut);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4371,10 +4373,11 @@ pub(crate) mod tests {
         // budget less it.
         // The Nano sparse attention programs took the code past 12 MiB, and its steps of 32 rows past the next granule.
         // The queue's context-save area, fifteen granules, is host memory since 2026-12-24.
-        let runner = 23_068_672;
-        assert_eq!(qwen.budgeted, 989_855_744 + runner);
+        // What a cut keeps takes eighty granules, 2026-12-25.
+        let (runner, cut) = (23_068_672, 80 * (2 << 20));
+        assert_eq!(qwen.budgeted, 989_855_744 + runner + cut);
         assert_eq!(
-            qwen.budgeted - runner - 513_802_240 - (2 << 20),
+            qwen.budgeted - runner - cut - 513_802_240 - (2 << 20),
             473_956_352
         );
         let bielik = working_set(&repr(&bielik_7b()), 2, 4_096, 256, R9700_VRAM_TOTAL)

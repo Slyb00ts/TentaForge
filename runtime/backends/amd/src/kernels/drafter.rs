@@ -385,6 +385,13 @@ impl Drafter {
         both!(self, drafter => drafter.stash_plan(target_layer, hidden, count))
     }
 
+    /// **What a prompt pass of `count` rows keeps between two captured layers** (its projected context's address and
+    /// bytes), or `None` where its captures wait in the stash.
+    #[must_use]
+    pub(crate) fn context_between_captures(&self, count: usize) -> Option<(u64, usize)> {
+        both!(self, drafter => drafter.context_between_captures(count))
+    }
+
     pub fn early_capture_plan(
         &self,
         target_layer: usize,

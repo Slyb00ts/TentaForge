@@ -8500,12 +8500,14 @@ fn shape_chained(plan: &mut Vec<Dispatch>, chain: Dispatch, flat_rows: usize) {
 /// **A prompt pass a cut left at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its
 /// layers; a packed pass of several seats' chunks too, ABI 82, the amendment of 2026-12-11): the call it goes on with
 /// and what each of its seats held when it stopped ([`WalkedRun`]), the layer it goes on from and the stream write the
-/// next layer's read runs first. The stream, `hidden` and mix rows it kept, and the records it walks, are the cut
-/// regions ([`stream_layer::CutLayout`]): no seat's own record is written before the pass's last segment.
+/// next layer's read runs first. The rows it kept and the records it walks are the cut regions
+/// ([`stream_layer::CutLayout`]): no seat's own record is written before the pass's last segment.
 struct PassCut {
     runs: Vec<WalkedRun>,
     next: usize,
     pending: Option<stream_layer::PendingWrite>,
+    /// Whether every segment so far projected what the drafter captures of its layers.
+    captured: bool,
 }
 
 /// **One seat's chunk of a cut prompt pass** ([`PassCut`]): the call's part (the seat, the chunk's first position,
@@ -10692,8 +10694,11 @@ pub struct ScheduleEngine {
     /// **The prompt pass a cut left** ([`PassCut`]), given up by any other pass naming its seat, by another cut and by
     /// any word that moves the seat ([`Self::drop_cut_of`]).
     pass_cut: Option<PassCut>,
-    /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
-    cut_layer_time: Option<(Duration, usize)>,
+    /// **What a layer of a prompt pass under a budget takes**, by the pass's rows: how many layers the next segment runs.
+    layer_prices: tenta_schedule::layer_prices::LayerPrices,
+    /// **Where the next pass ends if it runs whole under a budget** (the deepest position of its runs), set by
+    /// [`Self::cut_segment_of`] and taken by the pass whatever it answers: its time is a price too.
+    whole_next: Option<usize>,
 }
 
 /// One write into the weights arena: an offset and the bytes that belong there.
@@ -11995,19 +12000,17 @@ impl ScheduleEngine {
         };
         // **The regions a cut prompt pass keeps** (ABI 80), cut before the pool is fitted and only for a load that can
         // cut, by the predicate the placement words price them by (`stream_layer::CutLayout::of`)
-        let cut_scratch = match working.stream.as_ref().and_then(|scratch| {
-            stream_layer::CutLayout::of(
-                &shape,
-                &scratch.layout,
-                stream_layer::CutLoad {
-                    every_layer: range == (0..shape.layers),
-                    group: sharded,
-                    grid: attention_place.as_ref().is_some_and(|place| place.sliced()),
-                    fp8_cache: cache == RecurrentCache::Fp8,
-                    disk_tier: disk_tier_asked,
-                },
-            )
-        }) {
+        let cut_scratch = match stream_layer::CutLayout::of(
+            &shape,
+            (working.stream.as_ref().map(|scratch| &scratch.layout), pass),
+            stream_layer::CutLoad {
+                every_layer: range == (0..shape.layers),
+                group: sharded,
+                grid: attention_place.as_ref().is_some_and(|place| place.sliced()),
+                fp8_cache: cache == RecurrentCache::Fp8,
+                disk_tier: disk_tier_asked,
+            },
+        ) {
             Some(layout) => Some(stream_layer::CutScratch::allocate(&runner, layout)?),
             None => None,
         };
@@ -12685,7 +12688,8 @@ impl ScheduleEngine {
             joined_pass: None,
             segment_next: None,
             pass_cut: None,
-            cut_layer_time: None,
+            layer_prices: tenta_schedule::layer_prices::LayerPrices::new(),
+            whole_next: None,
             // The vector prompt attention is kept so the matrix one can be measured against it
             // rather than against a memory of it.
             vector_attention,
@@ -16623,10 +16627,10 @@ impl ScheduleEngine {
     }
 
     /// **Whether this engine cuts a lone prompt pass of `seat` at a layer's end** (ABI 80): a load that can cut, the one
-    /// predicate its regions were priced and cut by ([`stream_layer::CutLayout::of`]: a routed stream's recurrent model
-    /// whole on one card, its cache half precision, no disk tier), and what only the served engine knows: no drafter,
-    /// group or grid joined after the load, no priced timing, the seat's rows plain text, and the seat's whole record
-    /// one run of whole copy granules inside its slot's stride.
+    /// predicate its regions were priced and cut by ([`stream_layer::CutLayout::of`]: a recurrent model
+    /// whole on one card, its cache half precision, no disk tier), and what only the served engine knows: no group or grid
+    /// joined after the load, no priced timing, the seat's rows plain text, and the seat's whole record one run of whole
+    /// copy granules inside its slot's stride. Its drafter is asked with the pass ([`Self::keeps_captures`]).
     fn cuts_prompt_passes(&self, seat: usize) -> bool {
         let Some(cut) = self.cut_scratch.as_ref() else {
             return false;
@@ -16641,13 +16645,28 @@ impl ScheduleEngine {
         // (a group's rank walks its own heads' states, a record no longer than the whole one the cut is priced by)
         let copy = self.cut_copy_bytes();
         let record_fits = copy <= record && copy <= self.record_layout().stride();
-        self.drafter.is_none()
-            // (a group's rank where its group packs prompts: in one process, no grid, no compressed exchange)
-            && self.tensor_packs_prompts()
+        // (a group's rank where its group packs prompts: in one process, no grid, no compressed exchange)
+        self.tensor_packs_prompts()
             && self.grid.is_none()
             && self.timing.is_none()
             && self.rope_is_plain(seat)
             && record_fits
+    }
+
+    /// **Whether a cut keeps what the attached drafter has captured of a pass of `tokens`** (ABI 80): the projected context
+    /// of a hybrid's pass, in the cut's own rows. A pass of [`crate::kernels::append_room::STASH_ROWS`] rows or fewer
+    /// leaves its captures in the drafter's stash, which the next step writes over, so it runs whole.
+    fn keeps_captures(&self, tokens: usize) -> bool {
+        let Some(drafter) = self.drafter.as_deref() else {
+            return true;
+        };
+        let room = self.pass * self.shape.hidden * 4;
+        self.cut_scratch
+            .as_ref()
+            .is_some_and(|cut| cut.layout.context.is_some())
+            && drafter
+                .context_between_captures(prefill_width(tokens, self.chunk()))
+                .is_some_and(|(_, bytes)| bytes <= room)
     }
 
     /// **The bytes a cut pass copies of a seat's record** (ABI 80): its states, windows and history, one run from the
@@ -16690,23 +16709,21 @@ impl ScheduleEngine {
     ) -> Option<(usize, usize)> {
         let budget = self.prompt_cut?;
         let from = self.cut_start(base, tokens, decides)?;
-        Some(self.cut_layers_within(from, prefill_width(tokens.len(), self.chunk()), budget))
+        let rows = prefill_width(tokens.len(), self.chunk());
+        Some(self.cut_layers_within(from, (rows, base + tokens.len()), budget))
     }
 
-    /// **The layers a cut pass from `from` of `rows` rows runs within `budget`** by this card's last cut's layer time
-    /// (an eighth of them before one was seen), at least one: what a group's rank 0 chooses for every rank.
+    /// **The layers a cut pass from `from` runs within `budget`**
+    /// ([`LayerPrices::stop`](tenta_schedule::layer_prices::LayerPrices::stop)), `call` its rows and the position behind its last
+    /// real one: what a group's rank 0 chooses for every rank.
     pub(crate) fn cut_layers_within(
         &self,
         from: usize,
-        rows: usize,
+        call: (usize, usize),
         budget: Duration,
     ) -> (usize, usize) {
         let layers = self.shape.layers;
-        let fit = self.cut_layer_time.map_or(layers / 8, |(layer, at)| {
-            let layer = layer.as_nanos().saturating_mul(rows.max(1) as u128) / at.max(1) as u128;
-            usize::try_from(budget.as_nanos() / layer.max(1)).unwrap_or(layers)
-        });
-        (from, from.saturating_add(fit.max(1)).min(layers))
+        (from, self.layer_prices.stop((from, layers), call, budget))
     }
 
     /// **Orders the layers the next lone prompt pass of a tensor group's rank runs** (ABI 80): rank 0's choice, the
@@ -16718,18 +16735,21 @@ impl ScheduleEngine {
     /// **The layers a lone prompt pass of `tokens` from `base` on the selected seat runs before its cut** (ABI 80): where
     /// the word carries a budget ([`Self::prompt_cut`]) and the engine cuts the seat's pass ([`Self::cuts_prompt_passes`]),
     /// the layers from where a cut of the same call on the same record, blocks and folded positions left it (else the
-    /// first) that fit the budget by the last cut's layer time (an eighth of them before one was seen), at least one;
-    /// `None` runs every layer, as before.
+    /// first) that fit the budget ([`Self::cut_layers_within`]); `None` runs every layer, as before.
     ///
     /// **A packed pass of several seats' chunks is cut alike** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed
     /// call's cut): `runs` (each chunk's seat, first position, tokens and whether it decides, in the pass's order) of
-    /// `rows` rows, at most the records the cut regions hold ([`stream_layer::CutRecord`]), every seat one the engine cuts;
-    /// the layers' time is the last cut's at its rows, priced in proportion to this pass's.
+    /// `rows` rows, at most the records the cut regions hold ([`stream_layer::CutRecord`]), every seat one the engine cuts.
     fn cut_segment_of(
         &mut self,
         runs: &[(usize, usize, &[u32], bool)],
         rows: usize,
     ) -> Option<Segment> {
+        // (a hybrid's pass under a tile runs whole: a one-row product hands the next layer its normalized row besides, and
+        // the kept rows move in tiles)
+        if self.stream.is_none() && rows < crate::kernels::int4_attention::PREFILL_TOKEN_TILE {
+            return None;
+        }
         let segment = |(from, to): (usize, usize)| {
             (from > 0 || to < self.shape.layers).then(|| Segment {
                 from,
@@ -16740,16 +16760,22 @@ impl ScheduleEngine {
                     .collect(),
             })
         };
+        let deepest = runs.iter().map(|(_, base, tokens, _)| base + tokens.len());
+        let deepest = deepest.max().unwrap_or_default();
         // **a tensor group's rank runs the layers its rank 0 chose** (`order_cut_layers`), never its own
         if self.tensor.is_some() {
             let ordered = self.cut_layers.take()?;
-            return (runs.len() == 1 && self.cut_from(runs) == Some(ordered.0))
-                .then(|| segment(ordered))
-                .flatten();
+            if runs.len() != 1 || self.cut_from(runs) != Some(ordered.0) {
+                return None;
+            }
+            self.whole_next = (ordered == (0, self.shape.layers)).then_some(deepest);
+            return segment(ordered);
         }
         let budget = self.prompt_cut?;
         let from = self.cut_from(runs)?;
-        segment(self.cut_layers_within(from, rows, budget))
+        let layers = self.cut_layers_within(from, (rows, deepest), budget);
+        self.whole_next = (layers == (0, self.shape.layers)).then_some(deepest);
+        segment(layers)
     }
 
     /// **The layer a cut pass of `runs` starts at** ([`Self::cut_segment_of`]): where a cut of the same call on the
@@ -16758,9 +16784,11 @@ impl ScheduleEngine {
         let records = self.cut_scratch.as_ref()?.layout.record.records;
         if runs.is_empty()
             || runs.len() > records
-            || runs
-                .iter()
-                .any(|(seat, _, tokens, _)| tokens.is_empty() || !self.cuts_prompt_passes(*seat))
+            || runs.iter().any(|(seat, _, tokens, _)| {
+                tokens.is_empty()
+                    || !self.cuts_prompt_passes(*seat)
+                    || !self.keeps_captures(tokens.len())
+            })
         {
             return None;
         }
@@ -20620,6 +20648,7 @@ impl ScheduleEngine {
         let behind = std::mem::take(&mut self.behind_next);
         // **The layers this pass runs** (ABI 80): every one, or a cut prompt pass's segment
         let segment = std::mem::take(&mut self.segment_next);
+        let whole = std::mem::take(&mut self.whole_next);
         let segment_began = Instant::now();
         if behind && (chain.is_none() || self.stream.is_none()) {
             return Err(refused(
@@ -20699,7 +20728,7 @@ impl ScheduleEngine {
             .as_ref()
             .filter(|segment| segment.from > 0)
             .and(self.pass_cut.as_ref())
-            .map(|cut| cut.pending);
+            .map(|cut| (cut.pending, cut.captured));
         // (a rehearsal moves nothing and gives nothing up: a group rehearses a cut pass's word whole on every rank
         // before the ranks run its segment, `tensor::order_group_cut`)
         if let Some(cut) = self.pass_cut.as_ref()
@@ -21631,35 +21660,15 @@ impl ScheduleEngine {
             )?);
         }
         // **A cut pass's segment** (ABI 80): its first copies the seat's record into the copy every segment walks; one
-        // that goes on starts from the stream, `hidden` and mix rows the segment before it kept, in place of the
-        // embedding (the passes between its segments wrote over them)
-        if let (Some(segment), Some(scratch), Some(cut), Some(walked)) = (
-            segment.as_ref(),
-            work.stream.as_ref(),
-            self.cut_scratch.as_ref(),
-            walked.as_ref(),
-        ) {
-            let (layout, kept) = (scratch.layout, cut.layout);
+        // that goes on starts from the rows the segment before it kept (`CutScratch::rows`), in place of the embedding
+        // (the passes between its segments wrote over them)
+        if let (Some(segment), Some(cut), Some(walked)) =
+            (segment.as_ref(), self.cut_scratch.as_ref(), walked.as_ref())
+        {
             if segment.from > 0 {
                 plan.clear();
-                for (to, from, bytes) in [
-                    (
-                        scratch.at(layout.stream),
-                        cut.at(kept.stream),
-                        count * layout.width * 4,
-                    ),
-                    (
-                        work.core.hidden.va(),
-                        cut.at(kept.hidden),
-                        count * layout.hidden * 4,
-                    ),
-                    (
-                        scratch.at(layout.mix),
-                        cut.at(kept.mix),
-                        layout.slices * layout.mix_slice * 4,
-                    ),
-                ] {
-                    plan.push(copy_dispatch(to, from, bytes, true));
+                for (row, kept, bytes) in cut.rows(work, count, shape.hidden) {
+                    plan.push(copy_dispatch(row, kept, bytes, true));
                 }
             } else {
                 let mut prelude: Vec<Dispatch> = walked
@@ -21687,6 +21696,10 @@ impl ScheduleEngine {
         pass_width_admitted(count)?;
         self.weights.begin_pass()?;
         let mut reached_card = false;
+        // (a segment that stops before the last layer commits nothing, and moves nothing of a drafter)
+        let cutting = segment
+            .as_ref()
+            .is_some_and(|segment| segment.to < shape.layers);
         // **The shared drafter is fed only while a seat of the pass feeds it** (`schedule::shared_drafter`, the shared
         // idle rule): a pass whose every seat stopped copies no tap and appends nothing
         let shared_feeding = self.shared_drafter_feeds_pass(pass, real);
@@ -21726,6 +21739,7 @@ impl ScheduleEngine {
                 )
             });
         if encode.is_none()
+            && !cutting
             && !unfed.is_empty()
             && let Some(drafter) = self.drafter.as_deref_mut()
         {
@@ -21753,7 +21767,26 @@ impl ScheduleEngine {
                 .as_deref()
                 .is_some_and(|drafter| drafter.captures(count));
         let capture_hidden = work.core.hidden.va();
-        let mut capture_refused = false;
+        // (the context of a stopped pass whose earlier segments did not capture, as when its seat's ring came since, is
+        // unknown)
+        let mut capture_refused = capturing && resumed.is_some_and(|(_, captured)| !captured);
+        // **What the drafter captured of the layers before a cut** goes on in its accumulated row, which the passes between
+        // the segments wrote over (`stream_layer::CutLayout::context`)
+        let kept_context = segment
+            .as_ref()
+            .filter(|_| capturing)
+            .and(self.cut_scratch.as_ref())
+            .and_then(|cut| cut.layout.context.map(|context| cut.at(context)))
+            .zip(
+                self.drafter
+                    .as_deref()
+                    .and_then(|drafter| drafter.context_between_captures(count)),
+            );
+        if let Some((kept, (context, bytes))) = kept_context
+            && segment.as_ref().is_some_and(|segment| segment.from > 0)
+        {
+            plan.push(copy_dispatch(context, kept, bytes, true));
+        }
         // **A verify pass on a pair's drafter card projects its captures as it goes** (TF-P02-095
         // S28): each captured layer's context product runs beside the next delta rule, which
         // leaves the card's memory nearly idle, instead of after the head, where the drafter's card
@@ -21838,7 +21871,8 @@ impl ScheduleEngine {
         // **A block's write into the routed stream waits for the next read's norm** (ADR-0068): the layer's feed-forward
         // leaves it here, the next layer's read or the final mixer runs it, and the n-gram layer, which reads the
         // stream first, has it dispatched alone before itself
-        let mut pending_write: Option<stream_layer::PendingWrite> = resumed.flatten();
+        let mut pending_write: Option<stream_layer::PendingWrite> =
+            resumed.and_then(|(pending, _)| pending);
         for index in self.range.clone() {
             #[cfg(test)]
             if self.layer_cut.is_some_and(|cut| index > cut) {
@@ -24355,40 +24389,20 @@ impl ScheduleEngine {
                 }
             }
         }
-        // **A cut pass's segment ends** (ABI 80): one cut before the last layer keeps its stream, `hidden` and mix rows
-        // for the next segment, its pending write carried with the cut, and answers nothing; the last copies the record
+        // **A cut pass's segment ends** (ABI 80): one cut before the last layer keeps its rows (`CutScratch::rows`) for
+        // the next segment, its pending write carried with the cut, and answers nothing; the last copies the record
         // the segments walked over the seat's own, behind its last recurrent layer
-        let cutting = segment
-            .as_ref()
-            .is_some_and(|segment| segment.to < shape.layers);
         let mut carried = None;
-        if let (Some(_), Some(scratch), Some(cut), Some(walked)) = (
-            segment.as_ref(),
-            self.working.stream.as_ref(),
-            self.cut_scratch.as_ref(),
-            walked.as_ref(),
-        ) {
-            let (layout, kept) = (scratch.layout, cut.layout);
+        if let (Some(_), Some(cut), Some(walked)) =
+            (segment.as_ref(), self.cut_scratch.as_ref(), walked.as_ref())
+        {
             if cutting {
                 carried = pending_write.take();
-                for (to, from, bytes) in [
-                    (
-                        cut.at(kept.stream),
-                        scratch.at(layout.stream),
-                        count * layout.width * 4,
-                    ),
-                    (
-                        cut.at(kept.hidden),
-                        self.working.core.hidden.va(),
-                        count * layout.hidden * 4,
-                    ),
-                    (
-                        cut.at(kept.mix),
-                        scratch.at(layout.mix),
-                        layout.slices * layout.mix_slice * 4,
-                    ),
-                ] {
-                    plan.push(copy_dispatch(to, from, bytes, true));
+                for (row, kept, bytes) in cut.rows(&self.working, count, shape.hidden) {
+                    plan.push(copy_dispatch(kept, row, bytes, true));
+                }
+                if let Some((kept, (context, bytes))) = kept_context {
+                    plan.push(copy_dispatch(kept, context, bytes, true));
                 }
             } else {
                 for &(seat, copy) in &walked.copies {
@@ -24426,10 +24440,12 @@ impl ScheduleEngine {
         // reads back the rows instead of holding it at the exchanges and the head.
         let mut drafter_tail: Vec<Dispatch> = Vec::new();
         let mut trailing_copies: Vec<Dispatch> = Vec::new();
-        if (capturing && !capture_refused) || passing_over {
+        if !cutting && ((capturing && !capture_refused) || passing_over) {
             self.make_ring_room(&followed);
         }
-        let appended = if capturing && !capture_refused {
+        let appended = if cutting {
+            Vec::new()
+        } else if capturing && !capture_refused {
             let runs = followed;
             // a product no delta rule came after runs here, before the additions read it
             let leftover: Vec<Dispatch> = early_products
@@ -24937,8 +24953,11 @@ impl ScheduleEngine {
         // sizing the next segment; the last segment ends the cut
         if let Some(segment) = segment {
             if cutting {
-                let ran = u32::try_from(segment.to - segment.from).unwrap_or(1).max(1);
-                self.cut_layer_time = Some((segment_began.elapsed() / ran, count));
+                let ran = segment.to - segment.from;
+                let deepest =
+                    { segment.runs.iter() }.map(|(_, first, tokens, _)| first + tokens.len());
+                let call = (count, deepest.max().unwrap_or_default());
+                self.layer_prices.told(call, ran, segment_began.elapsed());
                 let runs = segment
                     .runs
                     .into_iter()
@@ -24956,10 +24975,16 @@ impl ScheduleEngine {
                     runs,
                     next: segment.to,
                     pending: carried,
+                    captured: capturing && !capture_refused,
                 });
                 return Err(crate::kernels::gemma4::prompt_pass_cut());
             }
             self.pass_cut = None;
+        }
+        // (and so does a pass that ran whole under its budget: a price that is too low stood until some pass stopped)
+        if let Some(deepest) = whole.filter(|_| pass.is_prompt() && !deferring) {
+            self.layer_prices
+                .told((count, deepest), self.shape.layers, segment_began.elapsed());
         }
         // a tensor group's streamed pass ran: its copies are waited for (one card's, in its own road)
         if stream.is_some() && self.tensor.is_some() {

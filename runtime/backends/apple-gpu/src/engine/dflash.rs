@@ -126,7 +126,7 @@ impl DenseEngine {
     /// The scratch role the pass captures the drafter's rows into.
     pub(super) fn capture_role(&self) -> usize {
         match self.program {
-            EngineProgram::Dense(_) => 20,
+            EngineProgram::Dense(_) => super::CAPTURE_ROLE,
             EngineProgram::Gemma4(_) => GEMMA4_CAPTURE_ROLE,
         }
     }
@@ -337,12 +337,6 @@ impl DrafterHost for DenseEngine {
     fn drafter_keep_capture(&mut self, buffer: MetalBuffer) {
         let role = self.capture_role();
         self.scratch.keep_within(role, buffer, self.capture_kept);
-    }
-
-    fn drafter_cuts_passes(&self) -> bool {
-        // Gemma 4's program cuts a lone prompt chunk's pass by its layers (ABI 80): its segments capture into a second
-        // capture, kept from the attach
-        matches!(self.program, EngineProgram::Gemma4(_))
     }
 
     fn drafter_keep_cut_capture(&mut self, buffer: MetalBuffer) {

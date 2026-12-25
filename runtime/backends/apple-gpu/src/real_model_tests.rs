@@ -4261,10 +4261,12 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
         } else {
             0
         };
+        // the capture a prompt pass cut by its layers writes (ABI 80), priced with the drafter
+        let cut = crate::dspine::dflash_cut_capture_bytes(&drafter_shape, pass, 0);
         // the passes' own buffers and the capture at the widest pass, made at the attach as the charge prices them
         let working = crate::dspine::dflash_working_bytes(&drafter_shape, seats as usize, pass);
         let attach_gap = i128::from(attached)
-            - i128::from(buffer_page(image.len()) + stage + ring + stash + spare + working);
+            - i128::from(buffer_page(image.len()) + stage + ring + stash + spare + cut + working);
         eprintln!(
             "{} drafter_attach allocated={attached} image={} stage={stage} ring_record={ring} working={working} \
              gap={attach_gap}",
@@ -16339,6 +16341,7 @@ mod nemochonk_drafts;
 mod nemochonk_group31;
 mod nemochonk_pictures;
 mod piper_group34;
+mod prompt_cuts;
 mod vision_group32;
 mod whisper_group32;
 

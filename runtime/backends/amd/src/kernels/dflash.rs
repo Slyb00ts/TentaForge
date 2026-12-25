@@ -803,6 +803,24 @@ pub(crate) fn ring_section_copies(
     copies
 }
 
+/// **What a copy of `carried` positions into a drafter section of `section` bytes leaves of a former one of `stale`**, as
+/// `(offset, bytes)` in the section: each slot's rows behind the copy's. Nothing where the copy is as long.
+pub(crate) fn ring_section_left(
+    section: usize,
+    carried: usize,
+    stale: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    let row = CACHE_ROW * 2;
+    let slot = RING_SNAPSHOT_POSITIONS * row;
+    let left = stale
+        .min(RING_SNAPSHOT_POSITIONS)
+        .saturating_sub(carried)
+        .saturating_mul(row);
+    (0..section / slot)
+        .filter(move |_| left > 0)
+        .map(move |at| (at * slot + carried * row, left))
+}
+
 #[cfg(test)]
 pub(crate) use tenta_pool_runtime::RING_RECLAIM_PASSES;
 
@@ -2396,6 +2414,16 @@ impl DFlashDrafter {
             }
         }
         Ok(plan)
+    }
+
+    /// **What a prompt pass of `count` rows keeps between two captured layers**: the projected context's address and its
+    /// bytes. `None` for a pass whose captures wait in the stash, and for one the drafter does not follow.
+    #[must_use]
+    pub(crate) fn context_between_captures(&self, count: usize) -> Option<(u64, usize)> {
+        (self.captures(count) && !self.append.room.stashes(count)).then(|| {
+            let bytes = count * self.shape.model_dim * 4;
+            (self.append.accumulated.va(), bytes)
+        })
     }
 
     /// Whether a pass of `count` rows can be captured.
@@ -4091,6 +4119,43 @@ mod dflash_plan_tests {
         assert_eq!(carried_positions(Some(2047), 0, 2048), 0, "behind");
         assert_eq!(carried_positions(Some(2049), 0, 2048), 0, "ahead");
         assert_eq!(carried_positions(Some(2048), 3000, 2048), 0);
+    }
+
+    /// **A shorter copy and what is zeroed behind it cover all a longer one wrote**, slot by slot and without overlap;
+    /// behind a copy as long nothing is zeroed.
+    ///
+    /// **Mutation.** Take the rows from the slot's start instead of behind the copy, or one slot fewer: a range moves.
+    #[test]
+    fn what_a_shorter_copy_leaves_of_a_longer_one_is_named_slot_by_slot() {
+        use super::{RING_SNAPSHOT_POSITIONS, RingWindow, ring_section_copies, ring_section_left};
+        let caches = [(0x10_0000_0000, 0x20_0000_0000); 5];
+        let section = 2 * caches.len() * RING_SNAPSHOT_POSITIONS * 2048;
+        assert_eq!(section, 41_943_040, "Qwen3.8 27B's drafter");
+        let into = |carried| {
+            let window = RingWindow {
+                seat_bytes: 4608 * 2048,
+                seat: 1,
+                first: 0,
+                carried,
+            };
+            ring_section_copies(&caches, window, 0, true)
+        };
+        let left: Vec<_> = ring_section_left(section, 768, 1024).collect();
+        for ((long, short), (offset, bytes)) in into(1024).iter().zip(into(768)).zip(&left) {
+            assert_eq!(long.0, short.0, "both start their slot");
+            assert_eq!(*offset as u64, short.0 + short.2 as u64);
+            assert_eq!(short.2 + bytes, long.2);
+        }
+        assert_eq!(left.len(), 10);
+        assert_eq!(ring_section_left(section, 1024, 1024).count(), 0);
+        assert_eq!(ring_section_left(section, 2048, 1024).count(), 0);
+        assert_eq!(ring_section_left(0, 0, 2048).count(), 0, "no drafter");
+        assert_eq!(
+            ring_section_left(section, 0, 9_999)
+                .map(|(_, bytes)| bytes)
+                .sum::<usize>(),
+            section
+        );
     }
 
     /// **The section's copies are layer-major, keys then values, each in its own slot at the slot's

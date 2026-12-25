@@ -905,7 +905,9 @@ pub(crate) fn qwen35_shape(
 /// last normed rows and the logits at 128 answers (a batched step of the pass bound; 128 x 248,320 x 4 = 127,139,840 bytes
 /// of logits) instead of one, the half copy of the widest product input and the post-norm rows at the 512-row pass (0.8B:
 /// +507,904 + 126,140,416 + 3,670,016 + 2,097,152 bytes; 4B: +1,294,336 + 126,140,416 + 9,437,184 + 5,242,880; two
-/// allocations more).
+/// allocations more). And what a prompt pass cut by its layers keeps (ABI 80): two spares of the pass's residual rows
+/// (0.8B: 2 x 2,097,152 bytes; 4B: 2 x 5,242,880) and one record of the recurrent state its segments walk (a state and a
+/// window a recurrent layer, 0.8B: 18 of 524,288 + 81,920; 4B: 24 of 1,048,576 + 98,304).
 ///
 /// **Mutation.** Cache every layer of a recurrent shape, drop a pass buffer, size the state by
 /// the key heads, or leave the checkpoint out: a figure moves and this fails.
@@ -915,7 +917,7 @@ fn the_recurrent_placement_figures_are_the_hybrid_engines_own() {
     // the split attention's partials at their kept bound and a page for each of the six placeholders (the capture, the
     // W8A8 scratch's three roles, the image map and rows): seven allocations more, so a decode step makes none
     const KEPT_PER_PASS: u64 = (4 << 20) + 6 * 16_384;
-    for (name, shape, cache_layers, half, bytes, allocations, verify) in [
+    for (name, shape, cache_layers, half, bytes, allocations, (verify, cut)) in [
         (
             "0.8B",
             qwen35_shape(24, 1_024, 3_584, 8, 2, 16),
@@ -923,7 +925,7 @@ fn the_recurrent_placement_figures_are_the_hybrid_engines_own() {
             16_384,
             119_046_144 + 507_904 + 126_140_416 + 3_670_016 + 2_097_152 + KEPT_PER_PASS,
             77 + 2 + 7,
-            18 * 1_425_408,
+            (18 * 1_425_408, 2 * 2_097_152 + 18 * (524_288 + 81_920)),
         ),
         (
             "4B",
@@ -932,7 +934,7 @@ fn the_recurrent_placement_figures_are_the_hybrid_engines_own() {
             32_768,
             250_822_656 + 1_294_336 + 126_140_416 + 9_437_184 + 5_242_880 + KEPT_PER_PASS,
             93 + 2 + 7,
-            24 * 2_228_224,
+            (24 * 2_228_224, 2 * 5_242_880 + 24 * (1_048_576 + 98_304)),
         ),
     ] {
         let blocks = placement::kv_block_bytes(&shape, Kv::ENCODING_FP16, Kv::ENCODING_FP16)
@@ -950,18 +952,19 @@ fn the_recurrent_placement_figures_are_the_hybrid_engines_own() {
             16_384,
         )
         .expect("a working set");
-        let non_kv = bytes - 2 * cache_layers * half * 64 + verify;
+        let non_kv = bytes - 2 * cache_layers * half * 64 + verify + cut;
         // `budgeted` is what the buffers take on the device in whole pages, `bytes` what they hold
         assert!(
             working.bytes <= working.budgeted,
             "{name}: the bytes within the pages"
         );
         // the one seat's verify checkpoint is five buffers a recurrent layer (its state and window again, the
-        // convolution rows and the two gates), each an allocation
+        // convolution rows and the two gates), each an allocation; a cut pass keeps two spares and a state and a window a
+        // recurrent layer
         let recurrent_layers = shape.layers - cache_layers;
         assert_eq!(
             working.allocations,
-            allocations - 2 * cache_layers + 5 * recurrent_layers,
+            allocations - 2 * cache_layers + 5 * recurrent_layers + 2 + 2 * recurrent_layers,
             "{name}: non-KV allocations"
         );
         assert_eq!(working.budgeted, non_kv, "{name}: budgeted");

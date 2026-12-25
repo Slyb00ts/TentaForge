@@ -223,11 +223,35 @@ const SYSTEM_ROOM_STANDS: std::time::Duration = std::time::Duration::from_micros
 pub(crate) static MAPPED_FILE_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// **The device's own count of what is allocated through it, without the files mapped into it** (`currentAllocatedSize`
-/// less [`MAPPED_FILE_BYTES`]): what the room, the ledger's checks and the host's post-load holding read.
+/// **The bytes two buffers over the same pages both count now** ([`MetalDevice::lengthened`]): from the longer buffer's
+/// making until the shorter one has left the device.
+static TWICE_COUNTED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One longer buffer's part of [`TWICE_COUNTED_BYTES`], taken out as it drops.
+struct Twice(u64);
+
+impl Twice {
+    fn of(bytes: usize) -> Self {
+        TWICE_COUNTED_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Self(bytes as u64)
+    }
+}
+
+impl Drop for Twice {
+    fn drop(&mut self) {
+        TWICE_COUNTED_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// **The device's own count of what is allocated through it, each page once and without the files mapped into it**
+/// (`currentAllocatedSize` less [`MAPPED_FILE_BYTES`] and [`TWICE_COUNTED_BYTES`]): what the room, the ledger's checks and
+/// the host's post-load holding read.
 pub(crate) fn device_count(current_allocated: usize) -> u64 {
-    (current_allocated as u64)
-        .saturating_sub(MAPPED_FILE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+    [&MAPPED_FILE_BYTES, &TWICE_COUNTED_BYTES]
+        .into_iter()
+        .fold(current_allocated as u64, |count, not_held| {
+            count.saturating_sub(not_held.load(std::sync::atomic::Ordering::Relaxed))
+        })
 }
 
 impl MetalRoom {
@@ -366,6 +390,8 @@ pub struct MetalDevice {
     /// **The device's keep-warm** ([`crate::keep_warm`]): every batch holds it busy while it runs, and this opening
     /// holds it open (it ticks only while an opening of the device is alive).
     keep_warm: Option<Arc<crate::keep_warm::KeepWarm>>,
+    /// Whether a buffer grows in place here ([`Self::grows_in_place`]), once asked.
+    growing: std::sync::OnceLock<bool>,
     _opened: Option<crate::keep_warm::DeviceOpening>,
 }
 
@@ -467,6 +493,7 @@ impl MetalDevice {
             accounts,
             residency,
             keep_warm,
+            growing: std::sync::OnceLock::new(),
             _opened: opened,
         })
     }
@@ -686,12 +713,15 @@ impl MetalDevice {
             buffer,
             charge: LedgerCharge {
                 requested: length,
+                counted: length,
                 allocated: 0,
                 pooled: 0,
                 classed: (HeldAs::Fixed, 0),
                 ledger: Arc::clone(&self.ledger),
                 accounts: Arc::clone(&self.accounts),
             },
+            twice: None,
+            range: None,
         })
     }
 
@@ -713,11 +743,149 @@ impl MetalDevice {
         self.allocate_with(promise.holding, Some(promise), bytes)
     }
 
+    /// **[`Self::allocate_as`] for a buffer that grows in place up to `reach` bytes** ([`Self::lengthened`]): it covers the
+    /// start of a range reserved at `reach`, whose other pages nothing takes. A device that does not grow a buffer so
+    /// ([`Self::grows_in_place`]), or a range the system refuses, gets an ordinary buffer.
+    pub(crate) fn allocate_growing(
+        &self,
+        holding: HeldAs,
+        bytes: usize,
+        reach: usize,
+    ) -> Result<MetalBuffer, MetalError> {
+        let reach = reach.max(bytes).next_multiple_of(ffi::page_bytes());
+        let range = self
+            .grows_in_place()
+            .then(|| ffi::Reserved::of(reach))
+            .flatten()
+            .map(Arc::new);
+        self.allocate_over(holding, None, bytes, range, None)
+    }
+
+    /// **`old`'s pages under a longer buffer of `bytes`** (between command buffers): what `old` holds is in it, no byte is
+    /// copied, and the pages past it are fresh and zero. Only those are charged, and the charge of the two becomes one where
+    /// the longer buffer takes the place of `old` ([`Self::replace`]). `None` for a buffer that does not reach
+    /// `bytes` in place.
+    pub(crate) fn lengthened(
+        &self,
+        old: &MetalBuffer,
+        bytes: usize,
+    ) -> Option<Result<MetalBuffer, MetalError>> {
+        let range = old
+            .range
+            .as_ref()
+            .filter(|range| bytes >= old.byte_len() && bytes <= range.length())?;
+        let holding = old.charge.classed.0;
+        Some(self.allocate_over(holding, None, bytes, Some(Arc::clone(range)), Some(old)))
+    }
+
+    /// **The pages of `buffers` made resident now, by several threads** ([`RESIDENCY_THREADS`]), before the next command
+    /// buffer asks for them one after another: each thread holds its share in a residency set of its own until the
+    /// device's set holds them all. Nothing on a system without residency sets, where the first pass does it.
+    pub(crate) fn resident_at_once(&self, buffers: &[&MetalBuffer]) {
+        let Some(set) = &self.residency else {
+            return;
+        };
+        let device = &self.device;
+        let share = buffers.len().div_ceil(RESIDENCY_THREADS).max(1);
+        let held: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = buffers
+                .chunks(share)
+                .map(|share| {
+                    scope.spawn(move || {
+                        let own = Arc::new(device.new_residency_set(u64::MAX)?);
+                        // (a set in use commits its removals together)
+                        own.opened();
+                        let held: Vec<_> = share.iter().map(|one| own.add(&one.buffer)).collect();
+                        own.commit_pending();
+                        Some((held, own))
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|thread| thread.join().ok().flatten())
+                .collect()
+        });
+        set.commit_pending();
+        for (entries, own) in held {
+            drop(entries);
+            own.closed();
+        }
+    }
+
+    /// **Whether this device grows a buffer in place**, asked of it once, at its first growing buffer: a buffer over the
+    /// start of a reserved range, then a longer one over the same range, and the device and the host each read what the
+    /// other wrote through both.
+    pub(crate) fn grows_in_place(&self) -> bool {
+        *self
+            .growing
+            .get_or_init(|| self.probe_growing().unwrap_or(false))
+    }
+
+    /// The known answers of [`Self::grows_in_place`].
+    fn probe_growing(&self) -> Result<bool, MetalError> {
+        let page = ffi::page_bytes();
+        let Some(range) = ffi::Reserved::of(4 * page).map(Arc::new) else {
+            return Ok(false);
+        };
+        let library = self.compile(GROWING_PROBE)?;
+        let add = self.pipeline(&library, "add_place")?;
+        let words = page / 4;
+        let add_to = |buffer: &mut MetalBuffer, words: usize| {
+            self.run(&[MetalDispatch::checked(
+                &add,
+                vec![MetalBinding::Write(buffer)],
+                [words / 256, 1, 1],
+                [256, 1, 1],
+            )])
+        };
+        let word = |buffer: &MetalBuffer, at: usize| {
+            buffer.as_bytes()[4 * at..4 * at + 4]
+                .try_into()
+                .map(u32::from_le_bytes)
+                .unwrap_or_default()
+        };
+        let over = |bytes, old: Option<&MetalBuffer>| {
+            self.allocate_over(HeldAs::Fixed, None, bytes, Some(Arc::clone(&range)), old)
+        };
+        let mut buffer = over(page, None)?;
+        for (at, four) in buffer
+            .as_bytes_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            four.copy_from_slice(&(7 * at as u32).to_le_bytes());
+        }
+        add_to(&mut buffer, words)?;
+        let longer = over(3 * page, Some(&buffer))?;
+        self.replace(std::slice::from_mut(&mut buffer), [(0, longer)]);
+        add_to(&mut buffer, 3 * words)?;
+        Ok((0..3 * words).all(|at| {
+            let place = at as u32;
+            word(&buffer, at) == if at < words { 9 * place } else { place }
+        }))
+    }
+
     fn allocate_with(
         &self,
         holding: HeldAs,
         promise: Option<&mut ClassPromise>,
         bytes: usize,
+    ) -> Result<MetalBuffer, MetalError> {
+        self.allocate_over(holding, promise, bytes, None, None)
+    }
+
+    /// The one road of every charged buffer: pages of Metal's own, or the start of `range`, where `shorter` already holds and
+    /// is charged for its own part.
+    fn allocate_over(
+        &self,
+        holding: HeldAs,
+        promise: Option<&mut ClassPromise>,
+        bytes: usize,
+        range: Option<Arc<ffi::Reserved>>,
+        shorter: Option<&MetalBuffer>,
     ) -> Result<MetalBuffer, MetalError> {
         if bytes == 0 {
             return Err(MetalError::EmptyBuffer);
@@ -738,23 +906,31 @@ impl MetalDevice {
         }
         let pages = bytes.next_multiple_of(ffi::page_bytes()).min(maximum);
         let account = self.accounts.account(holding);
-        let promised = promise.and_then(|promise| promise.take(pages as u64));
+        let (held, asked_before) =
+            shorter.map_or((0, 0), |old| (old.allocated_bytes(), old.charge.requested));
+        let more = pages.saturating_sub(held) as u64;
+        let promised = promise.and_then(|promise| promise.take(more));
         let grant = match (account, promised) {
             (Some(_), Some(part)) => Some(part),
             (Some(account), None) => Some(
                 account
-                    .request(pages as u64)
+                    .request(more)
                     .map_err(|_| MetalError::AllocationFailed { bytes })?,
             ),
             (None, _) => None,
         };
-        let Some(buffer) = self.device.new_shared_buffer(pages) else {
+        let made = match &range {
+            Some(range) => self.device.new_no_copy_buffer(range.address(), pages),
+            None => self.device.new_shared_buffer(pages),
+        };
+        let Some(buffer) = made else {
             if let (Some(account), Some(grant)) = (account, grant) {
                 account.cancelled(grant);
             }
             return Err(MetalError::AllocationFailed { bytes });
         };
-        let allocated = buffer.allocated_bytes();
+        let allocated = buffer.allocated_bytes().saturating_sub(held);
+        let counted = bytes - asked_before.min(bytes);
         let classed = grant
             .as_ref()
             .map_or(0, tenta_cache::one_budget::Grant::bytes);
@@ -771,7 +947,7 @@ impl MetalDevice {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.ledger.change(|totals| {
             totals.buffers += 1;
-            totals.requested_bytes += bytes;
+            totals.requested_bytes += counted;
             totals.allocated_bytes += allocated;
             totals.pooled_bytes += pooled;
         });
@@ -780,13 +956,35 @@ impl MetalDevice {
             buffer,
             charge: LedgerCharge {
                 requested: bytes,
+                counted,
                 allocated,
                 pooled,
                 classed: (holding, classed),
                 ledger: Arc::clone(&self.ledger),
                 accounts: Arc::clone(&self.accounts),
             },
+            twice: shorter.map(|_| Twice::of(held)),
+            range,
         })
+    }
+
+    /// **Puts each of `new` in the place it names in `buffers`**: another buffer, or a longer one over the same pages
+    /// ([`Self::lengthened`]), which then holds the charge of both. The device's count is of the new ones alone behind it.
+    /// Between command buffers: Metal orders two passes by the buffer they name, and these are two of them.
+    pub(crate) fn replace(
+        &self,
+        buffers: &mut [MetalBuffer],
+        new: impl IntoIterator<Item = (usize, MetalBuffer)>,
+    ) {
+        let twice: Vec<_> = new
+            .into_iter()
+            .map(|(place, new)| buffers[place].replace_by(new))
+            .collect();
+        // (a buffer leaves the device with the residency set's next changes)
+        if let Some(set) = &self.residency {
+            set.commit_removals();
+        }
+        drop(twice);
     }
 
     /// Compiles Metal Shading Language source at run time with the system compiler, in safe math
@@ -1692,6 +1890,19 @@ pub fn slots<const R: usize, const W: usize>(
     ))
 }
 
+/// **The threads that make a grown pool's pages resident**: 20 GB grown to 25 took one 227 ms on an M5 Max, four 82 and
+/// eight 83, and passes over the old buffers went on beside them (`evidence/TF-P02-142/apple-pool-growth-20261225.md`).
+const RESIDENCY_THREADS: usize = 4;
+
+/// The kernel of [`MetalDevice::grows_in_place`]: every word a place adds itself to.
+const GROWING_PROBE: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+kernel void add_place(device uint *words [[buffer(0)]], uint place [[thread_position_in_grid]]) {
+    words[place] += place;
+}
+";
+
 /// The SIMD width every kernel of this backend is written for.
 pub(crate) const SIMD_WIDTH: usize = 32;
 
@@ -1704,12 +1915,19 @@ pub struct MetalBuffer {
     /// keeps the buffer alive).
     _resident: Option<ffi::ResidentEntry>,
     buffer: ffi::MtlBuffer,
+    /// What the device counts twice while the shorter buffer this one was made over lives beside it.
+    twice: Option<Twice>,
     charge: LedgerCharge,
+    /// The reserved range whose start this buffer covers ([`MetalDevice::allocate_growing`]), let go last; `None` for pages
+    /// of Metal's own.
+    range: Option<Arc<ffi::Reserved>>,
 }
 
 /// One buffer's share of its device's ledger, returned when it drops.
 struct LedgerCharge {
     requested: usize,
+    /// The requested bytes the totals count for it: without those of the shorter buffer it was made over.
+    counted: usize,
     allocated: usize,
     /// The allocated bytes where a `Pool` account holds the buffer, else zero.
     pooled: usize,
@@ -1719,9 +1937,19 @@ struct LedgerCharge {
     accounts: Arc<DeviceAccounts>,
 }
 
+impl LedgerCharge {
+    /// What `shorter` was charged for, from now on this charge's.
+    fn absorb(&mut self, mut shorter: Self) {
+        self.counted += std::mem::take(&mut shorter.counted);
+        self.allocated += std::mem::take(&mut shorter.allocated);
+        self.pooled += std::mem::take(&mut shorter.pooled);
+        self.classed.1 += std::mem::take(&mut shorter.classed.1);
+    }
+}
+
 impl Drop for LedgerCharge {
     fn drop(&mut self) {
-        let (requested, allocated, pooled) = (self.requested, self.allocated, self.pooled);
+        let (requested, allocated, pooled) = (self.counted, self.allocated, self.pooled);
         self.ledger.change(|totals| {
             totals.buffers -= 1;
             totals.requested_bytes -= requested;
@@ -1736,6 +1964,30 @@ impl Drop for LedgerCharge {
 }
 
 impl MetalBuffer {
+    /// Puts `new` in this buffer's place ([`MetalDevice::replace`]) and answers what the device counts twice until the old
+    /// one has left it.
+    fn replace_by(&mut self, new: Self) -> Option<Twice> {
+        let old = std::mem::replace(self, new);
+        if let (Some(own), Some(before)) = (&self.range, &old.range)
+            && Arc::ptr_eq(own, before)
+        {
+            let Self {
+                _resident,
+                buffer,
+                charge,
+                ..
+            } = old;
+            drop((_resident, buffer));
+            self.charge.absorb(charge);
+        }
+        self.twice.take()
+    }
+
+    /// The bytes this buffer reaches in place, `None` for one that does not grow.
+    pub(crate) fn reach(&self) -> Option<usize> {
+        self.range.as_ref().map(|range| range.length())
+    }
+
     /// The bytes asked for when the buffer was made.
     pub fn byte_len(&self) -> usize {
         self.charge.requested

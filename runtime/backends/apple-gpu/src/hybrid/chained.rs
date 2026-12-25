@@ -89,10 +89,13 @@ impl HybridEngine {
         if self.pool.backing_for(reaches).is_some() {
             return Some("a chained step would back more of the pool");
         }
-        // a profiled pass is a command buffer a dispatch: a round waiting for its side rows would hold the queue's
-        // uncompleted buffers past its limit, and the host thread that stages the rows would block opening the next one
-        if crate::device::profiling() {
-            return Some("a profiled pass (one dispatch a command buffer) takes no chained step");
+        // these two diagnostics commit a command buffer a dispatch or a barrier: a round waiting for its side rows would
+        // hold the queue's uncompleted buffers past its limit, and the host thread that stages the rows would block opening
+        // the next one
+        if crate::device::profiling() || crate::device::segmenting() {
+            return Some(
+                "a profiled pass (a command buffer a dispatch or a barrier) takes no chained step",
+            );
         }
         None
     }

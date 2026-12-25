@@ -34,6 +34,7 @@ pub mod geometry;
 pub mod graph;
 pub mod image_rows;
 pub mod imrope;
+pub mod layer_prices;
 pub mod manifest;
 pub mod mixed;
 pub mod nano_tower;

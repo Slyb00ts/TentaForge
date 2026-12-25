@@ -365,7 +365,42 @@ mod metal {
         }
     }
 
-    /// Unmaps what [`map_shared_read`] mapped.
+    /// **The address space of a buffer that grows**: `length` bytes reserved at once, private and anonymous, in one region
+    /// of the process's memory. A page is taken only once it is written or made resident. Unmapped when dropped, so the
+    /// holder keeps it past every buffer over it.
+    pub(crate) struct Reserved {
+        at: usize,
+        length: usize,
+    }
+
+    impl Reserved {
+        /// `length` bytes reserved, or `None` where the system refuses.
+        pub(crate) fn of(length: usize) -> Option<Self> {
+            // SAFETY: a fresh mapping at an address the system picks; PROT_READ | PROT_WRITE = 3, MAP_PRIVATE |
+            // MAP_ANON = 0x1002, no file.
+            let at = unsafe { mmap(ptr::null_mut(), length, 3, 0x1002, -1, 0) };
+            (at as isize != -1 && !at.is_null()).then_some(Self {
+                at: at as usize,
+                length,
+            })
+        }
+
+        pub(crate) const fn address(&self) -> usize {
+            self.at
+        }
+
+        pub(crate) const fn length(&self) -> usize {
+            self.length
+        }
+    }
+
+    impl Drop for Reserved {
+        fn drop(&mut self) {
+            unmap(self.at, self.length);
+        }
+    }
+
+    /// Unmaps what [`map_shared_read`] or [`Reserved::of`] mapped.
     pub(crate) fn unmap(at: usize, length: usize) {
         // SAFETY: `at` and `length` are a mapping this process made and no buffer still names.
         unsafe { munmap(at as *mut c_void, length) };

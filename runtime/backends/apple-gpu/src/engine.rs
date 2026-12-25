@@ -31,6 +31,7 @@ mod chained;
 /// with the ring's head where the commit before them left it; a ring pool's wide word is this many prompt words.
 pub(crate) const PIPELINED_PROMPT_PASSES: usize = chained::CHAIN_LANES + 1;
 pub(crate) use chained::{BehindWait, ChainLanes, ChainPass, ChainRound, PassOutcome};
+mod cut;
 mod dflash;
 pub(crate) mod gemma4;
 pub(crate) mod picks;
@@ -38,6 +39,7 @@ mod seat_image;
 mod token_int8;
 mod transfer;
 
+use crate::pass_scratch::PassScratch;
 pub(crate) use crate::platform::{PassAnswers, Pick};
 pub(crate) use picks::{PickBuffers, encode_picks, read_answers, stage_picks};
 
@@ -301,7 +303,7 @@ pub(crate) struct DenseEngine {
     /// **The pass's working buffers, kept from pass to pass** (the memory contract's C1.3: one scratch, not a set allocated
     /// every pass): one a role, [`PASS_ROLES`] of them in the set's order, each the widest a pass has asked of it, but the split
     /// attention's partials (they grow with the rows' context), the W8A8 scratch and the capture, kept up to [`kept_bound`].
-    scratch: crate::pass_scratch::PassScratch,
+    scratch: PassScratch,
     /// **The split attention's partials the scratch keeps**: [`crate::placement::PASS_PARTIALS_KEPT_BYTES`], or a verify's
     /// partials at the pool's window once a drafter is attached ([`Self::keep_verify_partials`]; the coordinator's ruling
     /// of 2026-12-04: the growth is charged with the drafter, and a start that cannot verify keeps none).
@@ -319,14 +321,16 @@ pub(crate) struct DenseEngine {
     /// **The stream window a pass reads a seat's blocks on the disk tier through** (ADR-0069 B3, commit 3), cut only
     /// where the pool has a disk store ([`Self::cut_stream_window`]).
     stream_window: Option<kv_stream::StreamWindow>,
-    /// **Gemma 4's prompt pass cut by its layers** (ABI 80, [`gemma4::PromptCuts`]).
-    cuts: gemma4::PromptCuts,
+    /// **The prompt pass cut by its layers** (ABI 80, [`cut::PromptCuts`]).
+    cuts: cut::PromptCuts,
 }
 
 /// **The dense pass's working roles, in the order its set holds them**: the eight row roles (hidden, spare, normed, query,
 /// key, value, attended, projected), the three feed-forward roles, the last normed rows, the logits, the tokens, the rotary
 /// table, the split attention's partials, the half copy, the three W8A8 roles and the capture.
 const PASS_ROLES: usize = 21;
+/// The role a pass of the Llama family's program writes its drafter's taps into, the last of [`PASS_ROLES`].
+const CAPTURE_ROLE: usize = PASS_ROLES - 1;
 
 /// **One run of a pass**: its seat, where it starts, how many rows it has and where they start among the pass's rows.
 #[derive(Clone, Copy, Debug)]
@@ -377,12 +381,12 @@ pub(crate) fn dense_i8_candidates(plan: &DensePlan) -> Vec<Plane> {
 /// roles and the half copy whatever a pass asked; the split attention's partials (`15`) up to `partials`, their priced
 /// figure (`DenseEngine::partials_kept`); the W8A8
 /// scratch (`17` to `19`) as the one-word placeholder of a pass that does not use them, a pass that does cutting its own
-/// for itself alone; the capture (`20`) up to `capture` (`DenseEngine::capture_kept`).
+/// for itself alone; the capture ([`CAPTURE_ROLE`]) up to `capture` (`DenseEngine::capture_kept`).
 const fn kept_bound(role: usize, partials: u64, capture: u64) -> u64 {
     match role {
         15 => partials,
         17..=19 => crate::placement::PASS_PLACEHOLDER_BYTES,
-        20 => capture,
+        CAPTURE_ROLE => capture,
         _ => u64::MAX,
     }
 }
@@ -570,9 +574,14 @@ impl DenseEngine {
             pool.hold_under(device.budget_ledger(), bytes, cache_buffers, page)?;
         }
         let mut caches = Vec::with_capacity(2 * pool_rows);
+        let whole = pool.paging_at(pool.pool_blocks())?;
         for _ in 0..pool_rows {
-            caches.push(device.allocate_as(pool.holding(), paging.key_cache_bytes())?);
-            caches.push(device.allocate_as(pool.holding(), paging.value_cache_bytes())?);
+            for (bytes, reach) in [
+                (paging.key_cache_bytes(), whole.key_cache_bytes()),
+                (paging.value_cache_bytes(), whole.value_cache_bytes()),
+            ] {
+                caches.push(device.allocate_growing(pool.holding(), bytes, reach)?);
+            }
         }
         // **Two staging slots in the pass's set**, after the caches, when layers stream: a pass
         // reads a streamed layer from the slot its unit was staged into, and the slots are written
@@ -635,14 +644,14 @@ impl DenseEngine {
             capture_stash: None,
             draft_gate: dflash::DraftGate::default(),
             dflash_ring_bytes: 0,
-            scratch: crate::pass_scratch::PassScratch::new(pass_roles),
+            scratch: PassScratch::new(pass_roles),
             partials_kept: crate::placement::PASS_PARTIALS_KEPT_BYTES,
             verify_partials: crate::placement::PASS_PARTIALS_KEPT_BYTES,
             verifies: false,
             capture_kept: crate::placement::PASS_PLACEHOLDER_BYTES,
             pass_chunk: crate::placement::METAL_PROMPT_PASS,
             stream_window: None,
-            cuts: gemma4::PromptCuts::default(),
+            cuts: cut::PromptCuts::default(),
         })
     }
 
@@ -1352,16 +1361,20 @@ impl DenseEngine {
                 .plan_down(target, || crate::seats::device_can_give(device))?;
             let regrown = self.recut_caches(device, paging, moves)?;
             self.pool.commit(target)?;
-            for (place, buffer) in regrown.into_iter().enumerate() {
-                self.caches[place] = buffer;
-            }
+            device.replace(&mut self.caches, regrown.into_iter().enumerate());
             return Ok(());
         }
         // **a growth past what the device can give is refused before it is made, and before it is charged** (plan
-        // 3.5; [`crate::seats::SeatPool::plan_up`]): the new buffers are cut while the old ones live, so their whole bytes
-        // are the peak, and the device's room counts what the ledger backs, so a charged growth would be counted twice
+        // 3.5; [`crate::seats::SeatPool::plan_up`]): the device's room counts what the ledger backs, so a charged growth
+        // would be counted twice
         let free = || crate::seats::device_can_give(device);
-        self.pool.plan_up(target, free)?;
+        let paging = self.pool.paging_at(target)?;
+        let in_place = crate::seats::grow_in_place(
+            self.cache_cuts(paging)?
+                .iter()
+                .map(|&(cache, bytes, _)| (cache, bytes)),
+        );
+        self.pool.plan_up(target, in_place, free)?;
         let charged = self.pool.budget_caches();
         // the budget is charged next: a growth past it is refused before anything is cut
         self.pool.commit(target)?;
@@ -1372,9 +1385,7 @@ impl DenseEngine {
             .map_or(0, |(now, was)| now.saturating_sub(was));
         match self.recut_caches(device, self.pool.paging(), moves) {
             Ok(regrown) => {
-                for (place, buffer) in regrown.into_iter().enumerate() {
-                    self.caches[place] = buffer;
-                }
+                device.replace(&mut self.caches, regrown.into_iter().enumerate());
                 Ok(())
             }
             Err(error) => {
@@ -1392,19 +1403,29 @@ impl DenseEngine {
         paging: crate::shape::KvPaging,
         moves: &[(u32, u32)],
     ) -> AppleResult<Vec<MetalBuffer>> {
-        let mut regrown = Vec::with_capacity(2 * self.pool_rows());
-        for place in 0..2 * self.pool_rows() {
-            let old = self.caches.get(place).ok_or(AppleRefusal::OutOfRange)?;
-            let (bytes, block) = if place % 2 == 0 {
-                (paging.key_cache_bytes(), paging.key_block_bytes())
-            } else {
-                (paging.value_cache_bytes(), paging.value_block_bytes())
-            };
-            let mut new = crate::seats::regrown(device, self.pool.holding(), old, bytes)?;
-            crate::seats::copy_moved_blocks(old, &mut new, moves, block)?;
-            regrown.push(new);
-        }
-        Ok(regrown)
+        crate::seats::recut_set(
+            device,
+            self.pool.holding(),
+            &self.cache_cuts(paging)?,
+            moves,
+        )
+    }
+
+    /// Every key and value cache with its bytes under `paging` and those of a block of it.
+    fn cache_cuts(
+        &self,
+        paging: crate::shape::KvPaging,
+    ) -> AppleResult<Vec<(&MetalBuffer, usize, usize)>> {
+        (0..2 * self.pool_rows())
+            .map(|place| {
+                let old = self.caches.get(place).ok_or(AppleRefusal::OutOfRange)?;
+                Ok(if place % 2 == 0 {
+                    (old, paging.key_cache_bytes(), paging.key_block_bytes())
+                } else {
+                    (old, paging.value_cache_bytes(), paging.value_block_bytes())
+                })
+            })
+            .collect()
     }
 
     /// **Makes room under the pool's budget for a record of `bytes`** (`OneBudget(P)`): the caches
@@ -1920,7 +1941,7 @@ impl DenseEngine {
         // cut by its layers): the layers it runs within the word's budget, from where a cut of the same call left it,
         // read before the seat moves; a pass that goes on leaves the seat where it stands (its blocks past it mapped by
         // the segment before)
-        let segment = self.gemma4_cut_segment(seat, first, tokens, chunk, pick);
+        let segment = self.cut_segment_of(seat, first, tokens, chunk, pick);
         if !segment.is_some_and(|segment| segment.from > 0) {
             self.pool.step_at(seat, first)?;
         }
@@ -2054,6 +2075,7 @@ impl DenseEngine {
                 (gpu_seconds * 1e9) as u64,
             );
         }
+        self.cuts.committed(infos.iter().map(|info| info.seat));
         for info in infos {
             self.pool.set_held(info.seat, info.first + info.count);
             self.pool
@@ -2081,6 +2103,9 @@ impl DenseEngine {
         if matches!(self.program, EngineProgram::Gemma4(_)) {
             return self.run_gemma4_pass(device, arena, runs, verify, picked);
         }
+        // **(ABI 80) the layers this pass runs** where `step_from` cuts a lone prompt chunk's one pass
+        let segment = self.cuts.take_segment(runs.len() == 1 && !verify);
+        let segment_began = std::time::Instant::now();
         let (infos, tokens) = self.admit_pass(device, runs)?;
         let count = tokens.len();
         if let Some(stream) = self.stream.as_mut() {
@@ -2130,6 +2155,10 @@ impl DenseEngine {
         };
         let hidden_u32 = narrow(hidden, "width")?;
         let bytes = |elements: usize| elements * count * 4;
+        let (from, to) = segment.map_or((0, layer_count), |segment| (segment.from, segment.to));
+        let (goes_on, cutting) = (from > 0, to < layer_count);
+        self.cuts
+            .begin(infos.iter().map(|info| info.seat), segment)?;
 
         let mut positions: Vec<u32> = Vec::with_capacity(count);
         for info in &infos {
@@ -2270,15 +2299,12 @@ impl DenseEngine {
         let partials_slot = slot(15);
         let half_slot = slot(16);
         self.i8_slots.set((slot(17), slot(18), slot(19)));
-        let capture_slot = slot(20);
+        let capture_slot = slot(CAPTURE_ROLE);
         // (a pass none of whose seats feeds the drafter, every one let go by the idle rule, captures nothing)
-        let capture_layers = if self.dflash_follows()
-            && self.dflash_pass_feeds(infos.iter().map(|info| (info.seat, info.first)))
-        {
-            self.dflash_capture_layers()
-        } else {
-            Vec::new()
-        };
+        let capture_layers = self.segment_captures(segment, &infos);
+        // (ABI 80) a cut pass's segments write the drafter's taps into a buffer of their own
+        let cuts_capture = segment.is_some() && !capture_layers.is_empty();
+        let capture_bytes = (capture_layers.len() * hidden * count * 4).max(4);
         let [i8_codes, i8_scales, i8_sums] = self.i8.as_ref().map_or([4; 3], |planes| {
             planes.scratch(count).map(|bytes| bytes.max(4))
         });
@@ -2301,7 +2327,8 @@ impl DenseEngine {
                 feed_forward,
                 feed_forward,
             ] {
-                set.push(self.scratch.take(device, role, bytes(elements))?);
+                let own = self.scratch.take(device, role, bytes(elements))?;
+                set.push(self.cuts.resume(goes_on, role, own));
                 role += 1;
             }
             set.push(self.scratch.take(device, 11, hidden * answered * 4)?);
@@ -2335,20 +2362,7 @@ impl DenseEngine {
                 (hidden.max(feed_forward) * count * 2).max(4),
             )?);
             // The W8A8 product's codes, their blocks' scales and their blocks' sums.
-            for (role, bytes) in [
-                (17, i8_codes),
-                (18, i8_scales),
-                (19, i8_sums),
-                // The residual rows of the layers a DFlash drafter reads, layer after layer.
-                (
-                    20,
-                    if capture_layers.is_empty() {
-                        4
-                    } else {
-                        capture_layers.len() * hidden * count * 4
-                    },
-                ),
-            ] {
+            for (role, bytes) in [(17, i8_codes), (18, i8_scales), (19, i8_sums)] {
                 set.push(self.scratch.take_within(
                     device,
                     role,
@@ -2356,13 +2370,28 @@ impl DenseEngine {
                     kept_bound(role, self.partials_kept, self.capture_kept),
                 )?);
             }
+            // The residual rows of the layers a DFlash drafter reads, layer after layer.
+            set.push(if cuts_capture {
+                self.cuts.take_capture(goes_on, capture_bytes)?
+            } else {
+                self.scratch.take_within(
+                    device,
+                    CAPTURE_ROLE,
+                    capture_bytes,
+                    kept_bound(CAPTURE_ROLE, self.partials_kept, self.capture_kept),
+                )?
+            });
 
+            if goes_on {
+                self.cuts.resumed();
+            }
             // the streamed pass's carry, after the kept roles (taken back before they are)
             if let Some(carry) = carry.take() {
                 set.push(carry);
             }
 
-            let mut next = 0_usize;
+            // (a cut pass runs its segment's layers, from the residual rows the segment before kept)
+            let mut next = from;
             loop {
                 // **Stage what this command buffer reads**, up to the first streamed layer whose
                 // slot the open plan already names.
@@ -2384,7 +2413,7 @@ impl DenseEngine {
                 }
                 let mut sources = Vec::new();
                 let mut end = next;
-                while end < layer_count {
+                while end < to {
                     let source = match (self.stream.as_ref(), arena.stream) {
                         (Some(stream), Some((_, tiers))) => match stream.driver.step(end, tiers) {
                             StreamStep::Arena => LayerSource::Arena,
@@ -2712,11 +2741,11 @@ impl DenseEngine {
                     stream.driver.cut();
                 }
                 next = end;
-                if end == layer_count {
+                if end == to {
                     break;
                 }
             }
-            if headless {
+            if headless || cutting {
                 return Ok(PassAnswers {
                     vocabulary,
                     ..PassAnswers::default()
@@ -2744,15 +2773,35 @@ impl DenseEngine {
         if let (Some(carry), Some(window)) = (carry.take(), self.stream_window.as_mut()) {
             window.keep_carry(carry);
         }
-        self.capture = if !capture_layers.is_empty() && outcome.is_ok() && set.len() > capture_slot
-        {
-            Some(set.remove(capture_slot))
-        } else {
-            None
-        };
+        self.capture = None;
+        // (ABI 80) the taps a cut segment captured, held with the cut
+        let mut cut_taps = None;
+        if set.len() > capture_slot {
+            if cuts_capture {
+                (cut_taps, self.capture) = self.cuts.land_capture(
+                    set.remove(capture_slot),
+                    (cutting, outcome.is_ok()),
+                    &mut self.scratch,
+                    CAPTURE_ROLE,
+                );
+            } else if !capture_layers.is_empty() && outcome.is_ok() {
+                self.capture = Some(set.remove(capture_slot));
+            }
+        }
         // the pass's working buffers go back to the scratch, the per-pass ones with the set
         // (a capture a drafter reads was taken out of the set above: the roles after it do not move, it is the last)
+        // (a segment that stops before the last layer keeps its residual rows for the next, a spare in their place)
+        let mut kept = Vec::new();
         for (role, buffer) in set.drain(base..).enumerate() {
+            if role == 0
+                && cutting
+                && outcome.is_ok()
+                && let Some(spare) = self.cuts.take_spare(buffer.byte_len())
+            {
+                kept.push((role, buffer));
+                self.scratch.keep(role, spare);
+                continue;
+            }
             self.scratch.keep_within(
                 role,
                 buffer,
@@ -2763,7 +2812,39 @@ impl DenseEngine {
         self.caches = set;
         self.rows_mode = false;
         self.one_row_pass = false;
-        let answer = outcome?;
+        let answer = match outcome {
+            Ok(answer) => answer,
+            Err(refusal) => {
+                // (a resumed cut refused while its rows were entering the set may have handed them to the scratch)
+                if goes_on {
+                    self.cuts.drop_held();
+                }
+                return Err(refusal);
+            }
+        };
+        // **a cut segment committed nothing** (ABI 80): the call goes on from the layer it reached, the seat where it stood
+        if let Some(segment) = segment {
+            #[cfg(test)]
+            {
+                self.cuts.segments_run += 1;
+            }
+            if cutting {
+                let info = infos[0];
+                let cut = cut::HeldCut {
+                    seat: info.seat,
+                    first: info.first,
+                    tokens,
+                    pick: picked.first().copied().unwrap_or_default(),
+                    rows: self.seat_rows(info.seat).unwrap_or_default(),
+                    next: segment.to,
+                    kept,
+                    capture: cut_taps,
+                };
+                return Err(self.cuts.stop(segment, (segment_began, count), cut, 1));
+            }
+        } else {
+            self.cuts.ran_whole(&infos, layer_count, segment_began);
+        }
         self.commit_pass(&infos, gpu_seconds);
         if self.dflash.is_some() {
             let chosen: Vec<(usize, usize, usize)> = infos

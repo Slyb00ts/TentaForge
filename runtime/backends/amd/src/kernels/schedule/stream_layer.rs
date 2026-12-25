@@ -24,6 +24,7 @@ use std::io;
 
 use tenta_core_types::ModelShape;
 
+use crate::kernels::int4_attention::PREFILL_TOKEN_TILE;
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
 use crate::kernels::stream::{
@@ -118,18 +119,30 @@ pub(crate) struct StreamLayout {
 }
 
 /// **What a prompt pass cut at a layer's end keeps between its segments** (ABI 80, ADR-0013 amendment of 2026-12-10 on a
-/// prompt pass cut by its layers), its own allocation beside the stream's, in bytes from its start: the stream rows, the
-/// `hidden` rows (the pending write's `y`) and the mix rows (the write's sigmoid inputs, every plane), which the passes
-/// run between the segments write over, and the seat's record the cut pass walks in place of the seat's own
-/// ([`CutRecord`]). Cut and priced only for a load that can cut ([`CutLayout::of`]).
+/// prompt pass cut by its layers), its own allocation beside the engine's, in bytes from its start: the `hidden` rows (the
+/// residual, or a routed stream's pending write's `y`), a routed stream's own rows ([`CutStream`]) or a hybrid drafter's
+/// projected context, which the passes run between the segments write over, and the seat's record the cut pass walks in
+/// place of the seat's own ([`CutRecord`]).
+/// Cut and priced only for a load that can cut ([`CutLayout::of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CutLayout {
-    pub(crate) stream: u64,
+    /// `None` for a hybrid without a stream: its layers hand on the residual rows alone.
+    pub(crate) stream: Option<CutStream>,
     pub(crate) hidden: u64,
-    pub(crate) mix: u64,
+    /// What a drafter attached to a hybrid has projected of the layers behind the cut
+    /// (`Drafter::context_between_captures`); `None` for a routed stream.
+    pub(crate) context: Option<u64>,
     pub(crate) record: CutRecord,
     /// The allocation's bytes.
     pub(crate) bytes: u64,
+}
+
+/// **What a routed stream's cut keeps besides** ([`CutLayout`]): the stream rows and the mix rows (the pending write's
+/// sigmoid inputs, every plane).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutStream {
+    pub(crate) rows: u64,
+    pub(crate) mix: u64,
 }
 
 /// **What a load is, as far as whether it cuts its prompt passes** ([`CutLayout::of`]): known alike to the placement
@@ -152,33 +165,40 @@ pub(crate) struct CutLoad {
 
 impl CutLayout {
     /// **The one predicate of a load that cuts a lone prompt pass at a layer's end** (ABI 80), and the regions it keeps,
-    /// `None` for every other load (nothing is cut or priced for it): a routed stream's recurrent model of every layer
-    /// (one card, or a rank of a tensor group), its cache half precision and no disk tier below it, whose stream, `hidden` and mix rows (of `stream`'s
-    /// layout) and whole record move by whole copy granules. What only a served engine knows (a
-    /// drafter attached after the load, a priced timing, a seat's rows that are not plain text) is asked again at each
-    /// pass (`ScheduleEngine::cuts_prompt_passes`).
+    /// `None` for every other load (nothing is cut or priced for it): a recurrent model of every layer on one card, a
+    /// routed stream's also as a rank of a tensor group, its cache half precision and no disk tier below it, whose rows
+    /// (`stream`'s, else the `pass` rows of a hybrid without one) and whole record move by whole copy granules. What only
+    /// a served engine knows (a drafter attached after the load, a priced timing, a seat's rows that are not plain text)
+    /// is asked again at each pass (`ScheduleEngine::cuts_prompt_passes`).
     #[must_use]
-    pub(crate) fn of(shape: &ModelShape, stream: &StreamLayout, load: CutLoad) -> Option<Self> {
+    pub(crate) fn of(
+        shape: &ModelShape,
+        (stream, pass): (Option<&StreamLayout>, usize),
+        load: CutLoad,
+    ) -> Option<Self> {
         let recurrent = shape
             .recurrence
             .as_ref()
             .is_some_and(|recurrence| recurrence.attention_layers(shape.layers) < shape.layers);
         let record = cut_record_bytes(shape);
-        let (rows_stream, rows_hidden, mix) = (
-            stream.rows * stream.width * 4,
-            stream.rows * stream.hidden * 4,
-            stream.slices * stream.mix_slice * 4,
-        );
+        let rows = stream.map_or(pass, |stream| stream.rows);
         let whole = |bytes: usize| bytes.is_multiple_of(super::COPY_GRANULE);
-        if !(shape.stream.is_some()
-            && recurrent
+        // (a pass's residual rows go in tiles, whatever a row's width: the 27B's row is two and a half granules)
+        let whole_rows = whole(PREFILL_TOKEN_TILE * shape.hidden * 4)
+            && stream.is_none_or(|stream| {
+                whole(stream.width * 4)
+                    && whole(stream.hidden * 4)
+                    && whole(stream.slices * stream.mix_slice * 4)
+            });
+        if !(recurrent
+            && shape.stream.is_some() == stream.is_some()
             && load.every_layer
+            // (a hybrid's ranks leave a sum half added between two layers, which no cut keeps)
+            && !(load.group && stream.is_none())
             && !load.grid
             && !load.fp8_cache
             && !load.disk_tier
-            && whole(stream.width * 4)
-            && whole(stream.hidden * 4)
-            && whole(mix)
+            && whole_rows
             && whole(record))
         {
             return None;
@@ -189,16 +209,21 @@ impl CutLayout {
             at = (at + bytes as u64).next_multiple_of(256);
             start
         };
-        let stream_at = take(rows_stream);
-        let hidden = take(rows_hidden);
-        let mix = take(mix);
+        let stream_rows = stream.map(|stream| take(rows * stream.width * 4));
+        let hidden = take(rows * shape.hidden * 4);
+        let context = stream.is_none().then(|| take(rows * shape.hidden * 4));
+        let kept = stream.zip(stream_rows).map(|(stream, rows)| CutStream {
+            rows,
+            mix: take(stream.slices * stream.mix_slice * 4),
+        });
         // one record a run of the widest packed pass the stream was cut for (ABI 82): a pass of `rows` rows packs at
         // most `rows / CHUNK_TOKENS` whole chunks a cut walks
-        // (a group's rank walks the lone pass's one record)
-        let records = if load.group {
+        // (a group's rank walks the lone pass's one record, and so does a hybrid, whose packed passes the host never
+        // offers a budget: `tenta`'s `backend::packed_cut`)
+        let records = if load.group || stream.is_none() {
             1
         } else {
-            (stream.rows / crate::kernels::working::CHUNK_TOKENS).max(1)
+            (rows / crate::kernels::working::CHUNK_TOKENS).max(1)
         };
         let stride =
             (record + super::record_layout::STATE_TAIL_BYTES as usize).next_multiple_of(256);
@@ -209,9 +234,9 @@ impl CutLayout {
             records,
         };
         Some(Self {
-            stream: stream_at,
+            stream: kept,
             hidden,
-            mix,
+            context,
             record,
             bytes: at,
         })
@@ -451,16 +476,16 @@ pub(crate) fn stream_working_bytes(shape: &ModelShape, rows: usize, window: usiz
 }
 
 /// **The regions a cut prompt pass keeps as a working set prices them** ([`CutLayout::of`]): one allocation for a load
-/// that cuts, none for any other.
+/// that cuts, none for any other, of passes of `pass` rows (a stream's buffers hold `stream_rows`).
 #[must_use]
 pub(crate) fn cut_working_bytes(
     shape: &ModelShape,
-    rows: usize,
+    (pass, stream_rows): (usize, usize),
     window: usize,
     load: CutLoad,
 ) -> Vec<u64> {
-    StreamLayout::of(shape, rows, window)
-        .and_then(|stream| CutLayout::of(shape, &stream, load))
+    let stream = StreamLayout::of(shape, stream_rows, window);
+    CutLayout::of(shape, (stream.as_ref(), pass), load)
         .map(|cut| vec![allocation_bytes(cut.bytes)])
         .unwrap_or_default()
 }
@@ -483,6 +508,36 @@ impl CutScratch {
     /// The device address of a region at `offset` of the allocation.
     pub(super) fn at(&self, offset: u64) -> u64 {
         self.buffer.va() + offset
+    }
+
+    /// **The rows a cut of `count` rows keeps between two segments**: where each lies in the pass's own buffers, where its
+    /// copy lies here, and its bytes. The `hidden` rows, and a routed stream's own rows and mix rows.
+    pub(super) fn rows(
+        &self,
+        work: &super::Scratch,
+        count: usize,
+        hidden: usize,
+    ) -> Vec<(u64, u64, usize)> {
+        let mut rows = Vec::with_capacity(3);
+        if let (Some(stream), Some(kept)) = (work.stream.as_ref(), self.layout.stream) {
+            let layout = &stream.layout;
+            rows.push((
+                stream.at(layout.stream),
+                self.at(kept.rows),
+                count * layout.width * 4,
+            ));
+            rows.push((
+                stream.at(layout.mix),
+                self.at(kept.mix),
+                layout.slices * layout.mix_slice * 4,
+            ));
+        }
+        rows.push((
+            work.core.hidden.va(),
+            self.at(self.layout.hidden),
+            count * hidden * 4,
+        ));
+        rows
     }
 }
 
@@ -1243,9 +1298,9 @@ pub(crate) mod tests {
     }
 
     /// **The regions a cut prompt pass keeps are cut and priced only for a load that can cut** (ABI 80): a load of every
-    /// layer (one card or a group's rank), a half-precision cache and no disk tier answer them, apart and inside their
-    /// allocation, a rank one record; a stage, a grid card, the FP8 cache, a disk tier and a shape without a
-    /// stream answer none, and the price is the cut's.
+    /// layer (one card, or a routed stream's group's rank), a half-precision cache and no disk tier answer them, apart and
+    /// inside their allocation, a rank and a hybrid without a stream one record; a stage, a grid card, the FP8 cache, a disk
+    /// tier, a hybrid's rank and a shape without a recurrence answer none, and the price is the cut's.
     ///
     /// **Mutation caught.** The predicate answering a region for a load of any one of those kinds (81.8 MB priced and
     /// held for a load that never cuts), or the price read off another predicate than the cut's.
@@ -1260,11 +1315,13 @@ pub(crate) mod tests {
             fp8_cache: false,
             disk_tier: false,
         };
-        let cut = CutLayout::of(&shape, &stream, cuts).expect("a load that cuts");
+        let cut = CutLayout::of(&shape, (Some(&stream), 256), cuts).expect("a load that cuts");
+        let kept = cut.stream.expect("a stream's rows");
+        assert_eq!(cut.context, None);
         let spans = [
-            (cut.stream, 256 * stream.width * 4),
+            (kept.rows, 256 * stream.width * 4),
             (cut.hidden, 256 * stream.hidden * 4),
-            (cut.mix, stream.slices * stream.mix_slice * 4),
+            (kept.mix, stream.slices * stream.mix_slice * 4),
             (cut.record.at, cut.record.bytes),
         ];
         for pair in spans.windows(2) {
@@ -1275,7 +1332,7 @@ pub(crate) mod tests {
         assert_eq!(cut.record.records, 1);
         // a stream cut for the packed pass walks one record a whole chunk it packs (ABI 82), each apart
         let wide = StreamLayout::of(&shape, 2_048, 32_768).expect("a stream shape");
-        let packed = CutLayout::of(&shape, &wide, cuts).expect("a load that cuts");
+        let packed = CutLayout::of(&shape, (Some(&wide), 256), cuts).expect("a load that cuts");
         assert_eq!(packed.record.records, 8);
         assert!(
             packed.record.stride
@@ -1283,14 +1340,14 @@ pub(crate) mod tests {
         );
         assert!(packed.record.copy(7) + packed.record.stride <= packed.bytes);
         assert_eq!(
-            cut_working_bytes(&shape, 256, 32_768, cuts),
+            cut_working_bytes(&shape, (256, 256), 32_768, cuts),
             vec![allocation_bytes(cut.bytes)]
         );
         // a group's rank walks one record whatever its pass (it cuts a lone pass alone, every rank at its rank 0's
         // layer)
         let rank = CutLayout::of(
             &shape,
-            &wide,
+            (Some(&wide), 256),
             CutLoad {
                 group: true,
                 ..cuts
@@ -1300,6 +1357,10 @@ pub(crate) mod tests {
         assert_eq!(rank.record.records, 1);
         assert_eq!((rank.stream, rank.hidden), (packed.stream, packed.hidden));
         assert!(rank.bytes < packed.bytes);
+        let mut hybrid = shape;
+        hybrid.stream = None;
+        // Qwen3.8 27B's width: a row of it is no whole number of the copy program's steps
+        hybrid.hidden = 5_120;
         for load in [
             CutLoad {
                 every_layer: false,
@@ -1319,11 +1380,32 @@ pub(crate) mod tests {
                 ..cuts
             },
         ] {
-            assert_eq!(CutLayout::of(&shape, &stream, load), None, "{load:?}");
-            assert!(cut_working_bytes(&shape, 256, 32_768, load).is_empty());
+            let of = |shape: &ModelShape, stream| CutLayout::of(shape, (stream, 256), load);
+            assert_eq!(of(&shape, Some(&stream)), None, "{load:?}");
+            assert_eq!(of(&hybrid, None), None, "{load:?}");
+            for shape in [&shape, &hybrid] {
+                assert!(cut_working_bytes(shape, (256, 256), 32_768, load).is_empty());
+            }
         }
-        let mut plain = shape;
-        plain.stream = None;
-        assert!(cut_working_bytes(&plain, 256, 32_768, cuts).is_empty());
+        // a hybrid without a stream keeps its residual rows, its drafter's context and one record, on a whole card alone
+        let own = CutLayout::of(&hybrid, (None, 256), cuts).expect("a hybrid that cuts");
+        assert_eq!((own.stream, own.record.records), (None, 1));
+        let context = own.context.expect("room for a drafter's context");
+        let rows = (256 * hybrid.hidden * 4) as u64;
+        assert!(own.hidden + rows <= context && context + rows <= own.record.at);
+        assert!(own.record.at + own.record.stride <= own.bytes);
+        assert_eq!(
+            cut_working_bytes(&hybrid, (256, 2_048), 32_768, cuts),
+            vec![allocation_bytes(own.bytes)]
+        );
+        let rank = CutLoad {
+            group: true,
+            ..cuts
+        };
+        assert_eq!(CutLayout::of(&hybrid, (None, 256), rank), None);
+        // and a model that folds no state cuts nothing here
+        let mut rewinds = hybrid;
+        rewinds.recurrence = None;
+        assert_eq!(CutLayout::of(&rewinds, (None, 256), cuts), None);
     }
 }

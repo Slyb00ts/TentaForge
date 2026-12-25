@@ -83,38 +83,6 @@ pub(crate) struct StreamPlaces {
     pub(crate) history: Option<usize>,
 }
 
-/// **One run of a prompt pass a cut left** (ABI 80; a packed pass's, ABI 82): its seat, its first position, its tokens
-/// and its pick, and what the seat held when the pass stopped (its block table row: a word that moved a block gives the
-/// cut up).
-pub(crate) struct CutRun {
-    seat: usize,
-    first: usize,
-    tokens: Vec<u32>,
-    pick: Pick,
-    blocks: Vec<u8>,
-}
-
-/// **A prompt pass a cut left at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its
-/// layers; a packed pass of several seats' chunks, ABI 82, the amendment of 2026-12-11): the call it goes on with (its
-/// runs, in call order), the layer it goes on from, and the stream's rows and their next norm the layers before it left
-/// (`STREAM` and `NORMED`, which the passes between its segments write over). The records it walks are
-/// [`MetalStream::walked`], one a run: no seat's own record is written before the pass's last segment.
-pub(crate) struct PassCut {
-    runs: Vec<CutRun>,
-    next: usize,
-    kept: Vec<MetalBuffer>,
-    /// The drafter's taps its segments captured ([`MetalStream::cut_capture`]), where a drafter follows the pass.
-    capture: Option<MetalBuffer>,
-}
-
-/// **The layers the next pass runs** (ABI 80): set by `step_from` for a pass it cuts, taken by the pass whatever it
-/// answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CutSegment {
-    pub(crate) from: usize,
-    pub(crate) to: usize,
-}
-
 /// **The rows a Stream pass answers** ([`HybridEngine::stream_pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PassAnswered {
@@ -171,44 +139,12 @@ pub(crate) struct MetalStream {
     side: StreamSideRows,
     index_planes: Vec<Option<Plane>>,
     scratch: crate::pass_scratch::PassScratch,
-    /// **The cut budget of the prompt word being run** (ABI 80): set by the plugin around a lone prompt chunk's
-    /// `prefill_rows`, `None` otherwise.
-    budget: Option<std::time::Duration>,
-    /// **The layers the next pass runs** ([`CutSegment`]), `None` every layer.
-    segment_next: Option<CutSegment>,
-    /// **The prompt pass a cut left** ([`PassCut`]), given up by any other pass naming its seat, by another cut's first
-    /// segment and by every word that moves the seat ([`HybridEngine::drop_cut_of`]).
-    pass_cut: Option<PassCut>,
-    /// **The two buffers a cut's kept rows trade places with**: `STREAM`'s and `NORMED`'s width at the widest pass, held
-    /// here while no cut is held (a held cut keeps the scratch's own two and the scratch these), so no pass between two
-    /// segments writes over the kept rows and none allocates.
-    cut_spares: Vec<MetalBuffer>,
-    /// **The records a cut prompt pass walks** in place of its seats' own (ABI 80; one a run of a packed pass, ABI 82):
-    /// each one buffer a recurrent place, as wide as a seat's, [`crate::stream_program::cut_walked_records`] of them. Its
-    /// first segment copies each run's seat's places in, every segment reads and writes them in the run's slots, and its
-    /// last copies them back over the seats' own, so a cut given up has nothing to give back.
-    walked: Vec<Vec<MetalBuffer>>,
-    /// **One layer's time on the last cut segment, and the rows of its pass**: how many layers the next segment runs
-    /// within its budget, a pass of other rows priced in proportion.
-    cut_layer_time: Option<(std::time::Duration, usize)>,
-    /// **The drafter's capture a cut prompt pass writes its taps into** (ABI 80, a DFlash drafter attached): the passes
-    /// run between its segments capture into the engine's own capture or the drafter's stash and leave this one alone,
-    /// and the pass's last segment copies it into the engine's capture, so the drafter follows the cut pass with the
-    /// taps an uncut pass captures. Cut at the first cut pass that follows a drafter (a chunk's rows of every tap,
-    /// priced with the drafter), held by [`PassCut::capture`] between segments.
-    cut_capture: Option<MetalBuffer>,
-    /// Tests: the segments the cut passes ran.
-    #[cfg(test)]
-    pub(crate) segments_run: usize,
     /// Tests: the layer a pass stops before, its stream left in the scratch's `STREAM` role (a layer-by-layer check).
     #[cfg(test)]
     pub(crate) cut_before: Option<usize>,
     /// Tests: whether the pass stopped at `cut_before` ran the bf16 road, its `STREAM` role then bf16 words.
     #[cfg(test)]
     pub(crate) cut_bf16: std::cell::Cell<bool>,
-    /// Tests: the layers every cut segment runs, in place of what its budget fits.
-    #[cfg(test)]
-    pub(crate) segment_layers: Option<usize>,
 }
 
 /// **The index product of one layer**: the query plane and the key plane read as one plane of
@@ -427,34 +363,24 @@ impl MetalStream {
             side,
             index_planes,
             scratch: crate::pass_scratch::PassScratch::new(ROLES),
-            budget: None,
-            segment_next: None,
-            pass_cut: None,
-            cut_spares: Vec::new(),
-            walked: Vec::new(),
-            cut_layer_time: None,
-            cut_capture: None,
-            #[cfg(test)]
-            segments_run: 0,
             #[cfg(test)]
             cut_before: None,
             #[cfg(test)]
             cut_bf16: std::cell::Cell::new(false),
-            #[cfg(test)]
-            segment_layers: None,
         })
     }
 
     /// **Cuts the pass's kept scratch** at the widest pass an engine of prompt passes of at most `chunk` rows over a
     /// window of `window` positions runs (`stream_program::stream_pass_scratch_buffers`, what the working set prices),
-    /// so a pass within it allocates nothing.
+    /// so a pass within it allocates nothing. Answers the widths of the two rows a cut pass keeps between its segments
+    /// (`STREAM`, `NORMED`; [`super::cut::PassCuts::make`]).
     pub(crate) fn cut_scratch(
         &mut self,
         device: &MetalDevice,
         rotary_dim: usize,
         chunk: u64,
         window: u64,
-    ) -> AppleResult<()> {
+    ) -> AppleResult<[usize; 2]> {
         let sizes = crate::stream_program::stream_pass_scratch(
             &self.figures,
             rotary_dim,
@@ -467,44 +393,7 @@ impl MetalStream {
                 .enumerate()
                 .map(|(role, bytes)| (role, *bytes as u64)),
         )?;
-        // (ABI 80) the two spares a cut's kept rows trade places with, at the kept `STREAM` and `NORMED` widths
-        self.drop_cut();
-        self.cut_spares.clear();
-        for role in [STREAM, NORMED] {
-            self.cut_spares.push(device.allocate(sizes[role].max(4))?);
-        }
-        Ok(())
-    }
-
-    /// **Cuts the records a prompt pass cut at a layer's end walks** (ABI 80, ABI 82, [`Self::walked`]): `records` of
-    /// them, each at the widths of `places` (the seat's recurrent places), what the working set prices beside the pass
-    /// scratch and the cut's spare rows ([`Self::cut_scratch`], `stream_program::stream_held`).
-    pub(crate) fn cut_walked_record(
-        &mut self,
-        device: &MetalDevice,
-        places: &[usize],
-        records: usize,
-    ) -> AppleResult<()> {
-        self.drop_cut();
-        self.walked.clear();
-        for _ in 0..records {
-            let record = places
-                .iter()
-                .map(|bytes| device.allocate((*bytes).max(4)))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.walked.push(record);
-        }
-        Ok(())
-    }
-
-    /// **Gives up the cut held**: its kept rows go back among the spares, its drafter's taps to their buffer.
-    fn drop_cut(&mut self) {
-        if let Some(cut) = self.pass_cut.take() {
-            self.cut_spares.extend(cut.kept);
-            if cut.capture.is_some() {
-                self.cut_capture = cut.capture;
-            }
-        }
+        Ok([sizes[STREAM], sizes[NORMED]])
     }
 
     /// **The bytes a replay row takes in each of the program's own buffers of a Replay record**, past the recurrent
@@ -517,17 +406,10 @@ impl MetalStream {
             .collect()
     }
 
-    /// Tests: the bytes the pass's kept scratch holds, in whole pages as Metal allocates them, and what a cut keeps.
+    /// Tests: the bytes the pass's kept scratch holds, in whole pages as Metal allocates them.
     #[cfg(test)]
     pub(crate) fn scratch_bytes(&self) -> usize {
         self.scratch.kept_bytes()
-            + self
-                .cut_spares
-                .iter()
-                .chain(self.walked.iter().flatten())
-                .chain(self.pass_cut.iter().flat_map(|cut| &cut.kept))
-                .map(MetalBuffer::allocated_bytes)
-                .sum::<usize>()
     }
 
     /// **Keeps `rows` for the next step word** (group 50 `StepSideRows`).
@@ -637,6 +519,13 @@ impl HybridEngine {
         }
     }
 
+    /// Tests: whether the passes stop before a layer of the test's.
+    pub(super) fn stops_at_a_tests_layer(&self) -> bool {
+        self.program
+            .as_deref()
+            .is_some_and(|program| program.cut_before.is_some())
+    }
+
     /// Tests: the last pass's stream (`[rows][branches · hidden]`), as the scratch kept it.
     pub(crate) fn last_stream(&self, rows: usize, width: usize) -> Vec<f32> {
         let values = rows * width;
@@ -693,163 +582,6 @@ impl HybridEngine {
                 )
             })?
             .stage_side_rows(rows)
-    }
-
-    /// **Sets the cut budget of the prompt word about to run** (ABI 80), `None` after it; an engine with no Stream
-    /// program runs every pass whole.
-    pub(crate) fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
-        if let Some(program) = self.program.as_deref_mut() {
-            program.budget = budget;
-        }
-    }
-
-    /// **Gives up the prompt pass a cut left on `seat`** (ABI 80; on any run's seat of a packed pass, ABI 82): a word
-    /// moved the seat, so the call's next prompt pass runs from the first layer. Nothing is given back: the cut pass
-    /// walked a copy of each run's seat's record.
-    pub(crate) fn drop_cut_of(&mut self, seat: usize) {
-        if let Some(program) = self.program.as_deref_mut()
-            && program
-                .pass_cut
-                .as_ref()
-                .is_some_and(|cut| cut.runs.iter().any(|run| run.seat == seat))
-        {
-            program.drop_cut();
-        }
-    }
-
-    /// Tests: the layers every cut segment runs from now on (`None`: what its budget fits).
-    #[cfg(test)]
-    pub(crate) fn set_cut_segment_layers(&mut self, layers: Option<usize>) {
-        if let Some(program) = self.program.as_deref_mut() {
-            program.segment_layers = layers;
-        }
-    }
-
-    /// Tests: the segments the cut passes ran so far.
-    #[cfg(test)]
-    pub(crate) fn cut_segments_run(&self) -> usize {
-        self.program
-            .as_deref()
-            .map_or(0, |program| program.segments_run)
-    }
-
-    /// Tests: whether a cut is held.
-    #[cfg(test)]
-    pub(crate) fn holds_a_cut(&self) -> bool {
-        self.program
-            .as_deref()
-            .is_some_and(|program| program.pass_cut.is_some())
-    }
-
-    /// **Whether the Stream program cuts a prompt pass of `seat`** (ABI 80; a run of a packed pass, ABI 82): whole on the
-    /// device (no streamed weights, no disk tier), no MTP head, DSpine drafter or feature dump following its passes (a
-    /// DFlash drafter's taps go to the cut's own capture, landed at its last segment, TF-P02-140), the cut's spare rows
-    /// and walked records cut ([`MetalStream::cut_walked_record`]), each recurrent place of the seat as wide as its walked
-    /// buffer and a whole number of the copy's four words, and no test's layer instrument.
-    fn cuts_prompt_passes(&self, seat: usize) -> bool {
-        // (the seat is brought in before its pass: its places are as wide as the active set's)
-        let Some(program) = self.program.as_deref() else {
-            return false;
-        };
-        #[cfg(test)]
-        if program.cut_before.is_some() {
-            return false;
-        }
-        self.pool.admit(seat).is_ok()
-            && self.stream.is_none()
-            && self.stream_window.is_none()
-            && self.mtp.is_none()
-            && self.dspine.is_none()
-            && self.dump.is_none()
-            && program.cut_spares.len() + program.pass_cut.as_ref().map_or(0, |cut| cut.kept.len())
-                == 2
-            && !program.walked.is_empty()
-            && program.walked.iter().all(|record| {
-                record.len() == self.recurrent.len()
-                    && self
-                        .recurrent
-                        .iter()
-                        .zip(record)
-                        .all(|(place, walked)| {
-                            self.seat.get(*place).is_some_and(|own| {
-                                own.byte_len() == walked.byte_len()
-                                    && own.byte_len().is_multiple_of(16)
-                            })
-                        })
-            })
-            // a DFlash drafter's cut capture is held, as wide as the live one (else the pass runs whole, never refused)
-            && (self.dflash.is_none()
-                || program
-                    .cut_capture
-                    .as_ref()
-                    .or_else(|| program.pass_cut.as_ref().and_then(|cut| cut.capture.as_ref()))
-                    .is_some_and(|own| own.byte_len() as u64 >= self.capture_kept))
-    }
-
-    /// **The layers a prompt pass of `runs` (`(seat, first, tokens, pick)` a run) runs before its cut** (ABI 80: a lone
-    /// prompt pass of one run; ABI 82: a packed pass of several seats' chunks): where the word carries a budget and the
-    /// program cuts every run's seat's pass ([`Self::cuts_prompt_passes`]), each run one pass of at most `chunk` rows, no
-    /// image rows, no more runs than the records it walks: the layers from where a cut of the same call (the same runs in
-    /// the same order, over the same blocks) left it (else the first) that fit the budget by the last cut's layer time,
-    /// priced at this pass's rows (an eighth of them before one was seen), at least one. `None` runs every layer, as
-    /// before. Read before any seat moves (its blocks are compared before any is mapped).
-    pub(super) fn cut_segment_of(
-        &self,
-        runs: &[(usize, usize, &[u32], Pick)],
-        chunk: usize,
-    ) -> Option<CutSegment> {
-        let program = self.program.as_deref()?;
-        let budget = program.budget?;
-        if runs.is_empty()
-            || runs.len() > program.walked.len()
-            || runs.iter().any(|&(seat, _, tokens, _)| {
-                tokens.is_empty() || tokens.len() > chunk || !self.cuts_prompt_passes(seat)
-            })
-        {
-            return None;
-        }
-        let layers = self.plan.layers.len();
-        let rows: usize = runs.iter().map(|run| run.2.len()).sum();
-        let from =
-            match &program.pass_cut {
-                Some(cut)
-                    if cut.runs.len() == runs.len()
-                        && cut.runs.iter().zip(runs).all(
-                            |(held, &(seat, first, tokens, pick))| {
-                                held.seat == seat
-                                    && held.first == first
-                                    && self.pool.held(seat) == first
-                                    && held.tokens == tokens
-                                    && held.pick == pick
-                                    && self
-                                        .pool
-                                        .row(seat)
-                                        .is_ok_and(|row| row.as_bytes() == held.blocks.as_slice())
-                            },
-                        ) =>
-                {
-                    cut.next
-                }
-                _ => 0,
-            };
-        let fit = program
-            .cut_layer_time
-            .map_or(layers / 8, |(layer, at_rows)| {
-                // a layer of this pass, priced from the last cut's layer at its rows
-                let layer = layer.as_nanos() * rows as u128 / at_rows.max(1) as u128;
-                usize::try_from(budget.as_nanos() / layer.max(1)).unwrap_or(layers)
-            });
-        #[cfg(test)]
-        let fit = program.segment_layers.unwrap_or(fit);
-        let to = from.saturating_add(fit.max(1)).min(layers);
-        (from > 0 || to < layers).then_some(CutSegment { from, to })
-    }
-
-    /// **Sets the layers the next pass runs** (ABI 80), taken by that pass.
-    pub(super) fn set_segment_next(&mut self, segment: Option<CutSegment>) {
-        if let Some(program) = self.program.as_deref_mut() {
-            program.segment_next = segment;
-        }
     }
 
     /// **Sets the Stream program's wide word** (`prompt-pass` `parameters[2]`) before the scratch is cut
@@ -1125,13 +857,6 @@ impl HybridEngine {
         Ok(())
     }
 
-    /// **Keeps the second capture a cut prompt pass's segments write** (the DFlash drafter's, cut at its attach).
-    pub(super) fn keep_cut_capture(&mut self, buffer: MetalBuffer) {
-        if let Some(program) = self.program.as_deref_mut() {
-            program.cut_capture = Some(buffer);
-        }
-    }
-
     /// Tests: the engine's capture as `f32` values (the last pass's taps, `stride` rows a tap), `None` where none is kept.
     #[cfg(test)]
     pub(crate) fn drafter_capture_values(&self) -> Option<Vec<f32>> {
@@ -1145,30 +870,6 @@ impl HybridEngine {
                 .map(|word| f32::from_le_bytes(*word))
                 .collect(),
         )
-    }
-
-    /// Tests: **the two capture buffers a Stream program's drafter holds**, by address: the live one the scratch keeps and
-    /// the cut one the program keeps (`None` where it is not where it rests between passes).
-    #[cfg(test)]
-    pub(crate) fn drafter_capture_buffers(&self) -> (Option<usize>, Option<usize>) {
-        let at = |buffer: &MetalBuffer| buffer.as_bytes().as_ptr() as usize;
-        (
-            self.scratch.kept(CAPTURE).map(at),
-            self.program
-                .as_deref()
-                .and_then(|program| program.cut_capture.as_ref())
-                .map(at),
-        )
-    }
-
-    /// **Lets the drafter's cut capture go** (the drafter detached), the one a held cut carries with it.
-    pub(super) fn drop_cut_capture(&mut self) {
-        if let Some(program) = self.program.as_deref_mut() {
-            program.cut_capture = None;
-            if let Some(cut) = program.pass_cut.as_mut() {
-                cut.capture = None;
-            }
-        }
     }
 
     /// **The order the delta rule reads its value heads in**: the Stream program's release form's, else llama.cpp's tiled
@@ -1311,36 +1012,12 @@ impl HybridEngine {
     ) -> AppleResult<(PassOutcome, f64)> {
         // before any refusal: a refused pass encoded nothing, and the callers read the flag to keep the seats' positions
         self.pass_encoded = false;
-        // **The layers this pass runs** (ABI 80): every one, or a cut prompt pass's segment; taken whatever it answers
-        let segment = self
-            .program
-            .as_deref_mut()
-            .and_then(|program| program.segment_next.take());
-        let segment_began = std::time::Instant::now();
-        let goes_on = segment.is_some_and(|segment| segment.from > 0);
-        let layers = self.plan.layers.len();
-        let cutting = segment.is_some_and(|segment| segment.to < layers);
-        if goes_on
-            && !self
-                .program
-                .as_deref()
-                .is_some_and(|program| program.pass_cut.is_some())
-        {
-            return Err(malformed(
-                "a prompt pass goes on from a cut this engine no longer holds".to_owned(),
-            ));
-        }
-        // a lone cut pass is its active seat's; a packed one (ABI 82) every run's own seat's, each walking a record
-        if segment.is_some()
-            && (verify
-                || (answered != PassAnswered::EachRun
-                    && (runs.len() != 1 || runs.iter().any(|run| run.seat != self.active))))
-        {
-            return Err(malformed(
-                "a cut prompt pass that is a verify, of another seat than the active one, or of several runs not packed"
-                    .to_owned(),
-            ));
-        }
+        // **The layers this pass runs** (ABI 80): every one, or a cut prompt pass's segment: a lone one is its active seat's,
+        // a packed one (ABI 82) every run's own seat's, each walking a record
+        let cuts = !verify
+            && (answered == PassAnswered::EachRun
+                || (runs.len() == 1 && runs.iter().all(|run| run.seat == self.active)));
+        let segment = self.take_segment(cuts)?;
         if runs.iter().any(|run| run.images.is_some()) {
             return Err(not_run("image rows"));
         }
@@ -1380,13 +1057,19 @@ impl HybridEngine {
         // the drafter passes over (ABI 48) captures nothing
         // (the shared idle rule) a pass none of whose seats feeds the drafter, every one held plain past its idle passes,
         // captures nothing
-        let capture_layers: Vec<usize> = if std::mem::take(&mut self.pass_over)
-            || !self.dflash_pass_feeds(runs.iter().map(|run| (run.seat, self.pool.held(run.seat))))
-        {
-            Vec::new()
-        } else {
-            self.dflash_capture_layers()
-        };
+        let passed_over = std::mem::take(&mut self.pass_over);
+        let capture_layers: Vec<usize> = self.segment_captures(segment, |engine| {
+            if passed_over
+                || !engine.dflash_pass_feeds(
+                    runs.iter()
+                        .map(|run| (run.seat, engine.pool.held(run.seat))),
+                )
+            {
+                Vec::new()
+            } else {
+                engine.dflash_capture_layers()
+            }
+        });
         // **A packed prompt pass** (`step_prompts`): every run a prompt chunk, the last row of each deciding run answered
         let each_run = answered == PassAnswered::EachRun;
         // each run's own pick (a cut keeps them: the call that goes on names the same)
@@ -1608,7 +1291,7 @@ impl HybridEngine {
             && self.mtp.is_none()
             && self.dspine.is_none()
             && self.dump.is_none();
-        let last_layer = layers - 1;
+        let last_layer = self.plan.layers.len() - 1;
         let pick_list = stage_picks(picked)?;
         let sizes = crate::stream_program::stream_pass_scratch(
             &f,
@@ -1646,55 +1329,13 @@ impl HybridEngine {
         };
         let picks = PickBuffers::staged(held_picks, device, self.pool.seats(), &pick_list)?;
         let pick_params = picks.params_offset();
-        // **A cut pass goes on, or is given up** (ABI 80): any other pass naming its seat gives it up, and so does another
-        // cut pass's first segment (one set of kept rows); a pass between its segments that names another seat keeps it.
-        let mut resumed: Option<PassCut> = None;
-        if let Some(program) = self.program.as_deref_mut() {
-            let gives_up = program.pass_cut.as_ref().is_some_and(|cut| {
-                (!goes_on
-                    && runs
-                        .iter()
-                        .any(|run| cut.runs.iter().any(|held| held.seat == run.seat)))
-                    || segment.is_some_and(|segment| segment.from == 0)
-            });
-            if gives_up {
-                program.drop_cut();
-            }
-            if goes_on {
-                resumed = program.pass_cut.take();
-            }
-        }
-        // the rows a cut kept, `STREAM` then `NORMED`, put in their roles' slots in place of the scratch's own
-        let mut kept_rows: Vec<MetalBuffer> = resumed
-            .as_mut()
-            .map(|cut| std::mem::take(&mut cut.kept))
-            .unwrap_or_default();
-        kept_rows.reverse();
-        // the records a cut pass walks, one a run, each put in its run's seat's places' slots for the pass, the seats' own
-        // after the pass's rows
-        let mut walked: Vec<Vec<MetalBuffer>> = if segment.is_some() {
-            self.program
-                .as_deref_mut()
-                .map(|program| std::mem::take(&mut program.walked))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let mut own_at: Option<usize> = None;
-        // (TF-P02-140) a cut pass's taps go to its own capture, carried from segment to segment and landed at its last
-        let mut cut_capture: Option<MetalBuffer> =
-            if segment.is_some() && !capture_layers.is_empty() {
-                resumed
-                    .as_mut()
-                    .and_then(|cut| cut.capture.take())
-                    .or_else(|| {
-                        self.program
-                            .as_deref_mut()
-                            .and_then(|program| program.cut_capture.take())
-                    })
-            } else {
-                None
-            };
+        // **A cut pass begins or goes on** (ABI 80): the rows the segment before kept, the records it walks in the places of
+        // its runs' seats, the capture its taps go to
+        let mut cut = self.open_cut(
+            runs.iter().map(|run| run.seat),
+            segment,
+            !capture_layers.is_empty(),
+        );
         let mut stash_rows: Option<usize> = None;
         let mut captures = false;
         let mut saves_at = 0_usize;
@@ -1726,10 +1367,9 @@ impl HybridEngine {
                         Some((_, data)) => program.scratch.upload(device, role, data)?,
                         // (ABI 80) a cut pass that goes on reads the rows its segment before kept, and the scratch's
                         // own wait among the spares
-                        None if (role == STREAM || role == NORMED) && !kept_rows.is_empty() => {
+                        None if role == STREAM || role == NORMED => {
                             let own = program.scratch.take(device, role, *bytes)?;
-                            program.cut_spares.push(own);
-                            kept_rows.pop().ok_or(AppleRefusal::OutOfRange)?
+                            cut.resume_rows(&mut self.cuts, own)
                         }
                         None => program.scratch.take(device, role, *bytes)?,
                     };
@@ -1744,24 +1384,7 @@ impl HybridEngine {
                 self.scratch_take_within(device, CAPTURE, 4)?
             } else if segment.is_some() {
                 captures = true;
-                // **the cut capture is the attach's, never one allocated while serving** (priced with the drafter,
-                // `dspine::dflash_cut_capture_bytes`): a cut pass that finds none as wide is refused by name
-                match cut_capture.take() {
-                    Some(own) if own.byte_len() >= capture_bytes => own,
-                    Some(own) => {
-                        if let Some(program) = self.program.as_deref_mut() {
-                            program.cut_capture = Some(own);
-                        }
-                        return Err(malformed(format!(
-                            "a cut prompt pass's taps take {capture_bytes} bytes, past the drafter's cut capture"
-                        )));
-                    }
-                    None => {
-                        return Err(malformed(
-                            "a cut prompt pass's taps with no cut capture held".to_owned(),
-                        ));
-                    }
-                }
+                cut.take_capture(capture_bytes)?
             } else {
                 captures = true;
                 self.capture_stash = None;
@@ -1811,34 +1434,12 @@ impl HybridEngine {
                     set.push(buffer);
                 }
             }
-            // (ABI 80) **a cut pass walks a copy of each run's seat's record** (ABI 82: a packed pass's every run): the
-            // copy in the run's places' slots (the active seat's places, or the run's own past the pass's), the seat's
-            // own after every other buffer of the pass, run after run (its first segment copies them in, its last back)
-            if segment.is_some() {
-                if walked.len() < runs.len()
-                    || walked
-                        .iter()
-                        .take(runs.len())
-                        .any(|record| record.len() != places)
-                {
-                    return Err(malformed(
-                        "a cut pass with no walked record a run".to_owned(),
-                    ));
-                }
-                own_at = Some(set.len());
-                for (info, record) in infos.iter().zip(walked.iter_mut()) {
-                    for (index, (place, copy)) in
-                        self.recurrent.iter().zip(record.drain(..)).enumerate()
-                    {
-                        let at = info.extra_at.map_or(*place, |at| at + index);
-                        let own = std::mem::replace(
-                            set.get_mut(at).ok_or(AppleRefusal::OutOfRange)?,
-                            copy,
-                        );
-                        set.push(own);
-                    }
-                }
-            }
+            // (ABI 80) **a cut pass walks a copy of each run's seat's record** (ABI 82: a packed pass's every run)
+            cut.walk(
+                &mut set,
+                &self.recurrent,
+                infos.iter().map(|info| info.extra_at),
+            )?;
             let this: &Self = self;
             let program = this
                 .program
@@ -1911,26 +1512,7 @@ impl HybridEngine {
             // device (dropped before the batch): its rows read whatever the lane held, and the seats are given up
             let mut let_go = LetGo(chain.and_then(|chain| chain.behind));
             let (token_slot, stream_slot) = (slot(TOKENS), slot(STREAM));
-            // **the slot of run `run`'s `index`-th recurrent place in the pass** (its seat's own, or the walked copy of a
-            // cut pass): the active seat's place, else the run's own past the pass's buffers
-            let run_slot = |run: usize, index: usize| -> usize {
-                let place = this.recurrent[index];
-                infos[run].extra_at.map_or(place, |at| at + index)
-            };
-            // (ABI 80) a cut pass's first segment copies each run's seat's record into the copy it walks
-            if let (Some(own), Some(segment)) = (own_at, segment)
-                && segment.from == 0
-            {
-                for run in 0..infos.len() {
-                    for index in 0..places {
-                        let (source, target) = (own + run * places + index, run_slot(run, index));
-                        batch.encode(move |set| {
-                            let ([source], [destination]) = set.slots([source], [target])?;
-                            kernels.copy_f32((source.byte_len() / 4) as u32, source, destination)
-                        })?;
-                    }
-                }
-            }
+            cut.encode_opening(&mut batch, kernels)?;
             // **a verify's checkpoint**: each checkpointing run's record (every recurrent place: the recurrent layers'
             // states and windows, the rings, the n-gram history) copied before the pass writes it
             for (run, info) in infos.iter().enumerate() {
@@ -1999,12 +1581,12 @@ impl HybridEngine {
                     )
                 })?;
             }
-            if !goes_on && bf16 {
+            if !cut.goes_on() && bf16 {
                 batch.encode(move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
                     kernels.gather_rows_bf16(gather, embedding, tokens, output)
                 })?;
-            } else if !goes_on {
+            } else if !cut.goes_on() {
                 batch.encode(move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
                     kernels.gather_rows_f32(gather, embedding, tokens, output)
@@ -2121,7 +1703,7 @@ impl HybridEngine {
             let mut pending_write = false;
             let mut scalars_at = slot(SCALARS);
             // (a cut pass that goes on starts from the stream and its next norm its segment before kept)
-            if !goes_on && !two_launch_reads {
+            if !cut.goes_on() && !two_launch_reads {
                 if fold_stream {
                     batch.encode(move |set| {
                         let ([stream], [inverses, half]) =
@@ -2493,18 +2075,16 @@ impl HybridEngine {
                 }
                 // **a cut pass's segment runs its own layers** (ABI 80): the ones before it ran in the segments before,
                 // the attention layers' ordinal stepping past them as those segments' did
-                if let Some(segment) = segment {
-                    if layer_index >= segment.to {
-                        break;
+                if layer_index >= cut.span().end {
+                    break;
+                }
+                if layer_index < cut.span().start {
+                    if matches!(kind, Seat::Attention { .. }) {
+                        attention_ordinal += 1;
+                    } else {
+                        recurrent_ordinal += 1;
                     }
-                    if layer_index < segment.from {
-                        if matches!(kind, Seat::Attention { .. }) {
-                            attention_ordinal += 1;
-                        } else {
-                            recurrent_ordinal += 1;
-                        }
-                        continue;
-                    }
+                    continue;
                 }
                 if count <= FLUSH_MAX_ROWS
                     && layer_index > 0
@@ -4434,19 +4014,8 @@ impl HybridEngine {
             let _ = (attention_ordinal, recurrent_ordinal);
             // (ABI 80) **a cut pass's segment ends**: one cut before the last layer keeps its rows (below, after the
             // batch) and answers nothing; the last copies the record the segments walked over the seat's own
-            if let Some(own) = own_at
-                && !cutting
-            {
-                for run in 0..infos.len() {
-                    for index in 0..places {
-                        let (source, target) = (run_slot(run, index), own + run * places + index);
-                        batch.encode(move |set| {
-                            let ([source], [destination]) = set.slots([source], [target])?;
-                            kernels.copy_f32((source.byte_len() / 4) as u32, source, destination)
-                        })?;
-                    }
-                }
-            }
+            cut.encode_closing(&mut batch, kernels)?;
+            let cutting = cut.stops();
             // the final mixer's read: the model's last norm (there is no other), then the head
             if !cutting && !tail_unrun {
                 next_reads_half = false;
@@ -4588,25 +4157,8 @@ impl HybridEngine {
             Ok((PassOutcome::Answered(answers), report.gpu_seconds))
         })();
         self.pass_encoded = encoded.get();
-        // **a cut capture the pass never reached is restored** (a refusal before it was set, an allocation of the
-        // scratch failing): the drafter's second capture is the attach's, never lost to a failed pass
-        if let Some(own) = cut_capture.take()
-            && let Some(program) = self.program.as_deref_mut()
-        {
-            program.cut_capture = Some(own);
-        }
-        // (ABI 80) each run's seat's own record back in its slots, the walked copies back to the program
-        if let Some(own) = own_at {
-            let mut owns = set.split_off(own.min(set.len())).into_iter();
-            for (info, record) in infos.iter().zip(walked.iter_mut()) {
-                for (index, place) in self.recurrent.iter().enumerate() {
-                    let at = info.extra_at.map_or(*place, |at| at + index);
-                    if let (Some(mine), Some(slot)) = (owns.next(), set.get_mut(at)) {
-                        record.push(std::mem::replace(slot, mine));
-                    }
-                }
-            }
-        }
+        // (ABI 80) each run's seat's own record back in its places, the walked copies back to the cuts
+        cut.unwalk(&mut set, places);
         // the working buffers go back to the program's scratch, the other seats' places to their seats
         let mut working: Vec<MetalBuffer> = if set.len() > base {
             set.split_off(base)
@@ -4624,7 +4176,6 @@ impl HybridEngine {
         if let Some(unread) = self.capture.take() {
             self.scratch.keep_within(CAPTURE, unread, self.capture_kept);
         }
-        let mut cut_taps: Option<MetalBuffer> = None;
         if let Some(capture) = tail.next() {
             if !captures {
                 self.scratch.keep_within(
@@ -4636,27 +4187,7 @@ impl HybridEngine {
                 self.dflash_return_stash(capture);
                 self.capture_stash = stash_rows;
             } else if segment.is_some() {
-                if cutting && outcome.is_ok() {
-                    cut_taps = Some(capture);
-                } else if outcome.is_ok() {
-                    // **the two captures swap** (TF-P02-140): the cut one, holding the last segment's taps, is the live
-                    // one the follow reads and the scratch keeps; the live one the scratch held is the next cut pass's.
-                    // Nothing is allocated or dropped: the attach's two buffers stay the only two
-                    // (a live one the scratch did not hold as wide, none taken: the next cut pass then finds no cut
-                    // capture and runs whole, `cuts_prompt_passes`)
-                    let live = self
-                        .scratch
-                        .role_bytes(CAPTURE)
-                        .is_some_and(|bytes| bytes >= capture.byte_len())
-                        .then(|| self.scratch.take_kept(CAPTURE))
-                        .flatten();
-                    if let Some(program) = self.program.as_deref_mut() {
-                        program.cut_capture = live;
-                    }
-                    self.capture = Some(capture);
-                } else if let Some(program) = self.program.as_deref_mut() {
-                    program.cut_capture = Some(capture);
-                }
+                self.land_cut_taps(&mut cut, capture, outcome.is_ok());
             } else {
                 self.capture = Some(capture);
             }
@@ -4674,11 +4205,7 @@ impl HybridEngine {
         self.keep_call_saves(tail.by_ref(), outcome.is_ok(), &saved);
         // (ABI 80) a segment cut before the last layer keeps its stream rows and their next norm, the spares taking
         // their roles in the scratch
-        let mut cut_kept = Vec::new();
         if let Some(program) = self.program.as_deref_mut() {
-            if segment.is_some() {
-                program.walked = std::mem::take(&mut walked);
-            }
             for (role, buffer) in working.into_iter().enumerate() {
                 if let Some(chain) = chain
                     && super::chained::STREAM_LANE_ROLES.contains(&role)
@@ -4686,19 +4213,15 @@ impl HybridEngine {
                     self.chain_lanes.keep(chain.round.lane, role, buffer);
                     continue;
                 }
-                if cutting
-                    && outcome.is_ok()
-                    && (role == STREAM || role == NORMED)
-                    && let Some(spare) = program.cut_spares.pop()
-                {
-                    cut_kept.push(buffer);
-                    program.scratch.keep(role, spare);
+                let buffer = if role == STREAM || role == NORMED {
+                    cut.leave_rows(&mut self.cuts, buffer, outcome.is_ok())
                 } else {
-                    program.scratch.keep(role, buffer);
-                }
+                    buffer
+                };
+                program.scratch.keep(role, buffer);
             }
-            program.cut_spares.append(&mut kept_rows);
         }
+        self.return_cut(&mut cut);
         let picks = PickBuffers::take_back(&mut set, pick_capacity);
         match chain {
             Some(chain) => {
@@ -4729,44 +4252,15 @@ impl HybridEngine {
         // and its product) is never given to the next pass of the engine (the drafter's passes among them)
         self.fresh_product_group();
         let answer = outcome?;
-        // **a cut segment committed nothing** (ABI 80): the call goes on from the layer it reached, its time a layer
-        // sizing the next segment; the seat stands where it stood
-        if let Some(segment) = segment {
-            // the call a cut goes on with: each run as it named it, over the blocks its seat holds now
-            let cut_runs = cutting.then(|| {
-                infos
-                    .iter()
-                    .zip(runs)
-                    .enumerate()
-                    .map(|(at, (info, run))| {
-                        Ok(CutRun {
-                            seat: info.seat,
-                            first: info.first,
-                            tokens: run.tokens.to_vec(),
-                            pick: run_picks.get(at).copied().unwrap_or(Pick::Nothing),
-                            blocks: self.pool.row(info.seat)?.as_bytes().to_vec(),
-                        })
-                    })
-                    .collect::<AppleResult<Vec<_>>>()
-            });
-            if let Some(program) = self.program.as_deref_mut() {
-                #[cfg(test)]
-                {
-                    program.segments_run += 1;
-                }
-                if let Some(cut_runs) = cut_runs {
-                    let ran = u32::try_from(segment.to - segment.from).unwrap_or(1).max(1);
-                    program.cut_layer_time = Some((segment_began.elapsed() / ran, count));
-                    program.pass_cut = Some(PassCut {
-                        runs: cut_runs?,
-                        next: segment.to,
-                        kept: cut_kept,
-                        capture: cut_taps,
-                    });
-                    return Err(AppleRefusal::PromptPassCut);
-                }
-            }
-        }
+        // **a cut segment committed nothing** (ABI 80): the call goes on from the layer it reached, each run as it named it
+        self.close_cut(
+            cut,
+            infos.iter().zip(runs).enumerate().map(|(at, (info, run))| {
+                let pick = run_picks.get(at).copied().unwrap_or(Pick::Nothing);
+                (info.seat, info.first, run.tokens, pick)
+            }),
+            count,
+        )?;
         // a verify's seats stand where their commit puts them
         if !verify {
             for info in &infos {
