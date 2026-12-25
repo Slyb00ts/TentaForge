@@ -60,14 +60,24 @@ fn lone(weights: Int8Weights, parts: usize) -> Int8Matrix {
     }
 }
 
-/// The programs of one row over so many matrices of these weights.
+/// The programs of one row over so many matrices of these weights, and behind them those of two and more.
 fn lones(weights: Int8Weights, parts: usize) -> Vec<Int8Matrix> {
     let matrix = lone(weights, parts);
-    let form = Int8Form::Walk {
-        parts: parts as u32,
-    };
-    let walk = (!weights.tabled()).then_some(Int8Matrix { form, ..matrix });
-    [matrix].into_iter().chain(walk).collect()
+    let parts = parts as u32;
+    let walks = (1..=MOST_WALKED).filter(|_| !weights.tabled());
+    let walks = walks.map(|tokens| Int8Matrix {
+        form: Int8Form::Walk { parts, tokens },
+        ..matrix
+    });
+    [matrix].into_iter().chain(walks).collect()
+}
+
+/// The rows that such a program reads.
+fn walked(matrix: Int8Matrix) -> usize {
+    match matrix.form {
+        Int8Form::Walk { tokens, .. } => tokens as usize,
+        _ => 1,
+    }
 }
 
 fn routed(weights: Int8Weights) -> Int8Matrix {
@@ -535,7 +545,7 @@ fn a_decode_row_has_the_bits_of_the_shared_definition_alone_and_in_every_tile() 
 }
 
 #[test]
-fn a_lone_row_has_the_bits_of_the_shared_definition_over_every_matrix_of_its_launch() {
+fn a_few_rows_have_the_bits_of_the_shared_definition_over_every_matrix_of_their_launch() {
     for weights in ALL {
         let mut noise = Noise::new();
         for (columns, parts, out) in [
@@ -553,11 +563,15 @@ fn a_lone_row_has_the_bits_of_the_shared_definition_over_every_matrix_of_its_lau
                     .iter()
                     .map(|&rows| noise.matrix(weights, [rows, columns]))
                     .collect();
-                let mut x = noise.row(columns);
+                let tokens = walked(matrix);
+                let mut x = noise.row(tokens * columns);
                 x[32..64].fill(1e-38);
-                let sums: Vec<_> = banks
+                let sums: Vec<Vec<_>> = banks
                     .iter()
-                    .map(|bank| int16_answers(weights, bank, &x))
+                    .map(|bank| {
+                        let rows = x.chunks_exact(columns);
+                        rows.flat_map(|x| int16_answers(weights, bank, x)).collect()
+                    })
                     .collect();
                 let rows: Vec<_> = parts.iter().map(|&rows| rows as u32).collect();
                 let kernel = int8_product(target, matrix, columns as u32, out).unwrap();
@@ -570,7 +584,7 @@ fn a_lone_row_has_the_bits_of_the_shared_definition_over_every_matrix_of_its_lau
                 let banks: Vec<_> = banks.into_iter().map(|bank| memory.add(bank)).collect();
                 let lines: Vec<_> = parts
                     .iter()
-                    .map(|rows| memory.add(vec![0xa5; 4 * rows]))
+                    .map(|rows| memory.add(vec![0xa5; 4 * rows * tokens]))
                     .collect();
                 let mut args = vec![banks[0], input, lines[0], u64::from(rows[0])];
                 if weights.tabled() {

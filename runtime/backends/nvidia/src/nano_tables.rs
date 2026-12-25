@@ -38,7 +38,7 @@ pub(super) struct LaneTables(BTreeMap<u32, LaneTable>);
 /// experts, and its word table takes one for `Q4_K` alone.
 pub(super) fn encodings(scope: NanoScope<'_>, rank: usize) -> Result<BTreeSet<u32>, EngineError> {
     let mut codes = BTreeSet::new();
-    for t in &scope.manifest.tensors {
+    for t in scope.tensors {
         if !scope.holds(t.span, t.offset) {
             continue;
         }

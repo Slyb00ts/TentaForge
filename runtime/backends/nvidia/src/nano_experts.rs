@@ -4,6 +4,7 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
+use super::branches;
 use super::side::{SideRoad, forks_early};
 use super::tables::{LaneTable, LaneTables};
 use super::{
@@ -42,7 +43,7 @@ use crate::nano_cache::MIN_SLOTS as ROUTES;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
+use tenta_execution_artifact::ManifestTensorDescriptor;
 use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch};
 use tenta_tensor_parallel::partition::floor_partition;
 
@@ -304,7 +305,7 @@ impl Cache {
         };
         let layers = arenas
             .layers()
-            .filter(|&layer| nemochonk_branches(layer).is_some_and(|(_, branch)| branch == 2));
+            .filter(|&layer| branches(layer).is_some_and(|(_, branch)| branch == 2));
         let slots = store
             .slots
             .bind(layers)
@@ -553,13 +554,11 @@ fn price(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
 impl NanoExperts {
     pub(super) fn bind(
         arenas: Arc<NanoArenas>,
-        manifest: &ExecutionManifest,
+        tensors: &[ManifestTensorDescriptor],
         allowances: &[u64],
         tables: &[LaneTables],
     ) -> Result<(Self, Vec<u64>), EngineError> {
-        if manifest.content_address().map_err(super::error)? != arenas.address
-            || [allowances.len(), tables.len()] != [arenas.buffers.len(); 2]
-        {
+        if [allowances.len(), tables.len()] != [arenas.buffers.len(); 2] {
             return Err("unbound Nano experts".into());
         }
         // First, so that a second binding is refused before it has any effect.
@@ -579,12 +578,12 @@ impl NanoExperts {
             let turns = arenas.turns().filter(|_| chooses && codes_picks(target));
             let mut layers = BTreeMap::new();
             for layer in arenas.layers() {
-                if nemochonk_branches(layer).ok_or("missing Nano layer")?.1 != 2 {
+                if branches(layer).ok_or("missing Nano layer")?.1 != 2 {
                     continue;
                 }
                 let tensor = |direction: &str| {
                     let name = format!("blk.{layer}.ffn_{direction}_exps.weight");
-                    let mut tensors = manifest.tensors.iter();
+                    let mut tensors = tensors.iter();
                     tensors
                         .find(|t| t.name == name)
                         .ok_or("missing Nano expert tensor")

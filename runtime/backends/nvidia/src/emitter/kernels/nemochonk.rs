@@ -11,6 +11,8 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 pub mod block;
 pub mod int8;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) mod join;
 pub mod residual;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub mod route;

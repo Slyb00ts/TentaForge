@@ -4,6 +4,7 @@
 // Example: norms.queue(arena, (layer, IndexSide::Key), &rows, &spread, &raised)?;
 // =============================================================================
 
+use super::super::branches;
 use super::NanoArenas;
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::sparse::{
@@ -14,7 +15,7 @@ use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
+use tenta_execution_artifact::ManifestTensorDescriptor;
 
 /// The two norms of a sparse layer's index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,14 +54,14 @@ fn invalid() -> EngineError {
 impl Norms {
     pub(super) fn bind(
         arenas: &NanoArenas,
-        manifest: &ExecutionManifest,
+        tensors: &[ManifestTensorDescriptor],
         card: &Arc<Card>,
         modules: &ModuleMap,
     ) -> Result<Self, EngineError> {
         let target = target_of(card)?;
         let find = |layer: usize, norm: IndexSide, part: &str| {
             let name = format!("blk.{layer}.indexer.{}.{part}", norm.name());
-            let t = manifest.tensors.iter().find(|t| t.name == name);
+            let t = tensors.iter().find(|t| t.name == name);
             let t = t.ok_or_else(invalid)?;
             let g = t
                 .nano_row_geometry()
@@ -75,7 +76,7 @@ impl Norms {
         };
         let mut places = BTreeMap::new();
         for layer in arenas.layers() {
-            if !nemochonk_branches(layer).is_some_and(|(sparse, _)| sparse) {
+            if !branches(layer).is_some_and(|(sparse, _)| sparse) {
                 continue;
             }
             for norm in [IndexSide::Key, IndexSide::Query] {

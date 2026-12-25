@@ -1,11 +1,11 @@
 // =============================================================================
 // File: walk.rs
-// Description: One decode row over whole matrices where every thread keeps its columns and goes down the rows.
+// Description: A few decode rows over whole matrices where every thread keeps its columns and goes down the rows.
 // Example: let kernel = program(target, matrix, 3072, Int8Out::Plain)?;
 // =============================================================================
 
-//! A lone row leaves the matrix units nothing to share: its product is as fast as the weights come. This program asks for
-//! them in the largest pieces. The threads of a block code the row together. Then each has the codes of 64 columns in its
+//! A lone row leaves the matrix units nothing to share: its product is as fast as the weights come, and so is that of up to
+//! four rows. This program asks for them in the largest pieces. The threads of a block code the row together. Then each has the codes of 64 columns in its
 //! registers, two blocks of 32, and takes the exact integer sums of its columns in one row after the other. The block queues
 //! copies of whole rows of a matrix, the bytes behind one another, into a ring in shared memory, the first ones before it
 //! codes and the next ones before it multiplies. The sums of a row's blocks meet in shared memory, where a lane of the block's last warp enters them into the
@@ -16,19 +16,19 @@
 
 use super::super::super::mxfp4_gemm_s8::{decode_paired, int8_tables, mask_sources, scale_factor};
 use super::{
-    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, MOST_PARTS, ROWS, block_scale, code,
-    larger, member, nibbles, six,
+    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, MOST_PARTS, MOST_WALKED, ROWS,
+    block_scale, code, larger, member, nibbles, six,
 };
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, Target};
 
+pub(super) mod coarse;
+
 /// Columns of a thread, two blocks of 32.
 const OWN: u32 = 64;
-/// Blocks that a unit of the card holds at once. A launch has no more, so that no matrix waits for a second wave of blocks,
-/// and its blocks are as high as that takes.
+/// Most blocks that a unit of the card holds at once. A launch has no more, so that no matrix waits for a second wave of
+/// blocks, and its blocks are as high as that takes.
 const RESIDENT: u32 = 2;
-/// Turns whose rows the ring holds, the one that the block multiplies and those on their way. A power of two.
-const DEPTH: u32 = 2;
 /// Most rows side by side: no matrix has fewer.
 const MOST_SIDE: u32 = ROWS;
 /// Threads that a block has at least, over as many rows side by side as that takes.
@@ -37,6 +37,9 @@ const LEAST: u32 = 128;
 const JOIN: u32 = 16;
 /// Bytes of a block's codes in shared memory: its eight words of low bytes and of high ones, and its scale.
 const CODED: u32 = 80;
+/// Bytes of shared memory that a block keeps to where it holds the codes of several tokens at once, so that a unit has two
+/// blocks. The tokens past it are coded behind the others.
+const ROOM: u32 = 48 << 10;
 
 /// How the threads of a block share its rows.
 #[derive(Clone, Copy)]
@@ -47,10 +50,21 @@ pub(super) struct Walk {
     across: u32,
     /// Rows side by side.
     pub(super) side: u32,
+    tokens: u32,
+    /// Blocks that a unit holds at once.
+    resident: u32,
+    /// Turns whose rows the ring holds, the one that the block multiplies and those on their way. A power of two.
+    depth: u32,
+}
+
+/// Whether a warp's registers have room for the codes of so many tokens beside so many other warps on a unit. Each of the
+/// unit's four parts holds 512 registers of a warp, and a warp takes 255 of them at most.
+const fn holds(warps: u32, tokens: u32) -> bool {
+    48 + 40 * tokens <= 512 / warps.div_ceil(4)
 }
 
 impl Walk {
-    pub(super) const fn of(weights: Int8Weights, columns: u32) -> Option<Self> {
+    pub(super) const fn of(weights: Int8Weights, columns: u32, tokens: u32) -> Option<Self> {
         let Some(stride) = weights.stride(columns) else {
             return None;
         };
@@ -59,18 +73,34 @@ impl Walk {
         while side < MOST_SIDE && (across * side < LEAST || !(across * side).is_multiple_of(32)) {
             side *= 2;
         }
-        Some(Self {
+        let alone = Self {
             stride,
             columns,
             across,
             side,
-        })
+            tokens,
+            resident: RESIDENT,
+            depth: 2,
+        };
+        // more tokens take fewer rows side by side and as many on their way, or a whole unit
+        let mut walk = alone;
+        while !holds(walk.resident * walk.warps(), tokens) {
+            if !(across * walk.side).is_multiple_of(64) || walk.side == 1 {
+                return Some(Self {
+                    resident: 1,
+                    ..alone
+                });
+            }
+            walk.side /= 2;
+            walk.depth *= 2;
+        }
+        Some(walk)
     }
 
     /// The blocks' turns, one height for all, where matrices of so many `rows` run on a card of `units`.
     pub(super) fn turns(self, rows: &[u32], units: u32) -> u32 {
         let sides: u32 = rows.iter().map(|rows| rows.div_ceil(self.side)).sum();
-        sides.div_ceil(units * RESIDENT).max(1)
+        sides.div_ceil(units * self.resident).max(1)
     }
 
     /// Threads that multiply.
@@ -78,19 +108,35 @@ impl Walk {
         self.across * self.side
     }
 
-    /// Warps of a block: those that multiply and the one that adds up.
+    /// Running sums of a turn, a row's of every token.
+    const fn sums(self) -> u32 {
+        self.side * self.tokens
+    }
+
+    /// Warps of a block: those that multiply and those that add up.
     pub(super) const fn warps(self) -> u32 {
-        self.threads().div_ceil(32) + 1
+        self.threads().div_ceil(32) + self.sums().div_ceil(32)
     }
 
-    /// Blocks of 32 columns that a thread codes one after the other, where a row has more of them than the block threads.
-    const fn turns_to_code(self) -> u32 {
-        (self.columns / 32).div_ceil(self.threads())
+    /// Bytes of a token's codes.
+    const fn coded(self) -> u32 {
+        self.columns / 32 * CODED
     }
 
-    /// Threads that code a block of 32 columns together, one, two or four.
-    const fn coders(self) -> u32 {
-        let blocks = self.columns / 32;
+    /// Tokens whose codes a block keeps at once.
+    const fn at_once(self) -> u32 {
+        let most = ROOM.saturating_sub(self.ring()) / self.coded();
+        if most >= self.tokens {
+            self.tokens
+        } else if most == 0 {
+            1
+        } else {
+            most
+        }
+    }
+
+    /// Threads that code a block of 32 columns together where there are so many of them, one, two or four.
+    const fn coders(self, blocks: u32) -> u32 {
         let mut coders = 1;
         while coders < 4 && 2 * coders * blocks <= self.threads() {
             coders *= 2;
@@ -103,15 +149,20 @@ impl Walk {
         (self.side * self.stride + 30) / 16
     }
 
+    /// Bytes of the rows of all turns that are there at once.
+    const fn ring(self) -> u32 {
+        16 * self.pieces() * self.depth
+    }
+
     /// Where the pairs of factors lie behind the rows, and the bytes of both. Those of one turn stay while the next one's
     /// come. Before the first the row's codes lie there.
     const fn room(self) -> [u32; 2] {
-        let rows = 16 * self.pieces() * DEPTH;
-        let [pairs, codes] = [2 * self.side * self.line(), self.columns / 32 * CODED];
+        let rows = self.ring();
+        let [pairs, codes] = [2 * self.sums() * self.line(), self.at_once() * self.coded()];
         [rows, rows + if pairs > codes { pairs } else { codes }]
     }
 
-    /// Bytes of a row's pairs of factors.
+    /// Bytes of the pairs of factors of a row and a token.
     const fn line(self) -> u32 {
         self.columns / 32 * 8
     }
@@ -152,48 +203,47 @@ const fn column(weights: Int8Weights, word: usize, byte: usize) -> usize {
     }
 }
 
-/// Code the row at `input` together with the other threads, for [`own_codes`] behind the next meeting.
-fn code_row(
+/// Code so many tokens from the row at `input` on together with the other threads, for [`own_codes`] behind the next
+/// meeting.
+fn code_rows(
     k: &mut KernelBuilder,
     weights: Int8Weights,
     walk: Walk,
     [input, thread, room]: [Reg; 3],
+    (tokens, coded): (u32, &str),
 ) -> Result<(), EmitError> {
-    let coders = walk.coders();
+    let blocks = tokens * walk.columns / 32;
+    let coders = walk.coders(blocks);
     let [block, part] = regs(k);
     let p = k.reg(RegClass::Pred);
     // lanes beside one another have a block's parts, so whole warps code or none of their lanes
     k.line(format!("shr.u32 {block}, {thread}, {};", coders.ilog2()));
     k.line(format!("and.b32 {part}, {thread}, {};", coders - 1));
-    let blocks = walk.columns / 32;
     let warps = (blocks * coders).div_ceil(32).min(walk.threads() / 32);
     k.line(format!("setp.ge.u32 {p}, {thread}, {};", 32 * warps));
-    k.line(format!("@{p} bra coded;"));
-    for turn in 0..walk.turns_to_code() {
+    k.line(format!("@{p} bra {coded};"));
+    // a thread codes more than one where there are fewer threads
+    for turn in 0..blocks.div_ceil(walk.threads()) {
         if turn > 0 {
             k.line(format!("add.u32 {block}, {block}, {};", walk.threads()));
         }
-        code_block(k, weights, walk, [input, block, part, room]);
+        code_block(k, weights, [blocks, coders], [input, block, part, room]);
     }
-    k.label("coded")?;
+    k.label(coded)?;
     Ok(())
 }
 
-/// Code the thread's part of the block `block` of the row, or of the row's last one behind it.
+/// Code the thread's part of the block `block` of so many, or of the last one behind them.
 fn code_block(
     k: &mut KernelBuilder,
     weights: Int8Weights,
-    walk: Walk,
+    [blocks, coders]: [u32; 2],
     [input, block, part, room]: [Reg; 4],
 ) {
-    let coders = walk.coders();
     let [to, tmp] = regs(k);
     let from = k.reg(RegClass::B64);
     let p = k.reg(RegClass::Pred);
-    k.line(format!(
-        "min.u32 {block}, {block}, {};",
-        walk.columns / 32 - 1
-    ));
+    k.line(format!("min.u32 {block}, {block}, {};", blocks - 1));
     k.line(format!("mad.lo.u32 {to}, {block}, {CODED}, {room};"));
     let half = 16 / coders as usize;
     k.line(format!("mul.lo.u32 {tmp}, {block}, 128;"));
@@ -261,8 +311,13 @@ const fn words_apart(weights: Int8Weights, half: usize) -> usize {
     }
 }
 
-/// The thread's codes of the block `spot` of the row that [`code_row`] has coded.
-fn own_codes(k: &mut KernelBuilder, weights: Int8Weights, [spot, room]: [Reg; 2]) -> Codes {
+/// The thread's codes of the block `spot` of the row that [`code_rows`] has coded `behind` bytes behind the first.
+fn own_codes(
+    k: &mut KernelBuilder,
+    weights: Int8Weights,
+    [spot, room]: [Reg; 2],
+    behind: u32,
+) -> Codes {
     let at = k.reg(RegClass::B32);
     k.line(format!("mad.lo.u32 {at}, {spot}, {CODED}, {room};"));
     let read: Vec<Reg> = (0..4)
@@ -271,14 +326,14 @@ fn own_codes(k: &mut KernelBuilder, weights: Int8Weights, [spot, room]: [Reg; 2]
             let [a, b, c, d] = four;
             k.line(format!(
                 "ld.shared.v4.b32 {{{a}, {b}, {c}, {d}}}, [{at}+{}];",
-                16 * i
+                behind + 16 * i
             ));
             four
         })
         .collect();
     let words = std::array::from_fn(|word| [read[word], read[word + 8]]);
     let step = k.reg(RegClass::F32);
-    k.line(format!("ld.shared.f32 {step}, [{at}+64];"));
+    k.line(format!("ld.shared.f32 {step}, [{at}+{}];", behind + 64));
     let count = matches!(weights, Int8Weights::Q5K | Int8Weights::Q4K).then(|| {
         let ones = k.reg(RegClass::B32);
         k.line(format!("mov.b32 {ones}, 0x01010101;"));
@@ -627,7 +682,7 @@ impl Pieces {
         ));
         k.line(format!("cvt.u32.u64 {phase}, {from};"));
         k.line(format!("and.b32 {phase}, {phase}, 15;"));
-        k.line(format!("and.b32 {slot}, {turn}, {};", DEPTH - 1));
+        k.line(format!("and.b32 {slot}, {turn}, {};", walk.depth - 1));
         k.line(format!(
             "mad.lo.u32 {slot}, {slot}, {}, {};",
             16 * walk.pieces(),
@@ -670,7 +725,7 @@ fn side_at(k: &mut KernelBuilder, walk: Walk, turn: Reg, [own, last]: [Reg; 2]) 
     [at, first]
 }
 
-/// The program of a lone row over so many matrices of `columns`. Launch [`super::int8_lone_grid`].
+/// The program of a few tokens over so many matrices of `columns`. Launch [`super::int8_lone_grid`].
 pub(super) fn program(
     target: Target,
     matrix: Int8Matrix,
@@ -680,24 +735,32 @@ pub(super) fn program(
     let refused = EmitError::BadOperand("Nano integer product of a lone row");
     let Int8Matrix {
         weights,
-        form: Int8Form::Walk { parts },
+        form: Int8Form::Walk { parts, tokens },
         codes: Int8Codes::Sixteen,
     } = matrix
     else {
         return Err(refused);
     };
-    let Some(walk) = Walk::of(weights, columns).filter(|_| reads(weights)) else {
+    let Some(walk) = Walk::of(weights, columns, tokens).filter(|_| reads(weights)) else {
         return Err(refused);
     };
-    if !(1..=MOST_PARTS as u32).contains(&parts) {
+    if !(1..=MOST_PARTS as u32).contains(&parts) || !(1..=MOST_WALKED).contains(&tokens) {
         return Err(refused);
     }
     let up = if out == Int8Out::Activated { "_up" } else { "" };
-    let name = format!("nano_int16_{}_walk_{parts}{up}_{columns}", weights.name());
+    let several = if tokens > 1 {
+        format!("_{tokens}rows")
+    } else {
+        String::new()
+    };
+    let name = format!(
+        "nano_int16_{}_walk_{parts}{up}_{columns}{several}",
+        weights.name()
+    );
     let mut builder = KernelBuilder::new(target, &name)?;
     let k = &mut builder;
     k.exact_block([32, walk.warps(), 1])?;
-    k.min_ctas(2);
+    k.min_ctas(walk.resident);
     let [fixed, asked] = matrix.shared(columns);
     k.shared(fixed, asked);
     for name in ["weights", "input", "out"] {
@@ -739,7 +802,7 @@ pub(super) fn program(
     k.line(format!("add.u32 {room}, {base}, {};", walk.room()[0]));
     let p = k.reg(RegClass::Pred);
     k.line(format!("setp.ge.u32 {p}, {thread}, {threads};"));
-    k.line(format!("@{p} bra the_last_warp;"));
+    k.line(format!("@{p} bra the_last_warps;"));
     let pieces = Pieces {
         thread,
         threads,
@@ -748,14 +811,31 @@ pub(super) fn program(
         rows: [own, last],
     };
     let next = k.reg(RegClass::B32);
-    for ahead in 0..DEPTH - 1 {
+    for ahead in 0..walk.depth - 1 {
         k.line(format!("mov.u32 {next}, {ahead};"));
         pieces.ask(k, walk, [next, turns]);
     }
-    code_row(k, weights, walk, [input, thread, room])?;
-    k.line("bar.sync 0;");
-    let spots = places(k, weights, group);
-    let codes = spots.map(|spot| own_codes(k, weights, [spot, room]));
+    let mut spots = None;
+    let mut codes = Vec::with_capacity(tokens as usize);
+    for first in (0..tokens).step_by(walk.at_once() as usize) {
+        if first > 0 {
+            // every thread has its codes of the tokens before
+            k.line("bar.sync 0;");
+            k.line(format!(
+                "add.u64 {input}, {input}, {};",
+                4 * columns * walk.at_once()
+            ));
+        }
+        let count = walk.at_once().min(tokens - first);
+        let coded = format!("coded_{first}");
+        code_rows(k, weights, walk, [input, thread, room], (count, &coded))?;
+        k.line("bar.sync 0;");
+        let spots = *spots.get_or_insert_with(|| places(k, weights, group));
+        codes.extend((0..count).map(|token| {
+            spots.map(|spot| own_codes(k, weights, [spot, room], token * walk.coded()))
+        }));
+    }
+    let spots = spots.ok_or(refused)?;
     let place = Place::of(k, weights, group);
     let tables = (weights == Int8Weights::Mxfp4).then(|| (int8_tables(k), mask_sources(k)));
     // where the thread's row lies behind the first of its side, and its pairs of factors
@@ -766,10 +846,10 @@ pub(super) fn program(
         walk.line()
     ));
 
-    let other = walk.side * walk.line();
+    let other = walk.sums() * walk.line();
     k.label("rows_of_a_side")?;
-    k.line(format!("cp.async.wait_group {};", DEPTH - 2));
-    k.line(format!("add.u32 {next}, {turn}, {};", DEPTH - 1));
+    k.line(format!("cp.async.wait_group {};", walk.depth - 2));
+    k.line(format!("add.u32 {next}, {turn}, {};", walk.depth - 1));
     pieces.ask(k, walk, [next, turns]);
     k.line("bar.sync 0;");
     let (_, [phase, at]) = pieces.place(k, walk, turn);
@@ -781,11 +861,19 @@ pub(super) fn program(
         "mad.lo.u32 {own_pairs}, {own_pairs}, {other}, {pairs};"
     ));
     let read = blocks(k, weights, tables.as_ref(), at, &place);
-    for ((block, own), spot) in read.iter().zip(&codes).zip(spots) {
-        let [value, by] = factors(k, block, own);
+    let places = spots.map(|spot| {
         let to = k.reg(RegClass::B32);
         k.line(format!("mad.lo.u32 {to}, {spot}, 8, {own_pairs};"));
-        k.line(format!("st.shared.v2.f32 [{to}], {{{value}, {by}}};"));
+        to
+    });
+    for (token, own) in codes.iter().enumerate() {
+        let behind = token as u32 * walk.side * walk.line();
+        for ((block, own), to) in read.iter().zip(own).zip(places) {
+            let [value, by] = factors(k, block, own);
+            k.line(format!(
+                "st.shared.v2.f32 [{to}+{behind}], {{{value}, {by}}};"
+            ));
+        }
     }
     k.line("bar.sync 0;");
     k.line(format!("add.u32 {turn}, {turn}, 1;"));
@@ -793,9 +881,12 @@ pub(super) fn program(
     k.line(format!("@{p} bra rows_of_a_side;"));
     k.line("ret;");
 
-    k.label("the_last_warp")?;
-    k.line("bar.sync 0;");
-    let sum = Sum::of(k, walk, [lane, room]);
+    k.label("the_last_warps")?;
+    for _ in 1..2 * tokens.div_ceil(walk.at_once()) {
+        k.line("bar.sync 0;");
+    }
+    k.line(format!("sub.u32 {thread}, {thread}, {threads};"));
+    let sum = Sum::of(k, walk, [thread, room]);
     k.line("bar.sync 0;");
     k.line("bar.sync 0;");
     k.label("sums_of_a_side")?;
@@ -807,20 +898,23 @@ pub(super) fn program(
     k.line(format!("@{p} bra the_last_sums;"));
     k.line("bar.sync 0;");
     sum.add(k, "second_half")?;
-    sum.store(k, (turn, [own, last]), to, out);
+    sum.store(k, (turn, [own, last]), (to, rows), out);
     k.line("bar.sync 0;");
     k.line("bra sums_of_a_side;");
     k.label("the_last_sums")?;
     sum.add(k, "last_half")?;
-    sum.store(k, (turn, [own, last]), to, out);
+    sum.store(k, (turn, [own, last]), (to, rows), out);
     k.line("ret;");
     builder.finish()
 }
 
-/// The running sums of the rows side by side, a lane of the last warp each.
+/// The running sums of the rows side by side for every token, a lane of the last warps each.
 struct Sum {
     walk: Walk,
-    lane: Reg,
+    /// The thread among those of the last warps, its row among those side by side and its token.
+    thread: Reg,
+    side: Reg,
+    token: Reg,
     /// Where the lane's pairs of factors start in either turn's, and where the next ones lie.
     pairs: Reg,
     at: Reg,
@@ -828,18 +922,26 @@ struct Sum {
 }
 
 impl Sum {
-    fn of(k: &mut KernelBuilder, walk: Walk, [lane, room]: [Reg; 2]) -> Self {
-        let [side, pairs, at] = regs(k);
+    fn of(k: &mut KernelBuilder, walk: Walk, [thread, room]: [Reg; 2]) -> Self {
+        let [side, token, pairs, at] = regs(k);
         let sum = k.reg(RegClass::F32);
-        // the lanes behind the last row add up another's again
-        k.line(format!("and.b32 {side}, {lane}, {};", walk.side - 1));
+        // the lanes behind the last row and token add up another's again
+        k.line(format!("and.b32 {side}, {thread}, {};", walk.side - 1));
+        k.line(format!("shr.u32 {token}, {thread}, {};", walk.side.ilog2()));
+        k.line(format!("min.u32 {token}, {token}, {};", walk.tokens - 1));
         k.line(format!(
-            "mad.lo.u32 {pairs}, {side}, {}, {room};",
+            "mad.lo.u32 {pairs}, {token}, {}, {side};",
+            walk.side
+        ));
+        k.line(format!(
+            "mad.lo.u32 {pairs}, {pairs}, {}, {room};",
             walk.line()
         ));
         Self {
             walk,
-            lane,
+            thread,
+            side,
+            token,
             pairs,
             at,
             sum,
@@ -851,7 +953,7 @@ impl Sum {
         k.line(format!("and.b32 {at}, {turn}, 1;"));
         k.line(format!(
             "mad.lo.u32 {at}, {at}, {}, {pairs};",
-            self.walk.side * self.walk.line()
+            self.walk.sums() * self.walk.line()
         ));
         k.line(format!("mov.b32 {sum}, 0f00000000;"));
     }
@@ -887,10 +989,21 @@ impl Sum {
         Ok(())
     }
 
-    /// Store the sums of the turn before `turn`.
-    fn store(&self, k: &mut KernelBuilder, (turn, rows): (Reg, [Reg; 2]), to: Reg, out: Int8Out) {
-        let Self { lane, sum, .. } = self;
-        let side = self.walk.side;
+    /// Store the sums of the turn before `turn` in the lines at `to`, each of so many rows.
+    fn store(
+        &self,
+        k: &mut KernelBuilder,
+        (turn, rows): (Reg, [Reg; 2]),
+        (to, height): (Reg, Reg),
+        out: Int8Out,
+    ) {
+        let Self {
+            thread,
+            side,
+            token,
+            sum,
+            ..
+        } = self;
         let before = k.reg(RegClass::B32);
         let p = k.reg(RegClass::Pred);
         if out == Int8Out::Activated {
@@ -898,9 +1011,12 @@ impl Sum {
         }
         k.line(format!("sub.u32 {before}, {turn}, 1;"));
         let [own, row] = side_at(k, self.walk, before, rows);
-        k.line(format!("add.u32 {row}, {row}, {lane};"));
-        k.line(format!("setp.lt.u32 {p}, {lane}, {side};"));
+        k.line(format!("add.u32 {row}, {row}, {side};"));
+        k.line(format!("setp.lt.u32 {p}, {thread}, {};", self.walk.sums()));
         k.line(format!("setp.ge.and.u32 {p}, {row}, {own}, {p};"));
+        if self.walk.tokens > 1 {
+            k.line(format!("mad.lo.u32 {row}, {token}, {height}, {row};"));
+        }
         let line = k.reg(RegClass::B64);
         k.line(format!("mad.wide.u32 {line}, {row}, 4, {to};"));
         k.line(format!("@{p} st.global.f32 [{line}], {sum};"));

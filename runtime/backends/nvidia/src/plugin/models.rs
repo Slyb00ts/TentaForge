@@ -32,8 +32,8 @@ use crate::engine::EngineLimits;
 use crate::plugin::error::{NvidiaHandleKind, NvidiaRefusal, NvidiaResult, load_peak};
 use crate::plugin::executor::ModelDevice;
 use crate::plugin::model_load::{
-    CONSTANTS_SPAN_ORDINAL, NvidiaArena, NvidiaModelLoad, SpanBytes, admit_drafter_manifest,
-    admit_manifest, capability_row, span_of,
+    CONSTANTS_SPAN_ORDINAL, DraftShape, NvidiaArena, NvidiaModelLoad, SpanBytes,
+    admit_drafter_manifest, admit_manifest, capability_row, span_of,
 };
 use crate::plugin::placement;
 use crate::plugin::serving::{ExecutableBindings, ServedModel, StepEngine};
@@ -273,15 +273,13 @@ struct ModelRecord {
     nano: Option<crate::plugin::nano::NanoHolding>,
 }
 
-/// A sealed DFlash drafter: its shape and its whole image, read out of the arena (which is given back) into host
+/// A sealed drafter: its shape and its whole image, read out of the arena (which is given back) into host
 /// memory until a target attaches it.
 struct DrafterRecord {
     dev: ModelDevice,
     security: SecurityEnvelope,
     workspace: u64,
-    shape: tenta_execution_artifact::DFlashShape,
-    /// How the image holds its projections.
-    projections: tenta_execution_artifact::DFlashEncoding,
+    shape: DraftShape,
     /// **The sealed image, held until its first attach**: the attach writes it to the card (on a tensor group
     /// every rank's share is cut from it there) and the host copy is then given back, so the drafter's bytes are held
     /// once, by the card. `None` once given back: a second attach is refused
@@ -1495,7 +1493,7 @@ impl Models {
         let drafter = snapshot
             .profile
             .name()
-            .is_ok_and(|name| name == tenta_execution_artifact::DFLASH_PROFILE_NAME);
+            .is_ok_and(crate::plugin::model_load::is_drafter);
         let admitted = if drafter {
             admit_drafter_manifest(manifest_bytes, artifact_hash, snapshot)?
         } else {
@@ -1925,7 +1923,6 @@ impl Models {
                 security: sealed.security,
                 workspace: workspace_raw,
                 shape: sealed.shape,
-                projections: sealed.projections,
                 image: Some(image),
             };
             drop(sealed.arena);
@@ -2350,11 +2347,16 @@ impl Models {
             .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
         let (workspace_raw, security) = (record.workspace, record.security);
         let (one_budget, account_cap) = (record.one_budget, record.account_cap);
+        let lanes = record.verify_lanes;
         let workspace = self
             .workspaces
             .get(&workspace_raw)
             .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
-        let (limits, policy) = (workspace.limits, workspace.policy);
+        let (mut limits, policy) = (workspace.limits, workspace.policy);
+        limits.verify_lanes = crate::engine::honoured_verify_lanes(
+            limits.seats,
+            lanes.map(|lanes| usize::try_from(lanes).unwrap_or(usize::MAX)),
+        );
         // the pool kind and the plan's accounting are one statement (ABI 50)
         if one_budget != (policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET) {
             return Err(NvidiaRefusal::NotComputed(
@@ -2623,6 +2625,7 @@ impl Models {
                 Err(why) => return Ok(Err(why)),
             };
             nano.plan(&answers);
+            record.verify_lanes = crate::plugin::precision::verify_lanes(&answers);
             record.one_budget = crate::plugin::precision::one_budget(plan);
             record.account_cap = crate::plugin::precision::account_cap(plan);
             return Ok(Ok(answers));
@@ -3361,7 +3364,6 @@ impl Models {
         let previous = self.drafter_links.insert(model, draft_model);
         Ok(Some(LentDrafter {
             shape,
-            projections: record.projections,
             image,
             previous,
         }))
@@ -3568,8 +3570,7 @@ impl Models {
 /// A drafter taken out of the map for an attach ([`Models::lend_drafter`]): its shape, its image and the drafter the
 /// target held before, if any.
 struct LentDrafter {
-    shape: tenta_execution_artifact::DFlashShape,
-    projections: tenta_execution_artifact::DFlashEncoding,
+    shape: DraftShape,
     image: Vec<u8>,
     previous: Option<u64>,
 }
@@ -3752,8 +3753,8 @@ pub(crate) fn attach_drafter(
             Ok(())
         }
         DrafterChange::Attach { served, link, lent } => {
-            attach_lent(state(), link, *lent, |shape, projections, image| {
-                served.with(|served| served.attach_drafter(shape, projections, image))
+            attach_lent(state(), link, *lent, |shape, image| {
+                served.with(|served| served.attach_drafter(shape, image))
             })
         }
     }
@@ -3767,19 +3768,14 @@ fn attach_lent(
     map: &Mutex<Models>,
     (model, draft_model): (u64, u64),
     lent: LentDrafter,
-    attach: impl FnOnce(
-        &tenta_execution_artifact::DFlashShape,
-        tenta_execution_artifact::DFlashEncoding,
-        &[u8],
-    ) -> NvidiaResult<()>,
+    attach: impl FnOnce(&DraftShape, &[u8]) -> NvidiaResult<()>,
 ) -> NvidiaResult<()> {
     let LentDrafter {
         shape,
-        projections,
         image,
         previous,
     } = lent;
-    let attached = attach(&shape, projections, &image);
+    let attached = attach(&shape, &image);
     if attached.is_err() {
         lock(map).restore_drafter(model, draft_model, previous, image);
     }
@@ -4665,6 +4661,7 @@ mod tests {
             vocabulary: 1000,
             selector: None,
         };
+        let shape = DraftShape::DFlash(shape, tenta_execution_artifact::DFlashEncoding::Q4K);
         let image: Vec<u8> = (0..4096_u32).map(|at| (at * 7 + 3) as u8).collect();
         let map = Mutex::new(Models::default());
         lock(&map).drafters.insert(
@@ -4674,7 +4671,6 @@ mod tests {
                 security,
                 workspace,
                 shape: shape.clone(),
-                projections: tenta_execution_artifact::DFlashEncoding::Q4K,
                 image: Some(image.clone()),
             },
         );
@@ -4699,9 +4695,8 @@ mod tests {
         );
         assert_eq!(lock(&map).drafter_links.get(&target), Some(&draft_model));
         // the encoding the load sealed reaches the engine with the image
-        let refused_by_engine = attach_lent(&map, link, lent, |lent_shape, projections, bytes| {
+        let refused_by_engine = attach_lent(&map, link, lent, |lent_shape, bytes| {
             assert_eq!((lent_shape, bytes), (&shape, image.as_slice()));
-            assert_eq!(projections, tenta_execution_artifact::DFlashEncoding::Q4K);
             Err(NvidiaRefusal::NotComputed("the engine refused".to_owned()))
         });
         assert!(refused_by_engine.is_err());
@@ -4714,7 +4709,7 @@ mod tests {
         let lent = lend()
             .expect("an attach after a refused one")
             .expect("a drafter");
-        attach_lent(&map, link, lent, |_, _, bytes| {
+        attach_lent(&map, link, lent, |_, bytes| {
             assert_eq!(bytes, image.as_slice());
             Ok(())
         })
@@ -4735,7 +4730,6 @@ mod tests {
                 security,
                 workspace,
                 shape: shape.clone(),
-                projections: tenta_execution_artifact::DFlashEncoding::Q8_0,
                 image: Some(image.clone()),
             },
         );
@@ -4748,7 +4742,7 @@ mod tests {
             .expect("replacement")
             .expect("new link");
         assert!(
-            attach_lent(&map, (target, replacement), lent, |_, _, _| Err(
+            attach_lent(&map, (target, replacement), lent, |_, _| Err(
                 NvidiaRefusal::NotComputed("second rank refused".into())
             ))
             .is_err()

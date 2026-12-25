@@ -468,8 +468,10 @@ fn a_seat_exported_and_imported_in_windows_steps_the_rows_of_a_seat_that_never_l
     let (_card, mut served) = served_model(None);
     served
         .attach_drafter(
-            &drafter.shape,
-            tenta_execution_artifact::DFlashEncoding::Q8_0,
+            &crate::plugin::model_load::DraftShape::DFlash(
+                drafter.shape.clone(),
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
+            ),
             &drafter.bytes,
         )
         .expect("the drafter attaches");

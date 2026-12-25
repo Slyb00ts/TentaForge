@@ -17,7 +17,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Width of one hidden row and of one routed latent row.
-const HIDDEN: u32 = 3072;
+pub(super) const HIDDEN: u32 = 3072;
 pub(crate) const EXPERT_WIDTH: usize = 768;
 const LATENT: u32 = EXPERT_WIDTH as u32;
 /// Bytes of one read record of [`nano_residual`]: three stream coefficients,
@@ -286,8 +286,8 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
 /// Shared bytes that the lanes of one warp hand over in [`emit_serial_scale`].
 const PARTS: u32 = Real::F32.table();
 /// Where [`nano_residual`] leaves the sums of the lines of 32 squares of its two rows, and their bytes a row.
-const LINES_AT: u32 = 2 * (4 * HIDDEN + PARTS);
-const LINES: u32 = 4 * HIDDEN / 32;
+pub(super) const LINES_AT: u32 = 2 * (4 * HIDDEN + PARTS);
+pub(super) const LINES: u32 = 4 * HIDDEN / 32;
 
 /// Replace the first word of each of `rows` shared rows of `width` squares by 1 / sqrt(sum / width + 1e-5), all in
 /// FP32 as the host norm does. The sum is the host's, which adds the squares in index order and rounds every step. A
@@ -295,7 +295,7 @@ const LINES: u32 = 4 * HIDDEN / 32;
 /// barrier and the scales need another one. Behind the `room` rows of squares lie [`PARTS`] bytes for each. A warp has a
 /// row, and the warps that have none pass by. About what each run comes to is summed from the lines at `lines`, or from
 /// the squares themselves.
-fn emit_serial_scale(
+pub(super) fn emit_serial_scale(
     k: &mut KernelBuilder,
     shared: Reg,
     lane: Reg,

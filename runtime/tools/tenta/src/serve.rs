@@ -2867,6 +2867,7 @@ impl ResidentServing {
                 seats_rewind,
                 shape: &model_shape,
                 cards,
+                stages,
                 plan: mixed_plan,
                 drafter_attached,
                 drafter_table,

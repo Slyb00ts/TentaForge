@@ -7,10 +7,13 @@
 use super::NanoArenas;
 use super::side::SideRoad;
 use super::tables::{LaneTable, LaneTables};
+use super::{HEAD_LAYER, branches};
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
-use crate::emitter::kernels::nemochonk::int8::{self, Int8Codes, Int8Weights};
+use crate::emitter::kernels::nemochonk::int8::{
+    self, Int8Codes, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form,
+};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use crate::nano_attention::normalize;
@@ -18,7 +21,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::sync::Arc;
-use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
+use tenta_execution_artifact::ManifestTensorDescriptor;
 use tenta_schedule::nemochonk::expert_route;
 
 const WIDTH: usize = tenta_core_types::ModelShape::nemochonk_nano().hidden;
@@ -61,6 +64,16 @@ struct Matrices {
     list: Vec<Product>,
     /// The launches that a decode row takes several of them in. Every other matrix has its own.
     merged: Vec<Merged>,
+    /// Those that a pass of two rows and more takes, for each number of rows. Every other matrix has its tiles.
+    few: Vec<Vec<Merged>>,
+}
+
+impl Matrices {
+    /// The launches that a pass of so many rows takes several matrices in.
+    fn few(&self, tokens: usize) -> &[Merged] {
+        let several = tokens.checked_sub(2).and_then(|i| self.few.get(i));
+        several.map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The rows of several matrices of one encoding in one launch, or those of any that codes the row itself.
@@ -447,8 +460,8 @@ fn row_bytes(row: &[f32]) -> Vec<u8> {
     row.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// Coordinator products grouped by shared activation. Logits use the
-/// index immediately after the final block.
+/// Coordinator products grouped by shared activation. Logits use the index behind the final block, which is that of the
+/// prediction head's own groups too. No arena has both.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Projection {
     Attention,
@@ -458,6 +471,8 @@ pub enum Projection {
     Router,
     Expand,
     Logits,
+    /// The prediction head's rows of twice the width.
+    Join,
 }
 
 /// A single serialized lane. The allocator charges scratch and each distinct
@@ -494,17 +509,10 @@ impl NanoFeedForward {
     /// owns these projections, including the shared branch of a routed layer.
     pub(super) fn bind(
         arenas: Arc<NanoArenas>,
-        manifest: &ExecutionManifest,
+        tensors: &[ManifestTensorDescriptor],
         allowance: u64,
         tables: &LaneTables,
     ) -> Result<(Self, u64), EngineError> {
-        if manifest
-            .content_address()
-            .map_err(|e| EngineError(e.to_string()))?
-            != arenas.address
-        {
-            return Err("unbound Nano product manifest".into());
-        }
         let card = arenas
             .buffers
             .first()
@@ -532,8 +540,7 @@ impl NanoFeedForward {
         // `codes` is whether the plan lets the matrix read rows of codes in a prompt block, and in a decode row.
         let mut product =
             |name: String, up: bool, codes: [bool; 2]| -> Result<Product, EngineError> {
-                let t = manifest
-                    .tensors
+                let t = tensors
                     .iter()
                     .find(|t| t.name == name)
                     .ok_or("missing Nano projection")?;
@@ -617,25 +624,31 @@ impl NanoFeedForward {
         let merge = |list: Vec<Product>| -> Result<Matrices, EngineError> {
             let kinds: Vec<_> = list.iter().map(|m| (m.code, m.rows)).collect();
             let mut merged = Vec::new();
+            let mut few: Vec<_> = (2..=MOST_WALKED).map(|_| Vec::new()).collect();
             for members in alike(&kinds) {
                 let of = &list[members[0].matrix];
                 let weights = Int8Weights::of(of.code).filter(|_| of.turns.is_some());
                 if let Some(weights) = weights {
                     let rows: Vec<_> = members.iter().map(|m| list[m.matrix].rows).collect();
                     let shape = (weights, of.columns);
-                    let block::LoneLaunch {
-                        function,
-                        grid,
-                        starts,
-                        turns,
-                    } = block::lone_program(card, target, &modules, shape, &rows, of.up)?;
-                    merged.push(Merged {
-                        function,
-                        grid,
-                        members,
-                        starts: Some(starts),
-                        turns,
-                    });
+                    for (i, own) in (2..).zip(&mut few) {
+                        let own_form = int8_few_form(target, weights, of.columns, &rows, i);
+                        if let Some(form) = own_form {
+                            let launch = block::lone_program(
+                                card,
+                                target,
+                                &modules,
+                                (shape, form),
+                                &rows,
+                                of.up,
+                            )?;
+                            own.push(launch.over(members.clone()));
+                        }
+                    }
+                    let form = int8_lone_form(target, weights, of.columns, &rows);
+                    let shape = (shape, form);
+                    let launch = block::lone_program(card, target, &modules, shape, &rows, of.up)?;
+                    merged.push(launch.over(members));
                     continue;
                 }
                 if members.len() == 1 {
@@ -658,23 +671,25 @@ impl NanoFeedForward {
                     turns: None,
                 });
             }
-            Ok(Matrices { list, merged })
+            Ok(Matrices { list, merged, few })
         };
         let layers = super::every_layer().end;
-        let head = arenas.part.last().then_some(layers);
-        for id in arenas.layers().chain(head) {
+        let scores = arenas.part.last().then_some(None);
+        for layer in arenas.layers().map(Some).chain(scores) {
+            let id = layer.unwrap_or(layers);
             let mut add = |role: Projection, names: &[&str]| -> Result<(), EngineError> {
                 let mut matrices = Vec::new();
                 let mut count = 0usize;
                 for name in names {
-                    let key = if id == layers {
-                        format!("{name}.weight")
-                    } else {
-                        format!("blk.{id}.{name}.weight")
+                    let key = match layer {
+                        None => format!("{name}.weight"),
+                        Some(id) => format!("blk.{id}.{name}.weight"),
                     };
+                    // The codes of a joined row would not fit where those of any other row lie.
+                    let coded = role != Projection::Join;
                     let codes = [
                         prompt.codes.is_some() && block::codes(name),
-                        turns.is_some(),
+                        turns.is_some() && coded,
                     ];
                     let m = product(key, false, codes)?;
                     count = count
@@ -695,11 +710,14 @@ impl NanoFeedForward {
                 projections.insert((id, role), merge(matrices)?);
                 Ok(())
             };
-            if id == layers {
+            if layer.is_none() {
                 add(Projection::Logits, &["output"])?;
                 break;
             }
-            let (attention, branch) = nemochonk_branches(id).ok_or("unknown Nano layer")?;
+            if id == HEAD_LAYER {
+                add(Projection::Join, &["nextn.eh_proj"])?;
+            }
+            let (attention, branch) = branches(id).ok_or("unknown Nano layer")?;
             if attention {
                 add(
                     Projection::Attention,
@@ -734,7 +752,7 @@ impl NanoFeedForward {
             let names = ["up", "down"].map(|way| format!("blk.{id}.ffn_{way}{suffix}.weight"));
             // The activation between them has one format, so both read codes or neither does.
             let coded = names.iter().all(|name| {
-                let tensor = manifest.tensors.iter().find(|t| &t.name == name);
+                let tensor = tensors.iter().find(|t| &t.name == name);
                 let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
                 shape.is_some_and(|g| Int8Weights::of(g.ggml_type).is_some())
             });
@@ -747,7 +765,14 @@ impl NanoFeedForward {
             {
                 return Err("invalid Nano product shapes".into());
             }
-            blocks.insert(id, [merge(vec![up])?, merge(vec![down])?]);
+            let mut pair = [merge(vec![up])?, merge(vec![down])?];
+            // The activation between them lies in FP32 where such a launch stores or reads it.
+            for i in 0..pair[0].few.len() {
+                if pair.iter().any(|m| m.few[i].is_empty()) {
+                    pair.iter_mut().for_each(|m| m.few[i].clear());
+                }
+            }
+            blocks.insert(id, pair);
         }
         let extra = (largest as u64).next_multiple_of(CLASS_GRANULE)
             - (WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE);
@@ -759,7 +784,7 @@ impl NanoFeedForward {
             block::Block::prompt(card, prompt)?,
             block::Block::rows(card, turns)?,
         ];
-        let norms = norms::Norms::bind(&arenas, manifest, card, &modules)?;
+        let norms = norms::Norms::bind(&arenas, tensors, card, &modules)?;
         let handoff = RouterHandoff::bind(card, prompt.rows)?;
         Ok((
             Self {
@@ -933,8 +958,7 @@ impl NanoFeedForward {
                 }
             }
             NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
-                let weights = weights.map(|weights| weights.list.as_slice());
-                self.several[pass.place()].queue_sparse(arena, &sparse.list, weights, tokens)?;
+                self.several[pass.place()].queue_sparse(arena, sparse, weights, tokens)?;
             }
         }
         let (scratch, tokens) = (self.scratch(pass), pass.tokens());
@@ -969,7 +993,7 @@ impl NanoFeedForward {
                 Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?.submit()?;
             }
             NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
-                self.several[pass.place()].queue_index_weights(arena, &weights.list, tokens)?
+                self.several[pass.place()].queue_index_weights(arena, weights, tokens)?
             }
         }
         self.failed = false;
@@ -1027,7 +1051,7 @@ impl NanoFeedForward {
                 let spread = scratch.view(spread, own.len() * room)?;
                 self.norms
                     .queue(arena, (layer, IndexSide::Query), &rows, &spread, raised)?;
-                block.queue_index_queries(arena, &matrices.list, (tokens, own))?;
+                block.queue_index_queries(arena, matrices, (tokens, own))?;
             }
         }
         self.failed = false;
@@ -1182,6 +1206,21 @@ impl NanoFeedForward {
     pub(super) fn scores(&self) -> Result<DeviceBuffer, EngineError> {
         let bytes = 4 * tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
         Ok(self.scratch.alias(ROW_BYTES, bytes)?)
+    }
+
+    /// The output matrix and its encoding, as a buffer that must not outlive this one.
+    pub(super) fn vocabulary(&self) -> Result<(DeviceBuffer, u32), EngineError> {
+        let model = tenta_core_types::ModelShape::nemochonk_nano();
+        let matrices = self
+            .projections
+            .get(&(model.layers, Projection::Logits))
+            .filter(|m| shaped(m, WIDTH, &[model.vocabulary as u32]));
+        let own = matrices.and_then(|m| m.list.first());
+        let own = own.ok_or("missing Nano output matrix")?;
+        Ok((
+            self.arenas.buffers[0].alias(own.start, own.bytes)?,
+            own.code,
+        ))
     }
 
     /// Project the row at the scratch start to the vocabulary and leave the

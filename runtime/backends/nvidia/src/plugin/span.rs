@@ -52,7 +52,7 @@ use tenta_device::plugin::repr::{
     TensorPlacementQueryRepr, TensorPlacementRepr, TensorRankRepr,
 };
 use tenta_device::plugin::status::Status;
-use tenta_execution_artifact::DFlashShape;
+use tenta_execution_artifact::{DFlashShape, NanoMtpHead};
 
 /// The most ranks this engine runs a model over: one key/value head of the 27B's four a rank.
 pub(crate) const NVIDIA_TENSOR_MAX_RANKS: usize = 4;
@@ -3589,10 +3589,20 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn attach_head(&mut self, head: &NanoMtpHead, image: &[u8]) -> Result<(), EngineError> {
+        match self {
+            Self::Nano(engine) => StepEngine::attach_head(&mut **engine, head, image),
+            _ => Err(EngineError(
+                "no prediction head drafts for this model".into(),
+            )),
+        }
+    }
+
     fn detach_dflash(&mut self) {
         match self {
             Self::Card(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Dense(engine) => StepEngine::detach_dflash(&mut **engine),
+            Self::Nano(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Stream(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::StreamSpan(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::StreamGroup(engine) => StepEngine::detach_dflash(&mut engine.engine),
@@ -3646,6 +3656,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Dense(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
+            Self::Nano(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Stream(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::StreamSpan(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::StreamGroup(engine) => {
@@ -3669,6 +3680,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Dense(engine) => StepEngine::dflash_release(&mut **engine, slot),
+            Self::Nano(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Stream(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::StreamSpan(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::StreamGroup(engine) => StepEngine::dflash_release(&mut engine.engine, slot),
@@ -3684,6 +3696,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
             Self::Dense(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
+            Self::Nano(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
             Self::Stream(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
             Self::StreamSpan(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
             Self::StreamGroup(engine) => StepEngine::dflash_let_go(&mut engine.engine, slot),
@@ -3699,6 +3712,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
             Self::Dense(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
+            Self::Nano(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
             Self::Stream(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
             Self::StreamSpan(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
             Self::StreamGroup(engine) => StepEngine::dflash_take_in(&mut engine.engine, slot),
@@ -3771,6 +3785,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn dflash_drafts_one_seat_a_pass(&self) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
+            Self::Nano(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
             Self::Stream(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
             Self::StreamSpan(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
             Self::StreamGroup(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&engine.engine),

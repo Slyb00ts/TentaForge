@@ -7,6 +7,7 @@
 use super::super::products::NanoTurn;
 use super::super::side::SideRoad;
 use super::super::{NanoArenas, error};
+use super::branches;
 use super::{Gains, MODEL, NanoOperators, Update, debit, residual};
 use crate::driver::{
     Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream,
@@ -24,8 +25,12 @@ use crate::engine::{EngineError, target_of};
 use crate::nano_seats::{record_layout, record_places};
 use crate::row_staging::Uploads;
 use std::sync::Arc;
-use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
+use tenta_execution_artifact::ManifestTensorDescriptor;
 use tenta_tensor_parallel::nemochonk::NanoGdpLayout;
+
+#[path = "nano_unsure.rs"]
+mod unsure;
+pub(in crate::nano_arena) use unsure::{UNSURE_ROWS, unsure_bytes};
 
 const GDP_HEADS: usize = 24;
 const GDP_LAYERS: usize = 32;
@@ -42,8 +47,10 @@ const GDP: usize = TOKEN + GDP_LAYERS * LAYER_GAINS;
 /// The runs of a pass, behind the residual streams.
 const RUNS_AT: usize = GDP + residual::WORK;
 const RUNS: usize = MOST_RUNS * RUN;
+/// The address of the inputs of a pass whose rows may be taken back.
+const ROOM_AT: usize = RUNS_AT + RUNS;
 /// The residual streams share the granule that the GDP work pays for.
-pub(super) const WORK: usize = RUNS_AT + RUNS;
+pub(super) const WORK: usize = ROOM_AT + 8;
 const _: () = assert!(GDP.is_multiple_of(16) && WORK as u64 <= CLASS_GRANULE);
 
 #[derive(Clone, Copy)]
@@ -54,8 +61,8 @@ struct Layer {
 
 pub(super) struct Recurrence {
     layers: [Option<Layer>; MODEL.layers],
-    /// How the record of a seat is laid out.
-    records: NanoGdpLayout,
+    /// How the record of a seat is laid out. The prediction head has none.
+    records: Option<NanoGdpLayout>,
     /// What of a lone row's layer runs beside its large products and its recurrence.
     side: SideRoad,
     rates: Arc<LoadedKernel>,
@@ -72,6 +79,8 @@ pub(super) struct Recurrence {
     runs: Vec<[u8; RUN]>,
     /// Runs that the table was last given, each of a seat.
     given: usize,
+    /// Where a drafter is attached, what its tokens need until they are accepted.
+    unsure: Option<unsure::Unsure>,
 }
 
 impl Recurrence {
@@ -79,7 +88,7 @@ impl Recurrence {
     /// device copy accepts exactly the storage types that those accept.
     pub(super) fn bind(
         weights: &NanoArenas,
-        m: &ExecutionManifest,
+        m: &[ManifestTensorDescriptor],
         vectors: &Gains,
         left: &mut u64,
     ) -> Result<Self, EngineError> {
@@ -88,13 +97,12 @@ impl Recurrence {
         let mut layers = [None; MODEL.layers];
         let mut constants = Vec::with_capacity(GDP_LAYERS * LAYER_GAINS);
         for i in weights.layers() {
-            let slot = layers.get_mut(i).ok_or("missing Nano layer")?;
-            if nemochonk_branches(i).ok_or("missing Nano layer")?.0 {
+            if branches(i).ok_or("missing Nano layer")?.0 {
                 continue;
             }
+            let slot = layers.get_mut(i).ok_or("missing Nano layer")?;
             let key = format!("blk.{i}.ssm_conv1d.weight");
             let t = m
-                .tensors
                 .iter()
                 .find(|t| t.name == key)
                 .ok_or("missing Nano convolution")?;
@@ -147,10 +155,14 @@ impl Recurrence {
         let coded = weights.prompt().codes.is_some();
         let gate_single = coded.then(|| load(nano_gate_single(target))).transpose()?;
         let work = card.alloc(WORK)?;
-        work.view(TOKEN, constants.len())?.write(&constants)?;
+        let head = weights.part.is_head();
+        if !head {
+            work.view(TOKEN, constants.len())?.write(&constants)?;
+        }
+        let records = (!head).then(|| record_layout(&weights.layers()));
         Ok(Self {
             layers,
-            records: record_layout(&weights.layers())?,
+            records: records.transpose()?,
             side: SideRoad::beside_attention(card)?,
             rates,
             opening,
@@ -163,7 +175,14 @@ impl Recurrence {
             work,
             runs: Vec::new(),
             given: 0,
+            unsure: None,
         })
+    }
+
+    /// Where the matrix and the history of a layer lie in the record of a seat.
+    fn places(&self, id: usize) -> Result<[u64; 2], EngineError> {
+        let records = self.records.as_ref();
+        record_places(records.ok_or("no Nano record of this part")?, id)
     }
 
     /// Take the rows of a pass into the states of their seats. Bind the planes of the queries, keys and values, the filters,
@@ -243,7 +262,7 @@ impl NanoOperators {
         let invalid = || EngineError::from("invalid Nano recurrence");
         let r = &self.recurrence;
         let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
-        let places = record_places(&r.records, id)?.map(Arg::U64);
+        let places = r.places(id)?.map(Arg::U64);
         let w = self.weights.buffers[0].view(layer.filter, MIXED * 4)?;
         let runs = r.work.view(RUNS_AT, RUN)?;
         let rates = r.work.view(MIXED, RATES)?;
@@ -293,7 +312,7 @@ impl NanoOperators {
         let r = &self.recurrence;
         let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
         let count = Arg::U32(tokens as u32);
-        let places = record_places(&r.records, id)?.map(Arg::U64);
+        let places = r.places(id)?.map(Arg::U64);
         // A graph serves every pass of its rows, each of which may be another seat's. A prompt knows its runs.
         let runs = match pass {
             NanoTurn::Rows(_) => tokens,
@@ -304,7 +323,9 @@ impl NanoOperators {
         let scales = r.work.view(layer.gains, SCALES)?;
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
         self.failed = true;
-        let b = self.products.stage_gdp_rows(id, pass)?;
+        // A prompt's launches are long, so nothing waits for memory beside them.
+        let side = matches!(pass, NanoTurn::Rows(_)).then_some(&r.side);
+        let b = self.products.stage_gdp_rows(id, pass, side)?;
         // The planes are read until the last result is written, so the results take the place of the consumed input.
         let result = b.mixed.part(0, b.result.len())?;
         let rate_grid =
@@ -319,25 +340,38 @@ impl NanoOperators {
             None => (&r.gate_rows, nano_gate_rows_grid(tokens, gate_bytes)),
         };
         let gate_grid = gate_grid.ok_or_else(invalid)?;
-        r.rates_rows
-            .launch(
-                &rate_grid,
-                &[
-                    Arg::View(&b.projected),
-                    Arg::View(&scales),
-                    Arg::View(&b.rates),
-                    count,
-                ],
-                None,
-            )
-            .map_err(error)?;
+        {
+            let views = [&b.projected, &scales, &b.rates].map(Arg::View);
+            let args = [views.as_slice(), &[count]].concat();
+            let on = side.map(SideRoad::stream).transpose()?.flatten();
+            let rates = r.rates_rows.launch(&rate_grid, &args, on.as_deref());
+            rates.map_err(error)?;
+        }
+        if let Some(side) = side {
+            side.end()?;
+            side.join()?;
+        }
         let [_, history] = places;
-        r.queue_state([&b.qkv, &w, &runs, &b.rates, &result], places, tokens)?;
-        r.queue_history([&b.qkv, &runs], history, tokens, None)?;
+        let views = [&b.qkv, &w, &runs, &b.rates, &result];
+        if !r.queue_unsure(id, views, places, tokens)? {
+            r.queue_state(views, places, tokens)?;
+            if let Some(side) = side {
+                side.fork()?;
+            }
+            let on = side.map(SideRoad::stream).transpose()?.flatten();
+            r.queue_history([&b.qkv, &runs], history, tokens, on.as_deref())?;
+            drop(on);
+            if let Some(side) = side {
+                side.end()?;
+            }
+        }
         let mut args = [&result, &b.gate, &norm, &b.gated].map(Arg::View).to_vec();
         args.extend(single.map(|_| count));
         gate.launch(&gate_grid, &args, None).map_err(error)?;
         let at = self.products.finish_gdp_rows(id, pass)?;
+        if matches!(pass, NanoTurn::Rows(_)) {
+            self.recurrence.side.join()?;
+        }
         Ok(Update { at, extra: None })
     }
 }

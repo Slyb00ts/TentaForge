@@ -36,10 +36,11 @@ mod model_load;
 
 pub(crate) mod model_tables;
 mod models;
-mod nano;
+pub(crate) mod nano;
+pub use crate::nano_arena::nano_head_bytes;
 pub(crate) use models::kernel_block_indices;
 pub use models::workspace_pool_blocks;
-pub use nano::{NANO_BLOCK_ROWS, nano_prompt_call};
+pub use nano::{NANO_BLOCK_ROWS, NANO_VERIFY_ROWS, nano_prompt_call};
 mod pass_cost;
 mod pinned_pool;
 pub use pass_cost::{
@@ -77,7 +78,7 @@ mod reason;
 mod refusal_golden_tests;
 pub(crate) mod resident_weights;
 mod seats;
-mod serving;
+pub(crate) mod serving;
 mod sharing;
 mod span;
 mod speech;

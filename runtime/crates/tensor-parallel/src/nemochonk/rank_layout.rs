@@ -7,7 +7,9 @@ use super::{expert_ranges, refuse};
 use crate::TensorParallelResult;
 use crate::partition::MAX_TENSOR_RANKS;
 use std::collections::BTreeMap;
-use tenta_execution_artifact::{ExecutionManifest, NEMOCHONK_PROFILE_NAME, NanoRowGeometry};
+use tenta_execution_artifact::{
+    ExecutionManifest, NEMOCHONK_PROFILE_NAME, NanoMtpHead, NanoRowGeometry,
+};
 
 #[derive(Debug)]
 struct Cut {
@@ -78,6 +80,27 @@ impl NanoRankLayout {
             return Err(refuse("invalid Nano stage ends"));
         }
         Self::place(manifest, limits, |name| stage_of(name, ends, layers))
+    }
+
+    /// The layout of the model's prediction head on the one card that has it: every tensor of its image at its own place in the
+    /// image, as span 0.
+    ///
+    /// # Errors
+    /// None for a head that an image can hold.
+    pub fn of_head(head: &NanoMtpHead) -> TensorParallelResult<Self> {
+        let mut layout = Self {
+            tensors: BTreeMap::new(),
+            cuts: BTreeMap::new(),
+            totals: vec![0],
+        };
+        for (_, offset, geometry) in head.tensors() {
+            layout.tensors.insert((0, offset), geometry);
+            layout.add(0, offset, geometry.bytes(), Some(0))?;
+            if layout.locate(0, offset)?.1 != offset {
+                return Err(refuse("a Nano head's tensor has moved"));
+            }
+        }
+        Ok(layout)
     }
 
     fn place(

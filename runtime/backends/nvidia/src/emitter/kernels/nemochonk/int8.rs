@@ -49,6 +49,10 @@ use super::super::mxfp4_gemm_s8::{decode_paired, int8_tables, mask_sources, scal
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use grids::Grids;
+pub use walk::coarse::{
+    COARSE_HUSHED, coarse_bands, coarse_bands_grid, coarse_picks, coarse_picks_grid, coarse_planes,
+    coarse_planes_bytes, coarse_planes_grid, coarse_scan, coarse_scan_grid, coarse_takes,
+};
 pub use weights::Int8Weights;
 
 mod grids;
@@ -108,12 +112,14 @@ pub enum Int8Form {
     /// product.
     Lone { parts: u32 },
     /// The same launch by the program whose threads keep their columns and go down the rows, for weights that no table
-    /// spells.
-    Walk { parts: u32 },
+    /// spells. It takes up to [`MOST_WALKED`] FP32 rows behind one another, and leaves a line a row for each matrix.
+    Walk { parts: u32, tokens: u32 },
 }
 
 /// Most matrices of a [`Int8Form::Lone`] launch.
 pub const MOST_PARTS: usize = 6;
+/// Most tokens of a [`Int8Form::Walk`] launch.
+pub const MOST_WALKED: u32 = 4;
 
 /// The integers of the activations that a program multiplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,9 +269,13 @@ impl Int8Matrix {
 
     /// Shared memory of a block, static and dynamic. Only a lone row's takes more for more `columns`.
     const fn shared(self, columns: u32) -> [u32; 2] {
-        let bytes = match (self.form, walk::Walk::of(self.weights, columns)) {
-            (Int8Form::Walk { .. }, Some(walk)) => walk.shared(),
-            _ => self.grid_at(columns) + self.weights.grid()[1],
+        let walk = match self.form {
+            Int8Form::Walk { tokens, .. } => walk::Walk::of(self.weights, columns, tokens),
+            _ => None,
+        };
+        let bytes = match walk {
+            Some(walk) => walk.shared(),
+            None => self.grid_at(columns) + self.weights.grid()[1],
         };
         if bytes > SHARED {
             [0, bytes]
@@ -330,13 +340,36 @@ pub fn int8_lone_form(
         _ => !weights.tabled() && bytes >= 16 << 20,
     };
     if target == Target::Sm86 && walks {
-        Int8Form::Walk { parts }
+        Int8Form::Walk { parts, tokens: 1 }
     } else {
         Int8Form::Lone { parts }
     }
 }
 
-/// The launch of a lone row over matrices of `columns` and each of `rows`, and the block that each matrix starts at.
+/// The program that a launch of two and more `tokens` over the same matrices takes on a card, where it is faster than the
+/// matrices' tiles.
+#[must_use]
+pub fn int8_few_form(
+    target: Target,
+    weights: Int8Weights,
+    columns: u32,
+    rows: &[u32],
+    tokens: u32,
+) -> Option<Int8Form> {
+    let parts = rows.len() as u32;
+    let lone = int8_lone_form(target, weights, columns, rows);
+    // a tile reads the matrix as often, its cores multiply more tokens in the same time, and the matrices behind one input
+    // share its codes
+    let most = match weights {
+        Int8Weights::Q5K => 3,
+        Int8Weights::Q6K | Int8Weights::Q8_0 | Int8Weights::Iq4Xs => 2,
+        _ => 1,
+    };
+    (matches!(lone, Int8Form::Walk { .. }) && (2..=most).contains(&tokens))
+        .then_some(Int8Form::Walk { parts, tokens })
+}
+
+/// The launch of a few rows over matrices of `columns` and each of `rows`, and the block that each matrix starts at.
 /// `None` where a matrix has fewer than sixteen rows or the program takes another number of them.
 #[must_use]
 pub fn int8_lone_grid(
@@ -347,8 +380,8 @@ pub fn int8_lone_grid(
 ) -> Option<(LaunchConfig, Vec<u32>, Option<u32>)> {
     let (parts, height, warps, turns) = match matrix.form {
         Int8Form::Lone { parts } => (parts, ROWS * WARPS, WARPS, None),
-        Int8Form::Walk { parts } => {
-            let walk = walk::Walk::of(matrix.weights, columns)?;
+        Int8Form::Walk { parts, tokens } => {
+            let walk = walk::Walk::of(matrix.weights, columns, tokens)?;
             let turns = walk.turns(rows, units);
             (parts, walk.side * turns, walk.warps(), Some(turns))
         }
@@ -1620,7 +1653,7 @@ pub fn int8_product(
             format!("nano_int{bits}_{}_{}{ahead}", own.name(), matrix.tokens())
         }
         Int8Form::Routed => format!("nano_int{bits}_{}_routed", own.name()),
-        Int8Form::Lone { parts } | Int8Form::Walk { parts } => {
+        Int8Form::Lone { parts } | Int8Form::Walk { parts, .. } => {
             format!("nano_int{bits}_{}_row_{parts}", own.name())
         }
     };

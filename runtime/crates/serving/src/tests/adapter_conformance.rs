@@ -6770,6 +6770,20 @@ fn a_gemma_executor_refuses_vocabulary_operations_before_cached_rows_or_seat_eff
     std::fs::remove_file(generation_path).unwrap();
 }
 
+/// **A model that does not draft by prompt lookup verifies only beside a drafter** (`BackendRules::drafts_by_lookup`):
+/// without one its rounds are plain ones.
+#[test]
+fn a_model_without_a_drafter_verifies_only_where_prompt_lookup_drafts() {
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor(8);
+    let mut rules = crate::concurrent::BackendRules::UNBATCHED;
+    for by_lookup in [true, false] {
+        rules.drafts_by_lookup = by_lookup;
+        executor.set_pass_rules(&rules);
+        assert_eq!(executor.verifies_rows(), by_lookup);
+    }
+    fixture.shutdown();
+}
+
 /// Two seats stepped through a two-token prompt, ready for a verify at position two.
 #[cfg(test)]
 fn two_prompted_seats(executor: &mut AdapterModelStepExecutor) -> [RequestSlotId; 2] {

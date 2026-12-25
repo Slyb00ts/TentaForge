@@ -17,7 +17,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
-    COMPONENT_METADATA, MAX_CHUNK_BYTES, ResidentMetadataContext, chunk_hash,
+    COMPONENT_METADATA, MAX_CHUNK_BYTES, ManifestTensorDescriptor, NANO_MTP_ALIGN, NANO_MTP_BLOCK,
+    NANO_MTP_TENSORS, NanoMtpHead, ResidentMetadataContext, chunk_hash, nano_mtp_tensor_name,
+    nemochonk_branches,
 };
 use tenta_tensor_parallel::TensorParallelResult;
 use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload};
@@ -120,6 +122,18 @@ const fn every_layer() -> Range<usize> {
     0..tenta_core_types::ModelShape::nemochonk_nano().layers
 }
 
+/// The layer that the model's prediction head is, behind the last of the model's own.
+const HEAD_LAYER: usize = NANO_MTP_BLOCK as usize;
+
+/// Whether a layer attends, and which feed-forward branch it has. The prediction head is one more layer of the sparse and
+/// routed kind.
+fn branches(layer: usize) -> Option<(bool, u32)> {
+    if layer == HEAD_LAYER {
+        return Some((true, 2));
+    }
+    nemochonk_branches(layer)
+}
+
 /// The part of a target that one session runs: `ranks` cards from rank `origin` of the layout on, and the layers of the
 /// model that they run. Cards that share the experts are one part. A span by layers has a part a stage, on one card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +175,11 @@ impl NanoPart {
         self.layers.end == every_layer().end
     }
 
+    /// Whether the part is the model's prediction head, whose rows come from its own join and go to the target's scores.
+    const fn is_head(&self) -> bool {
+        self.layers.start == HEAD_LAYER
+    }
+
     /// The part's own number of a rank of the layout.
     fn rank(&self, rank: usize) -> Option<usize> {
         rank.checked_sub(self.origin)
@@ -171,7 +190,7 @@ impl NanoPart {
 /// What a session is priced from.
 #[derive(Clone, Copy)]
 struct NanoScope<'a> {
-    manifest: &'a ExecutionManifest,
+    tensors: &'a [ManifestTensorDescriptor],
     layout: &'a NanoRankLayout,
     part: &'a NanoPart,
 }
@@ -301,7 +320,65 @@ pub struct NanoArenas {
     narrowed: Mutex<BTreeMap<u64, bool>>,
 }
 
+/// The tensors of the model's prediction head as its image has them, under the names that a file gives them. The host has
+/// checked the bytes of the whole image, so none of them has a hash of its own here.
+fn head_tensors(head: &NanoMtpHead) -> Result<Vec<ManifestTensorDescriptor>, EngineError> {
+    let known: BTreeMap<_, _> = NANO_MTP_TENSORS.into_iter().collect();
+    let tensors = head.tensors().into_iter();
+    let tensors = tensors.map(|(name, offset, geometry)| {
+        let dimensions = known.get(name).ok_or("unknown Nano head tensor")?;
+        Ok(ManifestTensorDescriptor {
+            role: 0,
+            name: nano_mtp_tensor_name(name),
+            dimensions: dimensions.to_vec(),
+            encoding: geometry.encoding().map_err(error)?,
+            span: 0,
+            offset,
+            length: geometry.bytes(),
+            alignment: NANO_MTP_ALIGN,
+            chunks: Vec::new(),
+            hash: chunk_hash(name.as_bytes()).map_err(error)?,
+            provenance: String::new(),
+        })
+    });
+    tensors.collect()
+}
+
 impl NanoArenas {
+    /// The part that a prediction head is.
+    const fn head_part() -> NanoPart {
+        NanoPart {
+            origin: 0,
+            ranks: 1,
+            layers: HEAD_LAYER..HEAD_LAYER + 1,
+        }
+    }
+
+    /// Place the image of the model's prediction head on a card. Its rows are decode rows, which read the codes that the
+    /// target's `turns` do.
+    fn of_head(
+        card: &Arc<Card>,
+        head: &NanoMtpHead,
+        image: &[u8],
+        turns: Option<Int8Codes>,
+    ) -> Result<Self, EngineError> {
+        let layout = NanoRankLayout::of_head(head).map_err(error)?;
+        let bytes = usize::try_from(layout.arena_bytes()[0]).map_err(error)?;
+        let image = image.get(..bytes).ok_or("a short Nano head image")?;
+        let buffer = card.alloc(bytes)?;
+        buffer.write(image)?;
+        Ok(Self {
+            layout: Arc::new(layout),
+            part: Self::head_part(),
+            address: chunk_hash(&head.encode()).map_err(error)?,
+            buffers: vec![buffer],
+            experts: None,
+            prompt: PromptShape::HEAD,
+            turns,
+            narrowed: Mutex::default(),
+        })
+    }
+
     pub fn layout(&self) -> &NanoRankLayout {
         &self.layout
     }
@@ -319,9 +396,9 @@ impl NanoArenas {
         self.part.layers.clone()
     }
 
-    fn scope<'a>(&'a self, manifest: &'a ExecutionManifest) -> NanoScope<'a> {
+    fn scope<'a>(&'a self, tensors: &'a [ManifestTensorDescriptor]) -> NanoScope<'a> {
         NanoScope {
-            manifest,
+            tensors,
             layout: &self.layout,
             part: &self.part,
         }
@@ -447,6 +524,7 @@ mod tests {
             places: NanoSeatPlaces::alone(positions),
             coded_prompt: false,
             coded_turns: false,
+            tries: false,
             ends: None,
         }
     }
@@ -571,9 +649,10 @@ mod tables;
 
 #[path = "nano_operators.rs"]
 mod operators;
-use operators::{GROUP_ROWS, GROUP_SLOTS, STREAMS};
+use operators::{GROUP_ROWS, GROUP_SLOTS, HEAD_TOKENS, STREAMS, unsure_bytes};
 pub use operators::{
-    NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanToken,
+    HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout, RowToken,
+    SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes,
 };
 
 /// Every loaded form is `Send` and `Sync`. A part that is only `Send`, such as
@@ -597,6 +676,9 @@ pub struct NanoSeatPlan {
     pub coded_prompt: bool,
     /// Whether the products of a decode row read 16-bit ones (ADR-0050 amendment of 2026-12-23), which changes no price.
     pub coded_turns: bool,
+    /// Whether rows may be taken back again, which takes a room for their inputs on every card and, on the first, one for the
+    /// tokens of the head that drafts them.
+    pub tries: bool,
     /// The layers that the stages of a span by layers end at, a card each. `None` runs every layer on one card.
     pub ends: Option<Vec<usize>>,
 }
@@ -664,11 +746,17 @@ impl NanoSeatPlan {
                 if !part.first() {
                     before.0 = debit(&[inbox_bytes(prompt)], &before.0)?;
                 }
-                for bytes in operators::beside(part.first(), part.last()) {
+                let recurrent = part.layers.len() - crate::nano_seats::sparse_layers(&part.layers);
+                let tokens = HEAD_TOKENS.into_iter().filter(|_| part.first());
+                let tried = tokens
+                    .chain([unsure_bytes(recurrent)])
+                    .filter(|_| self.tries);
+                let tried = tried.map(|bytes| bytes as u64);
+                for bytes in operators::beside(part.first(), part.last()).chain(tried) {
                     before.0 = debit(&[bytes], &before.0)?;
                 }
                 let scope = NanoScope {
-                    manifest,
+                    tensors: &manifest.tensors,
                     layout,
                     part: &part,
                 };

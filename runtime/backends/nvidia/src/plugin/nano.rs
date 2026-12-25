@@ -31,7 +31,8 @@ use crate::engine::{
     MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
 };
 use crate::nano_arena::{
-    NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanToken,
+    NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
+    SpanToken,
 };
 use crate::nano_seats::{self, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
@@ -39,6 +40,7 @@ use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
 use crate::plugin::placement;
 use crate::plugin::serving::{ServedPoolDevice, StepEngine, WidePass, engine_failed};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,14 +53,21 @@ use tenta_device::plugin::repr::{
     KvBlockBytesRepr, ModelShapeRepr, PlacementLedgerRepr, PrecisionRoleRepr as Role,
     SamplingParamsRepr, WorkspacePolicyRepr as Policy, precision_role as role,
 };
-use tenta_execution_artifact::{DFlashEncoding, DFlashShape, ExecutionManifest};
+use tenta_execution_artifact::{DFlashEncoding, DFlashShape, ExecutionManifest, NanoMtpHead};
 use tenta_pool_runtime::{InFlight, SeatRecords, WorkingParts};
+
+mod drafting;
+
+use drafting::{DRAFTS, NanoDrafting};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
+
+/// The most rows of a seat's verify: its token and what the model's prediction head drafts.
+pub const NANO_VERIFY_ROWS: usize = 1 + DRAFTS;
 
 /// **The seats and the rows of a packed prompt call** over `stages` cards. A call that may stop walks a copy of each seat's
 /// record, so as many copies are kept. The host sends the next call once every stage is through with this one, so a stage
@@ -251,7 +260,10 @@ pub(crate) fn resolve_plan(plan: &[Role], target: Option<(u32, u32)>) -> Result<
                 role::PROMPT_PASS => entry.encoding == Role::NATIVE,
                 // The recurrent state is binary32 already.
                 role::RECURRENT_STATE => entry.encoding == 0 && entry.parameters == [0; 4],
-                role::VERIFY_LANES => native,
+                // the seats share one room for the rows that wait, whatever their number
+                role::VERIFY_LANES => {
+                    entry.encoding == Role::NATIVE && entry.parameters[1..] == [0; 3]
+                }
                 // The card's page tables of what the process registers beside it are priced in `working_parts`.
                 role::HOST_REGISTRATIONS => {
                     crate::plugin::precision::host_registrations(std::slice::from_ref(entry))
@@ -312,6 +324,8 @@ fn seat_plan(places: NanoSeatPlaces, answers: &[Role], ends: Option<&[usize]>) -
         places,
         coded_prompt: answers.iter().any(codes_a_prompt),
         coded_turns: answers.iter().any(codes_a_turn),
+        // a plan that does not name the lanes leaves every seat one
+        tries: crate::plugin::precision::verify_lanes(answers).is_none_or(|lanes| lanes > 0),
     }
 }
 
@@ -383,7 +397,7 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
         pool_blocks: usize::try_from(blocks).map_err(refused)?,
         max_blocks: usize::try_from(window).map_err(refused)?,
         max_rows: usize::try_from(policy.prefill_chunk_tokens).map_err(refused)?,
-        verify_lanes: 0,
+        verify_lanes: crate::engine::honoured_verify_lanes(policy.seats as usize, None),
         state_pages: 0,
         attention_accumulate: None,
     })
@@ -853,6 +867,8 @@ pub(crate) struct CudaNanoEngine {
     picks: Vec<[u32; 4]>,
     /// The picture rows of the next prompt call, in the order of its rows.
     placed: Vec<PlacedRow>,
+    /// What the seats have for the prediction head. A round is collected through a shared reference.
+    drafting: RefCell<NanoDrafting>,
 }
 
 impl CudaNanoEngine {
@@ -877,11 +893,19 @@ impl CudaNanoEngine {
             grown,
             held,
             rows: vec![Vec::new(); limits.seats],
+            drafting: RefCell::new(NanoDrafting::new(limits.seats)),
             limits,
             answered: Answered::Nothing,
             picks: Vec::new(),
             placed: Vec::new(),
         })
+    }
+
+    /// An engine over a span whose seats have their blocks.
+    #[cfg(test)]
+    pub(crate) fn of_span(span: NanoSpan, seats: usize) -> Self {
+        let limits = Self::on_no_card().limits;
+        Self::over(span, Vec::new(), EngineLimits { seats, ..limits }).unwrap()
     }
 
     /// Run the first decode passes of every stage ([`NanoSpan::first_passes`]). One card's cache has no memory before a
@@ -920,6 +944,7 @@ impl CudaNanoEngine {
             answered: Answered::Nothing,
             picks: Vec::new(),
             placed: Vec::new(),
+            drafting: RefCell::default(),
         }
     }
 
@@ -977,6 +1002,7 @@ impl CudaNanoEngine {
         for (index, row) in rows.iter().enumerate() {
             let (seat, position) = (row.slot as usize, row.position as usize);
             self.stand(seat, position)?;
+            self.leaves(seat, position, 1, false);
             round.push(SpanRow {
                 seat,
                 position,
@@ -991,6 +1017,7 @@ impl CudaNanoEngine {
         self.answered = Answered::Nothing;
         let round = self.take_round(rows, |_| None)?;
         self.picks = self.span.step(&round)?;
+        self.sees_round(&round);
         self.answered = Answered::Rows(rows.len());
         Ok(())
     }
@@ -1008,18 +1035,48 @@ impl CudaNanoEngine {
         }
         let seat = first.slot as usize;
         self.stand(seat, first.position as usize)?;
-        let tokens: Vec<_> = rows_named(&self.placed, rows.iter().map(|row| **row)).collect();
-        let chunk = SeatRows {
-            seat,
+        let tokens: Vec<_> = rows.iter().map(|row| row.token).collect();
+        let run = MixedRun {
+            slot: first.slot,
+            first: first.position,
             tokens: &tokens,
+            decode: false,
         };
-        self.span
-            .prompt(&[chunk], if scores { &[0] } else { &[] }, None)?;
-        self.picks = self.span.prompt_picks()?;
+        self.prompts(&[run], if scores { &[0] } else { &[] }, None)?;
         if scores {
             self.answered = Answered::Last(rows.len() - 1);
         }
         Ok(())
+    }
+
+    /// The seats keep the first rows of their runs, as many as each names, and take the others back.
+    fn keep(&mut self, keeps: &[(usize, usize)]) -> Result<(), EngineError> {
+        if keeps.is_empty() {
+            return Ok(());
+        }
+        self.span.keep(keeps)?;
+        self.sees_commit(keeps);
+        Ok(())
+    }
+
+    /// Run chunks of prompts, or go on with the call that stopped. Answers whether it stopped.
+    fn prompts(
+        &mut self,
+        runs: &[MixedRun<'_>],
+        scored: &[usize],
+        budget: Option<Duration>,
+    ) -> Result<bool, EngineError> {
+        if !self.resumes_prompts(runs, scored) {
+            self.opens_call(runs, scored);
+        }
+        let stopped = with_chunks(&self.placed, runs, |chunks| {
+            self.span.prompt(chunks, scored, budget)
+        })?;
+        if !stopped {
+            self.picks = self.span.prompt_picks()?;
+            self.sees_call();
+        }
+        Ok(stopped)
     }
 
     /// Tell the span which blocks the seat has, where they are not the ones it was told. A block that moved ends the prompt
@@ -1162,21 +1219,25 @@ fn rows_named(
     })
 }
 
-/// The chunks of a prompt call as the seats take them, with the picture rows that `placed` names.
-fn with_chunks<T>(
-    placed: &[PlacedRow],
-    runs: &[MixedRun<'_>],
-    body: impl FnOnce(&[SeatRows<'_>]) -> T,
-) -> T {
-    let rows = runs.iter().flat_map(|run| {
+/// The rows of a prompt call, a chunk behind another.
+fn rows_of<'a>(runs: &'a [MixedRun<'_>]) -> impl Iterator<Item = StepRow> + 'a {
+    runs.iter().flat_map(|run| {
         let row = |(&token, position)| StepRow {
             slot: run.slot,
             token,
             position,
         };
         run.tokens.iter().zip(run.first..).map(row)
-    });
-    let tokens: Vec<_> = rows_named(placed, rows).collect();
+    })
+}
+
+/// The chunks of a prompt call as the seats take them, with the picture rows that `placed` names.
+fn with_chunks<T>(
+    placed: &[PlacedRow],
+    runs: &[MixedRun<'_>],
+    body: impl FnOnce(&[SeatRows<'_>]) -> T,
+) -> T {
+    let tokens: Vec<_> = rows_named(placed, rows_of(runs)).collect();
     let mut behind = tokens.as_slice();
     let chunks = runs.iter().map(|run| {
         let (tokens, rest) = behind.split_at(run.tokens.len());
@@ -1207,6 +1268,7 @@ impl StepEngine for CudaNanoEngine {
     fn release_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.reset_slot(slot)?;
         self.rows[slot].clear();
+        self.dflash_release(slot);
         self.span.give_back(slot)
     }
 
@@ -1321,11 +1383,8 @@ impl StepEngine for CudaNanoEngine {
         for run in runs {
             self.stand(run.slot as usize, run.first as usize)?;
         }
-        let stopped = with_chunks(&self.placed, runs, |chunks| {
-            self.span.prompt(chunks, deciding, budget)
-        })?;
+        let stopped = self.prompts(runs, deciding, budget)?;
         if !stopped {
-            self.picks = self.span.prompt_picks()?;
             self.answered = Answered::Rows(deciding.len());
         }
         Ok(stopped)
@@ -1387,6 +1446,7 @@ impl StepEngine for CudaNanoEngine {
         let card = self.span.card(0).ok_or("a round on no card")?;
         let flight = CardStepFlight::new(card.create_event()?, card.create_event()?, rows.len());
         self.span.submit(&round, slot)?;
+        self.sees_flight(&round, slot);
         Ok(flight)
     }
 
@@ -1395,7 +1455,9 @@ impl StepEngine for CudaNanoEngine {
         _flight: &CardStepFlight,
         slot: usize,
     ) -> Result<Vec<[u32; 4]>, EngineError> {
-        self.span.collect(slot)
+        let picks = self.span.collect(slot)?;
+        self.sees_landing(slot, &picks);
+        Ok(picks)
     }
 
     /// The flight does not name its slot, so a round counts as done once every round that was submitted is.
@@ -1559,19 +1621,42 @@ impl StepEngine for CudaNanoEngine {
         Err(no_road("key/value spill"))
     }
 
-    fn enable_verify(&mut self, _lanes: usize) -> Result<(), EngineError> {
-        Err(no_road("verification"))
+    /// The seats share the room for the rows of two calls, whatever the lanes.
+    fn enable_verify(&mut self, lanes: usize) -> Result<(), EngineError> {
+        self.span.tries(lanes > 0)
     }
 
-    fn verify_step(&mut self, _runs: &[SpeculativeRun]) -> Result<(), EngineError> {
-        Err(no_road("verification"))
+    /// A run of one token is a step of its seat, which keeps it at once.
+    fn verify_step(&mut self, runs: &[SpeculativeRun]) -> Result<(), EngineError> {
+        self.answered = Answered::Nothing;
+        let mut own = Vec::with_capacity(runs.len());
+        for run in runs {
+            let (seat, position) = (run.slot as usize, run.first as usize);
+            self.stand(seat, position)?;
+            self.leaves(seat, position, run.tokens.len(), false);
+            own.push(SpanRun {
+                seat,
+                position,
+                tokens: &run.tokens,
+            });
+        }
+        self.picks = self.span.verify(&own)?;
+        self.answered = Answered::Rows(self.picks.len());
+        self.sees_runs(&own);
+        let steps = own.iter().filter(|run| run.tokens.len() == 1);
+        let steps: Vec<_> = steps.map(|run| (run.seat, 1)).collect();
+        self.keep(&steps)
     }
 
-    fn commit_verified(&mut self, _commits: &[(u32, usize)]) -> Result<(), EngineError> {
-        Err(no_road("verification"))
+    fn commit_verified(&mut self, commits: &[(u32, usize)]) -> Result<(), EngineError> {
+        let commits = commits.iter().map(|&(slot, kept)| (slot as usize, kept));
+        self.keep(&commits.collect::<Vec<_>>())
     }
 
-    fn cancel_verify(&mut self, _slot: u32) {}
+    fn cancel_verify(&mut self, slot: u32) {
+        self.span.drop_run(slot as usize);
+        self.forgets_seat(slot as usize);
+    }
 
     fn attach_dflash(
         &mut self,
@@ -1582,26 +1667,57 @@ impl StepEngine for CudaNanoEngine {
         Err(no_road("DFlash drafter"))
     }
 
-    fn detach_dflash(&mut self) {}
+    fn attach_head(&mut self, head: &NanoMtpHead, image: &[u8]) -> Result<(), EngineError> {
+        self.span.attach_head(head, image)
+    }
 
-    fn dflash_can_draft(&self, _slot: usize, _positions: usize) -> bool {
-        false
+    fn detach_dflash(&mut self) {
+        for seat in 0..self.rows.len() {
+            self.begins_drafting(seat);
+        }
+        // a stage that fails here has failed its span, and the next word that needs it says so
+        let _ = self.span.detach_head();
+    }
+
+    fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
+        self.drafts_behind(slot, positions)
     }
 
     fn dflash_block(&self) -> usize {
-        0
+        if self.span.has_head() { DRAFTS } else { 0 }
     }
 
-    fn dflash_start_at(&mut self, _slot: usize, _position: usize) {}
+    /// A seat that did not see its own positions has nothing for the head.
+    fn dflash_start_at(&mut self, slot: usize, _position: usize) {
+        self.forgets_seat(slot);
+    }
+
+    fn dflash_release(&mut self, slot: usize) {
+        self.begins_drafting(slot);
+        self.span.give_ring(slot);
+    }
+
+    fn dflash_let_go(&mut self, slot: usize) {
+        self.lets_go(slot);
+    }
+
+    fn dflash_take_in(&mut self, slot: usize) {
+        self.begins_drafting(slot);
+    }
+
+    /// The first ask of a round drafts for the other seats in the same passes.
+    fn dflash_drafts_one_seat_a_pass(&self) -> bool {
+        false
+    }
 
     fn dflash_draft(
         &mut self,
-        _seat: u32,
-        _anchor: u32,
-        _want: usize,
-        _held: &[usize],
+        seat: u32,
+        anchor: u32,
+        want: usize,
+        held: &[usize],
     ) -> Result<Vec<u32>, EngineError> {
-        Err(no_road("DFlash drafter"))
+        self.drafts(seat as usize, anchor, want, held)
     }
 }
 

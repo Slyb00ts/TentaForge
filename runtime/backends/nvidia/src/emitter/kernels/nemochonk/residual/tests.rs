@@ -136,7 +136,7 @@ impl Memory {
     }
 }
 
-/// One result from raw bits. Only the instruction forms of the two programs exist here.
+/// One result from raw bits. Only the instruction forms of the interpreted programs exist here.
 fn compute(op: &str, a: [u64; 3]) -> u64 {
     let [x, y] = [a[0], a[1]].map(|v| f32::from_bits(v as u32));
     let [p, q] = [a[0], a[1]].map(|v| v & 0xffff_ffff);
@@ -157,6 +157,7 @@ fn compute(op: &str, a: [u64; 3]) -> u64 {
         "mad.wide.u32" => (p * q).wrapping_add(a[2]),
         "selp.b32" | "selp.b64" | "selp.f32" => a[usize::from(a[2] == 0)],
         "setp.eq.u32" => u64::from(p == q),
+        "setp.eq.u64" => u64::from(a[0] == a[1]),
         "setp.ne.u32" => u64::from(p != q),
         "setp.gt.u32" => u64::from(p > q),
         "setp.lt.u32" => u64::from(p < q),
@@ -251,6 +252,11 @@ impl<'a> Lane<'a> {
                 let (&from, to) = names.split_last().unwrap();
                 let from = reach(self, from);
                 assert_eq!(from >> 32 == 1, op.starts_with("ld.shared"), "{line}");
+                if let (true, &[name]) = (op.ends_with(".u64"), to) {
+                    let word = memory.at(from, 8).try_into().unwrap();
+                    self.held.insert(name, u64::from_le_bytes(word));
+                    continue;
+                }
                 let words = memory.at(from, 4 * to.len() as u64).as_chunks::<4>().0;
                 for (&name, word) in to.iter().zip(words) {
                     self.held.insert(name, u64::from(u32::from_le_bytes(*word)));

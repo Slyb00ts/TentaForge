@@ -105,7 +105,7 @@ impl NanoSession {
             match session.prompt_turn(rows_of(runs)) {
                 NanoTurn::Block(_) => session.walk_layers(runs, scored, until),
                 pass => session
-                    .decode(runs, pass, !scored.is_empty())
+                    .decode(runs, pass, !scored.is_empty(), false)
                     .map(|()| true),
             }
         })?;

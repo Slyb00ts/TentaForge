@@ -39,6 +39,9 @@ const PLACE: usize = 4;
 const FAULT: usize = 4;
 /// Bytes of the peak and the mass of every head of a row.
 const SLICES: usize = HEADS * 8;
+/// Most rows of a group whose tiles run side by side over the card and are folded behind it. Up to there that is faster than
+/// a block for each row, which walks its tiles one after the other and takes as long for one row as for many.
+const SIDE_BY_SIDE: usize = 8;
 /// Positions of a block of the pool.
 pub(crate) const POSITIONS: usize = CACHE_BLOCK as usize;
 /// Bytes of a cache row in the planes of the keys, the values and the index.
@@ -179,6 +182,9 @@ pub(crate) struct AttentionShape {
     pub(crate) rows: usize,
     /// The rows of a widest prefix whose answers fit together.
     pub(crate) lanes: usize,
+    /// Whether the rows of a seat begin again from its first position behind the last one. Then a row sees every position,
+    /// those behind its own with what stood there before.
+    pub(crate) ring: bool,
 }
 
 /// Where each part of the work starts. A list names cache rows, and every list lies in the work: the first positions of
@@ -202,11 +208,12 @@ impl Places {
             window,
             rows,
             lanes,
+            ..
         } = shape;
         // What a pass sends lies packed at the start: its lanes, then their reach, then the cache rows.
         let faults = ((LANE + REACH + PLACE) * rows).next_multiple_of(16);
         let slices = (faults + FAULT * rows).next_multiple_of(16);
-        let heads = slices + SLICES;
+        let heads = slices + SLICES * SIDE_BY_SIDE;
         let tables = heads + seats * LIST;
         let table = 4 * window.div_ceil(POSITIONS);
         let answers = (tables + seats * table).next_multiple_of(256);
@@ -235,9 +242,9 @@ struct Programs {
     store: Arc<LoadedKernel>,
     scan: Arc<LoadedKernel>,
     pick: Arc<LoadedKernel>,
-    /// A pass of one row: the records of its tiles, and their folds.
-    one: [Arc<LoadedKernel>; 2],
-    /// Several rows, for the same bits: their scores, and their sums.
+    /// A few rows: the records of their tiles, and their folds.
+    few: [Arc<LoadedKernel>; 2],
+    /// More rows, for the same bits: their scores, and their sums.
     rows: [Arc<LoadedKernel>; 2],
 }
 
@@ -277,7 +284,7 @@ impl SeatAttention {
                 store: load(cache_rows)?,
                 scan: load(index_scan)?,
                 pick: load(index_pick)?,
-                one: [load(|target| nano_partial(target, false))?, load(fold)?],
+                few: [load(|target| nano_partial(target, false))?, load(fold)?],
                 rows: [load(nano_row_scores)?, load(nano_row_sums)?],
             },
             work,
@@ -343,16 +350,19 @@ impl SeatAttention {
         let mut rows = Vec::new();
         let mut cached = Vec::new();
         for run in runs {
+            let AttentionShape { window, ring, .. } = self.shape;
             let end = run.first.checked_add(run.rows).filter(|_| run.rows > 0);
-            let end = end.filter(|&end| end <= self.shape.window);
+            let end = end.filter(|&end| ring || end <= window);
             let end = end.ok_or_else(invalid)?;
             let table = self.tables.get(run.seat).ok_or_else(invalid)?;
-            let held = table.get(..end.div_ceil(POSITIONS)).ok_or_else(invalid)?;
+            let held = table.get(..end.min(window).div_ceil(POSITIONS));
+            let held = held.ok_or_else(invalid)?;
             if held.iter().any(|&block| block as usize >= blocks) {
                 return Err(invalid());
             }
             for position in run.first..end {
-                rows.push((run.seat, position + 1));
+                rows.push((run.seat, window.min(position + 1)));
+                let position = position % window;
                 let slot = (position % POSITIONS) as u32;
                 cached.push(held[position / POSITIONS] * CACHE_BLOCK + slot);
             }
@@ -508,10 +518,11 @@ impl SeatAttention {
             if group.picks > 0 {
                 self.pick(group, index.ok_or_else(invalid)?, cache)?;
             }
-            if self.rows > 1 {
+            // The room holds the records of as many rows as the shape names.
+            if group.lanes.len() > SIDE_BY_SIDE.min(self.shape.lanes) {
                 self.finish(group, places, cache)
             } else {
-                self.finish_one(group, places, cache)
+                self.finish_few(group, places, cache)
             }
         })
     }
@@ -604,8 +615,8 @@ impl SeatAttention {
         sum.launch(&summed, &args, None).map_err(error)
     }
 
-    /// Queue the records of a row alone, and their folds.
-    fn finish_one(
+    /// Queue the records of a few rows, and their folds.
+    fn finish_few(
         &self,
         group: &Group,
         [queries, out]: [&DeviceView<'_>; 2],
@@ -614,23 +625,30 @@ impl SeatAttention {
         let behind = self.listed(group);
         let lists = self.work.view(0, behind)?;
         let lanes = self.lanes(group)?;
-        let records = HEADS * group.lanes[0][0].div_ceil(32) as usize;
+        let tiles = group.lanes.iter().map(|lane| lane[0].div_ceil(32) as usize);
+        let records = HEADS * tiles.sum::<usize>();
         let sums = self.work.view(behind, records * 1024)?;
         let marks = self.work.view(behind + sums.len(), records * 8)?;
-        let slices = self.work.view(self.at.slices, SLICES)?;
+        let slices = self.work.view(self.at.slices, SLICES * group.lanes.len())?;
         let faults = self.faults(group.rows.clone())?;
         let [k, v, _] = &cache.planes;
         let views = [k, v, queries, &lists, &lanes, &sums, &marks];
-        let block = cache.block as u32;
-        let grid = nano_partial_grid(&group.lanes, [0, block], false, views.map(DeviceView::len));
-        let [attend, fold] = &self.programs.one;
+        let [first, block] = [group.rows.start, cache.block].map(|n| n as u32);
+        let grid = nano_partial_grid(
+            &group.lanes,
+            [first, block],
+            false,
+            views.map(DeviceView::len),
+        );
+        let [attend, fold] = &self.programs.few;
         let [k, v, queries, lists, lane, y, peaks] = views.map(Arg::View);
-        let [first, block] = [0, block].map(Arg::U32);
-        let args = [k, v, queries, lists, lane, y, peaks, first, block];
+        let args = [k, v, queries, lists, lane, y, peaks];
+        let args = [&args[..], &[first, block].map(Arg::U32)].concat();
         let grid = grid.ok_or_else(invalid)?;
         attend.launch(&grid, &args, None).map_err(error)?;
         let views = [&sums, &marks, &lanes, out, &slices];
-        let grid = fold_grid(&group.lanes, 0, views.map(DeviceView::len)).ok_or_else(invalid)?;
+        let grid = fold_grid(&group.lanes, first, views.map(DeviceView::len));
+        let grid = grid.ok_or_else(invalid)?;
         let [y, marks, lanes, out, slices] = views.map(Arg::View);
         let whole = Arg::U32(1);
         let args = [
@@ -640,7 +658,7 @@ impl SeatAttention {
             out,
             slices,
             Arg::View(&faults),
-            first,
+            Arg::U32(first),
             whole,
         ];
         fold.launch(&grid, &args, None).map_err(error)
@@ -662,6 +680,7 @@ mod tests {
             window,
             rows,
             lanes: 16,
+            ring: false,
         }
     }
 
@@ -912,6 +931,10 @@ mod tests {
             vec![run(2, 1984, 64), run(1, 2048, 64)],
             vec![run(0, 2050, 2), run(1, 4000, 160), run(2, 3000, 1)],
             vec![run(1, 2100, 200)],
+            // the few rows whose tiles run side by side, up to the most of them and one more
+            vec![run(2, 31, 1), run(0, 2045, 5), run(1, 500, 2)],
+            vec![run(0, 4000, 1), run(1, 0, 1), run(2, 2047, 1)],
+            vec![run(1, 2046, SIDE_BY_SIDE + 1)],
         ];
         for runs in passes {
             let (block, raised, _) = answer(&runs, 0);

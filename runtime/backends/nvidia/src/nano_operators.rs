@@ -7,8 +7,10 @@
 use super::products::{EXPANDED_AT, NanoTurn, ROW_AT, SHORTCUT_AT};
 use super::routed::Latents;
 use super::tables::{self, LaneTable, LaneTables};
-use super::{NanoArenas, NanoExperts, NanoFeedForward, error};
-use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use super::{NanoArenas, NanoExperts, NanoFeedForward, branches, error};
+use crate::driver::{
+    Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, DriverError, LoadedKernel, ModuleMap, Stream,
+};
 use crate::emitter::kernels::nano_product::{
     PLACED_ROW, TOKEN_SOURCE, nano_embedding, nano_embedding_grid,
 };
@@ -18,11 +20,12 @@ use crate::row_staging::Uploads;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tenta_core_types::ModelShape;
-use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
+use tenta_execution_artifact::ManifestTensorDescriptor;
 
 #[path = "nano_recurrence.rs"]
 mod recurrence;
 use recurrence::Recurrence;
+pub(in crate::nano_arena) use recurrence::{UNSURE_ROWS, unsure_bytes};
 
 #[path = "nano_residual.rs"]
 mod residual;
@@ -58,6 +61,9 @@ impl RowToken {
     }
 }
 
+/// Sends bytes to a place on the card.
+type Put<'a> = dyn FnMut(&DeviceView<'_>, &[u8]) -> Result<(), DriverError> + 'a;
+
 struct Lookup {
     function: Arc<LoadedKernel>,
     code: u32,
@@ -83,12 +89,11 @@ fn debit(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
 impl Lookup {
     fn bind(
         weights: &NanoArenas,
-        m: &ExecutionManifest,
+        m: &[ManifestTensorDescriptor],
         left: &mut u64,
         tables: &LaneTables,
     ) -> Result<Self, EngineError> {
         let t = m
-            .tensors
             .iter()
             .find(|t| t.name == "token_embd.weight")
             .ok_or("missing Nano embedding")?;
@@ -123,13 +128,25 @@ impl Lookup {
         4 * WIDTH + rows * (TOKEN_SOURCE + 4)
     }
 
-    /// Queue the embeddings of a pass's rows into `out`.
+    /// The same embeddings for passes of at most `most` rows that run beside this lookup's own.
+    fn beside(&self, most: usize) -> Result<Self, EngineError> {
+        Ok(Self {
+            function: Arc::clone(&self.function),
+            output: self.output.card().alloc(Self::work(most))?,
+            most,
+            map: self.map.clone(),
+            ..*self
+        })
+    }
+
+    /// Queue the embeddings of a pass's rows into `out`. `put` sends their tokens ahead of the launch on `stream`.
     fn queue(
         &self,
         arena: &DeviceBuffer,
         tokens: &[RowToken],
         out: &DeviceView<'_>,
-        uploads: &mut Uploads,
+        put: &mut Put<'_>,
+        stream: Option<&Stream>,
     ) -> Result<(), EngineError> {
         let invalid = || EngineError::from("invalid Nano lookup");
         let rows = tokens.len();
@@ -158,12 +175,12 @@ impl Lookup {
             };
             sent.extend(id.to_le_bytes());
         }
-        uploads.put(&self.output.view(4 * WIDTH, sent.len())?, &sent)?;
+        put(&self.output.view(4 * WIDTH, sent.len())?, &sent)?;
         let matrix = arena.view(self.offset, MODEL.vocabulary * self.stride)?;
         let mut args = vec![Arg::View(&matrix), Arg::View(&sources), Arg::View(out)];
         args.extend(map.as_ref().map(Arg::View));
         args.push(Arg::U32(MODEL.vocabulary as u32));
-        self.function.launch(&grid, &args, None).map_err(error)
+        self.function.launch(&grid, &args, stream).map_err(error)
     }
 }
 
@@ -211,12 +228,12 @@ fn vector<'a>(gains: &'a Gains, index: usize, key: &str) -> Result<&'a [f32], En
 
 fn vectors(
     weights: &NanoArenas,
-    m: &ExecutionManifest,
+    m: &[ManifestTensorDescriptor],
     left: &mut u64,
 ) -> Result<Gains, EngineError> {
     let mut gains = vec![BTreeMap::new(); MODEL.layers + 1];
     let scope = weights.scope(m);
-    for t in &m.tensors {
+    for t in m {
         let g = t.nano_row_geometry().map_err(error)?;
         if !gain(g.rows, &t.name) || !scope.holds(t.span, t.offset) {
             continue;
@@ -271,17 +288,17 @@ fn vectors(
 impl NanoOperators {
     pub fn bind(
         weights: Arc<NanoArenas>,
-        m: &ExecutionManifest,
+        m: &[ManifestTensorDescriptor],
         device: &[u64],
         mut host: u64,
     ) -> Result<(Self, Vec<u64>, u64), EngineError> {
-        if device.is_empty()
-            || device.len() != weights.buffers.len()
-            || m.content_address().map_err(error)? != weights.address
-        {
+        if device.is_empty() || device.len() != weights.buffers.len() {
             return Err("unbound Nano operators".into());
         }
-        let gains = vectors(&weights, m, &mut host)?;
+        let mut gains = vectors(&weights, m, &mut host)?;
+        if weights.part.is_head() {
+            session::one_stream(&mut gains)?;
+        }
         let mut left = device.to_vec();
         let cards = weights.buffers.iter().zip(&mut left).enumerate();
         let tables = cards.map(|(rank, (buffer, left))| {
@@ -355,14 +372,15 @@ impl NanoOperators {
             NanoTurn::Row => l.output.view(0, 4 * WIDTH)?,
             NanoTurn::Rows(_) | NanoTurn::Block(_) => self.products.rows(ROW_AT, pass)?,
         };
-        let queued = l.queue(&self.weights.buffers[0], tokens, &out, uploads);
+        let put = &mut |view: &DeviceView<'_>, bytes: &[u8]| uploads.put(view, bytes);
+        let queued = l.queue(&self.weights.buffers[0], tokens, &out, put, None);
         self.failed = true;
         queued
     }
 
     pub fn vector(&self, layer: Option<usize>, key: &str) -> Result<&[f32], EngineError> {
         let index = match layer {
-            Some(i) if i < MODEL.layers => i,
+            Some(i) if i <= MODEL.layers => i,
             None => MODEL.layers,
             _ => return Err("invalid Nano vector index".into()),
         };
@@ -376,7 +394,7 @@ impl NanoOperators {
         shortcut: Option<&[f32]>,
     ) -> Result<[f32; WIDTH], EngineError> {
         let invalid = || EngineError::from("invalid Nano branch input");
-        let (_, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
+        let (_, branch) = branches(id).ok_or_else(invalid)?;
         let routed = match (branch, shortcut) {
             (1, None) => None,
             (2, Some(x)) if row_fits(x) => Some(x),
@@ -415,7 +433,7 @@ impl NanoOperators {
     /// Queue the expert branch of a routed layer from the shortcut row before its attention, where one card with every expert
     /// picks them itself and forks so early. Nothing is queued for any other layer or target.
     fn queue_experts(&mut self, id: usize) -> Result<(), EngineError> {
-        let routed = nemochonk_branches(id).is_some_and(|(_, branch)| branch == 2);
+        let routed = branches(id).is_some_and(|(_, branch)| branch == 2);
         if !routed || !self.experts.early() {
             return Ok(());
         }
@@ -462,7 +480,7 @@ impl NanoOperators {
 
     /// [`Self::queue_experts`] for the decode rows of a pass.
     fn queue_experts_rows(&mut self, id: usize, pass: NanoTurn) -> Result<(), EngineError> {
-        let routed = nemochonk_branches(id).is_some_and(|(_, branch)| branch == 2);
+        let routed = branches(id).is_some_and(|(_, branch)| branch == 2);
         if !routed || !self.experts.early() {
             return Ok(());
         }
@@ -512,7 +530,7 @@ impl NanoOperators {
     /// router's scores and latent row and the peers' expert rows cross to it.
     fn finish_feed_forward(&mut self, id: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch input");
-        match nemochonk_branches(id).ok_or_else(invalid)?.1 {
+        match branches(id).ok_or_else(invalid)?.1 {
             1 => {
                 let at = self.products.dense(id)?;
                 return Ok(Update { at, extra: None });
@@ -560,11 +578,12 @@ mod context;
 mod passes;
 #[path = "nano_session.rs"]
 mod session;
-pub use session::{NanoSession, SeatRows};
+pub(in crate::nano_arena) use session::HEAD_TOKENS;
+pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes};
 #[path = "nano_span.rs"]
 mod span;
 pub(super) use span::{GROUP_ROWS, GROUP_SLOTS, beside, pinned_bytes};
-pub use span::{NanoSpan, ROUND_ROWS, SpanRow, SpanToken};
+pub use span::{HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
 
 impl NanoOperators {
     /// Queue the router of a routed layer's block, whose rows are there before its attention operator. The host then
@@ -579,7 +598,7 @@ impl NanoOperators {
     fn queue_feed_forward_rows(&mut self, id: usize, tokens: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch block");
         let pass = NanoTurn::Block(tokens);
-        match nemochonk_branches(id).ok_or_else(invalid)?.1 {
+        match branches(id).ok_or_else(invalid)?.1 {
             1 => {
                 let at = self.products.dense_rows(id, pass)?;
                 return Ok(Update { at, extra: None });
@@ -619,7 +638,7 @@ impl NanoOperators {
         pass: NanoTurn,
     ) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch pass");
-        match nemochonk_branches(id).ok_or_else(invalid)?.1 {
+        match branches(id).ok_or_else(invalid)?.1 {
             1 => {
                 let at = self.products.dense_rows(id, pass)?;
                 return Ok(Update { at, extra: None });

@@ -69,7 +69,7 @@ fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     let blocks = |bytes| {
         limits(&policy(Policy::POOL_ONE_BUDGET, bytes)).map(|limits| {
             assert_eq!(limits.max_blocks as u64, window);
-            assert_eq!((limits.seats, limits.verify_lanes), (1, 0));
+            assert_eq!((limits.seats, limits.verify_lanes), (1, 1));
             limits.pool_blocks as u64
         })
     };
@@ -195,7 +195,7 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
         (role::DECODE_ACTIVATION, 2, [0; 4]),
         (role::ATTENTION_ACCUMULATE, 2, [0; 4]),
         (role::RECURRENT_STATE, PLAN_MXFP4, [0; 4]),
-        (role::VERIFY_LANES, Role::NATIVE, [1, 0, 0, 0]),
+        (role::VERIFY_LANES, Role::NATIVE, [8, 1, 0, 0]),
         (role::KV_HOST_STORE, Role::NATIVE, [1 << 30, 0, 0, 0]),
         (role::MOVE_POOL, Role::NATIVE, [1 << 30, 0, 0, 0]),
         (role::KV_DISK_STORE, Role::NATIVE, [1 << 30, 0, 0, 0]),
@@ -215,6 +215,7 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
         (role::PROMPT_PASS, [512, 0, 0, 0]),
         (role::RECURRENT_STATE, [0; 4]),
         (role::VERIFY_LANES, [0; 4]),
+        (role::VERIFY_LANES, [8, 0, 0, 0]),
         (role::HOST_REGISTRATIONS, [1 << 33, 1 << 30, 0, 0]),
     ]
     .map(|(id, parameters)| {

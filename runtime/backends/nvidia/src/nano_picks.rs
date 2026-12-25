@@ -25,6 +25,8 @@ pub(super) struct CardPicks {
     greedy: Function,
     record: DeviceBuffer,
     mask: Option<SuppressedMask>,
+    /// The tokens that it masks.
+    pub(super) suppressed: Vec<u32>,
     /// It takes its turn after the default stream, which every projection runs on. The lock keeps the picks `Sync`.
     stream: Mutex<Stream>,
     _modules: Vec<Arc<LoadedModule>>,
@@ -44,6 +46,7 @@ impl CardPicks {
             greedy: load_kernel(card, e(greedy_pick_f32(target))?, &mut modules)?,
             record: card.alloc(most * RECORD)?,
             mask: None,
+            suppressed: Vec::new(),
             stream: Mutex::new(card.create_stream(StreamKind::blocking())?),
             _modules: modules,
             scores,
@@ -54,6 +57,7 @@ impl CardPicks {
     /// The tokens that no later pick answers.
     pub(super) fn suppress(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
         self.mask = SuppressedMask::load(self.scores.card(), tokens, (0, COLUMNS))?;
+        self.suppressed = tokens.to_vec();
         Ok(())
     }
 

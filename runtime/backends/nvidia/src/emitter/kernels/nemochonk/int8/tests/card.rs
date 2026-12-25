@@ -9,6 +9,7 @@
 use super::*;
 use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
 use std::sync::Arc;
+use tenta_quant::coarse_rows;
 
 struct Bench {
     card: Arc<Card>,
@@ -311,7 +312,7 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
     }
 }
 
-/// The lines of the FP32 row at `input` over `banks`, each with its rows, by one launch of the lone program.
+/// The lines of the FP32 rows at `input` over `banks`, each with its rows, by one launch of a program of few rows.
 fn alone(
     bench: &Bench,
     (matrix, columns, out): (Int8Matrix, usize, Int8Out),
@@ -321,6 +322,7 @@ fn alone(
 ) -> Vec<Vec<u8>> {
     let kernel = int8_product(bench.target, matrix, columns as u32, out).unwrap();
     let module = bench.load(&kernel);
+    let tokens = walked(matrix);
     let rows: Vec<_> = banks.iter().map(|bank| bank.1 as u32).collect();
     let (grid, firsts, turns) = int8_lone_grid(
         matrix,
@@ -332,11 +334,11 @@ fn alone(
     let ends: Vec<_> = rows
         .iter()
         .scan(0, |end, &rows| {
-            *end += 4 * rows as usize;
+            *end += 4 * rows as usize * tokens;
             Some(*end)
         })
         .collect();
-    let line = |part: usize| [ends[part] - 4 * banks[part].1, ends[part]];
+    let line = |part: usize| [ends[part] - 4 * banks[part].1 * tokens, ends[part]];
     let all = bench.answer(ends[banks.len() - 1], |to| {
         let of = |part: usize| Arg::U64(to.address() + line(part)[0] as u64);
         let mut args = vec![
@@ -376,12 +378,13 @@ fn a_lone_row_has_the_bits_that_it_has_among_others() {
             (768, vec![3072], Int8Out::Plain),
             (3072, vec![12288], Int8Out::Activated),
         ] {
-            let mut x = bench.noise.row(columns);
+            let mut all = bench.noise.row(MOST_WALKED as usize * columns);
             if parts.len() == 2 {
-                x[40] = f32::INFINITY;
+                all[40] = f32::INFINITY;
             }
+            let x = &all[..columns];
             let bytes = |x: &[f32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-            let input = bench.buffer(&bytes(&x));
+            let input = bench.buffer(&bytes(&all));
             let banks: Vec<_> = parts
                 .iter()
                 .map(|&rows| {
@@ -389,18 +392,34 @@ fn a_lone_row_has_the_bits_that_it_has_among_others() {
                     (bench.buffer(&stored), rows)
                 })
                 .collect();
-            let mut answers = lones(weights, banks.len()).into_iter().map(|matrix| {
+            let own: Vec<_> = all
+                .chunks_exact(columns)
+                .map(|x| {
+                    let shape = (lone(weights, banks.len()), columns, out);
+                    alone(
+                        &bench,
+                        shape,
+                        &bench.buffer(&bytes(x)),
+                        &banks,
+                        table.as_ref(),
+                    )
+                })
+                .collect();
+            for matrix in lones(weights, banks.len()).into_iter().skip(1) {
                 let shape = (matrix, columns, out);
-                alone(&bench, shape, &input, &banks, table.as_ref())
-            });
-            let lines = answers.next().unwrap();
-            for other in answers {
-                assert!(
-                    other == lines,
-                    "{weights:?} {columns} {parts:?} {out:?}: the programs"
-                );
+                let answers = alone(&bench, shape, &input, &banks, table.as_ref());
+                for (part, lines) in answers.iter().enumerate() {
+                    let rows = lines.chunks_exact(4 * parts[part]);
+                    for (token, line) in rows.enumerate() {
+                        assert!(
+                            line == own[token][part],
+                            "{matrix:?} {columns} {parts:?} {out:?}: row {token}"
+                        );
+                    }
+                }
             }
-            let mut among = int16_coded(&x, columns);
+            let lines = &own[0];
+            let mut among = int16_coded(x, columns);
             among.resize(4 * codes.row_bytes(columns), 0xff);
             let among = bench.buffer(&among);
             for ((bank, rows), line) in banks.iter().zip(lines) {
@@ -416,11 +435,11 @@ fn a_lone_row_has_the_bits_that_it_has_among_others() {
                     module.launch(&grid, &args, None).unwrap();
                 });
                 if out == Int8Out::Plain {
-                    assert!(line == tile, "{case}");
+                    assert!(line == &tile, "{case}");
                     continue;
                 }
                 // a tile stores the codes of the numbers that a lone row's line has
-                let line = bench.buffer(&line);
+                let line = bench.buffer(line);
                 let own = bench.card.alloc(tile.len()).unwrap();
                 own.write(&tile).unwrap();
                 let grid = int8_rows_grid([*rows as u32, 1]).unwrap();
@@ -739,6 +758,115 @@ fn picks_are_timed_beside_the_exact_product() {
             args[1] = Arg::Ptr(&packet);
             let ms = time(&bench, 1, &|_| module.launch(&grid, &args, None).unwrap());
             eprintln!("{case} exact: {ms:.3} ms, {:.1} TOP/s", products / ms);
+        }
+    }
+}
+
+/// The programs of a proposal over noise: the copy, the candidates and the pick are those of the definitions, and a readout that
+/// holds no number proposes none.
+#[test]
+#[ignore = "opens card 0"]
+fn a_proposal_is_the_best_of_the_candidates_of_the_shared_definition() {
+    let mut bench = Bench::open();
+    let units = bench.card.info().multiprocessors;
+    let (rows, columns, readouts) = (2048, 3072, 3);
+    let mut answered = bench.noise.row(readouts * columns);
+    answered[columns + 5] = f32::NAN;
+    let plain: Vec<u8> = answered.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let input = bench.buffer(&plain);
+    for weights in [
+        Int8Weights::Q8_0,
+        Int8Weights::Q5K,
+        Int8Weights::Q6K,
+        Int8Weights::Mxfp4,
+        Int8Weights::Q4K,
+        Int8Weights::Iq4Xs,
+    ] {
+        let shape = [rows as u32, columns as u32];
+        assert!(coarse_takes(weights, shape));
+        let stored = bench.noise.matrix(weights, [rows, columns]);
+        let groups = all_groups(weights, &stored, columns);
+        let decode = |row: usize, out: &mut [f32]| {
+            let values = groups[row].iter().flat_map(|(codes, scale, least)| {
+                codes.iter().map(move |&code| code as f32 * scale - least)
+            });
+            out.iter_mut()
+                .zip(values)
+                .for_each(|(to, value)| *to = value);
+            Some(())
+        };
+        let mut copy = vec![0; coarse_rows::bytes(rows, columns)];
+        coarse_rows::lay([rows, columns], decode, &mut copy).unwrap();
+        let matrix = bench.buffer(&stored);
+        let program = bench.load(&coarse_bands(bench.target, weights, columns as u32).unwrap());
+        let grid = coarse_bands_grid(weights, shape).unwrap();
+        let laid = bench.answer(copy.len(), |to| {
+            let args = [Arg::Ptr(&matrix), Arg::View(to)];
+            program.launch(&grid, &args, None).unwrap();
+        });
+        assert!(laid == copy, "{weights:?} copy");
+        let bands = bench.buffer(&copy);
+        let count = coarse_rows::count(rows);
+        let planes = bench
+            .card
+            .alloc(readouts * coarse_planes_bytes(columns as u32))
+            .unwrap();
+        let picks = bench.card.alloc(readouts * 8).unwrap();
+        let program = bench.load(&coarse_planes(bench.target, columns as u32).unwrap());
+        let grid = coarse_planes_grid(columns as u32, readouts as u32);
+        let args = [&input, &planes, &picks].map(Arg::Ptr);
+        program.launch(&grid, &args, None).unwrap();
+        let program = bench.load(&coarse_scan(bench.target, columns as u32).unwrap());
+        let (grid, turns) = coarse_scan_grid([rows as u32, readouts as u32], units);
+        let listed = bench.answer(readouts * count * 4, |to| {
+            let mut args = vec![Arg::Ptr(&bands), Arg::Ptr(&planes), Arg::View(to)];
+            args.extend([(rows / coarse_rows::POOL) as u32, turns].map(Arg::U32));
+            program.launch(&grid, &args, None).unwrap();
+        });
+        let words = |bytes: &[u8]| -> Vec<u32> {
+            let words = bytes.as_chunks::<4>().0.iter();
+            words.map(|word| u32::from_le_bytes(*word)).collect()
+        };
+        let mut hushed = [u32::MAX; COARSE_HUSHED];
+        for round in 0..2 {
+            let list = bench.buffer(&listed);
+            let silent: Vec<u8> = hushed.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let silent = bench.buffer(&silent);
+            let program = bench.load(&coarse_picks(bench.target, weights, columns as u32).unwrap());
+            let (grid, turns) = coarse_picks_grid(weights, shape, readouts as u32, units).unwrap();
+            picks.write(&vec![0; readouts * 8]).unwrap();
+            let mut args = vec![Arg::Ptr(&matrix), Arg::Ptr(&input), Arg::Ptr(&list)];
+            args.extend([Arg::Ptr(&silent), Arg::Ptr(&picks)]);
+            args.extend([count as u32, turns].map(Arg::U32));
+            program.launch(&grid, &args, None).unwrap();
+            let mut found = vec![0; readouts * 8];
+            picks.read(&mut found).unwrap();
+            for (at, readout) in answered.chunks(columns).enumerate() {
+                let own = coarse_rows::candidates(&copy, columns, readout);
+                let list = words(&listed[at * count * 4..][..count * 4]);
+                assert!(list == own, "{weights:?} candidates of readout {at}");
+                let word = u64::from_le_bytes(found[at * 8..][..8].try_into().unwrap());
+                if at == 1 {
+                    assert_eq!(word, 0, "{weights:?}: a readout without a number");
+                    continue;
+                }
+                let scores = int16_answers(weights, &stored, readout);
+                let kept = own.iter().filter(|token| !hushed.contains(token));
+                let best = kept.fold(None, |best: Option<u32>, &token| match best {
+                    Some(own) if scores[own as usize] >= scores[token as usize] => Some(own),
+                    _ => Some(token),
+                });
+                let token = !(word as u32);
+                assert_eq!(Some(token), best, "{weights:?} readout {at} round {round}");
+                let bits = (word >> 32) as u32;
+                let bits = if bits >> 31 == 1 {
+                    bits & !(1 << 31)
+                } else {
+                    !bits
+                };
+                assert_eq!(bits, scores[token as usize].to_bits(), "{weights:?} score");
+                hushed[at] = token;
+            }
         }
     }
 }

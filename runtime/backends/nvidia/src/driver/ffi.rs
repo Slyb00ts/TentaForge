@@ -2831,6 +2831,10 @@ impl Function {
 /// stream goes on. The copy waits for an event of the default stream, and the host waits for this stream alone. The
 /// card's wait leaves the copy out, so the owner drops this stream, which waits, before the memory that it reads.
 ///
+/// **The token stream of Nano's prediction head** (`nano_head.rs`) looks up the embeddings of the drafted tokens on the first
+/// card of a span while the default stream there runs the layers of other seats. Its launch reads weights that no pass
+/// writes and writes memory of its own. The card of the head waits for its event. The owner drops the stream first here too.
+///
 /// **The compiler holds the rule past this crate**: the non-blocking kind is made only by
 /// [`StreamKind::non_blocking`], which is `pub(crate)`, so no example, integration test or other crate can ask for
 /// one; inside the crate the census is the second line.
@@ -5002,7 +5006,8 @@ mod stream_kind_tests {
         let kind = ["StreamKind::", "non_blocking"].concat();
         let creator = ["stream", "_create_with_priority)("].concat();
         let driver = root.join("driver").join("ffi.rs");
-        let named = ["engine/copy_queue.rs", "nano_handoff.rs"].map(|file| root.join(file));
+        let named =
+            ["engine/copy_queue.rs", "nano_handoff.rs", "nano_head.rs"].map(|file| root.join(file));
         // Every file that breaks the rule is named at once.
         let mut broken = Vec::new();
         for (path, text) in &files {

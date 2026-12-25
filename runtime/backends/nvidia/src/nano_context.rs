@@ -1,15 +1,14 @@
 // =============================================================================
 // File: nano_context.rs
 // Description: The sparse layers of a Nano pass over the rows of any seats of a stage.
-// Example: context.open(&runs, blocks, &mut uploads)?; context.attend(&mut ops, layer, &seats, pass)?;
+// Example: context.open(&runs, blocks, &mut uploads)?; context.attend(&mut ops, layer, &cache, pass)?;
 // =============================================================================
 
 use super::super::products::NanoTurn;
 use super::{NanoOperators, debit, vector};
 use crate::driver::DeviceBuffer;
 use crate::engine::EngineError;
-use crate::nano_attention::{AttentionShape, PICKS, SeatAttention, SeatRun, work};
-use crate::nano_seats::NanoSeats;
+use crate::nano_attention::{AttentionShape, CachePlanes, PICKS, SeatAttention, SeatRun, work};
 use crate::row_staging::Uploads;
 use std::ops::Range;
 
@@ -90,7 +89,7 @@ impl SparseContext {
         &self,
         ops: &mut NanoOperators,
         id: usize,
-        seats: &NanoSeats,
+        cache: &CachePlanes<'_>,
         pass: NanoTurn,
     ) -> Result<(), EngineError> {
         let attention = &self.attention;
@@ -107,8 +106,7 @@ impl SparseContext {
             _ if picking.is_empty() => {}
             _ => ops.products.queue_index_weights(id, pass)?,
         }
-        let cache = seats.planes(id)?;
-        attention.store(&ops.products.cache_planes(pass)?, &cache)?;
+        attention.store(&ops.products.cache_planes(pass)?, cache)?;
         for own in picking {
             let gains = [
                 vector(&ops.gains, id, "indexer.q_norm.weight")?,
@@ -121,7 +119,21 @@ impl SparseContext {
         let index = ops.products.index_places(pass)?;
         let index = (!picking.is_empty()).then(|| index.each_ref());
         let [queries, merged] = ops.products.sparse_places(pass)?;
-        attention.run([&queries, &merged], index, &cache)
+        attention.run([&queries, &merged], index, cache)
+    }
+
+    /// Store the rows of the pass in the cache of their seats, and answer nothing of them.
+    pub(super) fn store(
+        &self,
+        ops: &NanoOperators,
+        cache: &CachePlanes<'_>,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
+        if self.attention.rows() != pass.tokens() {
+            return Err(invalid());
+        }
+        self.attention
+            .store(&ops.products.cache_planes(pass)?, cache)
     }
 }
 

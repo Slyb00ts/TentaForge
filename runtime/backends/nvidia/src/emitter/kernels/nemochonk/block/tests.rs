@@ -109,6 +109,22 @@ fn a_token_has_the_one_token_programs_arithmetic() {
     }
 }
 
+/// The program for rows that may be taken back has the other one's arithmetic and lacks its store of the states alone.
+#[test]
+fn a_row_that_may_be_taken_back_stores_no_state() {
+    for target in TARGETS {
+        let programs = [nano_recurrence_rows(target), nano_recurrence_unsure(target)];
+        let [sure, unsure] = programs.map(Result::unwrap);
+        assert_eq!(arithmetic(&unsure), arithmetic(&sure));
+        let stores = |kernel: &PtxKernel| {
+            let text = kernel.image.text();
+            let steps = text.split_once("step_state:").unwrap().1;
+            steps.matches("st.global").count()
+        };
+        assert_eq!([&sure, &unsure].map(stores), [10, 2]);
+    }
+}
+
 fn count<const N: usize>(part: &str, ops: [&str; N]) -> [usize; N] {
     ops.map(|op| part.matches(op).count())
 }
@@ -367,6 +383,7 @@ mod card {
         let opening = bench.load(nano_opening(target));
         let delta = bench.load(nano_delta_f32(target, 24));
         let recurrence = bench.load(nano_recurrence_rows(target));
+        let unsure = bench.load(nano_recurrence_unsure(target));
         let history_rows = bench.load(nano_history_rows(target));
         let rates_rows = bench.load(nano_rates_rows(target));
         let gate_rows = bench.load(nano_gate_rows(target));
@@ -519,6 +536,20 @@ mod card {
             table.write(entries.as_flattened()).unwrap();
             let views = [&x, &filter, &table, rate, result];
             let [a, b, c, d, e] = views.map(Arg::Ptr);
+            // The rows once as if they might be taken back. What this wrote of a record would show in the pass behind it.
+            const PART: usize = 256;
+            let own = nano_unsure_room(t);
+            let room = bench.card.alloc(PART + own).unwrap();
+            let word = bench.card.alloc(8).unwrap();
+            word.write(&room.view(0, 16).unwrap().address().to_le_bytes())
+                .unwrap();
+            let answers = bench.buffer(&vec![0.; 1536 * t]);
+            let places = [matrices, histories, PART].map(|at| Arg::U64(at as u64));
+            let [matrix, before, part] = places;
+            let args = [a, b, c, d, Arg::Ptr(&answers), count, matrix, before];
+            let args = [args.as_slice(), &[Arg::Ptr(&word), part]].concat();
+            let grid = nano_recurrence_rows_grid(t, views.map(DeviceBuffer::len)).unwrap();
+            unsure.launch(&grid, &args, None).unwrap();
             recurrence
                 .launch(
                     &nano_recurrence_rows_grid(t, views.map(DeviceBuffer::len)).unwrap(),
@@ -555,6 +586,12 @@ mod card {
                     .write_peer(0, &kept)
                     .unwrap();
             }
+            let case = format!("of {t} tokens of {runs} seats in {range} that may be taken back");
+            same(&answers, result, &format!("results {case}"));
+            let [copied, rated] = [(0, x.len()), (x.len(), rate.len())]
+                .map(|(at, bytes)| room.alias(PART + at, bytes).unwrap());
+            same(&copied, &x, &format!("planes {case}"));
+            same(&rated, rate, &format!("rates {case}"));
             let views = [result, g, &norm, gated];
             gate_rows
                 .launch(

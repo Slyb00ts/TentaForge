@@ -63,6 +63,7 @@ use crate::engine::{
 };
 use crate::plugin::error::{AfterEffect, NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::PlacedRow;
+use crate::plugin::model_load::DraftShape;
 use crate::plugin::seats::NvidiaSeatPool;
 use pool_views::room_constants;
 use tenta_device::plugin::repr::{
@@ -72,7 +73,7 @@ use tenta_device::plugin::repr::{
     SampledPickRepr, SamplingParamsRepr, SeatAcquireRepr, SeatCapacityRepr, SeatReservationRepr,
     SeatSupplyRepr, SnapshotStoreRepr, WorkspacePolicyRepr,
 };
-use tenta_execution_artifact::{DFlashEncoding, DFlashShape};
+use tenta_execution_artifact::{DFlashEncoding, DFlashShape, NanoMtpHead};
 
 /// **An asynchronous snapshot copy in flight** ([`StepEngine::snapshot_slot_async`]): the event one card recorded
 /// after its copies, or a tensor group's, one event a rank.
@@ -1471,6 +1472,15 @@ pub(crate) trait StepEngine {
         projections: DFlashEncoding,
         image: &[u8],
     ) -> Result<(), EngineError>;
+    /// Attaches the model's own prediction head from its image, the file's tensors as the file stores them.
+    ///
+    /// # Errors
+    /// A head this engine does not compute, a second one, or a driver refusal.
+    fn attach_head(&mut self, _head: &NanoMtpHead, _image: &[u8]) -> Result<(), EngineError> {
+        Err(EngineError(
+            "no prediction head drafts for this model".into(),
+        ))
+    }
     /// Takes the drafter away.
     fn detach_dflash(&mut self);
     /// Whether the drafter's context reaches `positions` on seat `slot`.
@@ -5760,23 +5770,26 @@ impl<E: StepEngine> ServedModel<E> {
     // ---- group 22: the drafter -------------------------------------------------------------------------
 
     /// **`attach_drafter`**: the drafter of `shape` from `image`, every seat holding nothing. Refused `BUSY` otherwise.
-    pub(crate) fn attach_drafter(
-        &mut self,
-        shape: &DFlashShape,
-        projections: DFlashEncoding,
-        image: &[u8],
-    ) -> NvidiaResult<()> {
+    pub(crate) fn attach_drafter(&mut self, shape: &DraftShape, image: &[u8]) -> NvidiaResult<()> {
         if (0..self.seats.seats()).any(|seat| self.seats.held(seat) != 0) {
             return Err(NvidiaRefusal::StillHeld(NvidiaHandleKind::Model));
         }
         // **the store that is the tier loses one seat's ring of its card** (one depth): read before anything is attached,
         // so a ring that leaves the tiered request less than its floor refuses the attach by name with no effect (the
         // host leaves an unwritten drafter out and refuses a written `--drafter on`)
-        let narrowed = self.tier_card_less_a_ring(shape)?;
+        let narrowed = match shape {
+            DraftShape::DFlash(shape, _) => self.tier_card_less_a_ring(shape)?,
+            // its rows are no records of `P`
+            DraftShape::NanoHead(_) => None,
+        };
         // the engine gives up the drafter it has only after every check of the new one (a refusal has no effect)
-        self.engine
-            .attach_dflash(shape, projections, image)
-            .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        let attached = match shape {
+            DraftShape::DFlash(shape, projections) => {
+                self.engine.attach_dflash(shape, *projections, image)
+            }
+            DraftShape::NanoHead(head) => self.engine.attach_head(head, image),
+        };
+        attached.map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
         if let Some(card) = narrowed {
             self.seats
                 .table_mut()
@@ -11051,7 +11064,10 @@ mod tests {
         let mut served = tiered();
         served.engine.one_ring_record = 600;
         served
-            .attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
+            .attach_drafter(
+                &DraftShape::DFlash(drafter.clone(), DFlashEncoding::Q8_0),
+                &[],
+            )
             .expect("a ring the card holds");
         assert!(served.engine.drafter);
         assert_eq!(served.tier_card, Some(10), "one ring less, rounded down");
@@ -11062,9 +11078,10 @@ mod tests {
 
         let mut served = tiered();
         served.engine.one_ring_record = 9_000;
-        let Err(NvidiaRefusal::NotComputed(sentence)) =
-            served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
-        else {
+        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(
+            &DraftShape::DFlash(drafter.clone(), DFlashEncoding::Q8_0),
+            &[],
+        ) else {
             panic!("refused by name");
         };
         assert_eq!(
@@ -11087,9 +11104,10 @@ mod tests {
         assert_eq!(served.reserve_seat(0, 16).expect("asked").granted, 1);
         assert_eq!(served.seats.table_mut().promised_regions(), 1);
         assert_eq!(served.seats().held(0), 0, "promised, nothing held");
-        let Err(NvidiaRefusal::NotComputed(sentence)) =
-            served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
-        else {
+        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(
+            &DraftShape::DFlash(drafter.clone(), DFlashEncoding::Q8_0),
+            &[],
+        ) else {
             panic!("refused by name");
         };
         assert_eq!(
@@ -11103,7 +11121,10 @@ mod tests {
         let mut discrete = self::served(3, 12, 16);
         discrete.engine.one_ring_record = 9_000;
         discrete
-            .attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
+            .attach_drafter(
+                &DraftShape::DFlash(drafter.clone(), DFlashEncoding::Q8_0),
+                &[],
+            )
             .expect("no tier");
         assert!(discrete.engine.drafter);
         assert_eq!(discrete.tier_card, None);
@@ -20721,13 +20742,19 @@ mod tests {
             .expect("a prompt");
         assert!(
             served
-                .attach_drafter(&shape, DFlashEncoding::Q8_0, &[])
+                .attach_drafter(
+                    &DraftShape::DFlash(shape.clone(), DFlashEncoding::Q8_0),
+                    &[]
+                )
                 .is_err(),
             "a seat holds positions"
         );
         served.release_seat(0).expect("release");
         served
-            .attach_drafter(&shape, DFlashEncoding::Q8_0, &[])
+            .attach_drafter(
+                &DraftShape::DFlash(shape.clone(), DFlashEncoding::Q8_0),
+                &[],
+            )
             .expect("empty seats");
         served
             .execute_payload(true, &payload(0, 0, &[1, 2, 3]), row)

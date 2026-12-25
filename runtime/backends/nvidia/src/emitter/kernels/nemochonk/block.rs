@@ -49,6 +49,8 @@ const PLANE_WARPS: u32 = 4;
 const VALUES_AT: u32 = 4 * 512;
 const RATES_AT: u32 = VALUES_AT + 16 * 32;
 const HELD: u32 = RATES_AT + 16;
+/// Bytes of the rates of one token: the decay and three betas of every head.
+const RATE_ROW: usize = 384;
 
 /// Bytes of one run in the table of a pass: where the record of its seat starts, the run's first row in the pass and its
 /// rows.
@@ -139,7 +141,32 @@ const STEPS: usize = 4;
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_recurrence_rows")?;
+    recurrence(target, false)
+}
+
+/// The byte size of the room that [`nano_recurrence_unsure`] leaves the planes and the rates of `tokens` rows of a layer in.
+#[must_use]
+pub const fn nano_unsure_room(tokens: usize) -> usize {
+    tokens * (MIXED as usize + RATE_ROW)
+}
+
+/// [`nano_recurrence_rows`] for rows that may be taken back: the results are the same and the states stay as they are. The
+/// planes and behind them the rates go to a room of [`nano_unsure_room`] bytes, laid out as they came, from which
+/// [`nano_recurrence_rows`] and [`nano_history_rows`] take the rows that are kept into the states later. Bind the arguments of
+/// that program, then a word that holds the address of the pass's room and where the layer's part lies in it.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_recurrence_unsure(target: Target) -> Result<PtxKernel, EmitError> {
+    recurrence(target, true)
+}
+
+fn recurrence(target: Target, unsure: bool) -> Result<PtxKernel, EmitError> {
+    let name = if unsure {
+        "nano_recurrence_unsure"
+    } else {
+        "nano_recurrence_rows"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32, STEP_WARPS + PLANE_WARPS, 1])?;
     k.shared(2 * TILE * HELD, 0);
     for name in ["planes", "weights", "runs", "rates", "out"] {
@@ -148,6 +175,10 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.param("tokens", ArgKind::U32)?;
     for name in ["state", "history"] {
         k.param(name, ArgKind::U64)?;
+    }
+    if unsure {
+        k.param("room", ArgKind::Ptr)?;
+        k.param("part", ArgKind::U64)?;
     }
     let [x, w, r, y] = ["planes", "weights", "rates", "out"].map(|name| k.ld_param(name));
     let [x, w, r, y] = [x?, w?, r?, y?];
@@ -167,7 +198,11 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("div.u32 {tiles}, {tiles}, {TILE};"));
     k.line(format!("mov.u32 {tile}, 0;"));
     k.line(format!("mov.u32 {base}, smem;"));
-    k.line(format!("mad.wide.u32 {r}, {before}, 384, {r};"));
+    let room = match unsure {
+        true => Some(room_of(&mut k, [x, r], all)?),
+        false => None,
+    };
+    k.line(format!("mad.wide.u32 {r}, {before}, {RATE_ROW}, {r};"));
     k.line(format!("mad.wide.u32 {y}, {before}, {}, {y};", HEADS * 256));
     k.line(format!("setp.lt.u32 {steps}, {warp}, {STEP_WARPS};"));
     k.line(format!("@{steps} bra step_state;"));
@@ -184,10 +219,22 @@ pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
         before,
         all,
     };
-    mix_tiles(&mut k, &place, [x, w, h, r])?;
+    mix_tiles(&mut k, &place, [x, w, h, r], room)?;
     k.label("step_state")?;
-    step_tiles(&mut k, &place, [s, y])?;
+    step_tiles(&mut k, &place, [s, y], !unsure)?;
     k.finish()
+}
+
+/// How far behind the planes and the rates of a pass their places in its room lie.
+fn room_of(k: &mut KernelBuilder, from: [Reg; 2], all: Reg) -> Result<[Reg; 2], EmitError> {
+    let [room, part] = [k.ld_param("room")?, k.ld_param("part")?];
+    k.line(format!("ld.global.u64 {room}, [{room}];"));
+    k.line(format!("add.u64 {room}, {room}, {part};"));
+    k.line(format!("mad.wide.u32 {part}, {all}, {MIXED}, {room};"));
+    for (to, from) in [room, part].into_iter().zip(from) {
+        k.line(format!("sub.u64 {to}, {to}, {from};"));
+    }
+    Ok([room, part])
 }
 
 /// Where a thread of [`nano_recurrence_rows`] stands: its lane, its warp among those of its side, the head and the
@@ -311,8 +358,13 @@ fn shared_tile(k: &mut KernelBuilder, base: Reg, tile: Reg) -> Reg {
 }
 
 /// The mixing side. A warp owns 128 columns of the query or of one key and 32 of one value. The last warp has no
-/// value and brings the rates instead.
-fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Result<(), EmitError> {
+/// value and brings the rates instead. With a `room` the planes and the rates are copied there, that far behind their places.
+fn mix_tiles(
+    k: &mut KernelBuilder,
+    at: &Place,
+    [x, w, h, r]: [Reg; 4],
+    room: Option<[Reg; 2]>,
+) -> Result<(), EmitError> {
     let [column, first, end] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [query, valued, test, last] = std::array::from_fn(|_| k.reg(RegClass::Pred));
     let (lane, warp, n) = (at.lane, at.warp, at.tokens);
@@ -430,7 +482,7 @@ fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Resul
         }
         k.line(format!("add.u32 {row}, {first}, {token};"));
         k.line(format!("min.u32 {row}, {row}, {end};"));
-        let from = wide(k, row, 384, rates_from);
+        let from = wide(k, row, RATE_ROW as u32, rates_from);
         k.line(format!("ld.global.f32 {asked_rate}, [{from}];"));
     };
     let [normal_to, value_to, rate_to] = std::array::from_fn(|_| k.reg(RegClass::B32));
@@ -448,6 +500,37 @@ fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Resul
     k.line(format!("@{last} bra mix_asked;"));
     ask(k);
     k.label("mix_asked")?;
+    if let Some([planes, rates]) = room {
+        // The rows of this tile, whose values are here. Both halves of a head copy its query and its keys.
+        let own = k.reg(RegClass::B32);
+        k.line(format!("sub.u32 {own}, {first}, {TILE};"));
+        let place = |k: &mut KernelBuilder, i: &str, bytes: &str, from: Reg, room: Reg| {
+            let row = k.reg(RegClass::B32);
+            let to = k.reg(RegClass::B64);
+            k.line(format!("add.u32 {row}, {own}, {i};"));
+            k.line(format!("min.u32 {row}, {row}, {end};"));
+            k.line(format!("mad.wide.u32 {to}, {row}, {bytes}, {from};"));
+            k.line(format!("add.u64 {to}, {to}, {room};"));
+            to
+        };
+        for (i, cells) in held.iter().enumerate() {
+            let i = i.to_string();
+            let to = place(k, &i, &pitch.to_string(), normal, planes);
+            for (step, cell) in cells.iter().enumerate().take(STEPS) {
+                k.line(format!("st.global.f32 [{to}+{}], {cell};", 128 * step));
+            }
+            let to = place(k, &i, &(4 * PLANES[2]).to_string(), value, planes);
+            k.line(format!("@{valued} st.global.f32 [{to}], {};", cells[STEPS]));
+        }
+        let to = place(
+            k,
+            &token.to_string(),
+            &RATE_ROW.to_string(),
+            rates_from,
+            rates,
+        );
+        k.line(format!("@!{valued} st.global.f32 [{to}], {rate};"));
+    }
     k.line(format!("mad.lo.u32 {normal_to}, {warp}, 512, {slot_at};"));
     k.line(format!("mad.lo.u32 {normal_to}, {lane}, 4, {normal_to};"));
     k.line(format!("mad.lo.u32 {value_to}, {warp}, 4, {slot_at};"));
@@ -600,8 +683,13 @@ fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Resul
 
 /// The state side: `nano_delta_f32` for eight rows a warp. A lane holds sixteen cells of two rows, those of four lanes
 /// there, so the first two meetings are additions inside it. The result of a token is summed beside the first key of the
-/// next one, which spares a turn of three meetings.
-fn step_tiles(k: &mut KernelBuilder, at: &Place, [s, y]: [Reg; 2]) -> Result<(), EmitError> {
+/// next one, which spares a turn of three meetings. The states are written where the pass `keeps` them.
+fn step_tiles(
+    k: &mut KernelBuilder,
+    at: &Place,
+    [s, y]: [Reg; 2],
+    keeps: bool,
+) -> Result<(), EmitError> {
     let [own, part, row, first, inside] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [left, count, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [leader, again, held] = std::array::from_fn(|_| k.reg(RegClass::Pred));
@@ -786,7 +874,7 @@ fn step_tiles(k: &mut KernelBuilder, at: &Place, [s, y]: [Reg; 2]) -> Result<(),
     let [waiting, cross] = products(k, &query);
     meet(k, &[(waiting, cross)]);
     answer(k, waiting, leader);
-    for (cells, to) in cells.iter().zip(places) {
+    for (cells, to) in cells.iter().zip(places).filter(|_| keeps) {
         for (i, [a, b, c, d]) in cells.iter().enumerate() {
             k.line(format!(
                 "st.global.v4.f32 [{to}+{}], {{{a}, {b}, {c}, {d}}};",

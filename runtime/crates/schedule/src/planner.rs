@@ -1326,6 +1326,9 @@ pub struct BackendRules {
     /// `tenta_pool_runtime::draft_contexts::ParkedLane`). `false` elsewhere: a drafter that lets a held seat's context go
     /// at its idle passes answers a late probe empty, and the probe asked again at every position spends nothing.
     pub late_probes: bool,
+    /// **Whether a request without an attached drafter drafts by prompt lookup**, on a backend that verifies: everywhere but
+    /// where the served rates say that it loses.
+    pub drafts_by_lookup: bool,
     /// **How a lone prompt's short last chunk is balanced against the chunk before it** ([`TailBalance`],
     /// [`balanced_tail_cut`]; ADR-0055 amendment of 2026-12-15): set by the composition root only for an engine whose
     /// prompt pass below [`TailBalance::floor_rows`] rows was measured bound by the weights' read and whose rows were held
@@ -1514,6 +1517,7 @@ impl BackendRules {
         verify_run_rows: None,
         draft_pass_a_token: false,
         late_probes: false,
+        drafts_by_lookup: true,
         tail_balance: None,
     };
 }

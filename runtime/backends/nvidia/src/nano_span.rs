@@ -23,7 +23,7 @@ use super::super::STREAMS;
 use super::super::products::PromptShape;
 use super::passes::{Piece, packed};
 use super::session::PassEnd;
-use super::{MODEL, NanoSession, RowToken, SeatRows};
+use super::{MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
 use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
 use crate::engine::pages::PageTake;
@@ -41,6 +41,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+
+#[path = "nano_drafts.rs"]
+mod drafts;
+pub use drafts::{HeadInput, Readout};
+#[path = "nano_verify.rs"]
+mod verify;
+pub use verify::SpanRun;
 
 /// What a stage's pass costs beside its rows, in rows that take as long: on three 3090s a stage of thirteen layers takes
 /// 134 ms for 1,024 rows of an 8K prompt and 240 ms for 2,048 (`evidence/TF-P02-142/nvidia-span-20261223.md`).
@@ -119,6 +126,27 @@ struct Life {
     number: u64,
 }
 
+/// Whose a row of a pass is. A row that may be taken back says nothing of its seat yet.
+#[derive(Clone, Copy, Debug)]
+struct Owner {
+    life: Life,
+    /// The row and the first one of its run, among those that wait for their answers.
+    tried: Option<[usize; 2]>,
+}
+
+impl From<Life> for Owner {
+    fn from(life: Life) -> Self {
+        Self { life, tried: None }
+    }
+}
+
+/// What the driver's thread learns of the seats from the fault words.
+struct Known {
+    seats: Mutex<Vec<Seat>>,
+    /// The rows that may be taken back and met a value that is not finite.
+    lost: Mutex<[bool; UNSURE_ROWS]>,
+}
+
 /// What the span knows of its seats.
 #[derive(Clone, Copy, Debug, Default)]
 struct Seat {
@@ -138,7 +166,7 @@ struct Faults {
     width: usize,
     copied: Vec<Event>,
     /// The slot and the row's seats of each pass whose words were not read, in the order of the passes.
-    open: Mutex<VecDeque<(usize, Vec<Life>)>>,
+    open: Mutex<VecDeque<(usize, Vec<Owner>)>>,
 }
 
 impl Faults {
@@ -156,12 +184,12 @@ impl Faults {
     fn send(
         &self,
         from: &DeviceBuffer,
-        rows: Vec<Life>,
-        (seats, link): (&Mutex<Vec<Seat>>, &Stream),
+        rows: Vec<Owner>,
+        (known, link): (&Known, &Stream),
     ) -> Result<(), EngineError> {
         let mut open = held(&self.open);
         if open.len() == FAULT_SLOTS {
-            self.read(&mut open, seats, true)?;
+            self.read(&mut open, known, true)?;
         }
         let slot = open.back().map_or(0, |(slot, _)| (slot + 1) % FAULT_SLOTS);
         let words = from.view(0, 4 * rows.len())?;
@@ -174,8 +202,8 @@ impl Faults {
     /// Mark the seats of the oldest pass that met such a value. `false` where the pass has not ended.
     fn read(
         &self,
-        open: &mut VecDeque<(usize, Vec<Life>)>,
-        seats: &Mutex<Vec<Seat>>,
+        open: &mut VecDeque<(usize, Vec<Owner>)>,
+        known: &Known,
         wait: bool,
     ) -> Result<bool, EngineError> {
         let Some((slot, rows)) = open.front() else {
@@ -187,11 +215,15 @@ impl Faults {
             return Ok(false);
         }
         let words = &self.words.as_slice()[4 * slot * self.width..][..4 * rows.len()];
-        let mut seats = held(seats);
-        for (word, life) in words.as_chunks::<4>().0.iter().zip(rows) {
-            if *word != [0; 4]
-                && let Some(seat) = seats.get_mut(life.seat)
-                && seat.life == life.number
+        let mut seats = held(&known.seats);
+        for (word, owner) in words.as_chunks::<4>().0.iter().zip(rows) {
+            if *word == [0; 4] {
+                continue;
+            }
+            if let Some([row, _]) = owner.tried {
+                held(&known.lost)[row] = true;
+            } else if let Some(seat) = seats.get_mut(owner.life.seat)
+                && seat.life == owner.life.number
             {
                 seat.sick = true;
             }
@@ -201,9 +233,9 @@ impl Faults {
     }
 
     /// Mark the seats of every pass that has ended.
-    fn settle(&self, seats: &Mutex<Vec<Seat>>) -> Result<(), EngineError> {
+    fn settle(&self, known: &Known) -> Result<(), EngineError> {
         let mut open = held(&self.open);
-        while self.read(&mut open, seats, false)? {}
+        while self.read(&mut open, known, false)? {}
         Ok(())
     }
 }
@@ -213,7 +245,7 @@ struct Shared {
     /// The hand-offs of the decode groups and of the prompt passes.
     groups: SpanLane,
     prompts: SpanLane,
-    seats: Mutex<Vec<Seat>>,
+    known: Known,
     /// A stage each.
     faults: Vec<Faults>,
     /// The records of each round's rows, for the host and on the first card for the round behind it.
@@ -262,7 +294,11 @@ const fn most_groups(stages: usize) -> usize {
 
 /// The rows of a round that cross the stages together.
 struct Group {
-    rows: Vec<(Life, RowToken)>,
+    rows: Vec<(Owner, RowToken)>,
+    /// Where the inputs of the rows wait for their answers, if these may be taken back.
+    tried: Option<usize>,
+    /// The rows whose readouts stay for the prediction head.
+    left: drafts::LeftReadouts,
     /// The place of the first row among the round's.
     place: usize,
     round: usize,
@@ -335,6 +371,8 @@ struct Run {
     rows: Range<usize>,
     /// The place of the last row's scores and record, where they are asked for.
     scores: Option<usize>,
+    /// The rows of the run whose readouts stay for the prediction head.
+    left: drafts::LeftReadouts,
     /// The run is the first of a chunk that may be given up, so it leaves the seat's record alone and walks a copy.
     opens: bool,
     /// The chunk is committed behind this run: the copy becomes the seat's record.
@@ -537,7 +575,11 @@ impl StageCard {
         let shared = Arc::clone(&self.shared);
         let count = group.rows.len();
         let seam = shared.groups.seam(self.index, number, STREAMS * count);
-        let streams = self.session.streams(NanoSession::decode_pass(count))?;
+        let turn = match group.tried {
+            Some(_) => NanoTurn::Rows(count),
+            None => NanoSession::decode_pass(count),
+        };
+        let streams = self.session.streams(turn)?;
         seam.take(&streams, &self.link)?;
         if self.index == 0 {
             for &(before, number) in &group.after {
@@ -546,12 +588,16 @@ impl StageCard {
                 self.link.wait_peer_event(shared.picked(round, before))?;
             }
         }
-        let rows: Vec<_> = group
-            .rows
-            .iter()
-            .map(|(life, token)| SeatRows {
-                seat: life.seat,
-                tokens: std::slice::from_ref(token),
+        let tokens: Vec<_> = group.rows.iter().map(|(_, token)| *token).collect();
+        let runs = group.rows.chunk_by(|(a, _), (b, _)| a.life == b.life);
+        let runs = runs.scan(0, |end, run| {
+            *end += run.len();
+            Some((run[0].0.life.seat, *end - run.len()..*end))
+        });
+        let rows: Vec<_> = runs
+            .map(|(seat, rows)| SeatRows {
+                seat,
+                tokens: &tokens[rows],
             })
             .collect();
         let mark = || {
@@ -560,15 +606,23 @@ impl StageCard {
             Ok::<_, EngineError>(mark)
         };
         let from = group.timed.then(mark).transpose()?;
-        self.session.step_pass(&rows, true)?;
+        if self.is_last() {
+            let left = drafts::places(&group.left);
+            self.session.leaves_next(turn, &left)?;
+        }
+        match group.tried {
+            Some(at) => self.session.try_pass(&rows, at)?,
+            None => self.session.step_pass(&rows, true)?,
+        }
         if let Some(from) = from {
             let to = self.session.card().create_event()?;
             to.record(Some(&self.link))?;
             to.synchronize()?;
             self.times.push(to.elapsed_ms_since(&from)?);
         }
+        self.session.leave_next()?;
         let end = self.session.pass_end()?;
-        self.send_faults(&end, group.rows.iter().map(|(life, _)| *life))?;
+        self.send_faults(&end, group.rows.iter().map(|(owner, _)| *owner))?;
         if !self.is_last() {
             return seam.hand(&streams, &self.link);
         }
@@ -592,11 +646,11 @@ impl StageCard {
     fn send_faults(
         &self,
         end: &PassEnd,
-        rows: impl Iterator<Item = Life>,
+        rows: impl Iterator<Item = Owner>,
     ) -> Result<(), EngineError> {
         let faults = &self.shared.faults[self.index];
-        let seats = (&self.shared.seats, &self.link);
-        faults.send(&end.faults, rows.collect(), seats)
+        let known = (&self.shared.known, &self.link);
+        faults.send(&end.faults, rows.collect(), known)
     }
 
     /// Queue the copy of the pass's scores from row `row` on to `places`, where the driver asks for them.
@@ -644,10 +698,19 @@ impl PassRoad<Pass> for StageCard {
         let end = self.session.pass_end()?;
         let lives = pass
             .iter()
-            .flat_map(|run| std::iter::repeat_n(run.life, run.rows.len()));
+            .flat_map(|run| std::iter::repeat_n(run.life.into(), run.rows.len()));
         self.send_faults(&end, lives)?;
         let seam = shared.prompts.seam(self.index, number, STREAMS * rows);
         if self.is_last() {
+            let turn = self.session.prompt_turn(rows);
+            let left = pass.iter().scan(0, |end, run| {
+                *end += run.rows.len();
+                let first = *end - run.rows.len();
+                let own = drafts::places(&run.left).into_iter();
+                Some(own.map(move |(row, to)| (first + row, to)))
+            });
+            let left: Vec<_> = left.flatten().collect();
+            self.session.leave_readouts(turn, &left)?;
             if let Some(records) = &end.picks {
                 let places = pass.iter().filter_map(|run| run.scores);
                 for (row, place) in places.enumerate() {
@@ -676,7 +739,7 @@ impl PassRoad<Pass> for StageCard {
 
 /// A round behind the stages: where each of its rows runs, and the last job that it waits for.
 struct Round {
-    rows: Vec<Life>,
+    rows: Vec<Owner>,
     /// The place of each row among the round's records.
     places: Vec<usize>,
     /// The group of each row, and the number of each group among all of the span.
@@ -696,7 +759,7 @@ impl Round {
 /// The rows whose scores stand on the last card.
 #[derive(Default)]
 struct Kept {
-    rows: Vec<Life>,
+    rows: Vec<Owner>,
     places: Vec<usize>,
 }
 
@@ -706,6 +769,8 @@ struct Chunk {
     start: usize,
     tokens: Arc<[RowToken]>,
     scores: bool,
+    /// The rows whose readouts stay.
+    left: drafts::LeftReadouts,
     /// The numbers of the first and the last pass that have rows of it.
     passes: [usize; 2],
 }
@@ -740,6 +805,9 @@ pub struct NanoSpan {
     /// The cache of the first stage.
     cache: Option<DeviceBuffer>,
     call: Option<Call>,
+    /// The calls whose rows wait for their answers.
+    tries: verify::Tries,
+    drafts: drafts::Drafts,
     kept: Kept,
     sampler: Option<(SampledPicker, Mutex<Stream>)>,
 }
@@ -795,7 +863,10 @@ impl NanoSpan {
         let shared = Arc::new(Shared {
             groups: lane(GROUP_ROWS, GROUP_SLOTS)?,
             prompts: lane(block_rows, SPAN_HANDOFF_SLOTS)?,
-            seats: Mutex::new(vec![Seat::default(); places.seats]),
+            known: Known {
+                seats: Mutex::new(vec![Seat::default(); places.seats]),
+                lost: Mutex::new([false; UNSURE_ROWS]),
+            },
             faults: faults.collect::<Result<_, _>>()?,
             records: last.alloc_pinned(RECORD_BYTES)?,
             fed: first.alloc(FED_BYTES)?,
@@ -844,6 +915,8 @@ impl NanoSpan {
             memory: Mutex::new(memory),
             cache,
             call: None,
+            tries: verify::Tries::default(),
+            drafts: drafts::Drafts::default(),
             kept: Kept::default(),
             sampler: Some((sampler, drawing)),
         })
@@ -871,6 +944,8 @@ impl NanoSpan {
             )),
             cache: None,
             call: None,
+            tries: verify::Tries::default(),
+            drafts: drafts::Drafts::default(),
             kept: Kept::default(),
             sampler: None,
         }
@@ -881,7 +956,7 @@ impl NanoSpan {
     }
 
     fn seats(&self) -> Result<MutexGuard<'_, Vec<Seat>>, EngineError> {
-        Ok(held(&self.shared()?.seats))
+        Ok(held(&self.shared()?.known.seats))
     }
 
     fn life(&self, seat: usize) -> Result<Life, EngineError> {
@@ -944,7 +1019,7 @@ impl NanoSpan {
         })?;
         let shared = self.shared()?;
         let mut faults = shared.faults.iter();
-        faults.try_for_each(|faults| faults.settle(&shared.seats))
+        faults.try_for_each(|faults| faults.settle(&shared.known))
     }
 }
 
@@ -1046,6 +1121,7 @@ impl NanoSpan {
     fn start_again(&mut self, seat: usize) -> Result<(), EngineError> {
         self.leave_prompt(seat)?;
         self.end_prompts(&[seat])?;
+        self.tries.forget(seat);
         let mut seats = self.seats()?;
         let seat = seats.get_mut(seat).ok_or_else(invalid)?;
         *seat = Seat {
@@ -1067,6 +1143,18 @@ impl NanoSpan {
             self.walk(None)?;
         }
         Ok(())
+    }
+
+    /// Whether the row has no answer: its seat is sick, or a value that is not finite met it or a row before it that may be
+    /// taken back with it.
+    fn is_lost(&self, owner: Owner) -> Result<bool, EngineError> {
+        if self.is_sick(owner.life)? {
+            return Ok(true);
+        }
+        let Some([row, first]) = owner.tried else {
+            return Ok(false);
+        };
+        Ok(held(&self.shared()?.known.lost)[first..=row].contains(&true))
     }
 
     /// Whether a value that is not finite met the seat in a pass that has ended.
@@ -1168,12 +1256,13 @@ impl NanoSpan {
                 SpanToken::Id(token) => (token as usize) < MODEL.vocabulary,
                 SpanToken::Picked(source) => before
                     .and_then(|before| before.rows.get(source as usize))
-                    .is_some_and(|life| (life.seat, life.number) == (row.seat, seat.life)),
+                    .is_some_and(|own| (own.life.seat, own.life.number) == (row.seat, seat.life)),
             };
             let twice = rows[..index].iter().any(|other| other.seat == row.seat);
             if !token
                 || twice
                 || self.reads(row.seat)
+                || self.tries.wait(row.seat)
                 || row.position != seat.position
                 || row.position >= self.window
             {
@@ -1220,6 +1309,8 @@ impl NanoSpan {
         for (index, members) in groups.iter().enumerate() {
             let mut group = Group {
                 rows: Vec::with_capacity(members.len()),
+                tried: None,
+                left: Vec::new(),
                 place,
                 round,
                 group: index,
@@ -1247,7 +1338,10 @@ impl NanoSpan {
                     }
                     (SpanToken::Picked(_), None) => return Err(invalid()),
                 };
-                group.rows.push((lives[row], token));
+                let left = self.drafts.left(rows[row].seat, 1).pop();
+                let left = left.map(|(_, readout)| (group.rows.len(), readout));
+                group.left.extend(left);
+                group.rows.push((lives[row].into(), token));
             }
             numbers.push(self.groups + index);
             queue.push(Arc::new(group));
@@ -1265,7 +1359,7 @@ impl NanoSpan {
             self.seats()?[row.seat].position += 1;
         }
         self.rounds[round] = Some(Round {
-            rows: lives,
+            rows: lives.into_iter().map(Owner::from).collect(),
             places,
             group_of,
             numbers,
@@ -1337,22 +1431,22 @@ impl NanoSpan {
     /// The records at `at`, once the passes that wrote them have ended.
     fn records(
         &self,
-        rows: &[Life],
+        rows: &[Owner],
         at: impl Fn(usize) -> usize,
     ) -> Result<Vec<[u32; 4]>, EngineError> {
         let shared = self.shared()?;
         // every stage before the last sent its fault words before it handed its rows on
         for faults in &shared.faults {
-            faults.settle(&shared.seats)?;
+            faults.settle(&shared.known)?;
         }
         let none = GreedyPickRepr::of_row(&[f32::NAN]);
         let none = [none.token, none.candidates, none.value, none.reserved];
         let words = shared.records.as_slice();
         let mut records = Vec::with_capacity(rows.len());
-        for (row, &life) in rows.iter().enumerate() {
+        for (row, &owner) in rows.iter().enumerate() {
             let words = words[at(row)..][..RECORD].as_chunks::<4>().0;
             let record = std::array::from_fn(|word| u32::from_le_bytes(words[word]));
-            records.push(if self.is_sick(life)? { none } else { record });
+            records.push(if self.is_lost(owner)? { none } else { record });
         }
         Ok(records)
     }
@@ -1389,7 +1483,7 @@ impl NanoSpan {
         let width = MODEL.vocabulary as u32;
         let mut records = sampler.pick(&held(stream), &self.shared()?.kept, width, &placed)?;
         for (record, &(row, _)) in records.iter_mut().zip(picks) {
-            if self.is_sick(self.kept.rows[row as usize])? {
+            if self.is_lost(self.kept.rows[row as usize])? {
                 let none = SampledPickRepr::of_row(&[f32::NAN], &SamplingParamsRepr::default());
                 *record = [none.token, none.candidates, none.draws, none.reserved];
             }
@@ -1403,7 +1497,7 @@ impl NanoSpan {
     /// A row that was not kept, or a card's refusal.
     pub fn scores(&self, row: usize) -> Result<Vec<f32>, EngineError> {
         let place = self.kept.places.get(row).ok_or_else(invalid)?;
-        if self.is_sick(self.kept.rows[row])? {
+        if self.is_lost(self.kept.rows[row])? {
             return Ok(vec![f32::NAN; MODEL.vocabulary]);
         }
         let mut bytes = vec![0; SCORES];
@@ -1547,7 +1641,8 @@ impl NanoSpan {
         let live = rounds.filter(|round| round.is_live());
         let busy: Vec<_> = live
             .flat_map(|round| &round.rows)
-            .map(|life| life.seat)
+            .map(|owner| owner.life.seat)
+            .chain(self.tries.seats())
             .collect();
         let named =
             scored.is_sorted_by(|a, b| a < b) && scored.iter().all(|&chunk| chunk < chunks.len());
@@ -1568,8 +1663,13 @@ impl NanoSpan {
                 start,
                 tokens: chunk.tokens.into(),
                 scores: scored.contains(&index),
+                left: Vec::new(),
                 passes: [0; 2],
             });
+        }
+        for chunk in &mut open {
+            let rows = chunk.tokens.len();
+            chunk.left = self.drafts.left(chunk.life.seat, rows);
         }
         let spans: Vec<_> = open
             .iter()
@@ -1594,8 +1694,14 @@ impl NanoSpan {
                 }
                 chunk.passes[1] = number;
                 let place = scored.iter().position(|&scored| scored == piece.chunk);
+                let left = chunk
+                    .left
+                    .iter()
+                    .filter(|(row, _)| piece.rows.contains(row));
+                let left = left.map(|(row, own)| (row - piece.rows.start, own.clone()));
                 Run {
                     life: chunk.life,
+                    left: left.collect(),
                     tokens: Arc::clone(&chunk.tokens),
                     rows: piece.rows,
                     scores: place.filter(|_| ends).map(Shared::prompt_place),
@@ -1634,7 +1740,7 @@ impl NanoSpan {
             }
         }
         let scored = call.chunks.iter().filter(|chunk| chunk.scores);
-        let rows: Vec<_> = scored.map(|chunk| chunk.life).collect();
+        let rows: Vec<_> = scored.map(|chunk| chunk.life.into()).collect();
         if !rows.is_empty() {
             self.shared()?.picked(PROMPTS, 0).synchronize()?;
         }
@@ -1732,6 +1838,7 @@ mod tests {
                 let plan = NanoSeatPlan {
                     coded_prompt: true,
                     coded_turns: true,
+                    tries: true,
                     ends: Some(ends.to_vec()),
                     places: NanoSeatPlaces {
                         seats: SEATS,
@@ -1956,6 +2063,10 @@ mod tests {
     #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
     fn a_span_leaves_one_cards_bits() {
         let mut targets = targets(&[&[8], &[4, 8], &[2, 5, 8]]);
+        // they give every seat one block, so they come before the seats that take more
+        for span in &mut targets {
+            span.first_passes().unwrap();
+        }
         let whole = alone(&mut targets[0]);
         let finite = |row: &Vec<u8>| {
             let mut values = row.as_chunks::<4>().0.iter();
@@ -1965,7 +2076,6 @@ mod tests {
         assert!((1..whole.len()).all(|n| !whole[..n].contains(&whole[n])));
         for span in &mut targets {
             let stages = span.queues.len();
-            span.first_passes().unwrap();
             let nothing = RoundTimes::default();
             assert_eq!(span.times.groups((1, 32), (stages, 4), Some(&nothing)), 1);
             assert!(alone(span) == whole, "seats alone over {stages} stages");

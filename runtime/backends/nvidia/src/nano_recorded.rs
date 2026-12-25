@@ -94,7 +94,7 @@ mod tests {
     use crate::engine::{EngineError, target_of};
     use crate::kernel::{ArgKind, LaunchConfig};
     use crate::nano_arena::{
-        NanoSeatPlan, NanoSession, NanoSpan, NanoTargetUpload, RowToken, SeatRows,
+        HeadInput, NanoSeatPlan, NanoSession, NanoSpan, NanoTargetUpload, RowToken, SeatRows,
     };
     use crate::nano_attention::POSITIONS;
     use crate::nano_seats::NanoSeatPlaces;
@@ -280,6 +280,7 @@ mod tests {
             },
             coded_prompt: true,
             coded_turns,
+            tries: true,
             ends,
         };
         let address = produced.content_address();
@@ -740,6 +741,491 @@ mod tests {
                 wrong.is_empty(),
                 "coded {coded}: rows with other bits than alone (row, long): {wrong:#?}"
             );
+        }
+    }
+
+    /// Tokens that may be taken back have the picks and scores of steps one by one, and what a seat keeps of them leaves it
+    /// where the steps would. The seats keep other numbers of rows in every call, from all to none, some of them take plain
+    /// steps between their calls, two calls wait at once, and one seat crosses the position from which the index selects.
+    fn tried_rows_keep_the_bits_of_steps(file: &str, coded: bool) {
+        use crate::nano_arena::{SpanRow, SpanRun, SpanToken};
+        const SEATS: usize = 12;
+        const STEPS: usize = 14;
+        const WINDOW: usize = 4096;
+        let Some(mut span) = session(file, Opens::Spanned, [SEATS, WINDOW], coded) else {
+            return;
+        };
+        span.tries(true).unwrap();
+        let count = |seat: usize| match seat % 4 {
+            1 => 2049 + 13 * seat,
+            2 => 2040 + seat / 4,
+            _ => 39 + 17 * seat,
+        };
+        let begin = |span: &mut NanoSpan, seat: usize| {
+            span.reset(seat).unwrap();
+            let tokens = prompt(seat, count(seat));
+            let chunk = SeatRows {
+                seat,
+                tokens: &tokens,
+            };
+            assert!(!span.prompt(&[chunk], &[0], None).unwrap());
+            span.prompt_picks().unwrap()[0][0]
+        };
+        let step = |span: &mut NanoSpan, seat: usize, token: u32| {
+            let row = SpanRow {
+                seat,
+                position: span.position(seat),
+                token: SpanToken::Id(token),
+            };
+            let pick = span.step(&[row]).unwrap()[0];
+            let scores = span.scores(0).unwrap();
+            (pick, scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        // What each seat answers alone: its tokens, and the pick and the scores behind each of them.
+        let mut alone = Vec::new();
+        for seat in 0..SEATS {
+            let mut token = begin(&mut span, seat);
+            let mut steps = Vec::new();
+            for _ in 0..STEPS {
+                let (pick, scores) = step(&mut span, seat, token);
+                steps.push((token, pick, scores));
+                token = pick[0];
+            }
+            alone.push(steps);
+        }
+        for (seat, steps) in alone.iter().enumerate() {
+            assert_eq!(begin(&mut span, seat), steps[0].0);
+        }
+        let mut done = [0; SEATS];
+        for turn in 0_usize.. {
+            let left: Vec<_> = (0..SEATS).filter(|&seat| done[seat] < STEPS).collect();
+            if left.is_empty() {
+                break;
+            }
+            let mut keeps = Vec::new();
+            // the seats of a turn stand in two calls that wait together
+            for part in [0, 1] {
+                let depth = |seat: usize| 1 + (turn + seat) % 4;
+                let runs: Vec<(usize, Vec<u32>, usize)> = left
+                    .iter()
+                    .filter(|&&seat| seat % 2 == part && (turn + seat) % 5 != 4)
+                    .map(|&seat| {
+                        let ahead = &alone[seat][done[seat]..];
+                        let rows = depth(seat).min(ahead.len());
+                        let right = (turn * 7 + seat * 3) % (rows + 1);
+                        // the tokens behind the right ones are others than the seat's
+                        let tokens = ahead[..rows].iter().enumerate().map(|(row, own)| {
+                            if row <= right {
+                                own.0
+                            } else {
+                                (own.0 + 1 + row as u32) % MODEL.vocabulary as u32
+                            }
+                        });
+                        (seat, tokens.collect(), rows.min(right + 1))
+                    })
+                    .collect();
+                if runs.is_empty() {
+                    continue;
+                }
+                let calls: Vec<_> = runs
+                    .iter()
+                    .map(|(seat, tokens, _)| SpanRun {
+                        seat: *seat,
+                        position: span.position(*seat),
+                        tokens,
+                    })
+                    .collect();
+                let picks = span.verify(&calls).unwrap();
+                let mut row = 0;
+                for (seat, tokens, right) in &runs {
+                    for behind in 0..tokens.len() {
+                        let (_, pick, scores) = &alone[*seat][done[*seat] + behind];
+                        if behind < *right {
+                            let case =
+                                format!("coded {coded} turn {turn} seat {seat} row {behind}");
+                            assert_eq!(&picks[row], pick, "{case}");
+                            let found = span.scores(row).unwrap();
+                            let same = found.iter().map(|v| v.to_bits()).eq(scores.iter().copied());
+                            assert!(same, "scores with other bits, {case}");
+                        }
+                        row += 1;
+                    }
+                    // a client may go before any of its rows is kept
+                    let kept = if (turn + seat) % 7 == 6 { 0 } else { *right };
+                    keeps.push((*seat, kept));
+                }
+            }
+            // they are kept in another order than they came, some by themselves
+            keeps.reverse();
+            let (first, others) = keeps.split_at(keeps.len().min(1));
+            for keeps in [first, others] {
+                if !keeps.is_empty() {
+                    span.keep(keeps).unwrap();
+                }
+            }
+            for (seat, kept) in keeps {
+                done[seat] += kept;
+            }
+            for seat in left.into_iter().filter(|seat| (turn + seat) % 5 == 4) {
+                let (token, pick, scores) = &alone[seat][done[seat]];
+                let found = step(&mut span, seat, *token);
+                assert_eq!(
+                    &found.0, pick,
+                    "coded {coded} turn {turn} seat {seat} steps"
+                );
+                assert!(found.1 == *scores, "scores, turn {turn} seat {seat} steps");
+                done[seat] += 1;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (50 GB)"]
+    fn tried_rows_keep_the_bits_of_steps_in_q3() {
+        for coded in [true, false] {
+            tried_rows_keep_the_bits_of_steps("UD-Q3_K_XL", coded);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn tried_rows_keep_the_bits_of_steps_in_mxfp4() {
+        for coded in [true, false] {
+            tried_rows_keep_the_bits_of_steps(MXFP4, coded);
+        }
+    }
+
+    /// The model's prediction head, or nothing where its sidecar is not here.
+    fn head_image() -> Option<tenta_serving::mtp::NanoMtpImage> {
+        use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
+        let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).unwrap();
+        let place = format!("drafters/{SERVING_NEMOCHONK_MTP}");
+        let directory = std::path::Path::new(tenta_test_models::cached(&place));
+        if !directory.exists() {
+            skipped!(
+                "nothing was compared, the model's head {} is not on this machine",
+                directory.display()
+            );
+            return None;
+        }
+        Some(tenta_serving::mtp::NanoMtpImage::load_pinned(entry, directory).unwrap())
+    }
+
+    /// The head proposes the three tokens of its control, which computed them in `f64` over another engine's readouts, and its
+    /// own readouts have the control's direction. So it does alone and beside other seats, whose rows are of other counts.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn the_head_proposes_what_its_control_does() {
+        use tenta_device::plugin::repr::GreedyPickRepr;
+        const SEATS: usize = 6;
+        const NEAR: f64 = 0.999;
+        let (hidden, vocabulary) = (MODEL.hidden, MODEL.vocabulary);
+        let [target, control] = ["whole/mxfp4.bin", "whole/mxfp4-mtp.bin"]
+            .map(|name| std::fs::read(tenta_test_models::path(name)));
+        let (Ok(target), Ok(control)) = (target, control) else {
+            skipped!("nothing was compared, the control is not on this machine");
+            return;
+        };
+        let words = target.as_chunks::<4>().0.iter();
+        let target: Vec<_> = words.map(|word| f32::from_le_bytes(*word)).collect();
+        let row = |at: usize| target[at * (vocabulary + hidden)..].split_at(vocabulary);
+        let words = control.as_chunks::<8>().0.iter();
+        let control: Vec<_> = words.map(|word| f64::from_le_bytes(*word)).collect();
+        for coded in [false, true] {
+            let Some(image) = head_image() else { return };
+            let opened = session(MXFP4, Opens::Spanned, [SEATS, 128], coded);
+            let Some(mut span) = opened else { return };
+            span.attach_head(&image.head, &image.bytes).unwrap();
+            let known = span.readouts(2, 0);
+            for (at, place) in known.iter().enumerate() {
+                let bytes = row(at).1[..hidden].iter().flat_map(|v| v.to_le_bytes());
+                span.write_readout(place, bytes.collect()).unwrap();
+            }
+            let best = GreedyPickRepr::of_row(&row(1).0[..vocabulary]).token;
+            let own = [(1, None), (4559, Some(&known[0])), (best, Some(&known[1]))];
+            let mut alone: Option<Vec<Vec<u8>>> = None;
+            for seats in [1, SEATS] {
+                let mut last = Vec::new();
+                let mut readouts = Vec::new();
+                for step in 0..3 {
+                    let rows = |seat: usize| -> Vec<HeadInput<'_>> {
+                        match (step, last.get(seat)) {
+                            (0, _) => own.to_vec(),
+                            (_, Some((token, readout))) => vec![(*token, Some(readout))],
+                            _ => unreachable!(),
+                        }
+                    };
+                    for seat in 0..seats {
+                        assert!(span.take_ring(seat));
+                    }
+                    let taken = if step == 0 { 0 } else { 2 + step };
+                    let parts: Vec<_> = (0..seats).map(|seat| (seat, taken, rows(seat))).collect();
+                    let answers = span.run_head(&parts, true).unwrap();
+                    let wanted = &control[step * (hidden + vocabulary)..][..hidden + vocabulary];
+                    let (wanted, scores) = wanted.split_at(hidden);
+                    let most = (0..vocabulary).max_by(|&a, &b| scores[a].total_cmp(&scores[b]));
+                    for (seat, (pick, readout)) in answers.iter().enumerate() {
+                        let bytes = span.read_readout(readout).unwrap();
+                        let mine = bytes.as_chunks::<4>().0.iter();
+                        let mine: Vec<_> =
+                            mine.map(|v| f64::from(f32::from_le_bytes(*v))).collect();
+                        let dot = |a: &[f64], b: &[f64]| {
+                            std::iter::zip(a, b).map(|(a, b)| a * b).sum::<f64>()
+                        };
+                        let cosine =
+                            dot(&mine, wanted) / (dot(&mine, &mine) * dot(wanted, wanted)).sqrt();
+                        let case = format!("coded {coded} seat {seat} of {seats} step {step}");
+                        eprintln!("nano head {case}: {} cosine {cosine:.6}", pick[0]);
+                        assert_eq!(Some(pick[0] as usize), most, "{case}");
+                        assert!(cosine >= NEAR, "{case}: {cosine}");
+                        readouts.push(bytes);
+                    }
+                    last = answers
+                        .into_iter()
+                        .map(|(pick, own)| (pick[0], own))
+                        .collect();
+                }
+                match &alone {
+                    None => alone = Some(readouts),
+                    Some(alone) => {
+                        for (step, readouts) in readouts.chunks(seats).enumerate() {
+                            for (seat, own) in readouts.iter().enumerate() {
+                                assert!(own == &alone[step], "seat {seat} step {step} moved");
+                            }
+                        }
+                    }
+                }
+                for seat in 0..seats {
+                    span.give_ring(seat);
+                }
+            }
+        }
+    }
+
+    /// **A seat that drafts tells the text that it tells without.** The seats ask for another number of drafts every round, some
+    /// step in between, one never asks and one is let go on its way. Two rounds are sometimes on the cards at once, where the
+    /// second reads the picks of the first. A seat that has told its text begins again beside the others.
+    fn drafts_change_no_text(file: &str, coded: bool) {
+        use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
+        use crate::engine::{ChainPlan, MixedRun, SpeculativeRun, StepRow};
+        use crate::plugin::nano::CudaNanoEngine;
+        use crate::plugin::serving::StepEngine;
+        const SEATS: usize = 8;
+        const ANSWERS: usize = 64;
+        const DEPTH: usize = 3;
+        const NEVER: usize = 5;
+        const LET_GO: usize = 2;
+        let Some(image) = head_image() else { return };
+        let Some(span) = session(file, Opens::Spanned, [SEATS, 4096], coded) else {
+            return;
+        };
+        let mut engine = CudaNanoEngine::of_span(span, SEATS);
+        engine.enable_verify(SEATS).unwrap();
+        let count = |seat: usize| match seat % 4 {
+            1 => 2049 + 13 * seat,
+            2 => 2040 + seat / 4,
+            _ => 39 + 97 * seat,
+        };
+        let begin = |engine: &mut CudaNanoEngine, seats: &[usize]| -> Vec<u32> {
+            let prompts: Vec<Vec<u32>> = seats
+                .iter()
+                .map(|&seat| {
+                    let token = |i: usize| (1000 + (i + 977 * seat) * 7919 % 90_000) as u32;
+                    (0..count(seat)).map(token).collect()
+                })
+                .collect();
+            let mut picks = vec![0; seats.len()];
+            // the chunks of the seats share calls, some of which stop
+            for from in (0..).step_by(400) {
+                let own = prompts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, own)| from < own.len());
+                let own: Vec<_> = own.collect();
+                if own.is_empty() {
+                    break;
+                }
+                let own: Vec<_> = own
+                    .into_iter()
+                    .map(|(at, own)| (at, seats[at], &own[from..own.len().min(from + 400)]))
+                    .collect();
+                let runs: Vec<_> = own
+                    .iter()
+                    .map(|&(_, seat, tokens)| MixedRun {
+                        slot: seat as u32,
+                        first: from as u32,
+                        tokens,
+                        decode: false,
+                    })
+                    .collect();
+                let ends = |at: usize, tokens: &[u32]| from + tokens.len() == prompts[at].len();
+                let deciding = own.iter().enumerate();
+                let deciding: Vec<_> = deciding.filter(|(_, own)| ends(own.0, own.2)).collect();
+                let deciding: Vec<_> = deciding.iter().map(|(run, own)| (*run, own.0)).collect();
+                let runs_of: Vec<_> = deciding.iter().map(|own| own.0).collect();
+                let budget = Some(std::time::Duration::from_millis(5));
+                while engine.step_prompts(&runs, &runs_of, budget).unwrap() {}
+                let answers = engine
+                    .greedy_picks(runs_of.len())
+                    .unwrap()
+                    .unwrap_or_default();
+                for ((_, at), pick) in deciding.iter().zip(answers) {
+                    picks[*at] = pick[0];
+                }
+            }
+            picks
+        };
+        let row = |seat: usize, text: &[u32]| StepRow {
+            slot: seat as u32,
+            token: text[text.len() - 1],
+            position: (count(seat) + text.len() - 1) as u32,
+        };
+        let mut plain = Vec::new();
+        for seat in 0..SEATS {
+            let mut text = begin(&mut engine, &[seat]);
+            while text.len() < ANSWERS {
+                engine.step(&[row(seat, &text)], 1).unwrap();
+                text.push(engine.greedy_picks(1).unwrap().unwrap()[0][0]);
+            }
+            plain.push(text);
+        }
+        engine.attach_head(&image.head, &image.bytes).unwrap();
+        let all: Vec<_> = (0..SEATS).collect();
+        for &seat in &all {
+            engine.dflash_take_in(seat);
+        }
+        let mut texts: Vec<Vec<u32>> = begin(&mut engine, &all)
+            .into_iter()
+            .map(|own| vec![own])
+            .collect();
+        let (mut again, mut proposed, mut right) = (0, 0, 0);
+        for round in 0_usize.. {
+            for seat in 0..SEATS {
+                if texts[seat].len() < ANSWERS {
+                    continue;
+                }
+                let own = &texts[seat][..ANSWERS];
+                let same = own
+                    .iter()
+                    .zip(&plain[seat])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                assert_eq!(same, ANSWERS, "coded {coded} seat {seat} differs at {same}");
+                if again < 3 {
+                    again += 1;
+                    engine.dflash_take_in(seat);
+                    texts[seat] = begin(&mut engine, &[seat]);
+                }
+            }
+            let live: Vec<_> = (0..SEATS)
+                .filter(|&seat| texts[seat].len() < ANSWERS)
+                .collect();
+            if live.is_empty() {
+                break;
+            }
+            if round == 9 {
+                engine.dflash_let_go(LET_GO);
+                assert!(
+                    !engine.dflash_can_draft(LET_GO, row(LET_GO, &texts[LET_GO]).position as usize)
+                );
+            }
+            if round % 7 == 6 {
+                let rows: Vec<_> = live.iter().map(|&seat| row(seat, &texts[seat])).collect();
+                let first = engine.submit_greedy(&rows, None, 0).unwrap();
+                let mut next = rows.clone();
+                next.iter_mut().for_each(|own| own.position += 1);
+                // the last seat of the second round has a token of the host's own
+                let mut sources: Vec<_> = (0..rows.len() as u32).collect();
+                let last = live[live.len() - 1];
+                let known = plain[last][texts[last].len()];
+                sources[rows.len() - 1] = CHAIN_SOURCE_NONE;
+                next[rows.len() - 1].token = known;
+                let plan = ChainPlan {
+                    previous_slot: 0,
+                    sources,
+                };
+                let second = engine.submit_greedy(&next, Some(plan), 1).unwrap();
+                for (slot, flight) in [first, second].iter().enumerate() {
+                    let picks = engine.collect_greedy(flight, slot).unwrap();
+                    for (&seat, pick) in live.iter().zip(picks) {
+                        texts[seat].push(pick[0]);
+                    }
+                }
+                continue;
+            }
+            let steps = |seat: usize| (round + seat) % 5 == 4;
+            let mut held = vec![0; SEATS];
+            for seat in 0..SEATS {
+                held[seat] = row(seat, &texts[seat]).position as usize;
+            }
+            let mut runs = Vec::new();
+            for &seat in live.iter().filter(|&&seat| !steps(seat)) {
+                let last = row(seat, &texts[seat]);
+                let mut tokens = vec![last.token];
+                if seat != NEVER && engine.dflash_can_draft(seat, held[seat]) {
+                    let depth = 1 + (round + seat) % DEPTH;
+                    let drafts = engine
+                        .dflash_draft(last.slot, last.token, depth, &held)
+                        .unwrap();
+                    assert!(
+                        drafts.len() <= depth,
+                        "seat {seat}: more drafts than {depth}"
+                    );
+                    tokens.extend(drafts);
+                }
+                runs.push(SpeculativeRun {
+                    slot: last.slot,
+                    first: last.position,
+                    tokens,
+                });
+            }
+            if !runs.is_empty() {
+                engine.verify_step(&runs).unwrap();
+                let total = runs.iter().map(|run| run.tokens.len()).sum();
+                let picks = engine.greedy_picks(total).unwrap().unwrap();
+                let mut picks = picks.iter().map(|pick| pick[0]);
+                let mut keeps = Vec::new();
+                for run in &runs {
+                    let picks: Vec<_> = picks.by_ref().take(run.tokens.len()).collect();
+                    let drafts = run.tokens[1..].iter().zip(&picks);
+                    let kept = 1 + drafts.take_while(|(draft, pick)| draft == pick).count();
+                    (proposed, right) = (proposed + run.tokens.len() - 1, right + kept - 1);
+                    texts[run.slot as usize].extend(&picks[..kept]);
+                    if run.tokens.len() > 1 {
+                        keeps.push((run.slot, kept));
+                    }
+                }
+                if !keeps.is_empty() {
+                    engine.commit_verified(&keeps).unwrap();
+                }
+            }
+            let rows: Vec<_> = live.iter().filter(|&&seat| steps(seat)).collect();
+            let rows: Vec<_> = rows.iter().map(|&&seat| row(seat, &texts[seat])).collect();
+            if !rows.is_empty() {
+                engine.step(&rows, 1).unwrap();
+                let picks = engine.greedy_picks(rows.len()).unwrap().unwrap();
+                for (own, pick) in rows.iter().zip(picks) {
+                    texts[own.slot as usize].push(pick[0]);
+                }
+            }
+        }
+        println!("coded {coded}: {right} of {proposed} drafts were right");
+        assert!(right > 0 && right < proposed);
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (50 GB)"]
+    fn drafts_change_no_text_in_q3() {
+        for coded in [true, false] {
+            drafts_change_no_text("UD-Q3_K_XL", coded);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn drafts_change_no_text_in_mxfp4() {
+        for coded in [true, false] {
+            drafts_change_no_text(MXFP4, coded);
         }
     }
 

@@ -6,6 +6,7 @@
 
 use super::super::error;
 use super::super::products::{NanoTurn, ROW_AT, shortcut_at};
+use super::branches;
 use super::{Gains, MODEL, NanoOperators, RowToken, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nemochonk::residual::{
@@ -17,7 +18,7 @@ use crate::engine::{EngineError, target_of};
 use crate::row_staging::Uploads;
 use std::ops::Range;
 use std::sync::Arc;
-use tenta_execution_artifact::{NEMOCHONK_EXPERTS as EXPERTS, nemochonk_branches};
+use tenta_execution_artifact::NEMOCHONK_EXPERTS as EXPERTS;
 
 const ROW: usize = 4 * WIDTH;
 /// Launches, read records and routed layers of one row through 40 layers.
@@ -52,14 +53,15 @@ struct Turn {
 
 /// Every turn of one row through `layers` in order. A routed layer reads its expert shortcut
 /// beside the attention input, before the attention update. Where the layers end before the model's do, the last turn
-/// writes the streams and leaves the read to the stage that runs the next layer.
+/// writes the streams and leaves the read to the stage that runs the next layer. The prediction head behind the model's last
+/// layer reads its own.
 fn turns(layers: Range<usize>) -> Option<Vec<Turn>> {
     let mut turns = Vec::with_capacity(TURNS);
     let mut source = None;
     let mut write = None;
-    let last = layers.end == MODEL.layers;
+    let last = layers.end >= MODEL.layers;
     for id in layers {
-        let (_, branch) = nemochonk_branches(id)?;
+        let (_, branch) = branches(id)?;
         let mut reads = vec![(Some(id), ["hc_attn_read.weight", "attn_norm.weight"])];
         if branch == 2 {
             reads.push((Some(id), ["hc_moe_read.weight", "ffn_pre_exp_norm.weight"]));
@@ -98,7 +100,7 @@ pub(super) fn parts(layers: Range<usize>) -> Option<Vec<(Range<usize>, Option<us
     let mut start = 0;
     for (index, turn) in turns.iter().enumerate() {
         if let Some((id, false)) = turn.source
-            && nemochonk_branches(id)?.0
+            && branches(id)?.0
         {
             parts.push((start..index, Some(id)));
             start = index;
@@ -120,7 +122,7 @@ struct Step {
 pub(super) struct Residual {
     steps: Vec<Step>,
     /// Where a routed layer's gain lies, and behind it the correction of every expert.
-    gains: [Option<usize>; MODEL.layers],
+    gains: [Option<usize>; MODEL.layers + 1],
     turn: Arc<LoadedKernel>,
     latent: Arc<LoadedKernel>,
     work: DeviceBuffer,
@@ -185,9 +187,9 @@ impl Residual {
                 reads: turn.reads.len(),
             });
         }
-        let mut gains = [None; MODEL.layers];
+        let mut gains = [None; MODEL.layers + 1];
         for (id, slot) in gains.iter_mut().enumerate() {
-            if layers.contains(&id) && nemochonk_branches(id).ok_or_else(invalid)?.1 == 2 {
+            if layers.contains(&id) && branches(id).ok_or_else(invalid)?.1 == 2 {
                 *slot = Some(CONSTANTS + constants.len());
                 append(
                     &mut constants,
@@ -345,6 +347,8 @@ impl NanoOperators {
                     let row = match (&self.lookup, pass) {
                         (Some(lookup), NanoTurn::Row) => Some(lookup.output.view(0, ROW)?),
                         (Some(_), _) => Some(self.products.rows(ROW_AT, pass)?),
+                        // the head's rows stand where the join left them
+                        _ if self.weights.part.is_head() => Some(self.products.rows(ROW_AT, pass)?),
                         _ => None,
                     };
                     match row {
@@ -358,7 +362,7 @@ impl NanoOperators {
                     NanoTurn::Row => self.finish_feed_forward(id)?,
                     _ => self.queue_feed_forward_pass(id, pass)?,
                 },
-                Some((id, false)) if nemochonk_branches(id).is_some_and(|(sparse, _)| sparse) => {
+                Some((id, false)) if branches(id).is_some_and(|(sparse, _)| sparse) => {
                     // The attention stood between the shortcut row and this part.
                     self.lead_experts(id, pass)?;
                     self.output(id, pass)?
@@ -631,12 +635,12 @@ mod tests {
                 Ok(&row[..count(key)])
             },
             |id, sparse, _| {
-                assert_eq!(nemochonk_branches(id).unwrap().0, sparse);
+                assert_eq!(branches(id).unwrap().0, sparse);
                 events.borrow_mut().push(Event::Operator((id, false)));
                 update()
             },
             |id, _, shortcut| {
-                assert_eq!(nemochonk_branches(id).unwrap().1 == 2, shortcut.is_some());
+                assert_eq!(branches(id).unwrap().1 == 2, shortcut.is_some());
                 events.borrow_mut().push(Event::Operator((id, true)));
                 update()
             },
@@ -679,7 +683,7 @@ mod tests {
     /// no part holds an attention.
     #[test]
     fn the_parts_of_a_row_are_its_turns_between_the_attentions() {
-        let sparse = |id: usize| nemochonk_branches(id).unwrap().0;
+        let sparse = |id: usize| branches(id).unwrap().0;
         for cuts in [vec![0, 40], vec![0, 14, 27, 40], (0..=40).collect()] {
             for layers in cuts.windows(2).map(|cut| cut[0]..cut[1]) {
                 let turns = turns(layers.clone()).unwrap();
@@ -715,7 +719,7 @@ mod tests {
         assert!(turns.iter().all(|t| (1..=2).contains(&t.reads.len())));
         assert!(turns.iter().skip(1).all(|t| t.write.is_some()));
         assert!(turns[0].write.is_none() && turns[0].source.is_none());
-        let routed = |id: &usize| nemochonk_branches(*id).unwrap().1 == 2;
+        let routed = |id: &usize| branches(*id).unwrap().1 == 2;
         assert_eq!((0..MODEL.layers).filter(routed).count(), ROUTED);
         assert_eq!(WORK, 1_399_888 + 57_344);
         for bytes in [
@@ -769,7 +773,7 @@ mod tests {
             }
         }
         for (id, gain) in gains.iter_mut().take(MODEL.layers).enumerate() {
-            if nemochonk_branches(id).unwrap().1 == 2 {
+            if branches(id).unwrap().1 == 2 {
                 for key in ["ffn_routed_norm.weight", "exp_probs_b.bias"] {
                     gain.insert(key.to_owned(), noise.row(count(key), 2.));
                 }
@@ -850,7 +854,7 @@ mod tests {
         let local = card.alloc(tokens * 10 * 4 * LATENT).unwrap();
         let local = local.view(0, local.len()).unwrap();
         let out = room.view(0, tokens * 4 * LATENT).unwrap();
-        for id in (0..MODEL.layers).filter(|&id| nemochonk_branches(id).unwrap().1 == 2) {
+        for id in (0..MODEL.layers).filter(|&id| branches(id).unwrap().1 == 2) {
             let [mut heads, mut own, mut peers] = [const { Vec::new() }; 3];
             let mut expected = Vec::new();
             for token in 0..tokens {

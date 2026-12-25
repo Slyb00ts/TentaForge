@@ -10857,6 +10857,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.draft_pass_a_token = rules.draft_pass_a_token;
         self.late_probes = rules.late_probes;
         self.tail_balance = rules.tail_balance;
+        // without a drafter and without prompt lookup nothing proposes a run, so every round is a plain one on the chain
+        self.verify_offered &= rules.drafts_by_lookup || self.drafter_attached;
     }
 
     /// **[`VERIFY_ROUND_CALLS`] where the backend verifies** (TF-P02-026, 128 clients): a verify
@@ -15341,6 +15343,8 @@ pub(crate) struct SpeculationTally {
     /// **The open probe's verifies of its own and the rounds since its last one** ([`Self::hold_past_break_even`]): a
     /// probe that drafts no verify for [`BREAK_EVEN_PROBE_QUIET_ROUNDS`] rounds is let go.
     break_even_probe_quiet: std::cell::Cell<(u32, u32)>,
+    /// **The load that the round gate holds plain** ([`Self::holds_the_load_plain`]).
+    plain_load: std::cell::Cell<PlainLoad>,
     /// **Whether a prompt whose passes are cut for the decoders waits for the round being gathered**
     /// ([`FlowRuntime::note_cut_prompt_waits`]).
     cut_prompt_waits: std::cell::Cell<bool>,
@@ -16227,6 +16231,8 @@ impl SpeculationTally {
     /// nothing, so a seat that has drafted is held past the break-even as one that has not where its own acceptance does not
     /// pay, and so is a probe that did not. A request that came in a crowd drafts again once the load falls.
     ///
+    /// **And a load that the gate holds plain is held whole** ([`Self::holds_the_load_plain`]), whatever its seats measured.
+    ///
     /// Returns the seats held this round, the seats released and the probe let go.
     ///
     /// T = 0 texts cannot move (a draft never changes a greedy text); T > 0 under rejection sampling moves as any
@@ -16261,6 +16267,8 @@ impl SpeculationTally {
         ) else {
             return turn;
         };
+        let may_draft = seats.iter().find(|&slot| drafting.contains(slot));
+        let held_whole = needed.is_some() && self.holds_the_load_plain(live, may_draft.copied());
         // a probe let go before it was judged is lost: the pool may open another (but one let go for its quiet rounds
         // was judged by them)
         if let Some(probe) = self.break_even_probe.get()
@@ -16331,8 +16339,9 @@ impl SpeculationTally {
         };
         for &slot in seats {
             let measured = self.steady_trials(slot) > 0.0;
+            let spent = held_whole || spent_probe == Some(slot);
             if undrafted.contains(&slot) {
-                if (measured && pays(slot)) || (!measured && unmeasured_drafts(slot)) {
+                if !spent && ((measured && pays(slot)) || (!measured && unmeasured_drafts(slot))) {
                     undrafted.remove(&slot);
                     drafting.insert(slot);
                     turn.released.push(slot);
@@ -16343,11 +16352,12 @@ impl SpeculationTally {
                 continue;
             }
             // (asked of a seat that may draft alone: the pool's one probe is opened here)
-            let drafts = if measured {
-                !self.pass_a_token.get() || pays(slot)
-            } else {
-                unmeasured_drafts(slot)
-            };
+            let drafts = !spent
+                && if measured {
+                    !self.pass_a_token.get() || pays(slot)
+                } else {
+                    unmeasured_drafts(slot)
+                };
             if drafts {
                 continue;
             }
@@ -16361,6 +16371,40 @@ impl SpeculationTally {
                 .saturating_add(turn.held.len() as u64),
         );
         turn
+    }
+
+    /// **Whether the round gate has held `live` seats plain, or fewer, for [`BREAK_EVEN_PROBE_QUIET_ROUNDS`] rounds in a row
+    /// in which one of them might have drafted** (`may_draft`), under a drafter that pays a pass a token
+    /// ([`Self::pass_a_token`]). No round beside a seat that may draft rides the chain, and nobody lets such a seat go, so four
+    /// clients of NemoChonk Nano on three RTX 3090s, whose first verifies had accepted more than the row asks for, stepped 200
+    /// plain rounds of 256 off the chain, at 311 tokens a second where 365 (2026-12-24). The seat stands for the load as its
+    /// probe: once its request ends, or fewer seats are live, the drafts are tried again.
+    fn holds_the_load_plain(&self, live: usize, may_draft: Option<RequestSlotId>) -> bool {
+        const HELD: u32 = BREAK_EVEN_PROBE_QUIET_ROUNDS;
+        if !self.pass_a_token.get() {
+            return false;
+        }
+        let mut load = self.plain_load.get();
+        let verifies = self.verify_steps.get();
+        let over =
+            load.rounds >= HELD && (live < load.live || self.break_even_probe.get().is_none());
+        if load.verifies != verifies || over {
+            load.rounds = 0;
+        }
+        if load.rounds < HELD
+            && let Some(slot) = may_draft
+        {
+            load.rounds += 1;
+            load.live = live;
+            if load.rounds == HELD && self.break_even_probe.get().is_none() {
+                self.break_even_probe.set(Some(slot));
+                self.break_even_probe_quiet
+                    .set((self.steady_verifies(slot), HELD));
+            }
+        }
+        load.verifies = verifies;
+        self.plain_load.set(load);
+        load.rounds >= HELD
     }
 
     /// **Puts back a break-even turn the executor could not be told** ([`Self::hold_past_break_even`], an executor
@@ -16740,6 +16784,17 @@ const BREAK_EVEN_VERIFIES: u32 = 2;
 /// maths request on one R9700 (Qwen4-35B-A3B, DFlash 2) left the chain for 80 to 205 of their 256 rounds, its probe
 /// verifying once or never, and decoded 3.5 to 6 % under speculation off. Eight, as [`SEAT_LET_GO_ROUNDS`].
 const BREAK_EVEN_PROBE_QUIET_ROUNDS: u32 = 8;
+
+/// **A load past the break-even whose drafts the round gate does not run** ([`SpeculationTally::holds_the_load_plain`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlainLoad {
+    /// The verifies since the start when the last one ran.
+    verifies: u64,
+    /// The rounds since, in which a seat might have drafted.
+    rounds: u32,
+    /// The live seats of the last of those rounds.
+    live: usize,
+}
 
 /// **What one round's break-even rule decided** ([`SpeculationTally::hold_past_break_even`]): the seats held, the seats
 /// released, and the probe let go, each told to the executor.
@@ -35242,6 +35297,63 @@ mod adaptive_draft_tests {
             seats[..2].to_vec()
         );
         assert!(!tally.let_go(seats[0]) && !tally.let_go(seats[1]));
+    }
+
+    /// **A load the round gate holds plain is held whole, so its rounds ride the chain** ([`super::SpeculationTally`]'s
+    /// `holds_the_load_plain`): four seats whose own verifies pay beside a row that asks 0.7 at four, while the gate runs
+    /// none of their drafts. A verify begins the count again, the eighth round behind it holds all four, once, and they wait
+    /// until fewer seats are live or the seat that stands for the load has ended. A drafter that writes its block in one pass
+    /// has the let-go count for that.
+    ///
+    /// **Mutations.** Leave the hold out (the seats step off the chain for good); leave `spent` out of the release (held and
+    /// released every round); keep the count over a verify; hold a drafter of blocks.
+    #[test]
+    fn a_load_that_the_gate_holds_plain_rides_the_chain() {
+        use super::BreakEvenTurn;
+        use tenta_executor::slot::RequestSlotId;
+        let seats: Vec<RequestSlotId> = (0..4).map(RequestSlotId::new).collect();
+        for pays in [true, false] {
+            let tally = super::SpeculationTally::default();
+            tally.pass_a_token.set(pays);
+            tally.break_even.set(Some(super::DraftBreakEven {
+                points: &[(1, 0.5), (4, 0.7)],
+            }));
+            tally.drafting_seats.borrow_mut().extend(seats.iter());
+            tally.seats_steady.borrow_mut().extend(seats.iter());
+            tally.pooled_steady.set((27.0, 3.0));
+            for &slot in &seats {
+                tally.note_acceptance(slot, super::GATE_OPENING_TOKENS, 9, 1.0);
+            }
+            tally.live.set(4);
+            let quiet = |rounds: u32| {
+                for round in 0..rounds {
+                    let turn = tally.hold_past_break_even(&seats);
+                    assert_eq!(turn, BreakEvenTurn::default(), "round {round}");
+                }
+            };
+            quiet(super::BREAK_EVEN_PROBE_QUIET_ROUNDS - 1);
+            super::SpeculationTally::add(&tally.verify_steps, 1);
+            quiet(super::BREAK_EVEN_PROBE_QUIET_ROUNDS - 1);
+            let turn = tally.hold_past_break_even(&seats);
+            if !pays {
+                assert_eq!(turn, BreakEvenTurn::default());
+                continue;
+            }
+            assert_eq!((&turn.held, turn.released.len()), (&seats, 0));
+            quiet(3 * super::BREAK_EVEN_PROBE_QUIET_ROUNDS);
+            // three seats are live, and the drafts are tried again until the gate has held those plain too
+            tally.live.set(3);
+            let turn = tally.hold_past_break_even(&seats[..3]);
+            assert_eq!(turn.released, seats[..3].to_vec());
+            for _ in 0..super::BREAK_EVEN_PROBE_QUIET_ROUNDS {
+                tally.hold_past_break_even(&seats[..3]);
+            }
+            assert!(seats.iter().all(|slot| tally.undrafted(*slot)));
+            // the seat that stands for the load has ended
+            tally.break_even_probe.set(None);
+            let turn = tally.hold_past_break_even(&seats[..3]);
+            assert_eq!(turn.released, seats[..3].to_vec());
+        }
     }
 
     /// **The review of 2d2decd3c's three Mediums** ([`super::SpeculationTally::hold_past_break_even`]):

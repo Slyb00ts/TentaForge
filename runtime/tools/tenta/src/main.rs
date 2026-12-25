@@ -22609,9 +22609,18 @@ fn precision_of(
             }
         }
         if arguments.backend.plans_verify_lanes() {
+            // (without a drafter nothing asks it for a verify, so its working set has no room for one)
+            let one_nano = matches!(
+                classes.as_slice(),
+                [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano
+            );
             precision::insert_in_role_order(
                 &mut plan,
-                precision::verify_lanes_request(arguments.speculation),
+                precision::verify_lanes_request(
+                    arguments.speculation
+                        && (backend::drafts_by_lookup(arguments.backend, one_nano)
+                            || a_drafter_may_attach(arguments)),
+                ),
             );
         }
         // a decoder's decode tokens and head take the integer product by default where the backend's row for this

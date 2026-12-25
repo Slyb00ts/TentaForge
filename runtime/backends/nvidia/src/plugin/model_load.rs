@@ -592,7 +592,13 @@ pub(crate) fn admit_manifest(
     })
 }
 
-/// **Admits the manifest of a DFlash drafter image**: decoded by the one codec, its content address equal to
+/// Whether a load of this profile brings a drafter, not a model that serves.
+pub(crate) fn is_drafter(profile: &str) -> bool {
+    profile == tenta_execution_artifact::DFLASH_PROFILE_NAME
+        || profile == tenta_execution_artifact::NANO_MTP_PROFILE_NAME
+}
+
+/// **Admits the manifest of a drafter image**: decoded by the one codec, its content address equal to
 /// `artifact_hash`, its profile the drafter profile the snapshot declares (by name, version and both hashes), its model
 /// snapshot the one the load declares, the weights span present and the one tensor an image of the drafter's
 /// destination encoding. Nothing here is a resident profile: the image is read by `crate::engine`'s drafter.
@@ -612,8 +618,13 @@ pub(crate) fn admit_drafter_manifest(
     let declared = snapshot.profile.name().map_err(|_| {
         NvidiaRefusal::ModelManifest("the load's profile name is unreadable".to_owned())
     })?;
-    let expected = tenta_execution_artifact::dflash_profile_version(snapshot.profile.version)
-        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+    let nano = declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME;
+    let expected = if nano {
+        tenta_execution_artifact::nano_mtp_profile_ref()
+    } else {
+        tenta_execution_artifact::dflash_profile_version(snapshot.profile.version)
+    };
+    let expected = expected.map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
     if declared != expected.name
         || hash_repr(&expected.body_hash)? != snapshot.profile.body_hash
         || hash_repr(&expected.schema_ref)? != snapshot.profile.schema_ref
@@ -636,8 +647,10 @@ pub(crate) fn admit_drafter_manifest(
                 .to_owned(),
         ));
     }
+    // the prediction head keeps the blocks of its file, and the attach refuses a type that no program reads by its name
     if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
-        tensor.span == WEIGHTS_SPAN_ORDINAL
+        !nano
+            && tensor.span == WEIGHTS_SPAN_ORDINAL
             && tensor.encoding != tenta_execution_artifact::DFLASH_IMAGE_ENCODING
             && tensor.encoding != tenta_execution_artifact::DFLASH_Q4K_IMAGE_ENCODING
     }) {
@@ -1555,19 +1568,64 @@ pub(crate) struct SealedDraftImage<A: NvidiaArena> {
     pub(crate) device: u64,
     pub(crate) security: SecurityEnvelope,
     pub(crate) arena: A,
-    pub(crate) shape: tenta_execution_artifact::DFlashShape,
-    /// How the image holds its projections (interleaved `Q8_0`, or a GGUF drafter's `Q4_K` blocks, ADR-0012 amendment of
-    /// 2026-12-19).
-    pub(crate) projections: tenta_execution_artifact::DFlashEncoding,
+    pub(crate) shape: DraftShape,
     /// `(arena offset, length)` of the image.
     pub(crate) image: (u64, u64),
 }
 
+/// What a drafter's image holds, as its metadata says.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DraftShape {
+    /// A DFlash drafter, and how it holds its projections (interleaved `Q8_0`, or a GGUF drafter's `Q4_K` blocks, ADR-0012
+    /// amendment of 2026-12-19).
+    DFlash(
+        tenta_execution_artifact::DFlashShape,
+        tenta_execution_artifact::DFlashEncoding,
+    ),
+    /// The prediction head of NemoChonk Nano, each tensor as its file stores it.
+    NanoHead(tenta_execution_artifact::NanoMtpHead),
+}
+
+impl DraftShape {
+    /// The shape that the metadata of a drafter of this profile declares.
+    ///
+    /// # Errors
+    /// Metadata of no such drafter, or a profile version that its image does not load under.
+    fn of(
+        profile: &tenta_execution_artifact::ProfileDescriptor,
+        metadata: &[u8],
+    ) -> NvidiaResult<Self> {
+        let malformed = |error: tenta_execution_artifact::ExecutionArtifactRefusal| {
+            NvidiaRefusal::ModelManifest(error.to_string())
+        };
+        if tenta_execution_artifact::is_nano_mtp_profile(&profile.name, profile.version) {
+            let head = tenta_execution_artifact::NanoMtpHead::decode(metadata);
+            return head.map(Self::NanoHead).map_err(malformed);
+        }
+        let (shape, projections) =
+            tenta_execution_artifact::decode_dflash_image_shape(metadata).map_err(malformed)?;
+        if profile.version
+            != tenta_execution_artifact::dflash_image_profile_version(&shape, projections)
+        {
+            return Err(NvidiaRefusal::ModelManifest(
+                "the drafter's profile version is not the one its image loads under".to_owned(),
+            ));
+        }
+        Ok(Self::DFlash(shape, projections))
+    }
+
+    /// The code that a tensor of the image has at its destination.
+    fn encoding(&self) -> u32 {
+        match self {
+            Self::DFlash(_, projections) => projections.image_encoding(),
+            Self::NanoHead(head) => head.encoding(),
+        }
+    }
+}
+
 impl<A: NvidiaArena> NvidiaModelLoad<A> {
-    /// **Finishes a drafter's load**: every weights leaf verified and the shape and how its projections are resident
-    /// decoded from the metadata (`decode_dflash_image_shape`: `TFDFSH06` names a GGUF drafter's `Q4_K` blocks), which the
-    /// drafter profile version must be the one that image loads under, and every weights tensor's destination code the
-    /// image's own.
+    /// **Finishes a drafter's load**: every weights leaf verified, the shape decoded from the metadata ([`DraftShape::of`];
+    /// `TFDFSH06` names a GGUF drafter's `Q4_K` blocks), and every weights tensor's destination code the image's own.
     pub(crate) fn seal_drafter(self) -> NvidiaResult<SealedDraftImage<A>> {
         if self.poisoned || self.profile.is_some() {
             return Err(NvidiaRefusal::ModelLoadPoisoned);
@@ -1583,24 +1641,15 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
                 "the drafter's shape metadata is not complete".to_owned(),
             ));
         }
-        let (shape, projections) =
-            tenta_execution_artifact::decode_dflash_image_shape(&self.metadata)
-                .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
-        if self.manifest.profile.version
-            != tenta_execution_artifact::dflash_image_profile_version(&shape, projections)
-        {
-            return Err(NvidiaRefusal::ModelManifest(
-                "the drafter's profile version is not the one its image loads under".to_owned(),
-            ));
-        }
+        let shape = DraftShape::of(&self.manifest.profile, &self.metadata)?;
         if let Some(tensor) = self.manifest.tensors.iter().find(|tensor| {
-            tensor.span == WEIGHTS_SPAN_ORDINAL && tensor.encoding != projections.image_encoding()
+            tensor.span == WEIGHTS_SPAN_ORDINAL && tensor.encoding != shape.encoding()
         }) {
             return Err(NvidiaRefusal::ModelManifest(format!(
                 "drafter tensor {} names destination encoding {}, not its image's {}",
                 tensor.name,
                 tensor.encoding,
-                projections.image_encoding()
+                shape.encoding()
             )));
         }
         let image = self.span(WEIGHTS_SPAN_ORDINAL)?;
@@ -1615,7 +1664,6 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             security,
             arena: arena.ok_or(NvidiaRefusal::ModelLoadPoisoned)?,
             shape,
-            projections,
             image,
         })
     }
