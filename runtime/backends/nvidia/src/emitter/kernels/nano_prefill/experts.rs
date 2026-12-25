@@ -44,6 +44,7 @@
 //! **Bounds.** A lane reads only inside the three views, and every output is stored once. No shared memory,
 //! no barrier, no local memory: a load refuses a build that spills.
 
+use super::columns::column_grid;
 use super::{activated, byte_value, load, meet};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -64,7 +65,7 @@ const BLOCK: u32 = 17;
 /// Descriptor bytes before the activation offsets.
 const HEAD: usize = 16;
 /// Launch limit of the grid's second extent.
-const MOST_TILES: usize = 65_535;
+pub(super) const MOST_TILES: usize = 65_535;
 
 /// How a program divides a matrix and the tokens that picked it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,15 +225,37 @@ pub fn tile_descriptors(
     pack(CUT, from, jobs, bytes, descriptors)
 }
 
+/// [`tile_descriptors`] over a bank turned by columns, for [`column_tiles`](super::columns::column_tiles).
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+pub fn turned_descriptors(
+    from: Matrices,
+    jobs: &[(usize, usize)],
+    bytes: [usize; 2],
+    descriptors: &mut [u8],
+) -> Option<LaunchConfig> {
+    let bank = column_grid(from, tiles(jobs, CUT).count())?;
+    address(CUT, (from, bank), jobs, bytes, descriptors)
+}
+
 pub(super) fn pack(
     cut: ExpertTileShape,
     from: Matrices,
+    jobs: &[(usize, usize)],
+    bytes: [usize; 2],
+    descriptors: &mut [u8],
+) -> Option<LaunchConfig> {
+    let bank = cut_bank(cut, from, tiles(jobs, cut).count())?;
+    address(cut, (from, bank), jobs, bytes, descriptors)
+}
+
+fn address(
+    cut: ExpertTileShape,
+    (from, (matrix, launch)): (Matrices, (usize, LaunchConfig)),
     jobs: &[(usize, usize)],
     [input_bytes, output_bytes]: [usize; 2],
     descriptors: &mut [u8],
 ) -> Option<LaunchConfig> {
     let count = tiles(jobs, cut).count();
-    let (matrix, launch) = cut_bank(cut, from, count)?;
     let bank = usize::try_from(from.bytes).ok()?;
     let input = 4 * from.columns as usize;
     let header = count * cut.header();
@@ -297,6 +320,19 @@ fn cut_bank(cut: ExpertTileShape, from: Matrices, count: usize) -> Option<(usize
 #[must_use]
 pub fn tile_grid(from: Matrices, tiles: usize) -> Option<LaunchConfig> {
     cut_bank(CUT, from, tiles).map(|(_, launch)| launch)
+}
+
+/// [`tile_grid`] over a bank turned by columns.
+#[must_use]
+pub fn turned_grid(from: Matrices, tiles: usize) -> Option<LaunchConfig> {
+    column_grid(from, tiles).map(|(_, launch)| launch)
+}
+
+/// [`tile_views`] of the program over a bank turned by columns.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+#[must_use]
+pub fn turned_views(views: [u64; 3]) -> bool {
+    views.iter().all(|at| at.is_multiple_of(16))
 }
 
 /// Whether the device addresses of the bank, the packet and the output are aligned for the program. The
@@ -566,6 +602,41 @@ fn source(bytes: [u32; 8]) -> [u32; 2] {
 fn picks(sign: u32) -> [u32; 2] {
     let place = |byte: u32| BYTES.iter().position(|&b| b == byte).unwrap_or(7) as u32;
     source(TOPS.map(|top| (place((top | sign) >> 8) << 4) | place(top & 255)))
+}
+
+/// The bits of the FP32 values of an MXFP4 word's eight codes, those of the low nibble of byte `i` at `i` and of nibble `i`
+/// in order for a word whose codes follow each other.
+pub(super) fn top_halves(k: &mut KernelBuilder, word: Reg) -> Vec<Reg> {
+    let flipped = k.reg(RegClass::B32);
+    k.line(format!("xor.b32 {flipped}, {word}, 0x88888888;"));
+    let [low, high] = source(BYTES);
+    let mut all = Vec::new();
+    for half in 0..2 {
+        let [pick, other] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        for (to, from, sign) in [(pick, word, 0), (other, flipped, 0x8000)] {
+            let [a, b] = picks(sign);
+            let mut select = from;
+            if half == 1 {
+                select = to;
+                k.line(format!("shr.u32 {select}, {from}, 16;"));
+            }
+            k.line(format!("prmt.b32 {to}, 0x{a:08x}, 0x{b:08x}, {select};"));
+        }
+        k.line(format!("or.b32 {pick}, {pick}, {other};"));
+        for byte in 0..2 {
+            let [tops, bits] = std::array::from_fn(|_| k.reg(RegClass::B32));
+            if byte == 1 {
+                k.line(format!("shr.u32 {pick}, {pick}, 16;"));
+            }
+            k.line(format!(
+                "prmt.b32 {tops}, 0x{low:08x}, 0x{high:08x}, {pick};"
+            ));
+            k.line(format!("shl.b32 {bits}, {tops}, 16;"));
+            k.line(format!("and.b32 {tops}, {tops}, 0xffff0000;"));
+            all.extend([bits, tops]);
+        }
+    }
+    all
 }
 
 // The FP32 weights of one MXFP4 word under its scale's bits. The low nibble of byte `i` is the lane's column `i`

@@ -14,9 +14,10 @@ use std::collections::{HashMap, VecDeque};
 type Lanes = [u64; 32];
 
 /// The device's memory: buffers at addresses of their own, each with its length. Behind it a buffer is noise up to the
-/// next multiple of sixteen bytes, because a copy takes whole pieces.
+/// next multiple of sixteen bytes, because a copy takes whole pieces. Beside them the addresses that a program has asked the
+/// second cache for.
 #[derive(Default)]
-pub(super) struct Memory(Vec<(u64, Vec<u8>, usize)>);
+pub(super) struct Memory(Vec<(u64, Vec<u8>, usize)>, Vec<u64>);
 
 impl Memory {
     pub(super) fn add(&mut self, mut data: Vec<u8>) -> u64 {
@@ -34,6 +35,10 @@ impl Memory {
             "a store behind a buffer"
         );
         &data[..*length]
+    }
+
+    pub(super) fn asked(&self) -> &[u64] {
+        &self.1
     }
 
     fn at(&mut self, address: u64, bytes: usize) -> &mut [u8] {
@@ -306,7 +311,10 @@ impl Warp {
             }
             if op == "bar.sync" {
                 return false;
-            } else if op == "bar.warp.sync" || op.starts_with("prefetch") {
+            } else if op == "bar.warp.sync" {
+            } else if op.starts_with("prefetch") {
+                let asked = self.get(names[0]);
+                memory.1.extend(lanes.map(|lane| asked[lane]));
             } else if op.starts_with("ld.param") {
                 self.put(names[0], &on, self.get(names[1]));
             } else if op == "cp.async.commit_group" {

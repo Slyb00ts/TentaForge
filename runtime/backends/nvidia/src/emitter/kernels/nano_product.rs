@@ -1092,7 +1092,7 @@ fn product_program(
     if activate {
         // With a positive cap, max(0, 16*tanh(x/16)) is unchanged by
         // clipping negative finite inputs before tanh.
-        k.line(format!("max.f32 {sum}, {sum}, 0f00000000;"));
+        k.line(format!("max.NaN.f32 {sum}, {sum}, 0f00000000;"));
         k.line(format!("mul.rn.f32 {sum}, {sum}, 0f3d800000;"));
         // Below 1/4 the degree-nine odd Taylor polynomial avoids
         // cancellation in (1 - exp(-2x)) / (1 + exp(-2x)).

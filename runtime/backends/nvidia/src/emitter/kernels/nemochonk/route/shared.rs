@@ -17,7 +17,9 @@
 //! codes, which are shorter.
 
 use super::{EXPERTS, INNER, LATENT, PICKS, ROUTE_GATES};
-use crate::emitter::kernels::nano_prefill::experts::{Matrices, TILE, TILE_TOKENS, tile_grid};
+use crate::emitter::kernels::nano_prefill::experts::{
+    Matrices, TILE, TILE_TOKENS, tile_grid, turned_grid,
+};
 use crate::emitter::kernels::nemochonk::int8::{
     Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_picks_grid,
 };
@@ -58,10 +60,11 @@ pub const fn shared_grid() -> LaunchConfig {
 }
 
 /// The bytes of one expert in the banks of the up and the down projections, and the launches of the tiles of a pass of
-/// `rows`. The banks come as their encoding and their bytes.
+/// `rows`. The banks come as their encoding and their bytes, and the down bank may be `turned` by columns.
 #[must_use]
 pub fn nano_shared_launches(
     [up, down]: [(u32, u64); 2],
+    turned: bool,
     rows: usize,
 ) -> Option<([u64; 2], [LaunchConfig; 2])> {
     let bank = |(ggml, bytes): (u32, u64), [columns, rows]: [u32; 2]| Matrices {
@@ -73,9 +76,14 @@ pub fn nano_shared_launches(
     let tiles = (1..=SHARED_ROWS)
         .contains(&rows)
         .then_some(rows * PICKS as usize)?;
+    let below = bank(down, [INNER, LATENT]);
     let launches = [
         tile_grid(bank(up, [LATENT, INNER]), tiles)?,
-        tile_grid(bank(down, [INNER, LATENT]), tiles)?,
+        if turned {
+            turned_grid(below, tiles)?
+        } else {
+            tile_grid(below, tiles)?
+        },
     ];
     let whole = [up, down].map(|(_, bytes)| bytes / u64::from(EXPERTS));
     [up, down]

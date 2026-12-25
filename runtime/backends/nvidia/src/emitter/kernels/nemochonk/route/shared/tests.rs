@@ -30,13 +30,15 @@ fn a_pass_launches_a_tile_for_every_pick() {
     let [up, down] = [4096 * 24, 768 * 128].map(|blocks| 17 * blocks * u64::from(EXPERTS));
     let banks = [(39, up), (39, down)];
     for rows in 1..=SHARED_ROWS {
-        let (strides, launches) = nano_shared_launches(banks, rows).unwrap();
+        let (strides, launches) = nano_shared_launches(banks, false, rows).unwrap();
         assert_eq!(strides, [up, down].map(|bytes| bytes / 512));
         let tiles = 10 * rows as u32;
         assert_eq!(
             launches.map(|launch| launch.grid),
             [[128, tiles, 1], [24, tiles, 1]]
         );
+        let (_, launches) = nano_shared_launches(banks, true, rows).unwrap();
+        assert_eq!(launches[1].grid, [3, tiles, 1]);
     }
     for (banks, rows) in [
         (banks, 0),
@@ -44,7 +46,7 @@ fn a_pass_launches_a_tile_for_every_pick() {
         ([(39, up + 1), (39, down)], 2),
         ([(39, up), (12, down)], 2),
     ] {
-        assert!(nano_shared_launches(banks, rows).is_none());
+        assert!(nano_shared_launches(banks, false, rows).is_none());
     }
 }
 
@@ -293,7 +295,7 @@ mod card {
                 let (strides, launches) = match coded {
                     None => {
                         let shape = [0, 1].map(|bank| (types[bank], size[bank]));
-                        nano_shared_launches(shape, rows).unwrap()
+                        nano_shared_launches(shape, false, rows).unwrap()
                     }
                     Some(_) => {
                         let shape = [0, 1].map(|bank| (stored[bank].unwrap(), size[bank]));

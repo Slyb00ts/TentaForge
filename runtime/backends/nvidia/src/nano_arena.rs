@@ -7,7 +7,8 @@
 use crate::driver::{
     CLASS_GRANULE, Card, CardInfo, DeviceBuffer, PinnedBuffer, host_available_memory,
 };
-use crate::engine::EngineError;
+use crate::engine::{EngineError, target_of};
+use crate::kernel::Target;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
 use crate::nano_seats::NanoSeatPlaces;
 use crate::plugin::runtime_overhead::{registration_growth_bytes, registration_table_bytes};
@@ -17,12 +18,12 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
-    COMPONENT_METADATA, MAX_CHUNK_BYTES, ManifestTensorDescriptor, NANO_MTP_ALIGN, NANO_MTP_BLOCK,
-    NANO_MTP_TENSORS, NanoMtpHead, ResidentMetadataContext, chunk_hash, nano_mtp_tensor_name,
-    nemochonk_branches,
+    COMPONENT_METADATA, LineOrder, MAX_CHUNK_BYTES, ManifestTensorDescriptor, NANO_MTP_ALIGN,
+    NANO_MTP_BLOCK, NANO_MTP_TENSORS, NanoMtpHead, ResidentMetadataContext, chunk_hash,
+    nano_mtp_tensor_name, nemochonk_branches, turn_mxfp4_tiles,
 };
 use tenta_tensor_parallel::TensorParallelResult;
-use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload};
+use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload, nano_turns};
 
 type Writer = fn(&mut Arenas, usize, u64, &[u8]) -> Result<(), String>;
 type Receiver = NanoUpload<'static, Arenas, Writer>;
@@ -187,6 +188,13 @@ impl NanoPart {
     }
 }
 
+/// Whether a load turns the experts' down banks by columns. The activation leaves a sixth to a fifth of their columns alive,
+/// and an exact pass is bound by what it reads on the GB10. Decode rows that read 16-bit codes, an RTX 3090's and those a
+/// plan asks for, have no program over a turned bank.
+const fn turns_banks(target: Target, coded_turns: bool) -> bool {
+    matches!(target, Target::Sm121a) && !coded_turns
+}
+
 /// What a session is priced from.
 #[derive(Clone, Copy)]
 struct NanoScope<'a> {
@@ -207,6 +215,8 @@ impl NanoScope<'_> {
 struct NanoArenaUpload {
     receiver: Receiver,
     address: ContentHash,
+    /// Whether the experts' down banks are turned by columns on their way.
+    turns: bool,
 }
 
 impl NanoArenaUpload {
@@ -215,6 +225,7 @@ impl NanoArenaUpload {
         address: &ContentHash,
         metadata: &[u8],
         cut: impl FnOnce(&ExecutionManifest) -> TensorParallelResult<NanoRankLayout>,
+        turns: bool,
         allocate: impl FnOnce(&NanoRankLayout) -> Result<(Arenas, T), EngineError>,
     ) -> Result<(Self, T), EngineError> {
         let mut price = None;
@@ -228,6 +239,9 @@ impl NanoArenaUpload {
                 Ok(arenas)
             })
             .map_err(error)?;
+        if turns {
+            receiver = receiver.turning(LineOrder::Plain);
+        }
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
             receiver
                 .put(
@@ -241,6 +255,7 @@ impl NanoArenaUpload {
         Ok((
             Self {
                 address: address.clone(),
+                turns,
                 receiver: receiver.into_payload().map_err(error)?,
             },
             price.ok_or("missing Nano arena price")?,
@@ -283,6 +298,7 @@ impl NanoArenaUpload {
                 Ok(NanoArenas {
                     prompt,
                     turns: coded[1].then_some(Int8Codes::Sixteen),
+                    turned: self.turns,
                     layout: Arc::clone(&layout),
                     part,
                     buffers: own,
@@ -316,6 +332,8 @@ pub struct NanoArenas {
     prompt: PromptShape,
     /// The codes that the products of a decode row read, where the plan asks for any.
     turns: Option<Int8Codes>,
+    /// Whether the load turned the experts' down banks, those that `nano_turns` names.
+    turned: bool,
     /// Where the coordinator's F32 matrices that a binding asked about lie, and whether each holds BF16 values since.
     narrowed: Mutex<BTreeMap<u64, bool>>,
 }
@@ -366,7 +384,24 @@ impl NanoArenas {
         let bytes = usize::try_from(layout.arena_bytes()[0]).map_err(error)?;
         let image = image.get(..bytes).ok_or("a short Nano head image")?;
         let buffer = card.alloc(bytes)?;
-        buffer.write(image)?;
+        let turned = turns_banks(target_of(card)?, turns.is_some());
+        if turned {
+            let mut image = image.to_vec();
+            for tensor in head_tensors(head)? {
+                let shape = tensor.nano_row_geometry().map_err(error)?;
+                if nano_turns(&tensor.name, shape.ggml_type) {
+                    let [start, length] = [tensor.offset, tensor.length].map(|n| n as usize);
+                    let own = image.get_mut(start..start + length);
+                    let own = own.ok_or("a Nano head bank past its image")?;
+                    let rows = own.to_vec();
+                    turn_mxfp4_tiles(LineOrder::Plain, &rows, shape.columns as usize, own)
+                        .map_err(error)?;
+                }
+            }
+            buffer.write(&image)?;
+        } else {
+            buffer.write(image)?;
+        }
         Ok(Self {
             layout: Arc::new(layout),
             part: Self::head_part(),
@@ -375,6 +410,7 @@ impl NanoArenas {
             experts: None,
             prompt: PromptShape::HEAD,
             turns,
+            turned,
             narrowed: Mutex::default(),
         })
     }
@@ -971,8 +1007,12 @@ impl NanoTargetUpload {
             return Err("invalid Nano arena card set".into());
         }
         let cut = |manifest: &ExecutionManifest| plan.layout(manifest, limits);
+        let targets = cards.iter().map(|card| target_of(card));
+        let targets = targets.collect::<Result<Vec<_>, _>>()?;
+        let turned = |target| turns_banks(target, plan.coded_turns);
+        let turns = targets.into_iter().all(turned);
         let (upload, parts) =
-            NanoArenaUpload::open_checked(context, address, metadata, cut, |layout| {
+            NanoArenaUpload::open_checked(context, address, metadata, cut, turns, |layout| {
                 let sizes = layout.arena_bytes();
                 let left = debit(sizes, limits)?;
                 let prompt = PromptShape::of(false, plan.coded_prompt);
@@ -1012,8 +1052,9 @@ impl NanoTargetUpload {
         let visible = card.driver().device_count()?;
         // The layout holds logical addresses, so its own limit is open.
         let cut = |manifest: &ExecutionManifest| NanoRankLayout::new(manifest, &[u64::MAX]);
+        let turns = turns_banks(target_of(card)?, plan.seat.coded_turns);
         let (upload, parts) =
-            NanoArenaUpload::open_checked(context, address, metadata, cut, |layout| {
+            NanoArenaUpload::open_checked(context, address, metadata, cut, turns, |layout| {
                 let price = plan.price(manifest, layout, card.info(), visible, limit, host)?;
                 physical_room(card, price.charge)?;
                 let arenas = Arenas::cached(card, price.placement)?;
@@ -1042,9 +1083,8 @@ impl NanoTargetUpload {
             return Err("wrong Nano target seal address".into());
         }
         let cuts: Vec<_> = self.parts.iter().map(|part| part.part.clone()).collect();
-        let weights = self
-            .upload
-            .finish([self.plan.coded_prompt, self.plan.coded_turns], cuts)?;
+        let coded = [self.plan.coded_prompt, self.plan.coded_turns];
+        let weights = self.upload.finish(coded, cuts)?;
         let mut sessions = Vec::with_capacity(weights.len());
         for (weights, part) in weights.into_iter().zip(&self.parts) {
             let (device, host) = &part.before;

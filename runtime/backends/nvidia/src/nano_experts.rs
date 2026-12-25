@@ -14,9 +14,10 @@ use super::{
 use crate::driver::{
     Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, Event, LoadedKernel, ModuleMap, Stream,
 };
+use crate::emitter::kernels::nano_prefill::columns::column_tiles;
 use crate::emitter::kernels::nano_prefill::experts::{
     Matrices, TILE, expert_tiles, shares_tiles, side_by_side, tile_descriptors, tile_header,
-    tile_views,
+    tile_views, turned_descriptors, turned_views,
 };
 use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
@@ -33,8 +34,8 @@ use crate::emitter::kernels::nemochonk::route::shared::{
     shared_grid,
 };
 use crate::emitter::kernels::nemochonk::route::{
-    Jobs, ROUTE_BIAS, ROUTE_GATES, ROUTE_PACKET, ROUTE_SCORES, nano_expert_launches, nano_route,
-    route_grid,
+    Jobs, ROUTE_BIAS, ROUTE_GATES, ROUTE_SCORES, nano_expert_launches, nano_route, route_grid,
+    route_packet,
 };
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
@@ -44,7 +45,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use tenta_execution_artifact::ManifestTensorDescriptor;
-use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch};
+use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch, nano_turns};
 use tenta_tensor_parallel::partition::floor_partition;
 
 const INNER: usize = 4096;
@@ -93,6 +94,9 @@ struct Bank {
     offset: usize,
     bytes: usize,
     source: Option<Source>,
+    /// Whether the matrices are turned by columns. Then every program here reads them so, and [`Self::function`] is that of
+    /// the tiles.
+    turned: bool,
     function: Arc<LoadedKernel>,
     /// The program that reads a matrix once for several tokens of a prompt block or rows of a decode pass, for an encoding
     /// that has one, unless both of them read codes.
@@ -159,13 +163,7 @@ impl Bank {
         } else if at != descriptors.len() {
             None
         } else if self.tiles.is_some() {
-            let from = Matrices {
-                ggml,
-                columns,
-                rows,
-                bytes,
-            };
-            tile_descriptors(from, jobs, [input, output], descriptors)
+            self.address_exact(jobs, [input, output], descriptors)
         } else {
             let shape = (columns, rows);
             block_descriptors(
@@ -180,6 +178,41 @@ impl Bank {
         }
     }
 
+    /// [`Self::address`] of the tiles that read exact rows, which follow their descriptors.
+    fn address_exact(
+        &self,
+        jobs: &[(usize, usize)],
+        bytes: [usize; 2],
+        descriptors: &mut [u8],
+    ) -> Option<LaunchConfig> {
+        let from = Matrices {
+            ggml: self.code,
+            columns: self.columns,
+            rows: self.rows,
+            bytes: self.bytes as u64,
+        };
+        let tiles = if self.turned {
+            turned_descriptors
+        } else {
+            tile_descriptors
+        };
+        tiles(from, jobs, bytes, descriptors)
+    }
+
+    /// Whether the program of the tiles takes these addresses.
+    fn tiled(&self, views: [u64; 3]) -> bool {
+        if self.turned {
+            turned_views(views)
+        } else {
+            tile_views(self.code, views)
+        }
+    }
+
+    /// The extent that the program of a lone row's jobs takes: a tile the rows of a matrix, a grouped job its columns.
+    fn extent(&self) -> u32 {
+        if self.turned { self.rows } else { self.columns }
+    }
+
     /// Queue the block program of this bank over a packet, which starts with its descriptors.
     fn launch(
         &self,
@@ -190,10 +223,9 @@ impl Bank {
     ) -> Result<(), EngineError> {
         let weights = indexed.view(self.offset, self.bytes)?;
         let views = [weights.address(), input.address(), output.address()];
-        // A tile takes the rows of a matrix, a grouped job its columns.
         let (function, extent) = match (&self.coded, &self.tiles) {
             (Some(coded), _) if int8_views(coded.out, views) => (&coded.program, self.rows),
-            (None, Some(tiles)) if tile_views(self.code, views) => (tiles, self.rows),
+            (None, Some(tiles)) if self.tiled(views) => (tiles, self.rows),
             (None, None) => (&self.function, self.columns),
             _ => return Err("unaligned Nano expert tile".into()),
         };
@@ -248,8 +280,9 @@ struct Beside {
 
 /// The programs in front of a pass's pairs.
 struct Choice {
-    /// The choice that writes the descriptors of its own picks.
+    /// The choice that writes the descriptors of its own picks, and that over a down bank which is turned.
     own: Arc<LoadedKernel>,
+    turned: Option<Arc<LoadedKernel>>,
     /// The choice whose rows share their experts, and what cuts it into tiles.
     shared: [Arc<LoadedKernel>; 2],
 }
@@ -264,7 +297,8 @@ const fn codes_picks(target: Target) -> bool {
 }
 /// The codes of a decode pass's picks.
 const TURNS: Int8Codes = Int8Codes::Sixteen;
-const _: () = assert!(ROUTE_PACKET == 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH);
+const _: () = assert!(route_packet(true)[0] == (HEADER + TILE) * ROUTES + 4 * EXPERT_WIDTH);
+const _: () = assert!(route_packet(true)[0] + 4 * ROUTES * INNER <= ROW_INPUT);
 const _: () = assert!(SHARED_PACKET + 4 * ROUTES * INNER <= ROW_INPUT);
 
 impl Beside {
@@ -272,6 +306,7 @@ impl Beside {
         card: &Arc<crate::driver::Card>,
         modules: &ModuleMap,
         codes: Option<Int8Codes>,
+        turned: bool,
     ) -> Result<Self, EngineError> {
         let target = target_of(card)?;
         let load = |image: Result<PtxKernel, EmitError>| {
@@ -280,8 +315,12 @@ impl Beside {
             loaded.map_err(super::error)
         };
         let choice = |codes: Option<Int8Codes>| -> Result<Choice, EngineError> {
+            let turned = (turned && codes.is_none())
+                .then(|| load(nano_route(target, Jobs::OwnTurned, codes)))
+                .transpose()?;
             Ok(Choice {
                 own: load(nano_route(target, Jobs::Own, codes))?,
+                turned,
                 shared: [
                     load(nano_route(target, Jobs::Shared, codes))?,
                     load(nano_expert_tiles(target, codes))?,
@@ -635,8 +674,11 @@ impl NanoExperts {
                         }
                     };
                     let code = shape.ggml_type;
+                    let turned = arenas.turned && nano_turns(&t.name, code);
                     let image = if up {
                         nano_up(target, code, true)
+                    } else if turned {
+                        column_tiles(target, cols as u32)
                     } else {
                         experts(target, code)
                     }
@@ -650,7 +692,12 @@ impl NanoExperts {
                         Int8Out::Plain
                     };
                     let program = |codes: Int8Codes| -> Result<Coded, EngineError> {
-                        let weights = Int8Weights::of(code).ok_or("no Nano expert codes")?;
+                        let weights = if turned {
+                            Some(Int8Weights::Mxfp4Columns)
+                        } else {
+                            Int8Weights::of(code)
+                        };
+                        let weights = weights.ok_or("no Nano expert codes")?;
                         let form = Int8Form::Routed;
                         let matrix = Int8Matrix {
                             weights,
@@ -671,6 +718,9 @@ impl NanoExperts {
                     let exact = coded.is_none() || turns.is_none();
                     let tiles = (shares_tiles(code) && exact)
                         .then(|| {
+                            if turned {
+                                return Ok(Arc::clone(&function));
+                            }
                             let image = expert_tiles(target, code, cols as u32, up)
                                 .map_err(|e| EngineError(format!("{e:?}")))?;
                             let loaded = modules.load(card, &image.descriptor, &image.image);
@@ -685,6 +735,7 @@ impl NanoExperts {
                         offset: usize::try_from(start).map_err(super::error)?,
                         bytes: usize::try_from(length).map_err(super::error)?,
                         source,
+                        turned,
                         function,
                         tiles,
                         coded,
@@ -705,7 +756,9 @@ impl NanoExperts {
                 let codes = arenas
                     .turns()
                     .filter(|_| target_of(card).is_ok_and(codes_picks));
-                Some(Beside::bind(card, &modules, codes)?)
+                let mut banks = rank.layers.values().flatten();
+                let turned = banks.any(|bank| bank.turned);
+                Some(Beside::bind(card, &modules, codes, turned)?)
             }
             _ => None,
         };
@@ -819,13 +872,14 @@ impl NanoExperts {
             let shapes = [(first.weights, bytes[0]), (second.weights, bytes[1])];
             nano_coded_launches(TURNS, shapes, rows)
         } else if shares {
-            nano_shared_launches([(up.code, bytes[0]), (down.code, bytes[1])], rows)
+            let shapes = [(up.code, bytes[0]), (down.code, bytes[1])];
+            nano_shared_launches(shapes, down.turned, rows)
         } else {
             let shapes = [
                 ((up.target, up.code), bytes[0]),
                 ((down.target, down.code), bytes[1]),
             ];
-            nano_expert_launches(shapes, rows)
+            nano_expert_launches(shapes, down.turned, rows)
         }
         .ok_or_else(invalid)?;
         // The second descriptors lie behind the latent rows, and their activations behind them.
@@ -833,8 +887,8 @@ impl NanoExperts {
         let (end, below) = if tiled {
             (rows * SHARED_PACKET, shared_down(rows))
         } else {
-            let end = rows * ROUTE_PACKET;
-            (end, end - rows * HEADER * ROUTES)
+            let [whole, tail] = route_packet(down.turned).map(|bytes| rows * bytes);
+            (whole, whole - tail)
         };
         let packet = rank.work.view(0, end)?;
         let line = coded.map_or(4 * INNER, |_| TURNS.row_bytes(INNER));
@@ -855,7 +909,12 @@ impl NanoExperts {
                 None => &beside.exact,
             };
             let [route, tiles] = &choice.shared;
-            let route = if shares { route } else { &choice.own };
+            let own = if down.turned {
+                choice.turned.as_ref().ok_or_else(invalid)?
+            } else {
+                &choice.own
+            };
+            let route = if shares { route } else { own };
             let route = route.launch(&grid, &args, stream);
             route.map_err(super::error)?;
             if shares {
@@ -866,21 +925,18 @@ impl NanoExperts {
                 let cut = tiles.launch(&shared_grid(), &args, stream);
                 cut.map_err(super::error)?;
             }
-            for (((bank, grid), (input, output)), width) in banks
-                .iter()
-                .zip(&grids)
-                .zip(&places)
-                .zip([EXPERT_WIDTH, INNER])
-            {
+            for ((bank, grid), (input, output)) in banks.iter().zip(&grids).zip(&places) {
                 let weights = arena.view(bank.offset, bank.bytes)?;
                 let views = [weights.address(), input.address(), output.address()];
-                // A tile takes the rows of a matrix, a grouped job its columns.
                 let (function, extent, aligned) = match (&bank.turns, &bank.tiles) {
                     (Some(codes), _) if coded.is_some() => {
                         (&codes.program, bank.rows, int8_views(codes.out, views))
                     }
-                    (_, Some(tiles)) if shares => (tiles, bank.rows, tile_views(bank.code, views)),
-                    _ => (&bank.function, width as u32, true),
+                    (_, Some(tiles)) if shares => (tiles, bank.rows, bank.tiled(views)),
+                    _ => {
+                        let aligned = !bank.turned || bank.tiled(views);
+                        (&bank.function, bank.extent(), aligned)
+                    }
                 };
                 if !aligned {
                     return Err("unaligned Nano expert tile".into());
@@ -1045,8 +1101,8 @@ impl NanoExperts {
                     .ok_or("no slot for a selected Nano expert")?,
                 None => ids,
             };
-            let header = HEADER * n;
-            let split = header + 4 * EXPERT_WIDTH;
+            let split = HEADER * n + 4 * EXPERT_WIDTH;
+            let header = n * if down.turned { TILE } else { HEADER };
             let mut bytes = vec![0; split + header];
             let activation = 4 * n * INNER;
             let out = 4 * n * EXPERT_WIDTH;
@@ -1060,14 +1116,14 @@ impl NanoExperts {
                 &mut bytes[..split],
             )
             .ok_or("invalid Nano expert up packet")?;
-            let d = down_descriptors(
-                (down.target, down.code),
-                down.bytes as u64,
-                &ids,
-                activation,
-                out,
-                &mut bytes[split..],
-            )
+            let below = &mut bytes[split..];
+            let d = if down.turned {
+                let lines: Vec<_> = ids.iter().copied().zip(0..).collect();
+                down.address_exact(&lines, [activation, out], below)
+            } else {
+                let from = (down.target, down.code);
+                down_descriptors(from, down.bytes as u64, &ids, activation, out, below)
+            }
             .ok_or("invalid Nano expert down packet")?;
             packets.push((rank, bytes, split, header, activation, out, u, d));
         }
@@ -1091,12 +1147,11 @@ impl NanoExperts {
                         let weights = indexed.view(bank.offset, bank.bytes)?;
                         let input = local.work.view(x, n)?;
                         let output = local.work.view(y, m)?;
-                        let width = if x == 0 { EXPERT_WIDTH } else { INNER };
                         let mut args = vec![
                             Arg::View(&weights),
                             Arg::View(&input),
                             Arg::View(&output),
-                            Arg::U32(width as u32),
+                            Arg::U32(bank.extent()),
                         ];
                         let table = bank.table.as_ref().map(LaneTable::view).transpose()?;
                         args.extend(table.as_ref().map(Arg::View));

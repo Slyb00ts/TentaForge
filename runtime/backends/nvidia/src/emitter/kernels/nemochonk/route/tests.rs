@@ -10,7 +10,7 @@ use super::*;
 fn the_program_builds_and_joins_its_lanes() {
     for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
         for codes in [None, Some(Int8Codes::Sixteen)] {
-            for jobs in [Jobs::Own, Jobs::Shared] {
+            for jobs in [Jobs::Own, Jobs::OwnTurned, Jobs::Shared] {
                 let kernel = nano_route(target, jobs, codes).unwrap();
                 let bounds = kernel.descriptor.bounds;
                 assert_eq!(bounds.max_local_bytes, 0);
@@ -23,10 +23,8 @@ fn the_program_builds_and_joins_its_lanes() {
             }
         }
     }
-    assert_eq!(
-        [ROUTE_PACKET, ROUTE_SCORES, ROUTE_GATES, ROUTE_BIAS],
-        [3392, 5120, 80, 2048]
-    );
+    assert_eq!([ROUTE_SCORES, ROUTE_GATES, ROUTE_BIAS], [5120, 80, 2048]);
+    assert_eq!([false, true].map(route_packet), [[3392, 160], [3552, 320]]);
 }
 
 /// What the host writes for the jobs of a pass, whose experts come row by row, and the launches over it: the up
@@ -44,7 +42,7 @@ fn host_packet(
         .map(|(i, &id)| (id, i / 10))
         .collect();
     let lines: Vec<_> = jobs.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-    let mut packet = vec![0; ROUTE_PACKET * ids.len()];
+    let mut packet = vec![0; route_packet(false)[0] * ids.len()];
     let (above, below) = packet.split_at_mut(DOWN_AT as usize * ids.len());
     let (heads, body) = above.split_at_mut(16 * jobs.len());
     body.copy_from_slice(latents);
@@ -65,14 +63,20 @@ fn the_launches_are_those_of_any_choice() {
     let [up, down] = [4096 * 24, 768 * 128].map(|blocks| 34 * blocks * u64::from(EXPERTS));
     let banks = [((target, 8), up), ((target, 8), down)];
     for rows in 1..=8 {
-        let (strides, launches) = nano_expert_launches(banks, rows).unwrap();
+        let (strides, launches) = nano_expert_launches(banks, false, rows).unwrap();
         assert_eq!(strides, [up, down].map(|bytes| bytes / 512));
         let ids = vec![[511, 3, 77, 200, 0, 9, 450, 31, 32, 256]; rows];
         let latents = vec![0; 4 * 768 * rows];
         let (_, host) = host_packet(target, [up, down], &ids, &latents);
         assert_eq!(host, launches);
     }
-    assert!(nano_expert_launches([((target, 8), up + 1), ((target, 8), down)], 1).is_none());
+    assert!(nano_expert_launches([((target, 8), up + 1), ((target, 8), down)], false, 1).is_none());
+    // over a turned bank a pick is three blocks of a tile
+    let down = 1_671_168 * u64::from(EXPERTS);
+    let banks = [((target, 8), up), ((target, 39), down)];
+    let (strides, launches) = nano_expert_launches(banks, true, 2).unwrap();
+    assert_eq!((strides[1], launches[1].grid), (1_671_168, [3, 20, 1]));
+    assert!(nano_expert_launches([banks[0], ((target, 8), down)], true, 2).is_none());
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -207,6 +211,7 @@ mod card {
         };
         let sixteen = Int8Codes::Sixteen;
         let route = load(nano_route(target, Jobs::Own, None));
+        let turned = load(nano_route(target, Jobs::OwnTurned, None));
         // over codes, with tiles of its own and with none, and the program that is held to the shared definition of a code
         let coded =
             [Jobs::Own, Jobs::Shared].map(|jobs| load(nano_route(target, jobs, Some(sixteen))));
@@ -217,7 +222,7 @@ mod card {
         // The scores of every row lie before the latent rows.
         let run = |x: &[Vec<f32>], b: &[f32], latents: &[Vec<f32>]| {
             let n = x.len();
-            let [scores, packet, gates] = [ROUTE_SCORES, ROUTE_PACKET, ROUTE_GATES]
+            let [scores, packet, gates] = [ROUTE_SCORES, route_packet(false)[0], ROUTE_GATES]
                 .map(|bytes| card.alloc(n * bytes).unwrap());
             scores
                 .write(&bytes(&[x.concat(), latents.concat()].concat()))
@@ -235,6 +240,28 @@ mod card {
             let mut found = [vec![0; packet.len()], vec![0; gates.len()]];
             packet.read(&mut found[0]).unwrap();
             gates.read(&mut found[1]).unwrap();
+            // over a turned bank the down descriptors are tiles of one token, and all else is the same
+            {
+                let packet = card.alloc(n * route_packet(true)[0]).unwrap();
+                let mut args = args;
+                args[2] = Arg::Ptr(&packet);
+                turned.launch(&route_grid(n as u32), &args, None).unwrap();
+                let [mut own, mut heads] = [vec![0; packet.len()], vec![0; gates.len()]];
+                packet.read(&mut own).unwrap();
+                gates.read(&mut heads).unwrap();
+                let below = n * DOWN_AT as usize;
+                assert!(own[..below] == found[0][..below] && heads == found[1]);
+                let plain = found[0][below..].as_chunks::<16>().0.iter();
+                for (job, (tile, plain)) in own[below..].chunks(32).zip(plain).enumerate() {
+                    let words = |bytes: &[u8]| -> Vec<u32> {
+                        let words = bytes.as_chunks::<4>().0.iter();
+                        words.map(|word| u32::from_le_bytes(*word)).collect()
+                    };
+                    let row = (n * 320 + job * 16384) as u32;
+                    let stated = [words(plain)[0], 1, job as u32, 0, row, row, row, row];
+                    assert_eq!(words(tile), stated, "tile of pick {job}");
+                }
+            }
             let wide = n * shared::SHARED_PACKET;
             let row = sixteen.row_bytes(768);
             let mut rows = vec![0; n * row];

@@ -40,7 +40,7 @@
 //!
 //! **Resources.** No shared memory and no barrier. A block is eight warps over 32 rows and 16 tokens, or four over
 //! 16 rows and 8 tokens, so its warps share weight and activation lines in L1. Neighbouring blocks in x hold the
-//! same rows and share them in L2. The program asks for one resident block, or for two of the narrow ones, which
+//! same rows and share them in L2, or the same tokens where a launch has more of those than rows. The program asks for one resident block, or for two of the narrow ones, which
 //! leaves a lane 255 registers, and allows no local memory, so a load refuses a build that spills.
 
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -48,6 +48,8 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_ngram::IQ4_NL_VALUES;
 
 // Only the expert banks of a loaded target launch these.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) mod columns;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub(crate) mod experts;
 
@@ -146,19 +148,30 @@ impl Cut {
         Some(cut)
     }
 
-    /// Token blocks run along x, so blocks that share rows start together.
+    /// The blocks that share the longer input's lines start together ([`tokens_shared`]), so it is read once.
     fn launch(self, [rows, tokens]: [u32; 2]) -> LaunchConfig {
         let [row_warps, token_warps] = self.warps;
+        let mut grid = [
+            tokens.div_ceil(self.tile[1] * token_warps),
+            rows.div_ceil(self.tile[0] * row_warps),
+            1,
+        ];
+        if tokens_shared([rows, tokens]) {
+            grid.swap(0, 1);
+        }
         LaunchConfig {
-            grid: [
-                tokens.div_ceil(self.tile[1] * token_warps),
-                rows.div_ceil(self.tile[0] * row_warps),
-                1,
-            ],
+            grid,
             block: [32, token_warps, row_warps],
             dynamic_shared_bytes: 0,
         }
     }
+}
+
+/// Whether the blocks that share tokens run next to each other over the grid, along x, and not those that share rows. The
+/// activations of 2,048 tokens pass the second cache, and a router's 512 rows do not: with its rows shared, each of its
+/// sixteen blocks of rows read all activations from memory again. The program asks the same of its launch.
+const fn tokens_shared([rows, tokens]: [u32; 2]) -> bool {
+    tokens > rows
 }
 
 /// Bytes of 256 columns and the alignment of a matrix, for the encodings the published Nano files give
@@ -252,11 +265,16 @@ pub fn prefill_product(
 // The warp's tile on one axis: the axis length, the first line the tile owns and the first line it reads.
 // The two differ only in a last tile that would pass the end.
 fn origin(k: &mut KernelBuilder, cut: Cut, axis: usize) -> Result<[Reg; 3], EmitError> {
-    let (name, block, warp) = [("rows", "y", "z"), ("tokens", "x", "y")][axis];
+    let [rows, tokens] = [k.ld_param("rows")?, k.ld_param("tokens")?];
+    // where the blocks of the axis run over the grid as [`tokens_shared`] has them, and where otherwise
+    let (lines, warp, [shared, apart]) = [(rows, "z", ["x", "y"]), (tokens, "y", ["y", "x"])][axis];
     let (tile, warps) = (cut.tile[axis], cut.warps[axis]);
-    let lines = k.ld_param(name)?;
     let [own, first] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("mov.u32 {own}, %ctaid.{block};"));
+    let tokens_run = k.reg(RegClass::Pred);
+    k.line(format!("setp.gt.u32 {tokens_run}, {tokens}, {rows};"));
+    k.line(format!("mov.u32 {own}, %ctaid.{shared};"));
+    k.line(format!("mov.u32 {first}, %ctaid.{apart};"));
+    k.line(format!("selp.b32 {own}, {own}, {first}, {tokens_run};"));
     k.line(format!("mov.u32 {first}, %tid.{warp};"));
     k.line(format!("mad.lo.u32 {own}, {own}, {warps}, {first};"));
     k.line(format!("mul.lo.u32 {own}, {own}, {tile};"));
@@ -701,7 +719,7 @@ fn finish_sums(k: &mut KernelBuilder, mut sums: Vec<[Reg; 2]>, pair: Reg) -> Vec
 pub(super) fn activated(k: &mut KernelBuilder, sum: Reg) {
     let [a, b, z] = std::array::from_fn(|_| k.reg(RegClass::F32));
     let p = k.reg(RegClass::Pred);
-    k.line(format!("max.f32 {sum}, {sum}, 0f00000000;"));
+    k.line(format!("max.NaN.f32 {sum}, {sum}, 0f00000000;"));
     k.line(format!("mul.rn.f32 {sum}, {sum}, 0f3d800000;"));
     k.line(format!("setp.lt.f32 {p}, {sum}, 0f3e800000;"));
     k.line(format!("mul.rn.f32 {z}, {sum}, {sum};"));

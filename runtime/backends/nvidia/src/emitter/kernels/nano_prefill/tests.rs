@@ -188,6 +188,10 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "neg.f32" => a[0] ^ 0x8000_0000,
         "neg.s32" => a[0].wrapping_neg(),
         "max.f32" => bits(float(0).max(float(1))),
+        "max.NaN.f32" => bits(match [float(0), float(1)] {
+            [a, b] if a.is_nan() || b.is_nan() => f32::NAN,
+            [a, b] => a.max(b),
+        }),
         // Both kernels share this stand-in for the card's approximation.
         "ex2.approx.f32" => bits(float(0).exp2()),
         "setp.eq.u32" => u64::from(low(0) == low(1)),
@@ -626,6 +630,7 @@ fn a_prompt_block_answers_the_one_token_kernels_bits() {
     for ggml in TYPES {
         for (width, axes, tame) in [
             (256, [33, 17], true),
+            (256, [33, 35], true),
             (256, [12, 8], false),
             (256, [21, 11], true),
             (512, [5, 3], true),
@@ -791,7 +796,9 @@ fn a_launch_needs_the_exact_block() {
     }
     // Axes below a tile keep one tile a block.
     for (axes, grid, block) in [
-        ([4, 64], [4, 1, 1], [32, 2, 1]),
+        ([4, 64], [1, 4, 1], [32, 2, 1]),
+        ([40, 64], [2, 4, 1], [32, 2, 4]),
+        ([64, 64], [4, 2, 1], [32, 2, 4]),
         ([24, 15], [1, 1, 1], [32, 2, 4]),
         ([24, 8], [1, 2, 1], [32, 1, 4]),
         ([24, 5], [2, 1, 1], [32, 1, 4]),
@@ -824,10 +831,10 @@ fn views_need_their_alignment_and_a_separate_output() {
     assert!(!prefill_views(39, [(0, 0); 3]));
 }
 
-/// The words of the 17 lines from every `max.f32` on, with registers named in the order they appear.
+/// The words of the 17 lines from every `max.NaN.f32` on, with registers named in the order they appear.
 fn activations(text: &str) -> Vec<Vec<String>> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let starts = (0..lines.len()).filter(|&at| lines[at].starts_with("max.f32"));
+    let starts = (0..lines.len()).filter(|&at| lines[at].starts_with("max.NaN.f32"));
     starts
         .map(|start| {
             let mut seen = Vec::new();
@@ -1067,6 +1074,81 @@ mod card {
                         words(out)
                     });
                     assert_same(&answers[0], &answers[1], &case);
+                }
+            }
+        }
+    }
+
+    /// A row whose sums end as no number, from inputs that all are numbers, answers none behind the activation either, in the
+    /// block and alone, and the rows beside it keep the bits that they have beside a tame one.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_row_that_loses_its_numbers_inside_a_product_is_lost_alone_on_a_card() {
+        let bench = Bench::open();
+        let mut random = Random(1225);
+        let (width, axes, lost) = (768, [96, 8], 3);
+        for ggml in TYPES {
+            let table = bench.table(ggml);
+            let bytes = sizes(ggml, width, axes);
+            let output = bytes[2] as usize;
+            let mut stored = random.matrix(ggml, bytes[0], true);
+            // values without a scale are small here: sixteen steps of the exponent more let their products overflow
+            if let Some(size) = [(0, 4), (30, 2)]
+                .iter()
+                .find(|own| own.0 == ggml)
+                .map(|own| own.1)
+            {
+                for value in stored.chunks_exact_mut(size) {
+                    value[size - 1] += 8;
+                }
+            }
+            let weights = bench.buffer(&stored, 0);
+            let tame = random.activations(axes[1] * width);
+            let mut wild = tame.clone();
+            let row = 4 * width as usize;
+            for value in wild[lost * row..][..row].chunks_mut(4) {
+                let sign = if random.next().is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                value.copy_from_slice(&(sign * f32::MAX).to_le_bytes());
+            }
+            let run = |rows: &[u8], block: bool, activate: bool| {
+                let inputs = bench.buffer(rows, 0);
+                let out = bench.card.alloc(output).unwrap();
+                let views = [&weights, &inputs, &out].map(|b| b.view(0, b.len()).unwrap());
+                if block {
+                    let (kernel, launch) =
+                        prefill_product(bench.target, ggml, width, axes, bytes, activate).unwrap();
+                    let mut args: Vec<_> = views.iter().map(Arg::View).collect();
+                    args.extend(axes.map(Arg::U32));
+                    bench.load(&kernel).launch(&launch, &args, None).unwrap();
+                } else {
+                    let (kernel, launch) =
+                        coordinator_product(bench.target, ggml, width, axes[0], bytes[0], activate)
+                            .unwrap();
+                    let shape = [ggml, width, axes[0], axes[1]];
+                    let module = bench.load(&kernel);
+                    token_loop(&module, &launch, views.each_ref(), &table, shape);
+                }
+                let mut read = vec![0; output];
+                out.read(&mut read).unwrap();
+                words(&read)
+            };
+            let own = lost * axes[0] as usize..(lost + 1) * axes[0] as usize;
+            let nan = |word: &u32| f32::from_bits(*word).is_nan();
+            for block in [true, false] {
+                let case = format!("type {ggml}, a block {block}");
+                let sums = run(&wild, block, false);
+                assert!(sums[own.clone()].iter().any(nan), "{case}");
+                let [with, without] = [&wild, &tame].map(|rows| run(rows, block, true));
+                for at in 0..with.len() {
+                    if own.contains(&at) {
+                        assert!(!nan(&sums[at]) || nan(&with[at]), "{case} value {at}");
+                    } else {
+                        assert_eq!(with[at], without[at], "{case} value {at}");
+                    }
                 }
             }
         }

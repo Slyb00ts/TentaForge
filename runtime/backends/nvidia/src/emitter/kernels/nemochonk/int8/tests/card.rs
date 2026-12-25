@@ -9,6 +9,7 @@
 use super::*;
 use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
 use std::sync::Arc;
+use tenta_execution_artifact::{LineOrder, turn_mxfp4_tiles};
 use tenta_quant::coarse_rows;
 
 struct Bench {
@@ -258,12 +259,20 @@ fn a_decode_row_has_the_shared_definitions_bits_alone_and_among_31_others() {
 #[ignore = "opens card 0"]
 fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
     let mut bench = Bench::open();
-    for weights in ALL {
+    let files = ALL.into_iter().map(|weights| (weights, weights));
+    for (weights, file) in files.chain([(Int8Weights::Mxfp4Columns, Int8Weights::Mxfp4)]) {
         let table = tabled(&bench, weights);
         for (k, n, out) in [(768, 4096, Int8Out::Activated), (4096, 768, Int8Out::Plain)] {
+            if weights != file && out != Int8Out::Plain {
+                continue; // the engine turns a bank of down matrices alone
+            }
             let experts = 5;
-            let stored = bench.noise.matrix(weights, [experts * n, k]);
-            let own = all_groups(weights, &stored, k);
+            let mut stored = bench.noise.matrix(file, [experts * n, k]);
+            let own = all_groups(file, &stored, k);
+            if weights != file {
+                let rows = stored.clone();
+                turn_mxfp4_tiles(LineOrder::Plain, &rows, k, &mut stored).unwrap();
+            }
             let bank = bench.buffer(&stored);
             let tokens = 37;
             let x = bench.noise.row(tokens * k);

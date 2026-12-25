@@ -64,6 +64,7 @@ pub(super) fn groups(weights: Int8Weights, row: &[u8], grid: &[u8]) -> Vec<Group
                 let codes = unit[2..].iter().map(|&c| i32::from(c.cast_signed()));
                 vec![(codes.collect(), half(unit, 0), 0.)]
             }
+            Int8Weights::Mxfp4Columns => unreachable!("a turned matrix has no rows"),
             Int8Weights::Mxfp4 => {
                 let code = |i: usize| {
                     let code = bits(&unit[1..], 8 * (i % 16) + 4 * (i / 16), 4);

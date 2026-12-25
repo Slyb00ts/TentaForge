@@ -16,6 +16,8 @@ use crate::kernel::Target;
 pub enum Int8Weights {
     Q8_0,
     Mxfp4,
+    /// The same numbers turned by columns ([`columns`](super::columns)).
+    Mxfp4Columns,
     Q6K,
     Q5K,
     Q4K,
@@ -127,7 +129,7 @@ impl Int8Weights {
     pub(super) const fn unit(self) -> [u32; 2] {
         match self {
             Self::Q8_0 => [128, 136],
-            Self::Mxfp4 => [128, 68],
+            Self::Mxfp4 | Self::Mxfp4Columns => [128, 68],
             Self::Q6K => [256, 210],
             Self::Q5K => [256, 176],
             Self::Q4K => [256, 144],
@@ -149,7 +151,13 @@ impl Int8Weights {
     /// Columns of a stage.
     pub(super) const fn stage(self) -> u32 {
         match self {
-            Self::Q8_0 | Self::Mxfp4 | Self::Q6K | Self::Q5K | Self::Q4K | Self::Iq4Xs => SPAN,
+            Self::Q8_0
+            | Self::Mxfp4
+            | Self::Mxfp4Columns
+            | Self::Q6K
+            | Self::Q5K
+            | Self::Q4K
+            | Self::Iq4Xs => SPAN,
             _ => 2 * SPAN,
         }
     }
@@ -163,6 +171,7 @@ impl Int8Weights {
         match self {
             Self::Q8_0 => &Q8_0,
             Self::Mxfp4 => &MXFP4,
+            Self::Mxfp4Columns => &[],
             Self::Q6K => &Q6_K,
             Self::Q5K => &Q5_K,
             Self::Q4K => &Q4_K,
@@ -196,6 +205,9 @@ impl Int8Weights {
     /// time, by all lanes of a warp together, so their rows lie an odd number of pieces apart: then eight rows begin in eight
     /// different places of a line of the memory, and no read waits for another's bank.
     pub(super) const fn pitch(self) -> u32 {
+        if matches!(self, Self::Mxfp4Columns) {
+            return super::columns::PITCH;
+        }
         let (fields, mut i, mut pieces) = (self.fields(), 0, 0);
         while i < fields.len() {
             pieces += self.pieces(&fields[i]);
@@ -248,6 +260,7 @@ impl Int8Weights {
         match self {
             Self::Q8_0 => "q8_0",
             Self::Mxfp4 => "mxfp4",
+            Self::Mxfp4Columns => "mxfp4_columns",
             Self::Q6K => "q6_k",
             Self::Q5K => "q5_k",
             Self::Q4K => "q4_k",

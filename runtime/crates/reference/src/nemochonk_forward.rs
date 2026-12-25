@@ -408,7 +408,10 @@ impl Layer<'_> {
         };
         let mut up = project("up", x);
         for a in &mut up {
-            *a = (16. * (*a / 16.).tanh()).max(0.).powi(2);
+            // A value that is no number stays none: `max` alone would answer the other operand.
+            if !a.is_nan() {
+                *a = (16. * (*a / 16.).tanh()).max(0.).powi(2);
+            }
         }
         project("down", &up)
     }

@@ -56,6 +56,7 @@ pub use walk::coarse::{
 };
 pub use weights::Int8Weights;
 
+mod columns;
 mod grids;
 mod nibbles;
 mod six;
@@ -94,8 +95,8 @@ const WARPS: u32 = 4;
 const ROUTED_WIDE: u32 = 4;
 /// Tokens of a routed tile of a prompt block.
 pub const INT8_TILE_TOKENS: usize = (ROUTED_WIDE * MMA_TOKENS) as usize;
-/// Descriptor bytes of such a tile: the matrix's byte offset, the tokens, the first output line and a zero, then each
-/// token's byte offset in the packet, all u32.
+/// Descriptor bytes of such a tile: the matrix's byte offset, the tokens, the first output line and whether the tile before
+/// it reads the same matrix, then each token's byte offset in the packet, all u32.
 pub const INT8_TILE: usize = 16 + 4 * INT8_TILE_TOKENS;
 /// Launch limit of a grid's second and third extents.
 const MOST_BLOCKS: u32 = 65_535;
@@ -202,6 +203,14 @@ impl Int8Matrix {
         (spans * SPAN).div_ceil(columns).next_power_of_two()
     }
 
+    /// Blocks of rows whose weights a stage holds together.
+    const fn heights(self) -> u32 {
+        match self.weights {
+            Int8Weights::Mxfp4Columns => columns::HEIGHTS,
+            _ => 1,
+        }
+    }
+
     /// `mma` widths of tokens of a block.
     pub(crate) const fn tiles(self) -> u32 {
         match (self.form, self.codes) {
@@ -239,7 +248,7 @@ impl Int8Matrix {
             _ => MMA_TOKENS * self.tiles() * stage,
         };
         let scales = codes / 8;
-        let size = codes + scales + WARPS * ROWS * self.weights.pitch();
+        let size = codes + scales + WARPS * ROWS * self.weights.pitch() * self.heights();
         let fits = (SHARED - self.weights.grid()[1]) / size;
         let most = MOST_SPANS * SPAN / stage;
         let depth = if fits > most {
@@ -465,14 +474,15 @@ pub fn int8_descriptors(
     {
         return None;
     }
-    let mut line = 0;
+    let [mut line, mut before] = [0, usize::MAX];
     for (slot, tile) in descriptors
         .as_chunks_mut::<INT8_TILE>()
         .0
         .iter_mut()
         .zip(tiles(jobs))
     {
-        let head = [matrix * tile[0].0, tile.len(), line, 0];
+        let known = std::mem::replace(&mut before, tile[0].0) == tile[0].0;
+        let head = [matrix * tile[0].0, tile.len(), line, usize::from(known)];
         let inputs =
             (0..INT8_TILE_TOKENS).map(|token| at + tile[token.min(tile.len() - 1)].1 * input);
         for (to, word) in slot
@@ -1087,6 +1097,13 @@ struct Copy {
 #[derive(Clone, Copy)]
 struct Guard(Option<Reg>);
 
+/// Which lanes ask the second cache for a routed matrix ahead of its copies: those of the first tile that reads it, since the
+/// tiles behind it find its lines there, and of a row's last sector the even ones.
+struct Asks {
+    first: Reg,
+    even: Option<Reg>,
+}
+
 /// Whether both hold, where there are both.
 fn both(k: &mut KernelBuilder, a: Option<Reg>, b: Option<Reg>) -> Option<Reg> {
     let (Some(a), Some(b)) = (a, b) else {
@@ -1216,6 +1233,7 @@ enum Reader {
     Six,
     Nibbles,
     Grids(Grids),
+    Columns(columns::TurnedReader),
 }
 
 /// What a lane keeps of the stage that it multiplies.
@@ -1238,10 +1256,10 @@ struct Tile {
     t: Reg,
     /// Each fragment's running sums: row `g` of the lane's tokens, two of them or one, then row `g + 8`.
     sums: Vec<Vec<Reg>>,
-    /// Where the lane asks the second cache for the next burst of a routed matrix.
-    far: Option<(Reg, Reg)>,
+    /// Where the lane asks the second cache for the next burst of a routed matrix, and whether it does.
+    far: Option<(Reg, Asks)>,
     /// Bytes from the end of a row to its place in the next block of rows.
-    down: u32,
+    down: i64,
     /// Where a lone row's stage begins behind the first in its codes and in its scales.
     along: Option<[Reg; 2]>,
     /// Which cache the copies into shared memory pass through.
@@ -1342,6 +1360,22 @@ impl Tile {
         if let Reader::Words(_) = self.reader {
             k.line(format!("mad.lo.u32 {own}, {}, 4, {};", self.t, rows[0]));
         }
+        let heights: Vec<Reg> = (0..self.matrix.heights())
+            .map(|own| {
+                let at = k.reg(RegClass::B32);
+                k.line(format!(
+                    "add.u32 {at}, {buffer}, {};",
+                    own * ROWS * WARPS * self.matrix.weights.pitch()
+                ));
+                at
+            })
+            .collect();
+        if let Reader::Columns(columns) = &self.reader {
+            for &height in &heights {
+                columns.turn(k, height);
+            }
+            k.line("bar.warp.sync 0xffffffff;");
+        }
         let [codes_at, scales_at] = self.along.unwrap_or([buffer; 2]);
         for (to, base, at) in [
             (x[0], codes_at, self.codes[0]),
@@ -1368,10 +1402,16 @@ impl Tile {
             (self.matrix.form, self.matrix.codes) != (Int8Form::Routed, Int8Codes::Sixteen);
         // each item's products are issued before the sums of the one ahead of it, so both units have work
         let mut ahead: Option<Products> = None;
-        for pair in 0..weights.stage() / 64 {
+        let fragments = self.sums.len() / heights.len();
+        let pairs = (0..weights.stage() / 64)
+            .flat_map(|pair| (0..).zip(&heights).map(move |own| (pair, own)));
+        for (pair, (high, &height)) in pairs {
             let blocks = match (&self.reader, &held) {
                 (Reader::Words(tables), _) => {
                     [0, 1].map(|b| whole_words(k, *tables, [rows[0], own], down, 2 * pair + b))
+                }
+                (Reader::Columns(columns), _) => {
+                    [0, 1].map(|b| columns.block(k, height, 2 * pair + b))
                 }
                 (Reader::Grids(grids), _) => {
                     grids.blocks(k, self.matrix, (rows[0], down), self.t, pair)
@@ -1442,7 +1482,7 @@ impl Tile {
                     }
                     products.push(product);
                 }
-                self.sum(k, ahead.replace((j, scales, products)));
+                self.sum(k, ahead.replace((high * fragments + j, scales, products)));
             }
         }
         self.sum(k, ahead);
@@ -1475,21 +1515,19 @@ impl Tile {
     /// Ask the second cache for the next burst of a routed matrix, if `more` holds. Rows follow each other, so the
     /// first sector of a row is the last of the row before.
     fn burst(&self, k: &mut KernelBuilder, more: Option<Reg>, count: u32) {
-        let Some((far, even)) = self.far else { return };
+        let Some((far, Asks { first, even })) = self.far else {
+            return;
+        };
+        let asks = both(k, Some(first), more).unwrap_or(first);
+        if let Reader::Columns(_) = self.reader {
+            return columns::burst(k, asks, far, self.burst_stages(count));
+        }
         let bytes = self.burst_stages(count) * self.matrix.weights.part();
         let sectors = bytes.div_ceil(32);
         for part in 0..sectors.div_ceil(2) {
-            let own = (2 * part + 1 >= sectors).then_some(even);
-            let asks = match (more, own) {
-                (Some(more), Some(even)) => {
-                    let both = k.reg(RegClass::Pred);
-                    k.line(format!("and.pred {both}, {more}, {even};"));
-                    format!("@{both} ")
-                }
-                (Some(asks), None) | (None, Some(asks)) => format!("@{asks} "),
-                (None, None) => String::new(),
-            };
-            k.line(format!("{asks}prefetch.global.L2 [{far}+{}];", 64 * part));
+            let even = even.filter(|_| 2 * part + 1 >= sectors);
+            let asks = both(k, Some(asks), even).unwrap_or(asks);
+            k.line(format!("@{asks} prefetch.global.L2 [{far}+{}];", 64 * part));
         }
         k.line(format!("add.u64 {far}, {far}, {bytes};"));
     }
@@ -1512,7 +1550,7 @@ impl Tile {
         if let Some((far, _)) = self.far
             && self.burst_stages(count) == count
         {
-            k.line(format!("add.u64 {far}, {far}, {};", self.down));
+            k.line(format!("add.s64 {far}, {far}, {};", self.down));
         }
     }
 
@@ -1573,7 +1611,7 @@ impl Tile {
             k.line(format!("sub.u32 {tmp}, {left}, {burst};"));
             k.line(format!("rem.u32 {tmp}, {tmp}, {count};"));
             k.line(format!("setp.eq.u32 {wrap}, {tmp}, {};", burst % count));
-            k.line(format!("@{wrap} add.u64 {far}, {far}, {};", self.down));
+            k.line(format!("@{wrap} add.s64 {far}, {far}, {};", self.down));
             k.label(&skip)?;
         }
         if rounds > 1 {
@@ -1612,7 +1650,16 @@ impl Tile {
         k.line(format!("setp.ne.u32 {more}, {left}, 0;"));
         k.line(format!("@{more} bra {name};"));
         if rounds == 1 {
-            finish(k, &self.sums[..wide], None)?;
+            let heights = self.matrix.heights();
+            let fragments = self.sums.len() / heights as usize;
+            for (own, sums) in (0..).zip(self.sums.chunks(fragments)) {
+                let below = (heights > 1).then(|| {
+                    let below = k.reg(RegClass::B32);
+                    k.line(format!("mov.u32 {below}, {};", own * ROWS * WARPS));
+                    below
+                });
+                finish(k, &sums[..wide], below)?;
+            }
         }
         Ok(())
     }
@@ -1642,6 +1689,11 @@ pub fn int8_product(
     let stride = own
         .stride(columns)
         .ok_or(EmitError::BadOperand("Nano integer product columns"))?;
+    if halved && own == Int8Weights::Mxfp4Columns {
+        return Err(EmitError::BadOperand(
+            "Nano 16-bit codes over a turned bank",
+        ));
+    }
     let stage = own.stage();
     let tiles = matrix.tiles();
     if tiles > own.widest(target) {
@@ -1724,21 +1776,23 @@ pub fn int8_product(
     let mut copies = Vec::new();
     let [mut tokens, mut line] = [0; 2].map(|_| k.reg(RegClass::B32));
     let descriptor = k.reg(RegClass::B64);
+    let fresh = k.reg(RegClass::Pred);
     if dense {
         [tokens, line] = dense_tokens(k, matrix.tokens())?;
     } else if lone.is_some() {
         k.line(format!("mov.u32 {tokens}, 1;"));
         k.line(format!("mov.u32 {line}, 0;"));
     } else {
-        let [offset, zero] = [0; 2].map(|_| k.reg(RegClass::B32));
+        let [offset, known] = [0; 2].map(|_| k.reg(RegClass::B32));
         k.line(format!("mov.u32 {tmp}, %ctaid.y;"));
         k.line(format!(
             "mad.wide.u32 {descriptor}, {tmp}, {}, {input};",
             matrix.header()
         ));
         k.line(format!(
-            "ld.global.v4.b32 {{{offset}, {tokens}, {line}, {zero}}}, [{descriptor}];"
+            "ld.global.v4.b32 {{{offset}, {tokens}, {line}, {known}}}, [{descriptor}];"
         ));
+        k.line(format!("setp.eq.u32 {fresh}, {known}, 0;"));
         k.line(format!("mad.wide.u32 {weights}, {offset}, 1, {weights};"));
         if halved {
             // the card cuts a pass and leaves the tiles that it does not need without tokens
@@ -1885,6 +1939,15 @@ pub fn int8_product(
     };
     let mut slots = Vec::new();
     let mut slot = 0;
+    let turned = own == Int8Weights::Mxfp4Columns;
+    let ahead_of_columns = turned.then(|| {
+        let block = k.reg(RegClass::B32);
+        k.line(format!("mul.lo.u32 {block}, {warp}, {ROWS};"));
+        k.line(format!("sub.u32 {block}, {first}, {block};"));
+        let place = [weights, block, thread];
+        copies.extend(columns::copies(k, place, columns, weights_at));
+        columns::ahead(k, place, columns)
+    });
     for field in own.fields() {
         let (mut done, count) = (0, own.pieces(field));
         // whether a stage may lie in one piece fewer
@@ -2006,7 +2069,7 @@ pub fn int8_product(
     } else {
         k.line(format!("mad.lo.u32 {scales}, {t}, 32, {scales_at};"));
     }
-    let sums: Vec<Vec<Reg>> = (0..tiles)
+    let sums: Vec<Vec<Reg>> = (0..tiles * matrix.heights())
         .map(|_| {
             (0..4 / read_codes.halves())
                 .map(|_| k.reg(RegClass::F32))
@@ -2019,6 +2082,13 @@ pub fn int8_product(
     // two lanes a row ask for its 32-byte sectors in turn, but not for the few rows of a decode pass, whose many small tiles
     // the asks only hold up
     let far = (routed && !halved).then(|| {
+        if let Some(far) = ahead_of_columns {
+            let asks = Asks {
+                first: fresh,
+                even: None,
+            };
+            return (far, asks);
+        }
         let far = k.reg(RegClass::B64);
         k.line(format!("shr.u32 {tmp}, {lane}, 1;"));
         k.line(format!("add.u32 {tmp}, {first}, {tmp};"));
@@ -2027,11 +2097,21 @@ pub fn int8_product(
         k.line(format!("mad.wide.u32 {far}, {tmp}, 32, {far};"));
         let even = k.reg(RegClass::Pred);
         k.line(format!("setp.eq.u32 {even}, {tmp}, 0;"));
-        (far, even)
+        let even = Some(even);
+        (far, Asks { first: fresh, even })
     });
     let reader = match own {
         Int8Weights::Q8_0 => Reader::Words(None),
         Int8Weights::Mxfp4 => Reader::Words(Some((int8_tables(k), mask_sources(k)))),
+        Int8Weights::Mxfp4Columns => {
+            let tables = (int8_tables(k), mask_sources(k));
+            Reader::Columns(columns::TurnedReader::new(
+                k,
+                [lane, g, t, warp],
+                weights_at,
+                tables,
+            ))
+        }
         Int8Weights::Q6K => Reader::Six,
         Int8Weights::Q5K | Int8Weights::Q4K | Int8Weights::Iq4Xs => Reader::Nibbles,
         _ => {
@@ -2062,7 +2142,12 @@ pub fn int8_product(
         t,
         sums,
         far,
-        down: (ROWS * WARPS - 1) * stride,
+        down: if turned {
+            // its stages hold several blocks of rows, so it has one round
+            0
+        } else {
+            i64::from((ROWS * WARPS - 1) * stride)
+        },
         along,
         // the RTX 3090 copies a lone row's weights a twentieth faster through its first cache
         cache: if lone.is_some() && target != Target::Sm121a {
@@ -2071,7 +2156,12 @@ pub fn int8_product(
             "cg"
         },
     };
-    let loops = [columns / stage, rounds];
+    let loops = [columns / stage, rounds / matrix.heights()];
+    if matrix.heights() > 1 && loops[1] != 1 {
+        return Err(EmitError::BadOperand(
+            "rounds over stages of several heights",
+        ));
+    }
     tile.start(k, loops[0]);
     if lone.is_some() {
         code_row(k, matrix, columns, input, [lane, t, warp])?;

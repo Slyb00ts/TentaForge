@@ -10,6 +10,7 @@ use definition::{
     table,
 };
 use interpreter::{Memory, run};
+use tenta_execution_artifact::{LineOrder, TURNED_ROWS, turn_mxfp4_tiles};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod card;
@@ -720,4 +721,58 @@ fn a_routed_program_answers_the_definition_in_every_tile() {
             );
         }
     }
+}
+
+/// A turned bank gives every token the line that the file's rows give it, and the blocks of a tile ask ahead for each sector
+/// of its codes once, and for nothing else.
+#[test]
+fn a_turned_bank_answers_what_the_files_rows_do() {
+    let mut noise = Noise::new();
+    let (columns, rows, experts) = (4096, TURNED_ROWS, 2);
+    let mut bank = noise.matrix(Int8Weights::Mxfp4, [experts * rows, columns]);
+    // a row of the smallest scale there is, whose byte is zero
+    let line = bank.len() / (experts * rows);
+    let least = &mut bank[(rows + 5) * line..][..line];
+    for block in least.as_chunks_mut::<17>().0 {
+        block[0] = 0;
+    }
+    let own = all_groups(Int8Weights::Mxfp4, &bank, columns);
+    let mut turned = vec![0; bank.len()];
+    turn_mxfp4_tiles(LineOrder::Plain, &bank, columns, &mut turned).unwrap();
+    let x = noise.row(11 * columns);
+    let input = coded(&x, columns);
+    let out = Int8Out::Plain;
+    let weights = Int8Weights::Mxfp4Columns;
+    let kernel = int8_product(Target::Sm121a, routed(weights), columns as u32, out).unwrap();
+    let jobs: Vec<_> = (0..11).map(|t| (1, t)).chain([(0, 4)]).collect();
+    let header = int8_header(&jobs);
+    let mut packet = vec![0; header];
+    let sizes = [input.len(), jobs.len() * 4 * rows];
+    let bytes = bank.len() as u64;
+    let from = (weights, [columns, rows].map(|n| n as u32));
+    let grid = int8_descriptors(from, bytes, &jobs, out, header, sizes, &mut packet);
+    packet.extend(&input);
+    let mut memory = Memory::default();
+    let data = [turned, packet, vec![0xa5; sizes[1]]].map(|data| memory.add(data));
+    let args = [data[0], data[1], data[2], rows as u64];
+    run(&kernel, &grid.unwrap(), &args, &mut memory);
+    for (&(id, t), line) in jobs
+        .iter()
+        .zip(memory.bytes(data[2]).chunks_exact(4 * rows))
+    {
+        let token = &x[t * columns..][..columns];
+        let case = format!("expert {id} token {t}");
+        holds(line, out, &own[id * rows..][..rows], token, &case);
+    }
+    let mut asked: Vec<u64> = memory.asked().iter().map(|at| at - data[0]).collect();
+    asked.sort_unstable();
+    let codes = (rows * columns / 2) as u64;
+    let sectors = (0..experts as u64)
+        .flat_map(|id| (0..codes / 32).map(move |sector| id * codes / 16 * 17 + 32 * sector));
+    assert!(asked.into_iter().eq(sectors), "the asks of a turned bank");
+    let halved = Int8Matrix {
+        codes: Int8Codes::Sixteen,
+        ..routed(weights)
+    };
+    assert!(int8_product(Target::Sm121a, halved, columns as u32, out).is_err());
 }

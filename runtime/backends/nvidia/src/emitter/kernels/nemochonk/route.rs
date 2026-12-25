@@ -7,6 +7,7 @@
 use super::int8::{CODED, Int8Codes, code_lane};
 use super::residual::{EXPERT_WIDTH, NANO_LOCAL_ROW};
 use super::sparse::power;
+use crate::emitter::kernels::nano_prefill::experts::{Matrices, TILE, turned_grid};
 use crate::emitter::kernels::nano_product::block_descriptors;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -23,8 +24,13 @@ const DESCRIPTOR: u32 = 16;
 /// Where the latent rows and the descriptors of the down products lie in the packet of a pass, for each row of it.
 const LATENT_AT: u32 = PICKS * DESCRIPTOR;
 const DOWN_AT: u32 = LATENT_AT + 4 * LATENT;
-/// Bytes that this kernel writes for a row into the packet, behind which the activations of the up products follow.
-pub const ROUTE_PACKET: usize = (DOWN_AT + PICKS * DESCRIPTOR) as usize;
+/// Bytes that this kernel writes for a row into the packet, behind which the activations of the up products follow, and
+/// those of its down descriptors, which end it. Over a turned bank these are tiles of one token.
+#[must_use]
+pub const fn route_packet(turned: bool) -> [usize; 2] {
+    let down = PICKS * if turned { TILE as u32 } else { DESCRIPTOR };
+    [(DOWN_AT + down) as usize, down as usize]
+}
 /// Bytes of the router's planes for a row: a score for each expert, then the latent row.
 pub const ROUTE_SCORES: usize = 4 * (EXPERTS + LATENT) as usize;
 /// Bytes of a row's gate weights and places of expert rows, which head the packet of the reduction.
@@ -50,6 +56,8 @@ const MOST: f32 = 89.;
 pub enum Jobs {
     /// The choice's own descriptors, a job a pick.
     Own,
+    /// The same over down banks that are turned by columns.
+    OwnTurned,
     /// Tiles that the rows of a pass share, which `shared` cuts from the picks.
     Shared,
 }
@@ -65,10 +73,12 @@ pub const fn route_grid(rows: u32) -> LaunchConfig {
 }
 
 /// The bytes of one expert in the banks of the up and the down projections, which hold every expert of a layer, and the
-/// launches of ten picks for each of `tokens` rows. The banks come as their target, their encoding and their bytes.
+/// launches of ten picks for each of `tokens` rows. The banks come as their target, their encoding and their bytes, and
+/// the down bank may be `turned` by columns.
 #[must_use]
 pub fn nano_expert_launches(
     banks: [((Target, u32), u64); 2],
+    turned: bool,
     tokens: usize,
 ) -> Option<([u64; 2], [LaunchConfig; 2])> {
     // A launch depends on how many jobs it takes, not on which.
@@ -88,15 +98,25 @@ pub fn nano_expert_launches(
         picks * activated,
         &mut descriptors,
     )?;
-    let down = block_descriptors(
-        down,
-        (INNER, LATENT),
-        down_bytes,
-        &lines,
-        picks * activated,
-        picks * latent,
-        &mut descriptors,
-    )?;
+    let down = if turned {
+        let from = Matrices {
+            ggml: down.1,
+            columns: INNER,
+            rows: LATENT,
+            bytes: down_bytes,
+        };
+        turned_grid(from, picks)?
+    } else {
+        block_descriptors(
+            down,
+            (INNER, LATENT),
+            down_bytes,
+            &lines,
+            picks * activated,
+            picks * latent,
+            &mut descriptors,
+        )?
+    };
     let whole = |bytes: &u64| bytes.is_multiple_of(u64::from(EXPERTS));
     let strides = [up_bytes, down_bytes].map(|bytes| bytes / u64::from(EXPERTS));
     [up_bytes, down_bytes]
@@ -156,7 +176,7 @@ fn emit_rank(k: &mut KernelBuilder, from: Reg, count: u32, [key, own, rank]: [Re
 /// head name its experts.
 ///
 /// Where the banks read `codes`, it leaves the latent rows in them, where `shared` has them, and its own descriptors are
-/// `shared`'s tiles, one for each pick.
+/// `shared`'s tiles, one for each pick. Under [`Jobs::OwnTurned`] the exact down descriptors are such tiles too.
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_route(
@@ -166,10 +186,11 @@ pub fn nano_route(
 ) -> Result<PtxKernel, EmitError> {
     let name = match jobs {
         Jobs::Own => "nano_route",
+        Jobs::OwnTurned => "nano_route_turned",
         Jobs::Shared => "nano_route_shared",
     };
     let latent_at = match (jobs, codes) {
-        (Jobs::Own, None) => LATENT_AT,
+        (Jobs::Own | Jobs::OwnTurned, None) => LATENT_AT,
         _ => shared::LATENT_AT,
     };
     let latent_row = codes.map_or(4 * LATENT, |codes| codes.row_bytes(EXPERT_WIDTH) as u32);
@@ -327,7 +348,7 @@ pub fn nano_route(
     let [job, place] = std::array::from_fn(|_| k.reg(RegClass::B32));
     k.line(format!("mad.lo.u32 {job}, {row}, {PICKS}, {lane};"));
     match jobs {
-        Jobs::Own => k.line(format!("add.u32 {place}, {job}, {NANO_LOCAL_ROW};")),
+        Jobs::Own | Jobs::OwnTurned => k.line(format!("add.u32 {place}, {job}, {NANO_LOCAL_ROW};")),
         Jobs::Shared => k.line(format!("mov.b32 {place}, {expert};")),
     };
     k.line(format!(
@@ -356,8 +377,13 @@ pub fn nano_route(
     }
 
     // Where a product's matrix, its input behind the descriptors and its output lie.
-    let wide = k.reg(RegClass::B64);
+    let [wide, below] = std::array::from_fn(|_| k.reg(RegClass::B64));
+    let [whole, tiles] = route_packet(jobs == Jobs::OwnTurned);
     k.line(format!("cvt.u64.u32 {wide}, {expert};"));
+    k.line(format!(
+        "mad.wide.u32 {below}, {rows}, {}, {packet};",
+        whole - tiles
+    ));
     k.line(format!(
         "mad.wide.u32 {packet}, {job}, {DESCRIPTOR}, {packet};"
     ));
@@ -370,17 +396,30 @@ pub fn nano_route(
     k.line(format!("st.global.u32 [{packet}+8], {latent};"));
     k.line(format!("st.global.u32 [{packet}+12], {activated};"));
     // The down products read from their own descriptors on, and the activations follow those of all rows.
-    k.line(format!(
-        "mad.wide.u32 {packet}, {rows}, {DOWN_AT}, {packet};"
-    ));
     k.line(format!("mul.lo.u64 {at}, {wide}, {down};"));
-    k.line(format!("st.global.u64 [{packet}], {at};"));
     k.line(format!(
-        "mad.lo.u32 {header}, {rows}, {}, {activated};",
-        PICKS * DESCRIPTOR
+        "mad.lo.u32 {header}, {rows}, {tiles}, {activated};"
     ));
-    k.line(format!("st.global.u32 [{packet}+8], {header};"));
-    k.line(format!("st.global.u32 [{packet}+12], {line};"));
+    if jobs == Jobs::OwnTurned {
+        let [matrix, one, zero] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        k.line(format!("mad.wide.u32 {below}, {job}, {TILE}, {below};"));
+        k.line(format!("cvt.u32.u64 {matrix}, {at};"));
+        k.line(format!("mov.u32 {one}, 1;"));
+        k.line(format!("mov.u32 {zero}, 0;"));
+        k.line(format!(
+            "st.global.v4.u32 [{below}], {{{matrix}, {one}, {job}, {zero}}};"
+        ));
+        k.line(format!(
+            "st.global.v4.u32 [{below}+16], {{{header}, {header}, {header}, {header}}};"
+        ));
+    } else {
+        k.line(format!(
+            "mad.wide.u32 {below}, {job}, {DESCRIPTOR}, {below};"
+        ));
+        k.line(format!("st.global.u64 [{below}], {at};"));
+        k.line(format!("st.global.u32 [{below}+8], {header};"));
+        k.line(format!("st.global.u32 [{below}+12], {line};"));
+    }
     k.label("done")?;
     k.line("ret;");
     k.finish()
