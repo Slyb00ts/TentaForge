@@ -299,6 +299,15 @@ impl Joint {
             peer: peer.cloned(),
         })
     }
+    /// Lets a peer reach a buffer nobody shares yet.
+    pub(super) fn share(&mut self, peer: &NativeContext) -> io::Result<()> {
+        if self.peer.is_none() {
+            // Noted first: behind a mapping that fails half way the buffer stays with the process.
+            self.peer = Some(peer.clone());
+            self.buffer.map_into_peer(peer)?;
+        }
+        Ok(())
+    }
     /// Where an address of the buffer lies in it.
     pub(super) fn offset(&self, address: u64) -> io::Result<usize> {
         address

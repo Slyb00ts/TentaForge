@@ -479,8 +479,8 @@ impl CostFit {
     }
 
     /// **What one more drafted token costs a verify pass over `seats` seats, and what the round costs beside its drafted
-    /// tokens, as fractions of the plain step of those seats**, where each drafted token costs the drafter a pass of `pass`
-    /// seconds (`BackendRules::draft_pass_a_token`).
+    /// tokens, as fractions of the plain step of those seats**, where each drafted token costs the drafter a pass and is
+    /// known to cost the round `token` seconds at least ([`drafted_token_seconds`]).
     ///
     /// Such a round's passes are few rows apart (a lone seat of four waiting rows verifies two to four), so
     /// [`Self::row_cost`]'s slope is not measured there and its mean charges the round's fixed part to the tokens: a round
@@ -491,7 +491,7 @@ impl CostFit {
         plain: &Self,
         verify: &Self,
         seats: usize,
-        pass: f64,
+        token: f64,
     ) -> Option<(f64, f64)> {
         let (_, plain_seconds) = plain.mean()?;
         let (rows, verify_seconds) = verify.mean()?;
@@ -502,8 +502,8 @@ impl CostFit {
         let premium = (verify_seconds - plain_seconds).max(0.0);
         let row = verify
             .slope_over(DRAFT_PASS_LEAST_VARIANCE)
-            .unwrap_or(pass)
-            .max(pass)
+            .unwrap_or(token)
+            .max(token)
             .min(premium / extra);
         Some((row / plain_seconds, (premium - row * extra) / plain_seconds))
     }
@@ -591,6 +591,13 @@ fn verify_entry_stale(now: u64, stamp: u64, limit: u64) -> bool {
 /// (TF-P02-130): sixteen, four rows either way. Over a narrower spread the slope measured on the
 /// pair was 1.6-19 ms a row against about 0.36.
 const GATE_SLOPE_LEAST_VARIANCE: f64 = 16.0;
+
+/// **The seconds a drafted token costs a round of `seats` seats at least**, where the drafter runs a pass of `pass` seconds
+/// for it: that pass, and beside other seats `share` of it again for the row that verifies the token
+/// (`BackendRules::draft_verify_share`). A lone seat's rows run side by side at the price of one.
+fn drafted_token_seconds(pass: f64, share: f64, seats: usize) -> f64 {
+    pass * if seats > 1 { 1.0 + share } else { 1.0 }
+}
 
 /// **The spread of widths, in rows squared, before a verify round's slope prices the drafted tokens of a drafter that pays
 /// a pass a token** ([`CostFit::pass_a_token_costs`]): one round in four a row or two wider than the others. Its rounds are
@@ -3799,6 +3806,8 @@ pub struct AdapterModelStepExecutor {
     verify_run_rows: Option<usize>,
     /// Whether each token of a draft costs the drafter a pass ([`ModelStepExecutor::set_pass_rules`]).
     draft_pass_a_token: bool,
+    /// What the verify of a drafted token costs, in passes of the drafter (`BackendRules::draft_verify_share`).
+    draft_verify_share: f64,
     /// Whether a lone request held plain probes late ([`ModelStepExecutor::set_pass_rules`], `BackendRules::late_probes`).
     late_probes: bool,
     /// How a prompt's short last chunk is balanced ([`ModelStepExecutor::set_pass_rules`], `BackendRules::tail_balance`).
@@ -4418,6 +4427,7 @@ impl AdapterModelStepExecutor {
             first_probe_after: None,
             verify_run_rows: None,
             draft_pass_a_token: false,
+            draft_verify_share: 0.0,
             late_probes: false,
             tail_balance: None,
             verified_beside_others: false,
@@ -7996,10 +8006,11 @@ impl AdapterModelStepExecutor {
         }
     }
 
-    /// **The seconds a drafted token costs the drafter**, where each costs it a pass and one was measured.
-    fn draft_pass_seconds(&self) -> Option<f64> {
+    /// [`drafted_token_seconds`] of a round of `seats` seats, where each token costs the drafter a pass and one was measured.
+    fn draft_token_seconds(&self, seats: usize) -> Option<f64> {
         let (tokens, seconds) = self.draft_passes.mean()?;
-        (self.draft_pass_a_token && tokens > 0.0).then(|| seconds / tokens)
+        (self.draft_pass_a_token && tokens > 0.0)
+            .then(|| drafted_token_seconds(seconds / tokens, self.draft_verify_share, seats))
     }
 
     /// **A dispatch — a verify pass or a plain step — of `seats` seats and `rows` rows started at
@@ -10273,8 +10284,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             self.plain_costs.get(&seats)?,
             self.verify_costs.get(&seats)?,
         );
-        match self.draft_pass_seconds() {
-            Some(pass) => CostFit::pass_a_token_costs(plain, verify, seats, pass).map(|own| own.0),
+        match self.draft_token_seconds(seats) {
+            Some(token) => {
+                CostFit::pass_a_token_costs(plain, verify, seats, token).map(|own| own.0)
+            }
             None => CostFit::row_cost(plain, verify, seats),
         }
     }
@@ -10331,10 +10344,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     calls,
                     extra_rows: (rows - source as f64).max(0.0),
                     seconds: seconds * scale,
-                    // (each drafted token of a drafter that pays a pass a token costs that pass at least, measured apart)
+                    // (each drafted token of a drafter that pays a pass a token costs that much at least, measured apart)
                     slope: fit
                         .slope_over(GATE_SLOPE_LEAST_VARIANCE)
-                        .or_else(|| self.draft_pass_seconds())
+                        .or_else(|| self.draft_token_seconds(source))
                         .map(|slope| slope * scale),
                 })
             })
@@ -10393,10 +10406,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             return 0.0;
         };
         match (self.plain_costs.get(&seats), self.verify_costs.get(&seats)) {
-            (Some(plain), Some(verify)) => match self.draft_pass_seconds() {
-                Some(pass) => {
-                    CostFit::pass_a_token_costs(plain, verify, seats, pass).map_or(0.0, |own| own.1)
-                }
+            (Some(plain), Some(verify)) => match self.draft_token_seconds(seats) {
+                Some(token) => CostFit::pass_a_token_costs(plain, verify, seats, token)
+                    .map_or(0.0, |own| own.1),
                 None => CostFit::fixed_cost(plain, verify, seats),
             },
             _ => 0.0,
@@ -10855,6 +10867,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.first_probe_after = rules.first_probe_after;
         self.verify_run_rows = rules.verify_run_rows;
         self.draft_pass_a_token = rules.draft_pass_a_token;
+        self.draft_verify_share = rules.draft_verify_share.max(0.0);
         self.late_probes = rules.late_probes;
         self.tail_balance = rules.tail_balance;
         // without a drafter and without prompt lookup nothing proposes a run, so every round is a plain one on the chain
@@ -34241,6 +34254,33 @@ mod lookup_beats_draft_tests {
         );
         tally.run_rows.set(Some(1));
         assert_eq!(tally.longest_draft(), 0);
+    }
+
+    /// **A round's drafts are as long as pays where the verify of a token is charged beside the drafter's pass for it.** Eight
+    /// seats of NemoChonk Nano on two R9700s: a plain step 13.9 ms, a round of three drafts a seat 28.2, one of a single draft
+    /// 18.7, a pass of the head 0.34 a token. A lone seat's rows are not charged.
+    ///
+    /// **Mutation caught:** the share left out, which drafts three tokens whatever is accepted, or charged to a lone seat.
+    #[test]
+    fn a_verify_row_that_costs_shortens_drafts_that_are_not_accepted() {
+        let drafted = |share: f64, accepted: f64| {
+            let prices = super::RoundPrices {
+                plain: 0.0139,
+                verify: vec![super::VerifyRoundPrice {
+                    calls: 1,
+                    extra_rows: 24.0,
+                    seconds: 0.0282,
+                    slope: Some(super::drafted_token_seconds(0.00034, share, 8)),
+                }],
+                call_rows: 64,
+            };
+            let lengths =
+                super::round_draft_lengths(&[accepted; 8], 3, 64, &prices, (true, 0), 1.0);
+            lengths.iter().sum::<usize>()
+        };
+        assert_eq!([0.6, 0.9].map(|accepted| drafted(0.0, accepted)), [24, 24]);
+        assert_eq!([0.6, 0.9].map(|accepted| drafted(0.9, accepted)), [8, 24]);
+        assert_eq!(super::drafted_token_seconds(0.002, 0.9, 1), 0.002);
     }
 
     /// **A drafter that pays a pass a token is asked for the tokens its round verifies**, one that proposes a block for the share

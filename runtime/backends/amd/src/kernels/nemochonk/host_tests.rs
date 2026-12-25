@@ -539,7 +539,7 @@ fn cache_plan() -> [PrecisionRoleRepr; 2] {
 }
 
 /// The quote of one seat over two cards that have room for everything, for a file of the MXFP4 release's types, whose
-/// prompt and steps run on the matrix units.
+/// prompt and steps run on the matrix units, with room for a verify.
 pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
     quote_of(positions, true)
 }
@@ -555,6 +555,7 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
     let seat = NemochonkSeats {
         units,
         coded: units,
+        tries: units,
         count: 1,
         whole: 1,
         positions,
@@ -582,6 +583,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     let seat = |positions: usize| NemochonkSeats {
         units: false,
         coded: false,
+        tries: false,
         count: 1,
         whole: 1,
         positions,
@@ -667,6 +669,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     let seat = NemochonkSeats {
         units: false,
         coded: false,
+        tries: false,
         count: 1,
         whole: 1,
         positions: 64,
@@ -684,6 +687,7 @@ fn the_recurrent_heads_go_where_there_is_room() {
     let seat = NemochonkSeats {
         units: false,
         coded: false,
+        tries: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -759,6 +763,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     let seat = |units: bool| NemochonkSeats {
         units,
         coded: false,
+        tries: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -788,6 +793,36 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     assert!(crowd.coded() && !crowd.units() && !coded.coded());
     for (crowd, exact) in crowd.cards.iter().zip(&exact.cards) {
         assert!(crowd.step > exact.step && crowd.scratch > exact.scratch);
+    }
+    // A verify's rows wait in room of their own on both cards, and a pair that is a byte short of it steps without.
+    let asked = NemochonkSeats {
+        coded: true,
+        tries: true,
+        ..seat(true)
+    };
+    let start = |cards: &[u64]| {
+        let allowance = NemochonkAllowance {
+            cards: cards.to_vec(),
+            weights: None,
+            host: u64::MAX,
+        };
+        Price::admitted(&release, &arena, &asked, &allowance, 2).unwrap()
+    };
+    let trying = start(&ample);
+    assert!(trying.tries() && trying.cards.iter().all(|card| card.unsure[1] > 0));
+    let unread = Price::of(&release, &arena, &asked, 2).unwrap();
+    let unread = unread
+        .with_units(&release)
+        .unwrap()
+        .with_codes(&release)
+        .unwrap();
+    assert!(!unread.tries());
+    let unread = unread.with_tries().unwrap();
+    let whole = [0, 1].map(|rank| unread.cards[rank].total().unwrap());
+    assert!(start(&whole).tries());
+    for short in [[whole[0] - 1, whole[1]], [whole[0], whole[1] - 1]] {
+        let price = start(&short);
+        assert!(price.coded() && price.units() && !price.tries());
     }
     // They start at their price, and a byte below it on either card the exact products do.
     let least = Price::of(&release, &arena, &seat(true), 2).unwrap();
@@ -912,6 +947,7 @@ fn a_shared_readout_moves_no_other_copy() {
     let seat = NemochonkSeats {
         units: false,
         coded: false,
+        tries: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -1045,6 +1081,7 @@ fn cold_host_refusal_does_not_start_workers() {
     let seat = NemochonkSeats {
         units: false,
         coded: false,
+        tries: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,

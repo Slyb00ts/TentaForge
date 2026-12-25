@@ -278,6 +278,7 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
         let [one, two] = &sides;
         let home = RecurrentHome {
             heads: heads.clone(),
+            ordinal: 0,
             inputs: Default::default(),
             planes: one.0.va(),
             state: 0,

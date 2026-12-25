@@ -1320,6 +1320,11 @@ pub struct BackendRules {
     /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
     /// ask too.
     pub draft_pass_a_token: bool,
+    /// **What the verify of a drafted token costs beside other seats, as a multiple of the drafter's pass for it**, read
+    /// where [`Self::draft_pass_a_token`] is set. Rounds whose drafts are all as long do not show what a row more would
+    /// cost, and priced by the drafter's pass alone the longest draft always looks best. A lone seat's rows are not
+    /// charged. Zero where no row is measured.
+    pub draft_verify_share: f64,
     /// **Whether a lone request held plain probes again late** (`tenta_serving`'s `lone_gate::LONE_LATE_WAITS`,
     /// 2026-12-15): set only where the backend's drafter keeps a held seat's rows behind its context past its idle
     /// passes and catches them up before a draft (AMD's mixed engine for a routed-stream model,
@@ -1516,6 +1521,7 @@ impl BackendRules {
         first_probe_after: None,
         verify_run_rows: None,
         draft_pass_a_token: false,
+        draft_verify_share: 0.0,
         late_probes: false,
         drafts_by_lookup: true,
         tail_balance: None,

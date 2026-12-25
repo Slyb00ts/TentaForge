@@ -31,7 +31,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 346] = [
+pub const COMPARED_ELSEWHERE: [&str; 356] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // `kernels::nemochonk::device_tests::a_lone_row_holds_the_definition` holds both to the host's definition.
@@ -116,6 +116,19 @@ pub const COMPARED_ELSEWHERE: [&str; 346] = [
     "NanoSparseShares",
     "NanoSparseSums",
     "NanoSparseJoin",
+    // `kernels::nemochonk::head_device_tests` holds each to its host definition.
+    "NanoHeadJoin",
+    "NanoHeadStore",
+    "NanoHeadDots",
+    "NanoHeadSums",
+    // `kernels::nemochonk::unsure_device_tests` holds both to the programs of a step.
+    "NanoUnsureMix",
+    "NanoUnsureDelta",
+    // `kernels::nemochonk::coarse_device_tests` holds them to the definition of the coarse pick.
+    "NanoCoarseCodes",
+    "NanoCoarsePools",
+    "NanoCoarseRows",
+    "NanoCoarsePick",
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",

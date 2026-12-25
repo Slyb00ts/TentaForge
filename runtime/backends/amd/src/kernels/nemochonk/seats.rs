@@ -48,6 +48,9 @@ const LIST_WORDS: usize = NANO_CHOSEN_POSITIONS / GRID_BLOCK_POSITIONS;
 const SCORED_BLOCKS: usize = SCORED_POSITIONS / BLOCK_POSITIONS;
 /// The seats a prompt pass that may stop inside its layers walks at the most, each on a copy of its record.
 pub(crate) const SHADOWS: usize = 4;
+/// What a card's budget keeps free beside what it lends the rows of a verify. Seats that grow take of this first, so that
+/// memory taken back from the rows is not lent again before a seat has gone.
+pub(super) const LOAN_SPARE: u64 = 64 << 20;
 /// The records that are backed whoever holds a seat: the copies, and the one of zeros.
 pub(super) const STANDING_RECORDS: usize = SHADOWS + 1;
 const _: () =
@@ -181,6 +184,8 @@ struct SeatCard {
     records: Option<SlotArena>,
     record: RecordShape,
     lists: MemoryBuffer,
+    /// What the card's budget lends the rows of a verify, and has back when a seat is short.
+    lent: u64,
 }
 
 /// The blocks a seat lacks, and those there are for it, which are fewer.
@@ -252,6 +257,7 @@ impl SeatRoom {
                 record,
                 lists,
                 budget,
+                lent: 0,
             });
         }
         let window = shape.window.next_multiple_of(BLOCK_POSITIONS);
@@ -399,11 +405,59 @@ impl SeatRoom {
 
     /// Gives back what lies idle where another workspace draws on a card's budget.
     pub(super) fn trim(&mut self) -> io::Result<()> {
-        let mut budgets = self.cards.iter().filter_map(|card| card.budget.as_ref());
-        if budgets.any(|budget| budget.shared()) {
+        if self.shared() {
             while self.give_extent()? || self.give_record()? {}
         }
         Ok(())
+    }
+
+    /// Each card's account of its byte budget, if it has one.
+    pub(super) fn budgets(&self) -> Vec<Option<PoolLedger>> {
+        self.cards.iter().map(|card| card.budget.clone()).collect()
+    }
+
+    /// Whether another workspace draws on a card's budget.
+    pub(super) fn shared(&self) -> bool {
+        let mut budgets = self.cards.iter().filter_map(|card| card.budget.as_ref());
+        budgets.any(|budget| budget.shared())
+    }
+
+    /// Whether a budget lacks `bytes` a card for the rows of a verify and [`LOAN_SPARE`] beside them, `idle` bytes a card given
+    /// back.
+    fn lacks(&self, bytes: &[u64], idle: impl Fn(&SeatCard) -> u64) -> bool {
+        self.cards.iter().zip(bytes).any(|(card, bytes)| {
+            let budget = card.budget.as_ref();
+            budget.is_some_and(|budget| budget.available() + idle(card) < bytes + LOAN_SPARE)
+        })
+    }
+
+    /// Whether the seats leave that much, with all that lies idle given back.
+    pub(super) fn leaves(&self, bytes: &[u64]) -> bool {
+        let pieces = [self.idle_records().len(), self.idle_extents()].map(|count| count as u64);
+        !self.lacks(bytes, |card| {
+            pieces[0] * card.record_charge() + pieces[1] * card.blocks.slot_charge()
+        })
+    }
+
+    /// Gives idle memory back until every budget has `bytes` a card for the rows of a verify and [`LOAN_SPARE`] beside them.
+    /// The answer is false, with nothing given, where all that lies idle is not enough.
+    pub(super) fn make_way(&mut self, bytes: &[u64]) -> io::Result<bool> {
+        if !self.leaves(bytes) {
+            return Ok(false);
+        }
+        while self.lacks(bytes, |_| 0) {
+            if !self.give_extent()? && !self.give_record()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Notes what the budgets lend the rows of a verify, `bytes` a card. Seats count on it as on what lies idle.
+    pub(super) fn lends(&mut self, bytes: &[u64]) {
+        for (card, &bytes) in self.cards.iter_mut().zip(bytes) {
+            card.lent = if card.budget.is_some() { bytes } else { 0 };
+        }
     }
 
     /// How many more pieces of `charge` bytes a card every budget could back, `idle` bytes a card given back.
@@ -411,7 +465,7 @@ impl SeatRoom {
         let cards = self.cards.iter().filter(|card| charge(card) > 0);
         let room = cards.filter_map(|card| {
             let budget = card.budget.as_ref()?;
-            Some((budget.available() + idle(card)) / charge(card))
+            Some((budget.available() + card.lent + idle(card)) / charge(card))
         });
         room.min().map_or(usize::MAX, |pieces| {
             usize::try_from(pieces).unwrap_or(usize::MAX)
@@ -735,7 +789,7 @@ fn backed(cards: &[SeatCard], slot: usize) -> bool {
 }
 
 /// Whether a card had no room for a piece, or has not given the memory of an earlier one back yet.
-fn short(error: &io::Error) -> bool {
+pub(super) fn short(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::OutOfMemory | io::ErrorKind::ResourceBusy

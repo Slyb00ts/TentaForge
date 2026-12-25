@@ -61,6 +61,7 @@ use super::tables::{CardTables, VisitPlace, table_bytes};
 use super::target::{
     EmbeddingRows, ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer,
 };
+use super::unsure::{UnsureDelta, UnsureMix, UnsurePlanes};
 use super::{
     GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, WINDOW, refused,
 };
@@ -113,6 +114,10 @@ pub(super) struct StepForm {
     pub(super) chosen: bool,
     /// Whether the products read codes.
     pub(super) coded: bool,
+    /// Where its rows wait among those of [`UnsurePlanes`], if they may be taken back.
+    pub(super) unsure: Option<usize>,
+    /// Whether they wait in memory that the seats' budget lends.
+    pub(super) lent: bool,
 }
 
 /// The queues of a card in a step: the streams with the attention and the pairs, and the experts.
@@ -391,6 +396,10 @@ impl StepPlanes {
             },
         }
     }
+    /// On the first card, the normed row that row `row` of a step has left once its vocabulary row is there.
+    pub(super) const fn hidden(&self, row: usize) -> u64 {
+        past(self.own.row, row * STREAM_WORDS)
+    }
     /// Where the records of a script lie, by its number among [`SCRIPTS`].
     const fn script(&self, slot: usize) -> u64 {
         self.own.scripts + (slot * SCRIPT_BYTES) as u64
@@ -453,6 +462,8 @@ pub(super) struct StepBench<'a> {
     pub(super) readout: &'a [ProductMatrix],
     pub(super) planes: &'a [StepPlanes],
     pub(super) heads: &'a [Range<usize>],
+    /// Each card's planes for rows that may be taken back, where it has them.
+    pub(super) unsure: &'a [UnsurePlanes],
     pub(super) host: StepHost,
     /// The first of the [`SIGNALS`].
     pub(super) signals: u64,
@@ -584,6 +595,9 @@ impl StepBench<'_> {
             return Err(refused(
                 "a step of no or too many rows, or coded off a pair of cards",
             ));
+        }
+        if self.kind.unsure.is_some() && self.unsure.len() != cards {
+            return Err(refused("rows that may be taken back, and no room for them"));
         }
         let rows = self.readout.iter().map(|matrix| matrix.rows).sum::<usize>();
         let placed = self.readout.iter().enumerate();
@@ -997,6 +1011,21 @@ impl StepBench<'_> {
         ]))
     }
 
+    /// The planes of a card's heads in a layer: the step's own, or those whose inputs wait for the rows that stay.
+    fn head_planes(&self, rank: usize, ordinal: usize) -> (u64, HeadPlanes) {
+        let (heads, capacity) = (&self.heads[rank], self.planes[rank].capacity);
+        match self.kind.unsure.zip(self.unsure.get(rank)) {
+            Some((at, planes)) => planes.layer(heads, ordinal, at),
+            None => (self.own(rank).heads, HeadPlanes::over(heads, capacity)),
+        }
+    }
+
+    /// The runs of a step whose rows may be taken back, as the convolution and the delta rule of a card read them.
+    fn runs(&self, rank: usize) -> Option<[u64; 2]> {
+        let planes = self.unsure.get(rank).filter(|_| self.kind.unsure.is_some());
+        planes.map(|planes| planes.runs[self.kind.bank])
+    }
+
     /// A card's part of a recurrent layer in the planes of a step, and where its normed heads go on the first card.
     fn home(
         &self,
@@ -1006,20 +1035,14 @@ impl StepBench<'_> {
         if self.heads[rank] != home.heads {
             return Err(refused("a card steps other heads than its planes are for"));
         }
-        let normed = HeadPlanes::over(&self.heads[0], self.planes[0].capacity).normed;
-        let to = close(
-            past(
-                self.own(0).heads,
-                normed.first + home.heads.start * HEAD_WORDS,
-            ),
-            normed.stride,
-        );
+        let (near, HeadPlanes { normed, .. }) = self.head_planes(0, home.ordinal);
+        let to = past(near, normed.first + home.heads.start * HEAD_WORDS);
+        let (base, planes) = self.head_planes(rank, home.ordinal);
         let own = RecurrentHome {
-            planes: self.own(rank).heads,
+            planes: base,
             ..home.clone()
         };
-        let planes = HeadPlanes::over(&home.heads, self.planes[rank].capacity);
-        Ok((own, planes, to))
+        Ok((own, planes, close(to, normed.stride)))
     }
 
     /// The products of a card's heads over its rows, a packet a matrix, and the exponents of their decays.
@@ -1059,7 +1082,9 @@ impl StepBench<'_> {
     fn mixed(&self, rank: usize, home: &RecurrentHome) -> io::Result<[Dispatch; 2]> {
         let mixing = self.mixing(rank, home)?;
         let (home, planes, _) = self.home(rank, home)?;
-        let ones = past(home.planes, planes.ones);
+        // They lie in front of the step's own planes, also where the inputs of its heads wait in others.
+        let own = HeadPlanes::over(&home.heads, self.planes[rank].capacity);
+        let ones = past(self.own(rank).heads, own.ones);
         let strengths = home.projections(&planes)[STRENGTHS];
         Ok([
             mixing,
@@ -1069,6 +1094,19 @@ impl StepBench<'_> {
 
     fn mixing(&self, rank: usize, home: &RecurrentHome) -> io::Result<Dispatch> {
         let (home, planes, _) = self.home(rank, home)?;
+        if let Some([runs, _]) = self.runs(rank) {
+            return UnsureMix {
+                mixed: past(home.planes, planes.convolved.first),
+                projected: past(home.planes, planes.projected.first),
+                runs,
+                taps: home.conv,
+                heads: home.heads.len(),
+                history: home.history,
+                count: self.rows(),
+                kept: false,
+            }
+            .packet();
+        }
         StepMix {
             mixed: past(home.planes, planes.convolved.first),
             projected: past(home.planes, planes.projected.first),
@@ -1085,7 +1123,7 @@ impl StepBench<'_> {
     /// card's own, and an exact one in FP32 on the first card.
     fn stepping(&self, rank: usize, home: &RecurrentHome) -> io::Result<[Dispatch; 2]> {
         let (home, planes, to) = self.home(rank, home)?;
-        let delta = StepDelta {
+        let step = StepDelta {
             mixed: past(home.planes, planes.convolved.first),
             rates: past(home.planes, planes.rates.first),
             entries: self.round(rank).entries,
@@ -1093,6 +1131,20 @@ impl StepBench<'_> {
             heads: home.heads.len(),
             state: home.state,
             rows: self.rows(),
+        };
+        let delta = match self.runs(rank) {
+            Some([_, runs]) => UnsureDelta {
+                mixed: step.mixed,
+                rates: step.rates,
+                runs,
+                to: step.to,
+                heads: step.heads,
+                state: step.state,
+                count: step.rows,
+                kept: false,
+            }
+            .packet()?,
+            None => step.packet()?,
         };
         let own = home.heads.len();
         let (first, tiles, heads) = if self.parted() {
@@ -1109,7 +1161,7 @@ impl StepBench<'_> {
             heads,
             rows: self.rows(),
         };
-        Ok([delta.packet()?, norm.packet()?])
+        Ok([delta, norm.packet()?])
     }
 
     /// A card's part of the output product of a recurrent layer: its own heads over their columns.

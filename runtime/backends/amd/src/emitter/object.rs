@@ -195,41 +195,45 @@ use super::{
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
     mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_book_product_program,
-    nano_delta_program, nano_expert_tiles_program, nano_grid_product_program,
-    nano_int8_iq1s_program, nano_int8_iq2s_program, nano_int8_iq2xs_program,
-    nano_int8_iq2xs_up_program, nano_int8_iq2xxs_program, nano_int8_iq2xxs_up_program,
-    nano_int8_iq3s_program, nano_int8_iq3xxs_program, nano_int8_iq4xs_program,
-    nano_int8_iq4xs_up_program, nano_int8_mxfp4_program, nano_int8_mxfp4_up_program,
-    nano_int8_q4k_program, nano_int8_q4k_up_program, nano_int8_q5k_program,
-    nano_int8_q5k_up_program, nano_int8_q6k_program, nano_int8_q6k_up_program,
-    nano_int8_q8_program, nano_int8_q8_up_program, nano_int8_quantize_program,
-    nano_int16_iq1s_program, nano_int16_iq2s_program, nano_int16_iq2xs_program,
-    nano_int16_iq2xs_up_program, nano_int16_iq2xxs_program, nano_int16_iq2xxs_up_program,
-    nano_int16_iq3s_program, nano_int16_iq3xxs_program, nano_int16_iq4xs_program,
-    nano_int16_iq4xs_up_program, nano_int16_mxfp4_program, nano_int16_mxfp4_up_program,
-    nano_int16_q4k_program, nano_int16_q4k_up_program, nano_int16_q5k_program,
-    nano_int16_q5k_up_program, nano_int16_q6k_program, nano_int16_q6k_up_program,
-    nano_int16_q8_program, nano_int16_q8_up_program, nano_int16_quantize_program,
-    nano_product_program, nano_product_tiles_program, nano_rows_combine_program,
-    nano_rows_fold_program, nano_rows_join_program, nano_rows_mix_program, nano_rows_visit_program,
-    nano_sparse_dots_program, nano_sparse_join_program, nano_sparse_norm_program,
-    nano_sparse_scores_program, nano_sparse_select_program, nano_sparse_shares_program,
-    nano_sparse_sums_program, nano_sparse_turn_program, nano_step_combine_program,
-    nano_step_delta_program, nano_step_embed_q4k_program, nano_step_embed_q5k_program,
-    nano_step_embed_q6k_program, nano_step_embed_q8_program, nano_step_gather_program,
-    nano_step_mix_program, nano_step_norm_program, nano_step_order_program,
-    nano_step_rates_program, nano_step_route_program, nano_step_store_program,
-    nano_step_visit_program, nano_tower_attend_program, nano_tower_gate_program,
-    nano_tower_gelu_program, nano_tower_lines_program, nano_tower_merge_program,
-    nano_tower_norm_program, nano_tower_norm_rows_program, nano_tower_probe_program,
-    nano_tower_turn_program, nano_wide_tiles_program, nucleus_sampling_program,
-    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
-    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
-    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
-    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
-    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
-    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
-    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    nano_coarse_codes_program, nano_coarse_pick_program, nano_coarse_pools_program,
+    nano_coarse_rows_program, nano_delta_program, nano_expert_tiles_program,
+    nano_grid_product_program, nano_head_dots_program, nano_head_join_program,
+    nano_head_store_program, nano_head_sums_program, nano_int8_iq1s_program,
+    nano_int8_iq2s_program, nano_int8_iq2xs_program, nano_int8_iq2xs_up_program,
+    nano_int8_iq2xxs_program, nano_int8_iq2xxs_up_program, nano_int8_iq3s_program,
+    nano_int8_iq3xxs_program, nano_int8_iq4xs_program, nano_int8_iq4xs_up_program,
+    nano_int8_mxfp4_program, nano_int8_mxfp4_up_program, nano_int8_q4k_program,
+    nano_int8_q4k_up_program, nano_int8_q5k_program, nano_int8_q5k_up_program,
+    nano_int8_q6k_program, nano_int8_q6k_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
+    nano_int8_quantize_program, nano_int16_iq1s_program, nano_int16_iq2s_program,
+    nano_int16_iq2xs_program, nano_int16_iq2xs_up_program, nano_int16_iq2xxs_program,
+    nano_int16_iq2xxs_up_program, nano_int16_iq3s_program, nano_int16_iq3xxs_program,
+    nano_int16_iq4xs_program, nano_int16_iq4xs_up_program, nano_int16_mxfp4_program,
+    nano_int16_mxfp4_up_program, nano_int16_q4k_program, nano_int16_q4k_up_program,
+    nano_int16_q5k_program, nano_int16_q5k_up_program, nano_int16_q6k_program,
+    nano_int16_q6k_up_program, nano_int16_q8_program, nano_int16_q8_up_program,
+    nano_int16_quantize_program, nano_product_program, nano_product_tiles_program,
+    nano_rows_combine_program, nano_rows_fold_program, nano_rows_join_program,
+    nano_rows_mix_program, nano_rows_visit_program, nano_sparse_dots_program,
+    nano_sparse_join_program, nano_sparse_norm_program, nano_sparse_scores_program,
+    nano_sparse_select_program, nano_sparse_shares_program, nano_sparse_sums_program,
+    nano_sparse_turn_program, nano_step_combine_program, nano_step_delta_program,
+    nano_step_embed_q4k_program, nano_step_embed_q5k_program, nano_step_embed_q6k_program,
+    nano_step_embed_q8_program, nano_step_gather_program, nano_step_mix_program,
+    nano_step_norm_program, nano_step_order_program, nano_step_rates_program,
+    nano_step_route_program, nano_step_store_program, nano_step_visit_program,
+    nano_tower_attend_program, nano_tower_gate_program, nano_tower_gelu_program,
+    nano_tower_lines_program, nano_tower_merge_program, nano_tower_norm_program,
+    nano_tower_norm_rows_program, nano_tower_probe_program, nano_tower_turn_program,
+    nano_unsure_delta_program, nano_unsure_mix_program, nano_wide_tiles_program,
+    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
+    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
+    phase_bf16_gemm_f16_t1_program, phase_conv_causal_program, phase_elementwise_program,
+    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
+    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
+    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
+    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
+    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -2916,6 +2920,36 @@ pub(super) fn build_nano_sparse_shares(emitter: Emitter) -> Result<NativeModule,
 }
 pub(super) fn build_nano_sparse_join(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_join_spec())
+}
+pub(super) fn build_nano_head_join(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_head_join_spec())
+}
+pub(super) fn build_nano_head_store(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_head_store_spec())
+}
+pub(super) fn build_nano_head_dots(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_head_dots_spec())
+}
+pub(super) fn build_nano_head_sums(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_head_sums_spec())
+}
+pub(super) fn build_nano_unsure_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_unsure_mix_spec())
+}
+pub(super) fn build_nano_unsure_delta(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_unsure_delta_spec())
+}
+pub(super) fn build_nano_coarse_codes(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_coarse_codes_spec())
+}
+pub(super) fn build_nano_coarse_pools(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_coarse_pools_spec())
+}
+pub(super) fn build_nano_coarse_rows(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_coarse_rows_spec())
+}
+pub(super) fn build_nano_coarse_pick(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_coarse_pick_spec())
 }
 pub(super) fn build_nano_sparse_sums(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_sums_spec())
@@ -7864,6 +7898,76 @@ fn nano_sparse_join_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-sparse-join-v1", b"gfx1201-nanospjo")
     }
 }
+fn nano_head_join_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0018,
+        program: nano_head_join_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-head-join-v1", b"gfx1201-nanohejo")
+    }
+}
+fn nano_head_store_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0003,
+        program: nano_head_store_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-head-store-v1", b"gfx1201-nanohest")
+    }
+}
+fn nano_head_dots_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0009,
+        program: nano_head_dots_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-head-dots-v1", b"gfx1201-nanohedo")
+    }
+}
+fn nano_head_sums_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: nano_head_sums_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-head-sums-v1", b"gfx1201-nanohesu")
+    }
+}
+fn nano_unsure_mix_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0005,
+        program: nano_unsure_mix_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-unsure-mix-v1", b"gfx1201-nanounmi")
+    }
+}
+fn nano_unsure_delta_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_000d,
+        program: nano_unsure_delta_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-unsure-delta-v1", b"gfx1201-nanounde")
+    }
+}
+fn nano_coarse_codes_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_000f,
+        program: nano_coarse_codes_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-coarse-codes-v1", b"gfx1201-nanococo")
+    }
+}
+fn nano_coarse_pools_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001c,
+        program: nano_coarse_pools_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-coarse-pools-v1", b"gfx1201-nanocopo")
+    }
+}
+fn nano_coarse_rows_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001e,
+        program: nano_coarse_rows_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-coarse-rows-v1", b"gfx1201-nanocoro")
+    }
+}
+fn nano_coarse_pick_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0009,
+        program: nano_coarse_pick_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-coarse-pick-v1", b"gfx1201-nanocopi")
+    }
+}
 fn nano_sparse_sums_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0017,
@@ -9696,6 +9800,16 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-sparse-shares-v1" => Ok(nano_sparse_shares_spec()),
         "gfx1201-nano-sparse-sums-v1" => Ok(nano_sparse_sums_spec()),
         "gfx1201-nano-sparse-join-v1" => Ok(nano_sparse_join_spec()),
+        "gfx1201-nano-head-join-v1" => Ok(nano_head_join_spec()),
+        "gfx1201-nano-head-store-v1" => Ok(nano_head_store_spec()),
+        "gfx1201-nano-head-dots-v1" => Ok(nano_head_dots_spec()),
+        "gfx1201-nano-head-sums-v1" => Ok(nano_head_sums_spec()),
+        "gfx1201-nano-unsure-mix-v1" => Ok(nano_unsure_mix_spec()),
+        "gfx1201-nano-unsure-delta-v1" => Ok(nano_unsure_delta_spec()),
+        "gfx1201-nano-coarse-codes-v1" => Ok(nano_coarse_codes_spec()),
+        "gfx1201-nano-coarse-pools-v1" => Ok(nano_coarse_pools_spec()),
+        "gfx1201-nano-coarse-rows-v1" => Ok(nano_coarse_rows_spec()),
+        "gfx1201-nano-coarse-pick-v1" => Ok(nano_coarse_pick_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
         "gfx1201-delta-rule-f16-v1" => Ok(delta_rule_f16_spec()),

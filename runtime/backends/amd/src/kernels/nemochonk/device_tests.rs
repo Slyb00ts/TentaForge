@@ -17,7 +17,7 @@ use super::{BLOCK_ROWS, NANO};
 use crate::discovery::Device;
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::DispatchRunner;
-use crate::memory::MemoryBuffer;
+use crate::memory::{MemoryBuffer, PoolLedger};
 use crate::submit::NativeContext;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -434,7 +434,18 @@ pub(super) fn loaded_over(
     file: &str,
     most: usize,
     units: bool,
+    shape: (usize, usize),
+) -> (NemochonkTarget, usize) {
+    loaded_under(file, most, units, shape, None)
+}
+
+/// [`loaded_over`] with seats that take their memory from a budget of so many bytes a card, if one is named.
+pub(super) fn loaded_under(
+    file: &str,
+    most: usize,
+    units: bool,
     (seats, positions): (usize, usize),
+    budget: Option<u64>,
 ) -> (NemochonkTarget, usize) {
     use tenta_serving::ManifestProducer;
     use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
@@ -497,10 +508,11 @@ pub(super) fn loaded_over(
     });
     let seat = NemochonkSeats {
         count: seats,
-        whole: seats,
+        whole: if budget.is_some() { 1 } else { seats },
         positions,
         units,
         coded: units,
+        tries: false,
         requested: &plan,
         effective: &plan,
     };
@@ -521,7 +533,9 @@ pub(super) fn loaded_over(
         produced.content_address(),
         produced.metadata(),
         quote,
-        &vec![None; count],
+        &(0..count)
+            .map(|_| budget.map(|bytes| PoolLedger::alone(bytes, 2 << 20)))
+            .collect::<Vec<_>>(),
     )
     .expect("an open upload");
     produced

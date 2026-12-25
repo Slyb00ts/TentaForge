@@ -546,6 +546,32 @@ pub fn dspine_drafter_host_bytes(
     crate::kernels::dspine::DSpineDrafter::host_bytes(shape)
 }
 
+/// **What NemoChonk Nano's prediction head takes beside `seats` seats**: the bytes of the last card (its image, a copy of the
+/// first card's half of the output matrix, the matrix's coarse copy, a ring a seat) and of the host (the readouts the
+/// target's rows leave for it).
+///
+/// # Errors
+///
+/// Sizes past what an address holds.
+pub fn nano_head_bytes(image_bytes: u64, seats: usize) -> std::io::Result<[u64; 2]> {
+    let [card, host] = crate::kernels::nemochonk::head_room(seats)?;
+    let image = crate::kernels::nemochonk::mapped_bytes(image_bytes)?;
+    Ok([card + image, host])
+}
+
+/// **The budget for seats that a card of the pair needs before NemoChonk Nano's head drafts** beside one seat of `positions`
+/// positions: the rows of a verify borrow their memory from that budget, and no call drafts without it.
+///
+/// # Errors
+///
+/// Sizes past what an address holds.
+pub fn nano_drafting_budget(positions: usize) -> std::io::Result<u64> {
+    crate::kernels::nemochonk::drafting_budget(positions)
+}
+
+/// **The most rows a verify of one seat of NemoChonk Nano holds**: its last token and a whole draft.
+pub const NANO_VERIFY_ROWS: usize = 1 + crate::kernels::nemochonk::DRAFTS;
+
 /// **The rings of the DFlash drafter's on-demand pool beside `seats` seats** (owner decision of 2026-11-07): the
 /// draft call's width, or the seats where they are fewer. [`dflash_drafter_device_bytes`] charges exactly these
 /// rings, so a host that sizes slots by it counts what the drafter allocates; a seat past the pool's rings has no

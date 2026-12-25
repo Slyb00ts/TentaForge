@@ -888,6 +888,7 @@ fn a_normed_head_has_the_bits_of_the_gate_and_the_norm() {
             let gain = row_on_card(&runner, &noise.row(heads.len() * HEAD_WORDS, 2.));
             let home = RecurrentHome {
                 heads: heads.clone(),
+                ordinal: 0,
                 inputs: Default::default(),
                 planes: on.va(),
                 state: 0,

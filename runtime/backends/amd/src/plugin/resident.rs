@@ -2050,10 +2050,11 @@ impl LoadedModel {
         } else {
             0
         };
-        // The pair has no rollback state. A missing row would let the host
-        // ask this model for the device-wide verification operation.
-        report.verify_lanes =
-            (lanes > 0 || matches!(self.engine, ResidentEngine::Nano(_))).then_some(lanes);
+        // A missing row would let the host ask a pair without room for a verify for the device-wide operation.
+        report.verify_lanes = match &self.engine {
+            ResidentEngine::Nano(pair) => Some(pair.verify_lanes() as u64),
+            _ => (lanes > 0).then_some(lanes),
+        };
         super::precision::effective_plan(&report, &self.plan)
     }
 }
@@ -2855,6 +2856,9 @@ impl LoadedModel {
                         .and_then(|program| program.dflash_mut())
                 {
                     drafter.take_in(seat.index());
+                }
+                if let ResidentEngine::Nano(pair) = stage {
+                    pair.begin_drafting(seat.index());
                 }
             }
         }
@@ -6621,6 +6625,22 @@ impl LoadedModel {
                     .to_owned(),
             ));
         }
+        if let ResidentEngine::Nano(pair) = &self.engine {
+            if !matches!(drafter.shape, ResidentDrafterShape::Nano(_)) {
+                return Err(super::nano::nano_refused(
+                    "drafter but its own prediction head",
+                ));
+            }
+            if drafter.nano.is_none() {
+                return Err(AmdPluginRefusal::DrafterSeatsHeld);
+            }
+            return pair.admit_head();
+        }
+        if matches!(drafter.shape, ResidentDrafterShape::Nano(_)) {
+            return Err(AmdPluginRefusal::VerifyRefused(
+                "NemoChonk Nano's prediction head drafts for NemoChonk Nano alone".to_owned(),
+            ));
+        }
         if drafts_in_gemma4(drafter) {
             return self.admit_gemma4_drafter(drafter);
         }
@@ -6819,6 +6839,19 @@ impl LoadedModel {
                 "the drafter is resident on another card than the stage that runs the head"
                     .to_owned(),
             ));
+        }
+        if let (ResidentEngine::Nano(pair), ResidentDrafterShape::Nano(head)) =
+            (&mut self.engine, &drafter.shape)
+        {
+            pair.admit_head()?;
+            let image = drafter
+                .nano
+                .take()
+                .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
+            return pair.attach_head(head, image).map_err(|(error, image)| {
+                drafter.nano = Some(image);
+                verify_refusal(&error)
+            });
         }
         if drafts_in_gemma4(drafter) {
             self.admit_gemma4_drafter(drafter)?;
@@ -7251,6 +7284,10 @@ impl LoadedModel {
     /// ([`Self::drop_kept_split`]) or with this model. With no drafter attached it changes nothing a
     /// second detach would see: every step below is a no-op on a model holding none.
     pub(crate) fn detach_drafter(&mut self) -> DetachedDrafter {
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            let image = pair.detach_head();
+            return image.map_or(DetachedDrafter::Nothing, DetachedDrafter::Nano);
+        }
         self.set_group_drafts(false);
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             if let ResidentEngine::Mixed(engine) = engine {
@@ -7483,6 +7520,9 @@ impl LoadedModel {
 
     /// The `gpu_id` of the card a drafter must be resident on.
     fn drafting_card(&self) -> u64 {
+        if let ResidentEngine::Nano(pair) = &self.engine {
+            return u64::from(pair.drafting_card());
+        }
         if self.spanned() {
             u64::from(self.drafting_engine().card().gpu_id())
         } else {
@@ -7562,6 +7602,7 @@ impl LoadedModel {
                         drafter.let_go_for_good(seat);
                     }
                 }
+                ResidentEngine::Nano(pair) => pair.let_go_drafting(seat),
                 _ => {}
             }
         }
@@ -7603,13 +7644,16 @@ impl LoadedModel {
         if self.drafting_let_go(seat) {
             return Ok(0);
         }
-        // **Gemma 4's drafter proposes its greedy tokens**, each answered as the point mass on it: the host's
+        // **Gemma 4's drafter and NemoChonk Nano's head propose their greedy tokens**, each answered as the point mass on it: the host's
         // rejection sampling then accepts a proposal with the target's probability of it
-        if let ResidentEngine::Dense(engine) = self.last_stage()
-            && engine
+        let greedy = match self.last_stage() {
+            ResidentEngine::Dense(engine) => engine
                 .gemma4_program_mut()
-                .is_some_and(|program| program.dflash().is_some())
-        {
+                .is_some_and(|program| program.dflash().is_some()),
+            ResidentEngine::Nano(pair) => pair.has_head(),
+            _ => false,
+        };
+        if greedy {
             let mut tokens = vec![0_u32; out.len()];
             let answered = self.draft_word(slot, last_token, &mut tokens);
             crate::kernels::round_clock::mark("draft.exit", 0);
@@ -7700,7 +7744,20 @@ impl LoadedModel {
             ResidentEngine::Whisper(_) => Err(whisper_refused("drafter")),
             ResidentEngine::Vision(_) => Err(vision_refused("drafter")),
             ResidentEngine::PostNorm(_) => Err(post_norm_refused("drafter")),
-            ResidentEngine::Nano(_) => Err(super::nano::nano_refused("drafter")),
+            ResidentEngine::Nano(pair) => {
+                if !pair.has_head() {
+                    return Err(AmdPluginRefusal::VerifyRefused(
+                        "NemoChonk Nano drafts with its prediction head, and none is attached"
+                            .to_owned(),
+                    ));
+                }
+                let drafted = pair.draft(seat, last_token, out.len());
+                let proposed = super::nano::fencing(&mut self.fenced, drafted)?;
+                for (into, token) in out.iter_mut().zip(&proposed) {
+                    *into = *token;
+                }
+                Ok(proposed.len())
+            }
             ResidentEngine::Mixed(engine) => {
                 let position = engine.folded_positions(crate::kernels::chunk::Seat::admitted(seat));
                 // **the shared DFlash 2 drafter** (`kernels::schedule::shared_drafter`): a seat whose context does not
@@ -8233,6 +8290,9 @@ impl LoadedModel {
             first: chunk.first,
             tokens: &chunk.tokens,
             last: chunk.decides,
+            prompt_end: usize::try_from(chunk.prompt_end)
+                .ok()
+                .filter(|&end| end as u64 >= chunk.first + chunk.tokens.len() as u64),
         });
         let runs = runs.collect::<Vec<_>>();
         let budget = chunks.first().map_or(0, |chunk| chunk.cut_ms);
@@ -8697,7 +8757,14 @@ impl LoadedModel {
             ResidentEngine::Whisper(_) => return Err(whisper_refused("verify pass")),
             ResidentEngine::Vision(_) => return Err(vision_refused("verify pass")),
             ResidentEngine::PostNorm(_) => return Err(post_norm_refused("verify pass")),
-            ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("verify pass")),
+            // A verify that waits or is refused moved nothing, so every seat's figure stays.
+            ResidentEngine::Nano(pair) => {
+                let runs = runs.iter().zip(&seats);
+                let runs =
+                    runs.map(|((_, first, tokens), &seat)| (seat, *first, tokens.as_slice()));
+                let ran = pair.verify(&runs.collect::<Vec<_>>(), answers);
+                super::nano::fencing(&mut self.fenced, ran)?;
+            }
             ResidentEngine::Mixed(engine) => {
                 let planned: Vec<crate::kernels::schedule::VerifyRun<'_>> = runs
                     .iter()
@@ -8874,7 +8941,12 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_) => return Err(whisper_refused("verify pass")),
                 ResidentEngine::Vision(_) => return Err(vision_refused("verify pass")),
                 ResidentEngine::PostNorm(_) => return Err(post_norm_refused("verify pass")),
-                ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("verify pass")),
+                ResidentEngine::Nano(pair) => {
+                    let kept = commits.iter().zip(&seen);
+                    let kept = kept.map(|(&(_, kept), &seat)| (seat, kept as usize));
+                    let moved = pair.commit(&kept.collect::<Vec<_>>());
+                    super::nano::fencing(&mut self.fenced, moved)?;
+                }
                 ResidentEngine::Mixed(engine) => {
                     let planned: Vec<(crate::kernels::chunk::Seat, usize)> = commits
                         .iter()
@@ -10279,6 +10351,8 @@ pub enum ResidentDrafterShape {
         tenta_execution_artifact::DFlashEncoding,
     ),
     DSpine(tenta_execution_artifact::DSpineShape),
+    /// NemoChonk Nano's own prediction head: the type of each of its tensors.
+    Nano(tenta_execution_artifact::NanoMtpHead),
 }
 
 impl ResidentDrafterShape {
@@ -10293,6 +10367,7 @@ impl ResidentDrafterShape {
             Self::DSpine(shape) => tenta_execution_artifact::DSpineLayout::of(shape)
                 .ok()
                 .map(|layout| layout.total_bytes()),
+            Self::Nano(head) => usize::try_from(head.image_bytes()).ok(),
         }
     }
 
@@ -10307,6 +10382,7 @@ impl ResidentDrafterShape {
             Self::DSpine(shape) => tenta_execution_artifact::DSpineLayout::of(shape)
                 .ok()
                 .map(|layout| layout.device_bytes()),
+            Self::Nano(_) => self.image_bytes(),
         }
     }
 }
@@ -10376,6 +10452,8 @@ pub(crate) enum DetachedDrafter {
     Whole(Box<crate::kernels::drafter::Drafter>),
     /// Gemma 4's drafter, its owner's again.
     Gemma4(Box<crate::kernels::gemma4::dflash::Gemma4Drafter>),
+    /// The image of NemoChonk Nano's prediction head, its owner's again.
+    Nano(crate::memory::MemoryBuffer),
     /// **A drafter split over the tensor group**: every rank kept, detached, in the target's cards
     /// (TF-P02-104, 2026-11-20); the owner holds nothing until it attaches to that target again.
     SplitKept,
@@ -10397,6 +10475,9 @@ pub struct LoadedDrafter {
     /// 2026-12-07), lent to the Gemma 4 program it drafts for as [`Self::drafter`] is to a mixed engine: `None`
     /// while it is, and for every other drafter.
     pub(crate) gemma4: Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
+    /// The image of NemoChonk Nano's prediction head, lent to the pair it drafts for: `None` while it is, and for every other
+    /// drafter.
+    pub(crate) nano: Option<crate::memory::MemoryBuffer>,
 }
 
 // SAFETY: as for `ResidentEngine`: the image is a mapped allocation owned by the process, and every
@@ -11453,6 +11534,7 @@ impl PendingLoad {
         let profile = &self.manifest.profile;
         tenta_execution_artifact::is_dflash_profile(&profile.name, profile.version)
             || tenta_execution_artifact::is_dspine_profile(&profile.name, profile.version)
+            || tenta_execution_artifact::is_nano_mtp_profile(&profile.name, profile.version)
     }
 
     /// **Cuts a drafter's destination**: the metadata, complete and checked against its section,
@@ -11488,6 +11570,14 @@ impl PendingLoad {
                             .map_err(|error| manifest_refusal(&error))?,
                     ),
                     tenta_execution_artifact::DSPINE_IMAGE_TENSOR,
+                )
+            } else if tenta_execution_artifact::is_nano_mtp_profile(&profile.name, profile.version)
+            {
+                let head = tenta_execution_artifact::NanoMtpHead::decode(&self.metadata.bytes)
+                    .map_err(|error| manifest_refusal(&error))?;
+                (
+                    ResidentDrafterShape::Nano(head),
+                    tenta_execution_artifact::NANO_MTP_IMAGE_TENSOR,
                 )
             } else {
                 let (shape, projections) =
@@ -11584,6 +11674,18 @@ impl PendingLoad {
                 tables,
                 ..
             } => {
+                // The pair cuts everything but the image when it takes the head in.
+                if matches!(shape, ResidentDrafterShape::Nano(_)) {
+                    return Ok(LoadedDrafter {
+                        device,
+                        physical,
+                        snapshot: snapshot.snapshot_hash,
+                        shape,
+                        drafter: None,
+                        gemma4: None,
+                        nano: Some(image),
+                    });
+                }
                 let seats = usize::try_from(policy.seats).unwrap_or(1).max(1);
                 // **A drafter's rings are records reserved at its load, whatever pool kind the load
                 // names** (the memory plan's S4b; TF-P02-104, 2026-11-15): its load holds its fixed
@@ -11630,6 +11732,7 @@ impl PendingLoad {
                         shape,
                         drafter: None,
                         gemma4: Some(Box::new(drafter)),
+                        nano: None,
                     });
                 }
                 let drafter = match &shape {
@@ -11677,6 +11780,9 @@ impl PendingLoad {
                             .map_err(|error| load_refusal(&error))?,
                         )
                     }
+                    ResidentDrafterShape::Nano(_) => {
+                        return Err(AmdPluginRefusal::ModelLoadPoisoned);
+                    }
                 };
                 Ok(LoadedDrafter {
                     device,
@@ -11685,6 +11791,7 @@ impl PendingLoad {
                     shape,
                     drafter: Some(Box::new(drafter)),
                     gemma4: None,
+                    nano: None,
                 })
             }
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),

@@ -62,7 +62,7 @@ fn sampled(pick: &SampledPickRepr) -> Pick {
 fn picked(answer: &StepAnswer) -> Option<Pick> {
     match answer {
         StepAnswer::NoNumber => None,
-        StepAnswer::Row(_) => panic!("a row nobody asked for"),
+        StepAnswer::Row(_) | StepAnswer::Judged(_) => panic!("an answer nobody asked for"),
         StepAnswer::Greedy(pick) => Some(greedy(pick)),
         StepAnswer::Sampled(pick) => Some(sampled(pick)),
     }
@@ -136,6 +136,7 @@ fn queued_steps(file: &str) {
                     None => StepToken::Given(next[seat]),
                 },
                 ask: ask(seat, round),
+                left: None,
             });
             target.start(&rows.collect::<Vec<_>>()).unwrap();
         }
@@ -185,6 +186,7 @@ fn the_pace_of_queued_steps() {
                     seat,
                     token: token(seat),
                     ask: StepAsk::Greedy,
+                    left: None,
                 });
                 rows.collect::<Vec<_>>()
             };

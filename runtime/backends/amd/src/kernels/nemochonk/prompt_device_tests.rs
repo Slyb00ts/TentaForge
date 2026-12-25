@@ -43,6 +43,7 @@ fn called(
             seat,
             tokens: &ids[first..],
             last: seat % 3 != 1,
+            left: None,
         });
     let runs = runs.collect::<Vec<_>>();
     let beside = target.shape().0 - MOST_STEP_ROWS..target.shape().0;
@@ -130,6 +131,7 @@ fn a_dropped_call_moves_no_seat() {
         seat,
         tokens: &ids[seat][first..],
         last: true,
+        left: None,
     };
     let held = |seat: usize| 40 + seat;
     let fill = |target: &mut NemochonkTarget| {
@@ -204,6 +206,7 @@ fn a_prompt_with_no_number_ends_alone() {
         seat,
         tokens: &ids[20 + seat..],
         last: true,
+        left: None,
     });
     let runs = runs.collect::<Vec<_>>();
     fill(&mut target);
@@ -257,6 +260,7 @@ fn the_pace_of_stopped_prompts() {
                 seat,
                 tokens: &ids[rows..rows + rows / seats],
                 last: true,
+                left: None,
             });
             let runs = runs.collect::<Vec<_>>();
             let mut took = Vec::new();

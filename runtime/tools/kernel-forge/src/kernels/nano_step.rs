@@ -51,7 +51,13 @@ fn pair(v: u32) -> String {
 
 /// Moves the scalar pair `base` on by `bytes` for every row before the one in `s[row]`, or `ttmp9`. A pair of zero stays
 /// where `kept` says so.
-fn row_of(out: &mut Source, base: u32, row: &str, bytes: impl std::fmt::Display, kept: bool) {
+pub(super) fn row_of(
+    out: &mut Source,
+    base: u32,
+    row: &str,
+    bytes: impl std::fmt::Display,
+    kept: bool,
+) {
     out.line(&format!("s_mul_i32 s46, {row}, {bytes}"));
     if kept {
         out.line(&format!("s_cmp_eq_u64 s[{base}:{}], 0", base + 1));
@@ -63,7 +69,7 @@ fn row_of(out: &mut Source, base: u32, row: &str, bytes: impl std::fmt::Display,
 
 /// The row and the unit of a workgroup `row * units + unit`: `s[row]` and `s[unit]`, with the units and their magic number
 /// in two scalars.
-fn row_and_unit(out: &mut Source, row: u32, unit: u32, units: u32, magic: u32) {
+pub(super) fn row_and_unit(out: &mut Source, row: u32, unit: u32, units: u32, magic: u32) {
     ops(
         out,
         &format!(

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: lead.rs
 // Description: The buffers of the prompt blocks that stay on a pair of cards, and the host's part of a block while both cards run it.
-// Example: units.begin(&mut cards, &team, bound, &seats, &runs, (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, &mut seats, (left, true))? {} let hidden = units.ended()?;
+// Example: units.begin(&mut cards, &team, bound, &seats, (&runs, &[]), (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, &mut seats, (left, true))? {} let hidden = units.ended()?;
 // =============================================================================
 
 //! The host submits a card's block once and then follows the cards through the layers: it reads what each says is there by
@@ -19,9 +19,10 @@ use super::block::{
     BLOCK_RUNS, Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, HostPlanes, OwnPlanes,
     POSITION_WORDS, PromptPlanes, RoutedTable, RowMatrices, UNIT_ROWS, WIDE_ROWS, shares,
 };
+use super::drafts::LeftRows;
 use super::host::{self, Team};
 use super::matrix::CodeWidth;
-use super::plan::{DECAYS, HeadPlanes};
+use super::plan::{DECAYS, HeadPlanes, past};
 use super::rows::POWERS;
 use super::script::{Joint, Room, Script, Signals, finished, submitted};
 use super::seats::SeatRoom;
@@ -391,14 +392,15 @@ impl Units {
     /// Puts a block in place, one row of `embeddings` for each of its positions, which wait in the scratch: nothing but
     /// [`Self::go_on`] may run behind this. Each seat has the blocks of its positions,
     /// and the record its programs step stays where it is until the block has [`Self::ended`]. A block that was under way
-    /// is dropped.
+    /// is dropped. The rows of `left`, each run of them from its number in the block on, go to their places behind the last
+    /// layer.
     pub(super) fn begin(
         &mut self,
         cards: &mut [PairCard],
         team: &Team,
         bound: BoundLayers<'_>,
         seats: &SeatRoom,
-        runs: &[BlockRun],
+        (runs, left): (&[BlockRun], &[(usize, LeftRows)]),
         (embeddings, width): (&[f32], CodeWidth),
     ) -> io::Result<()> {
         self.walk = None;
@@ -432,9 +434,18 @@ impl Units {
         self.ready(cards, team, &seen, &kind, embeddings)?;
         let (_, scripts) =
             { self.scripts.as_mut() }.ok_or_else(|| refused("a block without its scripts"))?;
-        scripts
-            .iter_mut()
-            .try_for_each(|script| script.set(|row| seen[row]))?;
+        let shares = shares(seen.len(), width);
+        for ((script, own), share) in scripts.iter_mut().zip(&self.room.own).zip(shares) {
+            script.set(|row| seen[row])?;
+            let copies = left.iter().filter_map(|&(first, left)| {
+                let rows = first.max(share.start)..(first + left.rows()).min(share.end);
+                (!rows.is_empty()).then(|| {
+                    let from = past(own.read, (rows.start - share.start) * STREAM_WORDS);
+                    left.part(rows.start - first..rows.end - first).copied(from)
+                })
+            });
+            script.ask([copies.collect::<io::Result<Vec<_>>>()?]);
+        }
         self.walk = Some(walk);
         Ok(())
     }

@@ -2652,6 +2652,14 @@ impl AmdBackend {
         } else if profile
             .name()
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
+            == tenta_execution_artifact::NANO_MTP_PROFILE_NAME
+        {
+            // Its prediction head: one image, declared under the encoding of its experts.
+            let (fixed, registry, _) = super::nano::capability();
+            (fixed, registry)
+        } else if profile
+            .name()
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
             == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
         {
             let (word, bit) = tenta_core_types::encoding_code::registry_capability_bit(
@@ -5142,7 +5150,12 @@ impl AmdBackend {
                     owner.gemma4 = Some(returned);
                 }
             }
-            (resident::DetachedDrafter::Gemma4(_), None) => {}
+            (resident::DetachedDrafter::Nano(returned), Some(previous)) => {
+                if let Some(owner) = self.drafters.get_mut(&previous) {
+                    owner.nano = Some(returned);
+                }
+            }
+            (resident::DetachedDrafter::Gemma4(_) | resident::DetachedDrafter::Nano(_), None) => {}
             (resident::DetachedDrafter::SplitKept, Some(previous))
                 if self.drafters.contains_key(&previous) =>
             {
@@ -8099,6 +8112,7 @@ fn lend_dspine(
             shape: resident::ResidentDrafterShape::DSpine(image.shape.clone()),
             drafter: Some(Box::new(crate::kernels::drafter::Drafter::DSpine(drafter))),
             gemma4: None,
+            nano: None,
         },
     );
     let device = DeviceHandle::new(record.0, generation);
@@ -8210,6 +8224,7 @@ fn seal_gemma_drafter_for_a_test(
             shape: resident::ResidentDrafterShape::DFlash(image.shape.clone(), projections),
             drafter: None,
             gemma4: Some(Box::new(drafter)),
+            nano: None,
         },
     );
     let device = DeviceHandle::new(record.0, generation);

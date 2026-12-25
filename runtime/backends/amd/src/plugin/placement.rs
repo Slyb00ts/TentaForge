@@ -3078,13 +3078,15 @@ pub(crate) mod tests {
         // (1,088 KiB more since a Nano step takes 32 rows over 16-bit codes: twenty-one products over the codes and fourteen
         // programs of a step in place of five, 2026-12-24)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
+        // (384 KiB more since NemoChonk Nano drafts with its own prediction head: the head's rows, its ring's attention, the
+        // coarse pick of its token and the rows of a verify that may go, ten programs, 2026-12-24)
         assert_eq!(
             (card.bytes, card.allocations),
-            (1_855_860_736 + 2_949_120, 49)
+            (1_855_860_736 + 3_342_336, 49)
         );
         assert_eq!(
             (rank.bytes, rank.allocations),
-            (1_868_525_568 + 2_949_120, 53)
+            (1_868_525_568 + 3_342_336, 53)
         );
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
@@ -4330,7 +4332,9 @@ pub(crate) mod tests {
         // (1,088 KiB more since a Nano step takes 32 rows over 16-bit codes: twenty-one products over the codes and fourteen
         // programs of a step in place of five, 2026-12-24)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(qwen.bytes, 964_308_992 + 2_949_120);
+        // (384 KiB more since NemoChonk Nano drafts with its own prediction head: the head's rows, its ring's attention, the
+        // coarse pick of its token and the rows of a verify that may go, ten programs, 2026-12-24)
+        assert_eq!(qwen.bytes, 964_308_992 + 3_342_336);
         assert_eq!(qwen.allocations, 37);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4352,7 +4356,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(one.bytes, 650_514_432 + 2_949_120);
+        assert_eq!(one.bytes, 650_514_432 + 3_342_336);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4410,7 +4414,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(bielik.bytes, 127_287_296 + 2_949_120);
+        assert_eq!(bielik.bytes, 127_287_296 + 3_342_336);
         assert_eq!(bielik.allocations, 24);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4548,7 +4552,9 @@ pub(crate) mod tests {
         // (1,088 KiB more since a Nano step takes 32 rows over 16-bit codes: twenty-one products over the codes and fourteen
         // programs of a step in place of five, 2026-12-24)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(one_chunk, 57_565_184 + 2_949_120);
+        // (384 KiB more since NemoChonk Nano drafts with its own prediction head: the head's rows, its ring's attention, the
+        // coarse pick of its token and the rows of a verify that may go, ten programs, 2026-12-24)
+        assert_eq!(one_chunk, 57_565_184 + 3_342_336);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4617,7 +4623,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 562_356_224 + 2_949_120);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 562_356_224 + 3_342_336);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

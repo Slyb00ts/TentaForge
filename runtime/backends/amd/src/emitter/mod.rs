@@ -334,9 +334,17 @@ mod mxfp4_w4a8_r64_t16;
 mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_book_product;
+mod nano_coarse_codes;
+mod nano_coarse_pick;
+mod nano_coarse_pools;
+mod nano_coarse_rows;
 mod nano_delta;
 mod nano_expert_tiles;
 mod nano_grid_product;
+mod nano_head_dots;
+mod nano_head_join;
+mod nano_head_store;
+mod nano_head_sums;
 mod nano_int16_iq1s;
 mod nano_int16_iq2s;
 mod nano_int16_iq2xs;
@@ -418,6 +426,8 @@ mod nano_tower_norm_rows;
 mod nano_tower_probe;
 pub(crate) mod nano_tower_program;
 mod nano_tower_turn;
+mod nano_unsure_delta;
+mod nano_unsure_mix;
 mod nano_wide_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
@@ -984,6 +994,16 @@ pub enum Instruction {
     NanoSparseSumsProgram,
     /// The runs of a lone Nano row's attention, added up.
     NanoSparseJoinProgram,
+    NanoHeadJoinProgram,
+    NanoHeadStoreProgram,
+    NanoHeadDotsProgram,
+    NanoHeadSumsProgram,
+    NanoUnsureMixProgram,
+    NanoUnsureDeltaProgram,
+    NanoCoarseCodesProgram,
+    NanoCoarsePoolsProgram,
+    NanoCoarseRowsProgram,
+    NanoCoarsePickProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9801,6 +9821,46 @@ impl Emitter {
                 output.extend_from_slice(&nano_sparse_join::program());
                 return Ok(());
             }
+            Instruction::NanoHeadJoinProgram => {
+                output.extend_from_slice(&nano_head_join::program());
+                return Ok(());
+            }
+            Instruction::NanoHeadStoreProgram => {
+                output.extend_from_slice(&nano_head_store::program());
+                return Ok(());
+            }
+            Instruction::NanoHeadDotsProgram => {
+                output.extend_from_slice(&nano_head_dots::program());
+                return Ok(());
+            }
+            Instruction::NanoHeadSumsProgram => {
+                output.extend_from_slice(&nano_head_sums::program());
+                return Ok(());
+            }
+            Instruction::NanoUnsureMixProgram => {
+                output.extend_from_slice(&nano_unsure_mix::program());
+                return Ok(());
+            }
+            Instruction::NanoUnsureDeltaProgram => {
+                output.extend_from_slice(&nano_unsure_delta::program());
+                return Ok(());
+            }
+            Instruction::NanoCoarseCodesProgram => {
+                output.extend_from_slice(&nano_coarse_codes::program());
+                return Ok(());
+            }
+            Instruction::NanoCoarsePoolsProgram => {
+                output.extend_from_slice(&nano_coarse_pools::program());
+                return Ok(());
+            }
+            Instruction::NanoCoarseRowsProgram => {
+                output.extend_from_slice(&nano_coarse_rows::program());
+                return Ok(());
+            }
+            Instruction::NanoCoarsePickProgram => {
+                output.extend_from_slice(&nano_coarse_pick::program());
+                return Ok(());
+            }
             Instruction::NanoSparseSumsProgram => {
                 output.extend_from_slice(&nano_sparse_sums::program());
                 return Ok(());
@@ -12269,6 +12329,36 @@ impl Emitter {
     pub fn emit_nano_sparse_join(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_join(self)
     }
+    pub fn emit_nano_head_join(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_head_join(self)
+    }
+    pub fn emit_nano_head_store(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_head_store(self)
+    }
+    pub fn emit_nano_head_dots(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_head_dots(self)
+    }
+    pub fn emit_nano_head_sums(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_head_sums(self)
+    }
+    pub fn emit_nano_unsure_mix(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_unsure_mix(self)
+    }
+    pub fn emit_nano_unsure_delta(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_unsure_delta(self)
+    }
+    pub fn emit_nano_coarse_codes(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_coarse_codes(self)
+    }
+    pub fn emit_nano_coarse_pools(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_coarse_pools(self)
+    }
+    pub fn emit_nano_coarse_rows(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_coarse_rows(self)
+    }
+    pub fn emit_nano_coarse_pick(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_coarse_pick(self)
+    }
     pub fn emit_nano_sparse_sums(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_sums(self)
     }
@@ -14390,6 +14480,36 @@ fn nano_sparse_shares_program() -> [Instruction; 1] {
 }
 fn nano_sparse_join_program() -> [Instruction; 1] {
     [Instruction::NanoSparseJoinProgram]
+}
+fn nano_head_join_program() -> [Instruction; 1] {
+    [Instruction::NanoHeadJoinProgram]
+}
+fn nano_head_store_program() -> [Instruction; 1] {
+    [Instruction::NanoHeadStoreProgram]
+}
+fn nano_head_dots_program() -> [Instruction; 1] {
+    [Instruction::NanoHeadDotsProgram]
+}
+fn nano_head_sums_program() -> [Instruction; 1] {
+    [Instruction::NanoHeadSumsProgram]
+}
+fn nano_unsure_mix_program() -> [Instruction; 1] {
+    [Instruction::NanoUnsureMixProgram]
+}
+fn nano_unsure_delta_program() -> [Instruction; 1] {
+    [Instruction::NanoUnsureDeltaProgram]
+}
+fn nano_coarse_codes_program() -> [Instruction; 1] {
+    [Instruction::NanoCoarseCodesProgram]
+}
+fn nano_coarse_pools_program() -> [Instruction; 1] {
+    [Instruction::NanoCoarsePoolsProgram]
+}
+fn nano_coarse_rows_program() -> [Instruction; 1] {
+    [Instruction::NanoCoarseRowsProgram]
+}
+fn nano_coarse_pick_program() -> [Instruction; 1] {
+    [Instruction::NanoCoarsePickProgram]
 }
 fn nano_sparse_sums_program() -> [Instruction; 1] {
     [Instruction::NanoSparseSumsProgram]

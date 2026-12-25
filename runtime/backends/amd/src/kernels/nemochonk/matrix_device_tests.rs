@@ -606,7 +606,7 @@ fn products_hold_the_definition() {
 }
 
 /// The activation of sums by `NanoProduct`, whose bits the activated products take: a unit matrix row over each sum.
-fn activations(runner: &mut DispatchRunner, sums: &[f32]) -> Vec<f32> {
+pub(super) fn activations(runner: &mut DispatchRunner, sums: &[f32]) -> Vec<f32> {
     let columns = 256;
     let mut one = runner.allocate_device(columns * 4).unwrap();
     let mut unit = vec![0_f32; columns as usize];

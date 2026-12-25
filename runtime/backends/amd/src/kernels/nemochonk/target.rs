@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::block::{ExpertBank, ForwardMatrices, MixerMatrices, RowMatrices, UNIT_ROWS};
+use super::drafts::{HeadRoom, LeftRows};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
 use super::matrix::{CodeWidth, lane_table};
@@ -18,14 +19,17 @@ use super::price::{
     mapped_bytes, named, residual_vectors,
 };
 use super::prompt::{PlacedRows, PromptCall, VocabularyRows};
-use super::round::{NextToken, Rounds, StepAnswer, StepAsk, StepRoom, StepSources, StepToken};
+use super::round::{
+    NextToken, Rounds, SeatRun, StepAnswer, StepAsk, StepRoom, StepSources, StepToken,
+};
 use super::script::{Joint, LedPlaces, finished};
 use super::seats::{CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
 };
-use super::step::embeds;
+use super::step::{MOST_STEP_ROWS, embeds};
 use super::tables::CardTables;
+use super::unsure::dealt;
 use super::{
     BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, malformed, other,
     refused,
@@ -57,7 +61,8 @@ pub(super) struct PairCard {
     heads: Range<usize>,
     /// The rows of the readout it takes in a one-token step, from its copy.
     readout: Range<usize>,
-    arena: MemoryBuffer,
+    /// The last card reads the embeddings of its drafts from the first one's.
+    arena: Joint,
     copies: Option<MemoryBuffer>,
     maps: BTreeMap<u32, MemoryBuffer>,
     input: MemoryBuffer,
@@ -121,7 +126,7 @@ impl PairCard {
         Ok(Self {
             heads: price.heads.clone(),
             readout: price.readout.clone(),
-            arena: weights(price.arena)?,
+            arena: Joint::of(weights(price.arena)?, None)?,
             copies: (price.copies > 0)
                 .then(|| weights(price.copies))
                 .transpose()?,
@@ -146,6 +151,13 @@ impl PairCard {
     /// Where the scratch starts.
     pub(super) fn scratch(&self) -> u64 {
         self.scratch.buffer.va()
+    }
+    pub(super) fn scratch_bytes(&self) -> u64 {
+        self.scratch.buffer.size() as u64
+    }
+    /// Lets another card read the weights.
+    pub(super) fn share_weights(&mut self, peer: &NativeContext) -> io::Result<()> {
+        self.arena.share(peer)
     }
     /// Writes words at an address of the scratch, which no packet in flight reads.
     pub(super) fn write_scratch(&mut self, address: u64, words: &[f32]) -> io::Result<()> {
@@ -316,6 +328,7 @@ impl Arenas {
             .get_mut(rank)
             .ok_or_else(|| refused("a write to no card"))?
             .arena
+            .buffer
             .write(at, bytes)?;
         if rank != 0 {
             return Ok(());
@@ -348,6 +361,8 @@ pub(crate) struct NemochonkUpload {
     receiver: NanoUpload<'static, Arenas, Writer>,
     fault: Fault,
     directory: Directory,
+    /// Whether the price has room for rows that may be taken back.
+    tries: bool,
 }
 
 impl NemochonkUpload {
@@ -375,7 +390,7 @@ impl NemochonkUpload {
             price,
             room: shape,
         } = quote;
-        let positions = shape.window;
+        let (positions, tries) = (shape.window, price.tries());
         if [cards.len(), budgets.len()] != [price.cards.len(); 2] {
             return Err(refused("one card a rank of the price"));
         }
@@ -460,6 +475,7 @@ impl NemochonkUpload {
             receiver: receiver.into_payload().map_err(malformed)?,
             fault,
             directory,
+            tries,
         })
     }
 
@@ -528,7 +544,10 @@ impl NemochonkUpload {
             embedding: &embedding,
             readout: &readout,
         };
-        let steps = Rounds::of(steps, &bound)?;
+        let mut steps = Rounds::of(steps, &bound)?;
+        if self.tries {
+            steps.tries(&grid.cards, seats.budgets())?;
+        }
         Ok(NemochonkTarget {
             grid,
             units,
@@ -538,6 +557,7 @@ impl NemochonkUpload {
             tables,
             coded: steps.most(true) > 1,
             steps,
+            head: None,
             under: VecDeque::new(),
             vectors,
             embedding,
@@ -546,6 +566,7 @@ impl NemochonkUpload {
             space: RowSpace::default(),
             retained: Retained::default(),
             held: vec![Held::default(); seats.shape().seats],
+            tried: vec![None; seats.shape().seats],
             seats,
             placed: Vec::new(),
             stopped: None,
@@ -647,6 +668,18 @@ pub(super) struct EmbeddingRows {
     pub(super) program: Option<Program>,
 }
 
+/// The sparse layers in front of a layer.
+fn attention_before(id: usize) -> io::Result<usize> {
+    let schedule = NANO.recurrence;
+    let schedule = schedule.ok_or_else(|| refused("a target without its schedule"))?;
+    Ok(schedule.attention_layers(id))
+}
+
+/// The layers that are not sparse ones.
+pub(super) fn recurrent_layers() -> io::Result<usize> {
+    Ok(NANO.layers - attention_before(NANO.layers)?)
+}
+
 /// What the layers are bound from, once the weights lie on their cards.
 struct Binder<'a> {
     cards: &'a [PairCard],
@@ -674,14 +707,14 @@ impl Binder<'_> {
     ) -> io::Result<ProductMatrix> {
         let (rank, local, bytes) = located(self.layout, stored, first..first + matrix.rows)?;
         let card = self.card(rank)?;
-        if local + bytes > card.arena.size() as u64
+        if local + bytes > card.arena.buffer.size() as u64
             || matrix.stride() as u64 != stored.geometry.stride
         {
             return Err(refused("a matrix past its arena or of another row size"));
         }
         ProductMatrix {
             rank,
-            weights: card.arena.va() + local,
+            weights: card.arena.buffer.va() + local,
             map: self.map(rank, matrix)?,
             ..matrix
         }
@@ -825,7 +858,7 @@ impl Binder<'_> {
         }
         let taken = runs.iter().map(Range::len).sum::<usize>();
         if rank == 0 && taken == rows {
-            return Ok(self.card(0)?.arena.va() + local);
+            return Ok(self.card(0)?.arena.buffer.va() + local);
         }
         let mut place = None;
         for run in runs {
@@ -860,6 +893,7 @@ impl Binder<'_> {
         // The gain is one stored row, which a card copies whole.
         let gain = self.single(rank, id, GAIN, std::iter::once(0..GAIN.1).collect())?;
         Ok(RecurrentHome {
+            ordinal: id - attention_before(id)?,
             inputs,
             planes: card.led.heads,
             history: past.start,
@@ -916,10 +950,7 @@ impl Binder<'_> {
             vector(self.vectors, id, "indexer.k_norm.weight", 128)?.to_vec(),
             vector(self.vectors, id, "indexer.k_norm.bias", 128)?.to_vec(),
         )?;
-        let ordinal = NANO
-            .recurrence
-            .ok_or_else(|| refused("a target without its schedule"))?
-            .attention_layers(id);
+        let ordinal = attention_before(id)?;
         let ranks = self.cards.len();
         let homes = (0..ranks).map(|rank| {
             let (shape, blocks) = (CacheBlock::of(rank, ranks), self.seats.blocks(rank));
@@ -1060,7 +1091,7 @@ impl Binder<'_> {
             return Err(refused("the token embeddings are off the first card"));
         }
         Ok(EmbeddingRows {
-            address: self.card(0)?.arena.va() + local,
+            address: self.card(0)?.arena.buffer.va() + local,
             stride: usize::try_from(stored.geometry.stride).map_err(other)?,
             decoder: decoder(name, stored)?,
             program: embeds(stored.geometry.ggml_type),
@@ -1624,7 +1655,7 @@ impl PairCards {
         layout: &NanoRankLayout,
         directory: &Directory,
     ) -> io::Result<Vec<Vectors>> {
-        let base = self.first()?.arena.va();
+        let base = self.first()?.arena.buffer.va();
         let named = directory.vectors().collect::<Vec<_>>();
         let mut ranges = Vec::with_capacity(named.len());
         for (_, stored) in &named {
@@ -1650,7 +1681,7 @@ impl PairCards {
         directory: &Directory,
         vectors: &[Vectors],
     ) -> io::Result<Vec<Decays>> {
-        let base = self.first()?.arena.va();
+        let base = self.first()?.arena.buffer.va();
         let mut all = Vec::new();
         for id in 0..NANO.layers {
             if nemochonk_branches(id).is_none_or(|(sparse, _)| sparse) {
@@ -1762,12 +1793,24 @@ pub(crate) struct StepAsked {
     pub(crate) seat: usize,
     pub(crate) token: StepToken,
     pub(crate) ask: StepAsk,
+    /// Where the normed hidden row goes that the prediction head reads.
+    pub(crate) left: Option<LeftRows>,
 }
 
 /// A step whose answers nobody has taken yet: the seat of each row, and its place in the round where one runs for it.
 #[derive(Debug)]
 struct Under {
     rows: Vec<(usize, Option<usize>)>,
+}
+
+/// The rows of a seat that wait for what stays of them.
+#[derive(Clone, Copy, Debug)]
+struct Tried {
+    /// The first of them among all that wait, unless the seat had ended and none ran.
+    first: Option<usize>,
+    rows: usize,
+    /// How many of them were numbers.
+    sound: usize,
 }
 
 /// What a seat holds.
@@ -1793,19 +1836,23 @@ pub(crate) struct NemochonkTarget {
     /// What the cards read of the layers beside their matrices.
     pub(super) tables: CardTables,
     /// The steps over those layers, and whether they read codes.
-    steps: Rounds,
+    pub(super) steps: Rounds,
     coded: bool,
+    /// The model's own prediction head, where it is attached.
+    pub(super) head: Option<HeadRoom>,
     /// The steps under way, the oldest first.
     under: VecDeque<Under>,
     vectors: Vec<Vectors>,
     pub(super) embedding: EmbeddingRows,
     pub(super) output: ProductMatrix,
     /// Each card's rows of the output matrix in a step.
-    readout: Vec<ProductMatrix>,
+    pub(super) readout: Vec<ProductMatrix>,
     /// The host rows of a block, kept for their pages.
     space: RowSpace,
     retained: Retained,
     held: Vec<Held>,
+    /// The rows of each seat's last verify, until it is said what stays of them.
+    tried: Vec<Option<Tried>>,
     pub(super) seats: SeatRoom,
     /// The rows that stand in a prompt where its tokens name an image, for the call that is being made.
     placed: Vec<PlacedRows>,
@@ -1911,7 +1958,255 @@ impl NemochonkTarget {
 
     /// Waits until no step is on the cards. The answers stay for [`Self::finish`].
     pub(super) fn settle(&mut self) {
-        self.steps.settle(&mut self.grid.cards);
+        // Behind rows that did not all reach their records only a load helps.
+        self.failed |= self.steps.settle(&mut self.grid.cards).is_err();
+    }
+
+    /// Reserves the room for rows that may be taken back.
+    ///
+    /// # Errors
+    ///
+    /// Steps without codes, or a card's refusal.
+    #[cfg(test)]
+    pub(crate) fn tries(&mut self) -> io::Result<()> {
+        self.steps.tries(&self.grid.cards, self.seats.budgets())
+    }
+
+    /// Has the rows of a verify get the memory of their large room, from what the seats leave idle. The answer is false where
+    /// that is not enough, or where rows wait in the small one, which they always have. It stays until a seat is short.
+    ///
+    /// # Errors
+    ///
+    /// A card's refusal.
+    pub(crate) fn lend(&mut self) -> io::Result<bool> {
+        let Some(bytes) = self.steps.loan() else {
+            return Ok(false);
+        };
+        if self.steps.lent() {
+            return Ok(true);
+        }
+        if self.tried.iter().any(Option::is_some) || !self.seats.leaves(&bytes) {
+            return Ok(false);
+        }
+        self.settle();
+        let lent = self.seats.make_way(&bytes)? && self.steps.lend()?;
+        if lent {
+            self.seats.lends(&bytes);
+        }
+        Ok(lent)
+    }
+
+    /// Takes that memory back where no row waits in it. The answer says whether the seats have more room now.
+    pub(super) fn take_back(&mut self) -> io::Result<bool> {
+        if !self.steps.lent() || self.tried.iter().any(Option::is_some) {
+            return Ok(false);
+        }
+        self.settle();
+        self.steps.take_back()?;
+        self.seats.lends(&[0; PAIR_CARDS]);
+        Ok(true)
+    }
+
+    /// Whether the rows of a verify have room to wait in.
+    pub(crate) fn may_try(&self) -> bool {
+        self.tries_rows() > 0
+    }
+
+    /// How many of them have room now, those that wait among them.
+    pub(crate) fn tries_rows(&self) -> usize {
+        self.steps.tries_rows()
+    }
+
+    /// Whether the rows of a verify may be this many beside those that wait.
+    pub(crate) fn takes_tries(&self, rows: &[usize]) -> bool {
+        self.places(&dealt(rows), rows).is_some()
+    }
+
+    /// The first row of each round among all that wait, or none where the room is held.
+    fn places(&self, rounds: &[Vec<usize>], rows: &[usize]) -> Option<Vec<usize>> {
+        let tried = self.tried.iter().flatten();
+        let mut held = tried
+            .filter_map(|tried| Some(tried.first?..tried.first? + tried.rows))
+            .collect::<Vec<_>>();
+        let places = rounds.iter().map(|round| {
+            let count = round.iter().map(|&run| rows[run]).sum::<usize>();
+            held.sort_unstable_by_key(|range| range.start);
+            let mut at = 0;
+            for range in &held {
+                if at + count <= range.start {
+                    break;
+                }
+                at = at.max(range.end);
+            }
+            held.push(at..at + count);
+            (at + count <= self.tries_rows()).then_some(at)
+        });
+        places.collect()
+    }
+
+    /// Runs tokens a seat may not keep, and answers what is asked of their rows. The rows of a seat follow each other in
+    /// `rows`, and have the bits of as many steps. No seat moves: [`Self::keep`] says what stays, before the seat takes
+    /// anything else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`]. No room beside the rows that wait, a seat with rows that wait, one that holds nothing and a pick
+    /// for a token are refused before anything is submitted.
+    pub(crate) fn verify(&mut self, rows: &[StepAsked]) -> io::Result<Vec<StepAnswer>> {
+        let runs = { rows }
+            .chunk_by(|a, b| a.seat == b.seat)
+            .collect::<Vec<_>>();
+        let counts = runs.iter().map(|run| run.len()).collect::<Vec<_>>();
+        self.admit_tries(&runs)?;
+        self.lend()?;
+        let rounds = dealt(&counts);
+        let places = self.places(&rounds, &counts);
+        let places = places.ok_or_else(|| refused("no room beside the rows that wait"))?;
+        for run in &runs {
+            self.place(run[0].seat, self.held[run[0].seat].position + run.len())?;
+        }
+        // A prompt that stopped behind a layer walks on a copy of the record.
+        runs.iter().for_each(|run| self.lapse(run[0].seat));
+        // The first row of each run in the caller's order.
+        let starts = counts.iter().scan(0, |at, rows| {
+            *at += rows;
+            Some(*at - rows)
+        });
+        let starts = starts.collect::<Vec<_>>();
+        let lost = std::mem::replace(&mut self.failed, true);
+        let mut answers = (0..rows.len())
+            .map(|_| StepAnswer::NoNumber)
+            .collect::<Vec<_>>();
+        let mut flights = VecDeque::with_capacity(rounds.len());
+        for (round, at) in rounds.iter().zip(places) {
+            let mut steps = Vec::with_capacity(MOST_STEP_ROWS);
+            let mut tries = Vec::with_capacity(round.len());
+            let mut asked = Vec::with_capacity(MOST_STEP_ROWS);
+            for &run in round {
+                let seat = runs[run][0].seat;
+                let Held { position, ended } = self.held[seat];
+                let first = (!ended).then_some(at + steps.len());
+                self.tried[seat] = Some(Tried {
+                    first,
+                    rows: counts[run],
+                    sound: 0,
+                });
+                let Some(first) = first else { continue };
+                tries.push(SeatRun {
+                    seat,
+                    first,
+                    rows: counts[run],
+                });
+                for (i, row) in runs[run].iter().enumerate() {
+                    asked.push(starts[run] + i);
+                    steps.push(NextToken {
+                        seat,
+                        position: position + i,
+                        token: row.token,
+                        ask: row.ask,
+                        left: row.left.map(|left| left.row(0)),
+                    });
+                }
+            }
+            if steps.is_empty() {
+                continue;
+            }
+            if !(flights.is_empty() || self.takes_another()) {
+                self.tried_round(&mut flights, &mut answers)?;
+            }
+            self.started(&steps, true, Some((at, &tries)))?;
+            flights.push_back(asked);
+        }
+        while !flights.is_empty() {
+            self.tried_round(&mut flights, &mut answers)?;
+        }
+        self.failed = lost;
+        for (run, start) in runs.iter().zip(starts) {
+            let own = &mut answers[start..start + run.len()];
+            let none = |answer: &StepAnswer| matches!(answer, StepAnswer::NoNumber);
+            let sound = own.iter().position(none).unwrap_or(own.len());
+            own[sound..].fill_with(|| StepAnswer::NoNumber);
+            if let Some(tried) = &mut self.tried[run[0].seat] {
+                tried.sound = sound;
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Waits for the oldest round of a verify and puts its answers where the caller's rows are.
+    fn tried_round(
+        &mut self,
+        flights: &mut VecDeque<Vec<usize>>,
+        answers: &mut [StepAnswer],
+    ) -> io::Result<()> {
+        let (landed, _) = self.steps.finish(&mut self.grid.cards)?;
+        let asked = flights.pop_front().unwrap_or_default();
+        for (at, answer) in asked.into_iter().zip(landed) {
+            answers[at] = answer;
+        }
+        Ok(())
+    }
+
+    /// Refuses a verify that one of its seats cannot take.
+    fn admit_tries(&self, runs: &[&[StepAsked]]) -> io::Result<()> {
+        if runs.is_empty() || !self.under.is_empty() || !self.may_try() {
+            return Err(refused(
+                "a verify of no rows, beside a step or without its room",
+            ));
+        }
+        for (i, run) in runs.iter().enumerate() {
+            let tokens = run.iter().map(|row| match row.token {
+                StepToken::Given(token) => Ok(token),
+                StepToken::Picked(_) => Err(refused("a pick for a row that may be taken back")),
+            });
+            let seat = run[0].seat;
+            self.admit(seat, &tokens.collect::<io::Result<Vec<_>>>()?)?;
+            if self.held[seat].position == 0
+                || run.len() > MOST_STEP_ROWS
+                || runs[..i].iter().any(|before| before[0].seat == seat)
+            {
+                return Err(refused(
+                    "a verify of an empty seat, of one twice or of too many rows",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves seats behind the first rows of their last [`Self::verify`], as many as are named. The others are as if they had
+    /// never run. A seat that keeps a row that was no number has ended.
+    ///
+    /// # Errors
+    ///
+    /// A seat without rows that wait, or more than its own: refused with no effect. A card's failure ends the target.
+    pub(crate) fn keep(&mut self, kept: &[(usize, usize)]) -> io::Result<()> {
+        if self.failed {
+            return Err(refused("the target failed and has to be loaded again"));
+        }
+        for (i, &(seat, rows)) in kept.iter().enumerate() {
+            let tried = self.tried.get(seat).copied().flatten();
+            if tried.is_none_or(|tried| rows > tried.rows)
+                || kept[..i].iter().any(|&(before, _)| before == seat)
+            {
+                return Err(refused("rows to keep of a seat that did not run them"));
+            }
+        }
+        let mut runs = Vec::with_capacity(kept.len());
+        for &(seat, rows) in kept {
+            let Some(tried) = self.tried[seat].take() else {
+                continue;
+            };
+            let held = &mut self.held[seat];
+            held.position += rows;
+            held.ended |= rows > tried.sound;
+            if let Some(first) = tried.first.filter(|_| rows > 0) {
+                runs.push(SeatRun { seat, first, rows });
+            }
+        }
+        let taken =
+            { &mut self.steps }.take(&mut self.grid.cards, &self.layers, &self.seats, &runs);
+        self.failed |= taken.is_err();
+        taken
     }
 
     /// Waits for the oldest step under way, and answers what it was asked and how long the cards had it.
@@ -1989,6 +2284,7 @@ impl NemochonkTarget {
                 position,
                 token,
                 ask: row.ask,
+                left: row.left.map(|left| left.row(0)),
             }));
         }
         if steps.len() > self.most_seats() || !(self.under.is_empty() || self.takes_another()) {
@@ -2001,7 +2297,7 @@ impl NemochonkTarget {
         let copies = copies.collect::<io::Result<Vec<_>>>()?;
         self.grid.copy(&copies)?;
         if !steps.is_empty() {
-            self.started(&steps, self.coded)?;
+            self.started(&steps, self.coded, None)?;
         }
         rows.iter()
             .for_each(|row| self.held[row.seat].position += 1);
@@ -2011,7 +2307,12 @@ impl NemochonkTarget {
     }
 
     /// Starts one round of rows whose seats have the record and the block for them, and moves no seat.
-    fn started(&mut self, rows: &[NextToken], coded: bool) -> io::Result<()> {
+    fn started(
+        &mut self,
+        rows: &[NextToken],
+        coded: bool,
+        unsure: Option<(usize, &[SeatRun])>,
+    ) -> io::Result<()> {
         if self.embedding.program.is_none() {
             let given = rows.iter().map(|row| match row.token {
                 StepToken::Given(token) => Ok(token),
@@ -2029,8 +2330,13 @@ impl NemochonkTarget {
             embedding: &self.embedding,
             readout: &self.readout,
         };
-        self.steps
-            .start(&mut self.grid.cards, &bound, &self.seats, rows, coded)
+        self.steps.start(
+            &mut self.grid.cards,
+            &bound,
+            &self.seats,
+            (rows, coded),
+            unsure,
+        )
     }
 
     /// Runs one round as [`Self::started`] and answers it.
@@ -2039,7 +2345,7 @@ impl NemochonkTarget {
         rows: &[NextToken],
         coded: bool,
     ) -> io::Result<Vec<StepAnswer>> {
-        self.started(rows, coded)?;
+        self.started(rows, coded, None)?;
         self.steps
             .finish(&mut self.grid.cards)
             .map(|(answers, _)| answers)
@@ -2049,7 +2355,15 @@ impl NemochonkTarget {
     pub(super) fn admit(&self, seat: usize, tokens: &[u32]) -> io::Result<()> {
         let held = self.held.get(seat);
         let held = held.ok_or_else(|| refused("a seat the target does not have"))?;
+        if self.waits(seat) {
+            return Err(refused("tokens for a seat whose last rows wait"));
+        }
         self.admit_at(held.position, tokens)
+    }
+
+    /// Whether rows of the seat wait for [`Self::keep`].
+    pub(crate) fn waits(&self, seat: usize) -> bool {
+        self.tried.get(seat).is_some_and(Option::is_some)
     }
 
     /// Refuses tokens a seat could not take if it held `position` of them. It changes nothing.
@@ -2109,14 +2423,14 @@ impl NemochonkTarget {
         Ok(rows)
     }
 
-    /// One block of the exact products, which the host leads, at a position of a seat.
+    /// The last `wanted` hidden rows of one block of the exact products, which the host leads, at a position of a seat.
     pub(super) fn block(
         &mut self,
         team: &Team,
         seat: (usize, usize),
         tokens: &[u32],
-        last: bool,
-    ) -> io::Result<Option<Vec<f32>>> {
+        wanted: usize,
+    ) -> io::Result<Vec<f32>> {
         let rows = tokens.len();
         let embeddings = self.embedded(team, tokens, &[(seat.0, seat.1..seat.1 + rows)])?;
         self.retained.reserve(rows)?;
@@ -2134,11 +2448,11 @@ impl NemochonkTarget {
             seats: &mut self.seats,
             seat,
         };
-        let hidden = advance_rows(
+        advance_rows(
             team,
             &mut self.space,
             &embeddings,
-            rows - usize::from(last)..rows,
+            rows - wanted..rows,
             |layer, key| {
                 vectors
                     .get(layer.unwrap_or(NANO.layers))
@@ -2148,8 +2462,7 @@ impl NemochonkTarget {
             },
             &mut hands,
             || refused("a residual row is no number"),
-        )?;
-        Ok(last.then_some(hidden))
+        )
     }
 
     // ---- the seats -------------------------------------------------------------------------------
@@ -2162,7 +2475,7 @@ impl NemochonkTarget {
     pub(crate) fn acquire(&mut self, seat: usize) -> io::Result<bool> {
         self.known(seat)?;
         self.settle();
-        self.seats.acquire(seat)
+        Ok(self.seats.acquire(seat)? || self.take_back()? && self.seats.acquire(seat)?)
     }
 
     /// Promises a seat the blocks of its first `positions` positions, or answers what is missing with nothing taken. The seat
@@ -2182,7 +2495,10 @@ impl NemochonkTarget {
             self.lapse(seat);
         }
         let held = self.held[seat].position;
-        self.seats.promise(seat, positions, held)
+        match self.seats.promise(seat, positions, held)? {
+            Some(_) if self.take_back()? => self.seats.promise(seat, positions, held),
+            missing => Ok(missing),
+        }
     }
 
     /// Gives idle memory back where another workspace shares a card.
@@ -2192,6 +2508,9 @@ impl NemochonkTarget {
     /// A card's refusal.
     pub(crate) fn trim(&mut self) -> io::Result<()> {
         self.settle();
+        if self.seats.shared() {
+            self.take_back()?;
+        }
         self.seats.trim()
     }
 
@@ -2218,6 +2537,7 @@ impl NemochonkTarget {
         }
         self.settle();
         self.lapse(seat);
+        self.tried[seat] = None;
         let cleared = self.seats.clear(seat);
         match cleared {
             Ok(_) => self.held[seat] = Held::default(),
@@ -2231,6 +2551,7 @@ impl NemochonkTarget {
         self.known(seat)?;
         self.settle();
         self.lapse(seat);
+        self.tried[seat] = None;
         self.held[seat] = Held::default();
         let held = self.seats.held(seat);
         self.seats.promise(seat, 0, 0)?;
@@ -2247,6 +2568,16 @@ impl NemochonkTarget {
 
     /// Gives a seat its record and the blocks of its first `positions` positions, for a caller that did not promise them.
     pub(super) fn hold(&mut self, seat: usize, positions: usize) -> io::Result<()> {
+        match self.place(seat, positions) {
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory && self.take_back()? => {
+                self.place(seat, positions)
+            }
+            held => held,
+        }
+    }
+
+    /// [`Self::hold`] from what is free and idle alone.
+    fn place(&mut self, seat: usize, positions: usize) -> io::Result<()> {
         let short = |what: String| {
             let text = format!("NemoChonk: no room for {what}");
             io::Error::new(io::ErrorKind::OutOfMemory, text)
@@ -2281,6 +2612,7 @@ impl NemochonkTarget {
             seat,
             token: StepToken::Given(token),
             ask: StepAsk::Row,
+            left: None,
         });
         let answers = self.step(&rows.collect::<Vec<_>>())?;
         Ok(answers.into_iter().map(StepAnswer::row).collect())

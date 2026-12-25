@@ -3391,6 +3391,9 @@ pub(crate) struct DrafterPlan {
     /// **One drafting seat's ring on the drafter's card**, a record of the one budget where the backend states one
     /// ([`crate::backend::drafter_seat_record_bytes`]), zero otherwise.
     seat_ring: u64,
+    /// **The pool every card of the model keeps beside it, without which it never drafts** beside a lone prompt
+    /// ([`crate::backend::pool_a_drafter_drafts_in`]), zero where its backend states none.
+    drafting_pool: u64,
     /// **The window and the seats its device bytes were priced at** ([`PluginHost::reprice_drafter_at`]).
     priced_at: (u64, u32),
 }
@@ -5210,6 +5213,14 @@ impl PluginHost {
         Some(plans.remove(at).1)
     }
 
+    /// The pool a card keeps beside the drafter planned for the model called `name` before that drafts, zero with none
+    /// planned or stated ([`DrafterPlan::drafting_pool`]).
+    pub(crate) fn planned_drafters_pool(&self, name: &str) -> u64 {
+        let plans = self.drafter_plans.borrow();
+        let mut plans = plans.iter().filter(|(planned, _)| planned == name);
+        plans.next().map_or(0, |(_, plan)| plan.drafting_pool)
+    }
+
     /// **Puts a drafter plan [`Self::take_drafter_plan`] took back** for the model called `name`,
     /// for the load that follows (replacing any plan the name holds).
     pub(crate) fn restore_drafter_plan(&self, name: &str, plan: Option<DrafterPlan>) {
@@ -5311,7 +5322,7 @@ impl PluginHost {
     }
 
     /// Whether a drafter is planned for the model called `name`.
-    fn plans_a_drafter_for(&self, name: &str) -> bool {
+    pub(crate) fn plans_a_drafter_for(&self, name: &str) -> bool {
         self.drafter_plans
             .borrow()
             .iter()
@@ -6955,9 +6966,13 @@ impl PluginHost {
             (target.vocabulary, target.hidden, self.drafter_ranks.get()),
             self.drafter_ordinal.get().is_some() && !split_dspine,
         );
-        let mut host_bytes = crate::backend::drafter_host_bytes(self.chosen, &sizing)
-            .transpose()?
-            .unwrap_or(0);
+        let mut host_bytes = crate::backend::drafter_host_bytes(
+            self.chosen,
+            &sizing,
+            usize::try_from(seats).unwrap_or(usize::MAX),
+        )
+        .transpose()?
+        .unwrap_or(0);
         // (a DFlash drafter split by key heads holds its host tables, a selector's codebooks, on every rank)
         if split_dspine && matches!(sizing, crate::backend::DrafterSizing::DFlash(..)) {
             host_bytes = host_bytes.saturating_mul(rank_bytes.len() as u64);
@@ -6965,6 +6980,12 @@ impl PluginHost {
         let mapped_host_bytes =
             crate::backend::drafter_mapped_host_bytes(self.chosen, &sizing, window)
                 .saturating_mul(rank_bytes.len().max(1) as u64);
+        let lone = usize::try_from(window.min(LONE_PROMPT_ON_THE_CARD)).unwrap_or(usize::MAX);
+        let drafting_pool = crate::backend::pool_a_drafter_drafts_in(
+            self.chosen,
+            &sizing,
+            crate::window_reach(lone),
+        )?;
         // **The load's peak goes past the ceiling only where the memory past it holds it** (2026-11-16, as AMD's split
         // DSpine's): NVIDIA's sealed image stands from the drafter's seal through the target's load to the attach
         // beside everything the attach allocates, then it is given back; the plan charges the steady part to the
@@ -7021,6 +7042,7 @@ impl PluginHost {
                 load_peak,
                 snapshot_section,
                 seat_ring,
+                drafting_pool,
                 priced_at: (window, seats),
             }));
         }
@@ -7104,6 +7126,7 @@ impl PluginHost {
             load_peak,
             snapshot_section,
             seat_ring,
+            drafting_pool,
             priced_at: (window, seats),
         }))
     }
@@ -11162,6 +11185,7 @@ mod tests {
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            drafting_pool: 0,
             priced_at: (0, 0),
         };
         let prefetch = || super::DrafterPrefetch {
@@ -12053,6 +12077,7 @@ mod tests {
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            drafting_pool: 0,
             priced_at: (0, 0),
         };
         let shares = vec![1_000, 10, 20, 30];
@@ -12221,6 +12246,7 @@ mod tests {
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            drafting_pool: 0,
             priced_at: (0, 0),
         };
         super::drop_drafter_prefetches_unnamed_by(&[("bielik".to_owned(), plan)]);
@@ -12252,6 +12278,7 @@ mod tests {
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            drafting_pool: 0,
             priced_at: (0, 0),
         };
         let _lock = behaviour_lock();
@@ -14421,7 +14448,7 @@ mod drafter_candidate_tests {
         use crate::backend::{Backend, drafts_for_target, dspine_passed_over, serving_drafters};
         use tenta_serving::dflash::{
             DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH,
-            SERVING_MUSE_GLIMMER_DFLASH, SERVING_QWEN4_DFLASH,
+            SERVING_MUSE_GLIMMER_DFLASH, SERVING_NEMOCHONK_MTP, SERVING_QWEN4_DFLASH,
         };
         for target in [mixed_target(), mxfp4_target()] {
             let targets = std::slice::from_ref(&target);
@@ -14449,6 +14476,7 @@ mod drafter_candidate_tests {
                     SERVING_GEMMA4_12B_DFLASH,
                     SERVING_QWEN4_DFLASH,
                     SERVING_MUSE_GLIMMER_DFLASH,
+                    SERVING_NEMOCHONK_MTP,
                     SERVING_DEFAULT,
                 ],
                 "{target:?}: {ids:?}"
@@ -14469,6 +14497,7 @@ mod drafter_candidate_tests {
                 SERVING_GEMMA4_12B_DFLASH,
                 SERVING_QWEN4_DFLASH,
                 SERVING_MUSE_GLIMMER_DFLASH,
+                SERVING_NEMOCHONK_MTP,
                 SERVING_DEFAULT,
             ]
         );

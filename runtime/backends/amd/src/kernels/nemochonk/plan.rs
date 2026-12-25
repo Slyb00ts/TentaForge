@@ -224,6 +224,52 @@ impl HeadPlanes {
     pub(super) const fn words(&self) -> usize {
         self.normed.end()
     }
+
+    /// What the recurrence reads of `rows` rows of a layer: the projected ones, the convolved ones and their rates.
+    const fn read(heads: &Range<usize>, rows: usize) -> [RowPlane; 3] {
+        let own = heads.end - heads.start;
+        let projected = RowPlane {
+            first: 0,
+            stride: own * HEAD_LANES,
+            rows,
+        };
+        let convolved = projected.behind(own * HEAD_LANES);
+        [projected, convolved, convolved.behind(own * HEAD_RATES)]
+    }
+    /// The words of the rows that [`Self::outlasting`] keeps of a layer.
+    pub(super) const fn outlasting_words(heads: &Range<usize>, kept: usize) -> usize {
+        Self::read(heads, kept)[2].end()
+    }
+    /// The planes of a pass of up to `rows` whose inputs outlast it. They are the rows from `at` on of the `kept` ones a
+    /// layer has in front. What the pass alone reads lies `behind` words from there, which every layer may share. There are no
+    /// ones among them.
+    pub(super) const fn outlasting(
+        heads: &Range<usize>,
+        (kept, at): (usize, usize),
+        (behind, rows): (usize, usize),
+    ) -> Self {
+        let own = heads.end - heads.start;
+        let [projected, convolved, rates] = Self::read(heads, kept);
+        let beta = RowPlane {
+            first: behind,
+            stride: 128,
+            rows,
+        };
+        let gate = beta.behind(own * HEAD_WORDS);
+        let delta = gate.behind(own * HEAD_WORDS);
+        let gated = delta.behind(own * HEAD_WORDS);
+        Self {
+            projected: projected.from(at),
+            beta,
+            gate,
+            convolved: convolved.from(at),
+            rates: rates.from(at),
+            delta,
+            gated,
+            normed: gated.behind(if heads.start == 0 { DELTA_WORDS } else { 0 }),
+            ones: 0,
+        }
+    }
 }
 
 impl HeadPlanes {
@@ -711,6 +757,8 @@ pub(super) const RECURRENT_MATRICES: [super::price::MatrixShape; 6] = [
 #[derive(Clone, Debug)]
 pub(super) struct RecurrentHome {
     pub(super) heads: Range<usize>,
+    /// The number of the layer among the recurrent ones.
+    pub(super) ordinal: usize,
     /// q, k, v, beta and gate: the runs [`head_runs`] gives.
     pub(super) inputs: [Vec<ProductMatrix>; 5],
     /// The block's own [`HeadPlanes`].

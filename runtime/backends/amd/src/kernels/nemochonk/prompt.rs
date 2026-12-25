@@ -1,7 +1,7 @@
 // =============================================================================
 // File: prompt.rs
 // Description: The prompts of a NemoChonk target's seats: which rows go into one block, and a call that stops behind a layer and goes on later.
-// Example: let rows = loop { if let Some(rows) = target.prompt(&[SeatPrompt { seat, tokens, last }], left)? { break rows } };
+// Example: let rows = loop { if let Some(rows) = target.prompt(&[SeatPrompt { seat, tokens, last, left: None }], time)? { break rows } };
 // =============================================================================
 
 //! **One call** takes the next tokens of several seats. On the matrix units they share blocks of up to 2,048 rows and [`BLOCK_RUNS`]
@@ -16,6 +16,7 @@
 //! is emptied.
 
 use super::block::BLOCK_RUNS;
+use super::drafts::LeftRows;
 use super::host::Team;
 use super::lead::BlockRun;
 use super::plan;
@@ -35,6 +36,8 @@ pub(crate) struct SeatPrompt<'a> {
     pub(crate) tokens: &'a [u32],
     /// Whether the last token's vocabulary row is asked for.
     pub(crate) last: bool,
+    /// Where the normed hidden rows of the last tokens go that the prediction head reads.
+    pub(crate) left: Option<LeftRows>,
 }
 
 /// A row of the vocabulary for each run or row that asked for one and met no value that is no number.
@@ -90,6 +93,7 @@ struct Asked {
     first: usize,
     tokens: Vec<u32>,
     last: bool,
+    left: Option<LeftRows>,
     /// The last hidden row, once its block has ended, or the vocabulary row of the last token that was stepped.
     hidden: Option<Vec<f32>>,
     row: Option<Vec<f32>>,
@@ -107,11 +111,21 @@ pub(super) struct PromptCall {
     begun: bool,
 }
 
+impl Asked {
+    /// The rows of a part of the run that are left for the prediction head: the first of them in the part, and where they go.
+    fn left_of(&self, part: &BlockRun) -> Option<(usize, LeftRows)> {
+        let first = part.first - self.first;
+        let left = self.left?;
+        left.within(first..first + part.rows, self.tokens.len())
+    }
+}
+
 impl PromptCall {
     /// Whether it is the call of these runs.
     fn is_of(&self, runs: &[SeatPrompt<'_>]) -> bool {
         let same = |(held, run): (&Asked, &SeatPrompt<'_>)| {
-            (held.seat, held.last) == (run.seat, run.last) && held.tokens == run.tokens
+            (held.seat, held.last, held.left) == (run.seat, run.last, run.left)
+                && held.tokens == run.tokens
         };
         self.runs.len() == runs.len() && self.runs.iter().zip(runs).all(same)
     }
@@ -286,6 +300,7 @@ impl NemochonkTarget {
             first: self.position(run.seat),
             tokens: run.tokens.to_vec(),
             last: run.last,
+            left: run.left,
             hidden: None,
             row: None,
             dead: self.ended(run.seat),
@@ -342,6 +357,14 @@ impl NemochonkTarget {
                         &run.tokens[part.first - run.first..][..part.rows]
                     });
                     let tokens = tokens.copied().collect::<Vec<_>>();
+                    let mut before = 0;
+                    let left = parts.iter().filter_map(|(of, part)| {
+                        let start = before;
+                        before += part.rows;
+                        let (first, left) = runs[*of].left_of(part)?;
+                        Some((start + first, left))
+                    });
+                    let left = left.collect::<Vec<_>>();
                     let parts = parts.iter().map(|(_, part)| *part).collect::<Vec<_>>();
                     let places = parts
                         .iter()
@@ -357,7 +380,7 @@ impl NemochonkTarget {
                         &team,
                         bound,
                         &self.seats,
-                        &parts,
+                        (&parts, &left),
                         (&embeddings, self.width),
                     )?;
                     *begun = true;
@@ -396,15 +419,28 @@ impl NemochonkTarget {
             }
             if self.tiled {
                 let seat = (part.seat, part.first);
-                run.hidden = self.block(&team, seat, &run.tokens[within], last)?;
+                let left = run.left_of(part).map(|(_, left)| left);
+                let wanted = left.map_or(0, LeftRows::rows).max(usize::from(last));
+                let hidden = self.block(&team, seat, &run.tokens[within], wanted)?;
+                if let (Some(left), Some(head)) = (left, &mut self.head) {
+                    let rows = left.rows() * STREAM_WORDS;
+                    head.write(left, &hidden[hidden.len() - rows..])?;
+                }
+                run.hidden = last.then(|| hidden[hidden.len() - STREAM_WORDS..].to_vec());
                 continue;
             }
             for (position, &token) in (part.first..).zip(&run.tokens[within]) {
+                let own = BlockRun {
+                    first: position,
+                    rows: 1,
+                    ..*part
+                };
                 let row = NextToken {
                     seat: part.seat,
                     position,
                     token: StepToken::Given(token),
                     ask: StepAsk::Row,
+                    left: run.left_of(&own).map(|(_, left)| left.row(0)),
                 };
                 run.row = self.stepped(&[row], false)?.pop().and_then(StepAnswer::row);
                 run.dead = run.row.is_none();
@@ -462,7 +498,13 @@ impl NemochonkTarget {
         last: bool,
         most: usize,
     ) -> io::Result<Option<Vec<f32>>> {
-        let rows = self.prompt_of(&[SeatPrompt { seat, tokens, last }], None, most)?;
+        let run = SeatPrompt {
+            seat,
+            tokens,
+            last,
+            left: None,
+        };
+        let rows = self.prompt_of(&[run], None, most)?;
         Ok(rows.and_then(|mut rows| rows.pop().flatten()))
     }
 }
@@ -510,6 +552,7 @@ fn a_call_packs_its_runs_into_blocks_and_cuts_a_lone_one_at_their_multiples() {
         first,
         tokens: vec![0; rows],
         last: true,
+        left: None,
         hidden: None,
         row: None,
         dead: false,

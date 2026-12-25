@@ -1138,6 +1138,7 @@ pub(super) fn homes(
                 runs.extend(own.map(|run| run_of(whole, rank, run)));
             }
             RecurrentHome {
+                ordinal: 0,
                 inputs,
                 planes: 0,
                 history: state + heads.len() * HEAD_STATE * 4,
@@ -1336,6 +1337,7 @@ fn a_part_of_no_whole_heads_is_refused() {
         }
         RecurrentHome {
             heads,
+            ordinal: 0,
             inputs,
             planes: 0,
             history: 0,

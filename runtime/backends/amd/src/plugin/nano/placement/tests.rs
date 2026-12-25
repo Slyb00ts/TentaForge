@@ -63,13 +63,14 @@ fn a_working_set_names_every_part() {
     assert_eq!(budget.attributed_bytes(), budget.budgeted);
     let cards = quote.cards().unwrap();
     let runner = RUNNER.map(|bytes| bytes.next_multiple_of(4096));
+    let code = runner.iter().sum::<u64>();
     let busier = cards.iter().map(|held| held.working).max().unwrap();
-    assert_eq!(budget.bytes, busier + runner.iter().sum::<u64>());
-    let state = |held: &super::super::NemochonkHolding| held.seats[0] + held.seats[2];
-    assert_eq!(
-        whole.bytes - budget.bytes,
-        cards.iter().map(state).max().unwrap()
-    );
+    assert_eq!(budget.bytes, busier + code);
+    // With the seats' state another card may be the busier one.
+    let states = cards
+        .iter()
+        .map(|held| held.working + held.seats[0] + held.seats[2] + held.waiting);
+    assert_eq!(whole.bytes, states.max().unwrap() + code);
 }
 
 /// What a host is told of the model's window holds for every seat. Only the second card has planes for a choice of

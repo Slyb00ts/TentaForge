@@ -13,8 +13,9 @@
 //! the plan requires, prompts of several seats in one call that may stop behind a layer, steps of several seats, and one
 //! step queued behind another with the picks made on the card. Everything else is refused by name: another count or kind
 //! of cards, a span by layers, a member of a group across processes, emulated ranks, weights or cache outside the cards,
-//! and a plan that requires arithmetic this engine does not have. A seat is not rewound, copied, parked, verified or given
-//! images.
+//! and a plan that requires arithmetic this engine does not have. A seat is not rewound, copied, parked or given images.
+//! Where the plan names verify lanes and the steps read codes, seats run several tokens at once and keep as many as the host
+//! says, and the model's own prediction head may stand beside the target ([`drafting`]).
 //!
 //! **A row that met a value that is no number** ends its seat and no other one: its vocabulary row is answered as `NaN`, its
 //! pick as the record of no token, and so is every later one until the host empties the seat.
@@ -29,20 +30,21 @@ use crate::kernels::chunk::{
     KvPool, KvPoolSize, Placement, settle_card,
 };
 use crate::kernels::nemochonk::{
-    BLOCK_POSITIONS, NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats,
-    NemochonkTarget, NemochonkUpload, PAIR_CARDS, SeatPrompt, Shortage, StepAnswer, StepAsk,
-    StepAsked, StepToken, VocabularyRows, WINDOW,
+    BLOCK_POSITIONS, MOST_STEP_ROWS, NemochonkAllowance, NemochonkHolding, NemochonkQuote,
+    NemochonkSeats, NemochonkTarget, NemochonkUpload, PAIR_CARDS, SeatPrompt, Shortage, StepAnswer,
+    StepAsk, StepAsked, StepToken, VocabularyRows, WINDOW,
 };
 use crate::kernels::precision::{GroupExchange, ModelPrecision};
 use crate::kernels::qwen::DispatchRunner;
 use crate::kernels::schedule::{
-    CHAIN_SOURCE_NONE, ChainRefused, LedgerShare, RowAnswer, pool_account,
+    CHAIN_SOURCE_NONE, ChainRefused, LedgerShare, RowAnswer, plain_speculative, pool_account,
 };
 use crate::kernels::working::CHUNK_TOKENS;
-use crate::memory::{MappedPool, PoolLedger, RetentionReport};
+use crate::memory::{MappedPool, MemoryBuffer, PoolLedger, RetentionReport};
 use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, load_refusal};
 use crate::plugin::image_rows::ImageFeed;
 use crate::submit::{DeviceMemory, NativeContext};
+use drafting::Drafting;
 use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
@@ -50,7 +52,7 @@ use tenta_core_types::ContentHash;
 use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
     GreedyPickRepr, PrecisionRoleRepr as Role, SampledPickRepr, SamplingParamsRepr,
-    WorkspacePolicyRepr as Policy, precision_role as role,
+    SpeculativePickRepr, WorkspacePolicyRepr as Policy, precision_role as role,
 };
 use tenta_execution_artifact::{
     ExecutionManifest, NEMOCHONK_PROFILE_NAME, ResidentMetadataContext,
@@ -218,10 +220,12 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
             {
                 Some(same)
             }
-            // These three have no spelling for none, and the lanes are never a plan's to size.
-            role::KV_HOST_STORE | role::MOVE_POOL | role::KV_DISK_STORE | role::VERIFY_LANES => {
-                None
+            // Zero lanes are no room for a verify's rows, and any other count is the room there is.
+            role::VERIFY_LANES => {
+                (entry.encoding == Role::NATIVE && entry.parameters[1..] == [0; 3]).then_some(same)
             }
+            // These three have no spelling for none.
+            role::KV_HOST_STORE | role::MOVE_POOL | role::KV_DISK_STORE => None,
             role::LONE_DECODE_ROW | role::DELTA_RULE_PRODUCT => None,
             _ => (known && entry.encoding == Role::NATIVE && entry.parameters == [0; 4])
                 .then_some(same),
@@ -257,18 +261,24 @@ fn codes_a_step(entry: &Role) -> bool {
         && (entry.encoding, entry.parameters) == (PLAN_INT16, [0; 4])
 }
 
+/// Whether an entry asks for lanes that verify drafts. A plan that names none gets none.
+fn verifies(entry: &Role) -> bool {
+    entry.role == role::VERIFY_LANES && entry.parameters[0] > 0
+}
+
 /// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations and its steps on INT16 ones where
 /// `quote` says so. A file with a matrix of a type that has no such product, and a pair without room for the planes of
-/// one, keep the exact products.
+/// one, keep the exact products. Only steps on codes verify drafts, where both cards have room for the rows of one.
 ///
 /// # Errors
 ///
-/// Such a load under a plan that requires the codes.
+/// Such a load under a plan that requires the codes or the lanes.
 fn settled(answers: Vec<Role>, quote: &NemochonkQuote) -> Result<Vec<Role>, String> {
     let answers = answers.into_iter().map(|answer| {
         let what = match () {
             () if codes_a_prompt(&answer) && !quote.units() => "INT8 prompt activations",
             () if codes_a_step(&answer) && !quote.coded() => "INT16 decode activations",
+            () if verifies(&answer) && !quote.tries() => "verify lanes",
             () => return Ok(answer),
         };
         if answer.requirement == Role::REQUIRED {
@@ -397,6 +407,7 @@ fn priced(
         positions: usize::try_from(positions).unwrap_or(usize::MAX),
         units: answers.iter().any(codes_a_prompt),
         coded: answers.iter().any(codes_a_step),
+        tries: answers.iter().any(verifies),
         requested: &cache(plan),
         effective: &cache(answers),
     };
@@ -573,6 +584,8 @@ impl NanoLoad {
         let Self { upload, held } = self;
         Ok(NanoResidentPair {
             target: upload.finish().map_err(|error| load_refusal(&error))?,
+            image: None,
+            drafting: Drafting::default(),
             chained: VecDeque::new(),
             held,
         })
@@ -610,6 +623,9 @@ fn budget_of(
 /// dropped, before the accounts and the cards go.
 pub struct NanoResidentPair {
     target: NemochonkTarget,
+    /// The prediction head's image on the last card, which the target reads.
+    image: Option<MemoryBuffer>,
+    drafting: Drafting,
     /// Which rows of each step under way ask for a sampled pick.
     chained: VecDeque<Vec<bool>>,
     held: Held,
@@ -623,6 +639,8 @@ pub(crate) struct NanoChunk<'a> {
     pub(crate) tokens: &'a [u32],
     /// Whether the last token's vocabulary row is asked for.
     pub(crate) last: bool,
+    /// Where the prompt it belongs to ends, if the host said so.
+    pub(crate) prompt_end: Option<usize>,
 }
 
 /// The next token of a seat and its position.
@@ -657,6 +675,16 @@ impl NanoResidentPair {
         self.target.codes_steps()
     }
 
+    /// How many seats one verify takes, none where its rows have no room.
+    pub(crate) fn verify_lanes(&self) -> usize {
+        let (seats, _) = self.target.shape();
+        if self.target.may_try() {
+            seats.min(MOST_STEP_ROWS)
+        } else {
+            0
+        }
+    }
+
     /// Whether a step may go behind one that is under way.
     pub(crate) fn chains(&self) -> bool {
         self.target.chains()
@@ -679,8 +707,8 @@ impl NanoResidentPair {
     ///
     /// # Errors
     ///
-    /// Another first position, no tokens, more than the window has room for, or a token outside the vocabulary. An
-    /// engine that broke off answers that it is lost.
+    /// Another first position, no tokens, more than the window has room for, a token outside the vocabulary, or a seat
+    /// whose last verify waits for its commit. An engine that broke off answers that it is lost.
     pub(crate) fn admit(&self, seat: usize, first: u64, tokens: &[u32]) -> AmdPluginResult<()> {
         if self.target.failed() {
             return Err(AmdPluginRefusal::SpannedModelFenced(
@@ -688,6 +716,11 @@ impl NanoResidentPair {
             ));
         }
         admit_first(first, self.position(seat))?;
+        if first > 0 && self.target.waits(seat) {
+            return Err(AmdPluginRefusal::StepRefused(format!(
+                "the last rows of seat {seat} wait for their commit"
+            )));
+        }
         self.target
             .admit_at(usize::try_from(first).unwrap_or(usize::MAX), tokens)
             .map_err(|error| AmdPluginRefusal::StepRefused(error.to_string()))
@@ -723,6 +756,7 @@ impl NanoResidentPair {
             first,
             tokens,
             last,
+            prompt_end: None,
         };
         let ran = self.prompt(&[chunk], None)?;
         let (rows, took) = ran.ok_or_else(|| nano_refused("stop in a prompt nobody waits for"))?;
@@ -752,14 +786,21 @@ impl NanoResidentPair {
         for chunk in chunks {
             self.start_at(chunk.seat, chunk.first)?;
         }
-        let runs = chunks.iter().map(|chunk| SeatPrompt {
+        let places = self.drafting.opens_call(&self.target, chunks);
+        let runs = chunks.iter().zip(places).map(|(chunk, left)| SeatPrompt {
             seat: chunk.seat,
             tokens: chunk.tokens,
             last: chunk.last,
+            left,
         });
         let runs = runs.collect::<Vec<_>>();
-        let rows = self.target.prompt(&runs, left);
-        let rows = rows.map_err(|error| self.refusal(&error))?;
+        let rows = self.target.prompt(&runs, left).map_err(|error| {
+            self.drafting.drop_call(runs[0].seat);
+            self.refusal(&error)
+        })?;
+        if rows.is_some() {
+            self.drafting.ends_call();
+        }
         Ok(rows.map(|rows| (rows, began.elapsed())))
     }
 
@@ -784,8 +825,11 @@ impl NanoResidentPair {
                     RowAnswer::Row(_) => StepAsk::Row,
                     RowAnswer::Pick(_) => StepAsk::Greedy,
                     RowAnswer::Sampled(params, _) => StepAsk::Sampled(*params),
-                    RowAnswer::Speculative(..) => return Err(nano_refused("verify pass")),
+                    RowAnswer::Speculative(..) => {
+                        return Err(nano_refused("step that judges a proposal"));
+                    }
                 },
+                left: None,
             });
         }
         if rows.len() != answers.len() || rows.len() != steps.len() {
@@ -797,8 +841,10 @@ impl NanoResidentPair {
         for step in steps {
             self.start_at(step.seat, step.position)?;
         }
+        let placed = self.drafting.step(&self.target, &mut rows);
         let answered = self.target.step(&rows);
         let answered = answered.map_err(|error| self.refusal(&error))?;
+        self.drafting.stepped(placed, &answered);
         for (into, answer) in answers.iter_mut().zip(answered) {
             put(into, answer)?;
         }
@@ -841,8 +887,10 @@ impl NanoResidentPair {
                     row => StepToken::Picked(row as usize),
                 },
                 ask: draw.map_or(StepAsk::Greedy, StepAsk::Sampled),
+                left: None,
             });
         }
+        let placed = self.drafting.step(&self.target, &mut rows);
         if let Err(error) = self.target.start(&rows) {
             return Err(if self.target.failed() {
                 ChainRefused::Failed(error)
@@ -852,6 +900,7 @@ impl NanoResidentPair {
         }
         let sampled = draws.iter().map(Option::is_some);
         self.chained.push_back(sampled.collect());
+        self.drafting.queued(placed);
         Ok(())
     }
 
@@ -863,6 +912,7 @@ impl NanoResidentPair {
     pub(crate) fn complete_chained(&mut self) -> io::Result<(Vec<ChainedPick>, Duration)> {
         let kinds = self.chained.pop_front().unwrap_or_default();
         let (answers, took) = self.target.finish()?;
+        self.drafting.landed(&answers);
         let picks = answers
             .into_iter()
             .zip(kinds)
@@ -870,7 +920,9 @@ impl NanoResidentPair {
                 StepAnswer::Greedy(pick) => Ok(ChainedPick::Greedy(pick)),
                 StepAnswer::Sampled(pick) => Ok(ChainedPick::Sampled(pick)),
                 StepAnswer::NoNumber => Ok(tenta_pool_runtime::tickets::no_token_record(sampled)),
-                StepAnswer::Row(_) => Err(io::Error::other("a queued step answered a row")),
+                StepAnswer::Row(_) | StepAnswer::Judged(_) => Err(io::Error::other(
+                    "a queued step answered more than its pick",
+                )),
             });
         Ok((picks.collect::<io::Result<_>>()?, took))
     }
@@ -938,13 +990,16 @@ impl NanoResidentPair {
     pub(crate) fn empty(&mut self, seat: usize) -> AmdPluginResult<usize> {
         let given = self.target.reset(seat);
         let given = given.map_err(|error| self.refusal(&error))?;
+        self.drafting.forget(seat);
         Ok(given * HOST_BLOCKS)
     }
 
     /// Takes a seat's record and all its blocks back.
     pub(crate) fn retire(&mut self, seat: usize) -> AmdPluginResult<()> {
         let given = self.target.retire(seat);
-        given.map(|_| ()).map_err(|error| self.refusal(&error))
+        given.map_err(|error| self.refusal(&error))?;
+        self.drafting.begin(seat);
+        Ok(())
     }
 
     /// Whether the target writes the image rows of a vision tower into a prompt.
@@ -982,6 +1037,7 @@ impl NanoResidentPair {
     /// Drops the prompt call that stopped, if the seat is one of its.
     pub(crate) fn drop_stopped(&mut self, seat: usize) {
         self.target.lapse(seat);
+        self.drafting.drop_call(seat);
     }
 
     /// Gives idle memory back where another workspace shares a card.
@@ -1039,7 +1095,7 @@ impl NanoResidentPair {
         shares
             .map(|((mapped, card), held)| {
                 let resident = card.resident();
-                let seats = mapped.unwrap_or_else(|| held.seats.iter().sum());
+                let seats = mapped.unwrap_or_else(|| held.seats.iter().sum::<u64>() + held.waiting);
                 let plan = Placement::reported(
                     card.opened_with(),
                     card.device_memory()?.available(),
@@ -1119,6 +1175,13 @@ fn put(into: &mut RowAnswer<'_>, answer: StepAnswer) -> AmdPluginResult<()> {
         (RowAnswer::Sampled(params, into), StepAnswer::NoNumber) => {
             **into = SampledPickRepr::of_row(&[f32::NAN], params);
         }
+        (RowAnswer::Speculative(_, _, into), StepAnswer::Judged(pick)) => **into = pick,
+        (RowAnswer::Speculative(_, _, into), StepAnswer::Sampled(pick)) => {
+            **into = plain_speculative(pick);
+        }
+        (RowAnswer::Speculative(params, _, into), StepAnswer::NoNumber) => {
+            **into = SpeculativePickRepr::of_row(&[f32::NAN], params, None);
+        }
         _ => {
             return Err(AmdPluginRefusal::MalformedStepPayload(
                 "a step answered another kind than the word asked for",
@@ -1133,6 +1196,7 @@ fn lost(error: &io::Error) -> AmdPluginRefusal {
     AmdPluginRefusal::SpannedModelFenced(error.to_string())
 }
 
+mod drafting;
 pub(crate) mod placement;
 
 #[cfg(test)]

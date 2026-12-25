@@ -20,9 +20,9 @@ use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS};
 
 /// The most rows of one step.
-pub(super) const MOST_STEP_ROWS: usize = 32;
+pub(crate) const MOST_STEP_ROWS: usize = 32;
 /// Waves of one head in the delta rule.
-const HEAD_WAVES: usize = 16;
+pub(super) const HEAD_WAVES: usize = 16;
 
 fn packet(
     program: Program,
@@ -41,7 +41,7 @@ fn packet(
 }
 
 /// A count of units a row has, and the number by which a program divides a workgroup by it.
-fn divided(units: usize) -> u64 {
+pub(super) fn divided(units: usize) -> u64 {
     units as u64 | (tile_magic(units) << 32)
 }
 

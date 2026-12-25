@@ -2915,6 +2915,28 @@ impl SlotArena {
         self.pieces.get(slot).is_some_and(Option::is_some)
     }
 
+    /// Lets another card reach a slot's memory ([`MemoryBuffer::map_into_peer`]) until [`Self::unshare`], which comes before
+    /// the slot is unmapped or the arena goes.
+    pub(crate) fn share(&self, slot: usize, peer: &NativeContext) -> io::Result<()> {
+        self.piece(slot)?.map_into_peer(peer)
+    }
+
+    /// Ends [`Self::share`]. Nothing the other card runs names the slot any more. Behind a refusal the arena has to stay with
+    /// the process.
+    pub(crate) fn unshare(&self, slot: usize, peer: &NativeContext) -> io::Result<()> {
+        self.piece(slot)?.unmap_from_peer(peer)
+    }
+
+    fn piece(&self, slot: usize) -> io::Result<&MemoryBuffer> {
+        let piece = self.pieces.get(slot).and_then(Option::as_ref);
+        piece.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a slot with no memory to share",
+            )
+        })
+    }
+
     /// Slots with memory behind them now, on the card or in host memory.
     #[must_use]
     pub fn mapped(&self) -> usize {

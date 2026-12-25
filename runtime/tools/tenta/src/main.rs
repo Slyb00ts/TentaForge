@@ -10686,6 +10686,14 @@ fn span_cards(
                 headrooms.first().copied().unwrap_or(0),
                 (cached, granule),
             )?
+        } else if precision::names_pool_accounting() {
+            ranks_pool(
+                &held_weights,
+                exchange,
+                cached,
+                (per_block, granule),
+                &devices,
+            )?
         } else {
             // a planned tower is off its card's free memory, and takes the room of a rank lighter than the busiest first
             let cards =
@@ -10924,6 +10932,26 @@ fn tensor_pool_rows(block: &tenta_serving::plugin::KvBlockBytesRepr) -> io::Resu
     Ok(block.cache_layers)
 }
 
+/// **The pool, in blocks, of a tensor group under the one byte budget**: each card holds its own rank's weights, as the budget
+/// counts them behind it, and not the busiest rank's ([`tensor_pool`]). NemoChonk Nano's second R9700 holds 2.3 GB less of the
+/// model than the first and all of its prediction head (2.4 GB), so charged the first one's weights it had no room.
+///
+/// # Errors
+/// A card with no room for one block.
+fn ranks_pool(
+    weights: &[u64],
+    exchange: u64,
+    cached: u64,
+    block: (u64, u64),
+    devices: &[StageDevice],
+) -> io::Result<u64> {
+    weights
+        .iter()
+        .zip(devices)
+        .map(|(weights, device)| tensor_pool(&[*weights], exchange, cached, block, &[*device]))
+        .try_fold(u64::MAX, |least, own| Ok(least.min(own?)))
+}
+
 /// **A tensor group's pool by the per-rank ledger** (`--diagnostics rank-ledger`, the memory plan's section 4, until the
 /// one-budget pool kind is the host's own in S2): every rank is charged what the backend's `get_tensor_placement` answered
 /// for it, the pool is the least blocks any rank holds (one block id space), and each rank's spare bytes are printed. The
@@ -10957,6 +10985,51 @@ fn rank_ledger_pool(
         );
     }
     Ok(ledger.blocks)
+}
+
+/// **[`span_plan`], with a drafter the operator did not write left out where the cards have no room beside it**, as a model on
+/// one card is planned ([`planned_without_an_unwritten_drafter`]), and where the pool they keep is too small for it to draft
+/// ([`room_to_draft`]). The last of two R9700s holds NemoChonk Nano's prediction head or its vision tower beside the MXFP4
+/// file, never both, so a start with `--mmproj` serves pictures without the head.
+fn span_beside_a_drafter(
+    arguments: &Arguments,
+    host: &plugin_session::PluginHost,
+    artifact: (&plugin_session::PreparedModel, bool),
+    seats: usize,
+    context: usize,
+    pool: KvPoolSize,
+) -> io::Result<Option<plugin_session::SpanPlan>> {
+    let name = arguments.models[0].name.as_str();
+    planned_without_an_unwritten_drafter(
+        (arguments.drafter_forced, host.plans_a_drafter_for(name)),
+        name,
+        || leave_the_drafter_out(host, name),
+        || {
+            let span = span_plan(arguments, host, artifact, seats, context, pool)?;
+            if let (false, Some(span)) = (arguments.drafter_forced, &span) {
+                room_to_draft(span.pool, host.planned_drafters_pool(name))?;
+            }
+            Ok(span)
+        },
+    )
+}
+
+/// **Whether a drafter nobody wrote would draft in the pool a card keeps beside it**: `least` is what its backend asks for
+/// (`backend::pool_a_drafter_drafts_in`), zero for nothing. With a smaller pool it would take the seats' memory and give
+/// nothing for it.
+///
+/// # Errors
+/// A pool under it, by both figures.
+fn room_to_draft(pool: KvPoolSize, least: u64) -> io::Result<()> {
+    match pool {
+        KvPoolSize::FitBudget(bytes) if bytes < least => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the drafter leaves the pool {bytes} bytes a card, and it drafts from {least} on"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// **The cards one model is spanned across, and where its layers divide** (ABI 21 group 23,
@@ -14800,7 +14873,7 @@ fn execute_admitted_server(
             Some(budget) => KvPoolSize::FitBudget(budget),
             None => declared_pool(arguments)?,
         };
-        span_plan(
+        span_beside_a_drafter(
             arguments,
             &host,
             (&admitted[0].2, admitted[0].1),
@@ -16561,10 +16634,13 @@ fn leave_the_drafter_out(host: &plugin_session::PluginHost, name: &str) -> bool 
 
 /// **Whether a plan's refusal is for room** (the review of 6cd29f323, Low 2): an `InvalidInput` whose sentence is
 /// one of the plan's room sentences (the ceiling's `cannot hold model`, the host tier's `does not fit`, a pool's or a
-/// budget's), never another invalid input (a flag, a shape, a spill directory). Only such a refusal leaves an
-/// unwritten drafter out and names a written one.
+/// budget's), never another invalid input (a flag, a shape, a spill directory); or a tensor group's card with no room for
+/// its shards and a block. Only such a refusal leaves an unwritten drafter out and names a written one.
 fn is_a_room_refusal(refusal: &io::Error) -> bool {
     let said = refusal.to_string();
+    if refusal.kind() == io::ErrorKind::OutOfMemory {
+        return said.contains("a card of this group has no room for its shards");
+    }
     refusal.kind() == io::ErrorKind::InvalidInput
         && [
             "cannot hold model",
@@ -20732,7 +20808,7 @@ fn execute_one_model(
     }
     // **The cards one model spans, read and divided before the first card's report** (ABI 21
     // group 23): the load then begins on the first of them.
-    let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?;
+    let span = span_beside_a_drafter(arguments, &host, (&artifact, mixed), seats, context, pool)?;
     let reports = host.placement_reports(
         &[(
             arguments.models[0].name.as_str(),
@@ -22610,12 +22686,12 @@ fn precision_of(
                 entry.parameters[2] = word as u64;
             }
         }
-        if arguments.backend.plans_verify_lanes() {
+        let one_nano = matches!(
+            classes.as_slice(),
+            [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano
+        );
+        if arguments.backend.plans_verify_lanes(one_nano) {
             // (without a drafter nothing asks it for a verify, so its working set has no room for one)
-            let one_nano = matches!(
-                classes.as_slice(),
-                [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano
-            );
             precision::insert_in_role_order(
                 &mut plan,
                 precision::verify_lanes_request(
@@ -23301,6 +23377,71 @@ mod tests {
         );
         block.cache_layers = 0;
         assert!(super::tensor_pool_rows(&block).is_err());
+    }
+
+    /// **A card that holds less of the model has the room for a drafter**: the pool is the least that any card has beside its
+    /// own rank's weights, and a card without room for a block refuses the start. **Mutation caught:** every card charged the
+    /// busiest rank's weights refuses the first group.
+    #[test]
+    fn under_one_budget_a_card_is_charged_its_own_ranks_weights() {
+        const GIB: u64 = 1 << 30;
+        let card = |free| tenta_serving::stages::StageDevice { free, fixed: GIB };
+        // the second card holds a drafter of 3 GiB
+        let cards = [card(30 * GIB), card(27 * GIB)];
+        let (weights, block) = ([27 * GIB, 24 * GIB], (GIB / 64, 0));
+        assert_eq!(
+            super::ranks_pool(&weights, 0, 1, block, &cards).unwrap(),
+            128
+        );
+        assert!(tenta_serving::stages::tensor_pool(&weights, 0, 1, block, &cards).is_err());
+        let full = [card(30 * GIB), card(25 * GIB)];
+        assert!(super::ranks_pool(&weights, 0, 1, block, &full).is_err());
+    }
+
+    /// **A drafter that nobody wrote leaves a card of a group its room**: a tower on the drafter's card fills it, so the plan
+    /// is asked again without the drafter. A written one keeps the refusal, which names it. **Mutation caught:** the group's
+    /// refusal no longer one for room, the drafter left out of the second plan, or a road that plans the span without it.
+    #[test]
+    fn a_group_with_no_room_beside_a_tower_starts_without_an_unwritten_drafter() {
+        const GIB: u64 = 1 << 30;
+        let (weights, block) = ([27 * GIB, 24 * GIB], (GIB / 64, 0));
+        let drafter = std::cell::Cell::new(3 * GIB);
+        let plan = || {
+            let card = |free| tenta_serving::stages::StageDevice { free, fixed: GIB };
+            let cards = [card(30 * GIB), card(27 * GIB - drafter.get())];
+            super::ranks_pool(&weights, 0, 1, block, &cards)
+        };
+        let leave_out = || drafter.replace(0) > 0;
+        let written =
+            super::planned_without_an_unwritten_drafter((true, true), "nano", leave_out, plan);
+        let said = written.expect_err("no room").to_string();
+        assert!(said.contains("`--drafter on` keeps"), "{said}");
+        assert_eq!(drafter.get(), 3 * GIB);
+        let planned =
+            super::planned_without_an_unwritten_drafter((false, true), "nano", leave_out, plan);
+        assert_eq!((planned.unwrap(), drafter.get()), (128, 0));
+
+        // a card with room for the drafter and too small a pool beside it
+        let room = |bytes| super::room_to_draft(super::KvPoolSize::FitBudget(bytes), 470);
+        let short = room(469).expect_err("never drafts");
+        assert!(super::is_a_room_refusal(&short), "{short}");
+        assert!(
+            room(470).is_ok() && super::room_to_draft(super::KvPoolSize::FitDevice, 470).is_ok()
+        );
+
+        let source = include_str!("main.rs");
+        let code = source.split_once("\n#[cfg(test)]").expect("the tests").0;
+        let calls = |name: &str| code.matches(name).count();
+        assert_eq!(
+            calls(" span_beside_a_drafter("),
+            3,
+            "its definition, `serve` and a command"
+        );
+        assert_eq!(
+            calls(" span_plan("),
+            2,
+            "its definition and the plan beside a drafter"
+        );
     }
 
     /// **Every family keeps the engine it had, and Gemma 4's text block is the dense decoders'** (the owner's order of
@@ -39045,7 +39186,7 @@ fn one_budget_applies(",
         // allowance the check did not answer.
         assert!(
             one_model.contains(
-                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; if agreement_uses_server_budget(arguments, &host)? { install_agreement_ram(arguments)?; return execute_admitted_server(arguments, host, sources); } // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; note_models_without_a_seat_image(arguments, &[artifact.shape()]); // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), host_projection( arguments, artifact.as_ref(), &reports, 0, one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
+                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; if agreement_uses_server_budget(arguments, &host)? { install_agreement_ram(arguments)?; return execute_admitted_server(arguments, host, sources); } // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; note_models_without_a_seat_image(arguments, &[artifact.shape()]); // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_beside_a_drafter(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), host_projection( arguments, artifact.as_ref(), &reports, 0, one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
             ),
             "the one-model root does not read the device's reports and run the one pre-load \
              check on every road, or its plan does not take the allowance it resolved"

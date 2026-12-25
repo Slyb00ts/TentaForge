@@ -1,27 +1,34 @@
 // =============================================================================
 // File: nano_card_tests.rs
-// Description: NemoChonk Nano on two R9700s through the plugin's own words: refused starts that take nothing, one load, prompts and steps held to the engine's answers, and the cards given back.
+// Description: NemoChonk Nano on two R9700s through the plugin's own words: refused starts that take nothing, one load, prompts and steps held to the engine's answers, drafts of its prediction head held to plain steps, and the cards given back.
 // Example: cargo test --release -p tenta-backend-amd --lib plugin::nano_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
 use super::executor;
 use super::nano::tests::plan_with;
-use super::vision_card_tests::{Host, Resident};
+use super::vision_card_tests::{Host, Resident, argmax};
 use crate::kernels::nemochonk::device_tests::{ANSWERS, SEAT, digest, story};
 use std::time::Instant;
+use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
-    ArtifactRepr, BatchedStepRepr, ContentHashRepr, KvBlockBytesRepr, ModelShapeRepr, MutSliceRepr,
-    PrecisionRoleRepr as Role, SliceRepr, StreamingWindowRepr, TensorCompositionRepr,
-    TensorPlacementQueryRepr, TensorPlacementRepr, WorkingSetRepr, WorkspacePolicyRepr,
-    admit_tensor_placement, precision_role,
+    ArtifactRepr, BatchedStepRepr, CommitVerifiedRepr, ContentHashRepr, KvBlockBytesRepr,
+    ModelHandle, ModelLoadContextRepr, ModelShapeRepr, MutSliceRepr, PrecisionRoleRepr as Role,
+    SeatContextRepr, SliceRepr, StreamingWindowRepr, TensorCompositionRepr,
+    TensorPlacementQueryRepr, TensorPlacementRepr, VerifyRunInput, WorkingSetRepr, WorkspaceHandle,
+    WorkspacePolicyRepr, admit_tensor_placement, precision_role,
 };
 use tenta_device::plugin::status::Status;
 use tenta_execution_artifact::COMPONENT_WEIGHTS;
+use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
+use tenta_serving::mtp::NanoMtpImage;
 use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
 use tenta_serving::{ManifestProducer, ServingRefusal};
 
 const FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
+/// The file whose published prediction head the drafts are of, and the directory of both.
+const DRAFTED_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
+const DRAFTED_DIRECTORY: &str = "whole";
 /// The host's prompt word, which is no multiple of the engine's own block.
 const WORD: usize = 192;
 /// The byte budget each card is given for the seats.
@@ -39,13 +46,23 @@ fn load(
     pair: bool,
     first_only: bool,
 ) -> Result<Resident, SealRefused> {
+    load_with(host, original, (pair, first_only), SEAT as u64)
+}
+
+/// [`load`] for seats of a window of `window` positions.
+fn load_with(
+    host: &mut Host,
+    original: &OriginalModelProduction,
+    (pair, first_only): (bool, bool),
+    window: u64,
+) -> Result<Resident, SealRefused> {
     let model = original.model().expect("the admitted model");
     let produced = original.produced().expect("its manifest");
     let snapshot = super::tests::snapshot_repr(&model.nano_target_snapshot().expect("a snapshot"));
     host.try_load_spanning(
         produced.manifest(),
         &snapshot,
-        SEAT as u64,
+        window,
         snapshot.shape.vocabulary * 4,
         SEATS as u32,
         WORD as u64,
@@ -431,6 +448,300 @@ fn the_pair_answers_through_the_plugins_words() {
         );
     }
 
+    host.adapter
+        .unload_region(pair.executable)
+        .expect("the executable goes");
+    let context = host.context();
+    host.adapter
+        .release_workspace(pair.workspace, &context)
+        .and_then(|()| host.adapter.release_model(pair.model, &context))
+        .expect("the workspace and the model go");
+    for (now, before) in free_again(&before).into_iter().zip(before) {
+        assert!(
+            now + (64 << 20) >= before,
+            "{now} of {before} bytes are back"
+        );
+    }
+}
+
+/// Loads the published prediction head on the pair's last card, as the host does behind its target.
+fn load_head(host: &mut Host, window: u64) -> SeatContextRepr {
+    let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).expect("the catalogue's entry");
+    let directory = std::path::Path::new(tenta_test_models::path(DRAFTED_DIRECTORY));
+    let image = NanoMtpImage::load_pinned(entry, directory).expect("the published head");
+    let own = image.load(window).expect("its load");
+    let device = host.peer.expect("a pair");
+    let context = ModelLoadContextRepr {
+        device_incarnation: device.generation(),
+        ..host.context()
+    };
+    let policy = WorkspacePolicyRepr {
+        struct_size: size_of::<WorkspacePolicyRepr>(),
+        pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        pool_reserved: 0,
+        pool_value: BUDGET,
+        weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_WHOLE,
+        weights_on_card_value: 0,
+        kv_in_host: 0,
+        seats: SEATS as u32,
+        seats_reserved: 0,
+        selected_context: window,
+        prefill_chunk_tokens: 16,
+    };
+    let mut reply = None;
+    let begun = host.adapter.begin_model_load(
+        device,
+        &context,
+        &own.manifest,
+        own.hash,
+        &own.snapshot,
+        &policy,
+        &mut reply,
+    );
+    let begun = begun.expect("the head's load begins");
+    for part in own.chunks(&image.bytes).expect("its writes") {
+        host.adapter
+            .write_model_chunk(
+                begun.load,
+                &context,
+                part.component,
+                part.offset,
+                part.bytes,
+                part.hash,
+            )
+            .expect("a write of the head");
+    }
+    let sealed = host
+        .adapter
+        .seal_model(begun.load, begun.workspace, &context);
+    let model = sealed.unwrap_or_else(|refusal| panic!("{refusal:?}: {}", host.refusal_detail()));
+    SeatContextRepr {
+        struct_size: size_of::<SeatContextRepr>(),
+        security: context.security,
+        device_incarnation: device.generation(),
+        model,
+        workspace: begun.workspace,
+        slot: 0,
+        reserved: 0,
+    }
+}
+
+/// Up to `depth` tokens the head proposes for a seat behind `token`.
+fn drafted(host: &mut Host, pair: &Resident, slot: u32, token: u32, depth: usize) -> Vec<u32> {
+    let seat = host.seat(pair, slot);
+    let mut proposals = vec![0_u32; depth];
+    let written = host
+        .adapter
+        .draft(pair.executable, &seat, token, &mut proposals)
+        .expect("a draft");
+    proposals.truncate(written as usize);
+    proposals
+}
+
+/// Verifies a run of tokens a seat, each with its first position, and answers a row a token.
+fn verified(
+    host: &mut Host,
+    pair: &Resident,
+    runs: &[(u64, Vec<u32>)],
+    vocabulary: usize,
+) -> Result<Vec<Vec<f32>>, Status> {
+    let seat = host.seat(pair, 0);
+    let inputs = runs
+        .iter()
+        .enumerate()
+        .map(|(slot, (first, tokens))| VerifyRunInput {
+            slot: slot as u32,
+            first_position: *first,
+            tokens,
+        })
+        .collect::<Vec<_>>();
+    let count = runs.iter().map(|(_, tokens)| tokens.len()).sum();
+    let mut rows = vec![vec![0.0_f32; vocabulary]; count];
+    let mut into = rows.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>();
+    host.adapter
+        .verify_rows(pair.executable, &seat, &inputs, &mut into)
+        .map_err(|refusal| refusal.status())?;
+    Ok(rows)
+}
+
+/// Drafts of the prediction head, verified and committed by a host's words, end in the texts of plain steps: seats of
+/// mixed lengths that draft to uneven depths, one of them across position 2,048, where a draft may be wrong and a commit
+/// keep a part of its run. A seat that was let go drafts nothing until its next request, a verify that does not start where
+/// its seat stands or that finds the seat's last rows waiting moves nothing, and a pair whose head was taken away steps on without one.
+#[test]
+#[ignore = "opens /dev/kfd on both R9700s and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn the_pair_drafts_through_the_plugins_words() {
+    const WINDOW: u64 = 4096;
+    const COUNT: usize = 48;
+    const DEPTH: usize = 3;
+    let path = std::path::Path::new(tenta_test_models::path(DRAFTED_FILE));
+    assert!(path.exists(), "{} is not on this machine", path.display());
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let schema = ManifestProducer::decoder_binding_schema().expect("the schema");
+    let mut original = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::AMD_REALIZATION_ID,
+            WeightBridges::NONE,
+        ),
+    );
+    assert!(
+        ManifestProducer::admit_and_produce(&mut original, path, &schema),
+        "{:?}",
+        original.refusal().map(|cause| cause.to_string())
+    );
+    let before = settled();
+    let mut host = Host::open_pair();
+    let required = |id: u32, encoding: u32, first: u64| {
+        Role::request(id, Role::REQUIRED, encoding, [first, 0, 0, 0])
+    };
+    host.pool = Some((WorkspacePolicyRepr::POOL_ONE_BUDGET, BUDGET));
+    let mut plan = plan_with(&[
+        required(precision_role::POOL_ACCOUNTING, Role::NATIVE, 1),
+        required(precision_role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS, 0),
+        required(precision_role::DECODE_ACTIVATION, PLAN_INT16, 0),
+        required(precision_role::VERIFY_LANES, Role::NATIVE, 8),
+    ]);
+    // The adapter takes the roles of a plan in their order.
+    plan.sort_by_key(|entry| entry.role);
+    host.plan = Some(plan);
+    let pair = load_with(&mut host, &original, (true, false), WINDOW)
+        .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let vocabulary = tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
+    let prompts = [story(2030), story(701), story(60)];
+    let prompted = |host: &mut Host, slot: usize| {
+        host.fresh_seat(&pair, slot as u32, WINDOW);
+        let row = host.prompt(&pair, slot as u32, &prompts[slot], WORD, vocabulary);
+        argmax(&row.expect("a prompt"))
+    };
+
+    // Plain steps, without a head.
+    let mut plain = (0..SEATS)
+        .map(|slot| vec![prompted(&mut host, slot)])
+        .collect::<Vec<_>>();
+    for at in 0..COUNT {
+        let rows = plain.iter().zip(&prompts).enumerate();
+        let rows = rows
+            .map(|(slot, (text, prompt))| (slot as u32, text[at], (prompt.len() + at) as u64))
+            .collect::<Vec<_>>();
+        let answers = round(&mut host, &pair, &rows, vocabulary).expect("a round");
+        for (text, row) in plain.iter_mut().zip(&answers) {
+            text.push(argmax(row));
+        }
+    }
+
+    // The head beside it.
+    let target = host.seat(&pair, 0);
+    assert!(
+        host.adapter
+            .draft(pair.executable, &target, 0, &mut [0; DEPTH])
+            .is_err(),
+        "a draft without a head"
+    );
+    let head = load_head(&mut host, WINDOW);
+    host.adapter
+        .attach_drafter(&target, &head)
+        .unwrap_or_else(|refusal| panic!("{refusal:?}: {}", host.refusal_detail()));
+    let mut texts = (0..SEATS)
+        .map(|slot| vec![prompted(&mut host, slot)])
+        .collect::<Vec<_>>();
+    let (mut rounds, mut kept_in_part) = (0_usize, 0_usize);
+    while let Some(least) = texts
+        .iter()
+        .map(Vec::len)
+        .min()
+        .filter(|least| *least <= COUNT)
+    {
+        assert!(rounds <= COUNT, "{least} tokens in {rounds} rounds");
+        let mut runs = Vec::with_capacity(SEATS);
+        for (slot, text) in texts.iter().enumerate() {
+            let anchor = text[text.len() - 1];
+            let mut run = vec![anchor];
+            let depth = (slot + rounds) % (DEPTH + 1);
+            if depth > 0 {
+                run.extend(drafted(&mut host, &pair, slot as u32, anchor, depth));
+            }
+            runs.push(((prompts[slot].len() + text.len() - 1) as u64, run));
+        }
+        if rounds == 0 {
+            let past = runs.iter().map(|(first, run)| (first + 1, run.clone()));
+            let past = verified(&mut host, &pair, &past.collect::<Vec<_>>(), vocabulary);
+            assert_eq!(past.unwrap_err(), Status::INVALID);
+        }
+        let rows = verified(&mut host, &pair, &runs, vocabulary).expect("a verify");
+        if rounds == 0 {
+            // Its rows wait for their commit, so the seat takes nothing else.
+            let (first, run) = &runs[0];
+            let step = host.step(&pair, 0, run[0], *first, vocabulary);
+            assert!(step.is_err(), "a step in front of the commit");
+            let again = verified(&mut host, &pair, &runs[..1], vocabulary);
+            assert_eq!(again.unwrap_err(), Status::BUSY);
+        }
+        let mut rows = rows.iter().map(|row| argmax(row));
+        let commits = runs
+            .iter()
+            .zip(&mut texts)
+            .enumerate()
+            .map(|(slot, ((_, run), text))| {
+                let picks = rows.by_ref().take(run.len()).collect::<Vec<_>>();
+                let agreed = run[1..].iter().zip(&picks).take_while(|(a, b)| a == b);
+                let kept = 1 + agreed.count();
+                kept_in_part += usize::from(kept < run.len());
+                text.extend(&picks[..kept]);
+                CommitVerifiedRepr {
+                    struct_size: size_of::<CommitVerifiedRepr>(),
+                    slot: slot as u32,
+                    reserved: 0,
+                    kept: kept as u64,
+                }
+            })
+            .collect::<Vec<_>>();
+        host.adapter
+            .commit_verified(&target, &commits)
+            .expect("a commit");
+        rounds += 1;
+    }
+    eprintln!(
+        "diagnostic: {COUNT} tokens a seat in {rounds} rounds, {kept_in_part} runs kept in part"
+    );
+    for (slot, (text, plain)) in texts.iter().zip(&plain).enumerate() {
+        assert_eq!(text[..=COUNT], plain[..=COUNT], "seat {slot}");
+    }
+    assert!(rounds < COUNT, "no draft was kept");
+
+    // A seat that was let go, and its next request.
+    let last = |texts: &[Vec<u32>], slot: usize| texts[slot][texts[slot].len() - 1];
+    host.adapter.let_go_drafting(&target).expect("let go");
+    assert!(drafted(&mut host, &pair, 0, last(&texts, 0), DEPTH).is_empty());
+    assert!(!drafted(&mut host, &pair, 1, last(&texts, 1), DEPTH).is_empty());
+    // the request ends: its promise is given back, which takes the seat in again
+    let ended = host.seat(&pair, 0);
+    host.adapter.truncate_seat(&ended, 0).expect("cut");
+    host.adapter.reserve_seat(&ended, 0).expect("released");
+    let first = prompted(&mut host, 0);
+    assert_eq!(first, plain[0][0]);
+    assert!(!drafted(&mut host, &pair, 0, first, DEPTH).is_empty());
+
+    // The head taken away. The seats step on.
+    let nobody = SeatContextRepr {
+        model: ModelHandle::NULL,
+        workspace: WorkspaceHandle::NULL,
+        ..target
+    };
+    host.adapter
+        .attach_drafter(&target, &nobody)
+        .expect("the head goes");
+    let row = host.step(&pair, 0, first, prompts[0].len() as u64, vocabulary);
+    assert_eq!(argmax(&row.expect("a step")), plain[0][1]);
+    let context = ModelLoadContextRepr {
+        device_incarnation: head.device_incarnation,
+        ..host.context()
+    };
+    host.adapter
+        .release_workspace(head.workspace, &context)
+        .and_then(|()| host.adapter.release_model(head.model, &context))
+        .expect("the head is released");
     host.adapter
         .unload_region(pair.executable)
         .expect("the executable goes");

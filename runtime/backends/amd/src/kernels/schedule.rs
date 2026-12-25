@@ -4638,7 +4638,7 @@ impl StreamDraw {
 /// **A plain draw's record as the speculative pick's** (ABI 46): `SpeculativePickRepr::of_row`
 /// answers `SampledPickRepr::of_row`'s token with the verdict `SPECULATIVE_DRAWN` (and the no-token
 /// record for none), which is what a row the sampled pick program drew answers.
-fn plain_speculative(
+pub(crate) fn plain_speculative(
     record: tenta_device::plugin::repr::SampledPickRepr,
 ) -> tenta_device::plugin::repr::SpeculativePickRepr {
     use tenta_device::plugin::repr::{SPECULATIVE_DRAWN, SampledPickRepr, SpeculativePickRepr};
@@ -6803,6 +6803,16 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseShares
         | Program::NanoSparseSums
         | Program::NanoSparseJoin
+        | Program::NanoHeadJoin
+        | Program::NanoHeadStore
+        | Program::NanoHeadDots
+        | Program::NanoHeadSums
+        | Program::NanoUnsureMix
+        | Program::NanoUnsureDelta
+        | Program::NanoCoarseCodes
+        | Program::NanoCoarsePools
+        | Program::NanoCoarseRows
+        | Program::NanoCoarsePick
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16

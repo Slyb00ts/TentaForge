@@ -47,9 +47,13 @@
 //! The Plugin ABI's road to it is `crate::plugin::nano`.
 
 mod block;
+mod coarse;
 mod decode;
+pub(crate) mod drafts;
+mod head;
 mod host;
 mod lead;
+mod loan;
 mod matrix;
 mod plan;
 mod price;
@@ -63,15 +67,22 @@ mod step;
 mod tables;
 mod target;
 pub(crate) mod tower;
+mod unsure;
 
 #[cfg(test)]
 mod block_device_tests;
+#[cfg(test)]
+mod coarse_device_tests;
 #[cfg(test)]
 mod decode_device_tests;
 #[cfg(test)]
 mod decode_tests;
 #[cfg(test)]
 pub(crate) mod device_tests;
+#[cfg(test)]
+mod drafts_device_tests;
+#[cfg(test)]
+mod head_device_tests;
 #[cfg(test)]
 pub(crate) mod host_tests;
 #[cfg(test)]
@@ -92,18 +103,30 @@ mod sparse_tests;
 mod stage_device_tests;
 #[cfg(test)]
 mod step_device_tests;
+#[cfg(test)]
+mod unsure_device_tests;
+#[cfg(test)]
+mod verify_device_tests;
 
 use std::io;
 use tenta_core_types::ModelShape;
 
 pub(crate) use block::UNIT_ROWS;
-pub(crate) use price::{NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats};
+pub(crate) use drafts::{
+    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, SPARE_READOUTS, head_room,
+};
+pub(crate) use price::{
+    NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats, drafting_budget,
+    mapped_bytes,
+};
 pub(crate) use prompt::{SeatPrompt, VocabularyRows};
 pub(crate) use round::{StepAnswer, StepAsk, StepToken};
 pub(crate) use seats::{BLOCK_POSITIONS, SHADOWS as CUT_RUNS, Shortage};
+pub(crate) use step::MOST_STEP_ROWS;
 pub(crate) use target::{NemochonkTarget, NemochonkUpload, StepAsked};
+pub(crate) use unsure::{FEW_ROWS, UNSURE_ROWS};
 
-const NANO: ModelShape = ModelShape::nemochonk_nano();
+pub(crate) const NANO: ModelShape = ModelShape::nemochonk_nano();
 
 /// Words of one residual stream row.
 const STREAM_WORDS: usize = NANO.hidden;

@@ -15,12 +15,13 @@ use super::plan::{
     ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
     TileStorage, channel_runs, head_runs,
 };
-use super::round::{PLAN_BYTES, round_bytes};
+use super::round::{PLAN_BYTES, round_bytes, unsure_bytes};
 use super::script::LedPlaces;
-use super::seats::{CacheBlock, RecordShape, STANDING_RECORDS, SeatRoomShape};
+use super::seats::{CacheBlock, LOAN_SPARE, RecordShape, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::{
     INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS,
 };
+use super::unsure::{FEW_ROWS, UNSURE_ROWS};
 use super::{
     BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS,
     WINDOW, malformed, other, refused,
@@ -330,6 +331,8 @@ pub(crate) struct NemochonkSeats<'a> {
     pub(crate) units: bool,
     /// Whether the steps are to read codes there too.
     pub(crate) coded: bool,
+    /// Whether steps that read codes are to have room for rows that may be taken back, which a verify needs.
+    pub(crate) tries: bool,
     pub(crate) requested: &'a [PrecisionRoleRepr],
     pub(crate) effective: &'a [PrecisionRoleRepr],
 }
@@ -352,6 +355,8 @@ pub(crate) struct NemochonkHolding {
     pub(crate) seats: [u64; 3],
     /// What every block and every step writes over again.
     pub(crate) working: u64,
+    /// What the rows of a verify wait in. A byte budget lends it while no seat needs it.
+    pub(crate) waiting: u64,
     /// A bound on the page tables of all three.
     pub(crate) tables: u64,
 }
@@ -364,15 +369,15 @@ pub(crate) struct NemochonkWorking {
     pub(crate) exchange: [u64; 2],
     /// The records that name a launch's tiles.
     pub(crate) table: u64,
-    /// What blocks and steps share, each over what the other left there, and then what a block on the matrix units and what a
-    /// step have for themselves. Among the last lie the tables of both.
-    pub(crate) scratch: [u64; 3],
+    /// What blocks and steps share, each over what the other left there, and then what a block on the matrix units and what
+    /// a step have for themselves, and a few rows that wait for their commit. Among a step's lie the tables of both.
+    pub(crate) scratch: [u64; 4],
 }
 
 impl NemochonkHolding {
     /// All of it.
     pub(crate) fn total(&self) -> io::Result<u64> {
-        [self.weights, self.working, self.tables]
+        [self.weights, self.working, self.waiting, self.tables]
             .into_iter()
             .chain(self.seats)
             .try_fold(0u64, u64::checked_add)
@@ -408,6 +413,8 @@ pub(super) struct CardPrice {
     pub(super) units: u64,
     /// What the steps keep.
     pub(super) step: u64,
+    /// What the rows of a verify wait in for their commit, a few of them and as many as ever do, or zero.
+    pub(super) unsure: [u64; 2],
 }
 
 /// The bytes of a card's part of what the seats keep: how many pieces of so many bytes those take that are priced whole.
@@ -422,13 +429,31 @@ pub(super) struct SeatPrice {
 }
 
 /// What the allocator maps for a buffer of `bytes`.
-pub(super) fn mapped_bytes(bytes: u64) -> io::Result<u64> {
+pub(crate) fn mapped_bytes(bytes: u64) -> io::Result<u64> {
     if bytes == 0 {
         return Ok(0);
     }
     allocation_bytes(bytes)
         .checked_next_multiple_of(PAGE_BYTES)
         .ok_or_else(|| refused("a buffer past the address space"))
+}
+
+/// What a card's budget holds when it lends the rows of a verify their large room beside one seat of `positions` positions: that
+/// memory, what has to stay idle beside it, and the seat.
+pub(crate) fn drafting_budget(positions: usize) -> io::Result<u64> {
+    let shares = seat_state(1, PAIR_CARDS).map_err(other)?;
+    let records = NanoGdpLayout::for_ranks(PAIR_CARDS).map_err(other)?;
+    let heads = shares.into_iter().map(|share| share.heads);
+    let waiting = unsure_bytes(&heads.collect::<Vec<_>>(), UNSURE_ROWS)?;
+    let extents = SeatRoomShape::whole(1, positions).extents() as u64;
+    let mut most = 0;
+    for (rank, (waiting, record)) in waiting.into_iter().zip(&records).enumerate() {
+        let extent = SeatRoomShape::extent_bytes(CacheBlock::of(rank, PAIR_CARDS));
+        let seat =
+            mapped_bytes(RecordShape::of(record).bytes as u64)? + extents * mapped_bytes(extent)?;
+        most = most.max(mapped_bytes(waiting)? + LOAN_SPARE + seat);
+    }
+    Ok(most)
 }
 
 /// The matrix behind the last hidden row.
@@ -457,6 +482,7 @@ impl CardPrice {
                 mapped_bytes(self.scratch)?,
                 mapped_bytes(self.units)?,
                 mapped_bytes(self.step)?,
+                mapped_bytes(self.unsure[0])?,
             ],
         })
     }
@@ -476,7 +502,7 @@ impl CardPrice {
         let NemochonkWorking {
             exchange: [input, staged],
             table,
-            scratch: [scratch, units, step],
+            scratch: [scratch, units, step, few],
         } = self.working()?;
         let held = NemochonkHolding {
             weights: mapped(&[self.arena, self.copies])?
@@ -487,7 +513,8 @@ impl CardPrice {
                 pieces(self.seats.extents)?,
                 mapped_bytes(self.seats.lists)?,
             ],
-            working: mapped(&[input, staged, table, scratch, units, step])?,
+            working: mapped(&[input, staged, table, scratch, units, step, few])?,
+            waiting: mapped_bytes(self.unsure[1])?,
             tables: 0,
         };
         Ok(NemochonkHolding {
@@ -538,6 +565,11 @@ impl Price {
         self.coded
     }
 
+    /// Whether rows that may be taken back have room.
+    pub(super) fn tries(&self) -> bool {
+        self.cards.iter().any(|card| card.unsure[0] > 0)
+    }
+
     /// The heads of both cards of a pair whose blocks and steps run on the matrix units.
     fn paired(&self) -> io::Result<[Range<usize>; PAIR_CARDS]> {
         let heads = self.cards.iter().map(|card| card.heads.clone());
@@ -583,11 +615,22 @@ impl Price {
         self.with_rows(directory)
     }
 
+    /// The price with room for the rows of a verify, behind [`Self::with_codes`].
+    pub(super) fn with_tries(mut self) -> io::Result<Self> {
+        let heads = self.paired()?;
+        for (room, rows) in [FEW_ROWS, UNSURE_ROWS].into_iter().enumerate() {
+            for (card, bytes) in self.cards.iter_mut().zip(unsure_bytes(&heads, rows)?) {
+                card.unsure[room] = bytes;
+            }
+        }
+        Ok(self)
+    }
+
     /// The price with the recurrent heads on as many cards as have room for their part, `most` at the most. A start
     /// that fits with all heads on the first card is never refused for the others. The second card then also takes its
     /// part of the readout, if that still fits: the heads are placed first, and no start is refused for the readout.
     /// Blocks on the matrix units and steps that read codes are priced where the seats ask for them, the file has the types
-    /// and they fit.
+    /// and they fit, and a verify's rows where they fit beside those.
     ///
     /// # Errors
     ///
@@ -610,6 +653,12 @@ impl Price {
             }
             if seat.coded {
                 price = price.with_codes(directory)?;
+            }
+            if seat.coded && seat.tries {
+                let trying = price.clone().with_tries()?;
+                if trying.admit(allowance).is_ok() {
+                    return trying.widened(directory, allowance);
+                }
             }
             if price.admit(allowance).is_ok() {
                 return price.widened(directory, allowance);
@@ -729,6 +778,7 @@ impl Price {
                 },
                 units: 0,
                 step: steps[rank].kept,
+                unsure: [0; 2],
             });
         }
         let results = single(LANDED_WORDS);
@@ -855,6 +905,11 @@ impl NemochonkQuote {
         self.price.coded()
     }
 
+    /// Whether they have room for rows that may be taken back.
+    pub(crate) fn tries(&self) -> bool {
+        self.price.tries()
+    }
+
     /// The positions of a seat.
     pub(crate) fn window(&self) -> u64 {
         self.room.window as u64
@@ -868,7 +923,7 @@ impl NemochonkQuote {
                 .map(|card| (card.heads.clone(), card.readout.clone(), card.units > 0))
                 .collect::<Vec<_>>()
         };
-        of(self) == of(other)
+        of(self) == of(other) && self.tries() == other.tries()
     }
 
     /// What the load takes of each card.
