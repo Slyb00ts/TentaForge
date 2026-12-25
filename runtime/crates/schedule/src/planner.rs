@@ -1020,26 +1020,46 @@ pub enum NextCall {
     /// planner declines): a chained step runs ahead of the prompt's chunk, and is worth it only where it is kept beside
     /// it ([`ChainAsk::kept_beside_a_prompt`]).
     Prompt,
+    /// **A seat's promise of room grows before its next step** (ADR-0055): a reservation, which no device takes beside a
+    /// step of that seat in flight. A chained step would be settled for it, and on seats that rewind that threw the whole
+    /// round away, every client's step (2026-12-25: a round for each client in every 128 tokens it writes).
+    Grows,
+}
+
+/// **What a round does with the chain** ([`chain_rides`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainRide {
+    /// The round runs the ordinary road.
+    Off,
+    /// The round takes the step in flight that answers it and starts none behind it: what comes next would settle that one.
+    Lands,
+    /// The round starts the one after it before it answers.
+    Ahead,
 }
 
 /// **Whether every step of a round rides the chain** (row 15): every part of [`ChainAsk`] says yes, no async ticket
-/// is in the way, and the call after the round leaves the chained step something to do ([`NextCall`]).
+/// is in the way, and the call after the round says whether a step chained behind it has something to do ([`NextCall`]).
+/// Where it has none the round still takes what is in flight for it, so no pass the device ran is thrown away.
 #[must_use]
-pub const fn chain_rides(ask: ChainAsk) -> bool {
+pub const fn chain_rides(ask: ChainAsk) -> ChainRide {
     let ahead = match ask.next_call {
         NextCall::Decode => true,
-        NextCall::Rides => false,
+        NextCall::Rides | NextCall::Grows => false,
         NextCall::Prompt => ask.kept_beside_a_prompt,
     };
-    ahead
-        && ask.chained
+    let rides = ask.chained
         && ask.reads_picks
         && ask.rewinds_or_plain
         && ask.chain_offered
         && ask.greedy_offered
         && !ask.async_steps
         && ask.bound
-        && ask.all_picked
+        && ask.all_picked;
+    match (rides, ahead) {
+        (false, _) => ChainRide::Off,
+        (true, false) => ChainRide::Lands,
+        (true, true) => ChainRide::Ahead,
+    }
 }
 
 /// **Whether a round of `width` steps reads its picks on the device** (row 16): a batch always does; a lone step where
@@ -2281,13 +2301,13 @@ mod tests {
     }
 
     use super::{
-        BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, Chunk, ChunkReady, Declined, DraftReady,
-        DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS, PassCost,
-        PassCostRow, Piece, PieceCost, PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow,
-        Road, Slice, StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word,
-        chain_rides, decode_round_due, hand_on_hold, lane_cut, multi_token_runs, offer_stands,
-        pack_mixed, pack_prompts, packed_width, plan_chunk_run, plan_prompt_call, plan_steps,
-        plan_verify, plan_verify_lanes, prompt_fits, reads_picks, run_ends_the_slice,
+        BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, ChainRide, Chunk, ChunkReady, Declined,
+        DraftReady, DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS,
+        PassCost, PassCostRow, Piece, PieceCost, PromptLeft, PromptReady, Ready, RefusedOffer,
+        RidingRow, Road, Slice, StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined,
+        VerifyTable, Word, chain_rides, decode_round_due, hand_on_hold, lane_cut, multi_token_runs,
+        offer_stands, pack_mixed, pack_prompts, packed_width, plan_chunk_run, plan_prompt_call,
+        plan_steps, plan_verify, plan_verify_lanes, prompt_fits, reads_picks, run_ends_the_slice,
         stated_prompt_cost, verify_calls, verify_gate_inputs, verify_width,
     };
 
@@ -3052,30 +3072,46 @@ mod tests {
             next_call: NextCall::Decode,
             kept_beside_a_prompt: false,
         };
-        assert!(chain_rides(yes));
-        assert!(!chain_rides(ChainAsk {
-            async_steps: true,
-            ..yes
-        }));
-        assert!(!chain_rides(ChainAsk {
-            next_call: NextCall::Rides,
-            kept_beside_a_prompt: true,
-            ..yes
-        }));
-        // a prompt's call first: the chain runs only where its step is kept beside the chunk
-        assert!(!chain_rides(ChainAsk {
-            next_call: NextCall::Prompt,
-            ..yes
-        }));
-        assert!(chain_rides(ChainAsk {
-            next_call: NextCall::Prompt,
-            kept_beside_a_prompt: true,
-            ..yes
-        }));
-        assert!(!chain_rides(ChainAsk {
-            all_picked: false,
-            ..yes
-        }));
+        let ride = |ask: ChainAsk| chain_rides(ask);
+        assert_eq!(ride(yes), ChainRide::Ahead);
+        for off in [
+            ChainAsk {
+                async_steps: true,
+                ..yes
+            },
+            ChainAsk {
+                all_picked: false,
+                ..yes
+            },
+            ChainAsk {
+                all_picked: false,
+                next_call: NextCall::Grows,
+                ..yes
+            },
+        ] {
+            assert_eq!(ride(off), ChainRide::Off, "{off:?}");
+        }
+        // the next steps ride a prompt's call, or a promise grows first: nothing starts behind the round, whatever a
+        // prompt's chunk keeps
+        for next_call in [NextCall::Rides, NextCall::Grows] {
+            for kept_beside_a_prompt in [false, true] {
+                let ask = ChainAsk {
+                    next_call,
+                    kept_beside_a_prompt,
+                    ..yes
+                };
+                assert_eq!(ride(ask), ChainRide::Lands, "{ask:?}");
+            }
+        }
+        // a prompt's call first: a step starts behind the round only where it is kept beside the chunk
+        for (kept_beside_a_prompt, want) in [(false, ChainRide::Lands), (true, ChainRide::Ahead)] {
+            let ask = ChainAsk {
+                next_call: NextCall::Prompt,
+                kept_beside_a_prompt,
+                ..yes
+            };
+            assert_eq!(ride(ask), want, "{ask:?}");
+        }
         assert!(reads_picks(2, false) && reads_picks(1, true) && !reads_picks(1, false));
     }
 

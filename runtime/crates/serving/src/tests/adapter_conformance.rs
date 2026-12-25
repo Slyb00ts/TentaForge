@@ -9443,6 +9443,110 @@ fn a_promise_given_back_keeps_the_rounds_other_steps() {
     assert_eq!(chained, plain, "a pick moved");
 }
 
+/// **A round that a growing promise follows takes the round in flight and starts none behind it, so no pass is thrown
+/// away** (ADR-0062 amendment of 2026-12-25, on a promise that grows): three seats that rewind ride the chain, greedy
+/// ones, with one that draws, and under a plan that orders a lone decode row. Behind each round told `NextCall::Grows` a
+/// seat's promise is topped up. No step is in flight then, every pick is the unchained road's, no seat is cut back, and
+/// the tickets count one pass a round and the one ahead of the last. The third seat joins in such a round: it runs its
+/// own ticket, and under the lone-row plan the whole round runs the ordinary road, the one case that throws a pass away.
+///
+/// **Mutations (run).** Read `NextCall::Grows` as `NextCall::Decode` in `chain_rides`: a step is in flight at the top-up.
+/// Hand `ChainRide::Off` for `ChainRide::Lands`: the round in flight is cut back, every seat of it.
+#[test]
+fn a_round_a_growing_promise_follows_throws_no_pass_away() {
+    use crate::execute::{BatchedStep, DecodedRow, SampledSeat};
+    use tenta_schedule::planner::NextCall::{Decode, Grows};
+    let vocab = 8_u32;
+    let slots = [0, 1, 2].map(RequestSlotId::new);
+    let drawing = SampledSeat {
+        draw: tenta_request_runtime::sample::DeviceDraw {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            soft_cap: 0.0,
+            seed: 7,
+        },
+        offset: 0,
+    };
+    // two top-ups apart, two behind one another, and the round the third seat joins in
+    let calls = [
+        Decode, Decode, Grows, Decode, Decode, Grows, Grows, Decode, Decode, Grows, Decode, Decode,
+    ];
+    let joins = 9;
+    let run = |chain: bool, draws: bool, lone_row: bool| {
+        let (mut fixture, mut executor, _binding) =
+            create_model_bound_executor_with_seats(vocab, 4);
+        executor.set_chained_greedy(chain);
+        executor.set_rewinds(true);
+        executor.set_lone_row_ordered(lone_row);
+        for slot in slots {
+            executor.reserve_seat(slot, 64).expect("seat reserved");
+            if draws && slot == slots[1] {
+                executor.select_sampled_picks(slot, Some(drawing));
+            } else {
+                executor.select_row_argmax(slot, true);
+            }
+        }
+        let mut state = [(2_u32, 4_u64), (5, 9), (1, 6)];
+        let (mut picks, mut tickets, mut promised) = (Vec::new(), Vec::new(), 64);
+        for (round, next) in calls.into_iter().enumerate() {
+            executor.note_next_call(next);
+            let steps: Vec<BatchedStep> = slots[..if round < joins { 2 } else { 3 }]
+                .iter()
+                .zip(&state)
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            executor.decode_batched(&steps).expect("the batch");
+            for (at, step) in steps.iter().enumerate() {
+                let answered = if draws && at == 1 {
+                    executor.decode_sampled(step.slot, step.token, step.position)
+                } else {
+                    executor.decode_greedy(step.slot, step.token, step.position)
+                };
+                let token = match answered.expect("a step") {
+                    DecodedRow::Pick(pick) => pick.token,
+                    DecodedRow::Sampled(pick) => pick.token,
+                    other => panic!("a marked seat was answered {other:?}"),
+                };
+                picks.push(token);
+                state[at] = (token, step.position + 1);
+            }
+            tickets.extend(executor.chain_ticket_for_test());
+            if next == Grows {
+                assert_eq!(executor.chain_in_flight(), None, "round {round}");
+                promised += 16;
+                let grown = executor.reserve_seat(slots[0], promised).expect("asked");
+                assert_eq!(grown, None, "round {round}: the promise did not grow");
+            }
+        }
+        let cut = executor.cut_backs_for_test();
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        fixture.shutdown();
+        let ran = tickets.last().map_or(0, |last| last - tickets[0] + 2);
+        (picks, ran, cut)
+    };
+    // twelve rounds, the second of two top-ups in a row unchained, and the pass ahead of the last round; the third seat's own
+    // ticket, or, under the lone-row plan, both seats' steps of that round cut back and the round run unchained
+    for (draws, lone_row, passes, cut_backs) in [
+        (false, false, 12 - 1 + 1 + 1, 0),
+        (true, false, 12 - 1 + 1 + 1, 0),
+        (false, true, 12 - 1 + 1, 2),
+    ] {
+        let what = format!("draws {draws}, lone row {lone_row}");
+        let (plain, _, _) = run(false, draws, lone_row);
+        let (chained, ran, cut) = run(true, draws, lone_row);
+        assert_eq!(chained, plain, "a pick moved ({what})");
+        assert_eq!(ran, passes, "passes run under a ticket ({what})");
+        assert_eq!(cut, cut_backs, "seats cut back ({what})");
+    }
+}
+
 /// **A seat given back unused keeps the round of the others**: two greedy seats ride the chain on seats that rewind, and
 /// between two rounds a request takes a third seat, finds no room and gives it back, by each of the three words that do so. Both
 /// decoding seats then hold their steps adopted, nothing is in flight, and every pick is the unchained road's.

@@ -565,7 +565,7 @@ pub struct VerifyRoundSample {
     pub warm: bool,
 }
 
-use tenta_schedule::planner::{DraftBreakEven, PRICED_DRAFTS};
+use tenta_schedule::planner::{ChainRide, DraftBreakEven, PRICED_DRAFTS};
 use tenta_schedule::planner::{
     DraftReady, DraftedRun, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word,
     plan_verify, plan_verify_lanes, round_draft_choice, verify_gate_inputs, verify_width,
@@ -3842,6 +3842,9 @@ pub struct AdapterModelStepExecutor {
     /// settles the last. Every other word of the executor settles it first
     /// ([`Self::settle_chain`]): cut back on seats that rewind, adopted on seats that cannot.
     chained: Option<ChainLive>,
+    /// The seats cut back behind a step nobody took, for a test: a round thrown away is one a seat.
+    #[cfg(test)]
+    cut_backs: u64,
     /// **A folded round's steps ahead, collected and not yet adopted** ([`Self::chain_round`]'s fold before a prompt's
     /// call): each adopted seat's next step ran beside a fresh seat's step in one pass, and its pick is adopted by
     /// [`Self::land_before_a_prompt`] once the round's own picks are held. Every settle lands it first.
@@ -4607,6 +4610,8 @@ impl AdapterModelStepExecutor {
             delivered_pick: None,
             pick_wanted: false,
             chained: None,
+            #[cfg(test)]
+            cut_backs: 0,
             landed: None,
             chained_offered: None,
             side_rows: RefCell::new(None),
@@ -5716,10 +5721,10 @@ impl AdapterModelStepExecutor {
     /// ([`Self::settle_chain`]), so it rides only when its request does not draft (a verify run would
     /// start at the position the kept step already folded), and only greedy: a kept sampled pick is
     /// not adopted.
-    fn chain_ready(&self, steps: &[BatchedStep]) -> bool {
+    fn chain_ready(&self, steps: &[BatchedStep]) -> ChainRide {
         // a probe the load's move asked for drafts first ([`Self::probe_now`])
         if self.probe_now > 0 {
-            return false;
+            return ChainRide::Off;
         }
         let sampled_rides = self.rewinds
             && self.sampled_offered != Some(false)
@@ -5742,8 +5747,10 @@ impl AdapterModelStepExecutor {
             }),
             next_call: self.next_call,
             // a seat that cannot rewind keeps its chained step beside a prompt's chunk, and so does one that rewinds
-            // unless the plan orders a lone decode row ([`RewindingSettle::AdoptBeside`])
-            kept_beside_a_prompt: !(self.rewinds && self.lone_row_ordered),
+            // unless the plan orders a lone decode row ([`RewindingSettle::AdoptBeside`]) or its pick is a sampled one,
+            // which is not adopted ([`adopted_pick`])
+            kept_beside_a_prompt: !(self.rewinds
+                && (self.lone_row_ordered || steps.iter().any(|step| self.chain_draws(step.slot)))),
         })
     }
 
@@ -6146,6 +6153,10 @@ impl AdapterModelStepExecutor {
 
     /// Cuts `slot`'s seat back to `position`, poisoning it where the backend refuses.
     fn cut_back(&mut self, slot: RequestSlotId, position: u64) {
+        #[cfg(test)]
+        {
+            self.cut_backs += 1;
+        }
         let cut = self.seat_context(slot).ok().and_then(|seat| {
             self.resources
                 .execution()
@@ -6698,7 +6709,16 @@ impl AdapterModelStepExecutor {
     /// still held, and the caller runs the ordinary road. One pick per step, in `steps` order, of
     /// the step's kind (a seat that draws on the device answers its sampled pick, ABI 70),
     /// otherwise.
-    fn chain_round(&mut self, steps: &[BatchedStep]) -> ServingResult<Option<Vec<ChainPick>>> {
+    ///
+    /// **A round that only lands** (`ride` [`ChainRide::Lands`]) starts no round after: the step in flight answers it, the
+    /// seats it did not carry run their own ticket, and where none is in flight the ordinary road runs the round. So
+    /// does a lone-row plan's round with a seat the chain did not carry, whose step would run in a ticket of its own
+    /// where that road runs it in the batch. A side-reading model's round is adopted by the settle, which loses nothing.
+    fn chain_round(
+        &mut self,
+        steps: &[BatchedStep],
+        ride: ChainRide,
+    ) -> ServingResult<Option<Vec<ChainPick>>> {
         /// Where a step of the round is answered from.
         #[derive(Clone, Copy, PartialEq)]
         enum Source {
@@ -6709,8 +6729,13 @@ impl AdapterModelStepExecutor {
             /// A ticket of its own, given the step's token.
             Fresh,
         }
+        let ahead = ride == ChainRide::Ahead;
         if self.side_rows.get_mut().is_some() {
-            return self.side_chain_round(steps);
+            if ahead {
+                return self.side_chain_round(steps);
+            }
+            self.settle_chain(RewindingSettle::CutBack);
+            return Ok(None);
         }
         let Some(first) = steps.first() else {
             return Ok(None);
@@ -6757,6 +6782,11 @@ impl AdapterModelStepExecutor {
             .filter(|(_, source)| **source == Source::Fresh)
             .map(|(step, _)| step)
             .collect();
+        if !ahead && (live.is_none() || (self.lone_row_ordered && !fresh.is_empty())) {
+            self.chained = live;
+            self.settle_chain(RewindingSettle::CutBack);
+            return Ok(None);
+        }
         // **No chain starts before a prompt's call** (ADR-0062 amendment of 2026-12-24): the round would run its own pass and
         // the one after, land both ([`Self::land_before_a_prompt`]) and only then answer, so every decoder waited one pass
         // longer once a burst (NemoChonk Nano on the GB10: 68 ms between rounds of 34). A chain that runs goes on, one pass
@@ -6877,7 +6907,7 @@ impl AdapterModelStepExecutor {
                 }
             }
         };
-        // The round after: every seat of this one, reading its own pick, or given the adopted one
+        // The round after, where one is started: every seat of this one, reading its own pick, or given the adopted one
         // (no ticket of an adopted seat is live).
         let after: Vec<ChainedStepRepr> = steps
             .iter()
@@ -6889,7 +6919,12 @@ impl AdapterModelStepExecutor {
                 }
             })
             .collect();
-        let next = match self.enqueue_chained_call(&seat, &after, &draws) {
+        let next = if ahead {
+            self.enqueue_chained_call(&seat, &after, &draws)
+        } else {
+            Ok(None)
+        };
+        let next = match next {
             Ok(next) => next,
             Err(refusal) => {
                 if let Some(live) = &live {
@@ -7499,6 +7534,12 @@ impl AdapterModelStepExecutor {
     #[cfg(test)]
     pub(crate) fn chain_ticket_for_test(&self) -> Option<u64> {
         self.chained.as_ref().map(|live| live.ticket)
+    }
+
+    /// The seats cut back so far, for a test.
+    #[cfg(test)]
+    pub(crate) fn cut_backs_for_test(&self) -> u64 {
+        self.cut_backs
     }
 
     /// Whether `slot` holds a step a settled chain adopted ([`PreparedRows::holds_adopted`]).
@@ -9967,8 +10008,8 @@ impl AdapterModelStepExecutor {
         // (**a lone seat's chain only**: a step adopted from a round of several seats takes its pick, and the next round
         // runs the seats as one pass; each riding a chain of its own was a pass a seat, the 31B pair's walked rounds of
         // 2026-12-08)
-        let rechain =
-            self.prepared.adopted_alone(&step) && self.chain_ready(std::slice::from_ref(&step));
+        let ride = self.chain_ready(std::slice::from_ref(&step));
+        let rechain = self.prepared.adopted_alone(&step) && ride == ChainRide::Ahead;
         if !rechain && let Some(pick) = self.prepared.take_pick(slot, token, position) {
             return Ok(self.deliver_pick(slot, pick));
         }
@@ -10005,8 +10046,8 @@ impl AdapterModelStepExecutor {
         self.settle_unclaimed(slot, None)?;
         // **Through the chain** (ABI 44): a greedy seat's step is answered with the device's pick
         // while the step after it already runs.
-        if self.chain_ready(std::slice::from_ref(&step))
-            && let Some(mut picks) = self.chain_round(std::slice::from_ref(&step))?
+        if ride != ChainRide::Off
+            && let Some(mut picks) = self.chain_round(std::slice::from_ref(&step), ride)?
             && let Some(pick) = picks.pop()
         {
             self.last_slot = Some(slot);
@@ -13206,7 +13247,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // nothing is dispatched. See [`PreparedRows::still_held`], the rule both executors share.
         // The one exception is a round whose held picks are all steps a settled chain adopted
         // (ABI 44): the chain answers them and runs the round after.
-        let rechain = self.chain_ready(steps) && self.prepared.holds_only_adopted_of(steps);
+        let ride = self.chain_ready(steps);
+        let rechain = ride == ChainRide::Ahead && self.prepared.holds_only_adopted_of(steps);
         if !rechain {
             let held = self.prepared.still_held(steps);
             self.settle_dropped_ahead();
@@ -13261,8 +13303,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
         // **Through the chain** (ABI 44): every seat marked for the argmax, the round answered with
         // the device's picks while the round after already runs.
-        if self.chain_ready(steps)
-            && let Some(picks) = self.chain_round(steps)?
+        if ride != ChainRide::Off
+            && let Some(picks) = self.chain_round(steps, ride)?
         {
             for (step, pick) in steps.iter().zip(picks) {
                 match pick {
@@ -29929,6 +29971,18 @@ impl ExecutorFlowRuntime {
         })
     }
 
+    /// **Whether the step at `position` finds its seat's promise due for a top-up** ([`FlowRuntime::keep_promise`]): what is
+    /// promised, the most the request may hold and the positions it holds behind that step, where the promise is short of
+    /// its ceiling and no longer two margins ahead.
+    fn promise_due(&self, slot: RequestSlotId, position: u64) -> Option<(usize, usize, usize)> {
+        let (promised, ceiling) = self.growing_of(slot)?;
+        let next = usize::try_from(position)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        (promised < ceiling && promised < next.saturating_add(2 * self.top_up.1))
+            .then_some((promised, ceiling, next))
+    }
+
     fn growing_of(&self, slot: RequestSlotId) -> Option<(usize, usize)> {
         self.growing
             .try_borrow()
@@ -33161,22 +33215,20 @@ impl FlowRuntime for ExecutorFlowRuntime {
         self.open_with_prefix(plan, reusable, frontier)
     }
 
+    fn promise_grows_at(&self, slot: RequestSlotId, position: u64) -> bool {
+        self.promise_due(slot, position).is_some()
+    }
+
     fn keep_promise(
         &self,
         slot: RequestSlotId,
         position: u64,
     ) -> ServingResult<Option<crate::ports::CapacityShort>> {
-        let Some((promised, ceiling)) = self.growing_of(slot) else {
+        // Covered with margin to spare: nothing to do on most steps, which is one comparison.
+        let Some((promised, ceiling, next)) = self.promise_due(slot, position) else {
             return Ok(None);
         };
-        let next = usize::try_from(position)
-            .unwrap_or(usize::MAX)
-            .saturating_add(1);
-        // Covered with margin to spare: nothing to do on most steps, which is one comparison.
         let (quantum, margin) = self.top_up;
-        if promised >= ceiling || promised >= next.saturating_add(2 * margin) {
-            return Ok(None);
-        }
         let target = next.saturating_add(quantum).min(ceiling);
         // **A request in flight grows even while another waits for room** (ADR-0055, reversing
         // merge review M1b's hold): ending a request early for a newcomer is what the owner ruled

@@ -2729,7 +2729,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
 
     /// **What the call after the round gathered now is** (ADR-0062 amendments of 2026-12-06,
     /// [`tenta_schedule::planner::NextCall`], stated by [`FlowRuntime::note_next_call`]):
-    /// - `Decode` where no prompt waits to be written;
+    /// - `Decode` where no prompt waits to be written, `Grows` where one of these seats' promises is topped up before the
+    ///   next round ([`FlowRuntime::promise_grows_at`]): the round then starts no step ahead for that reservation to settle;
     /// - `Rides` where a prompt waits beside the seats on a driver that mixes ([`Self::mixes_beside_a_prompt`]) and the
     ///   planner composes a call for these seats' steps as it stands ([`Self::mixed_call`]; a riding step drafts nothing,
     ///   ADR-0062 amendment of 2026-12-05): such a round chains no step ahead;
@@ -2743,7 +2744,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     ) -> tenta_schedule::planner::NextCall {
         use tenta_schedule::planner::NextCall;
         if !self.a_prompt_is_being_written() {
-            return NextCall::Decode;
+            let grows = round.iter().any(|(seat, pending)| {
+                runtime.promise_grows_at(seat.flight.slot(), pending.position.saturating_add(1))
+            });
+            return if grows {
+                NextCall::Grows
+            } else {
+                NextCall::Decode
+            };
         }
         if !self.mixes_beside_a_prompt(runtime) {
             return NextCall::Prompt;

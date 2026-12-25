@@ -14182,6 +14182,56 @@ fn first_promise(shape: impl FnOnce(ScriptedSteps) -> ScriptedSteps) -> usize {
         .expect("the seat was reserved")
 }
 
+/// **The round before a promise grows is told so** (ADR-0062 amendment of 2026-12-25, on a promise that grows): two
+/// requests decode in rounds, each topped up every third step; every reservation that grows a seated request's promise
+/// follows a round that was told `NextCall::Grows`, so the executor holds no step ahead for it to settle, and most rounds
+/// are told `Decode`.
+///
+/// **Mutation (run).** Ask `promise_grows_at` for the round's own position instead of the next one's: the promise grows
+/// behind a round told `Decode`.
+#[test]
+fn the_round_before_a_promise_grows_is_told_so() {
+    use tenta_schedule::planner::NextCall;
+    let mut world = swapping_world(2, |steps| steps.budgeted(10_000), true);
+    // ten positions ahead, asked for again with eight left: a top-up every third step, not before every one
+    world.runtime = world.runtime.with_top_up(10, 4);
+    world.seat(&generation()).expect("the first request");
+    world.seat(&generation()).expect("the second request");
+    let (mut grown, mut rounds) = (0_usize, Vec::new());
+    for _ in 0..2_000 {
+        let (asked, stated) = {
+            let steps = world.steps.borrow();
+            (
+                steps.reservations.len(),
+                steps.next_calls_stated.last().copied(),
+            )
+        };
+        let turn = world.advance().expect("a turn");
+        let steps = world.steps.borrow();
+        let grows = steps.reservations[asked..]
+            .iter()
+            .any(|(_, positions)| *positions > 0);
+        if let (true, Some(stated)) = (grows, stated) {
+            assert_eq!(stated, NextCall::Grows, "a promise grew behind {rounds:?}");
+            grown += 1;
+        }
+        rounds = steps.next_calls_stated.clone();
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    assert!(grown >= 3, "too few top-ups to test the rule: {grown}");
+    let told = rounds
+        .iter()
+        .filter(|next| **next == NextCall::Grows)
+        .count();
+    assert!(
+        2 * told < rounds.len(),
+        "{told} rounds of {} were told of a top-up: {rounds:?}",
+        rounds.len()
+    );
+}
+
 /// Another model of a device's room: its one seat idle after a request (`idle`), or live.
 fn another_model_of(room: &crate::device_room::DeviceRoom, idle: bool) -> ConcurrentWorld {
     let mut steps = ScriptedSteps::new(vec![0; 64])

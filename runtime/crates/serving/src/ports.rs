@@ -822,8 +822,9 @@ pub trait FlowRuntime {
     /// [`tenta_schedule::planner::NextCall`]), stated before every round the driver gathers: `Rides` where the driver
     /// mixes decode rows into prompt calls, a prompt waits and the planner composes the call (a chained step would be
     /// held for the seat's next step, and the mixed call that step should ride would be declined); `Prompt` where a
-    /// prompt waits and the seats' next steps do not ride its call (a chained step runs ahead of its chunk); `Decode`
-    /// otherwise. The default ignores it.
+    /// prompt waits and the seats' next steps do not ride its call (a chained step runs ahead of its chunk); `Grows` where
+    /// a seat's promise grows before its next step ([`Self::promise_grows_at`]); `Decode` otherwise. The default ignores
+    /// it.
     fn note_next_call(&self, _next: tenta_schedule::planner::NextCall) {}
 
     /// **Runs the next prompt chunk of several seated requests in one call** (ADR-0058).
@@ -909,6 +910,13 @@ pub trait FlowRuntime {
         _position: u64,
     ) -> ServingResult<Option<CapacityShort>> {
         Ok(None)
+    }
+
+    /// **Whether [`Self::keep_promise`] would ask the pool for more room at `position`**, asked a round ahead: such a
+    /// reservation finds no step of the seat in flight ([`tenta_schedule::planner::NextCall::Grows`]). The default never
+    /// asks, as its `keep_promise` does not.
+    fn promise_grows_at(&self, _slot: RequestSlotId, _position: u64) -> bool {
+        false
     }
 
     /// **Gives one idle context back to another model of the device at a committed safe point** where this model holds
