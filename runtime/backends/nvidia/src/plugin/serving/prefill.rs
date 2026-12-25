@@ -324,12 +324,19 @@ impl<E: StepEngine> ServedModel<E> {
             let started = Instant::now();
             let members: Vec<usize> = group.members.iter().map(|at| seats[*at]).collect();
             if group.len > self.prompt_pass_rows() {
-                // a chunk wider than a pass runs the ordinary way, in passes of its own
+                // a chunk wider than a pass runs as one wide pass where the pool lends its scratch, else the ordinary way, in
+                // passes of its own
                 let at = group.members[0];
                 let chunk = &chunks[at];
-                let row = self
-                    .prefill(chunk.slot, chunk.first, &chunk.tokens, self.row_bytes())
+                let one = self
+                    .chunk_as_one_pass(chunk)
                     .map_err(|refusal| partial(refusal, ran))?;
+                let row = match one {
+                    Some(row) => row,
+                    None => self
+                        .prefill(chunk.slot, chunk.first, &chunk.tokens, self.row_bytes())
+                        .map_err(|refusal| partial(refusal, ran))?,
+                };
                 ran = true;
                 answer_with(destination[at], &row, rows, answers);
                 continue;
@@ -443,11 +450,13 @@ impl<E: StepEngine> ServedModel<E> {
         Ok(deciding as u64)
     }
 
-    /// **A call's lone prompt chunk under its cut budget** (ABI 80): admitted with the call, its passes of the pass rows
-    /// run by the engine's cut ([`StepEngine::step_prompt_cut`]), each bit for bit the uncut road's
-    /// ([`Self::prefill`]'s passes). A chunk that stopped at a layer's end committed nothing (its seat stands where it
-    /// stood) and answers [`NvidiaRefusal::StepInFlight`] `a-prompt-pass-cut`; one that ran to its end stands past its
-    /// rows, its deciding row (where it decides) answered from its last pass.
+    /// **A call's lone prompt chunk under its cut budget** (ABI 80): admitted with the call, its passes run by the engine's
+    /// cut ([`StepEngine::step_prompt_cut`]), each bit for bit the uncut road's: wide ones where the pool lends their scratch
+    /// for this call ([`Self::lent_pass_rows`]) and the cut keeps them, else the pass rows'. A cut left in wide passes whose
+    /// scratch is lent no more starts again in the pass rows', nothing of it committed, and ends in them. A chunk that
+    /// stopped at a layer's end committed nothing (its seat stands where it stood) and answers
+    /// [`NvidiaRefusal::StepInFlight`] `a-prompt-pass-cut`; one that ran to its end stands past its rows, its deciding row
+    /// (where it decides) answered from its last pass.
     ///
     /// # Errors
     /// The cut's `BUSY`, or a refusal met in its pass ([`Self::run`]'s).
@@ -463,7 +472,13 @@ impl<E: StepEngine> ServedModel<E> {
         let seat = index(chunk.slot)?;
         let first = usize::try_from(chunk.first).map_err(|_| NvidiaRefusal::TooLarge)?;
         let reach = first + chunk.tokens.len();
-        let pass_rows = self.prompt_pass_rows();
+        let widest = self.engine.cut_pass_rows(seat);
+        let pass_rows = match widest {
+            Some(widest) => self
+                .lent_pass_rows(chunk.tokens.len().min(widest))?
+                .min(widest),
+            None => self.prompt_pass_rows(),
+        };
         // a chunk whose cut goes on is not prepared again: its seat stands where its last committed chunk left it
         let goes_on = self.engine.walks_a_cut(seat);
         let answered = self.run(&[seat], |served| {
@@ -502,7 +517,14 @@ impl<E: StepEngine> ServedModel<E> {
                 Some(served.read_row(last)?)
             };
             Ok(Some((row, marks)))
-        })?;
+        });
+        let given = match widest {
+            Some(_) => self.give_run_scratch(),
+            None => Ok(()),
+        };
+        let answered = answered?;
+        // an unmap refused after a pass that ran: the seat stands, the card is unsure
+        given.map_err(rows_partial)?;
         let Some((row, marks)) = answered else {
             // the name after the step refusal's prefix: the record is the shared sentence the host matches whole
             return Err(NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT));

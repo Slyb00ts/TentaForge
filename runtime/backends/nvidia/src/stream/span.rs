@@ -9,10 +9,12 @@
 // =============================================================================
 
 use super::NvidiaStreamEngine;
+use super::serve::PageWay;
 use super::step::RoutedStreamPass;
+use crate::driver::{PinnedBuffer, PinnedPageMaker};
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
-use crate::plugin::StepEngine;
-use crate::plugin::WidePass;
+use crate::plugin::serving::SnapshotCopy;
+use crate::plugin::{StepEngine, WidePass};
 use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLinks};
 use tenta_execution_artifact::DFlashShape;
 
@@ -129,6 +131,34 @@ impl NvidiaStreamSpan {
         self.stages.get(index).map_or(0, |stage| {
             stage.tails.mapped_past_the_floor() + self.links.inbox_bytes(index)
         })
+    }
+
+    /// **Seat `slot`'s page copied without waiting**, each stage's part on its own stream ([`NvidiaStreamEngine::queue_page`]),
+    /// in stage order. On a failure the copies of the stages before it are waited for, so none is left running.
+    fn queue_pages(
+        &self,
+        slot: usize,
+        way: PageWay,
+        host: &PinnedBuffer,
+    ) -> Result<SnapshotCopy, EngineError> {
+        if host.len() as u64 != self.snapshot_page_bytes() {
+            return Err(EngineError(
+                "a pinned page of another size than the span's snapshot page".into(),
+            ));
+        }
+        let mut at = 0;
+        let mut queued = Vec::with_capacity(self.stages.len());
+        for stage in &self.stages {
+            match stage.queue_page(slot, way, host, at) {
+                Ok(event) => queued.push(event),
+                Err(error) => {
+                    let _ = SnapshotCopy::Stages(queued).wait();
+                    return Err(error);
+                }
+            }
+            at += stage.snapshot_bytes() as usize;
+        }
+        Ok(SnapshotCopy::Stages(queued))
     }
 
     /// The bytes of `rows` rows of the stream.
@@ -445,6 +475,29 @@ impl StepEngine for NvidiaStreamSpan {
             at += bytes;
         }
         Ok(())
+    }
+
+    fn snapshot_page_maker(&self) -> Result<Option<PinnedPageMaker>, EngineError> {
+        self.stages
+            .first()
+            .map(|stage| stage.page_maker(self.snapshot_page_bytes()))
+            .transpose()
+    }
+
+    fn snapshot_slot_async(
+        &self,
+        slot: usize,
+        into: &PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        self.queue_pages(slot, PageWay::Out, into).map(Some)
+    }
+
+    fn restore_slot_async(
+        &self,
+        slot: usize,
+        from: &PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        self.queue_pages(slot, PageWay::In, from).map(Some)
     }
 
     /// None: every step runs at its enqueue, as each stage's.

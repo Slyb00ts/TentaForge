@@ -26,6 +26,7 @@
 
 use crate::plugin::error::{PluginRefusal, PluginResult};
 use crate::plugin::groups::GroupFunction;
+use crate::plugin::in_call::InCall;
 use crate::plugin::repr::{ArtifactRepr, MutSliceRepr, SliceRepr};
 use crate::plugin::status::Status;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -41,6 +42,7 @@ where
     // `AssertUnwindSafe`: the closure borrows the plugin's table and the caller's arguments. If the
     // plugin unwinds, neither is left in a state this side reads afterwards — the refusal is
     // returned and the handles involved are not used again, which is what unwind safety asks for.
+    let _noted = InCall::of(function);
     let answer = catch_unwind(AssertUnwindSafe(call))
         .map_err(|_| PluginRefusal::PluginPanicked { function })?;
     answer.into_result(function)
@@ -68,6 +70,7 @@ where
     let pointer: *mut T = &mut slot;
     // `AssertUnwindSafe` as above; `slot` lives on this side's stack for the whole call and the
     // pointer handed over is valid, aligned and exclusively borrowed for its duration.
+    let _noted = InCall::of(function);
     let answer = catch_unwind(AssertUnwindSafe(|| call(pointer)))
         .map_err(|_| PluginRefusal::PluginPanicked { function })?;
     answer.into_result(function)?;
@@ -95,6 +98,7 @@ where
 {
     let mut output = witness;
     let pointer: *mut T = &mut output;
+    let _noted = InCall::of(function);
     let result = match catch_unwind(AssertUnwindSafe(|| call(pointer))) {
         Ok(status) => match status.into_result(function) {
             Ok(()) if equal(&output, &witness) => Err(PluginRefusal::MissingOutput { function }),
@@ -117,6 +121,7 @@ where
 {
     let mut slot = initial;
     let pointer: *mut T = &mut slot;
+    let _noted = InCall::of(function);
     let answer = catch_unwind(AssertUnwindSafe(|| call(pointer)))
         .map_err(|_| PluginRefusal::PluginPanicked { function })?;
     answer.into_result(function)?;
@@ -2542,6 +2547,36 @@ pub fn restore_default_stop_signals() {
 /// Windows delivers Ctrl+C to the process with its default action; nothing to restore.
 #[cfg(not(unix))]
 pub fn restore_default_stop_signals() {}
+
+/// **Ends the process at once, with `status`, and runs nothing on the way out**: for a process one of whose threads is
+/// inside a plugin call that does not come back. The ordinary exit runs the handlers a vendor's driver registered, and
+/// they wait for the locks that thread holds. The kernel closes the devices, the files and the sockets, as it does
+/// behind `SIGTERM`.
+pub fn end_process_at_once(status: i32) -> ! {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // SAFETY: `_exit` takes a number, touches no memory of this process and does not return.
+        unsafe { _exit(status) }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn TerminateProcess(process: isize, status: u32) -> i32;
+        }
+        // SAFETY: the pseudo handle of this process is always valid and needs no closing; both calls take numbers alone.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), status.cast_unsigned());
+        }
+        std::process::abort()
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::process::exit(status)
+}
 
 /// **Zeroed pages the fixture plugin lends as a region** (ABI 76, the fixture's `lend_region`): one allocation of
 /// `layout`, its address, or zero where the allocator gives none. Given back by [`fixture_free_lent_pages`] alone.

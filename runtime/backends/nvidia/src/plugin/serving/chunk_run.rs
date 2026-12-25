@@ -160,6 +160,40 @@ impl<E: StepEngine> ServedModel<E> {
         self.chunk_by_chunk(chunks, rows)
     }
 
+    /// **One prompt chunk past the floor's rows as one wide pass** (the call and the chunk admitted): its pieces the floor's
+    /// passes, bit for bit ([`Self::joined_run`]), over the scratch the pool lends ([`Self::lent_pass_rows`]). Answers the
+    /// chunk's deciding row (empty where it decides nothing); `None`, nothing written, where no scratch is lent: the chunk
+    /// then runs in the floor's passes. The chunk's blocks were made before the scratch was lent, which takes only what is
+    /// free beside them. Two passes of 128 rows of Qwen4-35B-A3B took
+    /// 91 ms on a 3090 where one of 256 takes a third less, and every call beside writers carries one such chunk.
+    ///
+    /// # Errors
+    /// A refusal met in the pass, or a driver refusal of the scratch.
+    pub(super) fn chunk_as_one_pass(
+        &mut self,
+        chunk: &PrefillChunkIn,
+    ) -> NvidiaResult<Option<Vec<f32>>> {
+        let floor = self.prompt_pass_rows();
+        let widest = self.lent_pass_rows(chunk.tokens.len())?;
+        if widest <= floor {
+            return Ok(None);
+        }
+        let mut row = vec![0.0; if chunk.decides { self.vocabulary } else { 0 }];
+        let one = std::slice::from_ref(chunk);
+        let (_, stopped) = if chunk.decides {
+            self.joined_run(one, &mut [row.as_mut_slice()], floor, widest)
+        } else {
+            self.joined_run(one, &mut [], floor, widest)
+        };
+        let given = self.give_run_scratch();
+        if let Some(refusal) = stopped {
+            return Err(refusal);
+        }
+        // an unmap refused after a pass that ran: the seat stands, the card is unsure
+        given.map_err(rows_partial)?;
+        Ok(Some(row))
+    }
+
     /// **The run as its chunks' own `prefill_rows` calls**, stopped at the first that does not answer `OK`, its refusal
     /// kept with the count of the chunks before it.
     fn chunk_by_chunk(&mut self, chunks: &[PrefillChunkIn], rows: &mut [&mut [f32]]) -> RunWritten {
@@ -415,13 +449,14 @@ impl<E: StepEngine> ServedModel<E> {
                 self.commit_ring_marks(marks);
                 self.seats.set_occupancy(seat, started.elapsed().as_nanos());
                 // the prompt goes on: the card's room for its next run is made now, so the host's room check
-                // (`chunk_run_room`) finds a whole run where the card held only this one's blocks; the run committed
-                // whole, so a refusal here is no part of its answer (the next call meets its cause itself)
+                // (`chunk_run_room`) finds a whole run where the card held only this one's blocks (a chunk crossing alone
+                // makes room for nothing: others write beside it); the run committed whole, so a refusal here is no part of its answer (the next call meets its cause itself)
                 let prompt_end = chunks.last().map_or(reach, |chunk| {
                     usize::try_from(chunk.prompt_end).unwrap_or(reach)
                 });
                 if per_pass
                     && !deciding
+                    && chunks.len() > 1
                     && let Err(refusal) =
                         self.room_for_the_next_run(seat, reach, (reach + widest).min(prompt_end))
                 {
@@ -485,6 +520,22 @@ impl ServedModel<crate::plugin::span::NvidiaResidentEngine> {
         }
         held.push(StepEngine::snapshot_slot(&**engine, seat).expect("the page"));
         held
+    }
+
+    /// **Seat `seat`'s recurrent state read with the card at rest** (the snapshot card test's reference).
+    pub(crate) fn snapshot_state(&self, seat: usize) -> Vec<u8> {
+        StepEngine::snapshot_slot(&self.engine, seat).expect("the state")
+    }
+
+    /// The first `bytes` bytes of a published handle's page, `None` where the store holds no such handle.
+    pub(crate) fn snapshot_page(&self, handle: u64, bytes: usize) -> Option<Vec<u8>> {
+        let mut page = vec![0_u8; bytes];
+        self.shares.read_page(handle, 0, &mut page).then_some(page)
+    }
+
+    /// What the store's fill made of its budget's pages.
+    pub(crate) fn snapshot_fill(&self) -> Option<crate::plugin::pinned_pool::Filled> {
+        self.shares.filled().cloned()
     }
 
     /// **A Stream group's rank engines** (the group's decode graph card test's switch and figures).

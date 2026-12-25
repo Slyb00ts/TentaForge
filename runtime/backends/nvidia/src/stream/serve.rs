@@ -13,9 +13,20 @@
 use super::NvidiaStreamEngine;
 use super::step::RoutedStreamPass;
 use crate::dense::LayeredDrafter;
+use crate::driver::{Event, PinnedBuffer, PinnedPageMaker};
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::StepEngine;
+use crate::plugin::serving::SnapshotCopy;
 use tenta_execution_artifact::DFlashShape;
+
+/// **The way of a snapshot page's copy** ([`NvidiaStreamEngine::queue_page`]).
+#[derive(Clone, Copy)]
+pub(super) enum PageWay {
+    /// The seat's page into the host's.
+    Out,
+    /// The host's page into the seat's.
+    In,
+}
 
 /// The refusal of a word the stream engine has no part for yet.
 fn stream_refuses(what: &str) -> EngineError {
@@ -67,6 +78,64 @@ impl NvidiaStreamEngine {
             at += bytes;
         }
         Ok(())
+    }
+
+    /// What allocates page-locked host pages of `bytes` on this engine's card, from any thread.
+    pub(super) fn page_maker(&self, bytes: u64) -> Result<PinnedPageMaker, EngineError> {
+        let bytes =
+            usize::try_from(bytes).map_err(|_| EngineError("a snapshot page's bytes".into()))?;
+        Ok(self._card.pinned_page_maker(bytes))
+    }
+
+    /// **[`Self::snapshot`] or [`Self::restore`] of seat `slot` without waiting**: the same parts in the same order, between
+    /// the seat's page and `host` from byte `offset` on (a span's stage has its part of the page there), on the engine's
+    /// own stream, and the event recorded after them. The passes queued before this call run before the copies and those
+    /// queued after it run after them, so a page read is the state at this call and a page written is what the next pass
+    /// reads. On a failure the stream is drained first, so no copy is left running.
+    ///
+    /// Read synchronously, the page of Qwen4-35B-A3B (35,704,832 bytes) held the driver's thread 25 to 27 ms a published
+    /// prompt on an RTX 3090 (`evidence/TF-P02-140/nvidia-publication-without-waiting-20261225.md`).
+    ///
+    /// # Errors
+    /// A seat outside the engine's, a page that does not fit `host` at `offset` or a driver refusal.
+    pub(super) fn queue_page(
+        &self,
+        slot: usize,
+        way: PageWay,
+        host: &PinnedBuffer,
+        offset: usize,
+    ) -> Result<Event, EngineError> {
+        if slot >= self.limits.seats {
+            return Err(EngineError(format!("seat {slot} is outside the engine's")));
+        }
+        if (offset as u64)
+            .checked_add(self.snapshot_bytes())
+            .is_none_or(|end| end > host.len() as u64)
+        {
+            return Err(EngineError(
+                "the snapshot page does not fit the pinned buffer at its offset".into(),
+            ));
+        }
+        let held = self.page_for(slot)? as usize;
+        let queued = (|| {
+            let mut at = offset;
+            for (buffer, bytes) in self.page_parts() {
+                let part = buffer.view(held * bytes, bytes).map_err(fail)?;
+                match way {
+                    PageWay::Out => part.read_async(host, at, &self.stream),
+                    PageWay::In => part.write_async(host, at, &self.stream),
+                }
+                .map_err(fail)?;
+                at += bytes;
+            }
+            let event = self._card.create_event().map_err(fail)?;
+            event.record(Some(&self.stream)).map_err(fail)?;
+            Ok(event)
+        })();
+        if queued.is_err() {
+            let _ = self.stream.synchronize();
+        }
+        queued
     }
 }
 
@@ -440,6 +509,10 @@ impl StepEngine for NvidiaStreamEngine {
         NvidiaStreamEngine::walks_a_cut(self, seat)
     }
 
+    fn cut_pass_rows(&self, seat: usize) -> Option<usize> {
+        Some(self.cut_rows_of(seat))
+    }
+
     /// A pool of one lane only: the cut walks the seat's page in a verify shadow page.
     fn cuts_prompt_passes(&self, ring_lanes: bool) -> bool {
         !ring_lanes && NvidiaStreamEngine::cuts_prompt_passes(self)
@@ -525,6 +598,30 @@ impl StepEngine for NvidiaStreamEngine {
         // a record written over the seat gives up a cut walking it (ABI 80)
         self.drop_cut_naming([slot]);
         self.restore(slot, page)
+    }
+
+    fn snapshot_page_maker(&self) -> Result<Option<PinnedPageMaker>, EngineError> {
+        self.page_maker(self.snapshot_bytes()).map(Some)
+    }
+
+    fn snapshot_slot_async(
+        &self,
+        slot: usize,
+        into: &PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        self.queue_page(slot, PageWay::Out, into, 0)
+            .map(|event| Some(SnapshotCopy::Card(event)))
+    }
+
+    fn restore_slot_async(
+        &self,
+        slot: usize,
+        from: &PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        // a record written over the seat gives up a cut walking it (ABI 80)
+        self.drop_cut_naming([slot]);
+        self.queue_page(slot, PageWay::In, from, 0)
+            .map(|event| Some(SnapshotCopy::Card(event)))
     }
 
     /// None: the engine answers `defers_steps` false, so every step runs at its enqueue and none stays on the card.

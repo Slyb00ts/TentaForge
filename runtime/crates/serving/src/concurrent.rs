@@ -229,6 +229,58 @@ const STEP_BUSY_RETRY_MOST: std::time::Duration = std::time::Duration::from_mill
 /// bound, which stays the limit of a wait something may still lift. Past it the seat ends as at that bound, by name.
 pub const LONE_BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// **How long seated requests stand still before the log says so** (Qwen4-35B-A3B on one NVIDIA card, 2026-12-25: 32
+/// clients waited for ever and nothing was written): a driver none of whose seats committed anything for this long says
+/// what each waits on ([`ConcurrentServing::note_standstill`]), and a loop that has not come round for this long is said
+/// from outside. Longer than any pass of a card, and than a room move's patience.
+pub const STANDSTILL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a seat that commits nothing stands on, in the order the driver looks at them.
+struct Standing {
+    /// How long it has been out in host memory.
+    swapped: Option<std::time::Duration>,
+    /// Its pictures wait for room in the vision tower's pool.
+    tower: bool,
+    /// How long another model's give for it has been on its way.
+    give: Option<std::time::Duration>,
+    /// Since when its step is refused with no effect, and whether something may still lift that.
+    refused: Option<(std::time::Duration, bool)>,
+}
+
+impl Standing {
+    fn of<R: FlowRuntime>(seat: &Seat<R>, now: Instant) -> Self {
+        let since = |at: Instant| now.saturating_duration_since(at);
+        Self {
+            swapped: seat.swapped_at.map(since),
+            tower: seat.tower_wait,
+            give: seat.room_wait.map(since),
+            refused: seat
+                .step_busy
+                .map(|busy| (since(busy.since), busy.liftable)),
+        }
+    }
+
+    fn words(&self) -> String {
+        if let Some(out) = self.swapped {
+            return format!("its-return-from-host-memory for_ms={}", out.as_millis());
+        }
+        if self.tower {
+            return "room-in-the-vision-towers-pool".to_owned();
+        }
+        if let Some(asked) = self.give {
+            return format!("another-models-give for_ms={}", asked.as_millis());
+        }
+        match self.refused {
+            Some((refused, liftable)) => format!(
+                "a-step-refused-with-no-effect for_ms={} room_may_come={liftable}",
+                refused.as_millis()
+            ),
+            // it could be stepped, and no turn of its brought anything
+            None => "a-turn".to_owned(),
+        }
+    }
+}
+
 /// **What a driver still has to do for its seats when a turn stepped nothing** ([`ConcurrentServing::idle_business`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleBusiness {
@@ -673,6 +725,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// bound, never a constant.
     slots: SlotRegistry,
     seated: Vec<Seat<R>>,
+    /// Whether the standstill the seats are in has been said ([`Self::note_standstill`]).
+    standstill_said: bool,
     finished: Vec<ServingAnswer>,
     /// The requests whose step refused, with the refusal each one refused with.
     ///
@@ -903,6 +957,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             batch,
             slots,
             seated: Vec::new(),
+            standstill_said: false,
             round_waiting: Vec::new(),
             round_stepped: Vec::new(),
             queued: 0,
@@ -1164,6 +1219,44 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     #[must_use]
     pub fn at_round_boundary(&self) -> bool {
         self.round_waiting.is_empty() && self.mixed_riding.is_empty()
+    }
+
+    /// **Says what every seat waits on, once a standstill**: no seat of this driver has committed a step or a prompt chunk
+    /// for [`STANDSTILL`]. A report and nothing else; the bounds that end a wait are theirs. Asked once a turn.
+    pub fn note_standstill(&mut self, now: Instant) {
+        for line in self.standstill_lines(now) {
+            eprintln!("{line}");
+        }
+    }
+
+    pub(crate) fn standstill_lines(&mut self, now: Instant) -> Vec<String> {
+        let stands = self
+            .seated
+            .iter()
+            .map(|seat| now.saturating_duration_since(seat.progressed))
+            .min()
+            .filter(|waited| *waited >= STANDSTILL);
+        let Some(waited) = stands else {
+            self.standstill_said = false;
+            return Vec::new();
+        };
+        if std::mem::replace(&mut self.standstill_said, true) {
+            return Vec::new();
+        }
+        self.seated
+            .iter()
+            .map(|seat| {
+                format!(
+                    "tenta serve standstill request={} seat={} nothing_committed_ms={} prompt_left={} generated={} waits_on={}",
+                    seat.flight.request().get(),
+                    seat.flight.slot().get(),
+                    waited.as_millis(),
+                    seat.flight.prefill_remaining(),
+                    seat.flight.committed_tokens(),
+                    Standing::of(seat, now).words()
+                )
+            })
+            .collect()
     }
 
     /// **What each seated request has done so far**, for the statistics report: counters the seats

@@ -26508,6 +26508,49 @@ fn a_lone_seat_a_swap_lifts_off_its_busy_is_still_the_drivers_and_finishes_with_
     assert_eq!(world.steps.borrow().short_steps, 0);
 }
 
+/// **A driver whose seats commit nothing says once what each waits on** (Qwen4-35B-A3B on one NVIDIA card, 2026-12-25: 32
+/// seated requests stood still and the log was silent): not before [`crate::STANDSTILL`], one line a seat, once a
+/// standstill, and again for the next one after a seat has committed. A driver with no seat says nothing.
+///
+/// **Mutation.** Leave the standstill unsaid (`standstill_said` never set): the second look says it again.
+#[test]
+fn seats_that_commit_nothing_are_said_once_with_what_each_waits_on() {
+    use std::time::{Duration, Instant};
+    let long = || Instant::now() + crate::STANDSTILL + Duration::from_secs(1);
+    let mut world = swapping_world(1, |steps| steps.budgeted(10_000), false);
+    assert!(world.serving.standstill_lines(long()).is_empty(), "no seat");
+    world.seat(&generation()).expect("seated");
+    assert!(world.serving.standstill_lines(Instant::now()).is_empty());
+    let line = |lines: Vec<String>| {
+        let [line] = lines.as_slice() else {
+            panic!("one line a seat: {lines:?}");
+        };
+        line.clone()
+    };
+    let said = line(world.serving.standstill_lines(long()));
+    assert!(said.contains(" waits_on=a-turn"), "{said}");
+    assert!(
+        world.serving.standstill_lines(long()).is_empty(),
+        "said once"
+    );
+    // the next decode step is refused with no effect, once, and the swap takes the seat out
+    world.steps.borrow_mut().short_steps = 1;
+    for _ in 0..200 {
+        world.advance().expect("a turn");
+        assert!(world.serving.standstill_lines(Instant::now()).is_empty());
+        if world.serving.swapped_out() > 0 {
+            break;
+        }
+    }
+    assert!(world.serving.swapped_out() > 0, "never swapped out");
+    let said = line(world.serving.standstill_lines(long()));
+    assert!(
+        said.contains(" waits_on=its-return-from-host-memory for_ms="),
+        "{said}"
+    );
+    assert!(turn_until_drained(&mut world, Duration::from_secs(10)));
+}
+
 /// **A seat whose plain step a batch prepared with a device pick takes that step and drafts nothing over it** (AMD's
 /// two-model cell of 2026-11-20, the 27B beside the 0.8B under a tight `P`: a round short of records was made plain
 /// and its batch dispatched with device picks; the seats then drafted again at the same positions, verified alone

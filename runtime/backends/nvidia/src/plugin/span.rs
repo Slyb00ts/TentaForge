@@ -2297,6 +2297,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn cut_pass_rows(&self, seat: usize) -> Option<usize> {
+        match self {
+            Self::Stream(engine) => StepEngine::cut_pass_rows(&**engine, seat),
+            _ => None,
+        }
+    }
+
     fn step_prompt_cut(
         &mut self,
         rows: &[StepRow],
@@ -3279,6 +3286,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Group(group) if group.engine.snapshot_page_bytes() != 0 => {
                 group.engine.pinned_page_maker().map(Some)
             }
+            Self::Stream(engine) => StepEngine::snapshot_page_maker(&**engine),
+            Self::StreamSpan(span) => StepEngine::snapshot_page_maker(&**span),
             _ => Ok(None),
         }
     }
@@ -3330,6 +3339,8 @@ impl StepEngine for NvidiaResidentEngine {
                 .engine
                 .snapshot_slot_async(slot, into)
                 .map(|copy| Some(SnapshotCopy::Group(copy))),
+            Self::Stream(engine) => StepEngine::snapshot_slot_async(&**engine, slot, into),
+            Self::StreamSpan(span) => StepEngine::snapshot_slot_async(&**span, slot, into),
             _ => Ok(None),
         }
     }
@@ -3472,6 +3483,8 @@ impl StepEngine for NvidiaResidentEngine {
                 .engine
                 .restore_slot_async(slot, from)
                 .map(|copy| Some(SnapshotCopy::Group(copy))),
+            Self::Stream(engine) => StepEngine::restore_slot_async(&**engine, slot, from),
+            Self::StreamSpan(span) => StepEngine::restore_slot_async(&**span, slot, from),
             _ => Ok(None),
         }
     }

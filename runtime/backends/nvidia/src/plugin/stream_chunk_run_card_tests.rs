@@ -90,6 +90,15 @@ pub(super) fn chunk_lengths() -> (Vec<usize>, Vec<usize>) {
     (a, b)
 }
 
+/// `lengths` cut into words of the floor's rows ([`CHUNK`]): each its own pass, the reference of every wide one.
+pub(super) fn floor_words(lengths: &[usize]) -> Vec<usize> {
+    let floor = CHUNK as usize;
+    lengths
+        .iter()
+        .flat_map(|&len| (0..len).step_by(floor).map(move |at| floor.min(len - at)))
+        .collect()
+}
+
 /// `chunks` of `lengths` from position `first` over `text`, the last deciding where `decides`.
 pub(super) fn chunks_of(
     slot: u32,
@@ -388,17 +397,18 @@ pub(super) fn with_sealed_qwen4_on<T>(
 /// (ABI 72 group 48 on the Stream engine; part C of the Stream series).
 ///
 /// Qwen4-35B-A3B (`qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf` under the test-models directory) is loaded as the host loads
-/// it, under one byte budget with the pass scratch. One prompt of 3,400 tokens is written twice: seat 0 by two chunk
+/// it, under one byte budget with the pass scratch. One prompt of 3,400 tokens is written three times: seat 0 by two chunk
 /// runs ([`ServedModel::prefill_chunk_run`]: run A of eight 128-row chunks, headless, joined into one pass of 1,024 rows;
-/// run B of seventeen chunks, joined into passes of 2,048 and 328 rows), seat 1 by one `prefill_rows` word a chunk, the
-/// host's road before group 48. Each word's side rows are staged as the host stages them (one payload a run, one a word).
-/// Then two decode steps on both seats.
+/// run B of seventeen chunks, joined into passes of 2,048 and 328 rows), seat 1 by `prefill_rows` words of 128 rows
+/// at most, each a pass of the floor (the reference), seat 2 by one such word a chunk, its chunks of 256 and 200 rows one wide
+/// pass each. Each word's side rows are staged as the host stages them (one payload a run, one a word).
+/// Then two decode steps on the three seats.
 ///
 /// **Held bit for bit:** at position 1,024, the end of run A and a snapshot point the host's `publishes_at` names on
-/// the chunk grid, the snapshot of seat 0's page against seat 1's (every GDN state, convolution window, n-gram
+/// the chunk grid, the snapshot of the pages of seats 0 and 2 against seat 1's (every GDN state, convolution window, n-gram
 /// history and the indexer's ring); at the prompt's end every block the prompt wrote in every arena (each QSA layer's
 /// keys and values and its indexer lane) and the page again; the deciding row of the prompt's last chunk; each decode
-/// step's row. The joined road is proven taken (three wide passes counted).
+/// step's row. The joined road is proven taken (three wide passes of the runs and two of seat 2's words counted).
 ///
 /// **Mutations caught** (each run on the GB10, 2026-12-09): the GDN layers' pieces run in reverse order, so the state is
 /// not carried piece after piece (the snapshot at 1,024 differs in 34,484,928 of 35,704,832 bytes); every piece's
@@ -420,12 +430,12 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
             JOINED_PASSES.store(0, Ordering::Relaxed);
             let (snapshots, states, prompt_rows, decode_rows) = served
                 .with(|model| {
-                    for _ in 0..2 {
+                    for _ in 0..3 {
                         let acquired = model.acquire_seat()?;
                         assert_eq!(acquired.exhausted, 0, "a seat id is free");
                         model.reserve_seat(acquired.seat, window)?;
                     }
-                    let mut prompt_rows = vec![vec![0.0_f32; vocabulary]; 2];
+                    let mut prompt_rows = vec![vec![0.0_f32; vocabulary]; 3];
                     let mut snapshots = Vec::new();
                     // seat 0: two chunk runs, each staged as one payload
                     for (first, lengths, decides) in [(0, &a, false), (split, &b, true)] {
@@ -452,38 +462,40 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
                             );
                         }
                     }
-                    // seat 1: one word a chunk
-                    for (first, lengths, decides) in [(0, &a, false), (split, &b, true)] {
-                        let chunks = chunks_of(1, &text, first, lengths, decides, prompt);
-                        for chunk in &chunks {
-                            let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
-                            model.stage_side_rows(0, staged.rows)?;
-                            if chunk.decides {
-                                model.prefill_rows(
-                                    std::slice::from_ref(chunk),
-                                    &mut [prompt_rows[1].as_mut_slice()],
-                                )?;
+                    // seat 1: words of the floor's rows, the reference; seat 2: one word a chunk
+                    for (slot, at) in [(1_u32, 1_usize), (2, 2)] {
+                        for (first, lengths, decides) in [(0, &a, false), (split, &b, true)] {
+                            let words = if at == 1 {
+                                floor_words(lengths)
                             } else {
-                                model.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
+                                lengths.clone()
+                            };
+                            for chunk in &chunks_of(slot, &text, first, &words, decides, prompt) {
+                                let staged =
+                                    side.stage(&keys_of(chunk)).expect("the word's side rows");
+                                model.stage_side_rows(0, staged.rows)?;
+                                let one = std::slice::from_ref(chunk);
+                                let mut into: Vec<&mut [f32]> = Vec::new();
+                                if chunk.decides {
+                                    into.push(prompt_rows[at].as_mut_slice());
+                                }
+                                model.prefill_rows(one, &mut into)?;
+                                side.commit(staged.histories);
                             }
-                            side.commit(staged.histories);
-                        }
-                        if !decides {
-                            snapshots.push(
-                                model
-                                    .stream_seat_state(1, 0, split)
-                                    .pop()
-                                    .expect("the page"),
-                            );
+                            if !decides {
+                                snapshots.push(
+                                    model
+                                        .stream_seat_state(at, 0, split)
+                                        .pop()
+                                        .expect("the page"),
+                                );
+                            }
                         }
                     }
-                    let states = [
-                        model.stream_seat_state(0, 0, prompt),
-                        model.stream_seat_state(1, 0, prompt),
-                    ];
-                    let mut decode_rows = vec![vec![vec![0.0_f32; vocabulary]; 2]; STEPS];
+                    let states = [0, 1, 2].map(|seat| model.stream_seat_state(seat, 0, prompt));
+                    let mut decode_rows = vec![vec![vec![0.0_f32; vocabulary]; 3]; STEPS];
                     for (at, rows) in decode_rows.iter_mut().enumerate() {
-                        let steps: Vec<BatchedStepRepr> = (0..2)
+                        let steps: Vec<BatchedStepRepr> = (0..3)
                             .map(|slot| BatchedStepRepr {
                                 struct_size: std::mem::size_of::<BatchedStepRepr>(),
                                 slot,
@@ -501,7 +513,7 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
                             .collect();
                         let staged = side.stage(&keys).expect("the step's side rows");
                         model.stage_side_rows(0, staged.rows)?;
-                        let mut presence = vec![0_u8; 2];
+                        let mut presence = vec![0_u8; 3];
                         let mut into: Vec<&mut [f32]> =
                             rows.iter_mut().map(Vec::as_mut_slice).collect();
                         model.decode_rows(&steps, &mut presence, &mut into)?;
@@ -519,54 +531,56 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
 
     let joined = JOINED_PASSES.load(Ordering::Relaxed);
     assert_eq!(
-        joined, 3,
-        "run A one wide pass of 1,024 rows, run B one of 2,048 and one of 328"
+        joined, 5,
+        "run A one wide pass of 1,024 rows, run B one of 2,048 and one of 328, seat 2's words of 256 and 200 rows one each"
     );
-    let snapshot = differing(&snapshots[0], &snapshots[1]);
-    eprintln!(
-        "stream chunk run: wide passes {joined}; snapshot at {split}: {} bytes, {snapshot} differ",
-        snapshots[0].len()
-    );
-    assert_eq!(
-        snapshot, 0,
-        "the snapshot at {split} differs in {snapshot} bytes"
-    );
-    let [joined_state, words_state] = &states;
-    assert_eq!(joined_state.len(), words_state.len());
-    let mut blocks_differing = 0;
-    for (index, (x, y)) in joined_state.iter().zip(words_state).enumerate() {
-        let count = differing(x, y);
-        if count > 0 {
-            blocks_differing += 1;
-            eprintln!(
-                "state entry {index} of {} differs in {count} of {} bytes",
-                joined_state.len(),
-                x.len()
-            );
-        }
-    }
-    eprintln!(
-        "stream chunk run: {} state entries ({} bytes) compared at {prompt}",
-        joined_state.len(),
-        joined_state.iter().map(Vec::len).sum::<usize>()
-    );
-    assert_eq!(blocks_differing, 0, "the seat states differ");
     let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
     assert!(
-        prompt_rows[0].iter().all(|v| v.is_finite()),
+        prompt_rows[1].iter().all(|v| v.is_finite()),
         "a finite deciding row"
     );
-    let rows_differ = bits(&prompt_rows[0])
-        .iter()
-        .zip(bits(&prompt_rows[1]))
-        .filter(|(x, y)| **x != *y)
-        .count();
-    assert_eq!(
-        rows_differ, 0,
-        "the deciding row differs in {rows_differ} of {vocabulary}"
-    );
-    for (at, rows) in decode_rows.iter().enumerate() {
-        assert_eq!(bits(&rows[0]), bits(&rows[1]), "decode step {at} differs");
+    for (seat, road) in [(0, "the chunk runs"), (2, "a word a chunk")] {
+        let snapshot = differing(&snapshots[seat], &snapshots[1]);
+        eprintln!(
+            "stream chunk run: {road}: snapshot at {split}: {} bytes, {snapshot} differ",
+            snapshots[seat].len()
+        );
+        assert_eq!(snapshot, 0, "{road}: the snapshot at {split} differs");
+        assert_eq!(states[seat].len(), states[1].len());
+        let mut entries_differing = 0;
+        for (index, (x, y)) in states[seat].iter().zip(&states[1]).enumerate() {
+            let count = differing(x, y);
+            if count > 0 {
+                entries_differing += 1;
+                eprintln!(
+                    "{road}: state entry {index} of {} differs in {count} of {} bytes",
+                    states[1].len(),
+                    x.len()
+                );
+            }
+        }
+        eprintln!(
+            "stream chunk run: {road}: {} state entries ({} bytes) compared at {prompt}",
+            states[seat].len(),
+            states[seat].iter().map(Vec::len).sum::<usize>()
+        );
+        assert_eq!(entries_differing, 0, "{road}: the seat states differ");
+        let rows_differ = bits(&prompt_rows[seat])
+            .iter()
+            .zip(bits(&prompt_rows[1]))
+            .filter(|(x, y)| **x != *y)
+            .count();
+        assert_eq!(
+            rows_differ, 0,
+            "{road}: the deciding row differs in {rows_differ} of {vocabulary}"
+        );
+        for (at, rows) in decode_rows.iter().enumerate() {
+            assert_eq!(
+                bits(&rows[seat]),
+                bits(&rows[1]),
+                "{road}: decode step {at} differs"
+            );
+        }
     }
 }
 

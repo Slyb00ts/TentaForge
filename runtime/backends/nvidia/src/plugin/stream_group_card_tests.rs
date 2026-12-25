@@ -32,13 +32,21 @@ fn lengths() -> Vec<usize> {
     lengths
 }
 
+/// The same prompt in the host's chunks of 256 rows and the tail: each of the twenty one wide pass of two pieces.
+fn host_words() -> Vec<usize> {
+    let mut lengths = vec![256; 20];
+    lengths.push(64);
+    lengths
+}
+
 /// **A routed stream group's wide passes answer its chunks' own words, and a decode row alone answers its batch's bits**
 /// (design A, ADR-0049 amendment of 2026-12-16; `tp::stream_group`).
 ///
 /// Qwen4-35B-A3B (`qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf` under the test-models directory) is sealed as a tensor group
 /// over cards 0 and 1: 128 whole experts, one key head, 16 of 32 value heads and half the shared expert a rank, two
 /// all-reduces a layer. One prompt of 5,184 tokens is written three times: seat 0 by one chunk run (three wide passes on
-/// every rank together), seats 1 and 2 by one `prefill_rows` word a chunk. Then four decode steps of the same tokens: seat
+/// every rank together), seat 1 by one `prefill_rows` word a chunk of 128 rows (the reference), seat 2 by one a chunk of 256,
+/// each one wide pass. Then four decode steps of the same tokens: seat
 /// 0 alone, seats 1 and 2 in one batch.
 ///
 /// **Held bit for bit:** the deciding row of seat 0's run against seat 1's and seat 2's words; each decode step's row of seat
@@ -83,9 +91,14 @@ fn a_stream_groups_wide_passes_and_its_batches_answer_the_words_bits() {
                     assert_eq!(completed as usize, chunks.len(), "every chunk written");
                     side.commit(staged.through(chunks.len()));
                     let joined = JOINED_PASSES.load(Ordering::Relaxed);
-                    // seats 1 and 2: one word a chunk
+                    // seat 1: one word a chunk of the floor's rows, the reference; seat 2: one a chunk of the host's
                     for slot in 1..SEATS as u32 {
-                        for chunk in &chunks_of(slot, &text, 0, &lengths, true, prompt) {
+                        let words = if slot == 2 {
+                            host_words()
+                        } else {
+                            lengths.clone()
+                        };
+                        for chunk in &chunks_of(slot, &text, 0, &words, true, prompt) {
                             let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
                             model.stage_side_rows(0, staged.rows)?;
                             if chunk.decides {
@@ -99,6 +112,11 @@ fn a_stream_groups_wide_passes_and_its_batches_answer_the_words_bits() {
                             side.commit(staged.histories);
                         }
                     }
+                    assert_eq!(
+                        JOINED_PASSES.load(Ordering::Relaxed) - joined,
+                        host_words().len() - 1,
+                        "each of seat 2's chunks past the floor's rows one wide pass"
+                    );
                     // decode: seat 0 alone, then seats 1 and 2 in one batch, the same token a step
                     let mut decoded = vec![vec![vec![0.0_f32; vocabulary]; SEATS as usize]; STEPS];
                     for (at, rows) in decoded.iter_mut().enumerate() {

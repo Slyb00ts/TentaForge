@@ -19,6 +19,7 @@ mod plugin_session;
 mod precision;
 mod reference;
 mod serve;
+mod standstill;
 mod supertonic_road;
 mod ui_companion;
 mod voxcpm2_road;
@@ -764,6 +765,14 @@ waiting, so a connection that arrives while another request is generating is sea
 a second concurrency policy above the one that owns the decision. The seats interleave rather than
 fuse, which on a backend with one queue is a fairness policy and not a throughput one: a short
 request no longer waits behind a long one, and the long one pays a little for it.
+
+`serve` exits with status 1 where its command line or its start is refused. **It exits with status 75
+where a device's call never came back**: requests were seated and the serving loop was inside one
+and the same plugin call for ten minutes. The last line on stderr, `tenta serve standstill=ends ..`, names
+the call, the model, the time and the requests that were seated; their connections are cut. Nothing in the
+process can end such a call, so a supervisor should start the server again. Ten seconds of it are said once
+and end nothing (`tenta serve standstill ..`). A model on the CPU and one whose weights stream from disk are
+never ended so: a call of theirs can be that long and right.
 
 `POST /v1/chat/completions` takes the OpenAI shape: `messages` (roles `system`, `user`, `assistant`
 with `tool_calls`, and `tool`), `tools` with `tool_choice` `auto` or `none` (a template that never

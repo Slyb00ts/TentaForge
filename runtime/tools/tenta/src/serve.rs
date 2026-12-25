@@ -43,6 +43,7 @@
 //! transforms — was that rule written against the deleted engines; the rule now holds because the
 //! road it refused no longer exists.
 
+use crate::standstill::{Standstill, Watched};
 use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
@@ -2633,6 +2634,9 @@ pub struct ResidentServing {
     /// the drafter and span lines, `tenta defaults`), from the values they were printed from, for
     /// `GET /v1/stats`; `None` for a composition whose start printed none (a test's).
     start: Option<tenta_serving::StartFigures>,
+    /// Whether a call of this model that has not come back for ten minutes ends the server
+    /// ([`crate::standstill::ends_a_stuck_call`]).
+    ends_a_stuck_call: bool,
 }
 
 /// **The card an ABI-loaded model's steps run on**, attested when the executor is built and checked
@@ -2906,6 +2910,10 @@ impl ResidentServing {
             }
             None => None,
         };
+        let ends_a_stuck_call = crate::standstill::ends_a_stuck_call(
+            chosen,
+            start.as_ref().and_then(|start| start.placement.as_ref()),
+        );
         Ok(Self {
             ports,
             executor,
@@ -2919,6 +2927,7 @@ impl ResidentServing {
             _retained: Some(retained),
             tower,
             start,
+            ends_a_stuck_call,
         })
     }
 
@@ -3217,6 +3226,7 @@ impl ResidentServing {
             _retained: None,
             tower: None,
             start: None,
+            ends_a_stuck_call: false,
         }
     }
 
@@ -7480,7 +7490,17 @@ impl ServingHost {
             .map(|seats| Self::holding_room(*seats))
             .collect();
 
+        let standstill = Standstill::watching(
+            self.models
+                .iter()
+                .map(|model| Watched {
+                    model: model.label(),
+                    ends_a_stuck_call: model.resident.ends_a_stuck_call,
+                })
+                .collect(),
+        );
         loop {
+            standstill.turn(open.iter().map(Vec::len).sum(), &[]);
             self.report_tier_counts();
             let accept = tenta_serving::hot_trace::Span::start();
             // **Read while any one model can still take a client**, rather than while a sum has
@@ -8676,8 +8696,10 @@ impl ServingHost {
                 if let (Some(driver), Some(queue)) = (drivers.get_mut(*model), waiting.get(*model))
                 {
                     driver.note_queued(queue.len());
+                    driver.note_standstill(turned);
                 }
             }
+            standstill.turn(open.iter().map(Vec::len).sum(), &group);
             let driven = if group.len() < 2 {
                 let Assembly { runtime, audit, .. } = &mut *assemblies[index];
                 // **The scheduler decides.** Every seat this model holds is a candidate this

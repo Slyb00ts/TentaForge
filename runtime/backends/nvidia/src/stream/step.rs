@@ -106,7 +106,7 @@ impl NvidiaStreamEngine {
 
     /// [`Self::pass`] and [`Self::wide_pass`]: `pieces` the wide pass's cut of one seat's rows, `None` for a pass of
     /// whole seats.
-    fn pass_in(
+    pub(super) fn pass_in(
         &mut self,
         rows: &[StepRow],
         per_seat: usize,
@@ -2572,6 +2572,19 @@ pub(super) struct PassShape {
 }
 
 impl PassShape {
+    /// **The rows of each entry of the seat arrays**: a seat's of a pass of whole seats, a piece's of a wide pass.
+    pub(super) fn entry_rows(&self) -> Vec<u32> {
+        self.pieces
+            .iter()
+            .flat_map(|piece| std::iter::repeat_n(piece.per, piece.seats as usize))
+            .collect()
+    }
+
+    /// **The rows the pass's table holds**: its widest piece's (every piece reads the table from its first row).
+    pub(super) fn table_rows(&self) -> u32 {
+        self.pieces.iter().map(Piece::rows).max().unwrap_or(0)
+    }
+
     /// **A decode pass of `m` seats of one row at reach `reach`**: what [`NvidiaStreamEngine::pass`] builds for such a
     /// pass, a function of `m` and the reach alone (the seats' first positions are read by no decode launch), so a graph
     /// is recorded of it ahead of any step.

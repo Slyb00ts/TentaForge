@@ -1560,7 +1560,7 @@ pub struct NvidiaStreamEngine {
     /// only the history its own pass planned.
     pub(crate) staged_for: Option<step::StagedFor>,
     /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
-    pub(crate) cut_layer_time: Option<std::time::Duration>,
+    pub(crate) cut_prices: tenta_schedule::layer_prices::LayerPrices,
     /// The segments the cut passes ran (tests and the served count).
     pub(crate) cut_segments: usize,
     /// The rows a seat of the last step carried, and how many seats.
@@ -2069,7 +2069,7 @@ impl NvidiaStreamEngine {
                 staged_puts: std::cell::Cell::new(false),
                 behind_rows: std::cell::Cell::new(false),
                 staged_for: None,
-                cut_layer_time: None,
+                cut_prices: tenta_schedule::layer_prices::LayerPrices::new(),
                 cut_segments: 0,
                 last_per_seat: 0,
                 last_seats: 0,

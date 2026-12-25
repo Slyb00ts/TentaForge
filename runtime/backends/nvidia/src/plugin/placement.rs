@@ -170,8 +170,8 @@ struct WidePass {
     /// The fraction a rank of a tensor group may add: a rank holds a share of the weights, so the same bytes cost it fewer slots.
     group_card_fraction: u64,
     /// **The rows one packed call of the Stream engine carries on one card** (`qwen4-exp`, zero none): the call's chunks
-    /// run in the engine's own passes (a chunk wider than its floor passes alone, staged where its history lies in the
-    /// store), so the call adds nothing to the working set and its blocks are `P`'s with the store below; packing only
+    /// run in the engine's own passes (a chunk wider than its floor passes alone, as one wide pass where the pool lends its
+    /// scratch, staged where its history lies in the store), so the call adds nothing to the working set and its blocks are `P`'s with the store below; packing only
     /// lets the host carry every waiting prompt forward in one call instead of one prompt to its end at a time.
     stream_call_rows: u64,
 }

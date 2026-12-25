@@ -76,9 +76,10 @@ use tenta_device::plugin::repr::{
 use tenta_execution_artifact::{DFlashEncoding, DFlashShape, NanoMtpHead};
 
 /// **An asynchronous snapshot copy in flight** ([`StepEngine::snapshot_slot_async`]): the event one card recorded
-/// after its copies, or a tensor group's, one event a rank.
+/// after its copies, a span's by layers, one event a stage in stage order, or a tensor group's, one event a rank.
 pub(crate) enum SnapshotCopy {
     Card(crate::driver::Event),
+    Stages(Vec<crate::driver::Event>),
     Group(crate::tp::GroupSnapshotCopy),
 }
 
@@ -88,20 +89,28 @@ impl SnapshotCopy {
     /// # Errors
     /// A copy that failed; a group's copy that failed or ran out of its budget on a rank fences the group, named.
     pub(crate) fn wait(&self) -> Result<(), EngineError> {
-        match self {
-            Self::Card(event) => event
+        let written = |event: &crate::driver::Event| {
+            event
                 .synchronize()
-                .map_err(|error| EngineError(format!("snapshot copy: {error}"))),
+                .map_err(|error| EngineError(format!("snapshot copy: {error}")))
+        };
+        match self {
+            Self::Card(event) => written(event),
+            Self::Stages(events) => events.iter().try_for_each(written),
             Self::Group(copy) => copy.wait(),
         }
     }
 
     /// Whether the copy has completed, without waiting (a failed copy is not: [`Self::wait`] answers it).
     pub(crate) fn is_complete(&self) -> bool {
-        match self {
-            Self::Card(event) => event
+        let done = |event: &crate::driver::Event| {
+            event
                 .wait_within(std::time::Duration::ZERO)
-                .is_ok_and(|done| done),
+                .is_ok_and(|done| done)
+        };
+        match self {
+            Self::Card(event) => done(event),
+            Self::Stages(events) => events.iter().all(done),
             Self::Group(copy) => copy.is_complete(),
         }
     }
@@ -397,6 +406,12 @@ pub(crate) trait StepEngine {
     /// one lane, and the dense engine's Gemma 4 program on a pool that streams no host store; none by default.
     fn cuts_prompt_passes(&self, _ring_lanes: bool) -> bool {
         false
+    }
+    /// **The rows of the widest wide pass a cut of `seat`'s chunk keeps between its segments** ([`Self::step_prompt_cut`]): the
+    /// pass rows where the cut held walks the seat in them (it ends as it began); `None` for an engine whose cut runs the
+    /// ordinary pass alone.
+    fn cut_pass_rows(&self, _seat: usize) -> Option<usize> {
+        None
     }
     /// **One seat's prompt chunk under a cut budget** (ABI 80), in passes of `pass_rows` as the uncut road runs it:
     /// `true` where it stopped at a layer's end with nothing committed (the same call goes on from there), `false` where
@@ -11990,6 +12005,154 @@ mod tests {
             stored > 0 && stored <= 27 && blocks[stored..].iter().all(|id| *id < base),
             "the oldest in the store, the newest (the keep tail at least) on the card: {blocks:?}"
         );
+    }
+
+    /// **A chunk past the floor's rows is one wide pass where `P` lends the scratch, and never makes room for it**: chunks of
+    /// 32 rows, one `prefill_rows` word each, over a floor of 16. With room free the first is one pass of two pieces and the
+    /// scratch stays the spare. In a budget the seat's own prompt has filled, every chunk runs in the floor's passes, and the
+    /// store holds what it holds where the engine has no scratch at all.
+    ///
+    /// **Mutation caught:** the scratch taken by the run's road (`take_run_scratch`: the seat's own blocks are spilled for
+    /// it), or a chunk still cut into the floor's passes where it is lent.
+    #[test]
+    fn a_chunk_past_the_floor_is_one_wide_pass_where_the_pool_lends_it() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let word = |served: &mut ServedModel<FakeEngine>, first: u64| {
+            served.settle_flight();
+            served
+                .prefill_rows(&[chunk_of(0, false, first, 32, 1)], &mut [])
+                .expect("a chunk");
+        };
+        let mut served = wide_served_with_store(&ledger, (1, 16, 32), 12, 32);
+        assert_eq!(served.reserve_seat(0, 64).expect("asked").granted, 1);
+        word(&mut served, 0);
+        assert_eq!(served.engine.wide_passes, vec![vec![16, 16]]);
+        assert_eq!(
+            served.engine.scratch.map(|scratch| scratch.mapped_rows),
+            Some(32),
+            "the scratch stays the spare"
+        );
+        drop(served);
+        let filled = |lends: bool| {
+            let mut served = wide_served_with_store(&ledger, (1, 16, 32), 12, 32);
+            assert_eq!(served.reserve_seat(0, 512).expect("asked").granted, 1);
+            let row = served.row_bytes();
+            for at in (0..192).step_by(16) {
+                served.settle_flight();
+                served.prefill(0, at, &[1; 16], row).expect("a floor pass");
+            }
+            for at in (192..512).step_by(32) {
+                if lends {
+                    word(&mut served, at);
+                } else {
+                    served.with_no_scratch(|served| word(served, at));
+                }
+            }
+            let stored = served.seats().shared().table.store_held();
+            (served.engine.wide_passes.clone(), stored)
+        };
+        assert_eq!(filled(true), filled(false));
+        assert!(
+            filled(true).0.is_empty(),
+            "nothing is lent in a full budget"
+        );
+    }
+
+    /// **A run's scratch leaves its first pass its blocks**: a cached prefix of six blocks stands in two extents of `P`'s
+    /// three, and a prompt of 80 positions starts at zero, so nothing on the card can spill for it. The 64-row word's three
+    /// blocks take the third extent's bytes, and its first pass's four blocks find two free. So the run passes at the
+    /// 32-row word and answers every chunk. With the prefix gone the next run takes the widest word.
+    ///
+    /// **Mutation caught:** the word kept with no look at its first pass's blocks (the run answers `PARTIAL` before any pass
+    /// ran, and the client an error).
+    #[test]
+    fn a_runs_scratch_leaves_its_first_pass_its_blocks() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let mut served = wide_served_with_store(&ledger, (2, 16, 32), 14, 32);
+        assert_eq!(served.reserve_seat(0, 96).expect("asked").granted, 1);
+        let row = served.row_bytes();
+        for at in (0..96).step_by(16) {
+            served.settle_flight();
+            served.prefill(0, at, &[1; 16], row).expect("a floor pass");
+        }
+        served.settle_flight();
+        let cached = served.seats.share(0, 6).expect("a prefix");
+        served.reserve_seat(0, 0).expect("the promise given back");
+        served.seats.release(0).expect("the seat released");
+        let run = |served: &mut ServedModel<FakeEngine>, seat: u32| {
+            served.settle_flight();
+            let seated = served.reserve_seat(seat, 80).expect("asked");
+            assert_eq!(seated.granted, 1, "seat {seat}: {seated:?}");
+            served.engine.wide_passes.clear();
+            let mut deciding = vec![0.0_f32; served.vocabulary];
+            let chunks = run_chunks(seat, 0, 80);
+            let (completed, stopped) =
+                served.prefill_chunk_run(&chunks, &mut [deciding.as_mut_slice()]);
+            assert!(stopped.is_none(), "the run answers OK: {stopped:?}");
+            assert_eq!(completed as usize, chunks.len());
+            served.engine.wide_passes.clone()
+        };
+        assert_eq!(
+            run(&mut served, 1),
+            vec![vec![16; 2], vec![16; 2], vec![16]],
+            "the 32-row word's passes"
+        );
+        assert_eq!(served.engine.history.borrow()[1].len(), 80);
+        served.seats.unshare(&cached).expect("the prefix dropped");
+        served.reserve_seat(1, 0).expect("the promise given back");
+        served.seats.release(1).expect("the seat released");
+        assert_eq!(
+            run(&mut served, 0),
+            vec![vec![16; 4], vec![16]],
+            "the widest word's"
+        );
+    }
+
+    /// **A chunk maps no wider scratch while a seat's row maps a store slot**, whatever room stands free: a prompt of ten
+    /// blocks whose oldest the run's road spilled, the scratch given back, its bytes free. A chunk of 32 rows runs in the
+    /// floor's passes and maps nothing; with the region mapped as the spare the next one is a wide pass.
+    ///
+    /// **Mutation caught:** the scratch lent from free room alone (mapped for every chunk, given back at every decode word).
+    #[test]
+    fn a_chunk_maps_no_wider_scratch_beside_stored_blocks() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let mut served = wide_served_with_store(&ledger, (1, 16, 32), 12, 32);
+        assert_eq!(served.reserve_seat(0, 512).expect("asked").granted, 1);
+        let row = served.row_bytes();
+        for at in (0..160).step_by(16) {
+            served.settle_flight();
+            served.prefill(0, at, &[1; 16], row).expect("a floor pass");
+        }
+        served.settle_flight();
+        assert!(
+            served
+                .take_run_scratch(64, &[(0, 160)], 0)
+                .expect("the road")
+        );
+        served.give_run_scratch().expect("released");
+        assert!(served.seats().rows_in_the_store(), "the oldest spilled");
+        assert!(served.give_back_pass_scratch(false).expect("a room road"));
+        served.settle_flight();
+        served
+            .prefill_rows(&[chunk_of(0, false, 160, 32, 1)], &mut [])
+            .expect("a chunk");
+        assert!(served.engine.wide_passes.is_empty(), "the floor's passes");
+        let block = served.seats().block_bytes();
+        assert!(
+            tenta_pool_runtime::budget_free(served.account()) >= block,
+            "the 32-row word had its room"
+        );
+        served.settle_flight();
+        assert!(
+            served
+                .take_run_scratch(32, &[(0, 192)], 0)
+                .expect("the road")
+        );
+        served.give_run_scratch().expect("released");
+        served
+            .prefill_rows(&[chunk_of(0, false, 192, 32, 1)], &mut [])
+            .expect("a chunk");
+        assert_eq!(served.engine.wide_passes, vec![vec![16, 16]], "the spare");
     }
 
     /// **Eight seats are promised over card and store, the scratch's spare given back for them, and their prompts written

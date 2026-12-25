@@ -22,7 +22,7 @@ const SEATS: u64 = 6;
 const PREFIX: usize = 1_024;
 /// The prompt words before the cut chunk: the floor's 128 rows each.
 const CHUNK: usize = 128;
-/// The chunk that is cut: the host's 256 rows, two passes of 128.
+/// The chunk that is cut: the host's 256 rows, one wide pass of two pieces, or two passes of 128 with no scratch lent.
 const CUT_CHUNK: usize = 256;
 /// The decoders' prompt and the most decode steps they take.
 const DECODER_PROMPT: usize = 256;
@@ -98,11 +98,13 @@ fn bytes(row: &[f32]) -> Vec<u8> {
 ///
 /// Qwen4-35B-A3B is loaded as the host loads it, no drafter. Seats 0, 1, 4 and 5 write one prefix of 1,024 tokens, one
 /// `prefill_rows` word a 128-row chunk; seats 2 and 3 a decoder's prompt of 256 tokens. Seat 0 then writes the next
-/// chunk of 256 rows whole (the host's chunk: two passes of 128, the uncut road) and steps one decode token; seat 2
-/// decodes up to 192 tokens plainly (the decoders' reference). Seat 1 writes the same chunk under a budget of one millisecond, answered `BUSY` recorded
-/// `a-prompt-pass-cut` after each segment, with one decode step of seat 3 (seat 2's tokens) between every two segments,
-/// across both passes until the chunk ends; then one decode token. Seat 4 is cut once, seat 5's cut gives it up (its first segment), and seat
-/// 4's chunk offered again runs from its first layer; then seat 5's, given up in turn, runs again to its end.
+/// chunk of 256 rows whole with no pass scratch (two passes of 128, the uncut narrow road) and steps one decode token; seat 2
+/// decodes up to 192 tokens plainly (the decoders' reference). Seat 1 writes the same chunk under a budget of one millisecond as
+/// one wide pass, answered `BUSY` recorded `a-prompt-pass-cut` after each segment, with one decode step of seat 3 (seat 2's
+/// tokens) between every two segments until the chunk ends; then one decode token. Seat 4 is cut once, seat 5's cut gives it up
+/// (its first segment), and seat 4's chunk offered again runs from its first layer; then seat 5's, given up in turn, runs again
+/// with no scratch lent, across both passes of 128, to its end. Last, seat 5 writes a third chunk whose cut starts in a wide pass
+/// and goes on with no scratch lent for one call: it starts again in passes of 128 and ends in them, held to seat 4's.
 ///
 /// **Held bit for bit:** the chunk's deciding row of seats 1, 4 and 5 against seat 0's; seat 1's blocks and page after
 /// the chunk against seat 0's (every QSA layer's keys, values and indexer lane; every GDN state, window, n-gram history
@@ -116,7 +118,7 @@ fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
-        let text = tokens(80_211, PREFIX + CUT_CHUNK + 1, vocabulary as u64);
+        let text = tokens(80_211, PREFIX + 2 * CUT_CHUNK + 1, vocabulary as u64);
         let decoder = tokens(31_007, DECODER_PROMPT + DECODE_STEPS, vocabulary as u64);
         served
             .with(|model| {
@@ -136,13 +138,17 @@ fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                         assert!(write(model, &mut side, &chunk, None, 0)?, "a whole pass");
                     }
                 }
-                let chunk_of = |slot: u32| {
-                    let mut chunk = chunks_of(slot, &text, PREFIX, &[CUT_CHUNK], true, PREFIX + CUT_CHUNK);
+                let chunk_at = |slot: u32, first: usize| {
+                    let mut chunk = chunks_of(slot, &text, first, &[CUT_CHUNK], true, first + CUT_CHUNK);
                     chunk.pop().expect("the chunk")
                 };
+                let chunk_of = |slot: u32| chunk_at(slot, PREFIX);
                 // the reference: seat 0's chunk whole, its next token; seat 2's decode rows
                 let mut reference = vec![0.0_f32; vocabulary];
-                assert!(write(model, &mut side, &chunk_of(0), Some(reference.as_mut_slice()), 0)?, "whole");
+                let narrow = |model: &mut Served, side: &mut NgramSideRows, chunk: &PrefillChunkIn, row: &mut [f32], cut_ms| {
+                    model.with_no_scratch(|model| write(model, side, chunk, Some(row), cut_ms))
+                };
+                assert!(narrow(model, &mut side, &chunk_of(0), &mut reference, 0)?, "whole");
                 let reference_state = model.stream_seat_state(0, 0, PREFIX + CUT_CHUNK);
                 let reference_next = step(model, &mut side, vocabulary, 0, text[PREFIX + CUT_CHUNK], PREFIX + CUT_CHUNK)?;
                 let mut decoded = Vec::new();
@@ -168,11 +174,43 @@ fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                 assert!(!write(model, &mut side, &chunk_of(5), Some(given_up[1].as_mut_slice()), BUDGET_MS)?, "seat 5 cut");
                 for (slot, row) in [(4_u32, 0_usize), (5, 1)] {
                     let mut calls = 0;
-                    while !write(model, &mut side, &chunk_of(slot), Some(given_up[row].as_mut_slice()), BUDGET_MS)? {
+                    let before = model.stream_engine().cut_segments;
+                    loop {
+                        let ended = if slot == 4 {
+                            write(model, &mut side, &chunk_of(slot), Some(given_up[row].as_mut_slice()), BUDGET_MS)?
+                        } else {
+                            narrow(model, &mut side, &chunk_of(slot), &mut given_up[row], BUDGET_MS)?
+                        };
+                        if ended {
+                            break;
+                        }
                         calls += 1;
                         assert!(calls < 4 * DECODE_STEPS, "the pass ends");
                     }
+                    println!("seat {slot}: {} segments", model.stream_engine().cut_segments - before);
                 }
+                // the third chunk of seats 4 (whole, narrow) and 5 (a wide cut that loses its scratch for one call)
+                let third = PREFIX + CUT_CHUNK;
+                let mut lost = [vec![0.0_f32; vocabulary], vec![0.0_f32; vocabulary]];
+                assert!(narrow(model, &mut side, &chunk_at(4, third), &mut lost[0], 0)?, "whole");
+                assert!(!write(model, &mut side, &chunk_at(5, third), Some(lost[1].as_mut_slice()), BUDGET_MS)?, "seat 5 cut");
+                let mut calls = 0;
+                loop {
+                    let chunk = chunk_at(5, third);
+                    // the scratch is lent again behind the first call without it
+                    let ended = if calls == 0 {
+                        narrow(model, &mut side, &chunk, &mut lost[1], BUDGET_MS)?
+                    } else {
+                        write(model, &mut side, &chunk, Some(lost[1].as_mut_slice()), BUDGET_MS)?
+                    };
+                    if ended {
+                        break;
+                    }
+                    assert_eq!(model.stream_engine().cut_rows_of(5), CHUNK, "the cut ends in the passes it goes on in");
+                    calls += 1;
+                    assert!(calls < 4 * DECODE_STEPS, "the pass ends");
+                }
+                let lost_states = [4, 5].map(|seat| model.stream_seat_state(seat, 0, third + CUT_CHUNK));
                 assert_eq!(
                     model.stream_engine().shadows_held(),
                     0,
@@ -194,6 +232,10 @@ fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                 }
                 for (slot, got) in [4, 5].iter().zip(&given_up) {
                     assert_eq!(differing(&bytes(got), &bytes(&reference)), 0, "seat {slot}'s chunk after a give-up");
+                }
+                assert_eq!(differing(&bytes(&lost[1]), &bytes(&lost[0])), 0, "the chunk whose wide cut lost its scratch");
+                for (at, (got, want)) in lost_states[1].iter().zip(&lost_states[0]).enumerate() {
+                    assert_eq!(differing(got, want), 0, "the state after a lost scratch, part {at}");
                 }
                 Ok(())
             })

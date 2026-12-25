@@ -4,12 +4,12 @@
 //              call's cut budget, its seat's record walked in a copy (a verify shadow's page of the same arenas) and a
 //              pass's stream and table kept between segments, so decode rounds run between them; the last pass's copy
 //              becomes the seat's page.
-// Example: let cut = engine.prompt_pass_cut(&rows, 128, true, Duration::from_millis(24))?;
+// Example: let cut = engine.prompt_pass_cut(&rows, 256, true, Duration::from_millis(24))?;
 // =============================================================================
 
 //! **A prompt chunk cut by its layers** (ADR-0013 amendment of 2026-12-10, decision 6's form on NVIDIA). The host's
-//! chunk (256 rows for Qwen4-35B-A3B) runs as passes of the plugin's pass rows (128), each pass bit for bit the uncut
-//! road's (`ServedModel::prefill`'s passes in order). The 30 GDN layers fold a recurrence each, so a segment cannot
+//! chunk (256 rows for Qwen4-35B-A3B) runs as one wide pass where the pool lends its scratch ([`CUT_PASS_ROWS`]), else as
+//! passes of the floor's rows (128), each bit for bit the uncut road's. The 30 GDN layers fold a recurrence each, so a segment cannot
 //! leave the seat's own record half advanced: the first segment copies the seat's page (every part of
 //! [`NvidiaStreamEngine::page_parts`], at its exact bytes) into a page of the same arenas taken as the seat's verify
 //! shadow, and every pass's GDN states, windows, n-gram history and indexer rings read and write that copy (the pass's
@@ -49,8 +49,12 @@ pub(crate) const fn cut_pages(one_budget: bool) -> usize {
     if one_budget { 1 } else { 0 }
 }
 
-/// **The bytes of a cut pass's kept stream and table** (the floor's rows: every branch of the stream, every block of the
-/// table), in [`CutKept::new`]'s order; none outside the one budget, where no pass is cut.
+/// **The rows of the widest pass a cut keeps between its segments**: the host's chunk, the narrowest wide word.
+pub(crate) const CUT_PASS_ROWS: usize = super::WIDE_WORDS[0];
+
+/// **The bytes of a cut pass's kept stream and table**, in [`CutKept::new`]'s order: every branch of [`CUT_PASS_ROWS`] rows
+/// of the stream, and the table of one piece (the floor's rows, every block: a wide pass's pieces share its rows); none
+/// outside the one budget, where no pass is cut.
 pub(crate) fn cut_sizes(
     shape: &super::StreamEngineShape,
     limits: &crate::engine::EngineLimits,
@@ -61,7 +65,7 @@ pub(crate) fn cut_sizes(
     }
     let floor = limits.max_rows.min(super::STREAM_MAX_ROWS) as u64;
     vec![
-        floor * u64::from(shape.stream_width()) * 4,
+        floor.max(CUT_PASS_ROWS as u64) * u64::from(shape.stream_width()) * 4,
         floor * limits.max_blocks as u64 * 4,
     ]
 }
@@ -93,9 +97,6 @@ impl CutKept {
         }))
     }
 }
-
-/// **The share of the layers a first segment runs** before a segment was timed: an eighth, as AMD's and the Apple GPU's.
-const FIRST_SEGMENT_SHARE: usize = 8;
 
 /// **A prompt chunk a cut left at a layer's end** (ABI 80).
 pub(crate) struct ChunkCut {
@@ -131,6 +132,13 @@ impl ChunkCut {
     fn passes(&self) -> usize {
         self.rows.len().div_ceil(self.pass_rows)
     }
+
+    /// **The call the layer prices know pass `pass` by**: its rows and the position behind its last.
+    fn priced(&self, pass: usize) -> (usize, usize) {
+        let rows = self.rows_of(pass);
+        let end = rows.last().map_or(0, |row| row.position as usize + 1);
+        (rows.len(), end)
+    }
 }
 
 /// **How a budgeted prompt chunk answered**.
@@ -150,9 +158,23 @@ impl NvidiaStreamEngine {
         self.drafter.is_none() && self.cut_kept.is_some()
     }
 
+    /// **The pieces of a prompt pass of `rows` rows of one seat**: the floor's rows each, the last the rest; `None` for a pass
+    /// of one piece, which runs as a pass of whole seats.
+    fn pieces_of(&self, rows: usize) -> Option<Vec<usize>> {
+        let floor = self.limits.max_rows;
+        (rows > floor).then(|| {
+            (0..rows)
+                .step_by(floor)
+                .map(|at| floor.min(rows - at))
+                .collect()
+        })
+    }
+
     /// **One budgeted prompt chunk of one seat's `rows`** in passes of `pass_rows` (the call's lone chunk; `head` where
-    /// its last row is read): the call's cut goes on where it holds one of the same key, a new chunk starts otherwise.
-    /// Each segment runs the layers the last segment's time a layer puts within what is left of `budget` (at least one),
+    /// its last row is read), a pass past the floor's rows a wide one over the scratch mapped now: the call's cut goes on
+    /// where it holds one of the same key, a new chunk starts otherwise.
+    /// Each segment runs the layers that fit what is left of `budget` (at least one) by the price of a layer at the pass's
+    /// rows and depth ([`tenta_schedule::layer_prices::LayerPrices`]),
     /// never past its pass's end; at a pass's end the call goes on into the next pass while a layer's time is left. A
     /// chunk whose last pass reaches its last layer ends as the uncut road does and answers
     /// [`CutStep::Ran`]. A chunk with no shadow page to walk in, or whose passes stage the seat's stored history
@@ -169,6 +191,13 @@ impl NvidiaStreamEngine {
     ) -> R<CutStep> {
         if rows.is_empty() || pass_rows == 0 {
             return Err(EngineError("a cut prompt chunk of no row".into()));
+        }
+        // refused before the cut held is touched: a segment past the scratch mapped now would write past its buffers
+        let widest = self.wide_pass_rows().min(CUT_PASS_ROWS);
+        if pass_rows.min(rows.len()) > widest {
+            return Err(EngineError(format!(
+                "a cut prompt chunk in passes of {pass_rows} rows, past the {widest} a cut runs now"
+            )));
         }
         let goes_on = self.held_cut().as_ref().is_some_and(|cut| {
             cut.rows == rows
@@ -196,7 +225,12 @@ impl NvidiaStreamEngine {
                         prompt: true,
                         head: head && last,
                     };
-                    self.pass(chunk, chunk.len(), how)?;
+                    self.pass_in(
+                        chunk,
+                        chunk.len(),
+                        self.pieces_of(chunk.len()).as_deref(),
+                        how,
+                    )?;
                 }
                 return Ok(CutStep::Ran);
             };
@@ -236,13 +270,16 @@ impl NvidiaStreamEngine {
                 }
                 Ok(CutStep::Ran) => return Ok(CutStep::Ran),
                 Ok(CutStep::Cut) => {
-                    let at_a_pass_start = self
+                    let next = self
                         .held_cut()
                         .as_ref()
-                        .is_some_and(|cut| cut.shape.is_none());
+                        .filter(|cut| cut.shape.is_none())
+                        .map(|cut| cut.priced(cut.pass));
                     let left = budget.saturating_sub(started.elapsed());
-                    let layer = self.cut_layer_time.unwrap_or(Duration::MAX);
-                    if !(at_a_pass_start && left >= layer) {
+                    let fits = next
+                        .and_then(|call| self.cut_prices.of(call))
+                        .is_some_and(|layer| left >= layer);
+                    if !fits {
                         return Ok(CutStep::Cut);
                     }
                 }
@@ -268,6 +305,22 @@ impl NvidiaStreamEngine {
         self.held_cut()
             .as_ref()
             .is_some_and(|cut| cut.walked.iter().any(|(walked, _)| *walked == seat))
+    }
+
+    /// **The rows of the widest pass a cut of `seat`'s chunk runs now**: [`CUT_PASS_ROWS`], and the floor's where the cut
+    /// held walks the seat in the floor's passes: it ends in them. A chunk that lost the scratch of its wide pass so starts
+    /// again at most once, however often the pool lends that scratch while its call goes on.
+    pub(crate) fn cut_rows_of(&self, seat: usize) -> usize {
+        let floor = self.limits.max_rows;
+        match self.held_cut().as_ref() {
+            Some(cut)
+                if cut.pass_rows <= floor
+                    && cut.walked.iter().any(|(walked, _)| *walked == seat) =>
+            {
+                floor
+            }
+            _ => CUT_PASS_ROWS,
+        }
     }
 
     /// **Gives up the cut held**, its shadow pages back.
@@ -329,12 +382,11 @@ impl NvidiaStreamEngine {
             .collect()
     }
 
-    /// **The bytes the kept stream and table hold** of a pass: its rows' every branch, its rows' table rows.
+    /// **The bytes the kept stream and table hold** of a pass: its rows' every branch, its widest piece's table rows.
     fn kept_bytes(&self, shape: &PassShape) -> (usize, usize) {
-        let m = shape.m as usize;
         (
-            m * self.shape.stream_width() as usize * 4,
-            m * shape.table_blocks as usize * 4,
+            shape.m as usize * self.shape.stream_width() as usize * 4,
+            shape.table_rows() as usize * shape.table_blocks as usize * 4,
         )
     }
 
@@ -363,7 +415,11 @@ impl NvidiaStreamEngine {
     /// (the kept stream and table copied back, the host's words written again).
     fn resume_cut(&mut self, mut cut: ChunkCut) -> R<ChunkCut> {
         let rows = cut.rows_of(cut.pass).to_vec();
-        let pages = le_words(cut.walked.iter().map(|(_, page)| *page));
+        // the walked page of the chunk's one seat, named by every piece of the pass
+        let Some(&(_, page)) = cut.walked.first() else {
+            return Err(EngineError("a prompt pass cut that walks no seat".into()));
+        };
+        let pages = |shape: &PassShape| le_words(shape.entry_rows().iter().map(|_| page));
         let Some(shape) = cut.shape.as_ref() else {
             let last = cut.pass + 1 == cut.passes();
             let how = RoutedStreamPass {
@@ -374,8 +430,9 @@ impl NvidiaStreamEngine {
             // never stages, as its start decided (a chunk that stages runs whole): the windows' plan is the engine's, and
             // a decode word or another seat's staged pass between two segments replaces it, so every pass reads its
             // stored blocks in place, the same bits
-            let shape = self.put_pass(&rows, rows.len(), None, how, false)?;
-            put_words(&self.buffers.pages, &pages)?;
+            let pieces = self.pieces_of(rows.len());
+            let shape = self.put_pass(&rows, rows.len(), pieces.as_deref(), how, false)?;
+            put_words(&self.buffers.pages, &pages(&shape))?;
             cut.shape = Some(shape);
             return Ok(cut);
         };
@@ -386,9 +443,9 @@ impl NvidiaStreamEngine {
         put_words(&b.ids, &le_words(rows.iter().map(|r| r.token)))?;
         put_words(&b.pos, &le_words(rows.iter().map(|r| r.position)))?;
         put_words(&b.lens, &le_words(rows.iter().map(|r| r.position + 1)))?;
-        put_words(&b.pages, &pages)?;
-        put_words(&b.starts, &le_words(std::iter::once(0)))?;
-        put_words(&b.counts, &le_words(std::iter::once(shape.m)))?;
+        put_words(&b.pages, &pages(shape))?;
+        put_words(&b.starts, &le_words(shape.entry_rows().iter().map(|_| 0)))?;
+        put_words(&b.counts, &le_words(shape.entry_rows().into_iter()))?;
         let kept = self.kept()?;
         self.copy_kept(&kept.stream, &b.stream, stream)?;
         self.copy_kept(&kept.table, &b.table, table)?;
@@ -421,14 +478,8 @@ impl NvidiaStreamEngine {
             return Err(EngineError("a cut pass that was not written".into()));
         };
         let layers = self.layers.len();
-        let count = match self.cut_layer_time {
-            Some(time) if !time.is_zero() => {
-                usize::try_from(budget.as_nanos() / time.as_nanos()).unwrap_or(usize::MAX)
-            }
-            _ => layers.div_ceil(FIRST_SEGMENT_SHARE),
-        }
-        .clamp(1, layers - cut.next);
-        let end = cut.next + count;
+        let call = cut.priced(cut.pass);
+        let end = self.cut_prices.stop((cut.next, layers), call, budget);
         let last_pass = cut.pass + 1 == cut.passes();
         let head = cut.head && last_pass;
         let started = Instant::now();
@@ -448,10 +499,14 @@ impl NvidiaStreamEngine {
             }
             self.stream.synchronize().map_err(fail)
         })();
-        self.cut_layer_time = Some(started.elapsed() / count as u32);
         if let Err(error) = ran {
             *self.held_cut() = Some(cut);
             return Err(error);
+        }
+        // a later segment that ends its pass is not told: for its few layers it ran the head too
+        if end < layers || cut.next == 0 {
+            self.cut_prices
+                .told(call, end - cut.next, started.elapsed());
         }
         if end < layers {
             *self.held_cut() = Some(ChunkCut { next: end, ..cut });

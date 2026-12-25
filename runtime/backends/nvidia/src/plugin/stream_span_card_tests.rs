@@ -32,14 +32,21 @@ fn lengths() -> Vec<usize> {
     lengths
 }
 
+/// The same prompt in the host's chunks of 256 rows and the tail: each of the twenty one wide pass of two pieces.
+fn host_words() -> Vec<usize> {
+    let mut lengths = vec![256; 20];
+    lengths.push(64);
+    lengths
+}
+
 /// **A span's wavefront answers its chunks' own words, and a decode row alone answers its batch's bits** (the review of
 /// 7ff69473f, its Medium c; `stream::span::NvidiaStreamSpan::wavefront`).
 ///
 /// Qwen4-35B-A3B (`qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf` under the test-models directory) is spanned over cards 0 and
 /// 1 (layers 0..20 and 20..40). One prompt of 5,184 tokens is written three times: seat 0 by one chunk run, three wide
 /// passes crossing the stages as the wavefront (each stage on a thread of its own, both hand-off slots written and taken,
-/// the first slot again for the third pass), seats 1 and 2 by one `prefill_rows` word a chunk (the stages one after the
-/// other). Then four decode steps of the same tokens: seat 0 alone, seats 1 and 2 in one batch.
+/// the first slot again for the third pass), seat 1 by one `prefill_rows` word a chunk of 128 rows (the reference), seat 2 by
+/// one a chunk of 256, each one wide pass. Then four decode steps of the same tokens: seat 0 alone, seats 1 and 2 in one batch.
 ///
 /// **Held bit for bit:** the deciding row of seat 0's run against seat 1's and seat 2's words; each decode step's row of seat
 /// 0 alone against seats 1 and 2 batched. The wavefront is proven taken (three wide passes counted).
@@ -83,9 +90,14 @@ fn a_spans_wavefront_and_its_batches_answer_the_words_bits() {
                     assert_eq!(completed as usize, chunks.len(), "every chunk written");
                     side.commit(staged.through(chunks.len()));
                     let joined = JOINED_PASSES.load(Ordering::Relaxed);
-                    // seats 1 and 2: one word a chunk
+                    // seat 1: one word a chunk of the floor's rows, the reference; seat 2: one a chunk of the host's
                     for slot in 1..SEATS as u32 {
-                        for chunk in &chunks_of(slot, &text, 0, &lengths, true, prompt) {
+                        let words = if slot == 2 {
+                            host_words()
+                        } else {
+                            lengths.clone()
+                        };
+                        for chunk in &chunks_of(slot, &text, 0, &words, true, prompt) {
                             let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
                             model.stage_side_rows(0, staged.rows)?;
                             if chunk.decides {
@@ -99,6 +111,11 @@ fn a_spans_wavefront_and_its_batches_answer_the_words_bits() {
                             side.commit(staged.histories);
                         }
                     }
+                    assert_eq!(
+                        JOINED_PASSES.load(Ordering::Relaxed) - joined,
+                        host_words().len() - 1,
+                        "each of seat 2's chunks past the floor's rows one wide pass"
+                    );
                     // decode: seat 0 alone, then seats 1 and 2 in one batch, the same token a step
                     let mut decoded = vec![vec![vec![0.0_f32; vocabulary]; SEATS as usize]; STEPS];
                     for (at, rows) in decoded.iter_mut().enumerate() {

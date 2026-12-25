@@ -199,6 +199,12 @@ impl<E: StepEngine> ServedModel<E> {
     /// admission backed past what its seat holds (its first chunk's), which no cut gives back: taken, the run's first pass
     /// found its room gone and the run answered `PARTIAL` (the 98K needle after a 32K prompt).
     ///
+    /// **A word is kept only where the run's first pass at it has its blocks beside the region**
+    /// ([`Self::first_pass_has_room`]): a prompt at zero has no history to spill for them, so where cached prefixes hold the
+    /// rest of the card a word that took what was free left its first pass none, and the client was answered an error (a
+    /// 7.3K prompt behind twelve others on one 3090: 761 MB free, 726 of them the scratch's). The region then goes back and
+    /// the next narrower word is tried.
+    ///
     /// # Errors
     /// A device refusal that is not for room, or the road's (a cut refused once the table moved is torn).
     pub(crate) fn take_run_scratch(
@@ -221,11 +227,110 @@ impl<E: StepEngine> ServedModel<E> {
             .position(|word| *word >= rows)
             .unwrap_or(stated.len().saturating_sub(1));
         for &word in stated.get(..=holding).unwrap_or_default().iter().rev() {
-            if self.scratch_room_for(word, Some((writes, growth)))? {
-                return Ok(true);
+            if !self.scratch_room_for(word, Some((writes, growth)))? {
+                continue;
+            }
+            match self.first_pass_has_room(rows.min(word), writes) {
+                Ok(true) => return Ok(true),
+                short => {
+                    self.give_run_scratch()?;
+                    self.give_back_pass_scratch(false)?;
+                    short?;
+                }
             }
         }
         Ok(false)
+    }
+
+    /// **Whether a run's first pass of `rows` rows has its card blocks beside the scratch it holds**, made by the road its
+    /// admission made its first chunk's (`Self::admit_blocks_from`): the seat's own oldest blocks spilled where it has any.
+    /// `false` where the card lacks them, an ordinary `BUSY` with nothing written. Always where the pool has no host store:
+    /// the run's every block is admitted there.
+    ///
+    /// # Errors
+    /// A refusal that is not for room.
+    fn first_pass_has_room(
+        &mut self,
+        rows: usize,
+        writes: &[(usize, usize)],
+    ) -> NvidiaResult<bool> {
+        if !self.seats.card_spills() || writes.is_empty() {
+            return Ok(true);
+        }
+        let runs: Vec<(usize, usize, usize)> = writes
+            .iter()
+            .map(|&(seat, first)| (seat, first, first + rows))
+            .collect();
+        match self.admit_blocks_from(&runs) {
+            Ok(()) => Ok(true),
+            Err(refusal) if crate::engine::pool_device::ordinary_busy(&refusal) => Ok(false),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    /// **`body` with no pass scratch to lend** (the card tests' reference): every chunk runs in the floor's passes.
+    #[cfg(test)]
+    pub(crate) fn with_no_scratch<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let scratch = self.scratch.take();
+        let answered = body(self);
+        self.scratch = scratch;
+        answered
+    }
+
+    /// **The rows one pass of a prompt chunk of `rows` rows may carry now**: the floor's, or more where the engine runs wide
+    /// passes and `P` lends the scratch out of what is free beside the promises: the narrowest word that holds the chunk,
+    /// else a narrower one. **Nothing makes room for it**: no block is given back or spilled, no cached prefix goes and
+    /// nothing is waited for, as a chunk crosses while others write. A region mapped already is taken as it stands. The
+    /// caller releases it ([`Self::give_run_scratch`]); as the spare it goes back to `P` on the first room road that asks.
+    ///
+    /// **Nothing is mapped for it while a seat's row maps a store slot**: every word of decode rows gives the spare back
+    /// then, for the blocks that come back from the store, so the region would be mapped and unmapped at every chunk.
+    /// Beside a 29K prompt of Qwen4-35B-A3B on one 3090 that was one wait of 267 ms where the floor's passes had 153
+    /// (`evidence/TF-P02-140/nvidia-publication-without-waiting-20261225.md`).
+    ///
+    /// # Errors
+    /// A device refusal that is not for room.
+    pub(crate) fn lent_pass_rows(&mut self, rows: usize) -> NvidiaResult<usize> {
+        let floor = self.prompt_pass_rows();
+        if rows <= floor || !self.images_run_as_text() || self.engine.wide_pass_rows().is_none() {
+            return Ok(floor);
+        }
+        // a span by layers holds its wide rows for good
+        if !self.engine.runs_wide_runs() {
+            let Some(scratch) = self.scratch.as_ref() else {
+                return Ok(floor);
+            };
+            let words: Vec<usize> = scratch
+                .words
+                .words()
+                .iter()
+                .map(|(word, _)| *word)
+                .collect();
+            let holding = words
+                .iter()
+                .position(|word| *word >= rows)
+                .unwrap_or(words.len().saturating_sub(1));
+            let mapped = self.engine.pass_scratch_mapped();
+            let mapped_only = self.seats.rows_in_the_store();
+            let mut lent = false;
+            for &word in words.get(..=holding).unwrap_or_default().iter().rev() {
+                let bytes = self
+                    .scratch
+                    .as_ref()
+                    .map_or(0, |scratch| scratch.words.bytes_at(word));
+                if mapped_only && bytes > mapped {
+                    continue;
+                }
+                if self.take_scratch_for(word)? {
+                    lent = true;
+                    break;
+                }
+            }
+            if !lent {
+                return Ok(floor);
+            }
+        }
+        Ok(self.engine.wide_pass_rows().unwrap_or(floor).max(floor))
     }
 
     /// **The run's pass scratch released once its passes ran, kept mapped as the spare** (ruling 2's hysteresis, as

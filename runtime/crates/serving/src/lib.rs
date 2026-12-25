@@ -255,11 +255,13 @@ pub mod plugin {
     };
     pub use tenta_device::plugin::api::{BackendCreateInfo, BindInfoRepr};
     pub use tenta_device::plugin::error::{PluginRefusal, PluginResult};
-    pub use tenta_device::plugin::ffi::restore_default_stop_signals;
+    pub use tenta_device::plugin::ffi::{end_process_at_once, restore_default_stop_signals};
     pub use tenta_device::plugin::groups::{CapabilityPredicate, FunctionGroup, GroupFunction};
     pub use tenta_device::plugin::hosting::{
         BootstrapCause, BootstrapObservation, BootstrapObservationReady,
     };
+    /// The plugin calls the process is inside, for a watcher of its loops.
+    pub use tenta_device::plugin::in_call;
     /// Host bodies that overlap only across plugin step words (TF-P02-117).
     pub use tenta_device::plugin::overlap;
     pub use tenta_device::plugin::registry::HostedBackendConstruction;
@@ -333,7 +335,9 @@ pub use auth::{
     AuthenticationGate, ContextAuthorities, CredentialVerifier, PresentedCredential,
     VerifiedIdentity,
 };
-pub use concurrent::{ConcurrentServing, PreemptionCounts, SeatProgress, SeatRefused, Turn};
+pub use concurrent::{
+    ConcurrentServing, PreemptionCounts, STANDSTILL, SeatProgress, SeatRefused, Turn,
+};
 pub use config::{
     CapabilityVerifier, ConfigDomain, ConfigKey, ConfigProvenance, ConfigValueSnapshot,
     DeclaredValue, HardSecurityLimits, HardwareLevel, Hierarchy, HierarchyLevel, Level, LevelDraft,
