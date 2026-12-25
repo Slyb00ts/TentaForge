@@ -30,6 +30,7 @@ use crate::error::{ServingRefusal, ServingResult};
 use crate::graph_charges::TransientCharge;
 use crate::ports::PromptTurn;
 use crate::tensor_frame::TensorFrame;
+use crate::tool_calls::ForcedCall;
 use std::fmt;
 use tenta_request_runtime::intake::{PromptWindowPolicy, ResponseFormat};
 use tenta_request_runtime::step::FlowStep;
@@ -150,6 +151,8 @@ pub struct ServingRequest {
     /// into the prompt by the model's chat template and the reason the answer is searched for
     /// calls. Empty for every request that declares none.
     tools: Vec<tenta_templates::TemplateData>,
+    /// The call the answer has to make, where the request demands one.
+    forced_call: Option<ForcedCall>,
     /// Extra values for the chat template (`reasoning_effort`, `enable_thinking`, …).
     template_variables: Vec<(String, tenta_templates::TemplateData)>,
     /// The prompt this request was rendered and tokenized into, once it was ([`KeptPrompt`]).
@@ -277,6 +280,7 @@ impl ServingRequest {
             frame_funding: None,
             detection: None,
             tools: Vec::new(),
+            forced_call: None,
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
@@ -309,6 +313,7 @@ impl ServingRequest {
             frame_funding: None,
             detection: None,
             tools: Vec::new(),
+            forced_call: None,
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
@@ -345,6 +350,7 @@ impl ServingRequest {
             frame_funding: None,
             detection: None,
             tools: Vec::new(),
+            forced_call: None,
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
@@ -416,6 +422,7 @@ impl ServingRequest {
             frame_funding: Some(std::sync::Arc::new(funding)),
             detection: Some(task),
             tools: Vec::new(),
+            forced_call: None,
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
             gathered_prompt: GatheredPromptCell::default(),
@@ -517,6 +524,15 @@ impl ServingRequest {
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<tenta_templates::TemplateData>) -> Self {
         self.tools = tools;
+        self.kept_prompt = KeptPromptCell::default();
+        self.gathered_prompt = GatheredPromptCell::default();
+        self
+    }
+
+    /// The same request demanding a call of its answer.
+    #[must_use]
+    pub(crate) fn with_forced_call(mut self, forced: Option<ForcedCall>) -> Self {
+        self.forced_call = forced;
         self.kept_prompt = KeptPromptCell::default();
         self.gathered_prompt = GatheredPromptCell::default();
         self
@@ -639,6 +655,12 @@ impl ServingRequest {
     #[must_use]
     pub fn tools(&self) -> &[tenta_templates::TemplateData] {
         &self.tools
+    }
+
+    /// The call the answer has to make, where this request demands one.
+    #[must_use]
+    pub(crate) const fn forced_call(&self) -> Option<&ForcedCall> {
+        self.forced_call.as_ref()
     }
 
     /// What this request asks of the chat template beyond its conversation.

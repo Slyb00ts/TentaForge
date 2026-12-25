@@ -336,6 +336,11 @@ impl ChatTemplateRenderer for FixtureTemplate {
         .map(Some)
     }
 
+    /// A call in Mistral's form.
+    fn call_format(&self) -> crate::tool_calls::CallFormat {
+        crate::tool_calls::CallFormat::of(crate::tool_calls::CallForm::Mistral)
+    }
+
     fn template_version(&self) -> ContentHash {
         digest("fixture-template-version", 5)
     }
@@ -744,6 +749,7 @@ pub fn flow_plan(
         open_ended: false,
         prefill_chunk_tokens: 2,
         stable_prefix_tokens: None,
+        call_opening_tokens: 0,
         memory_bytes: 4096,
         device_budget_units: 64,
         state_block_bytes: 1024,

@@ -227,6 +227,10 @@ const STEP_BUSY_RETRY_MOST: std::time::Duration = std::time::Duration::from_mill
 /// runtime answering that no room may come ([`FlowRuntime::room_for_a_busy_step`]). Two seconds, the room moves' own
 /// patience: long enough for a refusal that was not about room to clear at its retries, and far under the drain's hard
 /// bound, which stays the limit of a wait something may still lift. Past it the seat ends as at that bound, by name.
+///
+/// **Spent by the seat's own waits, one after another with nothing to lift them, and not by the clock**
+/// ([`StepBusy::alone`]): where the host itself stood still (asleep, stopped, short of a processor), every seat looks as old
+/// as that pause at once, and a request no device was late for ended.
 pub const LONE_BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// **How long seated requests stand still before the log says so** (Qwen4-35B-A3B on one NVIDIA card, 2026-12-25: 32
@@ -300,6 +304,9 @@ struct StepBusy {
     since: Instant,
     retry_at: Instant,
     wait: std::time::Duration,
+    /// **What the seat has spent of [`LONE_BUSY_PATIENCE`]**: the waits it waited out since nothing could lift them, each as
+    /// long as it was meant to be, however late the retry came. None while something may lift this one.
+    alone: Option<std::time::Duration>,
     /// **Whether the room road said this wait can still be lifted** when the seat was last refused (anything but
     /// [`crate::ports::BusyRoom::Nothing`]: a refusal not for room, or room on its way): such a seat is still a drain
     /// for another seat's wait, though it commits nothing while it waits, for as long as it keeps asking (its retry
@@ -2399,7 +2406,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         };
         let slot = seat.flight.slot();
         let prefilling = seat.flight.prefill_remaining() > 0;
-        let since = seat.step_busy.map_or(now, |busy| busy.since);
+        let before = seat.step_busy;
+        let since = before.map_or(now, |busy| busy.since);
         // **a wait nothing can lift ends at its own patience** ([`LONE_BUSY_PATIENCE`]): the room road is asked first
         // (the want said to the device, an idle seat of the model taken back). The rule is the device's: room may come
         // while any other seat of this model still steps or writes, or the runtime says so (a move, a spill or an import
@@ -2443,7 +2451,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let room = runtime.room_for_a_busy_step(slot);
         let lone = !others_live && youngest_waiting && room == crate::ports::BusyRoom::Nothing;
         let waited = since.elapsed();
-        let lone_ended = lone && waited >= self.lone_busy_patience;
+        let alone = lone.then(|| {
+            let spent = before.and_then(|busy| Some(busy.alone? + busy.wait));
+            spent.unwrap_or_default()
+        });
+        let lone_ended = alone.is_some_and(|spent| spent >= self.lone_busy_patience);
         if waited >= crate::drain::limits().hard || lone_ended {
             eprintln!(
                 "tenta serve request={} step_busy=ended reason={} waited_ms={} refusal=\"{refusal}\"",
@@ -2512,6 +2524,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             since,
             retry_at: now + wait,
             wait,
+            alone,
             liftable: room != crate::ports::BusyRoom::Nothing,
         });
         if swapped {

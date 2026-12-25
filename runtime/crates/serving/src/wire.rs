@@ -42,7 +42,7 @@ use crate::error::{ServingRefusal, ServingResult};
 use crate::image_input::{MAX_IMAGES_PER_REQUEST, bytes_of_image_url};
 use crate::ports::{PromptTurn, TurnImage};
 use crate::request::{ServiceClass, ServingRequest};
-use crate::tool_calls::written_numbers;
+use crate::tool_calls::{ForcedCall, written_numbers};
 use std::sync::LazyLock;
 use tenta_request_runtime::detokenize::StopReason;
 use tenta_request_runtime::intake::{GrammarDialect, PromptWindowPolicy, ResponseFormat};
@@ -488,24 +488,10 @@ fn decimal(number: f64) -> String {
     }
 }
 
-/// The `tools` of a chat-completions body, honouring `tool_choice`.
-///
-/// `auto` (the default) offers the functions; `none` offers none, as if `tools` were absent.
-/// `required` and a named function would need the answer forced into a call, which this build
-/// cannot do, so they are refused rather than treated as `auto`.
+/// The `tools` of a chat-completions body; none under the `tool_choice` `none`, as if `tools` were absent.
 fn read_tools(document: &JsonValue) -> ServingResult<Vec<tenta_templates::TemplateData>> {
-    let choice = document.get("tool_choice");
-    match choice {
-        None | Some(JsonValue::Null) => {}
-        Some(JsonValue::String(word)) if word == "auto" => {}
-        Some(JsonValue::String(word)) if word == "none" => return Ok(Vec::new()),
-        Some(_) => {
-            return Err(ServingRefusal::RequestFieldNotImplemented {
-                field: "tool_choice (only \"auto\" and \"none\" can be honoured: this build \
-                         cannot force a call)"
-                    .to_owned(),
-            });
-        }
+    if document.get("tool_choice").and_then(JsonValue::as_str) == Some("none") {
+        return Ok(Vec::new());
     }
     let Some(value) = document.get("tools") else {
         return Ok(Vec::new());
@@ -540,6 +526,76 @@ fn read_tools(document: &JsonValue) -> ServingResult<Vec<tenta_templates::Templa
         tools.push(declaration(entry, function));
     }
     Ok(tools)
+}
+
+/// **The call a chat-completions body demands of its answer**, of the functions `tools` it declares.
+///
+/// `tool_choice` a declared function's name demands that one and `required` any of them; `auto`, the default, leaves it to
+/// the model. The call is made without thinking, and its arguments are the model's own, held to no schema.
+/// `parallel_tool_calls: false` ends the answer behind the call demanded; where the model chooses for itself nothing here
+/// could hold it to one call, so there the field is refused.
+fn read_forced_call(
+    document: &JsonValue,
+    tools: &[tenta_templates::TemplateData],
+) -> ServingResult<Option<ForcedCall>> {
+    let alone = match document.get("parallel_tool_calls") {
+        None | Some(JsonValue::Null) => false,
+        Some(value) => !value
+            .as_bool()
+            .ok_or(ServingRefusal::RequestFieldWrongType {
+                field: "parallel_tool_calls",
+                expected: "a boolean",
+            })?,
+    };
+    let word = document.get("tool_choice").map(|choice| match choice {
+        JsonValue::Null => Some("auto"),
+        choice => choice.as_str(),
+    });
+    let names = || {
+        tools.iter().filter_map(|tool| {
+            let name = tool.get("function")?.get("name")?;
+            name.as_text().map(str::to_owned)
+        })
+    };
+    let function = match word {
+        None | Some(Some("auto" | "none")) => {
+            if alone && !tools.is_empty() {
+                return Err(ServingRefusal::RequestFieldNotImplemented {
+                    field:
+                        "parallel_tool_calls (false beside a `tool_choice` that demands no call)"
+                            .to_owned(),
+                });
+            }
+            return Ok(None);
+        }
+        Some(Some("required")) => names().next().filter(|_| tools.len() == 1),
+        Some(_) => {
+            let named = document
+                .get("tool_choice")
+                .filter(|choice| choice.get("type").and_then(JsonValue::as_str) == Some("function"))
+                .and_then(|choice| choice.get("function")?.get("name")?.as_str())
+                .ok_or(ServingRefusal::RequestFieldWrongType {
+                    field: "tool_choice",
+                    expected: "\"auto\", \"none\", \"required\" or \
+                               {\"type\":\"function\",\"function\":{\"name\":\"…\"}}",
+                })?;
+            if !tools.is_empty() && !names().any(|name| name == named) {
+                return Err(ServingRefusal::RequestFieldUnknownVariant {
+                    field: "tool_choice",
+                    named: named.to_owned(),
+                    known: names().collect(),
+                });
+            }
+            Some(named.to_owned())
+        }
+    };
+    if tools.is_empty() {
+        return Err(ServingRefusal::RequestFieldNeedsAnother {
+            field: "tool_choice",
+            needs: "`tools` declares the functions it may name",
+        });
+    }
+    Ok(Some(ForcedCall { function, alone }))
 }
 
 /// **A function's declaration as every template is handed it**: its name, its description and its parameters in that
@@ -1369,14 +1425,15 @@ pub fn write_rerank(
 ///
 /// - **implemented** — `model`, `messages`, `max_tokens`, `max_completion_tokens`, `temperature`,
 ///   `top_p`, `top_k`, `seed`, `stop`, `response_format`, `stream`, `stream_options`, `tools`,
-///   `tool_choice`, `reasoning_effort` and `chat_template_kwargs`. Each one reaches the request
-///   and changes the answer. `stream_options` is read as `{"include_usage": bool}` and nothing
+///   `tool_choice`, `parallel_tool_calls`, `reasoning_effort` and `chat_template_kwargs`. Each one reaches the
+///   request and changes the answer. `tool_choice` `required` or a declared function's name has the answer begin
+///   inside that call: it is made without thinking, and its arguments are held to no schema. `parallel_tool_calls:
+///   false` ends such an answer behind its one call and is refused where no call is demanded. `stream_options` is read as `{"include_usage": bool}` and nothing
 ///   else: another key inside it is refused by name (`stream_options.<key>`), and so is the
 ///   field itself on a body that does not say `"stream": true`. With `include_usage: true` the
 ///   stream's frames carry `"usage":null` and one frame with `"choices":[]` and the counts closes
 ///   it before the sentinel; without it the stream is what it was before the field existed.
-/// - **not implemented** — everything else, refused by name: `tools`, `response_format`,
-///   `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, `user`, `metadata`,
+/// - **not implemented** — everything else, refused by name: `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, `user`, `metadata`,
 ///   a misspelling, anything a shape this server does not own adds next year.
 ///   The list is closed and this constant is it.
 /// - **accepted only at the value that means nothing** — `n`, which this build answers one of.
@@ -1405,6 +1462,7 @@ pub const CHAT_COMPLETIONS_FIELDS: &[&str] = &[
     "n",
     "tools",
     "tool_choice",
+    "parallel_tool_calls",
     "reasoning_effort",
     "chat_template_kwargs",
 ];
@@ -1481,8 +1539,11 @@ pub fn read_chat_completions(
 
     let model = required_string(&document, "model")?.to_owned();
     let turns = read_turns(&document, limits)?;
+    let tools = read_tools(&document)?;
+    let forced = read_forced_call(&document, &tools)?;
     let mut request = ServingRequest::generation(credential, &model, turns)
-        .with_tools(read_tools(&document)?)
+        .with_tools(tools)
+        .with_forced_call(forced)
         .with_template_variables(read_template_variables(&document)?);
 
     // Two names for one budget. The newer spelling is what a current client sends and the older one
@@ -1540,6 +1601,11 @@ pub fn read_chat_completions(
                 highest: 1.0,
             });
         }
+    }
+    if request.forced_call().is_some() && *request.response_format() != ResponseFormat::Text {
+        return Err(ServingRefusal::RequestFieldNotImplemented {
+            field: "response_format (beside a `tool_choice` that demands a call)".to_owned(),
+        });
     }
     let stream = match document.get("stream") {
         None => false,

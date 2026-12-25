@@ -111,6 +111,9 @@ pub const REASONING_SPEC_GEMMA: &str = "gemma";
 /// What opens Gemma's thinking.
 pub const GEMMA_THINKING_OPENER: &str = "<|channel>thought\n";
 
+/// The token Gemma's thinking begins with.
+const GEMMA_THINKING_MARKER: &str = "<|channel>";
+
 /// What ends Gemma's thinking, with its newline and, where the model leaves that out, without.
 const GEMMA_THINKING_ENDS: [&str; 2] = ["\n<channel|>", "<channel|>"];
 
@@ -257,6 +260,40 @@ impl ReasoningSpan {
             .content_ranges()
             .iter()
             .any(|range| range.start < end && start < range.end)
+    }
+
+    /// The marker a thought begins with, where it is one a vocabulary may hold as a token.
+    #[must_use]
+    pub fn marker(&self) -> Option<&str> {
+        match &self.form {
+            SpanForm::Pair { open, .. } => Some(open),
+            SpanForm::Gemma => Some(GEMMA_THINKING_MARKER),
+            SpanForm::None | SpanForm::MuseGlimmer => None,
+        }
+    }
+
+    /// What `prompt` needs at its end for an answer without thinking. A thought it leaves open ([`Self::opened_by`]) ends
+    /// before anything was thought, written as the templates write an empty thought: the blank a template puts behind the
+    /// opener stands before the end too, and twice behind it. Where the model opens its thought itself between two markers
+    /// (NemoChonk Nano), the thought is written empty: without one it thinks in the call's place.
+    #[must_use]
+    pub fn closing(&self, prompt: &PromptText) -> String {
+        let text = prompt.as_str();
+        if !self.opened_by(prompt) {
+            return match &self.form {
+                SpanForm::Pair { open, close } if !text.trim_end().ends_with(close) => {
+                    format!("{open}{close}")
+                }
+                _ => String::new(),
+            };
+        }
+        let blank = text.get(text.trim_end().len()..).unwrap_or_default();
+        match &self.form {
+            SpanForm::None => String::new(),
+            SpanForm::Pair { close, .. } => format!("{blank}{close}{blank}{blank}"),
+            SpanForm::Gemma => GEMMA_THINKING_ENDS[1].to_owned(),
+            SpanForm::MuseGlimmer => MUSE_GLIMMER_NEXT_MESSAGE.to_owned(),
+        }
     }
 
     /// The markers the text being read may end at.
@@ -444,6 +481,8 @@ impl ReasoningSplitter {
 pub(crate) struct AnswerSplitter {
     reasoning: ReasoningSplitter,
     calls: Option<CallReaders>,
+    /// What the beginning the prompt wrote was divided into ([`Self::behind`]), for the first piece's division.
+    begun: SplitAnswer,
 }
 
 /// The readers of one answer's calls.
@@ -510,13 +549,34 @@ impl AnswerSplitter {
             thought: reader,
             held: (Vec::new(), String::new()),
         });
-        Self { reasoning, calls }
+        Self {
+            reasoning,
+            calls,
+            begun: SplitAnswer::default(),
+        }
+    }
+
+    /// The same splitter behind `opening`, the beginning of the answer that its prompt already wrote (a call the request
+    /// demands, [`crate::tool_calls::CallFormat::open`]).
+    #[must_use]
+    pub fn behind(mut self, opening: &PromptText) -> Self {
+        let (text, mut at) = (opening.as_str(), 0);
+        for range in opening.content_ranges() {
+            let end = range.end;
+            for part in [at..range.start, range.clone()] {
+                self.begun = self.push(text.get(part).unwrap_or_default());
+            }
+            at = end;
+        }
+        self.begun = self.push(text.get(at..).unwrap_or_default());
+        self
     }
 
     /// Divides one piece of the answer, a token's text.
     pub fn push(&mut self, piece: &str) -> SplitAnswer {
         let divided = self.reasoning.push(piece);
-        let mut answer = self.read_calls(divided);
+        let mut answer = std::mem::take(&mut self.begun);
+        answer.join(self.read_calls(divided));
         if let Some(calls) = self.calls.as_mut()
             && !self.reasoning.is_open()
         {
@@ -530,7 +590,8 @@ impl AnswerSplitter {
     /// ([`is_an_end`](tenta_request_runtime::detokenize::StopReason::is_an_end)).
     pub fn finish(&mut self, ended: bool) -> SplitAnswer {
         let divided = self.reasoning.finish();
-        let mut answer = self.read_calls(divided);
+        let mut answer = std::mem::take(&mut self.begun);
+        answer.join(self.read_calls(divided));
         if let Some(calls) = self.calls.as_mut() {
             calls.end_thought(ended && self.reasoning.is_open(), &mut answer);
             answer.content.push_str(&calls.reply.finish());

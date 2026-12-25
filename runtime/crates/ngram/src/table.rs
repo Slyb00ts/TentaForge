@@ -5,6 +5,7 @@
 // =============================================================================
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use crate::{NgramError, NgramHash, NgramSeat, RowEncoding};
 
@@ -43,6 +44,17 @@ const fn readers_of(rows: usize, threads: usize) -> usize {
     } else {
         most
     }
+}
+
+/// **The time a piece of a row takes one reader at most, on average over a pass, where the file cache holds the pass**: a
+/// positional read through the cache takes 0.8 to 0.9 us and a copy from a mapped page less, a read of a disk 60 us and
+/// more.
+const CACHED_PIECE: Duration = Duration::from_micros(2);
+
+/// Whether a pass of `pieces` pieces that took `readers` threads `took` read a disk.
+fn read_a_disk(took: Duration, readers: usize, pieces: usize) -> bool {
+    let most = CACHED_PIECE.saturating_mul(u32::try_from(pieces).unwrap_or(u32::MAX));
+    took.saturating_mul(u32::try_from(readers).unwrap_or(u32::MAX)) > most
 }
 
 /// A positional read of exactly `into.len()` bytes (`seek_read` in a loop on Windows).
@@ -88,6 +100,11 @@ pub trait PositionalRead: Send + Sync {
     fn before_batch(&self) -> io::Result<()> {
         Ok(())
     }
+
+    /// **Says that `length` bytes from byte `at` are read next**: a reader whose bytes may lie on a disk starts bringing
+    /// them in without waiting, so the pieces of a pass come at once and not one after the other. Nothing by default, and
+    /// nothing fails here: the read itself does.
+    fn will_read(&self, _at: u64, _length: usize) {}
 }
 
 impl<T: PositionalRead + ?Sized> PositionalRead for std::sync::Arc<T> {
@@ -97,6 +114,10 @@ impl<T: PositionalRead + ?Sized> PositionalRead for std::sync::Arc<T> {
 
     fn before_batch(&self) -> io::Result<()> {
         (**self).before_batch()
+    }
+
+    fn will_read(&self, at: u64, length: usize) {
+        (**self).will_read(at, length);
     }
 }
 
@@ -118,12 +139,19 @@ struct RowPart {
 /// file), a pass's rows read by up to `threads` threads at once. The reads go through the system's file cache. A row
 /// stored in several parts (an MLX release's codes, scales and biases, [`RowEncoding::row_parts`]) is read part by
 /// part and laid back to back.
+///
+/// **A pass whose rows lie on a disk says them all before it reads one** ([`PositionalRead::will_read`]): they are a hash of
+/// the tokens, spread over the whole table, and read one after another each waits for the disk alone. The first pass says
+/// them, and every one behind a pass that read a disk ([`read_a_disk`]); from the file cache the saying would cost as much as
+/// the read.
 pub struct TableFile {
     file: Box<dyn PositionalRead>,
     parts: Vec<RowPart>,
     rows_per_shard: u64,
     row_bytes: u64,
     threads: usize,
+    /// Whether the next pass says its rows before it reads them.
+    from_a_disk: bool,
 }
 
 impl TableFile {
@@ -146,6 +174,7 @@ impl TableFile {
             rows_per_shard: rows_per_shard.max(1),
             row_bytes: row_bytes as u64,
             threads: threads.max(1),
+            from_a_disk: true,
         }
     }
 
@@ -182,6 +211,7 @@ impl TableFile {
             rows_per_shard: rows.max(1),
             row_bytes: parts.iter().map(|(_, bytes)| *bytes as u64).sum(),
             threads: threads.max(1),
+            from_a_disk: true,
         }
     }
 
@@ -222,9 +252,16 @@ impl TableRows for TableFile {
         let pieces_a_row = self.parts.len();
         let file = &*self.file;
         file.before_batch()?;
-        let readers = readers_of(indices.len(), self.threads);
-        if readers == 1 {
-            for (slot, pieces) in into.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row)) {
+        let started = Instant::now();
+        let say = self.from_a_disk;
+        // the rows of `slots`, their pieces in the same order
+        let read = |slots: &mut [u8], pieces: &[(u64, u64, u64)]| -> io::Result<()> {
+            if say {
+                for (at, _, length) in pieces {
+                    file.will_read(*at, *length as usize);
+                }
+            }
+            for (slot, pieces) in slots.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row)) {
                 for (at, within, length) in pieces {
                     let target = slot
                         .get_mut(*within as usize..(*within + *length) as usize)
@@ -232,36 +269,32 @@ impl TableRows for TableFile {
                     file.read_exact_at(target, *at)?;
                 }
             }
-            return Ok(());
-        }
-        let per = indices.len().div_ceil(readers).max(1);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = into
-                .chunks_mut(per * row_bytes)
-                .zip(pieces.chunks(per * pieces_a_row))
-                .map(|(slots, pieces)| {
-                    scope.spawn(move || -> io::Result<()> {
-                        for (slot, pieces) in
-                            slots.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row))
-                        {
-                            for (at, within, length) in pieces {
-                                let target = slot
-                                    .get_mut(*within as usize..(*within + *length) as usize)
-                                    .ok_or_else(|| invalid("a row part past its row"))?;
-                                file.read_exact_at(target, *at)?;
-                            }
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("a table reader panicked"))??;
-            }
             Ok(())
-        })
+        };
+        let readers = readers_of(indices.len(), self.threads);
+        if readers == 1 {
+            read(into, &pieces)?;
+        } else {
+            let per = indices.len().div_ceil(readers).max(1);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = into
+                    .chunks_mut(per * row_bytes)
+                    .zip(pieces.chunks(per * pieces_a_row))
+                    .map(|(slots, pieces)| {
+                        let read = &read;
+                        scope.spawn(move || read(slots, pieces))
+                    })
+                    .collect();
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| io::Error::other("a table reader panicked"))??;
+                }
+                Ok::<(), io::Error>(())
+            })?;
+        }
+        self.from_a_disk = read_a_disk(started.elapsed(), readers, pieces.len());
+        Ok(())
     }
 }
 
@@ -426,6 +459,78 @@ mod tests {
         assert_eq!(readers_of(2 * ROWS_A_READER, 4), 2);
         assert_eq!(readers_of(2_048 * 16, 4), 4);
         assert_eq!(readers_of(2_048, 0), 1);
+    }
+
+    /// **A pass whose rows lie on a disk says them all before it reads one**, on the calling thread and on several, and
+    /// what it says is what it reads; once the file cache gives the rows, none is said.
+    ///
+    /// **Mutation caught.** A row said just before its own read (the disk brings one at a time); a table that says its rows
+    /// for good.
+    #[test]
+    fn rows_on_a_disk_are_all_said_before_the_first_is_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        /// What was said (`true`) and read (`false`), by thread, in order.
+        type Seen = Vec<(std::thread::ThreadId, bool, u64, usize)>;
+        #[derive(Clone, Default)]
+        struct Disk(Arc<(AtomicBool, Mutex<Seen>)>);
+        impl Disk {
+            fn see(&self, said: bool, at: u64, length: usize) {
+                let me = std::thread::current().id();
+                self.0.1.lock().expect("seen").push((me, said, at, length));
+            }
+        }
+        impl PositionalRead for Disk {
+            fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+                if !self.0.0.load(Ordering::Relaxed) {
+                    self.see(false, at, into.len());
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                Ok(())
+            }
+            fn will_read(&self, at: u64, length: usize) {
+                self.see(true, at, length);
+            }
+        }
+        let disk = Disk::default();
+        let mut table = TableFile::in_parts(disk.clone(), &[(0, 3), (1 << 20, 1)], 1 << 10, 4);
+        for rows in [16, 4 * ROWS_A_READER] {
+            let indices: Vec<u64> = (0..rows as u64).map(|row| row * 3).collect();
+            let mut into = vec![0_u8; 4 * rows];
+            table.read_rows(&indices, 4, &mut into).expect("read");
+            let seen = std::mem::take(&mut *disk.0.1.lock().expect("seen"));
+            assert_eq!(seen.len(), 4 * rows, "two pieces a row, said and read");
+            let readers: std::collections::HashSet<_> = seen.iter().map(|(by, ..)| *by).collect();
+            assert_eq!(readers.len(), readers_of(rows, 4));
+            for reader in readers {
+                let own = seen.iter().filter(|(by, ..)| *by == reader);
+                let own: Vec<_> = own
+                    .map(|(_, said, at, length)| (*said, *at, *length))
+                    .collect();
+                let (said, read) = own.split_at(own.len() / 2);
+                assert!(
+                    said.iter().all(|(said, ..)| *said),
+                    "a row was read before all were said"
+                );
+                let read: Vec<_> = read
+                    .iter()
+                    .map(|(said, at, length)| (!said, *at, *length))
+                    .collect();
+                assert_eq!(said, read, "what was said is what is read");
+            }
+        }
+        // the cache holds the rows now: a pass soon says none (a busy machine may make one look slow)
+        disk.0.0.store(true, Ordering::Relaxed);
+        let quiet = (0..10_000).any(|_| {
+            disk.0.1.lock().expect("seen").clear();
+            table.read_rows(&[1, 2], 4, &mut [0; 8]).expect("read");
+            disk.0.1.lock().expect("seen").is_empty()
+        });
+        assert!(quiet, "rows from the file cache are said for good");
+        assert!(read_a_disk(Duration::from_micros(200), 1, 48));
+        assert!(!read_a_disk(Duration::from_micros(48), 1, 48));
+        assert!(read_a_disk(Duration::from_millis(100), 4, 100_000));
+        assert!(!read_a_disk(Duration::from_millis(25), 4, 100_000));
     }
 
     #[test]

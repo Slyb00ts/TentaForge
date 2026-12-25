@@ -2620,6 +2620,8 @@ pub(crate) fn fixture_free_lent_pages(address: usize, layout: std::alloc::Layout
 pub struct FileMapping {
     address: std::ptr::NonNull<u8>,
     length: usize,
+    /// The system's page, a power of two.
+    page: usize,
     file: std::fs::File,
 }
 
@@ -2643,6 +2645,7 @@ mod file_pages {
 
     pub(super) const PROT_READ: i32 = 1;
     pub(super) const MAP_SHARED: i32 = 1;
+    pub(super) const MADV_WILLNEED: i32 = 3;
 
     unsafe extern "C" {
         pub(super) fn mmap(
@@ -2654,6 +2657,8 @@ mod file_pages {
             offset: i64,
         ) -> *mut c_void;
         pub(super) fn munmap(address: *mut c_void, length: usize) -> i32;
+        pub(super) fn madvise(address: *mut c_void, length: usize, advice: i32) -> i32;
+        pub(super) fn getpagesize() -> i32;
     }
 }
 
@@ -2704,9 +2709,12 @@ impl FileMapping {
             unsafe { file_pages::munmap(address, length) };
             return Err(std::io::Error::other("a mapping at address zero"));
         };
+        // SAFETY: takes no argument and only returns a value.
+        let page = unsafe { file_pages::getpagesize() };
         Ok(Self {
             address,
             length,
+            page: usize::try_from(page).unwrap_or(1).max(1),
             file,
         })
     }
@@ -2736,6 +2744,32 @@ impl FileMapping {
     /// The `fstat`'s own.
     pub fn unchanged(&self) -> std::io::Result<bool> {
         Ok(self.file.metadata()?.len() == self.length as u64)
+    }
+
+    /// **Starts bringing `length` bytes from byte `at` into the system's file cache, without waiting for them**: pieces
+    /// that lie apart are on their way from the disk at once, where copying them would wait for one page after the other.
+    /// Only a hint: a range past the mapping asks for nothing, and what the system does not bring in comes at its copy.
+    pub fn will_read(&self, at: u64, length: usize) {
+        let Some(start) = usize::try_from(at).ok().filter(|start| {
+            start
+                .checked_add(length)
+                .is_some_and(|end| end <= self.length)
+        }) else {
+            return;
+        };
+        let first = start - start % self.page;
+        #[cfg(unix)]
+        // SAFETY: `first .. start + length` lies within the live mapping (checked above) and begins on a page of it; the
+        // advice reads and writes no byte of it.
+        unsafe {
+            let _only_a_hint = file_pages::madvise(
+                self.address.as_ptr().add(first).cast(),
+                start + length - first,
+                file_pages::MADV_WILLNEED,
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = first;
     }
 
     /// **`into.len()` bytes from byte `at`**, copied out of the mapping.

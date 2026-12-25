@@ -1787,20 +1787,103 @@ mod tests {
         );
     }
 
+    /// **What a body's `tool_choice` and `parallel_tool_calls` demand**, and what is refused with a 400: a function nobody
+    /// declared, a demand without functions or beside a constrained answer, another shape, one call at most where the model
+    /// is free to call, and a function without a name.
     #[test]
-    fn tool_choice_other_than_auto_and_none_is_refused_and_a_bad_tool_is_too() {
-        for body in [
-            format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],{TOOLS},"tool_choice":"required"}}"#),
-            format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],{TOOLS},"tool_choice":{{"type":"function","function":{{"name":"get_weather"}}}}}}"#),
-            r#"{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{}}]}"#.to_owned(),
-        ] {
-            let refusal = read_chat_completions(
-                body.as_bytes(),
+    fn a_demanded_call_is_read_and_what_cannot_be_demanded_is_refused() {
+        let read = |fields: &str| {
+            read_chat_completions(
+                format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],{fields}}}"#)
+                    .as_bytes(),
                 crate::auth::PresentedCredential::presented("secret"),
                 &GrammarLimits::strict(),
             )
-            .expect_err("refused");
-            assert_eq!(refusal.http_status(), 400, "{body}");
+        };
+        let two = r#""tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}]"#;
+        let one = r#""tools":[{"type":"function","function":{"name":"a"}}]"#;
+        let named = r#""tool_choice":{"type":"function","function":{"name":"b"}}"#;
+        let demanded = |function: Option<&str>, alone| {
+            Some(crate::tool_calls::ForcedCall {
+                function: function.map(str::to_owned),
+                alone,
+            })
+        };
+        for (fields, forced) in [
+            (two.to_owned(), None),
+            (
+                format!(r#"{two},"tool_choice":null,"parallel_tool_calls":true"#),
+                None,
+            ),
+            (format!(r#"{two},"tool_choice":"auto""#), None),
+            (
+                format!(r#"{two},"tool_choice":"none","parallel_tool_calls":false"#),
+                None,
+            ),
+            (
+                format!(r#"{two},"tool_choice":"required""#),
+                demanded(None, false),
+            ),
+            (
+                format!(r#"{one},"tool_choice":"required""#),
+                demanded(Some("a"), false),
+            ),
+            (format!("{two},{named}"), demanded(Some("b"), false)),
+            (
+                format!(r#"{two},{named},"parallel_tool_calls":false"#),
+                demanded(Some("b"), true),
+            ),
+        ] {
+            let request = read(&fields).expect("read");
+            assert_eq!(request.request().forced_call(), forced.as_ref(), "{fields}");
+        }
+        let json = r#""response_format":{"type":"json_object"}"#;
+        for (fields, says) in [
+            (format!("{one},{named}"), "`b`"),
+            (named.to_owned(), "`tools`"),
+            (r#""tool_choice":"required""#.to_owned(), "`tools`"),
+            (format!("{two},{named},{json}"), "response_format"),
+            (format!(r#"{two},"tool_choice":"any""#), "required"),
+            (
+                format!(r#"{two},"tool_choice":{{"type":"function","name":"b"}}"#),
+                "required",
+            ),
+            (
+                format!(r#"{two},"parallel_tool_calls":false"#),
+                "parallel_tool_calls",
+            ),
+            (
+                format!(r#"{two},"tool_choice":"required","parallel_tool_calls":0"#),
+                "parallel_tool_calls",
+            ),
+            (
+                r#""tools":[{"type":"function","function":{}}]"#.to_owned(),
+                "tools",
+            ),
+        ] {
+            let refusal = read(&fields).expect_err("refused");
+            assert_eq!(refusal.http_status(), 400, "{fields}");
+            assert!(refusal.to_string().contains(says), "{fields}: {refusal}");
+        }
+    }
+
+    /// **A call that cannot be demanded of a model is refused with the reason and what works**: of one whose form this
+    /// build does not know, and any of several of one that names the function before the call.
+    #[test]
+    fn a_call_a_models_form_cannot_begin_is_refused() {
+        let forced = crate::tool_calls::ForcedCall {
+            function: None,
+            alone: false,
+        };
+        for (format, says) in [
+            (CallFormat::default(), "`auto`"),
+            (CallFormat::of(CallForm::MuseGlimmer), "name the function"),
+        ] {
+            let refusal = format
+                .open(&forced, &mut PromptText::new())
+                .expect_err("refused");
+            assert_eq!(refusal.http_status(), 400);
+            assert!(refusal.to_string().contains(says), "{refusal}");
         }
     }
 

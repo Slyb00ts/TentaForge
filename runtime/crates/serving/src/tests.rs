@@ -26405,6 +26405,47 @@ fn a_seat_waiting_on_a_busy_nothing_can_lift_ends_by_name_at_its_patience() {
     );
 }
 
+/// **A host that stood still ends no request**: a lone seat's step is refused three times for want of room, and between the
+/// first two the loop does not run for several times the patience. The seat has waited out one short wait of its own by
+/// then, so it is asked again, and answers whole.
+///
+/// **Mutation.** Take the patience by the clock from the first refusal on: the second refusal ends it for want of room.
+#[test]
+fn a_host_that_stood_still_ends_no_wait() {
+    let patience = std::time::Duration::from_millis(60);
+    let text = |refusals: usize| {
+        let mut steps = ScriptedSteps::new(vec![0, 1, 6]);
+        steps.short_steps = refusals;
+        let mut world = ConcurrentWorld::over(steps).expect("a world");
+        world.serving.set_lone_busy_patience(patience);
+        world.seat(&generation()).expect("seated");
+        let mut stood = false;
+        while !stood && world.serving.in_flight() > 0 {
+            world.advance().expect("a turn");
+            stood = matches!(
+                world.serving.idle_business(),
+                crate::concurrent::IdleBusiness::Until(_)
+            );
+        }
+        assert_eq!(stood, refusals > 0, "the seat waits where it was refused");
+        if stood {
+            std::thread::sleep(patience * 4);
+        }
+        assert!(turn_until_drained(
+            &mut world,
+            std::time::Duration::from_secs(10)
+        ));
+        let answer = world.serving.take_answers().into_iter().next();
+        let answer = answer.expect("the request is answered");
+        assert!(
+            answer.capacity_stop().is_none(),
+            "it ended for want of room"
+        );
+        answer.text().to_owned()
+    };
+    assert_eq!(text(3), text(0));
+}
+
 /// **The round is told what a driver still has to do when a turn stepped nothing** (the review of c7cb7cf4b: an idle
 /// turn with no retry due was taken for a dead model, and a seat the capacity stop had just ended, not yet closed, looks
 /// exactly so): while the lone seat waits the driver says until when; on the turn that ends it the flow is over and the

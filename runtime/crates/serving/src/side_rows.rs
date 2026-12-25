@@ -9,7 +9,7 @@
 
 use crate::error::{ServingRefusal, ServingResult};
 use tenta_execution_artifact::StreamEncoding;
-use tenta_ngram::{NgramGather, NgramHash, PositionalRead, TableFile};
+use tenta_ngram::{NgramGather, NgramHash, PositionalRead, TableFile, TableRows};
 use tenta_pool_runtime::side_rows::NgramSideRows;
 
 /// Threads a step's table rows are read on (positional reads through the system's file cache).
@@ -48,8 +48,21 @@ pub fn side_rows_of(
     // one mapping of the admitted files, shared by the table's reads and its warm-up, so the pages the warm-up touches
     // are the ones the reads copy from
     let mapped = std::sync::Arc::new(MappedBytes::of(descriptor()?));
-    let mut side = side_rows_of_document(document, std::sync::Arc::clone(&mapped))?;
-    let (_, parts, rows) = table_of(document)?;
+    let turn = std::sync::Arc::new(ReadingTurn::default());
+    let (gather, parts, rows) = table_of(document)?;
+    let table = TableFile::in_parts(
+        std::sync::Arc::clone(&mapped),
+        &parts,
+        rows,
+        SIDE_ROW_READ_THREADS,
+    );
+    let mut side = NgramSideRows::new(
+        gather,
+        Box::new(StepsFirst {
+            table,
+            turn: std::sync::Arc::clone(&turn),
+        }),
+    );
     let spans: Vec<(u64, u64)> = parts
         .iter()
         .map(|(offset, bytes)| (*offset, *bytes as u64 * rows))
@@ -72,37 +85,103 @@ pub fn side_rows_of(
         // refused at its bind, drops them, which stops the warm-up between two windows and joins its thread, so nothing
         // reads the model's mapping past its records. A thread the system will not start leaves the table cold: its rows
         // are read as they are asked for, nothing else.
-        if let Some(warm) = WarmUp::start(mapped, spans, limit) {
+        if let Some(warm) = WarmUp::start(mapped, spans, limit, turn) {
             side.keep_beside(Box::new(warm));
         }
     }
     Ok(Some(side))
 }
 
+/// **Whose turn it is to read the table**: a step's, whenever one reads, and its warm-up's in between. Both read one disk
+/// at the first start on a host, where a step's few rows would lie behind megabytes of the warm-up's.
+#[derive(Default)]
+pub(crate) struct ReadingTurn {
+    state: std::sync::Mutex<Turn>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Turn {
+    /// The reads of steps, and of prompts' next words, under way.
+    steps: usize,
+    /// The warm-up is to end.
+    stopped: bool,
+}
+
+impl ReadingTurn {
+    fn turn(&self) -> std::sync::MutexGuard<'_, Turn> {
+        let held = self.state.lock();
+        held.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn change(&self, with: impl FnOnce(&mut Turn)) {
+        with(&mut self.turn());
+        self.changed.notify_all();
+    }
+
+    /// Waits while a step reads; whether the warm-up goes on.
+    fn between_steps(&self) -> bool {
+        let waits = |turn: &mut Turn| turn.steps > 0 && !turn.stopped;
+        let turn = self.changed.wait_while(self.turn(), waits);
+        !turn
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stopped
+    }
+}
+
+/// A table whose reads its warm-up makes way for.
+struct StepsFirst<T> {
+    table: T,
+    turn: std::sync::Arc<ReadingTurn>,
+}
+
+/// One read of a step under way, over at its drop.
+struct StepReads<'turn>(&'turn ReadingTurn);
+
+impl Drop for StepReads<'_> {
+    fn drop(&mut self) {
+        self.0.change(|turn| turn.steps -= 1);
+    }
+}
+
+impl<T: TableRows> TableRows for StepsFirst<T> {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.turn.change(|turn| turn.steps += 1);
+        let _reads = StepReads(&self.turn);
+        self.table.read_rows(indices, row_bytes, into)
+    }
+}
+
 /// **A table warm-up in flight** ([`warm_spans`] on a thread of its own), owned by the side rows it warms
-/// (`NgramSideRows::keep_beside`): dropped, it sets its stop flag, which the thread reads before every window, and joins
-/// the thread, so the warm-up never outlives the model's records nor reads its mapping past them.
+/// (`NgramSideRows::keep_beside`): dropped, it stops the thread, which asks before every window, and joins it, so the
+/// warm-up never outlives the model's records nor reads its mapping past them.
 pub struct WarmUp {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    turn: std::sync::Arc<ReadingTurn>,
     thread: Option<std::thread::JoinHandle<u64>>,
 }
 
 impl WarmUp {
-    /// Starts warming `spans` of `bytes`, at most `limit` bytes; `None` where the system starts no thread.
+    /// Starts warming `spans` of `bytes`, at most `limit` bytes, between the steps' reads `turn` names; `None` where the
+    /// system starts no thread.
     #[must_use]
-    pub fn start(
+    pub(crate) fn start(
         bytes: std::sync::Arc<dyn PositionalRead + Send + Sync>,
         spans: Vec<(u64, u64)>,
         limit: u64,
+        turn: std::sync::Arc<ReadingTurn>,
     ) -> Option<Self> {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = std::sync::Arc::clone(&stop);
+        let between = std::sync::Arc::clone(&turn);
         let thread = std::thread::Builder::new()
             .name("side-rows-warm".to_owned())
-            .spawn(move || warm_spans(&*bytes, &spans, limit, &stopped))
+            .spawn(move || warm_spans(&*bytes, &spans, limit, &between))
             .ok()?;
         Some(Self {
-            stop,
+            turn,
             thread: Some(thread),
         })
     }
@@ -110,7 +189,7 @@ impl WarmUp {
 
 impl Drop for WarmUp {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.turn.change(|turn| turn.stopped = true);
         if let Some(thread) = self.thread.take() {
             // (a warm-up that panicked has nothing to give back: its rows are read as they are asked for)
             let _ = thread.join();
@@ -169,21 +248,29 @@ impl MappedBytes {
             }
         }
     }
+
+    /// The mapping `length` bytes from byte `at` lie in whole, and where in its file.
+    fn mapped(
+        &self,
+        at: u64,
+        length: usize,
+    ) -> Option<(&tenta_device::plugin::ffi::FileMapping, u64)> {
+        let index = self
+            .stretches
+            .partition_point(|stretch| stretch.start + stretch.length <= at);
+        let stretch = self.stretches.get(index)?;
+        let whole = stretch.start <= at && at + length as u64 <= stretch.start + stretch.length;
+        let map = self.maps.get(stretch.file).filter(|_| whole)?;
+        Some((map, stretch.offset + (at - stretch.start)))
+    }
 }
 
 impl PositionalRead for MappedBytes {
     fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
-        let index = self
-            .stretches
-            .partition_point(|stretch| stretch.start + stretch.length <= at);
-        if let Some(stretch) = self.stretches.get(index)
-            && stretch.start <= at
-            && at + into.len() as u64 <= stretch.start + stretch.length
-            && let Some(map) = self.maps.get(stretch.file)
-        {
-            return map.read(into, stretch.offset + (at - stretch.start));
+        match self.mapped(at, into.len()) {
+            Some((map, offset)) => map.read(into, offset),
+            None => self.bytes.read_exact_at(into, at),
         }
-        self.bytes.read_exact_at(into, at)
     }
 
     fn before_batch(&self) -> std::io::Result<()> {
@@ -195,6 +282,12 @@ impl PositionalRead for MappedBytes {
             }
         }
         Ok(())
+    }
+
+    fn will_read(&self, at: u64, length: usize) {
+        if let Some((map, offset)) = self.mapped(at, length) {
+            map.will_read(offset, length);
+        }
     }
 }
 
@@ -236,9 +329,8 @@ pub fn warm_budget(available: Option<u64>, table: u64, kept: u64) -> u64 {
     }
 }
 
-/// **The bytes a table warm-up reads at once**: large enough for the device's own read-ahead, small enough that a step's
-/// rows read beside it wait behind one read at most.
-pub const WARM_READ_BYTES: usize = 8 << 20;
+/// **The bytes a table warm-up reads at once**: a step's rows wait behind one such read at most, 2 ms of a SATA disk.
+pub const WARM_READ_BYTES: usize = 1 << 20;
 
 /// **Reads `spans` (offset, bytes) of `bytes` once, front to back**, so the system's file cache holds the n-gram table
 /// before steps ask for its rows (ADR-0013 amendment of 2026-12-09, a side-reading model's chain): a step's rows are a
@@ -246,13 +338,15 @@ pub const WARM_READ_BYTES: usize = 8 << 20;
 /// step's critical path (Qwen4-35B-A3B on one AMD card, eight clients: 332 against 421 tokens a second in aggregate
 /// with the table evicted). Reads at most `limit` bytes ([`warm_budget`]), the spans' front; checks the files before each
 /// window it reads ([`PositionalRead::before_batch`]: a mapping's files at their admitted lengths, so a file truncated
-/// since is never touched); stops at the first check or read that fails, and before any window once `stop` is set (its
-/// [`WarmUp`] dropped with the model's records); answers the bytes read.
-pub fn warm_spans(
+/// since is never touched) and says it whole before it reads it ([`PositionalRead::will_read`]: a step's scattered faults
+/// between two windows make the system give up reading ahead of a fault); reads only between the steps' reads
+/// ([`ReadingTurn`]); stops at the first check or read that fails, and before any window once its [`WarmUp`] is dropped with
+/// the model's records; answers the bytes read.
+pub(crate) fn warm_spans(
     bytes: &dyn PositionalRead,
     spans: &[(u64, u64)],
     limit: u64,
-    stop: &std::sync::atomic::AtomicBool,
+    turn: &ReadingTurn,
 ) -> u64 {
     let mut buffer = vec![0_u8; WARM_READ_BYTES];
     let mut read = 0_u64;
@@ -263,10 +357,11 @@ pub fn warm_spans(
             let Some(window) = buffer.get_mut(..take) else {
                 return read;
             };
-            if stop.load(std::sync::atomic::Ordering::Relaxed)
-                || bytes.before_batch().is_err()
-                || bytes.read_exact_at(window, offset + at).is_err()
-            {
+            if !turn.between_steps() || bytes.before_batch().is_err() {
+                return read;
+            }
+            bytes.will_read(offset + at, take);
+            if bytes.read_exact_at(window, offset + at).is_err() {
                 return read;
             }
             at += take as u64;
@@ -471,7 +566,8 @@ mod tests {
         let slow = std::sync::Arc::new(Slow(AtomicUsize::new(0)));
         // a terabyte of table: hours of windows at 2 ms each
         let spans = vec![(0, 1_u64 << 40)];
-        let warm = super::WarmUp::start(std::sync::Arc::clone(&slow) as _, spans, u64::MAX)
+        let turn = std::sync::Arc::default();
+        let warm = super::WarmUp::start(std::sync::Arc::clone(&slow) as _, spans, u64::MAX, turn)
             .expect("a thread");
         while slow.0.load(Ordering::SeqCst) < 3 {
             std::thread::yield_now();
@@ -497,6 +593,78 @@ mod tests {
             at_drop,
             "a window was read after the warm-up was dropped"
         );
+    }
+
+    /// **A step's rows go before the table's warm-up**: while a step reads, the warm-up reads no window but the one it had
+    /// begun, goes on once the step has its rows, and dropped behind a step that still reads it ends at once.
+    ///
+    /// **Mutation caught.** The warm-up not asking whose turn it is: it reads through the step's read. The drop not waking
+    /// it: the test never ends.
+    #[test]
+    fn a_steps_rows_go_before_the_warm_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use tenta_ngram::TableRows;
+        struct Windows(AtomicUsize);
+        impl tenta_ngram::PositionalRead for Windows {
+            fn read_exact_at(&self, _into: &mut [u8], _at: u64) -> std::io::Result<()> {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        /// A step's read that begins at the first meeting and ends at the second.
+        struct Held(Arc<Barrier>);
+        impl TableRows for Held {
+            fn read_rows(&mut self, _: &[u64], _: usize, _: &mut [u8]) -> std::io::Result<()> {
+                self.0.wait();
+                self.0.wait();
+                Ok(())
+            }
+        }
+        let windows = Arc::new(Windows(AtomicUsize::new(0)));
+        let read = || windows.0.load(Ordering::SeqCst);
+        let past = |count: usize| {
+            while read() <= count {
+                std::thread::yield_now();
+            }
+        };
+        let turn = Arc::<super::ReadingTurn>::default();
+        let spans = vec![(0, 1_u64 << 40)];
+        let warm = super::WarmUp::start(
+            Arc::clone(&windows) as _,
+            spans,
+            u64::MAX,
+            Arc::clone(&turn),
+        )
+        .expect("a thread");
+        past(3);
+        let meeting = Arc::new(Barrier::new(2));
+        let table = super::StepsFirst {
+            table: Held(Arc::clone(&meeting)),
+            turn,
+        };
+        let begin = |mut table: super::StepsFirst<Held>| {
+            std::thread::spawn(move || {
+                table.read_rows(&[], 1, &mut []).expect("read");
+                table
+            })
+        };
+        let step = begin(table);
+        meeting.wait();
+        let begun = read();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(read() <= begun + 1, "the warm-up read beside the step");
+        meeting.wait();
+        let table = step.join().expect("the step");
+        past(begun + 1);
+        // the next step's read holds it again, and it is dropped there
+        let step = begin(table);
+        meeting.wait();
+        drop(warm);
+        assert_eq!(Arc::strong_count(&windows), 1, "its thread is gone");
+        meeting.wait();
+        drop(step.join().expect("the next step"));
     }
 
     /// **A model whose device does not declare `step-side-rows` gets no payload** (ABI 78): no predicate, no bound
@@ -632,6 +800,8 @@ mod tests {
         while at < length {
             let take = (window as u64).min(length - at) as usize;
             let (mut ours, mut theirs) = (vec![0_u8; take], vec![1_u8; take]);
+            // said or not, inside a file or past its end, the bytes are the bytes
+            mapped.will_read(at, 2 * take);
             mapped.read_exact_at(&mut ours, at).expect("a mapped read");
             plain.read_exact_at(&mut theirs, at).expect("a read");
             assert_eq!(ours, theirs, "{take} bytes from {at}");

@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! qwen          <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
-//!               or in the same block Hermes' {"name":"NAME","arguments":{…}}
+//! hermes        <tool_call>\n{"name": "NAME", "arguments": {…}}\n</tool_call>; either of the two is read as the other
 //! gemma         <|tool_call>call:NAME{KEY:<|"|>TEXT<|"|>,KEY:52.4,KEY:[…],KEY:{…}}<tool_call|>
 //! mistral       [TOOL_CALLS]NAME[ARGS]{JSON}, again for each call (NemoChonk Nano's template)
 //! muse-glimmer   to=NAME<|message|><atem:function_calls>\n<atem:invoke name="NAME">\n
@@ -30,16 +30,23 @@
 //! wrote text, and a marker spelled inside an argument is part of the argument. One piece of answer text is one token's
 //! ([`tenta_request_runtime::dispatch::Delivery`]), so a marker that arrives whole in a piece is the token.
 //!
+//! **A call the request demands** ([`ForcedCall`]). Its beginning, in the model's form, ends the prompt
+//! ([`CallFormat::open`]), so the model goes on inside the call; the reader is handed the same beginning first and reads
+//! the call as one the model began itself. What the model writes from there is its own: its arguments are held to no
+//! schema.
+//!
 //! **Types.** Gemma's and Mistral's forms carry their arguments' types; Qwen's XML and Muse Glimmer's write every value as
 //! text, and there the type the request declared decides whether it is a string or JSON ([`Declared`]). A number is handed on as the
 //! model wrote it, every digit.
 
+use crate::error::{ServingRefusal, ServingResult};
 use std::cmp::Reverse;
 use tenta_core_types::held_suffix_offset;
 pub use tenta_request_runtime::dispatch::ParsedToolCall;
 use tenta_structured_output::json::{JsonValue, parse_json};
 use tenta_structured_output::limits::GrammarLimits;
 use tenta_templates::TemplateData;
+use tenta_tokenizer::PromptText;
 
 /// Gemma's string delimiter.
 const GEMMA_QUOTE: &str = "<|\"|>";
@@ -52,6 +59,7 @@ const MOST_NESTED: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallForm {
     Qwen,
+    Hermes,
     Gemma,
     Mistral,
     MuseGlimmer,
@@ -63,6 +71,7 @@ impl CallForm {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Qwen => "qwen",
+            Self::Hermes => "hermes",
             Self::Gemma => "gemma",
             Self::Mistral => "mistral",
             Self::MuseGlimmer => "muse-glimmer",
@@ -72,7 +81,7 @@ impl CallForm {
     /// The marker that opens a call.
     const fn opener(self) -> &'static str {
         match self {
-            Self::Qwen => "<tool_call>",
+            Self::Qwen | Self::Hermes => "<tool_call>",
             Self::Gemma => "<|tool_call>",
             Self::Mistral => "[TOOL_CALLS]",
             Self::MuseGlimmer => "<|message|>",
@@ -82,7 +91,7 @@ impl CallForm {
     /// The marker behind which a call is whole; Mistral's form has none, its call ends with its JSON.
     const fn closer(self) -> &'static str {
         match self {
-            Self::Qwen => "</tool_call>",
+            Self::Qwen | Self::Hermes => "</tool_call>",
             Self::Gemma => "<tool_call|>",
             Self::Mistral => "",
             Self::MuseGlimmer => "</atem:function_calls>",
@@ -92,12 +101,43 @@ impl CallForm {
     /// The markers a vocabulary may hold as tokens of their own.
     const fn markers(self) -> &'static [&'static str] {
         match self {
-            Self::Qwen => &["<tool_call>", "</tool_call>"],
+            Self::Qwen | Self::Hermes => &["<tool_call>", "</tool_call>"],
             Self::Gemma => &["<|tool_call>", "<tool_call|>", GEMMA_QUOTE],
             Self::Mistral => &["[TOOL_CALLS]", "[ARGS]"],
             Self::MuseGlimmer => &["<|message|>"],
         }
     }
+
+    /// A call of the function `NAME` up to its arguments, as the form's templates write one into a history.
+    const fn beginning(self) -> &'static str {
+        match self {
+            Self::Qwen => "<tool_call>\n<function=NAME>\n",
+            // the blank behind the colon begins the model's next token
+            Self::Hermes => "<tool_call>\n{\"name\": \"NAME\", \"arguments\":",
+            Self::Gemma => "<|tool_call>call:NAME{",
+            Self::Mistral => "[TOOL_CALLS]NAME[ARGS]",
+            Self::MuseGlimmer => {
+                " to=NAME<|message|><atem:function_calls>\n<atem:invoke name=\"NAME\">\n"
+            }
+        }
+    }
+
+    /// What a model writes where it goes on behind a whole call to another.
+    const fn further(self) -> &'static str {
+        match self {
+            Self::MuseGlimmer => "<|eom|>",
+            _ => self.opener(),
+        }
+    }
+}
+
+/// **A function call a request demands of its answer** (`tool_choice` a function's name, or `required`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForcedCall {
+    /// The function to call; none where the model chooses among several declared ones.
+    pub(crate) function: Option<String>,
+    /// Whether the answer ends behind that one call (`parallel_tool_calls: false`).
+    pub(crate) alone: bool,
 }
 
 /// How one model's calls are read: its form, and which of the form's markers its vocabulary holds as tokens.
@@ -127,11 +167,12 @@ impl CallFormat {
             CallForm::MuseGlimmer
         } else if holds(&["[TOOL_CALLS]", "[ARGS]"]) && !holds(&["[CALL_ID]"]) {
             CallForm::Mistral
-        } else if holds(&["<tool_call>", "<function="])
-            || holds(&["<tool_call>", "\"arguments\""])
+        } else if holds(&["<tool_call>", "<function="]) {
+            CallForm::Qwen
+        } else if holds(&["<tool_call>", "\"arguments\""])
             || holds(&["<tool_call>", "\\\"arguments\\\""])
         {
-            CallForm::Qwen
+            CallForm::Hermes
         } else {
             return Self::default();
         };
@@ -149,6 +190,51 @@ impl CallFormat {
     #[must_use]
     pub(crate) const fn form(&self) -> Option<CallForm> {
         self.form
+    }
+
+    /// **Writes the beginning of the call `forced` demands behind `prompt`**, as the model would have written it: up to
+    /// its arguments where the function is named, else the marker behind which the model names one. The name is the
+    /// client's text.
+    pub(crate) fn open(&self, forced: &ForcedCall, prompt: &mut PromptText) -> ServingResult<()> {
+        let refused = |reason: &str| {
+            Err(ServingRefusal::ChatTemplateLacks {
+                field: "tool_choice".to_owned(),
+                reason: reason.to_owned(),
+            })
+        };
+        let (form, name) = match (self.form, forced.function.as_deref()) {
+            (None, _) => {
+                return refused(
+                    "this model's chat template writes its calls in no form this build can begin for it; `auto` lets \
+                     the model call by itself",
+                );
+            }
+            (Some(CallForm::MuseGlimmer), None) => {
+                return refused(
+                    "this model writes a call's function before the call itself, so `required` works with one declared \
+                     function only; name the function in `tool_choice`, or leave it at `auto`",
+                );
+            }
+            (Some(form), None) => {
+                prompt.push_markup(form.opener());
+                return Ok(());
+            }
+            (Some(form), Some(name)) => (form, name),
+        };
+        for (at, part) in form.beginning().split("NAME").enumerate() {
+            if at > 0 {
+                prompt.push_content(name);
+            }
+            prompt.push_markup(part);
+        }
+        Ok(())
+    }
+
+    /// What an answer that is to make one call ends at, a token of the vocabulary: what the model writes where it goes on
+    /// to another.
+    #[must_use]
+    pub(crate) fn further(&self) -> Option<&'static str> {
+        self.form.map(CallForm::further)
     }
 }
 
@@ -643,7 +729,7 @@ impl ToolCallStream {
             }
         }
         let tags = match self.form {
-            CallForm::Qwen => Some(&QWEN_TAGS),
+            CallForm::Qwen | CallForm::Hermes => Some(&QWEN_TAGS),
             CallForm::MuseGlimmer => Some(&MUSE_TAGS),
             CallForm::Gemma | CallForm::Mistral => None,
         };
@@ -665,7 +751,7 @@ impl ToolCallStream {
         let call = match self.form {
             CallForm::Gemma => self.gemma(open.opener, end),
             CallForm::MuseGlimmer => self.muse(body),
-            CallForm::Qwen | CallForm::Mistral => self.qwen(body),
+            CallForm::Qwen | CallForm::Hermes | CallForm::Mistral => self.qwen(body),
         };
         call.map_or(Read::Text, |call| Read::Call(call, end + closer.len()))
     }

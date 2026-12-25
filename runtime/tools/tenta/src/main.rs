@@ -775,16 +775,19 @@ and end nothing (`tenta serve standstill ..`). A model on the CPU and one whose 
 never ended so: a call of theirs can be that long and right.
 
 `POST /v1/chat/completions` takes the OpenAI shape: `messages` (roles `system`, `user`, `assistant`
-with `tool_calls`, and `tool`), `tools` with `tool_choice` `auto` or `none` (a template that never
-reads `tools` is refused with a 400 saying so), `reasoning_effort` and `chat_template_kwargs`
-(e.g. enable_thinking false) for the template variables the model's template reads, and the
-sampling fields. A thinking model's answer comes back with `reasoning_content` apart from
-`content`, and a function call it writes (`<tool_call>` in the Qwen XML or Hermes JSON form) comes
-back as `tool_calls` with `finish_reason` `tool_calls`; streaming delivers each call whole in one
-`delta.tool_calls` frame. With `stream` true and `stream_options.include_usage` true
-every frame carries `usage: null` and one more frame, with no `choices` and the token counts,
-comes before `data: [DONE]`; `stream_options` on a request that does not stream, or with a key
-other than `include_usage`, is refused. A request's own sampling values win over the model file's
+with `tool_calls`, and `tool`), `tools` (a template that never reads them is refused with a 400
+saying so) with `tool_choice` `auto`, `none`, `required` or a declared function's name,
+`reasoning_effort` and `chat_template_kwargs` (e.g. enable_thinking false) for the template
+variables the model's template reads, and the sampling fields. A thinking model's answer comes back
+with `reasoning_content` apart from `content`, and a function call it writes in its template's form
+(Qwen's, Hermes', Gemma's, Mistral's or Muse Glimmer's; the start line names it) comes back as
+`tool_calls` with `finish_reason` `tool_calls`; streaming delivers each call whole in one
+`delta.tool_calls` frame. A call the request demands (`required`, or a function's name) is made
+without thinking and its arguments are held to no schema; `parallel_tool_calls` false ends that
+answer behind the one call. With `stream` true and `stream_options.include_usage` true every frame
+carries `usage: null` and one more frame, with no `choices` and the token counts, comes before
+`data: [DONE]`; `stream_options` on a request that does not stream, or with a key other than
+`include_usage`, is refused. A request's own sampling values win over the model file's
 `general.sampling.*` defaults, which `serve` prints at startup.
 
 A client that sends `Accept: text/event-stream` is answered **as the answer is produced**: one

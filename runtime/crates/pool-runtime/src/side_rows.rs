@@ -158,10 +158,10 @@ impl StagedRun {
 
 /// **The most table rows a read ahead reads under one hold of the table** ([`NgramSideRows::read_ahead`]): it reads in
 /// pieces of this many, letting the table go and asking whether it was stopped between two, so a read ahead nobody will
-/// take holds the serving loop's own read back by one piece at most (about 45 ms of Qwen4-35B-A3B's positional reads
-/// through the file cache, `evidence/TF-P02-140/apple-stream-side-rows-overlap-20261210.md`'s rate), never by the
-/// whole of it.
-const AHEAD_PIECE_ROWS: usize = 16_384;
+/// take holds the serving loop's own read back by one piece at most, never by the whole of it: under 6 ms of
+/// Qwen4-35B-A3B's positional reads through the file cache (`evidence/TF-P02-140/apple-stream-side-rows-overlap-20261210.md`'s
+/// rate), some tens of milliseconds where the rows come from a disk.
+const AHEAD_PIECE_ROWS: usize = 2_048;
 
 /// **The stages [`NgramSideRows::stage`] keeps the rows of**: a cut prompt pass's and the decode round's between two of
 /// its segments.

@@ -447,6 +447,10 @@ pub struct FlowPlan {
     /// raw road): **such a request makes no end cut**, since no follow-up is expected for it. Read only to place a
     /// prompt's last snapshot where the next turn can attach it.
     pub stable_prefix_tokens: Option<usize>,
+    /// **How many of the prompt's last tokens begin the call the request demands**
+    /// ([`crate::tool_calls::CallFormat::open`]), zero for a request that demands none: no prefix that ends among them is
+    /// published, since no other prompt goes on there.
+    pub call_opening_tokens: usize,
     pub memory_bytes: u64,
     pub device_budget_units: u64,
     pub state_block_bytes: u64,

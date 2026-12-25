@@ -6,14 +6,15 @@
 // =============================================================================
 
 use super::tool_requests::{bundle, carried};
-use super::{World, clock};
+use super::{ConcurrentWorld, ScriptedSteps, World, clock, credential, run_one, share_words};
 use crate::entry::ServingOutcome;
-use crate::fixture::{FixtureRuntime, MODEL};
-use crate::ports::InstalledPorts;
+use crate::error::ServingResult;
+use crate::fixture::{FixtureEncoder, FixtureRuntime, MODEL};
+use crate::ports::{InstalledPorts, PromptEncoder, PromptText};
 use crate::reasoning::{AnswerSplitter, ReasoningSpan, SplitAnswer};
 use crate::stream::{EventStreamTransport, finish_seated};
 use crate::template::ModelDeclaredTemplate;
-use crate::tool_calls::{CallForm, CallFormat, StreamPiece, ToolSchemas};
+use crate::tool_calls::{CallForm, CallFormat, ForcedCall, StreamPiece, ToolSchemas};
 use crate::wire::WireDialect;
 use tenta_structured_output::json::{JsonValue, parse_json};
 use tenta_structured_output::limits::GrammarLimits;
@@ -68,7 +69,7 @@ fn read<P: AsRef<str>>(
 /// `form`'s own markers, the longest first.
 fn markers(form: CallForm) -> &'static [&'static str] {
     match form {
-        CallForm::Qwen => &["</tool_call>", "<tool_call>"],
+        CallForm::Qwen | CallForm::Hermes => &["</tool_call>", "<tool_call>"],
         CallForm::Gemma => &["<|tool_call>", "<tool_call|>", "<|\"|>"],
         CallForm::Mistral => &["[TOOL_CALLS]", "[ARGS]"],
         CallForm::MuseGlimmer => &["<|message|>"],
@@ -94,7 +95,7 @@ fn token_pieces(form: CallForm, text: &str) -> Vec<String> {
 /// `\u{1}`; `city` is the text of one argument.
 fn answer(form: CallForm, city: &str) -> String {
     match form {
-        CallForm::Qwen => format!(
+        CallForm::Qwen | CallForm::Hermes => format!(
             "Let me look.\n\n\u{1}<tool_call>\n<function=get_weather>\n<parameter=city>\n{city}\n</parameter>\n\
              <parameter=days>\n3\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n\
              <parameter=place>\n{{\"lat\": 52.4, \"lon\": 16.0}}\n</parameter>\n<parameter=hours>\n[9, 12]\n</parameter>\n\
@@ -222,7 +223,7 @@ fn what_is_no_call_stays_the_text_it_was() {
     for form in FORMS {
         let text = answer(form, CITY).replace('\u{1}', "");
         let second = match form {
-            CallForm::Qwen => "\n<tool_call>\n<function=now>",
+            CallForm::Qwen | CallForm::Hermes => "\n<tool_call>\n<function=now>",
             CallForm::Gemma => "<|tool_call>call:now",
             CallForm::Mistral => "[TOOL_CALLS]now",
             CallForm::MuseGlimmer => " to=now<|message|>",
@@ -398,6 +399,77 @@ fn the_form_of_a_call_is_read_off_the_template() {
     }
 }
 
+/// What a stream said: its thinking, its reply, the position of each call it gave and why it ended.
+#[derive(Default)]
+struct Said {
+    thinking: String,
+    reply: String,
+    calls: Vec<String>,
+    ended: String,
+}
+
+/// Serves `body` in `world` as a stream, and holds what the connection closes one with to what the transport wrote.
+fn streamed(
+    world: &mut World,
+    template: &ModelDeclaredTemplate,
+    encoder: &dyn PromptEncoder,
+    body: &str,
+) -> (ServingOutcome, Said) {
+    let request = carried(body).expect("a request that declares its functions");
+    let (mut sink, mut started) = (Vec::new(), false);
+    let mut stream = EventStreamTransport::chat_completions(&mut sink, &mut started, "m", 1);
+    let ports = InstalledPorts {
+        verifier: Some(&world.verifier),
+        template: Some(template),
+        encoder: Some(encoder),
+        catalog: Some(&world.catalog),
+    };
+    let served = world.entry.serve(
+        &request,
+        &ports,
+        &mut world.runtime,
+        &mut world.encoder,
+        &mut world.results,
+        None,
+        &clock(),
+        &mut world.audit,
+        &mut stream,
+    );
+    let served = served.expect("the run is served");
+    stream.finish(&served).expect("the stream closes");
+    let sent = String::from_utf8(sink).expect("UTF-8");
+    let mut closing = Vec::new();
+    let dialect = WireDialect::ChatCompletions;
+    finish_seated(&mut closing, &served, dialect, "m", 1, false)
+        .expect("the connection closes the stream");
+    let closing = String::from_utf8(closing).expect("UTF-8");
+    assert!(sent.ends_with(&closing), "{body}: {closing}");
+    let mut said = Said::default();
+    let frames = sent.lines().filter_map(|line| line.strip_prefix("data: "));
+    for frame in frames.filter(|frame| *frame != "[DONE]") {
+        let frame = parse_json(frame, &GrammarLimits::strict()).expect("a frame");
+        let choices = frame.get("choices").and_then(JsonValue::as_array);
+        let choice = &choices.expect("choices")[0];
+        let delta = choice.get("delta").expect("a delta");
+        let text = |name| delta.get(name).and_then(JsonValue::as_str).unwrap_or("");
+        said.thinking.push_str(text("reasoning_content"));
+        said.reply.push_str(text("content"));
+        let calls = delta.get("tool_calls").and_then(JsonValue::as_array);
+        for call in calls.unwrap_or(&[]) {
+            assert!(
+                said.ended.is_empty(),
+                "{body}: a call behind the closing frame"
+            );
+            let index = call.get("index").expect("an index");
+            said.calls.push(index.to_compact_json());
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(JsonValue::as_str) {
+            said.ended.push_str(reason);
+        }
+    }
+    (served, said)
+}
+
 /// **A call an answer ends with is a call, though its thought was never closed**, where the answer came to its end: cut by its
 /// budget, thought on or answered behind it, the call is thinking to the letter. The stream says what the whole body says: a
 /// call only the end gave goes out before the closing frame, the same bytes whether the transport or the connection closes.
@@ -463,81 +535,289 @@ fn a_call_that_ends_an_open_thought_is_given_where_the_answer_ended() {
             r#"{{"model":"{MODEL}","max_tokens":{budget},"messages":[{{"role":"user","content":"x"}}],
             "tools":[{{"type":"function","function":{{"name":"now"}}}}]}}"#
         );
-        let request = carried(&body).expect("a request that declares a function");
-        let (mut sink, mut started) = (Vec::new(), false);
-        let mut stream = EventStreamTransport::chat_completions(&mut sink, &mut started, "m", 1);
-        let ports = InstalledPorts {
-            verifier: Some(&world.verifier),
-            template: Some(&template),
-            encoder: Some(&world.prompt_encoder),
-            catalog: Some(&world.catalog),
-        };
-        let served = world.entry.serve(
-            &request,
-            &ports,
-            &mut world.runtime,
-            &mut world.encoder,
-            &mut world.results,
-            None,
-            &clock(),
-            &mut world.audit,
-            &mut stream,
-        );
-        let served = served.expect("the run is served");
-        stream.finish(&served).expect("the stream closes");
+        let (served, said) = streamed(&mut world, &template, &FixtureEncoder::over(11), &body);
         let ServingOutcome::Generated(answer) = &served else {
             panic!("a generation request");
         };
         let divided = (answer.reasoning(), answer.text(), answer.tool_calls().len());
         assert_eq!(divided, (reasoning, content, calls), "{case}");
-
-        let streamed = String::from_utf8(sink).expect("UTF-8");
-        let mut closing = Vec::new();
-        finish_seated(
-            &mut closing,
-            &served,
-            WireDialect::ChatCompletions,
-            "m",
-            1,
-            false,
-        )
-        .expect("the connection closes the stream");
-        let closing = String::from_utf8(closing).expect("UTF-8");
-        assert!(streamed.ends_with(&closing), "{case}: {closing}");
-        let (mut thinking, mut reply, mut indices, mut ended) =
-            (String::new(), String::new(), Vec::new(), String::new());
-        let frames = streamed
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "));
-        for frame in frames.filter(|frame| *frame != "[DONE]") {
-            let frame = parse_json(frame, &GrammarLimits::strict()).expect("a frame");
-            let choice = &frame
-                .get("choices")
-                .and_then(JsonValue::as_array)
-                .expect("choices")[0];
-            let delta = choice.get("delta").expect("a delta");
-            let text = |name| delta.get(name).and_then(JsonValue::as_str).unwrap_or("");
-            thinking.push_str(text("reasoning_content"));
-            reply.push_str(text("content"));
-            for call in delta
-                .get("tool_calls")
-                .and_then(JsonValue::as_array)
-                .unwrap_or(&[])
-            {
-                assert!(ended.is_empty(), "{case}: a call behind the closing frame");
-                indices.push(call.get("index").expect("an index").to_compact_json());
-            }
-            if let Some(reason) = choice.get("finish_reason").and_then(JsonValue::as_str) {
-                ended.push_str(reason);
-            }
-        }
         assert_eq!(
-            (thinking.as_str(), reply.as_str()),
+            (said.thinking.as_str(), said.reply.as_str()),
             (reasoning, content),
             "{case}"
         );
         let expected: Vec<String> = (0..calls).map(|at| at.to_string()).collect();
-        assert_eq!((indices, ended.as_str()), (expected, reason), "{case}");
+        assert_eq!(
+            (said.calls, said.ended.as_str()),
+            (expected, reason),
+            "{case}"
+        );
+    }
+}
+
+/// The fixture's encoder, a byte a token, whose vocabulary also holds `words`; it keeps the prompts it encoded.
+struct Spelled {
+    words: &'static [&'static str],
+    prompts: std::cell::RefCell<Vec<PromptText>>,
+}
+
+impl PromptEncoder for Spelled {
+    fn encode(&self, prompt: &PromptText) -> ServingResult<Vec<u32>> {
+        self.prompts.borrow_mut().push(prompt.clone());
+        FixtureEncoder::over(11).encode(prompt)
+    }
+
+    fn tokenizer_version(&self) -> tenta_core_types::ContentHash {
+        FixtureEncoder::over(11).tokenizer_version()
+    }
+
+    fn token_id_of(&self, spelling: &str) -> Option<u32> {
+        let at = self.words.iter().position(|word| *word == spelling)?;
+        u32::try_from(at).ok()
+    }
+}
+
+/// One family's template and what its model writes behind the beginning of a call of `now`.
+struct Family {
+    form: &'static str,
+    source: &'static str,
+    span: &'static str,
+    /// What the prompt ends in where `now` is demanded, from the thought the template opened on.
+    named: &'static str,
+    /// The same under `required` with two functions; none where the form cannot begin such a call.
+    any: Option<&'static str>,
+    /// The vocabulary, its last word the end of sequence.
+    words: &'static [&'static str],
+    /// The rest of the call, and a second one behind it.
+    script: &'static [u32],
+    /// The words that name the function where the prompt did not.
+    naming: &'static [u32],
+}
+
+const FAMILIES: [Family; 5] = [
+    Family {
+        form: "qwen",
+        source: "{{ messages[0].content }}{% if tools %}<tool_call><function=>{% endif %}{{ '<think>\n' }}",
+        span: "<think>,</think>",
+        named: "<think>\n\n</think>\n\n<tool_call>\n<function=now>\n",
+        any: Some("<think>\n\n</think>\n\n<tool_call>"),
+        words: &[
+            "</function>\n",
+            "</tool_call>",
+            "<tool_call>",
+            "\n<function=now>\n",
+            "<eos>",
+        ],
+        script: &[0, 1, 2, 3, 0, 1, 4],
+        naming: &[3],
+    },
+    Family {
+        form: "hermes",
+        source: "{{ messages[0].content }}{% if tools %}<tool_call>{\"name\", \"arguments\"}{% endif %}<think>",
+        span: "<think>,</think>",
+        named: "<think></think><tool_call>\n{\"name\": \"now\", \"arguments\":",
+        any: Some("<think></think><tool_call>"),
+        words: &[
+            " {}}\n",
+            "</tool_call>",
+            "<tool_call>",
+            "\n{\"name\": \"now\", \"arguments\":",
+            "<eos>",
+        ],
+        script: &[0, 1, 2, 3, 0, 1, 4],
+        naming: &[3],
+    },
+    Family {
+        form: "gemma",
+        source: "{{ messages[0].content }}{% if tools %}<|tool_call>call:{% endif %}{{ '<|channel>thought\n' }}",
+        span: "gemma",
+        named: "<|channel>thought\n<channel|><|tool_call>call:now{",
+        any: Some("<|channel>thought\n<channel|><|tool_call>"),
+        words: &["}", "<tool_call|>", "<|tool_call>", "call:now{", "<eos>"],
+        script: &[0, 1, 2, 3, 0, 1, 4],
+        naming: &[3],
+    },
+    Family {
+        form: "mistral",
+        source: "{{ messages[0].content }}{% if tools %}[TOOL_CALLS][ARGS]{% endif %}|",
+        span: "[THINK],[/THINK]",
+        named: "|[THINK][/THINK][TOOL_CALLS]now[ARGS]",
+        any: Some("|[THINK][/THINK][TOOL_CALLS]"),
+        // the model goes on to think about its calls, where the answer ends
+        words: &[
+            "{",
+            "}",
+            "[TOOL_CALLS]",
+            "now",
+            "[ARGS]",
+            "[THINK]",
+            "<eos>",
+        ],
+        script: &[0, 1, 2, 3, 4, 0, 1, 5, 3, 6],
+        naming: &[3, 4],
+    },
+    Family {
+        form: "muse-glimmer",
+        source: "{{ messages[0].content }}{% if tools %}<atem:function_calls><|message|>{% endif %}<|start|>assistant",
+        span: "muse-glimmer",
+        named: "<|start|>assistant to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n",
+        any: None,
+        words: &[
+            "</atem:invoke>\n</atem:function_calls>",
+            "<|eom|>",
+            "<|start|>",
+            "assistant",
+            " to=now",
+            "<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"now\">\n",
+            "<eos>",
+        ],
+        script: &[0, 1, 2, 3, 4, 5, 6, 0, 7],
+        naming: &[],
+    },
+];
+
+/// **A call a request demands is made as one the model began itself**, in every family's form: the prompt ends in the
+/// call's beginning, a thought the template opened ended before it, and counts as prompt; what the model writes behind it
+/// is read as the rest of that call, one behind another, in the stream and in the whole body, without thinking. Under
+/// `parallel_tool_calls: false` the answer ends behind the first one. A model that opens its thoughts itself finds an empty
+/// one before the call, and its answer ends where it begins another. The function's name stays the client's text.
+///
+/// **Mutation.** The thought's marker no stop: Mistral's answer has a reply. The splitter not handed the beginning ([`AnswerSplitter::behind`]): every answer is text. The thought left
+/// open: the call is thinking.
+#[test]
+fn a_demanded_call_is_made_in_every_form() {
+    const NOW: &str = r#"{"type":"function","function":{"name":"now"}}"#;
+    const SAY: &str = r#"{"type":"function","function":{"name":"say"}}"#;
+    let named = r#"{"type":"function","function":{"name":"now"}}"#;
+    let required = r#""required""#;
+    for family in &FAMILIES {
+        let template = ModelDeclaredTemplate::from_source(family.source, "<s>", "</s>", bundle())
+            .expect("the template renders");
+        assert_eq!(template.tool_calls(), family.form);
+        let naming: Vec<u32> = [family.naming, family.script].concat();
+        let both = format!("{NOW},{SAY}");
+        let mut cases = vec![
+            (named, both.as_str(), family.named, family.script.to_vec()),
+            // the only function there is is the one required
+            (required, NOW, family.named, family.script.to_vec()),
+        ];
+        cases.extend(family.any.map(|any| (required, both.as_str(), any, naming)));
+        for (choice, tools, end, script) in cases {
+            for (alone, calls) in [(false, 2), (true, 1)] {
+                let case = format!("{}, {choice}, alone {alone}", family.form);
+                let body = format!(
+                    r#"{{"model":"{MODEL}","max_tokens":32,"messages":[{{"role":"user","content":"x"}}],
+                    "tools":[{tools}],"tool_choice":{choice},"parallel_tool_calls":{}}}"#,
+                    !alone
+                );
+                let span = ReasoningSpan::parse(family.span).expect("a span");
+                let mut world = World::new().declaring_reasoning(span);
+                world.runtime = FixtureRuntime::spelling(family.words, script.clone());
+                let encoder = Spelled {
+                    words: family.words,
+                    prompts: std::cell::RefCell::default(),
+                };
+                let (served, said) = streamed(&mut world, &template, &encoder, &body);
+                let ServingOutcome::Generated(answer) = &served else {
+                    panic!("a generation request");
+                };
+                let made: Vec<(&str, &str)> = answer
+                    .tool_calls()
+                    .iter()
+                    .map(|call| (call.name.as_str(), call.arguments.as_str()))
+                    .collect();
+                assert_eq!(made, vec![("now", "{}"); calls], "{case}");
+                assert_eq!((answer.reasoning(), answer.text()), ("", ""), "{case}");
+                assert_eq!((said.thinking, said.reply), Default::default(), "{case}");
+                assert_eq!(
+                    (said.calls.len(), said.ended.as_str()),
+                    (calls, "tool_calls")
+                );
+
+                let prompts = encoder.prompts.borrow();
+                let prompt = prompts.first().expect("a prompt");
+                let text = prompt.as_str();
+                assert!(text.ends_with(end), "{case}: {text}");
+                assert_eq!(answer.prompt_tokens(), text.len(), "{case}");
+                let names = prompt
+                    .content_ranges()
+                    .iter()
+                    .map(|range| &text[range.clone()]);
+                let by_name = end.matches("now").count();
+                assert_eq!(
+                    names.filter(|name| *name == "now").count(),
+                    by_name,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// **A demanded call that is no whole call stays the text it is**, its beginning included: cut by its budget, and calling
+/// a function nobody declared.
+#[test]
+fn a_demanded_call_cut_short_or_undeclared_is_text() {
+    let family = &FAMILIES[0];
+    let template = ModelDeclaredTemplate::from_source(family.source, "<s>", "</s>", bundle())
+        .expect("the template renders");
+    let words = &[
+        "\n<function=launch>\n</function>\n",
+        "</tool_call>",
+        "<eos>",
+    ];
+    let written = format!("<tool_call>{}", words[0]);
+    for (budget, ended, text) in [
+        (1, "length", written.clone()),
+        (32, "stop", format!("{written}</tool_call>")),
+    ] {
+        let body = format!(
+            r#"{{"model":"{MODEL}","max_tokens":{budget},"messages":[{{"role":"user","content":"x"}}],
+            "tools":[{{"type":"function","function":{{"name":"now"}}}},{{"type":"function","function":{{"name":"say"}}}}],
+            "tool_choice":"required"}}"#
+        );
+        let span = ReasoningSpan::parse(family.span).expect("a span");
+        let mut world = World::new().declaring_reasoning(span);
+        world.runtime = FixtureRuntime::spelling(words, vec![0, 1, 2]);
+        let (served, said) = streamed(&mut world, &template, &FixtureEncoder::over(11), &body);
+        let ServingOutcome::Generated(answer) = &served else {
+            panic!("a generation request");
+        };
+        assert_eq!(
+            (answer.text(), answer.tool_calls()),
+            (text.as_str(), &[][..])
+        );
+        assert_eq!((said.reply, said.ended.as_str()), (text, ended));
+    }
+}
+
+/// **No published prefix ends inside a demanded call's beginning**: a prompt whose last chunk point lies there publishes
+/// the point before it, where the same prompt without a demand publishes that one.
+///
+/// **Mutation.** `shared_tokens` the whole prompt's: the demanded call's prompt publishes 256.
+#[test]
+fn a_demanded_calls_beginning_is_in_no_published_prefix() {
+    let opening = "[TOOL_CALLS]now[ARGS]".len();
+    for (forced, published) in [(false, 256), (true, 128)] {
+        let beside = if forced { opening } else { 0 };
+        // the fixture writes `user:` before a turn and a newline behind it, a byte a token, and cuts chunks of 128
+        let content = "a".repeat(262 - "user:\n".len() - beside);
+        let turns = vec![crate::ports::PromptTurn::of("user", &content)];
+        let request = crate::request::ServingRequest::generation(credential(), MODEL, turns)
+            .with_forced_call(forced.then(|| ForcedCall {
+                function: Some("now".to_owned()),
+                alone: false,
+            }));
+        let mut world = ConcurrentWorld::over(ScriptedSteps::new(vec![0; 64]).sharing_blocks())
+            .expect("a one-seat world");
+        let answer = run_one(&mut world, &request).expect("answered");
+        assert_eq!(answer.prompt_tokens(), 262);
+        let points: Vec<usize> = share_words(&world, "publish")
+            .iter()
+            .map(|(_, _, at)| *at)
+            .collect();
+        assert_eq!(points, [published], "forced {forced}");
     }
 }
 

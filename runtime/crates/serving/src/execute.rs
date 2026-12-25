@@ -28983,7 +28983,9 @@ impl ExecutorFlowRuntime {
         // sixteen-position blocks dividing the chunk), past what the request reuses and short of the prompt's end.
         // Whoever gives the flow's end cut a second setter adds the check and its refusal by name there.
         let standing = self.standing_snapshot_grid(chunk);
-        let on_chunk = crate::prefix_cache::publish_positions(frontier, prompt_tokens.len(), chunk);
+        // the beginning of a demanded call is no part of what another prompt shares
+        let shared_tokens = prompt_tokens.len().saturating_sub(plan.call_opening_tokens);
+        let on_chunk = crate::prefix_cache::publish_positions(frontier, shared_tokens, chunk);
         // **The cut is made where a FOLLOW-UP is expected, not at the first sight of any prompt** (the review of
         // 4b366670c: the publish rule takes nearly every first sight, so every eligible prompt would pay the tail
         // pass, about 25 ms on AMD's 27B and 45 ms on the M5 Max's, for a hit only a next turn takes): a chat
@@ -29020,9 +29022,7 @@ impl ExecutorFlowRuntime {
         let publishing = match (standing, end_cut) {
             (_, Some(point)) => point,
             (Some(_), None) => on_chunk,
-            (None, None) => {
-                crate::prefix_cache::publish_positions(frontier, prompt_tokens.len(), grid)
-            }
+            (None, None) => crate::prefix_cache::publish_positions(frontier, shared_tokens, grid),
         };
         // **Every prompt opened on a tree of snapshots is counted among the prompts seen**
         // (TF-P02-133), a full hit included, and its arrival note consumed: the keys are hashed once

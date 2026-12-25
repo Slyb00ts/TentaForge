@@ -2250,6 +2250,35 @@ impl ServingEntry {
             max_tokens
         };
 
+        // **A demanded call**: what its prompt ends in is counted, and handed to the answer's reader as its beginning. The
+        // answer ends where the model goes on to a thought about it, and one that is to stand alone where it goes on to
+        // another call
+        let mut stop_tokens = self.stop_tokens.clone();
+        let mut call_opening = PromptText::new();
+        let mut call_opening_tokens = 0;
+        if let Some(forced) = request.forced_call() {
+            call_format.open(forced, &mut call_opening)?;
+            call_opening_tokens = prompt_encoder.encode(&call_opening)?.len();
+            let thought = { self.reasoning.marker() }
+                .and_then(|marker| prompt_encoder.token_id_of(marker))
+                .filter(|thought| !stop_tokens.contains(thought));
+            stop_tokens.extend(thought);
+            if forced.alone {
+                let further = call_format
+                    .further()
+                    .and_then(|marker| prompt_encoder.token_id_of(marker))
+                    .ok_or_else(|| ServingRefusal::ChatTemplateLacks {
+                        field: "parallel_tool_calls".to_owned(),
+                        reason: "this model's vocabulary holds no token its next call begins with, so its answer cannot \
+                                 be ended behind the first one"
+                            .to_owned(),
+                    })?;
+                if !stop_tokens.contains(&further) {
+                    stop_tokens.push(further);
+                }
+            }
+        }
+
         // The live re-check, before anything is reserved. Chapter 33 puts one before every
         // protected operation, and admission is one.
         self.gate
@@ -2271,7 +2300,7 @@ impl ServingEntry {
             top_p: milli_to_unit(top_p),
             top_k: u32::try_from(top_k).unwrap_or(u32::MAX),
             stop: request.stop().to_vec(),
-            stop_tokens: self.stop_tokens.clone(),
+            stop_tokens,
             seed: request.seed(),
             max_time_seconds: None,
             response_format: request.response_format().clone(),
@@ -2290,6 +2319,8 @@ impl ServingEntry {
             hold,
             reasoning_open,
             stable_prefix_tokens,
+            call_opening,
+            call_opening_tokens,
             tool_schemas: crate::tool_calls::ToolSchemas::of(
                 request.tools(),
                 &call_format,
@@ -2353,6 +2384,7 @@ impl ServingEntry {
             self.reasoning.splitter(prepared.reasoning_open),
             prepared.tool_schemas.reader(),
         )
+        .behind(&prepared.call_opening)
     }
 
     /// Divides a finished answer into thinking, reply and function calls. The one place that does it, called by the
@@ -2431,6 +2463,7 @@ impl ServingEntry {
             open_ended,
             pictures,
             stable_prefix_tokens,
+            call_opening_tokens,
             ..
         } = prepared;
         let mut overhead = HostOverheadLedger::new();
@@ -2469,6 +2502,7 @@ impl ServingEntry {
             slot,
             open_ended,
             stable_prefix_tokens,
+            call_opening_tokens,
             prefill_chunk_tokens: usize::try_from(
                 configuration
                     .hardware(ConfigKey::PrefillChunkTokens)?
@@ -3159,11 +3193,17 @@ pub(crate) fn make_prompt(
     measure: bool,
     noted: &mut dyn FnMut(StableNote),
 ) -> ServingResult<MadePrompt> {
-    let rendered = template.render_with(request.turns(), &request.render_context())?;
+    let mut rendered = template.render_with(request.turns(), &request.render_context())?;
     // Measured rather than assumed: a declared span divides this request's answer only if the prompt this request
     // actually sent ends inside one. A template that wrote no opener — `--chat-template none`, a completion, a model
     // that does not think — is not divided, and the reply is whole.
-    let reasoning_open = reasoning.opened_by(&rendered);
+    let mut reasoning_open = reasoning.opened_by(&rendered);
+    if let Some(forced) = request.forced_call() {
+        // the call is made without thinking: no thought is open before it
+        rendered.push_markup(&reasoning.closing(&rendered));
+        reasoning_open = false;
+        template.call_format().open(forced, &mut rendered)?;
+    }
     let encode_started = Instant::now();
     let tokens = encoder.encode(&rendered)?;
     let encoded = encode_started.elapsed();
@@ -3380,6 +3420,10 @@ pub(crate) struct PreparedRequest {
     /// `None` where it was not measured (nothing reads it, images, an encoder request) or the framing writes no
     /// generation prompt.
     stable_prefix_tokens: Option<usize>,
+    /// The beginning of the call this request demands, which its prompt ends in; empty where it demands none.
+    call_opening: PromptText,
+    /// How many tokens that beginning is.
+    call_opening_tokens: usize,
     /// The functions this request declared, for finding calls in its answer; empty when it
     /// declared none.
     tool_schemas: crate::tool_calls::ToolSchemas,
