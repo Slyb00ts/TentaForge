@@ -3094,6 +3094,8 @@ struct ScriptedSteps {
     rewinds: bool,
     /// What [`crate::execute::ModelStepExecutor::draft_pass_a_token`] answers.
     pass_a_token: bool,
+    /// The verify passes behind which [`crate::execute::ModelStepExecutor::price_round_due`] answers yes, until the next one.
+    price_due_behind: Option<usize>,
     /// **Row buffers the serving core handed back**, kept for the next row to be written into.
     ///
     /// One per declared seat at most, which is the bound `PreparedRows` keeps on the real path:
@@ -3585,6 +3587,7 @@ impl ScriptedSteps {
             refuse_park: None,
             rewinds: true,
             pass_a_token: false,
+            price_due_behind: None,
             verifies: false,
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
@@ -4155,6 +4158,12 @@ impl ScriptedSteps {
     /// Each token of a draft costs its drafter a pass.
     fn paying_a_pass_a_token(mut self) -> Self {
         self.pass_a_token = true;
+        self
+    }
+
+    /// Asks for one round of another length, behind `passes` verify passes.
+    fn asking_for_a_price(mut self, passes: usize) -> Self {
+        self.price_due_behind = Some(passes);
         self
     }
 
@@ -4945,6 +4954,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn draft_pass_a_token(&self) -> bool {
         self.pass_a_token
+    }
+
+    fn price_round_due(&self) -> bool {
+        self.price_due_behind == Some(self.verify_passes.len())
     }
 
     fn draft_break_even(&self) -> Option<crate::concurrent::DraftBreakEven> {

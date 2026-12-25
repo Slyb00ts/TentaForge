@@ -485,13 +485,15 @@ impl CostFit {
     /// Such a round's passes are few rows apart (a lone seat of four waiting rows verifies two to four), so
     /// [`Self::row_cost`]'s slope is not measured there and its mean charges the round's fixed part to the tokens: a round
     /// of three drafts then prices one of a single draft a quarter too cheap, one of a single draft prices three half again
-    /// too dear. The drafter's own pass is measured apart instead: a drafted token costs it at least, and what the widths
-    /// show beyond it once they vary by [`DRAFT_PASS_LEAST_VARIANCE`]; the rest is the round's.
+    /// too dear. The drafter's own pass is measured apart instead: a drafted token costs it at least, and what rounds of
+    /// other widths showed ([`DraftPrice`], `measured`) where that is more; the rest is the round's. That rest is below zero
+    /// where the plain step is dearer than the rows of a verify let on, and a round of one draft is never priced under it.
     fn pass_a_token_costs(
         plain: &Self,
         verify: &Self,
         seats: usize,
         token: f64,
+        measured: Option<f64>,
     ) -> Option<(f64, f64)> {
         let (_, plain_seconds) = plain.mean()?;
         let (rows, verify_seconds) = verify.mean()?;
@@ -500,11 +502,10 @@ impl CostFit {
             return None;
         }
         let premium = (verify_seconds - plain_seconds).max(0.0);
-        let row = verify
-            .slope_over(DRAFT_PASS_LEAST_VARIANCE)
-            .unwrap_or(token)
-            .max(token)
-            .min(premium / extra);
+        let row = match measured {
+            Some(row) => row.max(token).min(premium / (extra - 1.0).max(1.0)),
+            None => token.min(premium / extra),
+        };
         Some((row / plain_seconds, (premium - row * extra) / plain_seconds))
     }
 
@@ -599,10 +600,114 @@ fn drafted_token_seconds(pass: f64, share: f64, seats: usize) -> f64 {
     pass * if seats > 1 { 1.0 + share } else { 1.0 }
 }
 
-/// **The spread of widths, in rows squared, before a verify round's slope prices the drafted tokens of a drafter that pays
-/// a pass a token** ([`CostFit::pass_a_token_costs`]): one round in four a row or two wider than the others. Its rounds are
-/// at most a few rows apart, and the drafter's own pass bounds the slope below, the round's premium above.
-const DRAFT_PASS_LEAST_VARIANCE: f64 = 0.25;
+/// **What one more drafted token adds to a verify round, read off the rounds wider or narrower than the two beside them**
+/// (ADR-0062 amendment of 2026-12-24), for a drafter that pays a pass a token ([`CostFit::pass_a_token_costs`]).
+///
+/// The rounds of a lone seat are nearly all as wide as its longest draft, so a line through the last of them has no slope,
+/// and the drafter's pass alone priced a token at 0.06 of a plain step where the round costs of three RTX 3090s say 0.27
+/// (NemoChonk Nano): prose drafted three where one or two pay. A round is held against the mean of the round before it and
+/// the round behind it, never a longer mean: a card's clock moves a round by as much as a row within a request (the Apple
+/// GPU), and what moves steadily falls out. The samples decay by themselves, so rounds of one width do not wash them out.
+///
+/// Where no such round came by itself, a lone request drafts one of another length ([`price_round_length`]): behind
+/// [`Self::FIRST_WAIT`] rounds, then half as often each time a sample confirms the price, and twice as often
+/// where one does not.
+#[derive(Clone, Copy, Debug)]
+struct DraftPrice {
+    /// The last two rounds, rows and seconds, the older first: neither where something else ran since.
+    last: [Option<(usize, f64)>; 2],
+    /// Decayed sums over the samples: the rows apart squared, and those times the seconds a row.
+    spread: f64,
+    moment: f64,
+    /// The rounds since the last sample or attempt, and those to wait before a round is spent on the next one.
+    rounds: u32,
+    wait: u32,
+}
+
+impl Default for DraftPrice {
+    fn default() -> Self {
+        Self {
+            last: [None; 2],
+            spread: 0.0,
+            moment: 0.0,
+            rounds: 0,
+            wait: Self::FIRST_WAIT,
+        }
+    }
+}
+
+impl DraftPrice {
+    /// One round in fourteen: one of a single draft among rounds of three then costs a text that holds all three about 1 %,
+    /// and only until the price is known.
+    const FIRST_WAIT: u32 = 14;
+    const MOST_WAIT: u32 = Self::FIRST_WAIT << 5;
+    /// One round two rows apart from its neighbours, or a handful one row apart.
+    const LEAST_SPREAD: f64 = 4.0;
+    /// How far a sample may lie from the price it confirms.
+    const CONFIRMED: f64 = 0.5;
+
+    /// A verify round behind another. The round before it is priced, now that both its neighbours are known.
+    fn record(&mut self, rows: usize, seconds: f64) {
+        self.rounds = self.rounds.saturating_add(1);
+        if let [Some(before), Some(own)] = self.last {
+            let mean_rows = (before.0 + rows) as f64 / 2.0;
+            let mean_seconds = f64::midpoint(before.1, seconds);
+            let apart = own.0 as f64 - mean_rows;
+            if apart.abs() >= 1.0 {
+                self.rounds = 0;
+                let row = (own.1 - mean_seconds) / apart;
+                // a row costs no less than nothing and no more than the rows beside it do with the round's own part in them:
+                // outside of that one of the three rounds was held up
+                if (0.0..=mean_seconds / mean_rows).contains(&row) {
+                    let confirmed = self
+                        .row_seconds()
+                        .is_some_and(|known| (row - known).abs() <= known * Self::CONFIRMED);
+                    self.wait = if confirmed {
+                        (self.wait * 2).min(Self::MOST_WAIT)
+                    } else {
+                        (self.wait / 2).max(Self::FIRST_WAIT)
+                    };
+                    self.spread = self.spread * CostFit::DECAY + apart * apart;
+                    self.moment = self.moment * CostFit::DECAY + apart * apart * row;
+                }
+            }
+        }
+        // (a round of another width was the attempt, whether its neighbours let it be read or not)
+        if self.rounds >= self.wait && self.last[1].is_some_and(|(before, _)| before != rows) {
+            self.rounds = 0;
+        }
+        self.last = [self.last[1], Some((rows, seconds))];
+    }
+
+    /// Something else ran: the next round has no neighbour before it.
+    fn interrupt(&mut self) {
+        self.last = [None; 2];
+    }
+
+    fn row_seconds(&self) -> Option<f64> {
+        (self.spread >= Self::LEAST_SPREAD).then(|| self.moment / self.spread)
+    }
+
+    /// Whether the next round may be spent on a sample: the round that runs now, of `rows`, is as wide as the one before it.
+    fn due(&self, rows: usize) -> bool {
+        self.rounds >= self.wait && self.last[1].is_some_and(|(before, _)| before == rows)
+    }
+}
+
+/// **The draft of a round that measures what a drafted token costs** ([`DraftPrice`]), where the request's own price drafts
+/// `own` of at most `limit`: two tokens apart where the limit has room, narrower where both sides are as far.
+const fn price_round_length(own: usize, limit: usize) -> usize {
+    if own == 0 {
+        return 0;
+    }
+    let narrow = if own > 2 { own - 2 } else { 1 };
+    let wide = if own + 2 < limit { own + 2 } else { limit };
+    if wide > own && wide - own > own - narrow {
+        wide
+    } else {
+        narrow
+    }
+}
 
 /// **The most a measured verify round counts for, against what the round gate expected of it**
 /// (TF-P02-130): half again. A round dearer than that is recorded at that.
@@ -1890,6 +1995,12 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// out. Zero before it is measured.
     fn verify_fixed_cost(&self, _seats: usize) -> f64 {
         0.0
+    }
+
+    /// **Whether a lone request's next round may draft another length than its own, to measure what a drafted token costs**
+    /// (`DraftPrice`): only under a drafter that pays a pass a token, and only where no round has shown it lately.
+    fn price_round_due(&self) -> bool {
+        false
     }
 
     /// **Whether the next round is a probe every live request drafts in** (TF-P02-095 S9): after
@@ -3940,6 +4051,8 @@ pub struct AdapterModelStepExecutor {
     /// **The seconds the drafter spent on verify rounds, over the tokens those drafted**, kept where each token costs it a
     /// pass ([`CostFit::pass_a_token_costs`]).
     draft_passes: CostFit,
+    /// **What a drafted token adds to a round, by the seats of the round**, kept where [`Self::draft_passes`] is.
+    draft_prices: std::collections::BTreeMap<usize, DraftPrice>,
     /// **Seconds spent on prompts since the last dispatch** (TF-P02-021, eight clients): a round is
     /// priced from one dispatch to the next, and a request seated between two of them prefilled
     /// its prompt inside that interval, which priced one plain round at seconds and left the cost
@@ -4472,6 +4585,7 @@ impl AdapterModelStepExecutor {
             round_dispatch: 0,
             drafting_seconds: 0.0,
             draft_passes: CostFit::default(),
+            draft_prices: std::collections::BTreeMap::new(),
             prompt_seconds: Rc::new(std::cell::Cell::new(0.0)),
             seats,
             capacity: RefCell::new(None),
@@ -8013,6 +8127,11 @@ impl AdapterModelStepExecutor {
             .then(|| drafted_token_seconds(seconds / tokens, self.draft_verify_share, seats))
     }
 
+    /// **The seconds one more drafted token adds to a round of `seats` seats**, where rounds of other widths showed it.
+    fn draft_row_seconds(&self, seats: usize) -> Option<f64> {
+        self.draft_prices.get(&seats)?.row_seconds()
+    }
+
     /// **A dispatch — a verify pass or a plain step — of `seats` seats and `rows` rows started at
     /// `started`**, which closes the round the previous dispatch opened.
     ///
@@ -8150,6 +8269,20 @@ impl AdapterModelStepExecutor {
             fit.record(was_rows, seconds);
             if was_verify && self.draft_pass_a_token && was_rows > was_seats {
                 self.draft_passes.record(was_rows - was_seats, was_drafted);
+            }
+            let priced = was_verify && was_warm && self.draft_pass_a_token && prompts <= 0.0;
+            for (_, price) in self
+                .draft_prices
+                .iter_mut()
+                .filter(|(seats, _)| !priced || **seats != was_seats)
+            {
+                price.interrupt();
+            }
+            if priced {
+                self.draft_prices
+                    .entry(was_seats)
+                    .or_default()
+                    .record(was_rows, seconds);
             }
             if !was_verify
                 && was_seats > 1
@@ -10256,6 +10389,22 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.last_verify_key = None;
         // (and a lone round of the requests before is read by none after: the review of b4578eb5f, its Medium b)
         self.last_lone_round = (None, None);
+        for price in self.draft_prices.values_mut() {
+            price.interrupt();
+        }
+    }
+
+    fn price_round_due(&self) -> bool {
+        !self.timing_free_policy
+            && self.round.is_some_and(|(verify, seats, rows, ..)| {
+                verify
+                    && seats == 1
+                    && self.round_warm
+                    && self
+                        .draft_prices
+                        .get(&1)
+                        .is_some_and(|price| price.due(rows))
+            })
     }
 
     fn reprobe(&mut self) {
@@ -10286,7 +10435,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         );
         match self.draft_token_seconds(seats) {
             Some(token) => {
-                CostFit::pass_a_token_costs(plain, verify, seats, token).map(|own| own.0)
+                let measured = self.draft_row_seconds(seats);
+                CostFit::pass_a_token_costs(plain, verify, seats, token, measured).map(|own| own.0)
             }
             None => CostFit::row_cost(plain, verify, seats),
         }
@@ -10347,7 +10497,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     // (each drafted token of a drafter that pays a pass a token costs that much at least, measured apart)
                     slope: fit
                         .slope_over(GATE_SLOPE_LEAST_VARIANCE)
-                        .or_else(|| self.draft_token_seconds(source))
+                        .or_else(|| {
+                            let token = self.draft_token_seconds(source)?;
+                            Some(
+                                self.draft_row_seconds(source)
+                                    .map_or(token, |row| row.max(token)),
+                            )
+                        })
                         .map(|slope| slope * scale),
                 })
             })
@@ -10407,8 +10563,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         };
         match (self.plain_costs.get(&seats), self.verify_costs.get(&seats)) {
             (Some(plain), Some(verify)) => match self.draft_token_seconds(seats) {
-                Some(token) => CostFit::pass_a_token_costs(plain, verify, seats, token)
-                    .map_or(0.0, |own| own.1),
+                Some(token) => {
+                    let measured = self.draft_row_seconds(seats);
+                    CostFit::pass_a_token_costs(plain, verify, seats, token, measured)
+                        .map_or(0.0, |own| own.1)
+                }
                 None => CostFit::fixed_cost(plain, verify, seats),
             },
             _ => 0.0,
@@ -17218,11 +17377,13 @@ pub fn adaptive_draft_length(
     // seat that takes one token either way, so a length pays only where `(E + waiting) / t` passes
     // `1 + waiting`. Beside other requests the round gate decides with the same term.
     let waiting = if live <= 1 { waiting as f64 } else { 0.0 };
+    let row_cost = row_cost.max(0.0);
     let length = best_draft_length(
         limit,
         acceptance_rate(acceptance),
-        row_cost.max(0.0) * live.max(1) as f64,
-        fixed.max(0.0),
+        row_cost * live.max(1) as f64,
+        // (below zero only where the rows of a verify were measured: [`CostFit::pass_a_token_costs`])
+        fixed.max(-row_cost),
         (1.0 + waiting, waiting),
     );
     if gate_trace() {
@@ -17258,7 +17419,7 @@ pub(crate) fn lone_probe_length(
     };
     let waiting = if live <= 1 { waiting as f64 } else { 0.0 };
     let cost = row_cost.max(0.0) * live.max(1) as f64;
-    let fixed = fixed.max(0.0);
+    let fixed = fixed.max(-row_cost.max(0.0));
     let at = |rate: f64| best_draft_length(limit, rate, cost, fixed, (1.0 + waiting, waiting));
     if at(1.0) == 0 {
         return limit.min(1);
@@ -19071,7 +19232,7 @@ impl ExecutorBackend {
         speculation: &Speculation,
         (prompt, position): (u64, u64),
         continuation: &[u32],
-        prices: impl FnOnce() -> ((Option<f64>, f64), bool),
+        prices: impl FnOnce() -> ((Option<f64>, f64), (bool, bool)),
         (gate, gathering): (Option<usize>, bool),
         (lane, table_plain): (bool, bool),
     ) -> usize {
@@ -19171,7 +19332,7 @@ impl ExecutorBackend {
             }
             // Read only now: a plain round the gate decided asks no seat for a price (the
             // executor's fits are evaluated per call).
-            let ((row_cost, fixed_cost), round_probe) = prices();
+            let ((row_cost, fixed_cost), (round_probe, price_round)) = prices();
             let beside = speculation.tally.beside_verify.get() && speculation.tally.live.get() > 1;
             match speculation.chosen.get() {
                 Some((at, length, chosen_beside))
@@ -19280,6 +19441,8 @@ impl ExecutorBackend {
                         // (held: by its own price, which drafts nothing here anyway, or by its probe's lost first
                         // round, where its own price would draft)
                         0
+                    } else if price_round && seats == (1, 0) {
+                        price_round_length(own, limit)
                     } else {
                         own
                     };
@@ -19436,7 +19599,10 @@ impl ExecutorBackend {
                 speculation,
                 (self.prompt_tokens, position),
                 continuation,
-                || ((self.row_cost(), self.fixed_cost()), self.round_probe_due()),
+                || {
+                    let costs = (self.row_cost(), self.fixed_cost());
+                    (costs, (self.round_probe_due(), self.price_round_due()))
+                },
                 (speculation.tally.gated_length(self.slot), gathering),
                 (
                     speculation.tally.holds_lane(self.slot),
@@ -19710,6 +19876,12 @@ impl ExecutorBackend {
             .try_borrow()
             .ok()
             .is_some_and(|executor| executor.round_probe_due())
+    }
+
+    fn price_round_due(&self) -> bool {
+        self.executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.price_round_due())
     }
 
     /// **The seats the coming round will carry**: the runtime's live requests (TF-P02-124: the
@@ -34384,8 +34556,8 @@ mod lookup_beats_draft_tests {
 #[cfg(test)]
 mod adaptive_draft_tests {
     use super::{
-        CostFit, ROUND_PROBE_PLAIN_ROUNDS, SPECULATION_OPENING_DRAFT, adaptive_draft_length,
-        plain_rounds_after, round_probe_length,
+        CostFit, DraftPrice, ROUND_PROBE_PLAIN_ROUNDS, SPECULATION_OPENING_DRAFT,
+        adaptive_draft_length, plain_rounds_after, round_probe_length,
     };
 
     /// **The plain floor holds the price of plain steps among plain neighbours** and follows a
@@ -36176,10 +36348,13 @@ mod adaptive_draft_tests {
         plain.record(1, 0.014);
         let price = |drafts: &[usize]| {
             let mut verify = CostFit::default();
+            let mut own = DraftPrice::default();
             for &drafts in drafts {
                 verify.record(1 + drafts, round(drafts));
+                own.record(1 + drafts, round(drafts));
             }
-            CostFit::pass_a_token_costs(&plain, &verify, 1, 0.0023).expect("both were measured")
+            CostFit::pass_a_token_costs(&plain, &verify, 1, 0.0023, own.row_seconds())
+                .expect("both were measured")
         };
         // of one width: its own length exactly, the others within 15 %
         for measured in [1, 2, 3] {
@@ -36194,7 +36369,7 @@ mod adaptive_draft_tests {
             }
         }
         // of several: every length as it is
-        let (row, fixed) = price(&[1, 3, 3, 3]);
+        let (row, fixed) = price(&[3, 3, 1, 3, 3]);
         for drafts in [1, 2, 3] {
             let priced = 0.014 * (1.0 + fixed + row * drafts as f64);
             assert!((priced - round(drafts)).abs() < 1e-6, "{drafts} {priced}");
@@ -36209,10 +36384,183 @@ mod adaptive_draft_tests {
         let mut level = CostFit::default();
         level.record(3, 0.013);
         assert_eq!(
-            CostFit::pass_a_token_costs(&plain, &level, 1, 0.0023),
+            CostFit::pass_a_token_costs(&plain, &level, 1, 0.0023, None),
             Some((0.0, 0.0))
         );
     }
+
+    /// **The rounds of a lone request teach what a drafted token costs, and each kind of text then drafts as long as pays**:
+    /// the gate's own arithmetic over 18 recorded texts of NemoChonk Nano (`WALKS`: at each position, how many of the head's
+    /// next drafts are the text's own tokens) with the round costs of three RTX 3090s, from a price that is far too low (the
+    /// head's pass alone, every round of one width) and from one that is far too high. The rounds spread by 3 %, the clock
+    /// moves them by 8 % within a request, as on the Apple GPU, and one in about a hundred is held up for 40 ms.
+    ///
+    /// **Mutations caught.** No round of another length ([`super::price_round_length`] answering `own`): code and tools never
+    /// learn a price. A sample without its bounds: the round that was held up sets the price.
+    #[test]
+    fn a_lone_request_learns_what_a_draft_costs_and_drafts_as_long_as_it_pays() {
+        const PLAIN: f64 = 7.9e-3;
+        const HEAD: f64 = 0.66e-3;
+        // ms of a verify of 2 to 6 rows, and what a served round takes beside it and the head
+        const VERIFY: [f64; 5] = [9.2, 10.6, 12.1, 13.0, 13.9];
+        let round = |drafts: usize| (VERIFY[drafts - 1] + 0.92) * 1e-3 + HEAD * drafts as f64;
+        // the rounds of one text: its tokens, their seconds, its drafts and the rounds
+        type Sum = (f64, f64, f64, f64);
+        let serve = |text: &str,
+                     price: &mut DraftPrice,
+                     verify: &mut CostFit,
+                     dice: &mut u64,
+                     fixed: Option<usize>,
+                     limit: usize| {
+            let mut plain = CostFit::default();
+            plain.record(1, PLAIN);
+            let held: Vec<usize> = text
+                .chars()
+                .map(|own| own.to_digit(16).expect("a digit") as usize)
+                .collect();
+            let (mut at, mut counts, mut sum): (usize, Option<(f64, f64)>, Sum) =
+                (0, None, (0.0, 0.0, 0.0, 0.0));
+            price.interrupt();
+            let mut before = 0;
+            while at < held.len() {
+                let costs =
+                    CostFit::pass_a_token_costs(&plain, verify, 1, HEAD, price.row_seconds());
+                let own = adaptive_draft_length(
+                    limit,
+                    counts,
+                    costs.map(|own| own.0),
+                    costs.map_or(0.0, |own| own.1),
+                    (1, 0),
+                    false,
+                );
+                // (a request the gate holds plain is the lone gate's, which this leaves out)
+                let own = own.max(1);
+                let drafts = match fixed {
+                    Some(fixed) => fixed,
+                    None if price.due(before) => super::price_round_length(own, limit),
+                    None => own,
+                };
+                before = 1 + drafts;
+                let kept = held[at].min(drafts);
+                *dice = dice
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let spread = 1.0 + 0.06 * ((*dice >> 33) as f64 / f64::from(1_u32 << 31) - 0.5);
+                let clock = 1.0 + 0.04 * (at as f64 / 20.0).sin();
+                let seconds = round(drafts) * spread * clock;
+                let held_up = if (*dice >> 20).is_multiple_of(97) {
+                    0.04
+                } else {
+                    0.0
+                };
+                verify.record(1 + drafts, seconds + held_up);
+                price.record(1 + drafts, seconds + held_up);
+                let (good, bad) = counts.unwrap_or((0.0, 0.0));
+                let missed = f64::from(u8::from(kept < drafts));
+                counts = Some((good * 0.9 + kept as f64, bad * 0.9 + missed));
+                at += kept + 1;
+                sum.0 += kept as f64 + 1.0;
+                sum.1 += seconds;
+                sum.2 += drafts as f64;
+                sum.3 += 1.0;
+            }
+            sum
+        };
+        let add = |a: Sum, b: Sum| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3);
+        for limit in [3, 5] {
+            for (kind, texts) in WALKS {
+                let best = (1..=limit)
+                    .map(|drafts| {
+                        let (mut price, mut verify) = (DraftPrice::default(), CostFit::default());
+                        let sum = texts.iter().fold((0.0, 0.0, 0.0, 0.0), |sum, text| {
+                            let drafts = Some(drafts);
+                            let own = serve(text, &mut price, &mut verify, &mut 7, drafts, limit);
+                            add(sum, own)
+                        });
+                        (sum.0 / sum.1, drafts)
+                    })
+                    .fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a });
+                for start in ["low", "high"] {
+                    let (mut price, mut verify) = (DraftPrice::default(), CostFit::default());
+                    for _ in 0..10 {
+                        verify.record(4, round(3));
+                    }
+                    if start == "high" {
+                        price.spread = 10.0;
+                        price.moment = 10.0 * 0.6 * PLAIN;
+                    }
+                    let mut dice = 11;
+                    let mut sums = [(0.0, 0.0, 0.0, 0.0); 2];
+                    for turn in 0..6 {
+                        for text in texts {
+                            let own = serve(text, &mut price, &mut verify, &mut dice, None, limit);
+                            let half = &mut sums[usize::from(turn >= 2)];
+                            *half = add(*half, own);
+                        }
+                    }
+                    let (rate, depth) = (sums[1].0 / sums[1].1, sums[1].2 / sums[1].3);
+                    let known = price.row_seconds().expect("rounds of several widths ran") / PLAIN;
+                    eprintln!(
+                        "{kind} at most {limit}, from a {start} price: {known:.3} a draft, {depth:.1} drafts a round, {rate:.0} tok/s in the end and {:.0} at first, one depth ({}) {:.0}",
+                        sums[0].0 / sums[0].1,
+                        best.1,
+                        best.0
+                    );
+                    // (the fourth and the fifth draft cost less than the first three: 13.0 and 13.9 ms behind 12.1)
+                    let costs = if limit == 3 { 0.22 } else { 0.17 }..=0.33;
+                    assert!(costs.contains(&known), "{kind} {limit} {start} {known}");
+                    assert!(
+                        rate >= best.0 * 0.96,
+                        "{kind} {limit} {start} {rate} {best:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// How many of the next tokens that the head foretells are the text's own, a hexadecimal digit a position: NemoChonk Nano's
+    /// openings of its reasoning and its answers, 120 positions each
+    /// (`evidence/TF-P02-142/price-of-a-draft-20261224.md`).
+    const WALKS: [(&str, &[&str]); 4] = [
+        (
+            "reasoning",
+            &[
+                "4aba98768762543212432151372041210002402100054310432143232103154311221020004021210000031012432201200101110004321032121002000001021000001001011010152101013210432201210110010011210021000010100",
+                "56b99a765462621301100210002312101054125432563213210000012000210210132101010010010001014321210000211001213232101023311101021041010100110003210100010100100132101021001010021010021000000000021",
+                "496987665487654320032145332100000543200100000001102101210101001000105432100432032116517231001040012110012007654301020010202000033210213211032101000210210000210002101132210002101001101102001",
+                "243381654732032210543211014321021154222002402221321687654543215437654331432102100030110400000210210001021001211212003211463421103602443210765002002100321102100101002100021100100513010103320",
+                "543012100065644361034320034321323210765344310054321001053321102121001021013321032121210110341210131103212105432112214121210103212143321002110211003343212321203232110103205410100854543321032",
+                "47687654327654443213225543210102211001001002021432100010063361115325511043211215637143210654554310321000032101010210032115331054432110001010022503010545432543210003010011001b290765432100120",
+                "563654321322351341213321041200322211006433211000001210010110001004332011021021023210021001121032112100041210010101013211100110551211310013210322001220321002010234321001032100323110222210001",
+                "443987654a98785432152121002101033211543311032101430100313543217586665343210321010100011012132100054321000102503211032106765210102132102045276343543085478565735444321034337284653221017054332",
+                "4a9878765676576765287654321101358765432132321100222200106510310000054433210011043210010432215452524321054321031021212043221332109644210143200100001101054321000021002101005443321010011101012",
+            ],
+        ),
+        (
+            "prose",
+            &[
+                "20001032100320433121013210102100101110001001001000001003210010100101002100000000104321341210024443102032110321212102112",
+                "110321101430110030100000014321001011021200021102100210011010101001100032101010001010100010010210211000102100002100102100100010101100211000020002110011101000100002101021010010",
+                "245443212001010026532100000021000001012110011021021000432210000210022021010020023210002100001010210311102143543210321001010021320120013211102121010100101211021043210110101101",
+            ],
+        ),
+        (
+            "code",
+            &[
+                "32735405543210526aa87545658765438a68765432322a9987547878548876a987644321023135445563465152101011523121002100302143214432495732343443465435123523452146506543221102654321255232",
+                "2a543775463543210476543cba9978787657635543270543276876543216870677876544817054327876443200103110111215546767454553543326846555677322558321754326433210210321a98743432538165332",
+                "247665443354356554414745454654574376313352135402121684326333222432743433132321076796214222052164321100100104101210002132",
+            ],
+        ),
+        (
+            "tools",
+            &[
+                "54654795432987654349876576543221059656543a9876546543958b576365435432",
+                "032437657328425732987434341321465836843543543a9676523a48215434737654359676843a4876523557657b87656543a9376576546543a98763434432",
+                "439697887652765434876568765787454545437a9476654d4b765466836dcba76545434876543765462434a91667a5877654a9ba9586663459769c66945451343214437654873543914379576553215102",
+            ],
+        ),
+    ];
 }
 
 #[cfg(test)]

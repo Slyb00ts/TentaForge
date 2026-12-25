@@ -1192,6 +1192,62 @@ fn a_held_lone_seat_probes_at_its_break_even_length() {
     );
 }
 
+/// **A lone request spends the round that is asked for on another draft length, and no other round and no token moves**
+/// (`DraftPrice`, ADR-0062 amendment of 2026-12-24): one request or two at once, of whose drafts three hold,
+/// with and without a price asked for behind the second verify. Alone the third verify is two rows narrower and the rounds
+/// before it are the same; beside another request nothing is.
+///
+/// **Mutations caught.** The length changed whatever was asked; the lone rule asked beside another request.
+#[test]
+fn a_lone_request_drafts_another_length_where_a_price_is_asked_for() {
+    let run = |clients: u32, asked: Option<usize>| {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![script(0, 160), script(1, 160)])
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![3; 2])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(0.2)
+            .cutting_rounds(1);
+        if let Some(passes) = asked {
+            steps = steps.asking_for_a_price(passes);
+        }
+        let mut world = speculating_world(steps, 2, 32, true);
+        let request =
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+        for _ in 0..clients {
+            world.seat(&request).expect("a request is seated");
+        }
+        loop {
+            let turn = world.advance().expect("a round");
+            if turn == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let texts: Vec<Vec<u32>> = world
+            .serving
+            .take_answers()
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect();
+        let rows: Vec<Vec<usize>> = world
+            .steps
+            .borrow()
+            .verify_passes
+            .iter()
+            .map(|pass| pass.iter().map(|(_, _, tokens)| tokens.len()).collect())
+            .collect();
+        (texts, rows)
+    };
+    let (texts, rows) = run(1, None);
+    let (asked_texts, asked_rows) = run(1, Some(2));
+    assert_eq!(texts, asked_texts);
+    assert!(rows.len() > 3 && rows[2][0] > 3, "{rows:?}");
+    assert_eq!(rows[..2], asked_rows[..2]);
+    assert_eq!(rows[2][0], asked_rows[2][0] + 2, "{rows:?} {asked_rows:?}");
+    assert_eq!(run(2, None), run(2, Some(2)));
+}
+
 /// **A lone seat its acceptance holds plain stays on the chain between its probes** (2026-12-15): one request whose
 /// every draft is rejected is held plain by its own price; the driver gathers each position's draft twice, and the
 /// second gather answered from the kept choice had cleared the hold, so the next position took the seat off the chain

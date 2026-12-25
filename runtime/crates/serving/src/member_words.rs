@@ -909,6 +909,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.round_probe_due()
     }
 
+    fn price_round_due(&self) -> bool {
+        self.inner.price_round_due()
+    }
+
     fn verify_lanes(&self) -> Option<usize> {
         self.inner.verify_lanes()
     }
