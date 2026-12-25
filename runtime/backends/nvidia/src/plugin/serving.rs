@@ -6907,6 +6907,8 @@ mod tests {
         expected_after: Vec<(usize, usize, u32)>,
         /// Seats the fake drafter lost the context of.
         forgotten: Vec<usize>,
+        /// Where the fake drafter was told to start a seat's context: `(seat, position)`.
+        drafter_starts: Vec<(usize, usize)>,
         /// Seats promised undrafted (`state_draft`).
         undrafted: RefCell<std::collections::BTreeSet<usize>>,
         /// A speech model: the seats that hold a cross region, which a step needs (ABI 31 group 32).
@@ -7961,7 +7963,9 @@ mod tests {
             7
         }
 
-        fn dflash_start_at(&mut self, _slot: usize, _position: usize) {}
+        fn dflash_start_at(&mut self, slot: usize, position: usize) {
+            self.drafter_starts.push((slot, position));
+        }
 
         fn dflash_expect(
             &mut self,
@@ -16635,6 +16639,46 @@ mod tests {
             64,
             "the last holder freed them"
         );
+    }
+
+    /// **A seat attached to a prefix starts its drafter's context there, whatever the handle carries**: a dense model's
+    /// handle is its blocks alone, attached whole or by its first blocks, a ring pool's is attached at its own end, a
+    /// recurrent model's carries the state's page; each starts the drafter once, at the attached position, so the rows
+    /// that follow continue a context and the seat drafts. A miss starts none. (Until 2026-12-25 a handle without a page
+    /// started nothing: the second turn of every chat drafted no token on the dense engines.) **Mutation caught:** the
+    /// start left out for a handle without a page.
+    #[test]
+    fn an_attached_prefix_starts_the_drafters_context_where_the_seat_stands() {
+        let mut dense = served_with_prompt(512);
+        dense.engine.rewinds = true;
+        dense.seats.set_rewinds(true);
+        assert_eq!(dense.publish_prefix(&share_of(0, 7, 512, 5)), Ok(1));
+        assert_eq!(dense.attach_prefix(&share_of(1, 8, 512, 5)), Ok(0));
+        assert!(dense.engine.drafter_starts.is_empty(), "a miss");
+        assert_eq!(dense.attach_prefix(&share_of(1, 7, 512, 5)), Ok(512));
+        assert_eq!(dense.engine.drafter_starts, [(1, 512)], "the whole handle");
+        dense.release_seat(1).expect("released");
+        assert_eq!(dense.attach_prefix(&share_of(1, 7, 256, 5)), Ok(256));
+        assert_eq!(
+            dense.engine.drafter_starts,
+            [(1, 512), (1, 256)],
+            "the handle's first blocks"
+        );
+
+        let (mut ringed, _, window) = ring_served(2);
+        let end = 2 * window;
+        ring_prompted(&mut ringed, 0, end, 0);
+        assert_eq!(ringed.publish_prefix(&share_of(0, 7, end as u64, 5)), Ok(1));
+        assert_eq!(
+            ringed.attach_prefix(&share_of(1, 7, end as u64, 5)),
+            Ok(end as u64)
+        );
+        assert_eq!(ringed.engine.drafter_starts, [(1, end)], "a ring pool");
+
+        let mut recurrent = served_with_prompt(256);
+        assert_eq!(recurrent.publish_prefix(&share_of(0, 7, 256, 5)), Ok(1));
+        assert_eq!(recurrent.attach_prefix(&share_of(1, 7, 256, 5)), Ok(256));
+        assert_eq!(recurrent.engine.drafter_starts, [(1, 256)], "a page");
     }
 
     /// **Misses, not errors**: off the grid, not where the seat stands, a foreign request, the wrong count, and a

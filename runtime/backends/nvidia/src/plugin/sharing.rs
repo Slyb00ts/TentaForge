@@ -761,7 +761,8 @@ impl PrefixShares {
     /// **`attach_prefix`**: the positions attached, or 0 (no effect) for an unknown handle, a foreign request
     /// or a count other than the handle's own; a seat that holds anything is refused. `ring_room` makes the room the
     /// seat's drafter ring wants (`ServedModel::make_ring_room`) once the seat's rows are written and before a page starts
-    /// its drafter context. A handle of a pool of ring lanes attaches only at its own end (ABI 73), every lane's part
+    /// its drafter context. A handle of blocks alone (a dense model's) starts it empty at the prefix's end, its ring taken
+    /// by the first pass that feeds it. A handle of a pool of ring lanes attaches only at its own end (ABI 73), every lane's part
     /// mapped from the head that end begins it at and each lane's row written with its origin; anywhere behind it is a
     /// miss.
     pub(crate) fn attach<E: StepEngine>(
@@ -822,7 +823,12 @@ impl PrefixShares {
                 }
             })
             .and_then(|()| match &held.page {
-                Page::Host(page) if page.is_empty() => Ok("none"),
+                // a handle of blocks alone brings nothing of a drafter's context: it starts where the seat stands, or the
+                // seat drafts nothing for the rest of its request (a pass's rows would not continue the context it lacks)
+                Page::Host(page) if page.is_empty() => {
+                    engine.dflash_start_at(seat, positions);
+                    Ok("none")
+                }
                 Page::Host(page) => crate::plugin::serving::put_page(engine, seat, page, positions)
                     .map(|()| "synchronous"),
                 // a record is copied back into the seat on the engine's stream, device to device

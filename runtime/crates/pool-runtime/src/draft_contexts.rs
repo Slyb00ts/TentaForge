@@ -1177,6 +1177,9 @@ pub struct DraftContexts {
     /// **The seats whose request drafts nothing** ([`Self::leave_out`]): their promise asks the pool nothing and their
     /// passes open no context, until [`Self::take_in`].
     left_out: std::collections::HashSet<usize>,
+    /// **The step the device's draft pass rounds a context's first position up to** ([`Self::reads_from_base`]); zero for a
+    /// pass that knows no first position.
+    base_step: usize,
 }
 
 /// One more pin of `key`, or one fewer (none left: the key goes).
@@ -1232,6 +1235,7 @@ impl DraftContexts {
             pinned_prefixes: HashMap::new(),
             deferred: HashMap::new(),
             left_out: std::collections::HashSet::new(),
+            base_step: 0,
         })
     }
 
@@ -1241,7 +1245,8 @@ impl DraftContexts {
     /// that holds a context. The rings' rows follow the table's in [`Self::table_bytes`], their entries written as a
     /// ring's reach grows; their pool's extents are backed apart from the table's ([`Self::ring_extents_for`],
     /// [`Self::ring_backed`]). A seat's ring holds what its context wrote since it took the ring: a seat that took it past
-    /// position zero (an attached prefix, a start past zero) drafts nothing until it has written a window
+    /// position zero (an attached prefix, a start past zero) drafts over that short window at once where the device's pass
+    /// reads from its first row ([`Self::reads_from_base`]), elsewhere only once it has written a window
     /// ([`Self::window_ready`]).
     pub fn ring_windows(&mut self, rings: usize) {
         let seats = self.held.len();
@@ -1320,6 +1325,46 @@ impl DraftContexts {
             }
             None => false,
         }
+    }
+
+    /// **The device's draft pass is told where each seat's context and window begin** ([`Self::table_base`],
+    /// [`Self::window_base`]), rounded up to a multiple of `step` positions (one, or the block a program walks by), and
+    /// reads nothing before them: a seat then drafts as soon as its ring holds a row past that. A context started behind a
+    /// cached prefix or in a warm seat begins with an empty ring, and until 2026-12-25 it was silent for the next
+    /// [`DRAFT_RADIUS`] rows, more than the next turns of a chat write: Gemma 4 and Muse Glimmer drafted nothing after a
+    /// chat's first turn (`evidence/TF-P02-104/a-request-starts-its-drafter-20261225.md`).
+    pub fn reads_from_base(&mut self, step: usize) {
+        self.base_step = step;
+    }
+
+    /// **The first position `seat`'s full layers may read**: its context's own, rounded up as the pass takes it.
+    #[must_use]
+    pub fn table_base(&self, seat: usize) -> usize {
+        self.base(seat).next_multiple_of(self.base_step.max(1))
+    }
+
+    /// **The first position `seat`'s sliding layers may read**: its context's, or the later one its ring was written from.
+    #[must_use]
+    pub fn window_base(&self, seat: usize) -> usize {
+        let ring = self.rings.as_ref().map_or(0, |rings| {
+            match rings.of_seat.get(seat).copied().flatten() {
+                Some(_) => rings.from.get(seat).copied().unwrap_or(0),
+                None => 0,
+            }
+        });
+        ring.max(self.base(seat))
+            .next_multiple_of(self.base_step.max(1))
+    }
+
+    /// **Whether `seat` has a window to draft over at `position`**: a ring with a row past [`Self::window_base`], or, on a
+    /// device whose pass knows no first position, the whole window ([`Self::window_ready`]).
+    #[must_use]
+    pub fn window_opens(&self, seat: usize, position: usize) -> bool {
+        if self.base_step == 0 {
+            return self.window_ready(seat, position);
+        }
+        let from = self.window_base(seat);
+        (self.rings.is_none() || self.window_row(seat).is_some()) && (from == 0 || position > from)
     }
 
     /// **Takes the lowest free ring for `seat`, written from `from`**, holding no block yet ([`Self::reach_ring`] takes
@@ -1447,7 +1492,7 @@ impl DraftContexts {
     /// **A run of `seat` from `first` behind its ring's furthest write** (a verify's rejected rows, a turn cut back): where
     /// the rewind passes the ring's spare blocks (the furthest end and a draft's two blocks past it reach round to the
     /// window behind `first`), the ring's window holds keys of the positions written after `first`, so the ring is read as
-    /// written from `first`: the seat drafts once it has written a radius again ([`Self::window_ready`]).
+    /// written from `first`: the seat drafts over what it writes from there ([`Self::window_opens`]).
     fn rewind_ring(&mut self, seat: usize, first: usize) {
         let Some(rings) = self.rings.as_mut() else {
             return;
@@ -2354,7 +2399,7 @@ impl DraftContexts {
     /// drafter holds them, the seat drafting nothing otherwise. **Attached at the handle's end where it keeps its window**
     /// ([`Self::publish`]), the seat takes a ring at once and the answer asks the device to copy the handle's ring into it
     /// ([`RingCopy`]), so the seat drafts from its first row; elsewhere (no window kept, no ring free, an attach short of
-    /// the end) it drafts once it has written a radius.
+    /// the end) it drafts over the rows it writes itself ([`Self::window_opens`]).
     pub fn attach(
         &mut self,
         seat: usize,
@@ -2621,7 +2666,7 @@ impl DraftContexts {
     /// **Whether `seat` can draft its block at `position`**: its context stands there and the pool maps the block (a seat
     /// the pool cannot map drafts nothing until it starts again, and no other seat loses its draft).
     pub fn can_draft(&mut self, seat: usize, position: usize, write: &mut RowWrite<'_>) -> bool {
-        if self.held(seat) != Some(position) || !self.window_ready(seat, position) {
+        if self.held(seat) != Some(position) || !self.window_opens(seat, position) {
             return false;
         }
         if self.row(seat, position + 2 * DRAFT_BLOCK, write).is_err()
@@ -2642,7 +2687,7 @@ impl DraftContexts {
         position: usize,
         write: &mut RowWrite<'_>,
     ) -> bool {
-        if self.held(seat) != Some(position) || !self.window_ready(seat, position) {
+        if self.held(seat) != Some(position) || !self.window_opens(seat, position) {
             return false;
         }
         let mapped = match self.table.map_and_row(seat, position + 2 * DRAFT_BLOCK) {
@@ -3561,6 +3606,90 @@ mod tests {
         contexts.verdict.lost_from = Some(4096);
         assert_eq!(contexts.adopt_image(2, 4096, &mut write), None);
         assert_eq!(contexts.held(2), None);
+    }
+
+    /// **A context started empty behind other text drafts from its first rows on, where the pass reads from its base**
+    /// (2026-12-25): the whole window is still not there (nothing publishes it), the pass is told where the ring begins, and
+    /// a device whose pass knows no first position keeps waiting for a radius. A seat that begins at position zero, and one
+    /// a radius past its ring's first row, are read as they always were.
+    ///
+    /// **Mutation caught:** the radius asked of a device that reads from the base (the silence), a draft over no row at all,
+    /// the ring's own first row not told (a ring taken behind a context from zero), a base inside a block told to a program
+    /// that walks whole blocks (it reads the rows before it, another seat's), or a started context published.
+    #[test]
+    fn a_context_started_behind_other_text_drafts_over_its_own_rows() {
+        let world = |step: usize| {
+            let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
+            contexts.ring_windows(RINGS);
+            if step > 0 {
+                contexts.reads_from_base(step);
+            }
+            back_rings_for(&mut contexts, 3 * RING_BLOCKS);
+            contexts
+        };
+        let mut write = no_write();
+        for step in [0, 1, DRAFT_BLOCK] {
+            let from_base = step > 0;
+            let mut contexts = world(step);
+            contexts.start_at(1, 3248);
+            assert!(!contexts.can_draft(1, 3248, &mut write), "it holds no row");
+            assert_eq!(contexts.held(1), Some(3248));
+            let runs = contexts.plan_append(&[(1, 3248, 19, 0)], &mut write);
+            contexts.appended(&runs);
+            assert_eq!(
+                (contexts.table_base(1), contexts.window_base(1)),
+                (3248, 3248)
+            );
+            assert!(!contexts.window_ready(1, 3267));
+            assert_eq!(contexts.window_opens(1, 3267), from_base);
+            assert_eq!(contexts.can_draft_ahead(1, 3267, &mut write), from_base);
+            assert_eq!(contexts.can_draft(1, 3267, &mut write), from_base);
+            assert_eq!(
+                contexts
+                    .plan_draft(&[(1, 3267, 7)], 15, &mut write)
+                    .drafting,
+                if from_base {
+                    vec![(1, 3267, 7)]
+                } else {
+                    vec![]
+                }
+            );
+            assert!(contexts.publish(1, 9, 3264).is_none() && contexts.seat_image(1).is_none());
+            // a radius on, every device drafts
+            let runs = contexts.plan_append(&[(1, 3267, DRAFT_RADIUS, 0)], &mut write);
+            contexts.appended(&runs);
+            assert!(contexts.can_draft(1, 3267 + DRAFT_RADIUS, &mut write));
+            // a context from zero reads from zero, and no position holds a window without a ring
+            let runs = contexts.plan_append(&[(0, 0, 40, 0)], &mut write);
+            contexts.appended(&runs);
+            assert_eq!(contexts.window_base(0), 0);
+            assert!(contexts.can_draft(0, 40, &mut write));
+            assert!(!contexts.window_opens(2, 40));
+            // a ring written again from a later row of a context from zero: only the sliding layers begin there
+            if let Some(rings) = contexts.rings.as_mut() {
+                put(&mut rings.from, 0, 32);
+            }
+            assert_eq!((contexts.table_base(0), contexts.window_base(0)), (0, 32));
+            assert_eq!(contexts.can_draft(0, 40, &mut write), from_base);
+            // a start inside a block: a pass that walks whole blocks leaves the rows before the next one out, and drafts
+            // once a row lies past it
+            contexts.release(1);
+            contexts.start_at(1, 3207);
+            let base = if step == DRAFT_BLOCK { 3216 } else { 3207 };
+            for (first, rows) in [(3207, 3), (3210, 6), (3216, 1)] {
+                let runs = contexts.plan_append(&[(1, first, rows, 0)], &mut write);
+                contexts.appended(&runs);
+                let end = first + rows;
+                assert_eq!(
+                    (contexts.table_base(1), contexts.window_base(1)),
+                    (base, base)
+                );
+                assert_eq!(
+                    contexts.can_draft(1, end, &mut write),
+                    from_base && end > base
+                );
+            }
+        }
     }
 
     /// **A seat's own image names its context at any position, and the seat that takes it drafts at once** (a seat image or

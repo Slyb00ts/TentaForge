@@ -1186,6 +1186,8 @@ impl LayeredDrafter {
         let mut contexts = DraftContexts::new(seats, window, kv).map_err(fail)?;
         // the sliding layers keep their window in rings, whose rows follow the seats' in the table
         contexts.ring_windows(rings);
+        // (a draft pass is told where each seat's window begins, [`seat_records`])
+        contexts.reads_from_base(1);
         let mirror = contexts.table_bytes();
         let table = held::drafter_upload(card, &mirror)?;
         let (bytes, small) = count.close();
@@ -3080,13 +3082,10 @@ impl LayeredDrafter {
             };
             let entry_at = mapped.at() / 4;
             let ring_at = self.ring_entry(seat, entry_at)?;
-            let base = self.contexts.base(seat) as u32;
-            for (group, row_entry) in [(0, entry_at), (1, ring_at)] {
+            let seat_records = seat_records(&self.contexts, seat, position, (entry_at, ring_at));
+            for (group, record) in seat_records.into_iter().enumerate() {
                 let at = (group * DRAFT_REQUESTS + slot) * record_bytes;
-                for (word, value) in [row_entry as u32, position as u32, base, 0]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (word, value) in record.into_iter().enumerate() {
                     records[at + 4 * word..at + 4 * word + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
@@ -4284,6 +4283,23 @@ fn draft_pass_requests(max_rows: usize) -> usize {
     DRAFT_REQUESTS.min(max_rows / DRAFT_BLOCK).max(1)
 }
 
+/// **`seat`'s two records of a draft pass at `position`** ([`dk::DFLASH_PAGED_RECORD_WORDS`] words each: the table row's first
+/// entry, the block's position, the first position read, a word unused): the full layers' through its table row from its
+/// context's first position, the sliding layers' through its ring row from the ring's (`DraftContexts::table_base`, `DraftContexts::window_base`), so a
+/// context started behind text the drafter never read is drafted over from its own first rows.
+fn seat_records(
+    contexts: &DraftContexts,
+    seat: usize,
+    position: usize,
+    (table_at, ring_at): (usize, usize),
+) -> [[u32; dk::DFLASH_PAGED_RECORD_WORDS as usize]; RECORD_GROUPS] {
+    [
+        (table_at, contexts.table_base(seat)),
+        (ring_at, contexts.window_base(seat)),
+    ]
+    .map(|(row, from)| [row as u32, position as u32, from as u32, 0])
+}
+
 /// **A draft's plan with the seats the host's gate let go left out** (ABI 86's `let_go_drafting`, the review of 736e5e318):
 /// a let-go seat's ask is answered empty and never reaches the shared plan (`DraftContexts::plan_draft`), so it is not
 /// noted asking, fed again or answered from a draft kept for it, and no let-go seat is drafted beside another seat's ask or
@@ -4534,6 +4550,45 @@ mod tests {
         );
         let (gemma, _) = test_drafter(5_376, 262_144);
         assert_eq!(layered_seat_ring_record_bytes(&gemma), None);
+    }
+
+    /// **A draft's records name where each group of layers begins to read** (2026-12-25): the full layers at their context's
+    /// first row, the sliding ones at the ring's where that is later, and a context from zero at zero.
+    ///
+    /// **Mutation caught:** the sliding layers told the context's base alone (they read the rows another seat left in the
+    /// ring), or the full layers told the ring's (they lose the text before it).
+    #[test]
+    fn a_drafts_records_name_where_each_group_begins() {
+        let mut contexts = DraftContexts::new(2, 40_960, 1024).expect("the bookkeeping");
+        contexts.ring_windows(2);
+        contexts.reads_from_base(1);
+        let every: Vec<usize> = (0..contexts.ring_pool_extents()).collect();
+        contexts.ring_backed(&every);
+        let mut write = |_: usize, _: &[u8]| -> std::io::Result<()> { Ok(()) };
+        let runs = contexts.plan_append(&[(0, 0, 40, 0)], &mut write);
+        contexts.appended(&runs);
+        contexts.start_at(1, 3248);
+        let runs = contexts.plan_append(&[(1, 3248, 19, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(
+            seat_records(&contexts, 0, 40, (5, 900)),
+            [[5, 40, 0, 0], [900, 40, 0, 0]]
+        );
+        assert_eq!(
+            seat_records(&contexts, 1, 3267, (6, 901)),
+            [[6, 3267, 3248, 0], [901, 3267, 3248, 0]]
+        );
+        // seat 0's context reads from zero in the table while its ring was written from its row 8 alone
+        contexts.release(0);
+        let runs = contexts.plan_append(&[(0, 0, 4_000, 0)], &mut write);
+        contexts.appended(&runs);
+        contexts.keep(0, 1_000);
+        let runs = contexts.plan_append(&[(0, 1_000, 20, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(
+            seat_records(&contexts, 0, 1_020, (5, 900)),
+            [[5, 1_020, 0, 0], [900, 1_020, 1_000, 0]]
+        );
     }
 
     /// **A seat the host's gate let go is drafted on no road until its next request** (ABI 86's `let_go_drafting`, the

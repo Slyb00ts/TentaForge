@@ -496,7 +496,7 @@ impl StepEngine for DenseEngine {
     fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
         self.layered_drafter().is_some_and(|drafter| {
             let contexts = drafter.contexts();
-            contexts.held(slot) == Some(positions) && contexts.window_ready(slot, positions)
+            contexts.held(slot) == Some(positions) && contexts.window_opens(slot, positions)
         })
     }
 

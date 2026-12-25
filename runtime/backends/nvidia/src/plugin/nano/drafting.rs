@@ -139,11 +139,18 @@ impl CudaNanoEngine {
 
     /// The seat's next pass runs these rows: let the last of them leave their readouts, as many as the head reads.
     pub(super) fn leaves(&mut self, seat: usize, first: usize, rows: usize, prompt: bool) {
-        if first == 0 && self.span.has_head() {
-            self.drafting.get_mut().forget(seat);
-            let let_go = self.drafting.get_mut().seats[seat].is_let_go();
-            if !let_go {
-                self.span.take_ring(seat);
+        if self.span.has_head() {
+            let own = self.drafting.get_mut();
+            if first == 0 {
+                own.forget(seat);
+            }
+            // a request may begin behind a cached prefix, and one that found every ring taken has the next that comes back:
+            // the head has read none of the seat's rows then, so it reads no row that the ring held for another
+            if !own.seats[seat].is_let_go()
+                && !self.span.has_ring(seat)
+                && self.span.take_ring(seat)
+            {
+                own.forget(seat);
             }
         }
         if !self.feeds(seat) {

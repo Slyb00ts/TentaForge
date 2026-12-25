@@ -1017,6 +1017,7 @@ mod tests {
         const DEPTH: usize = 3;
         const NEVER: usize = 5;
         const LET_GO: usize = 2;
+        const LATE: usize = 4;
         let Some(image) = head_image() else { return };
         let Some(span) = session(file, Opens::Spanned, [SEATS, 4096], coded) else {
             return;
@@ -1213,6 +1214,63 @@ mod tests {
         }
         println!("coded {coded}: {right} of {proposed} drafts were right");
         assert!(right > 0 && right < proposed);
+        // a seat that gets its ring in the middle of its text drafts the same tokens whoever held the ring before
+        let alone = |engine: &mut CudaNanoEngine, seat: usize, text: &mut Vec<u32>| {
+            let mut drafted = Vec::new();
+            for _ in 0..12 {
+                let last = row(seat, text);
+                let mut held = vec![0; SEATS];
+                held[seat] = last.position as usize;
+                let drafts = engine
+                    .dflash_draft(last.slot, last.token, DEPTH, &held)
+                    .unwrap();
+                let mut tokens = vec![last.token];
+                tokens.extend(&drafts);
+                let rows = tokens.len();
+                let run = SpeculativeRun {
+                    slot: last.slot,
+                    first: last.position,
+                    tokens,
+                };
+                engine.verify_step(&[run]).unwrap();
+                let picks = engine.greedy_picks(rows).unwrap().unwrap();
+                let right = drafts.iter().zip(&picks);
+                let kept = 1 + right.take_while(|(draft, pick)| **draft == pick[0]).count();
+                text.extend(picks[..kept].iter().map(|pick| pick[0]));
+                if rows > 1 {
+                    engine.commit_verified(&[(last.slot, kept)]).unwrap();
+                }
+                drafted.push(drafts);
+            }
+            drafted
+        };
+        let behind = [0, 1].map(|former| {
+            engine.dflash_take_in(former);
+            let mut text = begin(&mut engine, &[former]);
+            alone(&mut engine, former, &mut text);
+            // the ring given back last is the next one taken
+            engine.dflash_let_go(LATE);
+            engine.dflash_let_go(former);
+            let mut text = begin(&mut engine, &[LATE]);
+            for at in 0..8 {
+                if at == 4 {
+                    engine.dflash_take_in(LATE);
+                }
+                engine.step(&[row(LATE, &text)], 1).unwrap();
+                text.push(engine.greedy_picks(1).unwrap().unwrap()[0][0]);
+            }
+            let held = row(LATE, &text).position as usize;
+            assert!(
+                engine.dflash_can_draft(LATE, held),
+                "no ring in the middle of a text"
+            );
+            let drafted = alone(&mut engine, LATE, &mut text);
+            let told = text.len().min(ANSWERS);
+            assert_eq!(text[..told], plain[LATE][..told], "behind seat {former}");
+            drafted
+        });
+        assert!(behind[0].iter().any(|own| !own.is_empty()));
+        assert_eq!(behind[0], behind[1], "a ring told of its former owner");
     }
 
     #[test]
