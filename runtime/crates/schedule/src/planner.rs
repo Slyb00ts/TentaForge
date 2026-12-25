@@ -261,6 +261,196 @@ impl RowPrices {
     }
 }
 
+/// **What a mixed round takes past its decode rows' own round, by the tiles its pass fills** ([`Piece::tile`]), as a driver
+/// saw it. The decode rows are part of the pass, and a pass one row past a tile costs the next one whole, so no price of a
+/// row can say what fits a gap: Gemma 4 31B on an M5 Max takes about 120 ms up to 64 rows and 203 ms up to 128
+/// (`evidence/TF-P02-104/nvidia-hybrid-prompt-cut-20261225.md`).
+#[derive(Clone, Debug, Default)]
+pub struct PieceCost(Vec<TilePrice>);
+
+/// What passes of `tiles` tiles took past the decode round: the last one, and the one before it.
+#[derive(Clone, Copy, Debug)]
+struct TilePrice {
+    tiles: usize,
+    last: Duration,
+    before: Option<Duration>,
+    /// What they take where nothing disturbs the card: the least seen, a slower pass moving it an eighth of the way.
+    quiet: Duration,
+}
+
+impl TilePrice {
+    /// A pass of these tiles took `past` past the decode round.
+    fn took(&mut self, past: Duration) {
+        (self.before, self.last) = (Some(self.last), past);
+        self.quiet = if past < self.quiet {
+            past
+        } else {
+            self.quiet + (past - self.quiet) / 8
+        };
+    }
+
+    /// **What a round forgets of a price it did not renew**: a sixteenth of what a disturbed pass took more than a quiet
+    /// one, so a size that a disturbance ruled out runs again within some rounds; and a small part of the quiet price, so
+    /// a card that was slow for long tries a larger pass after some hundreds.
+    fn fade(&mut self) {
+        self.quiet -= self.quiet / Self::FADES;
+        self.last = self.calmed(self.last);
+        self.before = self.before.map(|before| self.calmed(before));
+    }
+
+    fn calmed(&self, price: Duration) -> Duration {
+        price - price.saturating_sub(self.quiet) / Self::CALMS
+    }
+
+    const FADES: u32 = 1_024;
+    const CALMS: u32 = 16;
+
+    /// **What a pass of these tiles is taken to cost: the lower of its last two.** One slow pass, a stall of the host or a
+    /// kernel's first launch, rules no size out; two do.
+    fn price(&self) -> Duration {
+        self.before
+            .map_or(self.last, |before| before.min(self.last))
+    }
+}
+
+impl PieceCost {
+    /// A mixed round of `rows` rows, the decode rows among them, took `past` longer than their round alone. A pass that
+    /// leaves a quarter of its last tile or more empty says nothing of a full one.
+    pub fn told(&mut self, piece: Piece, rows: usize, past: Duration) {
+        let tile = piece.whole_tile();
+        let tiles = rows.div_ceil(tile);
+        if tiles == 0 || tiles * tile - rows >= piece.group().max(tile / 4) {
+            return;
+        }
+        let at = self.0.partition_point(|seen| seen.tiles < tiles);
+        match self.0.get_mut(at) {
+            Some(seen) if seen.tiles == tiles => seen.took(past),
+            _ => self.0.insert(
+                at,
+                TilePrice {
+                    tiles,
+                    last: past,
+                    before: None,
+                    quiet: past,
+                },
+            ),
+        }
+        self.fade(at + 1);
+    }
+
+    /// The gap held no piece ([`Self::piece`] was `None`), so the round ran without one and no price was renewed.
+    pub fn passed_over(&mut self) {
+        self.fade(0);
+    }
+
+    fn fade(&mut self, from: usize) {
+        self.0.iter_mut().skip(from).for_each(TilePrice::fade);
+    }
+
+    /// Whether a pass of `tiles` tiles ends within `room` past the decode round, by its own price, else at the rate of the
+    /// nearest smaller size seen, else of the smallest. A size seen once and too slow runs once more.
+    fn fits(&self, tiles: usize, room: Duration) -> bool {
+        let under = self.0.partition_point(|seen| seen.tiles <= tiles);
+        let Some(nearest) = self.0.get(under.saturating_sub(1)) else {
+            return false;
+        };
+        if nearest.tiles == tiles {
+            return nearest.price() < room || (nearest.before.is_none() && !room.is_zero());
+        }
+        nearest.price().mul_f64(tiles as f64 / nearest.tiles as f64) < room
+    }
+
+    /// **The prompt rows a round of `riders` decode rows carries** ([`MixedRounds::piece`]): the most tiles of a pass of
+    /// `pass_rows` that end within `gap` beside a round of `round_cost`, less the decode rows. Where that is under the
+    /// backend's least, the least ([`Piece::beside`]) or `None`, as [`Piece::floor`] says. The least too before a round was
+    /// seen or where no gap is kept.
+    #[must_use]
+    pub fn piece(
+        &self,
+        piece: Piece,
+        pass_rows: usize,
+        riders: usize,
+        gap: Option<Duration>,
+        round_cost: Duration,
+    ) -> Option<usize> {
+        let Some(gap) = gap.filter(|_| !self.0.is_empty()) else {
+            return Some(piece.beside(riders));
+        };
+        let room = gap.saturating_sub(round_cost);
+        let filled = (1..=pass_rows / piece.whole_tile())
+            .rev()
+            .find(|tiles| self.fits(*tiles, room))
+            .map_or(0, |tiles| piece.grouped(tiles * piece.whole_tile(), riders));
+        if piece.floor {
+            Some(piece.beside(riders).max(filled))
+        } else {
+            (filled >= piece.least).then_some(filled)
+        }
+    }
+}
+
+/// **The most rows a pool of rings reads as a decode run** (`tenta_pool_runtime::RING_CHAIN`): such a run lowers its seat's
+/// ring promise to what a decoder needs, so a prompt cut that short in its middle would have to ask the promise back at
+/// its next run, and a full pool refuses it.
+pub const DECODE_RUN_ROWS: usize = 16;
+
+/// **How a backend takes a chunk that a mixed round cuts** ([`MixedRounds::piece`]), measured on the architecture.
+///
+/// A pass costs by its tiles, not by its rows: on one RTX 3090 a round of 65 to 128 rows of Qwen3.8 27B takes 120 ms and one
+/// of 129 to 191 takes 190 (`evidence/TF-P02-104/nvidia-hybrid-prompt-cut-20261225.md`). A piece therefore ends where the
+/// round's rows, the decode rows among them, end a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// The least prompt rows a round carries.
+    pub least: usize,
+    /// The rows a pass costs the same for.
+    pub tile: usize,
+    /// The rows a piece is cut at: a recurrence's group ([`crate::DELTA_GROUP_TOKENS`]), or one where a row's bits hold
+    /// however its chunk is cut.
+    pub group: usize,
+    /// **What a round does where the decode gap holds less than the least.** `true`: it carries the least all the same,
+    /// where a call of its own would cost the prompt more. `false`: it carries nothing, and the prompt's call runs on its
+    /// own, stopped at a layer ([`BackendRules::packed_cut`]).
+    pub floor: bool,
+}
+
+impl Piece {
+    const fn group(self) -> usize {
+        if self.group == 0 { 1 } else { self.group }
+    }
+
+    /// The tile, never under the group a piece is cut at.
+    const fn whole_tile(self) -> usize {
+        if self.tile < self.group() {
+            self.group()
+        } else {
+            self.tile
+        }
+    }
+
+    /// The prompt rows of a round of `rows` rows with `riders` decode rows among them, in whole groups.
+    const fn grouped(self, rows: usize, riders: usize) -> usize {
+        let left = rows.saturating_sub(riders);
+        left - left % self.group()
+    }
+
+    /// **The rows a round takes of a chunk of `tokens` rows with room for `left` of them**, whole groups. Neither they nor
+    /// what they leave of the chunk are as short as a decode run ([`DECODE_RUN_ROWS`]); zero where no such cut is.
+    const fn of_chunk(self, left: usize, tokens: usize) -> usize {
+        let most = tokens.saturating_sub(DECODE_RUN_ROWS + 1);
+        let rows = self.grouped(if left < most { left } else { most }, 0);
+        if rows > DECODE_RUN_ROWS { rows } else { 0 }
+    }
+
+    /// The least piece beside `riders` decode rows, up to the end of its tile.
+    #[must_use]
+    pub fn beside(self, riders: usize) -> usize {
+        let rows = riders.saturating_add(self.least);
+        self.grouped(rows.next_multiple_of(self.whole_tile()), riders)
+            .max(self.least)
+    }
+}
+
 /// **What prompts get of one decode gap** where the backend cuts packed calls (ABI 82, the ADR-0013 amendment of 2026-12-11
 /// on a packed call's cut): what the gap leaves, and at least a share of the last round. **The gap runs from offer to
 /// offer** (ADR-0062, as in [`decode_round_due`]), so it holds one round (ADR-0013 amendment of 2026-12-23), **and it holds
@@ -673,28 +863,44 @@ pub fn pack_cut_prompts(
 /// `mixed_call` unchanged): over `ready` in the host's order, the first chunk heads the call (none at all, `Some` of no
 /// chunk, where it alone passes `room`, the pass's rows the riders leave) and sets its grid; every later chunk of that
 /// grid whose tokens still fit `room` rides; the call stops once it fills `room` or holds `most` chunks. Rows are counted
-/// in tokens, as the pass holds them. `None` where no seat's next chunk can be named.
+/// in tokens, as the pass holds them. `None` where no seat's next chunk can be named. Each chunk taken is its place in
+/// `ready` and its rows.
+///
+/// **Under `piece` ([`MixedRounds::piece`]) the call carries at most that many prompt rows**, and the chunk that
+/// passes what is left rides as its first rows, whole groups ([`Piece::group`]), and ends the call.
 pub fn pack_mixed(
     ready: impl IntoIterator<Item = Option<ChunkReady>>,
     room: usize,
+    piece: Option<Piece>,
     most: usize,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<(usize, usize)>> {
+    let room = piece.map_or(room, |piece| room.min(piece.least));
     let mut call = Vec::new();
     let (mut used, mut pass) = (0usize, 0usize);
     for (at, chunk) in ready.into_iter().enumerate() {
         let Some(chunk) = chunk else {
             continue;
         };
-        if call.is_empty() {
-            if chunk.tokens > room {
-                return Some(Vec::new());
-            }
-            pass = chunk.grid.max(1);
-        } else if used + chunk.tokens > room || chunk.grid != pass {
+        let left = room - used;
+        if !call.is_empty() && chunk.grid != pass {
             continue;
         }
+        if chunk.tokens > left {
+            let rows = piece.map_or(0, |piece| piece.of_chunk(left, chunk.tokens));
+            if rows > 0 {
+                call.push((at, rows));
+                break;
+            }
+            if call.is_empty() {
+                return Some(Vec::new());
+            }
+            continue;
+        }
+        if call.is_empty() {
+            pass = chunk.grid.max(1);
+        }
         used += chunk.tokens;
-        call.push(at);
+        call.push((at, chunk.tokens));
         if used >= room || call.len() >= most {
             break;
         }
@@ -1200,6 +1406,25 @@ pub struct MixedRounds {
     /// pass of their own: measured on the GB10, 220 ms against 132 ms). A round whose decode rows
     /// leave the head of the order no room in one pass does not mix (counted `declined_narrow`).
     pub pass_rows: usize,
+    /// **How a round's call cuts a chunk**; `None` where a chunk is never cut and the pass's rows are the only bound. The
+    /// call carries what the decode gap holds, [`Piece::least`] at the least, and fills its last tile ([`PieceCost::piece`]):
+    /// a small model fills its pass, a large one keeps its decoders waiting for one pass of the least piece. A chunk past
+    /// that rides as its first rows, a whole number of [`Piece::group`], and the seat's next chunk goes on to the pinned end the piece stopped short of, so
+    /// every chunk end, handle and snapshot of the prompt stands where it stood. Such a round is its one call: the decode
+    /// rows' next step waits no longer than a pass of the piece. Declared only where a chunk's rows answer the same bits
+    /// however the chunk is cut at those groups (`plugin::hybrid_cut_card_tests` on NVIDIA's hybrid engine).
+    pub piece: Option<Piece>,
+}
+
+impl MixedRounds {
+    /// Rounds that carry whole chunks within passes of `pass_rows`.
+    #[must_use]
+    pub const fn whole(pass_rows: usize) -> Self {
+        Self {
+            pass_rows,
+            piece: None,
+        }
+    }
 }
 
 /// **Where an attached drafter's drafts stop paying, by live seats** (2026-12-10, vLLM 0.34's batch-size schedule of
@@ -1584,29 +1809,42 @@ impl<S: Copy + PartialEq> Ready<'_, S> {
     }
 
     /// The step-ready seats not held out, in the host's order.
-    fn stepping(&self) -> impl Iterator<Item = &StepReady<S>> + '_ {
+    pub fn stepping(&self) -> impl Iterator<Item = &StepReady<S>> + '_ {
         self.steps.iter().filter(|step| !self.holds(step.seat))
     }
 
-    fn chunks_at(&self, taken: &[usize]) -> Vec<Chunk<S>> {
+    fn chunks_at(&self, taken: impl IntoIterator<Item = (usize, usize)>) -> Vec<Chunk<S>> {
         taken
-            .iter()
-            .filter_map(|at| {
-                self.prompts.get(*at).map(|prompt| Chunk {
+            .into_iter()
+            .filter_map(|(at, rows)| {
+                self.prompts.get(at).map(|prompt| Chunk {
                     seat: prompt.seat,
-                    at: *at,
+                    at,
+                    rows,
                 })
             })
             .collect()
     }
+
+    /// The chunks at `taken`, whole.
+    fn whole_chunks_at(&self, taken: &[usize]) -> Vec<Chunk<S>> {
+        let rows = |at: usize| self.prompts.get(at).and_then(|prompt| prompt.chunk);
+        self.chunks_at(
+            taken
+                .iter()
+                .filter_map(|&at| rows(at).map(|chunk| (at, chunk.tokens))),
+        )
+    }
 }
 
 /// **One prompt chunk a word carries**: its seat and its place in [`Ready::prompts`]. The chunk is the seat's own next
-/// pinned chunk, whole: the host takes it from the seat's flow, so the planner never names a part of one.
+/// pinned chunk, which the host takes from the seat's flow: whole, or its first `rows` where a mixed round carries prompt
+/// rows a piece at a time ([`MixedRounds::piece`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunk<S> {
     pub seat: S,
     pub at: usize,
+    pub rows: usize,
 }
 
 /// **One decode row a mixed word carries** (ABI 65): the step's seat, token and position, and the mark the call
@@ -1647,13 +1885,15 @@ pub enum Road {
 }
 
 /// **Why a mixed round does not mix** (the driver's `MixedRoundCounts` count each): a seat drafts (the verify road
-/// keeps the round), the decode rows leave the call no chunk under the ABI's bound, or the head of the order does not
-/// fit the pass beside the decode rows.
+/// keeps the round), the decode rows leave the call no chunk under the ABI's bound, the head of the order does not
+/// fit the pass beside the decode rows, or the decode gap holds less than the least piece ([`Piece::floor`], said by the
+/// driver that keeps the prices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Declined {
     Drafts,
     Rows,
     Narrow,
+    Gap,
 }
 
 /// **One prompt call's word** (S6-1b: the packed and the mixed roads' composition, the serving driver's `packed_call`
@@ -1666,8 +1906,9 @@ pub enum Declined {
 ///   a decode row, beside [`pack_mixed`]'s chunks in the pass's rows the steps leave. `Ok(None)` where the row declares
 ///   none, no step is ready or no chunk can be named; [`Declined`] where the round does not mix for a counted reason.
 ///
-/// A held seat is in no word. Every chunk is its seat's next pinned chunk, whole, so a call never cuts a prompt off its
-/// grid; a later chunk rides only on the head's grid.
+/// A held seat is in no word. Every chunk is its seat's next pinned chunk, whole but for a mixed round's piece, which stops
+/// short of the pinned end and leaves it where it was, so a call never cuts a prompt off its grid; a later chunk rides
+/// only on the head's grid.
 ///
 /// # Errors
 ///
@@ -1687,7 +1928,7 @@ pub fn plan_prompt_call<S: Copy + PartialEq>(
                 None => pack_prompts(ready.chunks(), rules.prefill_call_rows, most_chunks),
             };
             Ok((!taken.is_empty()).then(|| Word::Prompts {
-                chunks: ready.chunks_at(&taken),
+                chunks: ready.whole_chunks_at(&taken),
             }))
         }
         Road::Mixed => {
@@ -1715,11 +1956,19 @@ pub fn plan_prompt_call<S: Copy + PartialEq>(
                 return Err(Declined::Rows);
             }
             let room = mixed.pass_rows.saturating_sub(steps.len());
-            match pack_mixed(ready.chunks(), room, most.min(most_chunks)) {
+            match pack_mixed(
+                ready.chunks(),
+                room,
+                mixed.piece.map(|piece| Piece {
+                    least: piece.beside(steps.len()),
+                    ..piece
+                }),
+                most.min(most_chunks),
+            ) {
                 None => Ok(None),
                 Some(taken) if taken.is_empty() => Err(Declined::Narrow),
                 Some(taken) => Ok(Some(Word::Mixed {
-                    chunks: ready.chunks_at(&taken),
+                    chunks: ready.chunks_at(taken),
                     steps,
                 })),
             }
@@ -1973,12 +2222,12 @@ mod tests {
     use super::{
         BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, Chunk, ChunkReady, Declined, DraftReady,
         DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS, PassCost,
-        PassCostRow, PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice,
-        StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
-        decode_round_due, hand_on_hold, lane_cut, multi_token_runs, offer_stands, pack_mixed,
-        pack_prompts, packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify,
-        plan_verify_lanes, prompt_fits, reads_picks, run_ends_the_slice, stated_prompt_cost,
-        verify_calls, verify_gate_inputs, verify_width,
+        PassCostRow, Piece, PieceCost, PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow,
+        Road, Slice, StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word,
+        chain_rides, decode_round_due, hand_on_hold, lane_cut, multi_token_runs, offer_stands,
+        pack_mixed, pack_prompts, packed_width, plan_chunk_run, plan_prompt_call, plan_steps,
+        plan_verify, plan_verify_lanes, prompt_fits, reads_picks, run_ends_the_slice,
+        stated_prompt_cost, verify_calls, verify_gate_inputs, verify_width,
     };
 
     /// [`hand_on_hold`]: where decode rows ride, a written prompt's slice hands on only within what it has run (a short
@@ -2350,13 +2599,266 @@ mod tests {
         assert_eq!(pack_prompts(ready, 512, 64), vec![0, 1, 4]);
         assert_eq!(pack_prompts(ready, 512, 2), vec![0, 1], "the call's bound");
         assert_eq!(pack_prompts([None, None], 512, 64), Vec::<usize>::new());
-        assert_eq!(pack_mixed(ready, 400, 64), Some(vec![0, 1]));
         assert_eq!(
-            pack_mixed([chunk(600, 256)], 400, 64),
+            pack_mixed(ready, 400, None, 64),
+            Some(vec![(0, 256), (1, 100)])
+        );
+        assert_eq!(
+            pack_mixed([chunk(600, 256)], 400, None, 64),
             Some(vec![]),
             "a head past its room"
         );
-        assert_eq!(pack_mixed([None], 400, 64), None);
+        assert_eq!(pack_mixed([None], 400, None, 64), None);
+    }
+
+    /// **A round's piece is what the gap holds, never under the least.** The price is the whole pass's by its tiles, the
+    /// decode rows in it: Gemma 4 31B on an M5 Max, 120 ms up to 64 rows, 203 ms up to 128 and 2.4 ms a decode row, holds
+    /// two tiles within 250 ms beside up to 19 decode rows and one beside more. There a floor carries the least, and a
+    /// condition of 96 rows leaves the prompt a call of its own.
+    ///
+    /// **Mutation caught:** every size priced at the smallest one's rate although it was seen (two tiles beside 20 decode
+    /// rows, a round of 251 ms).
+    #[test]
+    fn a_piece_fills_the_gap_and_never_falls_under_the_least() {
+        let ms = |ms: f64| Duration::from_secs_f64(ms / 1_000.0);
+        let floor = Piece {
+            least: 32,
+            tile: 64,
+            group: 1,
+            floor: true,
+        };
+        let condition = Piece {
+            least: 96,
+            floor: false,
+            ..floor
+        };
+        let gap = Some(ms(250.0));
+        let round = |riders: usize| ms(40.0 + 2.4 * riders as f64);
+        let past = |tiles: usize| ms([0.0, 120.0, 203.0, 290.0][tiles] - 40.0);
+        let mut cost = PieceCost::default();
+        assert_eq!(
+            cost.piece(floor, 512, 8, gap, round(8)),
+            Some(56),
+            "none seen"
+        );
+        assert_eq!(cost.piece(condition, 512, 8, gap, round(8)), Some(120));
+        cost.told(floor, 64, past(1));
+        // two tiles at the first one's rate fit; the passes then say what they take
+        assert_eq!(cost.piece(floor, 512, 8, gap, round(8)), Some(120));
+        cost.told(floor, 128, past(2));
+        cost.told(floor, 128, past(2));
+        for riders in 1..=60 {
+            let two = 128 - riders;
+            assert_eq!(
+                cost.piece(floor, 512, riders, gap, round(riders)),
+                Some(if riders <= 19 {
+                    two
+                } else {
+                    floor.beside(riders)
+                }),
+                "{riders} decode rows"
+            );
+            assert_eq!(
+                cost.piece(condition, 512, riders, gap, round(riders)),
+                (riders <= 19).then_some(two),
+                "{riders} decode rows"
+            );
+        }
+        assert_eq!(
+            cost.piece(floor, 512, 8, None, round(8)),
+            Some(56),
+            "no gap"
+        );
+        assert_eq!(cost.piece(floor, 512, 8, gap, ms(251.0)), Some(56));
+        assert_eq!(
+            cost.piece(condition, 512, 8, gap, ms(251.0)),
+            None,
+            "the round alone passes the gap"
+        );
+        // a small model fills its pass
+        let mut cheap = PieceCost::default();
+        cheap.told(floor, 64, ms(5.0));
+        assert_eq!(cheap.piece(floor, 512, 8, gap, ms(9.0)), Some(504));
+    }
+
+    /// **One slow pass rules no size out, two do, and not for good; a pass that is not full is not counted.**
+    ///
+    /// **Mutation caught:** a price that never fades (two tiles never run again), one that fades in no round without a
+    /// piece, and the last pass alone taken for the price (a single stall sends the round back to the least).
+    #[test]
+    fn a_slow_pass_is_forgotten_and_a_short_one_not_counted() {
+        let ms = Duration::from_millis;
+        let floor = Piece {
+            least: 16,
+            tile: 64,
+            group: 16,
+            floor: true,
+        };
+        let condition = Piece {
+            least: 96,
+            floor: false,
+            ..floor
+        };
+        let of = |cost: &PieceCost, piece| cost.piece(piece, 128, 8, Some(ms(125)), ms(20));
+        let mut cost = PieceCost::default();
+        cost.told(floor, 24, ms(1));
+        assert_eq!(of(&cost, floor), Some(48), "a prompt's tail: nothing seen");
+        cost.told(floor, 64, ms(40));
+        cost.told(floor, 128, ms(400));
+        assert_eq!(
+            of(&cost, floor),
+            Some(112),
+            "a size seen once runs once more"
+        );
+        cost.told(floor, 128, ms(80));
+        assert_eq!(of(&cost, floor), Some(112));
+        cost.told(floor, 128, ms(400));
+        assert_eq!(of(&cost, floor), Some(112), "a stall of the host");
+        cost.told(floor, 128, ms(400));
+        let (mut declined, mut rounds) = (cost.clone(), 0);
+        assert_eq!(of(&cost, floor), Some(48));
+        assert_eq!(of(&cost, condition), None);
+        while of(&cost, floor) == Some(48) && rounds < 5_000 {
+            cost.told(floor, 64, ms(40));
+            rounds += 1;
+        }
+        assert!((300..600).contains(&rounds), "{rounds}");
+        while rounds > 0 && of(&declined, condition).is_none() {
+            declined.passed_over();
+            rounds -= 1;
+        }
+        let forgot = (rounds, of(&declined, condition).is_some());
+        assert_eq!(forgot, (0, true), "a round without a piece forgets as much");
+    }
+
+    /// **A size that a disturbance ruled out runs again within some rounds, also while decode rows join; one that is too
+    /// slow by its quiet price does not.** The figures are Gemma 4 31B's on an M5 Max: 215 ms for two tiles beside a round
+    /// of 41 ms, a disturbance of two rounds of 249 ms, one more decode row every nine rounds
+    /// (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
+    ///
+    /// **Mutation caught:** every price fading by [`TilePrice::FADES`] alone (the room shrinks faster than the price, and
+    /// the size never comes back), and a price fading to nothing (a size too slow for its rows is tried every few rounds).
+    #[test]
+    fn a_disturbed_size_comes_back_and_a_slow_one_does_not() {
+        let ms = Duration::from_millis;
+        let piece = Piece {
+            least: 96,
+            tile: 64,
+            group: 1,
+            floor: false,
+        };
+        let round = |riders: u64| ms(38 + 3 * riders);
+        let of = |cost: &PieceCost, riders: u64| {
+            cost.piece(piece, 512, riders as usize, Some(ms(250)), round(riders))
+        };
+        let mut cost = PieceCost::default();
+        cost.told(piece, 128, ms(174));
+        cost.told(piece, 128, ms(174));
+        assert_eq!(of(&cost, 2), Some(126));
+        cost.told(piece, 128, ms(208));
+        cost.told(piece, 128, ms(208));
+        assert_eq!(of(&cost, 2), None, "two slow rounds rule the size out");
+        let back = (0..100u64).find(|declined| {
+            cost.passed_over();
+            of(&cost, 2 + declined / 9).is_some()
+        });
+        assert!(back.is_some_and(|rounds| rounds < 20), "{back:?}");
+        for riders in 20..=32 {
+            for _ in 0..9 {
+                cost.passed_over();
+            }
+            assert_eq!(of(&cost, riders.max(28)), None, "{riders} decode rows");
+        }
+    }
+
+    /// **A piece ends where its round's rows end a tile**, the decode rows counted among them: the least goes up to that end,
+    /// and filling a filled piece changes nothing.
+    ///
+    /// **Mutation caught:** the decode rows left out of the tile's count (beside 8 of them the least stays 64, a round of 72
+    /// rows that pays for its second tile nearly empty).
+    #[test]
+    fn a_piece_fills_the_tile_its_round_ends_in() {
+        let of = |least, tile, group| Piece {
+            least,
+            tile,
+            group,
+            floor: true,
+        };
+        assert_eq!(of(64, 64, 16).beside(8), 112, "a round of 120 rows");
+        assert_eq!(of(64, 64, 16).beside(32), 96);
+        assert_eq!(of(64, 64, 16).beside(64), 64, "the tile ends there");
+        assert_eq!(
+            of(64, 64, 16).beside(65),
+            112,
+            "one more row, one more tile"
+        );
+        assert_eq!(of(224, 256, 16).beside(1), 240);
+        assert_eq!(of(224, 256, 16).beside(32), 224);
+        assert_eq!(
+            of(48, 16, 16).beside(8),
+            48,
+            "a pass that costs by the group"
+        );
+        assert_eq!(of(96, 64, 1).beside(19), 109, "cut at any row");
+        for (riders, group) in (1..200).flat_map(|riders| [(riders, 1), (riders, 16)]) {
+            let once = of(64, 64, group).beside(riders);
+            let empty = (riders + once).next_multiple_of(64) - riders - once;
+            assert!(once >= 64 && empty < group, "{riders} {group}");
+            assert_eq!(of(once, 64, group).beside(riders), once);
+        }
+    }
+
+    /// **A mixed round's piece** ([`MixedRounds::piece`]): the call carries at most the piece's prompt rows, the chunk
+    /// that passes what is left rides as whole groups of 16 rows and ends the call, a chunk that fits rides whole whatever
+    /// its length, one of another grid is passed over, and a room under a group takes nothing.
+    ///
+    /// **Mutation caught:** a piece cut at the rows left instead of whole groups (68 rows), and one cut with no regard to what
+    /// it leaves (16 rows of 144).
+    #[test]
+    fn a_mixed_rounds_piece_is_whole_groups_of_the_next_chunk() {
+        let chunk = |tokens, grid| Some(ChunkReady { tokens, grid });
+        let piece = |ready: &[Option<ChunkReady>], room, piece| {
+            let piece = Piece {
+                least: piece,
+                tile: 64,
+                group: 16,
+                floor: true,
+            };
+            pack_mixed(ready.iter().copied(), room, Some(piece), 64)
+        };
+        let long = chunk(1_024, 1_024);
+        assert_eq!(piece(&[long, long], 1_000, 128), Some(vec![(0, 128)]));
+        assert_eq!(
+            piece(&[chunk(100, 1_024), long], 1_000, 128),
+            Some(vec![(0, 100)]),
+            "a tail whole: a piece of the 28 rows left would read as a decode run"
+        );
+        assert_eq!(
+            piece(&[chunk(60, 1_024), long], 1_000, 128),
+            Some(vec![(0, 60), (1, 64)]),
+            "a tail whole and a piece of the 68 rows left"
+        );
+        for (tokens, rows) in [(129, 112), (144, 112), (145, 128), (160, 128)] {
+            let cut = piece(&[chunk(tokens, 1_024)], 1_000, 128);
+            assert_eq!(
+                cut,
+                Some(vec![(0, rows)]),
+                "{tokens} rows, {} left",
+                tokens - rows
+            );
+        }
+        assert_eq!(
+            piece(&[chunk(120, 1_024), long, chunk(8, 1_024)], 1_000, 128),
+            Some(vec![(0, 120), (2, 8)]),
+            "eight rows left hold no group, and a tail that fits"
+        );
+        assert_eq!(
+            piece(&[chunk(64, 1_024), chunk(200, 256)], 1_000, 128),
+            Some(vec![(0, 64)]),
+            "a chunk of another grid"
+        );
+        assert_eq!(piece(&[long], 40, 128), Some(vec![(0, 32)]), "the room's");
+        assert_eq!(piece(&[long], 15, 128), Some(vec![]), "no group fits");
     }
 
     /// **The step round's rules** (S6-0's fourth move): an offer refused for seats all offered again stands until its
@@ -2484,9 +2986,8 @@ mod tests {
             .chain(steps.iter().map(|step| step.seat))
             .filter(|_| draw.below(6) == 0)
             .collect();
-        let mixed = (draw.below(4) != 0).then(|| MixedRounds {
-            pass_rows: [256, 512, 1024][draw.below(3) as usize],
-        });
+        let mixed = (draw.below(4) != 0)
+            .then(|| MixedRounds::whole([256, 512, 1024][draw.below(3) as usize]));
         let rules = BackendRules {
             prefill_call_rows: [0, 256, 512, 1024][draw.below(4) as usize],
             mixed,
@@ -2561,6 +3062,7 @@ mod tests {
         let Some(taken) = pack_mixed(
             order.iter().map(|prompt| prompt.chunk),
             room,
+            None,
             most.min(most_chunks),
         ) else {
             return Ok(None);
@@ -2569,7 +3071,7 @@ mod tests {
             return Err(Declined::Narrow);
         }
         Ok(Some((
-            taken.iter().map(|at| order[*at].seat).collect(),
+            taken.iter().map(|(at, _)| order[*at].seat).collect(),
             steps.iter().map(|step| step.seat).collect(),
         )))
     }
@@ -2698,7 +3200,7 @@ mod tests {
             drafts: true,
         }];
         let rules = BackendRules {
-            mixed: Some(MixedRounds { pass_rows: 512 }),
+            mixed: Some(MixedRounds::whole(512)),
             ..BackendRules::UNBATCHED
         };
         let ready = Ready {
@@ -2762,7 +3264,7 @@ mod tests {
         ];
         let rules = BackendRules {
             prefill_call_rows: 512,
-            mixed: Some(MixedRounds { pass_rows: 512 }),
+            mixed: Some(MixedRounds::whole(512)),
             ..BackendRules::UNBATCHED
         };
         let ready = Ready {
@@ -2796,7 +3298,18 @@ mod tests {
         );
         assert_eq!(
             chunks,
-            vec![Chunk { seat: 0, at: 0 }, Chunk { seat: 2, at: 1 }],
+            vec![
+                Chunk {
+                    seat: 0,
+                    at: 0,
+                    rows: 1
+                },
+                Chunk {
+                    seat: 2,
+                    at: 1,
+                    rows: 100
+                }
+            ],
             "the prompt's one-token last chunk rides as a chunk, unmarked"
         );
         assert!(matches!(

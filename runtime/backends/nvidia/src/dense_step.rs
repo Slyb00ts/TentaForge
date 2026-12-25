@@ -564,6 +564,14 @@ impl StepEngine for DenseEngine {
         self.layered_drafter_spare_bytes()
     }
 
+    /// Its seats rewind, so a cut copies no record; an attached drafter captures it in a slot of its own.
+    fn cut_map_bytes(&self, _seats: &[usize]) -> u64 {
+        match self.layered_drafter() {
+            Some(drafter) if self.cuts_prompt_passes() => drafter.kept_slot_room(),
+            _ => 0,
+        }
+    }
+
     fn drafter_leave_out(&mut self, seat: usize, out: bool) -> bool {
         self.layered_drafter_mut()
             .is_some_and(|drafter| drafter.leave_out(seat, out))

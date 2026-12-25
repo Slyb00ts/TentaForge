@@ -524,10 +524,7 @@ impl PassAttention<'_> {
             // retarget compares that figure, and this layer launches no split past its own plan's
             launched_grid.set(grid);
             let grid = grid.min(plan.splits);
-            let record_floats = (q_heads
-                * plan.splits
-                * paged_flash_split::split_record_floats(head_dim, plan.accumulate))
-                as usize;
+            let record_floats = plan.row_floats(q_heads, head_dim);
             // the records of rows `[from, from + count)`: the chunk's of the one workspace, or (a part of a
             // seat past the ring) the rows' own, kept from part to part
             let held = ring.filter(|ring| ring.part.is_some());
@@ -824,6 +821,72 @@ impl PassAttention<'_> {
             first += count;
         }
         Ok(())
+    }
+
+    /// **The attention of a pass over runs of any length** (`Engine::step_runs`): each prompt run of `prompts` (its first row
+    /// and its rows, in row order) as the prompt pass of its own rows, in tiles that share their keys and values, and the
+    /// decode rows beside them row by row. A row has the bits of the one-row attention of its own length on either road, so
+    /// a run has the bits it has alone. Row by row, a prompt row reads its whole context for itself: beside a 30K context a
+    /// pass of 136 rows took 300 ms on the GB10 where one beside short prompts took 125 (Qwen3.8 27B).
+    ///
+    /// A streamed step's rounds are of single rows (`ring`), so each of its rows takes the one-row road.
+    ///
+    /// # Errors
+    /// As [`Self::pass`].
+    pub(crate) fn pass_of_runs(
+        &self,
+        k_pool: &DeviceBuffer,
+        v_pool: &DeviceBuffer,
+        ring: Option<&kv_stream::LayerRing<'_>>,
+        prompts: &[(u32, u32)],
+    ) -> R<()> {
+        if ring.is_some() || self.fd.prompt_tiles.is_none() {
+            self.pass(k_pool, v_pool, ring, None)?;
+            return Ok(());
+        }
+        let decode = |from: u32, to: u32| {
+            if from < to {
+                self.decode_rows(k_pool, v_pool, (from, to), None, false)
+            } else {
+                Ok(())
+            }
+        };
+        let width = (self.q_heads * self.head_dim) as usize;
+        let mut done = 0;
+        for &(first, rows) in prompts.iter().filter(|(_, rows)| *rows > 1) {
+            decode(done, first)?;
+            done = first + rows;
+            let alone = |buffer: &DeviceBuffer, row_bytes: usize| {
+                buffer
+                    .alias(first as usize * row_bytes, rows as usize * row_bytes)
+                    .map_err(super::fail)
+            };
+            let (q, table, lens, out) = (
+                alone(self.q, width * self.query_bytes())?,
+                alone(self.table, self.table_blocks as usize * 4)?,
+                alone(self.lens, 4)?,
+                alone(self.out, width * 4)?,
+            );
+            let gate = self
+                .gate
+                .map(|(gated, rows)| R::Ok((alone(gated, width * 4)?, alone(rows, width * 4)?)))
+                .transpose()?;
+            PassAttention {
+                q: &q,
+                table: &table,
+                lens: &lens,
+                out: &out,
+                gate: gate.as_ref().map(|(gated, rows)| (gated, rows)),
+                m: rows,
+                tokens_per: rows,
+                pass_firsts: &self.pass_firsts[first as usize..=first as usize],
+                prompt_tiles: true,
+                quantized: None,
+                ..*self
+            }
+            .pass(k_pool, v_pool, None, None)?;
+        }
+        decode(done, self.m)
     }
 
     /// **The attention of a pass in which every row has the bits of the one-row decode attention of its own length**: a

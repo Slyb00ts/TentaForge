@@ -37,6 +37,7 @@ pub(crate) mod pass_attention;
 pub(crate) mod pool_device;
 #[cfg(test)]
 mod prompt_class_tests;
+pub(crate) mod prompt_cut;
 mod runs;
 pub(crate) mod staged_reads;
 pub(crate) mod tier_store;
@@ -2516,6 +2517,8 @@ pub struct Engine {
     pass_page: usize,
     /// Which recurrent state page each seat holds.
     state_pages: std::sync::Mutex<pages::RecurrentPagePool>,
+    /// The prompt call that stopped at a layer's end ([`prompt_cut`]).
+    cut: prompt_cut::PromptCut,
     /// The rotary positions and image rows handed over for the next pass (empty until used).
     images: images::ImageSupport,
     /// The attention pools of the one-budget mode (a K and a V pool a cached layer, in layer order), each reserved at its
@@ -2687,6 +2690,25 @@ pub(crate) struct FlashDecodePlan {
     pub accumulate: paged_flash::AttentionAccumulate,
 }
 
+impl FlashDecodePlan {
+    /// The floats of workspace that a row of `q_heads` heads of `head_dim` takes in a launch: what the launch asks for and
+    /// what the load allocates ([`flash_decode_allocation`]).
+    pub(crate) const fn row_floats(&self, q_heads: u32, head_dim: u32) -> usize {
+        paged_flash_split::split_workspace_floats(
+            1,
+            q_heads,
+            head_dim,
+            self.splits,
+            self.accumulate,
+        )
+    }
+
+    /// The floats of the records that a launch of the `rows` rows of a pass asks for at the most.
+    pub(crate) fn launch_floats(&self, q_heads: u32, head_dim: u32, rows: u32) -> usize {
+        rows.min(self.rows) as usize * self.row_floats(q_heads, head_dim)
+    }
+}
+
 /// Whether an E4M3 cache is built for heads of `head_dim`: every width the one-row flash attention serves.
 pub(crate) fn kv_e4m3_width_served(head_dim: u32) -> bool {
     paged_flash::paged_flash_supports(head_dim)
@@ -2798,39 +2820,30 @@ pub(crate) fn flash_decode_grid_by(
         .max(1)
 }
 
-/// Bytes of the one-row attention's workspace the placement charges (zero where it is not built): the larger of the decode
-/// launch and the prompt tile over all heads, for the widest rule (sm_89's, the plan the other targets only cut) in records
-/// of `f32` columns (half columns take half their bytes), an upper bound for every target and accumulation.
+/// Bytes of the one-row attention's workspace the placement charges where it names no card's target (zero where the
+/// attention is not built): the most any target allocates ([`flash_decode_allocation`]).
 pub(crate) fn flash_decode_bytes(
     head_dim: u32,
     q_heads: u32,
     kv_heads: u32,
     limits: &EngineLimits,
 ) -> u64 {
-    let single = paged_flash::AttentionAccumulate::F32;
-    flash_decode_plan(Target::Sm89, head_dim, q_heads, kv_heads, limits).map_or(0, |plan| {
-        let decode = paged_flash_split::split_workspace_floats(
-            plan.rows as usize,
-            q_heads,
-            head_dim,
-            plan.splits,
-            single,
-        ) as u64
-            * 4;
-        decode.max(paged_flash_split::prompt_tile_all_heads_bytes(
-            q_heads,
-            head_dim,
-            plan.splits,
-            single,
-        ))
-    })
+    Target::ALL
+        .into_iter()
+        .map(|target| flash_decode_allocation(target, head_dim, q_heads, kv_heads, limits))
+        .max()
+        .unwrap_or(0)
 }
 
-/// Bytes of the one-row attention's workspace a card of `target` allocates, never more than [`flash_decode_bytes`]. The
-/// GB10 launches a prompt tile in groups of heads (one head's records the least), and its plan has at most eight
-/// splits, so it keeps what its own plan needs; every other target allocates the placement's figure: sm_86's records of
-/// half columns ([`paged_flash::RecordColumns::of`]) fill half of it, so a prompt tile launch holds twice the head-tiles
-/// (measured faster than a workspace cut to half columns, `evidence/TF-P02-104/nvidia-half-split-records-20261204.md`).
+/// Bytes of the one-row attention's workspace a card of `target` allocates: always the records of one full decode launch
+/// of its own plan ([`FlashDecodePlan::rows`]), so no pass, whatever its rows, launches past the buffer. No other
+/// target's plan bounds them: a launch's rows are whole, so a plan of fewer splits may fill more of the same budget.
+///
+/// The GB10 launches a prompt tile in groups of heads (one head's records the least) and keeps no more than that beside
+/// it. Every other target keeps the larger of the decode launch and the prompt tile over all heads, by sm_89's plan (the
+/// widest) in records of `f32` columns: sm_86's records of half columns ([`paged_flash::RecordColumns::of`]) fill half of
+/// it, so a prompt tile launch holds twice the head-tiles (measured faster than a workspace cut to half columns,
+/// `evidence/TF-P02-104/nvidia-half-split-records-20261204.md`).
 pub(crate) fn flash_decode_allocation(
     target: Target,
     head_dim: u32,
@@ -2838,23 +2851,25 @@ pub(crate) fn flash_decode_allocation(
     kv_heads: u32,
     limits: &EngineLimits,
 ) -> u64 {
-    if target != Target::Sm121a {
-        return flash_decode_bytes(head_dim, q_heads, kv_heads, limits);
-    }
     flash_decode_plan(target, head_dim, q_heads, kv_heads, limits).map_or(0, |plan| {
-        let decode = paged_flash_split::split_workspace_floats(
-            plan.rows as usize,
-            q_heads,
-            head_dim,
-            plan.splits,
-            plan.accumulate,
-        );
-        let tile = paged_flash_split::prompt_workspace_floats(
-            head_dim,
-            paged_flash_split::prompt_tile_splits(head_dim, plan.splits, plan.accumulate),
-            plan.accumulate,
-        );
-        (decode.max(tile) as u64 * 4).min(flash_decode_bytes(head_dim, q_heads, kv_heads, limits))
+        let own = plan.launch_floats(q_heads, head_dim, plan.rows) as u64 * 4;
+        if target == Target::Sm121a {
+            let tile = paged_flash_split::prompt_workspace_floats(
+                head_dim,
+                paged_flash_split::prompt_tile_splits(head_dim, plan.splits, plan.accumulate),
+                plan.accumulate,
+            );
+            return own.max(tile as u64 * 4);
+        }
+        let single = paged_flash::AttentionAccumulate::F32;
+        flash_decode_plan(Target::Sm89, head_dim, q_heads, kv_heads, limits).map_or(own, |widest| {
+            let (rows, splits) = (widest.rows as usize, widest.splits);
+            let launch =
+                paged_flash_split::split_workspace_floats(rows, q_heads, head_dim, splits, single);
+            let tile =
+                paged_flash_split::prompt_tile_all_heads_bytes(q_heads, head_dim, splits, single);
+            own.max(launch as u64 * 4).max(tile)
+        })
     })
 }
 
@@ -4035,6 +4050,7 @@ impl Engine {
         let mut pool_maps: Vec<GrowableBuffer> = Vec::new();
         // the recurrent window and state arenas of every delta layer (a window then a state a layer), one-budget mode
         let mut state_maps: Vec<GrowableBuffer> = Vec::new();
+        let arena_pages = limits.pages() + prompt_cut::cut_pages(one_budget);
         let mut layers = Vec::new();
         for layer in 0..layers_n {
             let n = |s: &str| format!("blk.{layer}.{s}");
@@ -4082,14 +4098,14 @@ impl Engine {
                     norm: vector(card, file, &mut fill, &n("ssm_norm.weight"))?,
                     window: arena_buffer(
                         card,
-                        limits.pages() * (shape.taps * channels(&shape)) as usize * 4,
+                        arena_pages * (shape.taps * channels(&shape)) as usize * 4,
                         (shape.taps * channels(&shape)) as usize * 4,
                         one_budget,
                         &mut state_maps,
                     )?,
                     state: arena_buffer(
                         card,
-                        limits.pages() * state_page_bytes(&shape, state_format),
+                        arena_pages * state_page_bytes(&shape, state_format),
                         state_page_bytes(&shape, state_format),
                         one_budget,
                         &mut state_maps,
@@ -4228,6 +4244,8 @@ impl Engine {
                 })
             }
         };
+        let kept = prompt_cut::kept_bytes(&shape, &limits, one_budget);
+        let cut = prompt_cut::PromptCut::new(card, kept)?;
         // a rank of a tensor group is offered no image word (span.rs lends no card transfer for a group): no staging bank
         let moves_images = exchange.is_none();
         // a rank of a tensor group records every count and never pads: padding is verified on one card only
@@ -4349,11 +4367,14 @@ impl Engine {
             interior,
             pass_seat: None,
             pass_page: 0,
-            state_pages: std::sync::Mutex::new(pages::RecurrentPagePool::new(
+            state_pages: std::sync::Mutex::new(pages::RecurrentPagePool::with_shadows(
                 limits.seats,
                 limits.pages(),
+                prompt_cut::cut_pages(one_budget),
+                false,
                 page_record_bytes,
             )),
+            cut,
             images: images::ImageSupport::new(),
             pool_maps,
             pool_block_bytes,
@@ -4459,6 +4480,13 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn drop_one_row_attention(&mut self) {
         self.kernels.flash_decode = None;
+    }
+
+    /// Whether prompt rows and decode rows take one attention, so a pass may hold both: no prompt attention of its own is
+    /// turned on.
+    #[must_use]
+    pub const fn one_attention_order(&self) -> bool {
+        self.prompt_flash.is_none()
     }
 
     /// Whether the half-probability prompt attention is on.
@@ -4711,6 +4739,27 @@ impl Engine {
         maps.ranges_up_to(maps.mapped_pages).1 as u64
     }
 
+    /// **The bytes `takes` more pages or shadows map before they are taken** (one-budget mode): each take is the lowest free
+    /// page, so the arenas are mapped up to the `takes`-th free one, granules rounded. Zero where that one is mapped already
+    /// or no take is asked, and the next page's where fewer are free (such a take is refused by count).
+    #[must_use]
+    pub fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+        let Some(last) = takes.checked_sub(1) else {
+            return 0;
+        };
+        let page = self
+            .state_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .nth_free(last);
+        let maps = self
+            .state_maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        maps.ranges_up_to(page.map_or(maps.mapped_pages, |page| page as usize))
+            .1 as u64
+    }
+
     /// The bytes the attention pools hold mapped now over every cached layer (the whole reservation in every mode but the
     /// one-budget mode's, where it is the mapped granules).
     #[must_use]
@@ -4830,6 +4879,13 @@ impl Engine {
             pages::PageTake::NoPage => Err(EngineError(NO_STATE_PAGE.into())),
             pages::PageTake::NoRoom => Err(EngineError(NO_STATE_PAGE_ROOM.into())),
         }
+    }
+
+    /// The page the pass in flight reads and writes for seat `slot`: the copy a segment of a stopped call walks, or the
+    /// seat's own.
+    fn pass_page_of(&self, slot: usize) -> R<usize> {
+        let walked = self.cut.segment.as_ref().and_then(|cut| cut.page(slot));
+        walked.map_or_else(|| self.page_for(slot), |page| Ok(page as usize))
     }
 
     /// The page seat `slot` holds, if any.
@@ -6532,7 +6588,7 @@ impl Engine {
         // the recurrence kernels read a state-arena page a row: the seat's own, taken here at its first step
         let mut pages = Vec::with_capacity(rows.len().div_ceil(per_seat) * 4);
         for r in rows.iter().step_by(per_seat) {
-            pages.extend_from_slice(&(self.page_for(r.slot as usize)? as u32).to_le_bytes());
+            pages.extend_from_slice(&(self.pass_page_of(r.slot as usize)? as u32).to_le_bytes());
         }
         put(slots_d, slots, pages)?;
         // the host's tables hold a seat's row at `max_blocks`; the step uploads each row's first `table_stride`, a run
@@ -6702,10 +6758,10 @@ impl Engine {
 
     /// **Chooses the row stride of the pool table the step about to be written uploads and its launches read**
     /// ([`Self::table_stride`]); every road that writes a step's rows calls it first. A pass of several rows a seat
-    /// (`narrow`: a prompt pass) uploads its rows' tables at its own width, [`kv_stream::StreamAttention::table_blocks_for`] of its longest
+    /// (`narrow`: a prompt or a mixed pass) uploads its rows' tables at its own width, [`kv_stream::StreamAttention::table_blocks_for`] of its longest
     /// row (`prompt_positions`), not the whole window's (a 1,024-row pass of a 2,510-position prompt: 64 MiB at
     /// `max_blocks`, built and copied synchronously between passes, against 0.7 MB); a decode step (its graphs are
-    /// recorded over the stride), a verify and a mixed pass and a pass with a streamed row keep `max_blocks`. **A
+    /// recorded over the stride), a verify and a pass with a streamed row keep `max_blocks`. **A
     /// streamed engine's pass with no streamed row is narrow** (its plan is none: [`kv_stream::Streaming::streams_a_row`]),
     /// so a store or a tier opened beside the pool costs a prompt pass nothing until a row reaches it; a queued step
     /// chooses after its stream plan.
@@ -7225,6 +7281,7 @@ impl Engine {
         if prompt {
             self.admit_group_origin(rows.iter().step_by(per_seat).map(|row| row.position))?;
         }
+        self.drop_cut_before(prompt, rows);
         self.last_per_seat = per_seat;
         self.prompt_positions = rows.iter().map(|row| row.position + 1).max().unwrap_or(0);
         self.pass_firsts = rows
@@ -7250,7 +7307,7 @@ impl Engine {
         written?;
         self.launch_chain_ids(rows.len())?;
         if let Some((seat, _)) = self.pass_seat {
-            self.pass_page = self.page_for(seat)?;
+            self.pass_page = self.pass_page_of(seat)?;
         }
         let m = rows.len() as u32;
         // (a prompt row of one is not a recorded decode step: its recurrence is the prompt rule, and with the
@@ -7280,7 +7337,7 @@ impl Engine {
     fn step_queued(&mut self, rows: &[StepRow], per_seat: usize, picks: usize) -> R<()> {
         self.queue_step(rows, per_seat, picks)?;
         self.settle()?;
-        if self.dflash.is_some() {
+        if self.dflash.is_some() && !self.stops_short() {
             let runs: Vec<dflash::ContextRun> = rows
                 .chunks(per_seat)
                 .enumerate()
@@ -7416,8 +7473,13 @@ impl Engine {
             overlap_probe,
             halved,
             suppressed,
+            cut,
             ..
         } = self;
+        let span = cut
+            .segment
+            .as_ref()
+            .map_or(0..layers.len(), |segment| segment.layers.clone());
         let rope_mode = images.mode();
         let (buffers, stream) = (&*buffers, &*stream);
         // the stream the closures below queue on: the step's, or for a moment the lane's
@@ -7432,7 +7494,9 @@ impl Engine {
                 && runs_plan.is_none()
                 && per_seat == 1
         });
-        let mut delta_index = 0;
+        // the recurrent layers before the first one of this pass
+        let is_delta = |layer: &&Layer| matches!(layer.mixer, Mixer::Delta { .. });
+        let mut delta_index = layers[..span.start].iter().filter(is_delta).count();
         let EngineShape {
             hidden,
             q_heads,
@@ -8303,7 +8367,18 @@ impl Engine {
             )?;
             Ok(())
         };
-        {
+        // the rows a segment keeps for the next one of its call
+        let kept = |keep: bool| -> R<()> {
+            let bytes = (m * hidden) as usize * 4;
+            let kept = cut.kept.as_ref().ok_or("a segment without its kept rows")?;
+            let (from, to) = if keep { (x, kept) } else { (kept, x) };
+            let to = to.view(0, bytes).map_err(fail)?;
+            let from = from.view(0, bytes).map_err(fail)?;
+            from.copy_to_async(&to, stream).map_err(fail)
+        };
+        if span.start > 0 {
+            kept(false)?;
+        } else {
             let g = embedding_gather::launch_config(m, hidden).ok_or("gather launch")?;
             match embedding {
                 Table::Bf16(table) => kernels.gather.launch(
@@ -8776,7 +8851,8 @@ impl Engine {
             }
             _ => None,
         };
-        let mut captured = false;
+        // (the segments before this one captured their layers)
+        let mut captured = span.start > 0 && capture.is_some();
         if let Some(staging) = interior.as_ref() {
             // nothing of an earlier pass survives this one
             *staging
@@ -8785,7 +8861,7 @@ impl Engine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         let mut pending: Option<&DeviceBuffer> = None;
-        let mut attention_seen = 0_usize;
+        let mut attention_seen = span.start - delta_index;
         // a prompt pass only: every rank launches it (a decode step by rows may replay one rank's graph and not
         // another's, and a shadow's exchanges on one rank alone would pair with its peers' next ones)
         // (and any other pass closes what a refused pass left open)
@@ -8796,7 +8872,12 @@ impl Engine {
                 probe.close();
             }
         }
-        for (layer_index, layer) in layer_list.iter().enumerate() {
+        for (layer_index, layer) in layer_list
+            .iter()
+            .enumerate()
+            .take(span.end)
+            .skip(span.start)
+        {
             let probe_kind = if matches!(layer.mixer, Mixer::Attention { .. }) {
                 overlap_probe::ProbedLayer::Attention
             } else {
@@ -9648,7 +9729,7 @@ impl Engine {
                             if let Some(flash) = flash {
                                 launch_flash(flash, k_pool, v_pool)?;
                             } else if let Some(fd) = &kernels.flash_decode {
-                                pass_attention::PassAttention {
+                                let attention = pass_attention::PassAttention {
                                     runs: None,
                                     stream,
                                     fd,
@@ -9678,8 +9759,15 @@ impl Engine {
                                     select: None,
                                     store: None,
                                     slice: None,
+                                };
+                                match runs_plan.as_ref() {
+                                    Some(plan) => {
+                                        attention.pass_of_runs(k_pool, v_pool, ring, &plan.long)?;
+                                    }
+                                    None => {
+                                        attention.pass(k_pool, v_pool, ring, None)?;
+                                    }
                                 }
-                                .pass(k_pool, v_pool, ring, None)?;
                             } else {
                                 return Err("an attention the engine does not hold".into());
                             }
@@ -10034,12 +10122,15 @@ impl Engine {
                 || fuse_add && !*drafter_pass
                 || next_q8_norm
                 || next_fp8_norm)
-                && layer_index + 1 < layer_list.len()
+                && layer_index + 1 < span.end
             {
                 pending = Some(&tmp);
             } else {
                 add(&x, &tmp, m * hidden)?;
             }
+        }
+        if span.end < layer_list.len() {
+            return kept(true);
         }
         if let Some((_, _, halved)) = halves {
             // the last layer's halves gathered the residual rows on the side (the head's gather on the legacy stream would
@@ -10309,6 +10400,7 @@ const fn mixed_run_chunk_min() -> u32 {
 }
 
 /// The rows `first..first + count` of a buffer of `floats` 4-byte values a row, as a launch argument.
+#[track_caller]
 pub(crate) fn rows_of(
     buffer: &DeviceBuffer,
     floats: usize,
@@ -11194,10 +11286,10 @@ impl EngineShape {
                 ..tenta_pool_runtime::WorkingParts::default()
             };
         }
-        let mut pass_scratch = held::held_allocations(
-            self.step_buffer_sizes(limits, target, state_value_bytes),
-            integrated,
-        );
+        let mut sizes = self.step_buffer_sizes(limits, target, state_value_bytes);
+        let kept = prompt_cut::kept_bytes(self, limits, mode == PoolMode::OneBudget);
+        sizes.extend(Some(kept).filter(|bytes| *bytes > 0));
+        let mut pass_scratch = held::held_allocations(sizes, integrated);
         // under one byte budget with the lanes records of `P` (ruling 3, `verify::VERIFY_LANES_ARE_RECORDS`, off) the
         // working set prices the saved sets and run arrays alone: every lane is a seat's record, priced by its seat
         let lanes = verify_working_bytes(
@@ -11733,6 +11825,70 @@ mod tests {
         assert!(flash_decode_grid(&ampere, 8, 16_000) > 8);
     }
 
+    /// **No pass asks for more of the one-row attention's workspace than the load allocates, and the load allocates no more
+    /// than it is priced at**: on every architecture, under either accumulation, for every pass width up to 1,024 rows, a
+    /// mixed round's piece of 64, 128 and 256 prompt rows beside 0 to 32 decode rows among them. The pass and the load read
+    /// the same figure a row ([`FlashDecodePlan::row_floats`]).
+    ///
+    /// **Mutation caught:** the GB10's allocation capped at the figure of sm_89's plan, whose splits fill less of the budget: a
+    /// piece of 256 rows of Qwen3.8 27B asked 50,319,360 B of 50,069,760.
+    #[test]
+    fn every_pass_launches_within_the_workspace_the_load_is_priced_at() {
+        let pieces = [64, 128, 256].map(|piece| [0, 1, 8, 31, 32].map(|riders| piece + riders));
+        let mut failed_once = false;
+        for target in Target::ALL {
+            for (head_dim, q_heads, kv_heads) in [
+                (128, 32, 8),
+                (256, 8, 2),
+                (256, 16, 2),
+                (256, 16, 4),
+                (256, 24, 4),
+                (256, 24, 8),
+                (128, 16, 2),
+                (256, 6, 1),
+            ] {
+                for max_blocks in [128, 512, 2_048, 16_384, 65_536] {
+                    for max_rows in [64, 256, 512, 1_024] {
+                        for attention_accumulate in [
+                            None,
+                            Some(paged_flash::AttentionAccumulate::F16),
+                            Some(paged_flash::AttentionAccumulate::F32),
+                        ] {
+                            let limits = EngineLimits {
+                                seats: 32,
+                                pool_blocks: max_blocks,
+                                max_blocks,
+                                max_rows,
+                                verify_lanes: 0,
+                                state_pages: 0,
+                                attention_accumulate,
+                            };
+                            let model = (head_dim, q_heads, kv_heads);
+                            let plan =
+                                flash_decode_plan(target, head_dim, q_heads, kv_heads, &limits)
+                                    .expect("a plan");
+                            let held = flash_decode_allocation(
+                                target, head_dim, q_heads, kv_heads, &limits,
+                            );
+                            let priced = flash_decode_bytes(head_dim, q_heads, kv_heads, &limits);
+                            assert!(held <= priced, "{target:?} {model:?} {held} {priced}");
+                            for rows in (1..=max_rows as u32).chain(pieces.into_iter().flatten()) {
+                                let asked = plan.launch_floats(q_heads, head_dim, rows) as u64 * 4;
+                                assert!(
+                                    asked <= held,
+                                    "{target:?} {model:?}, window {max_blocks} blocks, {rows} of {max_rows} rows: \
+                                     {asked} B asked, {held} B held"
+                                );
+                                failed_once |= asked == 50_319_360;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed_once, "the case that failed is among them");
+    }
+
     /// The working set of the one-row attention is what it was with the old 48 MiB launch (the larger of the decode
     /// workspace and the prompt tile workspace in records of `f32` columns), whatever the window and the rows, while a
     /// launch of the widest plan carries eight rows or more; records of half columns carry the same rows a launch.
@@ -11778,26 +11934,10 @@ mod tests {
                         state_pages: 0,
                         attention_accumulate: None,
                     };
-                    // the placement's figure is the old one, byte for byte, on every target ...
-                    assert_eq!(
-                        flash_decode_bytes(head_dim, q_heads, kv_heads, &limits),
-                        old_bytes(head_dim, q_heads, kv_heads, &limits),
-                        "{q_heads}x{head_dim} window {max_blocks} blocks, {max_rows} rows"
-                    );
-                    // ... what sm_86 allocates, and no more than it on the GB10 (head-group prompt tiles)
+                    // sm_86 allocates the widest plan's figure, byte for byte,
                     assert_eq!(
                         flash_decode_allocation(Target::Sm86, head_dim, q_heads, kv_heads, &limits),
                         old_bytes(head_dim, q_heads, kv_heads, &limits),
-                    );
-                    assert!(
-                        flash_decode_allocation(
-                            Target::Sm121a,
-                            head_dim,
-                            q_heads,
-                            kv_heads,
-                            &limits
-                        ) <= old_bytes(head_dim, q_heads, kv_heads, &limits),
-                        "{q_heads}x{head_dim} window {max_blocks} blocks, {max_rows} rows"
                     );
                     // ... and a decode launch carries the same rows in records of half columns
                     let rows = |accumulate| {

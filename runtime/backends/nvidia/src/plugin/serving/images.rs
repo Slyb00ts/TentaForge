@@ -191,7 +191,8 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// **Names the image rows of a packed prompt call to an engine that reads them in place**, before anything asks whether
     /// the call goes on. Answers what the call leaves its seats once it has run whole; a call that stops leaves them as they
-    /// stood ([`Self::hold_image_rows`]).
+    /// stood ([`Self::hold_image_rows`]). Any other engine is given such a call only where it holds no image row, and is
+    /// named nothing.
     ///
     /// # Errors
     /// As [`plan_pass`].
@@ -199,7 +200,7 @@ impl<E: StepEngine> ServedModel<E> {
         &mut self,
         runs: &[MixedRun<'_>],
     ) -> NvidiaResult<Vec<(usize, SeatImages)>> {
-        let Some(images) = &self.images else {
+        let Some(images) = self.images.as_ref().filter(|images| images.link.placed) else {
             return Ok(Vec::new());
         };
         let seats = runs.iter().map(|run| run.slot as usize);

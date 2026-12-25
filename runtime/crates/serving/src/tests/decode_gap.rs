@@ -405,7 +405,7 @@ fn mixed_beside_long(gap: Option<Duration>) -> Mixed {
     let mut world = ConcurrentWorld::wide(steps, true, 2).expect("a two-seat world");
     world.serving.set_prefill_slice(Duration::from_millis(240));
     world.serving.set_rules(&BackendRules {
-        mixed: Some(MixedRounds { pass_rows: 512 }),
+        mixed: Some(MixedRounds::whole(512)),
         decode_gap: gap,
         ..BackendRules::UNBATCHED
     });
@@ -571,6 +571,54 @@ fn a_held_cut_goes_on_when_its_decoders_have_ended() {
         "the whole prompt is written: {} chunks",
         written.len()
     );
+}
+
+/// **A prompt call stopped at a layer's end fills no other** ([`ConcurrentServing::prompts_fill_a_call`]): its rows are
+/// written with it, so a request that waits to be seated still finds room in the call behind it. Chunks and calls of 128
+/// rows, each stopped ten times beside a decoder: with one chunk held, the prompt fills the next call from 256 rows left.
+///
+/// **Mutation caught.** The held rows counted as the next call's: with 128 to 255 rows left the seating ends one call early.
+#[test]
+fn a_held_calls_rows_do_not_fill_the_call_behind_it() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600], vec![1, 0, 1, 0]])
+        .pausing_prefill(Duration::from_millis(20))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(10);
+    let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(50)),
+        prompt_cut: Some(256),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    world.seat(&prompt_of(60)).expect("the prompt, seat 1");
+    let (mut held, mut all) = (Vec::new(), 0);
+    while world.serving.in_flight() == 2 {
+        world.advance().expect("a turn");
+        let written = world.serving.prompt_positions_written();
+        all = all.max(written);
+        if world.steps.borrow().held_cut.is_some() {
+            held.push((written, world.serving.prompts_fill_a_call()));
+        }
+    }
+    let left = |written| all - written;
+    assert!(
+        held.iter()
+            .any(|(written, _)| (128..256).contains(&left(*written))),
+        "a cut was held with the last but one chunk"
+    );
+    for (written, fills) in held {
+        assert_eq!(fills, left(written) >= 256, "{} rows left", left(written));
+    }
 }
 
 /// Two prompts packed on a driver whose calls carry up to 512 rows (four 128-token chunks), each chunk 150 us a token;

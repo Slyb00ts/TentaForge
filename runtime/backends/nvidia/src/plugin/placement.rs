@@ -4433,9 +4433,10 @@ mod tests {
     /// to the byte, every part adding up to the budget, against what NVIDIA's own arithmetic answered before it (one
     /// figure rounded once to the page, a fixed allocation count of 30 and two a recurrent layer, the seats' state
     /// pages and every engine but the hybrid one unattributed). **The 27B under one budget on the 3090** (1 x 2,048, a
-    /// pass of 256): 30 allocations (126 before), 5,826,428,928 B (5,826,424,832: the image rows' and the graphs'
-    /// allocations each in whole pages, 3,072 and 1,432 B, one page past the one rounding of their sum), pass scratch
-    /// 5,732,048,896 and graphs 94,380,032 (by the same pages). **The 27B in a pool of seats on the 4090** (8 x 4,096,
+    /// pass of 256): 31 allocations (126 before), 5,832,720,384 B (5,826,424,832 before: the image rows' and the graphs'
+    /// allocations each in whole pages, 3,072 and 1,432 B, one page past the one rounding of their sum, and the 6,291,456 B
+    /// a prompt pass that stops at a layer's end keeps its rows in, `prompt_cut::kept_bytes`), pass scratch 5,738,340,352
+    /// and graphs 94,380,032 (by the same pages). **The 27B in a pool of seats on the 4090** (8 x 4,096,
     /// 8 lanes): 128 allocations (126), 3,750,076,416 B (3,750,072,320), the eight seats' state and window pages now
     /// the pass scratch's (3,193,446,400, 1,922,569,216 before) and the runtime overhead the code's. **Whisper base on
     /// the 3090** (8 x 4,096, 8 lanes): the dense engine's buffers and the encoder's, two allocations, 643,907,584 B
@@ -4469,7 +4470,7 @@ mod tests {
                     None,
                     (8, 6),
                 ),
-                (30, 5_826_428_928, 5_732_048_896, 94_380_032, 0, 261_639_172),
+                (31, 5_832_720_384, 5_738_340_352, 94_380_032, 0, 261_639_172),
             ),
             (
                 at(PoolMode::Seats, &qwen38(), (8, 4_096, 256), Some(8), (8, 9)),

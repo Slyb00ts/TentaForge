@@ -3459,6 +3459,166 @@ fn a_mixed_passs_runs_answer_their_own_passes_bits() {
     }
 }
 
+/// The prompt cut into pieces: two chunks of 1,024 rows and a tail that ends one row past a piece.
+const PIECED_PROMPT: usize = 2_561;
+/// The rows of the passes' pieces, in turn (`MixedRounds::piece` and wider), last a width that changes from pass to pass, as
+/// it does where decode rows join.
+const PIECES: [&[usize]; 5] = [&[64], &[128], &[256], &[512], &[240, 480, 64, 512]];
+
+/// **A prompt written in pieces beside decode rows answers its whole passes' bits** (`MixedRounds::piece` on the dense
+/// engine; ignored: a card and the 12B, the 31B Q4_0 or the 31B NVFP4 release, each where present). A prompt of
+/// [`PIECED_PROMPT`] tokens, past the sliding window, in pieces of each width of [`PIECES`], the last of a chunk as short as
+/// one row, with a decode row of a short seat and of one past the window in every pass: its last row and its next decodes
+/// are those of passes of 1,024 rows alone, and every decode row is its lone step's. The NVFP4 release runs its served roads
+/// too on sm_121a: the BF16 activations and the pool of E4M3 codes.
+#[test]
+#[ignore = "a card and the 12B, the 31B Q4_0 or the 31B NVFP4 release"]
+fn a_prompt_in_pieces_beside_decode_rows_answers_its_whole_passes_bits() {
+    use tenta_backend_nvidia::engine::MixedRun;
+    const DECODERS: [(u32, usize); 2] = [(0, 40), (2, 1_300)];
+    const PIECED: u32 = 1;
+    let card = card();
+    let mut roads: Vec<(&'static str, &'static str)> =
+        present(&[MODEL_12B, MODEL_31B, MODEL_31B_NVFP4])
+            .into_iter()
+            .map(|model| (model, "exact"))
+            .collect();
+    if target(&card) == Target::Sm121a && !present(&[MODEL_31B_NVFP4]).is_empty() {
+        roads.extend([(MODEL_31B_NVFP4, "bf16"), (MODEL_31B_NVFP4, "codes")]);
+    }
+    assert!(!roads.is_empty(), "no Gemma 4 with a mixed pass is here");
+    for (model, road) in roads {
+        let image = Image::of(model);
+        let max_blocks = (PIECED_PROMPT + 32).div_ceil(16);
+        let limits = EngineLimits {
+            seats: SEATS,
+            pool_blocks: SEATS * image.lanes() * max_blocks,
+            max_blocks,
+            max_rows: 1_088,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut engine = match road {
+            "bf16" => image.engine_bf16(&card, limits, None, 0),
+            "codes" => image.engine_codes(
+                &card,
+                limits,
+                None,
+                tenta_device::plugin::repr::precision_role::WEIGHT_COPY_HEAD,
+            ),
+            _ => image.engine_with(&card, limits, None),
+        };
+        let tokens = prompt(97, PIECED_PROMPT);
+        // a prompt in passes of 1,024 rows alone: its last row
+        let whole = |engine: &mut DenseEngine, slot: u32, tokens: &[u32]| -> Vec<u32> {
+            let mut first = 0;
+            while first < tokens.len() {
+                let width = (tokens.len() - first).min(1_024);
+                let ends = first + width == tokens.len();
+                hold_rings(engine, slot as usize, first, width, max_blocks);
+                engine
+                    .step_reading(
+                        &rows_of(slot, &tokens[first..first + width], first),
+                        width,
+                        if ends { RowsRead::Last } else { RowsRead::None },
+                    )
+                    .expect("a whole pass");
+                if ends {
+                    return bits(&engine.logits(width - 1).expect("the prompt's last row"));
+                }
+                first += width;
+            }
+            unreachable!("a prompt has rows")
+        };
+        let decoded = |slot: u32, pass: usize| 1_000 + 37 * slot + pass as u32;
+        let lone = |engine: &mut DenseEngine, slot: u32, at: usize, token: u32| -> Vec<u32> {
+            hold_rings(engine, slot as usize, at, 1, max_blocks);
+            let row = StepRow {
+                slot,
+                token,
+                position: at as u32,
+            };
+            engine.step(&[row], 1).expect("a decode row alone");
+            bits(&engine.logits(0).expect("its row"))
+        };
+        let next = |engine: &mut DenseEngine| -> Vec<Vec<u32>> {
+            (0..4)
+                .map(|step| lone(engine, PIECED, PIECED_PROMPT + step, 7_000 + step as u32))
+                .collect()
+        };
+        let last = whole(&mut engine, PIECED, &tokens);
+        let after = next(&mut engine);
+        let passes = PIECED_PROMPT.div_ceil(PIECES[0][0]);
+        let mut alone = Vec::new();
+        for (slot, length) in DECODERS {
+            whole(&mut engine, slot, &prompt(90 + slot, length));
+            alone.push(
+                (0..passes)
+                    .map(|pass| lone(&mut engine, slot, length + pass, decoded(slot, pass)))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for widths in PIECES {
+            for (slot, length) in DECODERS {
+                whole(&mut engine, slot, &prompt(90 + slot, length));
+            }
+            let (mut first, mut pass) = (0, 0);
+            while first < PIECED_PROMPT {
+                // as the planner cuts: up to the chunk's end or the prompt's
+                let chunk = (first - first % 1_024 + 1_024).min(PIECED_PROMPT);
+                let width = widths[pass % widths.len()].min(chunk - first);
+                hold_rings(&mut engine, PIECED as usize, first, width, max_blocks);
+                let ids = DECODERS.map(|(slot, _)| [decoded(slot, pass)]);
+                let mut runs = vec![MixedRun {
+                    slot: PIECED,
+                    first: first as u32,
+                    tokens: &tokens[first..first + width],
+                    decode: false,
+                }];
+                for (&(slot, length), token) in DECODERS.iter().zip(&ids) {
+                    hold_rings(&mut engine, slot as usize, length + pass, 1, max_blocks);
+                    runs.push(MixedRun {
+                        slot,
+                        first: (length + pass) as u32,
+                        tokens: token,
+                        decode: true,
+                    });
+                }
+                let width_rows = width as u32;
+                engine
+                    .step_runs(&runs, &[width_rows - 1, width_rows, width_rows + 1])
+                    .expect("a pass with a piece");
+                let name = format!("{model} {road}, pieces of {widths:?}, pass {pass}");
+                for (at, alone) in alone.iter().enumerate() {
+                    assert_eq!(
+                        bits(&engine.head_logits(1 + at).expect("a decode row")),
+                        alone[pass],
+                        "{name}: decode row {at} against its lone step"
+                    );
+                }
+                first += width;
+                if first == PIECED_PROMPT {
+                    assert_eq!(
+                        bits(&engine.head_logits(0).expect("the prompt's last row")),
+                        last,
+                        "{name}: the prompt's last row against whole passes"
+                    );
+                }
+                pass += 1;
+            }
+            assert_eq!(
+                next(&mut engine),
+                after,
+                "{model} {road}, pieces of {widths:?}: the next decodes"
+            );
+            println!(
+                "{model} {road}: {pass} passes with pieces of {widths:?} rows, the whole passes' bits"
+            );
+        }
+    }
+}
+
 /// **The BF16 activation road on Gemma 4 31B NVFP4 is bit-invariant across solo/batch/chunked/mixed/packed/verify/cut**
 /// (ignored: card 0 and the NVFP4 31B release).
 #[test]

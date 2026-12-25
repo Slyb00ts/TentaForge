@@ -99,7 +99,7 @@ impl Setup {
     }
 }
 
-const ON: Option<MixedRounds> = Some(MixedRounds { pass_rows: 512 });
+const ON: Option<MixedRounds> = Some(MixedRounds::whole(512));
 
 /// Seats `setup.decoders` short requests, steps until each decodes, then seats the prompts and
 /// drains; answers what the executor saw.
@@ -400,7 +400,7 @@ fn a_mixed_call_fills_the_pass_and_never_passes_it() {
         let mixed = run(Setup::new(
             4,
             &[20, 20, 20, 20],
-            Some(MixedRounds { pass_rows }),
+            Some(MixedRounds::whole(pass_rows)),
         ));
         assert!(!mixed.mixed_calls.is_empty());
         for (chunks, steps) in &mixed.mixed_calls {
@@ -435,11 +435,7 @@ fn a_mixed_call_fills_the_pass_and_never_passes_it() {
 #[test]
 fn a_pass_too_narrow_for_the_head_and_the_riders_declines_by_name() {
     let today = run(Setup::new(3, &[70, 70], None));
-    let narrow = run(Setup::new(
-        3,
-        &[70, 70],
-        Some(MixedRounds { pass_rows: 128 }),
-    ));
+    let narrow = run(Setup::new(3, &[70, 70], Some(MixedRounds::whole(128))));
     assert!(
         narrow.counts.declined_narrow > 0,
         "no narrow pass was counted: {:?}",
@@ -493,7 +489,7 @@ fn a_mixed_round_carries_as_many_chunks_as_its_slice() {
         ..Setup::new(3, &[70, 70, 70], mixed)
     };
     let today = run(setup(None));
-    let mixed = run(setup(Some(MixedRounds { pass_rows: 160 })));
+    let mixed = run(setup(Some(MixedRounds::whole(160))));
     assert!(mixed.counts.rounds > 0, "nothing mixed: {:?}", mixed.counts);
     assert!(
         mixed.counts.chunks >= 2 * mixed.counts.rounds,
@@ -514,6 +510,182 @@ fn a_mixed_round_carries_as_many_chunks_as_its_slice() {
     assert_eq!(mixed.chunks, today.chunks);
 }
 
+/// **A round that carries a piece** (`MixedRounds::piece`): every mixed call holds at most the piece's prompt rows,
+/// whole groups of 16 where it cuts a chunk, no other prompt call runs in its round however long the slice is, every
+/// pinned end of today's chunks is an end of the pieces, only the prompt's end decides, and every answer and region is
+/// today's.
+///
+/// **Mutation (run).** Let the slice go on behind the piece (drop `end_after |= pieces` in `mixed_round`): a round makes
+/// more than one call and this fails.
+#[test]
+fn a_round_carries_a_piece_of_a_chunk_and_no_answer_changes() {
+    let setup = |mixed| Setup {
+        slice: Duration::from_millis(40),
+        pause: Duration::from_millis(5),
+        ..Setup::new(3, &[70, 50, 3], mixed)
+    };
+    let today = run(setup(None));
+    let pieces = run(setup(Some(MixedRounds {
+        pass_rows: 512,
+        piece: Some(tenta_schedule::planner::Piece {
+            least: 40,
+            tile: 16,
+            group: 16,
+            floor: true,
+        }),
+    })));
+    assert!(pieces.counts.rounds > 0, "nothing mixed");
+    assert_eq!(
+        pieces.counts.calls, pieces.counts.rounds,
+        "a round made another prompt call behind its piece"
+    );
+    let mut cut = 0;
+    for (chunks, _) in &pieces.mixed_calls {
+        let rows: usize = chunks.iter().map(|(_, _, rows, _)| *rows).sum();
+        assert!(rows <= 40, "a call past the piece: {chunks:?}");
+        for &(_, first, rows, decides) in chunks {
+            let pinned = decides || (first as usize + rows).is_multiple_of(128);
+            assert!(pinned || rows.is_multiple_of(16), "{chunks:?}");
+            cut += usize::from(!pinned);
+        }
+    }
+    assert!(cut > 10, "too few chunks were cut to test the rule: {cut}");
+    let ends = |chunks: &[(u64, usize, bool)]| -> Vec<(u64, bool)> {
+        chunks
+            .iter()
+            .map(|(first, rows, decides)| (first + *rows as u64, *decides))
+            .collect()
+    };
+    for (seat, (pieces, today)) in pieces.chunks.iter().zip(&today.chunks).enumerate() {
+        let of_the_pieces = ends(pieces);
+        for end in ends(today) {
+            assert!(
+                of_the_pieces.contains(&end),
+                "seat {seat} lost the pinned end {end:?}"
+            );
+        }
+    }
+    assert_eq!(pieces.answers, today.answers);
+    assert_eq!(pieces.regions, today.regions);
+}
+
+/// **A prompt written in pieces keeps the ring room it was promised, on a full pool with a request waiting**: the lanes of
+/// Gemma 4 31B, every count of decode rows beside the pieces, and the pieces of a GB10, an RTX 3090 and an M5 Max. A pool of
+/// rings reads a run of at most 16 rows as a decode run and gives back what a decoder does not need, so no piece may be that
+/// short and none may leave so little of its chunk: the waiting request would take the room, and the prompt's next piece
+/// would be refused behind it.
+///
+/// **Mutation (run).** Let a piece leave 16 rows of its chunk (`DECODE_RUN_ROWS + 1` taken from `Piece::of_chunk`): 240 of 256
+/// rows are written beside 16 decode rows, and the last 16 give the room away.
+#[test]
+fn a_prompt_in_pieces_gives_no_ring_room_to_the_queue() {
+    use tenta_cache::{BlockTable, CacheGeometry};
+    use tenta_pool_runtime::{KvRows, SeatLanes};
+    use tenta_schedule::planner::{ChunkReady, Piece, pack_mixed};
+    const BLOCK: usize = 16;
+    const PROMPT: usize = 2_048;
+    let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .remove(3);
+    let kinds = KvRows::of(&shape).expect("rows").lanes();
+    let piece = |least, tile| Piece {
+        least,
+        tile,
+        group: BLOCK,
+        floor: true,
+    };
+    for (chunk, piece) in [
+        (256, piece(224, 256)),
+        (512, piece(224, 256)),
+        (256, piece(64, 64)),
+        (512, piece(64, 64)),
+        (512, piece(120, 128)),
+    ] {
+        for riders in 1..=64 {
+            let mut lanes = SeatLanes::of(&kinds, BLOCK, 2, chunk).expect("lanes");
+            let geometry =
+                CacheGeometry::new(2 * PROMPT, lanes.regions(), 8, BLOCK).expect("a geometry");
+            let blocks = geometry.whole_blocks().expect("its blocks");
+            let mut table = BlockTable::pooled(geometry, blocks).expect("a pool");
+            lanes.reserve(&mut table, 0, PROMPT).expect("promised");
+            let promised = |lanes: &SeatLanes, table: &BlockTable| -> usize {
+                (0..lanes.lanes())
+                    .map(|lane| table.promised(lanes.region(0, lane)).expect("a promise"))
+                    .sum()
+            };
+            let room = promised(&lanes, &table);
+            table.limit_blocks(room).expect("a full pool");
+            let mut at = 0;
+            while at < PROMPT {
+                let ready = ChunkReady {
+                    tokens: chunk - at % chunk,
+                    grid: chunk,
+                };
+                let round = Piece {
+                    least: piece.beside(riders),
+                    ..piece
+                };
+                let call = pack_mixed([Some(ready)], chunk, Some(round), 64).expect("a chunk");
+                let &[(_, rows)] = call.as_slice() else {
+                    panic!("no piece of {ready:?} beside {riders} decode rows");
+                };
+                let end = at + rows;
+                lanes.word_of_run(&mut table, 0, rows).expect("its room");
+                lanes.map_and_rows(&mut table, 0, end).expect("mapped");
+                let mark = lanes.mark(0, end, end);
+                lanes.commit(&mut table, mark).expect("committed");
+                assert_eq!(
+                    promised(&lanes, &table),
+                    room,
+                    "{rows} rows at {at} beside {riders}, chunks of {chunk}"
+                );
+                assert!(
+                    lanes.reserve(&mut table, 1, 256).is_err(),
+                    "the queue took a half-written prompt's room at {end}"
+                );
+                at = end;
+            }
+        }
+    }
+}
+
+/// **The starvation guard counts a prompt's chunks, not its pieces**: of four prompts of three chunks, the later the
+/// shorter, the shortest is written to its end before a third prompt has its first row, as it is where every slice is a
+/// chunk. The call that ends a chunk may start the next prompt with the rows left.
+///
+/// **Mutation (run).** Put every seat of a mixed call into `slice.written`: the prompts passed over for the shortest go
+/// first after three pieces and all four are written in turns.
+#[test]
+fn pieces_do_not_write_the_prompts_in_turns() {
+    let pieces = run(Setup::new(
+        3,
+        &[50, 48, 46, 44],
+        Some(MixedRounds {
+            pass_rows: 512,
+            piece: Some(tenta_schedule::planner::Piece {
+                least: 40,
+                tile: 16,
+                group: 16,
+                floor: true,
+            }),
+        }),
+    ));
+    let mut begun = Vec::new();
+    let mut ended = false;
+    for &(seat, _, _, decides) in pieces.mixed_calls.iter().flat_map(|(chunks, _)| chunks) {
+        if !begun.contains(&seat) {
+            begun.push(seat);
+        }
+        ended = decides;
+        if ended {
+            break;
+        }
+    }
+    assert!(ended, "no prompt ended in a mixed call");
+    assert!(begun.len() <= 2, "written in turns: {begun:?}");
+    assert_eq!(begun.first(), Some(&6), "the shortest first");
+}
+
 /// **First tokens come no later than today's, counted in device passes**: each prompt commits its
 /// first token after no more prefill calls and decode rounds than today's round takes, because a
 /// mixed round writes a slice's chunks and its decode rows cost no pass of their own.
@@ -528,7 +700,7 @@ fn first_tokens_are_no_later_than_todays_in_passes() {
         ..Setup::new(3, &[70, 70, 70], mixed)
     };
     let today = run(setup(None));
-    let mixed = run(setup(Some(MixedRounds { pass_rows: 160 })));
+    let mixed = run(setup(Some(MixedRounds::whole(160))));
     assert!(mixed.counts.rounds > 0);
     for (prompt, (mixed_passes, today_passes)) in mixed
         .first_token_passes
@@ -600,7 +772,7 @@ fn a_long_prompt_is_not_starved_on_mixed_calls() {
     let mixed = run(Setup::new(
         1,
         &[70, 20, 20, 20, 20],
-        Some(MixedRounds { pass_rows: 200 }),
+        Some(MixedRounds::whole(200)),
     ));
     let heads: Vec<u32> = mixed
         .mixed_calls
@@ -653,7 +825,7 @@ fn a_prompt_a_mixed_call_wrote_takes_its_first_token_before_the_next_call() {
     // one chunk a call beside the decode rows, so the prompts take several mixed calls
     world.serving.set_rules(&crate::concurrent::BackendRules {
         prefill_call_rows: 256,
-        mixed: Some(MixedRounds { pass_rows: 200 }),
+        mixed: Some(MixedRounds::whole(200)),
         ..crate::concurrent::BackendRules::UNBATCHED
     });
     world.seat(&prompt_of(1)).expect("a decoder");
@@ -977,7 +1149,7 @@ fn riders_step_plain_where_their_round_rides_a_prompts_call() {
         unmixed.drafted_beside
     );
     // a pass of 32 rows holds no chunk of the prompt (128 a chunk, its tail 36) beside the two riders
-    let narrow = speculating_riders(true, Some(MixedRounds { pass_rows: 32 }), false, true);
+    let narrow = speculating_riders(true, Some(MixedRounds::whole(32)), false, true);
     assert_eq!(narrow.answers, plain, "an answer moved");
     assert_eq!(narrow.counts.rounds, 0, "{:?}", narrow.counts);
     assert!(narrow.counts.declined > 0, "{:?}", narrow.counts);
@@ -1124,7 +1296,7 @@ fn a_round_beside_a_prompt_states_the_call_after_it() {
     );
     assert_eq!(mixed_answers, today_answers, "an answer moved");
     // a pass of 32 rows holds no chunk of the prompt (128 a chunk, its tail 36) beside the two riders
-    let (narrow, narrow_answers, narrow_counts) = run(Some(MixedRounds { pass_rows: 32 }));
+    let (narrow, narrow_answers, narrow_counts) = run(Some(MixedRounds::whole(32)));
     assert!(narrow_counts.declined_narrow > 0, "{narrow_counts:?}");
     assert!(
         narrow.iter().any(|(prefilling, _)| *prefilling)

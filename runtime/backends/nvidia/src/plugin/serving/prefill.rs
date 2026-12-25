@@ -13,8 +13,9 @@
 //! rule, attention, cache append) each run over their own seat's rows with the seat's own state and table.
 //!
 //! The engine's pass carries `per_seat` consecutive rows for each seat, so chunks of one length share a pass; a
-//! chunk of another length goes in a pass of its own length. Chunks beyond the pass's rows fill further passes. An engine
-//! that packs prompts ([`StepEngine::packs_prompts`]) takes the prompt chunks of a call whole and cuts the passes itself.
+//! chunk of another length goes in a pass of its own length, or beside the others where the engine folds runs of any
+//! length ([`StepEngine::mixed_pass`]). Chunks beyond the pass's rows fill further passes. An engine that packs prompts
+//! ([`StepEngine::packs_prompts`]) takes the prompt chunks of a call whole and cuts the passes itself.
 //!
 //! **A chunk's class is the word's, never its width** (ABI 65): a chunk marked `PREFILL_CHUNK_DECODE_ROW` (a mixed
 //! round's decode row) is a decode step of its seat, its recurrence the per-token rule; every other chunk, a one-token
@@ -88,11 +89,29 @@ enum Together {
     Prompts(Option<Duration>),
 }
 
-/// The chunks that share one pass, by index into the call: one length and one class.
+/// Chunks of one length and one class, by index into the call, that fit one pass.
 struct Group {
     len: usize,
     decode: bool,
     members: Vec<usize>,
+}
+
+/// **The passes of a call whose rows are past one pass**: each group a pass of its own, or, where the engine folds runs of
+/// any length (`folds`), beside the first groups that leave it room within `pass_rows`. A pass reads every weight once
+/// whatever it carries: four prompts of four lengths around 158 tokens took four passes of 130 ms on a GB10, and take two.
+fn shared_passes(groups: Vec<Group>, folds: bool, pass_rows: usize) -> Vec<Vec<Group>> {
+    let rows_of = |group: &Group| group.len * group.members.len();
+    let mut passes: Vec<Vec<Group>> = Vec::new();
+    for group in groups {
+        let room = passes.iter_mut().find(|pass| {
+            folds && rows_of(&group) + pass.iter().map(rows_of).sum::<usize>() <= pass_rows
+        });
+        match room {
+            Some(pass) => pass.push(group),
+            None => passes.push(vec![group]),
+        }
+    }
+    passes
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -243,8 +262,10 @@ impl<E: StepEngine> ServedModel<E> {
             && total_rows <= self.prompt_pass_rows()
             && self.engine.mixed_pass()
             && !images_involved;
-        // an engine that cuts a call into passes of its own takes every call of prompt rows, under the call's cut budget
-        let packs = self.engine.packs_prompts()
+        // an engine that takes a call's prompt rows together runs them under the call's cut budget
+        let packs = self
+            .engine
+            .packs_prompts(total_rows, self.prompt_cut.is_some())
             && (!images_involved || self.images_run_as_text())
             && chunks.iter().all(|chunk| !chunk.decode_row);
         let together = if packs {
@@ -278,7 +299,11 @@ impl<E: StepEngine> ServedModel<E> {
         let through = reaches.iter().map(|&(_, reach)| reach).max().unwrap_or(0);
         self.retake_staging_windows(&prompts, &reaches, through)?;
         if let Some(road) = together {
-            return self.prefill_together(chunks, &seats, &destination, road, rows, answers);
+            if matches!(road, Together::Prompts(Some(_))) {
+                self.make_cut_room(&seats)?;
+            }
+            let every: Vec<&PrefillChunkIn> = chunks.iter().collect();
+            return self.prefill_together(&every, &seats, &destination, road, rows, answers);
         }
         // **a lone prompt chunk under a cut budget** (ABI 80): one chunk of prompt rows, no image, on an engine that cuts
         // over this pool's lanes; every other call runs its passes whole
@@ -290,6 +315,7 @@ impl<E: StepEngine> ServedModel<E> {
                 && self.engine.cuts_prompt_passes(self.seats.lanes() > 1)
         });
         if let Some(budget) = cut {
+            self.make_cut_room(&seats)?;
             self.prefill_cut(&chunks[0], destination[0], budget, rows, answers)?;
             return Ok(deciding as u64);
         }
@@ -320,7 +346,24 @@ impl<E: StepEngine> ServedModel<E> {
                 rows_partial(refusal)
             }
         };
-        for group in &groups {
+        let folds = self.engine.mixed_pass() && !images_involved;
+        if folds {
+            // refused before any effect, as above
+            for &seat in &seats {
+                self.not_pending(seat)?;
+            }
+        }
+        for pass in shared_passes(groups, folds, self.prompt_pass_rows()) {
+            let [group] = pass.as_slice() else {
+                let members = pass.iter().flat_map(|group| &group.members);
+                let (own, (own_seats, own_answers)): (Vec<_>, (Vec<_>, Vec<_>)) = members
+                    .map(|&at| (&chunks[at], (seats[at], destination[at])))
+                    .unzip();
+                let road = Together::Mixed;
+                self.prefill_together(&own, &own_seats, &own_answers, road, rows, answers)?;
+                ran = true;
+                continue;
+            };
             let started = Instant::now();
             let members: Vec<usize> = group.members.iter().map(|at| seats[*at]).collect();
             if group.len > self.prompt_pass_rows() {
@@ -548,7 +591,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// committed, or a refusal met in its passes ([`rows_partial`]).
     fn prefill_together(
         &mut self,
-        chunks: &[PrefillChunkIn],
+        chunks: &[&PrefillChunkIn],
         seats: &[usize],
         destination: &[Option<Answer>],
         road: Together,
@@ -609,7 +652,20 @@ impl<E: StepEngine> ServedModel<E> {
                 let stopped = match road {
                     Together::Mixed => served.engine.step_runs(&runs, &heads).map(|()| false),
                     Together::Prompts(budget) => {
-                        served.engine.step_prompts(&runs, &deciding, budget)
+                        // as on the road of passes by length: a call every chunk of which ends a ring before its
+                        // prompt's end is passed over by the drafter
+                        let over = chunks.iter().all(|chunk| {
+                            tenta_pool_runtime::draft_contexts::ring_passes_over(
+                                chunk.first as usize,
+                                chunk.tokens.len(),
+                                chunk.prompt_end as usize,
+                                crate::engine::DFLASH_RING_POSITIONS,
+                            )
+                        });
+                        served.engine.pass_over_drafter(over);
+                        let stepped = served.engine.step_prompts(&runs, &deciding, budget);
+                        served.engine.pass_over_drafter(false);
+                        stepped
                     }
                 }
                 .map_err(engine_failed("engine-step"))?;

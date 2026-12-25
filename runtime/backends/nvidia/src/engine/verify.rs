@@ -719,6 +719,7 @@ impl Engine {
                 ));
             }
         }
+        self.drop_cut_before(false, &rows);
         self.choose_table_stride(false);
         // a verify pass takes no prompt tiles
         self.begin_streamed_step(&rows, true)?;

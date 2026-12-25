@@ -1463,7 +1463,8 @@ pub(crate) struct DrafterTarget<'a> {
 /// width (the narrower chunks of other seats ride beside it). The NVIDIA plugin packs chunks of several seats into one
 /// pass of up to 1,024 rows on an sm_86 card (`plugin::prefill_call_rows`: on an RTX 3090 prefill +5 % to +21 %, decode
 /// +2.5 % to +6.6 %, time to first token lower, `evidence/TF-P02-104/scale-32-clients-sm86-20261106.md`) and keeps one
-/// chunk a call elsewhere: on the GB10, 32 simultaneous ~700-token prompts raised the median first-token time from
+/// chunk's width a call elsewhere, the pass itself for the hybrid engine on one card, whose calls stop at a layer's end
+/// ([`NVIDIA_HYBRID_CUT`]): on the GB10, 32 simultaneous ~700-token prompts raised the median first-token time from
 /// 11.3 s to 14.1 s with calls of 512 rows and 16.0 s with 1,024 (`evidence/TF-P02-105/spark-baselines.md`). The other
 /// backends are bound by their matrix units at a chunk's width (ADR-0058 section 1: two full chunks gain about 2 %) and
 /// keep one chunk a call. Only a model whose seats cannot rewind (the hybrid engines, the ones measured) packs; a dense
@@ -1485,13 +1486,18 @@ pub(crate) fn packed_prefill_rows(
         Backend::Nvidia
             if !seats_rewind || tenta_backend_nvidia::plugin::packs_rewinding_prompts(shape) =>
         {
-            usize::try_from(tenta_backend_nvidia::plugin::prefill_call_rows(
+            let rows = usize::try_from(tenta_backend_nvidia::plugin::prefill_call_rows(
                 shape,
                 nvidia_card_total(),
                 nvidia_compute_capability(),
                 u64::from(cards),
             ))
-            .unwrap_or(0)
+            .unwrap_or(0);
+            if cards <= 1 && nvidia_hybrid(shape) {
+                rows.max(prefill_chunk_tokens())
+            } else {
+                rows
+            }
         }
         Backend::Amd if !seats_rewind && shape.stream.stream_present == 1 => {
             tenta_backend_amd::kernels::schedule::PACKED_PROMPT_ROWS
@@ -1499,6 +1505,13 @@ pub(crate) fn packed_prefill_rows(
         Backend::Amd if shape.gdp[0] != 0 => tenta_backend_amd::plugin::NANO_BLOCK_ROWS,
         _ => 0,
     }
+}
+
+/// **Whether NVIDIA's hybrid engine serves a model of `shape`** (Qwen3.5 and Qwen3.8): a recurrence beside attention
+/// layers, with no routed stream and no GDP schedule, each of which has an engine of its own.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_hybrid(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
+    shape.recurrence_present != 0 && shape.stream.stream_present == 0 && shape.gdp[0] == 0
 }
 
 /// **The start line's words for the packed-call rule of this model** (`pass_rule=`): which table entry, the working set
@@ -1787,7 +1800,47 @@ pub(crate) struct MixedScope {
     pub(crate) dense_mixes: bool,
 }
 
-/// One proven entry of the NVIDIA hybrid mixed-round proof ([`NVIDIA_MIXED_PROVEN`]).
+use tenta_serving::concurrent::{DELTA_GROUP_TOKENS, Piece};
+
+/// The piece of a GB10's rounds: a pass of 225 to 256 rows takes 151 ms on Qwen3.8 27B NVFP4, one of 257 to 288 takes 188 and one
+/// of 449 to 480 takes 229. With at least 448 rows a burst of 32 ends its prompts as early as with whole chunks (15.2 s); with 224
+/// it takes 24.4 s and waits 0.04 s less.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+const GB10_PIECE: Piece = Piece {
+    least: 448,
+    tile: 256,
+    group: DELTA_GROUP_TOKENS,
+    floor: true,
+};
+
+/// The piece of a GB10's rounds of Gemma 4: the dense program's pass costs nearly by its rows. A 31.5K prompt of the 31B
+/// `Q4_0` beside eight decoders has its first token after 47.8 s with 224 rows and 47.4 with 448, the longest wait 0.41
+/// against 0.86 s.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+const GB10_DENSE_PIECE: Piece = Piece {
+    least: 224,
+    ..GB10_PIECE
+};
+
+/// The piece of an RTX 3090's rounds: a pass of 64 to 127 rows takes 120 ms on Qwen3.8 27B Q4_K_M and one of 128 to 191 takes 190.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+const SM86_PIECE: Piece = Piece {
+    least: 64,
+    tile: 64,
+    group: DELTA_GROUP_TOKENS,
+    floor: true,
+};
+
+/// One proven entry of an NVIDIA engine's mixed rounds ([`NVIDIA_MIXED_PROVEN`], [`NVIDIA_DENSE_MIXED_PROVEN`]).
 #[cfg_attr(
     not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
     allow(dead_code)
@@ -1799,7 +1852,23 @@ struct MixedProof {
     tower: bool,
     /// The cards of the tensor group the proof ran on (1: one card).
     cards: u32,
+    /// Whether the proof also ran with the model's drafter attached; it always ran without one.
+    drafter: bool,
+    /// How a mixed round cuts a chunk (`MixedRounds::piece`), measured on that architecture; `None` where a round carries
+    /// whole chunks.
+    piece: Option<Piece>,
     evidence: &'static str,
+}
+
+impl MixedProof {
+    /// Whether the proof covers what a model is served on, its drafter aside.
+    fn covers(&self, scope: MixedScope) -> bool {
+        Some(self.compute_capability) == scope.compute_capability
+            && self.kv_cache == scope.kv_cache
+            && self.tower == scope.tower
+            && self.cards == scope.cards
+            && !self.evidence.is_empty()
+    }
 }
 
 /// **The proven entries of the NVIDIA hybrid mixed-round proof.** An entry is a card architecture with a cache encoding (and a
@@ -1813,6 +1882,16 @@ struct MixedProof {
     allow(dead_code)
 )]
 const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
+    // Qwen3.8 27B NVFP4 on a GB10
+    MixedProof {
+        compute_capability: (12, 1),
+        kv_cache: "f16",
+        tower: false,
+        cards: 1,
+        drafter: true,
+        piece: Some(GB10_PIECE),
+        evidence: "evidence/TF-P02-104/nvidia-hybrid-prompt-cut-20261225.md",
+    },
     // Qwen3.5 0.8B and 4B, Qwen3.8 27B Q4_K_M and MXFP4 on an RTX 3090, 32 clients. The 3090's default pass is 1,024 rows
     // (`plugin::prefill_call_rows`): answers equal across 8 and 32 simultaneous clients (`evidence/TF-P02-104/scale-32-clients-sm86-20261106.md`) and
     // the engine test `hybrid_chunks_packed_into_one_pass_answer_their_solo_bits_at_every_pass_width`.
@@ -1821,6 +1900,8 @@ const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "f16",
         tower: false,
         cards: 1,
+        drafter: false,
+        piece: Some(SM86_PIECE),
         evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
     },
     // The same on an RTX 3090 with the key/value cache in E4M3 (`--kv-cache fp8`): Qwen3.5 0.8B and 4B, Qwen3.8 27B Q4_K_M.
@@ -1829,6 +1910,8 @@ const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "fp8",
         tower: false,
         cards: 1,
+        drafter: false,
+        piece: None,
         evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
     },
     // Qwen3.8 27B MXFP4 on a tensor group of two RTX 3090s (`--devices a,b --span tensor`); the K-quant 27B is refused by name on a group.
@@ -1837,6 +1920,8 @@ const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "f16",
         tower: false,
         cards: 2,
+        drafter: false,
+        piece: None,
         evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
     },
     // Qwen3.5 0.8B and 4B on an RTX 4090 (Ada, sm_89), 512-row passes, 32 staggered clients, 3 bursts, speculation default and off:
@@ -1846,6 +1931,8 @@ const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "f16",
         tower: false,
         cards: 1,
+        drafter: false,
+        piece: None,
         evidence: "evidence/TF-P02-104/mixed-rounds-ada-sm89-20261103.md",
     },
     MixedProof {
@@ -1853,6 +1940,8 @@ const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "fp8",
         tower: false,
         cards: 1,
+        drafter: false,
+        piece: None,
         evidence: "evidence/TF-P02-104/mixed-rounds-ada-sm89-20261103.md",
     },
     // Qwen3.8 27B Q4_K_M with its vision tower on an RTX 3090: 8 image chats and 8 long text chats, mixed rounds engaged.
@@ -1861,36 +1950,31 @@ const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "f16",
         tower: true,
         cards: 1,
+        drafter: false,
+        piece: None,
         evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
     },
 ];
 
-/// **The one rule of where the NVIDIA hybrid mixed-round proof holds**: `Ok` inside the proven scope
+/// **The one rule of where the NVIDIA hybrid mixed-round proof holds**: the piece a round carries inside the proven scope
 /// ([`NVIDIA_MIXED_PROVEN`]), else the name of what is outside it.
 #[cfg_attr(
     not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
     allow(dead_code)
 )]
-pub(crate) fn nvidia_mixed_proven(scope: MixedScope) -> Result<(), &'static str> {
-    if scope.drafter {
+pub(crate) fn nvidia_mixed_proven(scope: MixedScope) -> Result<Option<Piece>, &'static str> {
+    if scope.compute_capability.is_none() {
+        return Err("the card's compute capability could not be read");
+    }
+    let Some(proof) = NVIDIA_MIXED_PROVEN.iter().find(|proof| proof.covers(scope)) else {
+        return Err(
+            "this card architecture, cache encoding, tower and number of cards have no solo-equality proof yet (TF-P02-104)",
+        );
+    };
+    if scope.drafter && !proof.drafter {
         return Err("a drafter has no solo-equality proof yet (TF-P02-104)");
     }
-    let Some(capability) = scope.compute_capability else {
-        return Err("the card's compute capability could not be read");
-    };
-    if NVIDIA_MIXED_PROVEN.iter().any(|proof| {
-        proof.compute_capability == capability
-            && proof.kv_cache == scope.kv_cache
-            && proof.tower == scope.tower
-            && proof.cards == scope.cards
-            && !proof.evidence.is_empty()
-    }) {
-        Ok(())
-    } else {
-        Err(
-            "this card architecture, cache encoding, tower and number of cards have no solo-equality proof yet (TF-P02-104)",
-        )
-    }
+    Ok(proof.piece)
 }
 
 /// **The proven entries of the NVIDIA dense engine's mixed rounds** (Gemma 4 with no per-layer inputs on one card): a card
@@ -1908,6 +1992,8 @@ const NVIDIA_DENSE_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "f16",
         tower: false,
         cards: 1,
+        drafter: true,
+        piece: Some(GB10_DENSE_PIECE),
         evidence: "evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-riders-20261213.md",
     },
     // the pool of E4M3 codes (ADR-0050 amendment of 2026-12-15): the mixed-pass test's second road
@@ -1916,33 +2002,27 @@ const NVIDIA_DENSE_MIXED_PROVEN: &[MixedProof] = &[
         kv_cache: "fp8",
         tower: false,
         cards: 1,
+        drafter: true,
+        piece: Some(GB10_DENSE_PIECE),
         evidence: "evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fp8-cache-20261215.md",
     },
 ];
 
-/// [`NVIDIA_DENSE_MIXED_PROVEN`]'s scope: `Ok` where an entry covers it (a drafter attached or not), else the name of what
-/// is outside it.
+/// [`NVIDIA_DENSE_MIXED_PROVEN`]'s scope: the piece a round carries where an entry covers it (a drafter attached or not),
+/// else the name of what is outside it.
 #[cfg_attr(
     not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
     allow(dead_code)
 )]
-pub(crate) fn nvidia_dense_mixed_proven(scope: MixedScope) -> Result<(), &'static str> {
-    let Some(capability) = scope.compute_capability else {
+pub(crate) fn nvidia_dense_mixed_proven(scope: MixedScope) -> Result<Option<Piece>, &'static str> {
+    if scope.compute_capability.is_none() {
         return Err("the card's compute capability could not be read");
-    };
-    if NVIDIA_DENSE_MIXED_PROVEN.iter().any(|proof| {
-        proof.compute_capability == capability
-            && proof.kv_cache == scope.kv_cache
-            && proof.tower == scope.tower
-            && proof.cards == scope.cards
-            && !proof.evidence.is_empty()
-    }) {
-        Ok(())
-    } else {
-        Err(
-            "the dense engine's mixed pass has no proof on this card architecture and cache encoding yet (TF-P02-104)",
-        )
     }
+    NVIDIA_DENSE_MIXED_PROVEN
+        .iter()
+        .find(|proof| proof.covers(scope) && (proof.drafter || !scope.drafter))
+        .map(|proof| proof.piece)
+        .ok_or("the dense engine's mixed pass has no proof on this card architecture and cache encoding yet (TF-P02-104)")
 }
 
 /// Whether `backend`'s mixed-round declaration decides on the cache encoding itself ([`nvidia_mixed_proven`]) instead of
@@ -2379,11 +2459,13 @@ pub(crate) fn mixed_rounds_declared(
         // pass's rows; proven per entry of `NVIDIA_DENSE_MIXED_PROVEN`.
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia if seats_rewind && scope.dense_mixes && scope.cards == 1 => {
-            let mixed = tenta_serving::concurrent::MixedRounds {
-                pass_rows: scope.pass_rows,
-            };
             match nvidia_dense_mixed_proven(scope) {
-                Ok(()) => MixedRoundsDeclaration::Declared(mixed),
+                Ok(piece) => {
+                    MixedRoundsDeclaration::Declared(tenta_serving::concurrent::MixedRounds {
+                        pass_rows: scope.pass_rows,
+                        piece,
+                    })
+                }
                 Err(pending) => MixedRoundsDeclaration::Unproven { pending },
             }
         }
@@ -2398,15 +2480,13 @@ pub(crate) fn mixed_rounds_declared(
         // clients, speculation off and default, three bursts each, with 512-row passes (a decode row that rides a
         // `prefill_rows` pass takes the decode attention order). Earlier TF-P02-126 proof on the GB10: Qwen3.8 MXFP4.
         // Where the pass holds 256 rows a chunk plus its riders does not fit and the round runs as before.
-        Backend::Nvidia => {
-            let mixed = tenta_serving::concurrent::MixedRounds {
+        Backend::Nvidia => match nvidia_mixed_proven(scope) {
+            Ok(piece) => MixedRoundsDeclaration::Declared(tenta_serving::concurrent::MixedRounds {
                 pass_rows: scope.pass_rows,
-            };
-            match nvidia_mixed_proven(scope) {
-                Ok(()) => MixedRoundsDeclaration::Declared(mixed),
-                Err(pending) => MixedRoundsDeclaration::Unproven { pending },
-            }
-        }
+                piece,
+            }),
+            Err(pending) => MixedRoundsDeclaration::Unproven { pending },
+        },
     }
 }
 
@@ -2552,7 +2632,12 @@ fn mixed_rounds(
     // the start-up line says so instead of `on`.
     let chunk = crate::precision::serving_pass();
     match mixed {
-        Some(mixed) if let Some(line) = pass_under_chunk(mixed.pass_rows, chunk) => (None, line),
+        Some(mixed)
+            if mixed.piece.is_none()
+                && let Some(line) = pass_under_chunk(mixed.pass_rows, chunk) =>
+        {
+            (None, line)
+        }
         other => (other, line),
     }
 }
@@ -2586,8 +2671,15 @@ pub(crate) fn decide_mixed_rounds(
         MixedRoundsDeclaration::Declared(mixed) => (
             Some(mixed),
             format!(
-                "mixed_rounds=on pass_rows={} source=\"declared\"",
-                mixed.pass_rows
+                "mixed_rounds=on pass_rows={} piece={} source=\"declared\"",
+                mixed.pass_rows,
+                mixed.piece.map_or_else(
+                    || "none".to_owned(),
+                    |piece| {
+                        let short = if piece.floor { "" } else { "-or-cut" };
+                        format!("{}/{}{short}", piece.least, piece.tile)
+                    }
+                )
             ),
         ),
         MixedRoundsDeclaration::Unproven { pending, .. } => {
@@ -3396,7 +3488,7 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
 /// `evidence/TF-P02-142/apple-waits-20261225.md`), under every row of the Apple GPU, and for NemoChonk Nano, whose every
 /// prompt pass stops at a block's end on the Apple GPU (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5) and at
 /// a layer's end on NVIDIA ([`NVIDIA_NANO_CUT`]; `evidence/TF-P02-142/nvidia-seats-20261223.md`, section 3) and AMD's pair
-/// ([`AMD_NANO_CUT`]).
+/// ([`AMD_NANO_CUT`]), and for NVIDIA's hybrid engine ([`NVIDIA_HYBRID_CUT`]).
 pub(crate) fn a_long_prompt_takes_the_gap(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -3404,6 +3496,10 @@ pub(crate) fn a_long_prompt_takes_the_gap(
 ) -> bool {
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     if backend == Backend::AppleGpu {
+        return true;
+    }
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend == Backend::Nvidia && nvidia_hybrid(shape) {
         return true;
     }
     let _ = backend;
@@ -3441,7 +3537,8 @@ pub(crate) const AMD_BURST_LEAD_TOKENS: usize = usize::MAX;
 /// its bursts, whose calls of 256 rows take 47 ms, and took the eight writers beside a prompt of 12.3K tokens from 187 to
 /// 75 tokens a second, `evidence/TF-P02-142/amd-waits-20261225.md`). The dense programs of Gemma 4's sizes and Muse Glimmer
 /// and the mixed engine's schedule of Qwen3.8 have that row ([`LONE_CHUNK_CUT`]) on one AMD card. NVIDIA cuts a lone chunk's pass only and runs a packed call whole (its `prefill_rows_cut` cuts a call of one chunk alone), so its call stays capped at what the
-/// budget writes, **but for NemoChonk Nano** ([`NVIDIA_NANO_CUT`]), whose calls are cut, **and for Muse Glimmer's dense
+/// budget writes, **but for NemoChonk Nano** ([`NVIDIA_NANO_CUT`]) and the hybrid engine on one card
+/// ([`NVIDIA_HYBRID_CUT`]), whose calls are cut, **and for Muse Glimmer's dense
 /// program on one card** ([`NVIDIA_MUSE_GLIMMER_CUT`]): that row cuts
 /// nothing either, it keeps the burst whole beside decoders, so eight clients seated together answer together and the
 /// eight-client median client is not stretched by prompts written one after another. Every other decoder of the Apple
@@ -3483,6 +3580,19 @@ pub(crate) const NVIDIA_NANO_CUT: tenta_serving::concurrent::PackedCut =
         least: 1,
         seats: 4,
         burst_lead: tenta_backend_nvidia::plugin::NANO_BLOCK_ROWS,
+        led_whole: 0,
+    };
+
+/// **NVIDIA's row for its hybrid engine** (Qwen3.5 and Qwen3.8) on one card: a call beside decoders stops at a layer's end,
+/// every seat of it walking a copy of its recurrent record, and the engine keeps four of them. A burst is led by a prompt
+/// of one chunk, its calls cut beside the lead.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+pub(crate) const NVIDIA_HYBRID_CUT: tenta_serving::concurrent::PackedCut =
+    tenta_serving::concurrent::PackedCut {
+        runs: 4,
+        least: 1,
+        seats: 4,
+        burst_lead: 1_024,
         led_whole: 0,
     };
 
@@ -3579,6 +3689,8 @@ pub(crate) fn packed_cut(
         }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia if shape.gdp != [0; 4] => Some(NVIDIA_NANO_CUT),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if cards <= 1 && nvidia_hybrid(shape) => Some(NVIDIA_HYBRID_CUT),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia
             if cards <= 1 && tenta_backend_nvidia::plugin::packs_rewinding_prompts(shape) =>
@@ -6380,8 +6492,9 @@ pub(crate) fn cache_catalogue() -> &'static [tenta_backend_amd::kernels::catalog
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, MixedRoundsDeclaration, MixedScope, busy_has_no_effect, decide_mixed_rounds,
-        mixed_rounds_declared, nvidia_mixed_proven, weights_the_backend_answered,
+        Backend, GB10_PIECE, MixedRoundsDeclaration, MixedScope, SM86_PIECE, busy_has_no_effect,
+        decide_mixed_rounds, mixed_rounds_declared, nvidia_mixed_proven,
+        weights_the_backend_answered,
     };
     use tenta_serving::concurrent::MixedRounds;
 
@@ -6762,12 +6875,21 @@ mod tests {
     };
 
     /// **The NVIDIA hybrid mixed-round proof covers the entries of `NVIDIA_MIXED_PROVEN` and every other scope is unproven by
-    /// name**: a 3090 with an f16 or fp8 cache, one card, no drafter, with or without its tower, and a 4090 (Ada) with either cache, one card, no tower; a tensor group, a drafter, a tower
-    /// on another architecture, a Hopper or GB10 capability and an unreadable capability each answer a
-    /// reason, never `Ok`.
+    /// name**: a 3090 with an f16 or fp8 cache, one card, no drafter, with or without its tower, a 4090 (Ada) with either
+    /// cache, one card, no tower, and a GB10 with the f16 cache, its drafter attached or not; a group of four, a drafter or
+    /// a tower elsewhere, a Hopper capability and an unreadable one each answer a reason, never `Ok`.
     #[test]
-    fn the_nvidia_hybrid_proof_scope_is_one_card_on_sm_86() {
-        assert_eq!(nvidia_mixed_proven(PROVEN), Ok(()));
+    fn the_nvidia_hybrid_proof_scope_is_its_table() {
+        assert_eq!(nvidia_mixed_proven(PROVEN), Ok(Some(SM86_PIECE)));
+        // the GB10 carries its piece with the drafter attached and without
+        for drafter in [false, true] {
+            let gb10 = MixedScope {
+                compute_capability: Some((12, 1)),
+                drafter,
+                ..PROVEN
+            };
+            assert_eq!(nvidia_mixed_proven(gb10), Ok(Some(GB10_PIECE)));
+        }
         for proven in [
             MixedScope {
                 kv_cache: "fp8",
@@ -6785,14 +6907,14 @@ mod tests {
                 ..PROVEN
             },
         ] {
-            assert_eq!(nvidia_mixed_proven(proven), Ok(()));
+            assert_eq!(nvidia_mixed_proven(proven), Ok(None));
         }
         assert_eq!(
             nvidia_mixed_proven(MixedScope {
                 tower: true,
                 ..PROVEN
             }),
-            Ok(())
+            Ok(None)
         );
         for (name, scope) in [
             ("tensor group", MixedScope { cards: 4, ..PROVEN }),
@@ -6819,8 +6941,9 @@ mod tests {
                 },
             ),
             (
-                "GB10",
+                "fp8 cache on a GB10",
                 MixedScope {
+                    kv_cache: "fp8",
                     compute_capability: Some((12, 1)),
                     ..PROVEN
                 },
@@ -6890,11 +7013,11 @@ mod tests {
                 assert!(line.starts_with("mixed_rounds=off reason="), "{line}");
             }
         }
-        let proven = MixedRoundsDeclaration::Declared(MixedRounds { pass_rows: 512 });
+        let proven = MixedRoundsDeclaration::Declared(MixedRounds::whole(512));
         let unproven = MixedRoundsDeclaration::Unproven { pending: "a proof" };
         assert_eq!(
             decide_mixed_rounds(proven, true).0,
-            Some(MixedRounds { pass_rows: 512 })
+            Some(MixedRounds::whole(512))
         );
         assert_eq!(decide_mixed_rounds(proven, false).0, None);
         assert_eq!(decide_mixed_rounds(unproven, true).0, None);
@@ -8190,7 +8313,8 @@ pub(crate) mod drafter_sizing_tests {
     /// `integrated` attribute where read, else the architecture, else discrete. An sm_86 card (the 3090) is discrete on
     /// every arm but a driver answering `integrated`, so the 27B's pinned drafter at 512 rows over a 262,144-position
     /// window is priced 2,308,964,352 B there, today's figure to the byte; the GB10 (sm_121a, integrated) 2,296,381,440 B.
-    /// No 3090 start ran from the GB10's host: this is the 3090's proof.
+    /// No 3090 start ran from the GB10's host: this is the 3090's proof. Since 2026-12-25 the capture holds 128 rows more, those
+    /// of a decode pass between two segments of a prompt call cut at its layers' ends.
     ///
     /// **Mutation.** Read the architecture before the attribute, or take an unread card as integrated: the arms fail.
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -8217,9 +8341,9 @@ pub(crate) mod drafter_sizing_tests {
                 unified,
             )
         };
-        assert_eq!(price(memory_shared_by(None, sm86)), 2_315_255_808);
-        assert_eq!(price(memory_shared_by(Some(false), sm86)), 2_315_255_808);
-        assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_301_624_320);
+        assert_eq!(price(memory_shared_by(None, sm86)), 2_329_935_872);
+        assert_eq!(price(memory_shared_by(Some(false), sm86)), 2_329_935_872);
+        assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_314_731_520);
     }
 
     /// RadixArk's Qwen4 35B-A3B DFlash 2 drafter's shape (every layer sliding, its convolutions and its selector).
@@ -8795,9 +8919,10 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(tenta_backend_nvidia::engine::pass_graph_bytes(1), 0);
         // every buffer the attach allocates as the card holds it, over a 262,144-position window at 256 rows: the card
         // test's reading of the attached drafter on one 3090 (`plugin::memory_parts_tests`), to the byte, and since
-        // 2026-12-19 the products' half rows beside it (4 MiB at the granule, `half_products`)
+        // 2026-12-19 the products' half rows beside it (4 MiB at the granule, `half_products`), and since 2026-12-25 the
+        // capture's 128 rows past a cut prompt call (12 MiB at the granule)
         let fixed = dflash_device_bytes(&shape, 1, 256, 262_144, false) - ring;
-        assert_eq!(fixed, 2_271_215_616);
+        assert_eq!(fixed, 2_283_798_528);
         assert_eq!(
             dflash_device_bytes(&shape, dflash_pool_rings(92), 256, 262_144, false),
             fixed + dflash_pool_rings(92) as u64 * ring
@@ -9093,7 +9218,7 @@ pub(crate) mod drafter_sizing_tests {
         let at_256 =
             tenta_backend_nvidia::engine::dflash_group_device_bytes(&shape, 8, 256, 4, 262_144)
                 .expect("shares at 256 rows");
-        assert_eq!(at_256, vec![1_061_158_912 + graphs(4); 4]);
+        assert_eq!(at_256, vec![1_073_741_824 + graphs(4); 4]);
         // the host's shares follow the machine's pass rows (256 on a card of 64 GiB or less, 1,024 beside a larger memory)
         let rings = tenta_backend_nvidia::engine::dflash_pool_rings(92);
         let target = qwen38_27b();
@@ -10420,6 +10545,23 @@ mod pass_rules_tests {
                 );
             }
             assert_eq!(packed_cut(Backend::Nvidia, &stream, (1_024, 0), 1), None);
+            // the hybrid engine's are cut on one card, in calls of the pass, with a drafter attached too
+            for (cards, cut) in [(1, Some(NVIDIA_HYBRID_CUT)), (2, None)] {
+                assert_eq!(packed_cut(Backend::Nvidia, &shape, (1_024, 0), cards), cut);
+            }
+            assert!(
+                packed_prefill_rows(Backend::Nvidia, false, &shape, 1) >= prefill_chunk_tokens()
+            );
+            assert!(a_long_prompt_takes_the_gap(
+                Backend::Nvidia,
+                &shape,
+                &NVIDIA_HYBRID_CUT
+            ));
+            for drafter in [DrafterTable::None, DrafterTable::DFlash { devices: 1 }] {
+                let facts = hybrid(&shape, drafter);
+                let (rules, _) = compose_pass_rules(Backend::Nvidia, facts, packing(1_024));
+                assert_eq!(rules.packed_cut, Some(NVIDIA_HYBRID_CUT));
+            }
         }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
@@ -10875,9 +11017,8 @@ mod pass_rules_tests {
 
     /// **NVIDIA's row is today's**: its hybrid engine's mixed rounds declared in its proof's scope (an sm_86 card, one
     /// card, the exact plan, no drafter or tower) over the plugin's pass rows, its mixed pass feeding a drafter, its
-    /// packed-call rows and rule as the plugin read them; the dense engine refused; a GB10 hybrid unproven; a pass that
-    /// cannot hold a chunk beside the riders off by name; no drafter table; a prompt cut past 8,192 tokens (the Stream
-    /// engine's, ABI 80).
+    /// packed-call rows and rule as the plugin read them; the dense engine refused; a GB10 hybrid with its piece; a pass that
+    /// cannot hold a chunk beside the riders off by name; no drafter table; its prompt calls cut at a layer's end (ABI 82).
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn nvidia_declares_its_hybrid_in_its_scope() {
@@ -10904,14 +11045,17 @@ mod pass_rules_tests {
             BackendRules {
                 pass_rows: 1024,
                 prefill_call_rows: 1024,
-                mixed: Some(tenta_serving::concurrent::MixedRounds { pass_rows: 1024 }),
+                mixed: Some(tenta_serving::concurrent::MixedRounds {
+                    pass_rows: 1024,
+                    piece: Some(SM86_PIECE),
+                }),
                 mixed_feeds_drafter: true,
                 drafter_verify_rows: None,
                 pass_cost: None,
                 chunk_run: false,
                 decode_gap: decode_gap(Backend::Nvidia),
-                prompt_cut: Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
-                packed_cut: None,
+                prompt_cut: None,
+                packed_cut: Some(NVIDIA_HYBRID_CUT),
                 cut_share_percent: 60,
                 share_outlasts_hold: true,
                 leaves_room_for_rows: false,
@@ -10928,7 +11072,7 @@ mod pass_rules_tests {
         );
         assert_eq!(
             line,
-            "mixed_rounds=on pass_rows=1024 source=\"declared\" pass_rule=a-rule"
+            "mixed_rounds=on pass_rows=1024 piece=64/64 source=\"declared\" pass_rule=a-rule"
         );
         let (dense, line) = compose_pass_rules(
             Backend::Nvidia,
@@ -10953,13 +11097,14 @@ mod pass_rules_tests {
                 ..sm86()
             },
         );
-        assert_eq!(gb10.mixed, None);
-        assert!(line.contains("not proven bit for bit yet"), "{line}");
+        assert_eq!(gb10.mixed.and_then(|mixed| mixed.piece), Some(GB10_PIECE));
+        assert!(line.starts_with("mixed_rounds=on"), "{line}");
         let (narrow, line) = compose_pass_rules(
             Backend::Nvidia,
             hybrid(&shape, DrafterTable::None),
             DeviceFigures {
                 pass_rows: 256,
+                compute_capability: Some((8, 9)),
                 ..sm86()
             },
         );
@@ -11520,7 +11665,10 @@ mod pass_rules_tests {
         );
         assert_eq!(
             mixed.mixed,
-            Some(tenta_serving::concurrent::MixedRounds { pass_rows: 1088 }),
+            Some(tenta_serving::concurrent::MixedRounds {
+                pass_rows: 1088,
+                piece: Some(GB10_DENSE_PIECE),
+            }),
             "{line}"
         );
         assert!(line.starts_with("mixed_rounds=on "), "{line}");

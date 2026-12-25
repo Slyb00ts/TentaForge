@@ -884,7 +884,12 @@ pub(crate) fn step_sizes(
     // the widest input a `Q8_0` product reads past the block input: the mixers' outputs and the shared `down`
     let widest = inner.max(qd).max(shared).max(stream).max(table);
     let logit_rows = limits.logit_rows().min(STREAM_MAX_ROWS) as u64;
-    let flash = crate::engine::flash_decode_bytes(e.head_dim, e.q_heads, e.kv_heads, limits);
+    // by the pass rows the engine is built over (`NvidiaStreamEngine::cut`): a launch carries no more of them
+    let built = EngineLimits {
+        max_rows: limits.max_rows.min(STREAM_MAX_ROWS),
+        ..*limits
+    };
+    let flash = crate::engine::flash_decode_bytes(e.head_dim, e.q_heads, e.kv_heads, &built);
     let (_, groups) = stream_routed::grouped_tiling(slots as u32, shape.experts);
     let work = u64::from(stream_routed::work_list_bytes(
         slots as u32,

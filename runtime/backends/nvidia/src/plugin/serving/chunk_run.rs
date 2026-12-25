@@ -484,6 +484,33 @@ impl<E: StepEngine> ServedModel<E> {
 
 #[cfg(test)]
 impl ServedModel<crate::plugin::span::NvidiaResidentEngine> {
+    /// **What a seat of the hybrid engine holds after `positions` prompt positions**, whole blocks: every attention layer's
+    /// keys and values, then the seat's recurrent page, each one entry.
+    pub(crate) fn hybrid_seat_state(&self, seat: usize, positions: usize) -> Vec<Vec<u8>> {
+        use crate::engine::pool_device::PoolEngine as _;
+        let crate::plugin::span::NvidiaResidentEngine::Card(engine) = &self.engine else {
+            panic!("a hybrid model on one card");
+        };
+        let count = positions / crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+        let blocks = self
+            .seats
+            .blocks_of(seat, count)
+            .expect("the seat's blocks");
+        // it waits for the stream, so the blocks read behind it are written
+        let page = StepEngine::snapshot_slot(&**engine, seat).expect("the page");
+        let size = engine.pool_block_size();
+        let block = |(buffer, at): (&crate::driver::DeviceBuffer, usize)| {
+            let mut bytes = vec![0_u8; size];
+            let view = buffer.view(at * size, size);
+            view.and_then(|view| view.read(&mut bytes))
+                .expect("a block read");
+            bytes
+        };
+        let arenas = engine.arena_buffers().into_iter();
+        let places = arenas.flat_map(|buffer| blocks.iter().map(move |&at| (buffer, at as usize)));
+        places.map(block).chain([page]).collect()
+    }
+
     /// **What a Stream seat holds after `positions` prompt positions** (the card test's comparison): every arena's bytes
     /// of the blocks covering them from the one holding position `from` (each QSA layer's keys, values, then its indexer
     /// lane; a block of the card's: a stored block is not read), then the seat's page (its GDN states, convolution

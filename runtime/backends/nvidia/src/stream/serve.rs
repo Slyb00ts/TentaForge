@@ -354,6 +354,15 @@ impl StepEngine for NvidiaStreamEngine {
             .count()
     }
 
+    fn cut_map_bytes(&self, seats: &[usize]) -> u64 {
+        match StepEngine::verify_shadows_missing(self, seats) {
+            pages if pages > 0 && self.cuts_prompt_passes() => {
+                self.takes_map_bytes(pages + StepEngine::state_pages_missing(self, seats))
+            }
+            _ => 0,
+        }
+    }
+
     fn state_takes_map_bytes(&self, takes: usize) -> u64 {
         self.takes_map_bytes(takes)
     }

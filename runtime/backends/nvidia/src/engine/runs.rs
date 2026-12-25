@@ -128,9 +128,12 @@ impl Engine {
                 head_rows: self.card.alloc((4 * capacity).max(16)).map_err(fail)?,
             });
         }
-        self.choose_table_stride(false);
-        // a runs pass takes no prompt tiles
+        self.drop_cut_before(runs.iter().any(|run| !run.decode), &rows);
+        self.prompt_positions = rows.iter().map(|row| row.position + 1).max().unwrap_or(0);
+        // a streamed runs pass takes no prompt tiles (`PassAttention::pass_of_runs`)
         self.begin_streamed_step(&rows, true)?;
+        // after the stream plan, as a prompt pass chooses it
+        self.choose_table_stride(true);
         self.write_rows(&rows, 1)?;
         let state = self.runs.as_ref().ok_or("mixed pass state")?;
         state.arrays.write(&arrays)?;
@@ -144,11 +147,12 @@ impl Engine {
             head: head_rows.len() as u32,
         });
         self.last_per_seat = 1;
+        self.pass_firsts = rows.iter().map(|row| row.position).collect();
         let launched = self.launches(rows.len() as u32, 1);
         self.runs_plan = None;
         launched?;
         self.settle()?;
-        if self.dflash.is_some() {
+        if self.dflash.is_some() && !self.stops_short() {
             // the drafter's context follows every run (a seat's rows are contiguous, in run order), and the target's
             // greedy choice after each row it has logits for is noted for the batched draft
             let mut row = 0;

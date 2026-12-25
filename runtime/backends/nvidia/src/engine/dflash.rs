@@ -549,6 +549,9 @@ pub(super) struct DraftState {
     table_positions: usize,
     capture: DeviceBuffer,
     capture_rows: usize,
+    /// The row of the capture that the pass in flight writes and its follow reads from: zero, or [`CUT_CAPTURE_FROM`] for a
+    /// prompt call cut at its layers' ends, so the decode passes between its segments capture beside it.
+    pub(super) capture_from: usize,
     /// Where the target's choices after a pass are made: not the pick records of the step, which are read after it.
     chosen: DeviceBuffer,
     work: Work,
@@ -614,7 +617,10 @@ impl DraftState {
         let words = rows * d as u32;
         let target = self
             .capture
-            .view(index * self.capture_rows * d * 4, words as usize * 4)
+            .view(
+                (index * self.capture_rows + self.capture_from) * d * 4,
+                words as usize * 4,
+            )
             .map_err(fail)?;
         self.kernels.copy.launch(
             [words.div_ceil(256), 1, 1],
@@ -1289,9 +1295,10 @@ impl Engine {
             table_positions,
             capture: super::held::drafter_alloc(
                 &self.card,
-                shape.target_layers.len() * rows * d * 4,
+                shape.target_layers.len() * capture_rows(rows) * d * 4,
             )?,
-            capture_rows: rows,
+            capture_rows: capture_rows(rows),
+            capture_from: 0,
             chosen: super::held::drafter_alloc(&self.card, self.limits.logit_rows() * 4)?,
             work,
             rings: std::cell::RefCell::new(rings),
@@ -2428,7 +2435,7 @@ impl Engine {
             &*state,
             stream,
             kernels,
-            (&state.capture, state.capture_rows),
+            (&state.capture, state.capture_rows, state.capture_from),
             &buffers.pos,
             total,
             &ready,
@@ -3153,7 +3160,7 @@ struct FollowQueue {
     items: Vec<FollowItem>,
 }
 
-/// **The projections and appends of a follow**: the target's captured residual rows (`total` rows of each captured layer, `capture_stride` rows apart) through
+/// **The projections and appends of a follow**: the target's captured residual rows (`total` rows of each captured layer from its row `capture_from` on, `capture_stride` rows apart) through
 /// the drafter's context projection, norm and per-layer keys and values, appended to the rings the `placed` entries name. `positions` holds the rows' positions.
 /// Launches only (the item table is written first); the caller waits.
 #[allow(clippy::too_many_arguments)]
@@ -3161,7 +3168,7 @@ fn follow_launch(
     state: &DraftState,
     stream: &Stream,
     kernels: &super::Kernels,
-    (capture, capture_stride): (&DeviceBuffer, usize),
+    (capture, capture_stride, capture_from): (&DeviceBuffer, usize, usize),
     positions: &DeviceBuffer,
     total: usize,
     placed: &[FollowItem],
@@ -3225,7 +3232,10 @@ fn follow_launch(
         // the staged steps' rows in one product: a row's product does not depend on the rows beside it, so it equals the
         // product of its own step
         let input = capture
-            .view(index * capture_stride * d * 4, total * d * 4)
+            .view(
+                (index * capture_stride + capture_from) * d * 4,
+                total * d * 4,
+            )
             .map_err(fail)?;
         state.product(
             stream,
@@ -3352,7 +3362,10 @@ fn stage_follow(
     for index in 0..state.shape.target_layers.len() {
         let from = state
             .capture
-            .view(index * state.capture_rows * d * 4, total * d * 4)
+            .view(
+                (index * state.capture_rows + state.capture_from) * d * 4,
+                total * d * 4,
+            )
             .map_err(fail)?;
         let to = state
             .staged
@@ -3395,7 +3408,7 @@ fn flush_queue(
         state,
         stream,
         kernels,
-        (&state.staged, DFLASH_STAGE_ROWS),
+        (&state.staged, DFLASH_STAGE_ROWS, 0),
         &state.staged_pos,
         rows,
         &items,
@@ -3531,6 +3544,15 @@ fn body_bytes(
         + rings as u64 * dflash_ring_bytes(shape)
 }
 
+/// **The row of the capture that a prompt call cut at its layers' ends starts at**: past the rows of any pass that runs
+/// between two of its segments, each of which has a row of logits.
+pub(super) const CUT_CAPTURE_FROM: usize = super::PASS_LOGIT_ROWS;
+
+/// The rows the capture holds of each target layer beside a target stepping `rows` rows.
+const fn capture_rows(rows: usize) -> usize {
+    rows + CUT_CAPTURE_FROM
+}
+
 /// **Every buffer an attach of a drafter of `shape` allocates**, as it asks them, beside a target stepping `rows` rows over
 /// a served `window` (each seat's row of blocks one past it): the image's card part, the work buffers of the follow and
 /// draft passes, the rotary tables over the row's positions, the follow's item table and staging, the capture of the
@@ -3587,7 +3609,7 @@ fn attach_sizes(shape: &DFlashShape, rows: usize, logit_columns: u64, window: u6
         APPEND_ITEMS_BYTES as u64,
         floats(layers * DFLASH_STAGE_ROWS * d),
         floats(DFLASH_STAGE_ROWS),
-        floats(layers * rows * d),
+        floats(layers * capture_rows(rows) * d),
         floats(rows.min(super::PASS_LOGIT_ROWS)),
     ]
 }
@@ -4071,7 +4093,8 @@ mod tests {
     /// codebook copies, which together are the image, and nothing more of it. The 27B's DFlash 2 at the GB10's 1,024
     /// pass rows: the card part 1,966,085,120 B, work words 148,906,496, capture 131,073,024, the pass's decode graphs
     /// 384,967,456 and the 64 MiB slack, 2,698,140,960 B where 4,918,505,760 B were charged while the sealed image's
-    /// 2,220,364,800 B were counted again as the card's memory.
+    /// 2,220,364,800 B were counted again as the card's memory. Since 2026-12-25 the capture holds [`CUT_CAPTURE_FROM`]
+    /// rows more.
     ///
     /// **Mutation.** Add `layout.total_bytes()` back to `body_bytes`: the 27B's charge is 4,918,505,760 B again.
     #[test]
@@ -4100,11 +4123,11 @@ mod tests {
         // every buffer the attach allocates, each as the card holds it (`held`: a granule or more rounded to the
         // granule, the smaller ones packed and rounded once), over a 262,144-position window at 1,024 rows
         let fixed = dflash_fixed_device_bytes(&pinned, 1024, 262_144, false);
-        assert_eq!(fixed, 2_409_627_648);
+        assert_eq!(fixed, 2_424_307_712);
         assert_eq!(dflash_host_bytes(&pinned), 254_279_680);
         // the load's peak past the steady charge, from the seal to the attach: the sealed image
         assert_eq!(dflash_sealed_image_bytes(&pinned), 2_220_364_800);
-        assert_eq!(fixed + dflash_sealed_image_bytes(&pinned), 4_629_992_448);
+        assert_eq!(fixed + dflash_sealed_image_bytes(&pinned), 4_644_672_512);
     }
 
     /// **Every product of the drafter runs the one half road at every row count** (`crate::half_products`, the coordinator's
@@ -4201,8 +4224,8 @@ mod tests {
     /// **The drafter's fixed part is priced at the granule of the card it is asked for** (TF-P02-104, 2026-11-24): the
     /// 27B's pinned drafter at 512 rows over a 262,144-position window, the card test's reading on the GB10. A discrete
     /// card prices its 16 own allocations at 2 MiB as before, to the byte; the integrated card at 64 KiB, which is what the
-    /// GB10 holds after the attach (eight allocations 983,040 to 2,031,616 B lower, 13,631,488 B together; the products'
-    /// half rows, 5,242,880 B, among them since 2026-12-19). The small buffers' one reservation is the same 10,485,760 B on
+    /// GB10 holds after the attach (ten allocations 983,040 to 2,031,616 B lower, 15,204,352 B together; the products'
+    /// half rows among them since 2026-12-19, a cut call's captured rows since 2026-12-25). The small buffers' one reservation is the same 10,485,760 B on
     /// both.
     ///
     /// **Mutation.** Price the integrated card at the discrete granule (the flag dropped in `body_bytes`): the second
@@ -4212,11 +4235,11 @@ mod tests {
         let pinned = pinned_27b_shape();
         assert_eq!(
             dflash_fixed_device_bytes(&pinned, 512, 262_144, false),
-            2_315_255_808
+            2_329_935_872
         );
         assert_eq!(
             dflash_fixed_device_bytes(&pinned, 512, 262_144, true),
-            2_301_624_320
+            2_314_731_520
         );
         let sizes = attach_sizes(&pinned, 512, u64::from(pinned.vocabulary), 262_144);
         let (discrete, integrated) = (
@@ -4234,7 +4257,7 @@ mod tests {
             over,
             [
                 983_040, 1_835_008, 1_835_008, 1_835_008, 983_040, 1_048_576, 2_031_616, 2_031_616,
-                1_048_576
+                1_048_576, 1_572_864
             ]
         );
     }

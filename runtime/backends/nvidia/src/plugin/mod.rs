@@ -94,6 +94,8 @@ pub(crate) use serving::{
     NvidiaSpeechRegion, ServedPoolDevice, StepEngine, WidePass, empty_page_window, engine_failed,
 };
 
+#[cfg(test)]
+mod hybrid_cut_card_tests;
 /// The conformance matrix, behind the `matrix` feature: `tenta-conformance` is unshipped by design.
 #[cfg(all(test, feature = "matrix"))]
 mod matrix;

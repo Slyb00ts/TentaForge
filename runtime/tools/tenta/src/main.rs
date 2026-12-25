@@ -9690,7 +9690,7 @@ fn serve_over_http(
                 println!(
                     "tenta mixed_rounds model={} rounds={} rows={} chunks={} calls={} \
                      declined={} declined_drafts={} declined_rows={} declined_narrow={} \
-                     declined_refused={}",
+                     declined_gap={} declined_refused={}",
                     model.label(),
                     mixed.rounds,
                     mixed.rows,
@@ -9700,6 +9700,7 @@ fn serve_over_http(
                     mixed.declined_drafts,
                     mixed.declined_rows,
                     mixed.declined_narrow,
+                    mixed.declined_gap,
                     mixed.declined_refused,
                 );
             }

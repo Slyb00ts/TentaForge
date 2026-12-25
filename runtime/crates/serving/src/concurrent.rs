@@ -395,9 +395,12 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 
 /// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
 /// one of a backend's [`BackendRules`].
+pub use tenta_schedule::DELTA_GROUP_TOKENS;
+// a piece of a prompt is never as short as the run a pool of rings reads as a decode run
+const _: () = assert!(tenta_schedule::planner::DECODE_RUN_ROWS == tenta_pool_runtime::RING_CHAIN);
 pub use tenta_schedule::planner::{
     BackendRules, CHUNK_RUN_MOST_TOKENS, CUT_PROMPT_PAST, CUT_SHARE_PERCENT, DRAFTER_VERIFY_TABLE,
-    DraftBreakEven, MixedRounds, PackedCut, TailBalance,
+    DraftBreakEven, MixedRounds, PackedCut, Piece, TailBalance,
 };
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).
@@ -420,6 +423,9 @@ pub struct MixedRoundCounts {
     pub declined_rows: u64,
     /// ... because the head of the order's chunk and the decode rows do not fit one pass.
     pub declined_narrow: u64,
+    /// ... because the decode gap holds less than the least piece beside the decode rows
+    /// ([`Piece::floor`]), so the prompt's call ran on its own.
+    pub declined_gap: u64,
     /// ... because the executor prepared nothing for the call (a refusal, nothing moved).
     pub declined_refused: u64,
 }
@@ -835,6 +841,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     round_cost: Option<std::time::Duration>,
     /// What a round costs by its rows, by the same clock ([`Self::room_for_rows`]).
     row_prices: tenta_schedule::planner::RowPrices,
+    /// What a prompt row costs beside a round: what the next round's piece is sized by ([`Self::mixed_call`]).
+    piece_cost: tenta_schedule::planner::PieceCost,
     /// The rows of the open round, and of the last one that ran a device pass.
     round_rows: [usize; 2],
     /// Whether the open round steps one client ahead of others' first tokens ([`Self::steps_before_first_tokens`]).
@@ -992,6 +1000,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             cut_start_overrun: std::time::Duration::ZERO,
             round_cost: None,
             row_prices: tenta_schedule::planner::RowPrices::default(),
+            piece_cost: tenta_schedule::planner::PieceCost::default(),
             round_rows: [0; 2],
             round_leads: false,
             round_was_over: false,
@@ -1311,7 +1320,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     }
 
     /// **Whether the prompts seated here fill the next prompt call**: a request seated behind them is written no sooner
-    /// for being seated now.
+    /// for being seated now. A call that stopped at a layer's end ([`Self::held_call`]) keeps its own rows: they are written
+    /// with it and leave the call behind it empty.
     #[must_use]
     pub fn prompts_fill_a_call(&self) -> bool {
         let (mut left, mut call) = (0_usize, self.rules.prefill_call_rows);
@@ -1322,7 +1332,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 call = call.max(seat.flight.prefill_chunk_tokens());
             }
         }
-        left > 0 && left >= call
+        let held: usize = self
+            .held_call()
+            .iter()
+            .flatten()
+            .map(|(_, chunk)| chunk.tokens.len())
+            .sum();
+        left > 0 && left >= call + held
     }
 
     /// The entry these seats are admitted through.
@@ -3728,6 +3744,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return SliceStep::Failed(turn);
         }
         let took = now.saturating_duration_since(call_started);
+        if !claimed.segment && claimed.tokens > 0 {
+            let piece = self.rules.mixed.and_then(|mixed| mixed.piece);
+            if let Some(piece) = piece.filter(|_| !self.mixed_riding.is_empty()) {
+                self.piece_cost.told(
+                    piece,
+                    claimed.tokens + self.mixed_riding.len(),
+                    took.saturating_sub(self.round_cost.unwrap_or_default()),
+                );
+            }
+        }
         // **a prompt chunk run is priced a chunk at a time** (ABI 72): its time shared by its chunks' tokens, so the next
         // run is cut by what one chunk costs, not by the run's whole time
         let run_tokens: usize = call.iter().map(|(_, chunk)| chunk.tokens.len()).sum();
@@ -3972,6 +3998,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if !self.mixes_beside_a_prompt(runtime) || !decoding(&self.seated) {
             return Ok(None);
         }
+        // a round that carries a piece is its one call, so the decode rows wait for no other prompt pass; a call the
+        // backend stopped at a layer goes on before any piece, or its walk is lost
+        let pieces = self.rules.mixed.is_some_and(|mixed| mixed.piece.is_some());
+        if pieces && self.held_call().is_some() {
+            return Ok(None);
+        }
         let started = slice_now(runtime);
         // **Promises first**: a riding row writes its seat's next position in the call itself.
         self.keep_promises(runtime, true)?;
@@ -4006,6 +4038,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     tenta_schedule::planner::Declined::Narrow => {
                         |counts| &mut counts.declined_narrow
                     }
+                    tenta_schedule::planner::Declined::Gap => {
+                        self.piece_cost.passed_over();
+                        |counts| &mut counts.declined_gap
+                    }
                 };
                 self.mixed_counts.decline(reason);
                 return Ok(None);
@@ -4036,15 +4072,37 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 }
             }
         }
+        end_after |= pieces;
         let span = tenta_device::hot_trace::Span::start();
         let chunks: Vec<crate::execute::PrefillChunk> =
             call.iter().map(|(_, chunk)| chunk.clone()).collect();
         let call_began = slice_now(runtime);
+        // the seats that this call leaves inside their chunk: no slice of theirs is written yet
+        let inside: Vec<RequestSlotId> = call
+            .iter()
+            .filter(|(slot, chunk)| self.ends_inside_its_chunk(*slot, chunk.tokens.len()))
+            .map(|(slot, _)| *slot)
+            .collect();
         // A refused call moved nothing: today's round runs instead.
+        self.pieces_of_the_call(&call, true);
         if runtime.prepare_mixed_prefill(&chunks, &steps).unwrap_or(0) == 0 {
+            self.pieces_of_the_call(&call, false);
             self.mixed_counts
                 .decline(|counts| &mut counts.declined_refused);
             return Ok(None);
+        }
+        if self.packed_call_lines {
+            eprintln!(
+                "tenta mixed_call end_unix_ms={} took_us={} riding={} chunks={} rows={} seats={}",
+                unix_ms(),
+                slice_now(runtime)
+                    .saturating_duration_since(started)
+                    .as_micros(),
+                steps.len(),
+                chunks.len(),
+                chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
+                call_seats(&chunks),
+            );
         }
         self.open_prefill_spans(&call, call_began);
         self.mixed_riding = steps.iter().map(|riding| riding.step.slot).collect();
@@ -4057,7 +4115,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             offer: started,
             ..gap
         });
-        let claimed = self.claim_call(runtime, &call, &mut slice.written)?;
+        let mut written = Vec::with_capacity(call.len());
+        let claimed = self.claim_call(runtime, &call, &mut written)?;
+        // **the starvation guard counts chunks, not pieces**: counted by its pieces, a prompt that takes four rounds a
+        // chunk is passed over for the others after three, and equal prompts are written in turns
+        slice
+            .written
+            .extend(written.into_iter().filter(|slot| !inside.contains(slot)));
         span.stop(tenta_device::hot_trace::Point::DriverMixedRound);
         let (turn, paused) = match self.after_call(
             &mut slice,
@@ -4114,15 +4178,33 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             prompts: &prompts,
             held: &held,
         };
+        // the round's piece: what the gap holds now, the backend's least at the least
+        let (mut rules, mut held_back) = (self.rules, false);
+        if let Some(mixed) = rules.mixed.as_mut()
+            && let Some(piece) = mixed.piece.as_mut()
+        {
+            let rows = self.piece_cost.piece(
+                *piece,
+                mixed.pass_rows,
+                ready.stepping().count(),
+                self.rules.decode_gap,
+                self.round_cost.unwrap_or_default(),
+            );
+            held_back = rows.is_none();
+            piece.least = rows.unwrap_or(piece.least);
+        }
         let word = tenta_schedule::planner::plan_prompt_call(
             &ready,
-            &self.rules,
+            &rules,
             tenta_schedule::planner::Road::Mixed,
             crate::execute::PREFILL_CALL_MOST_CHUNKS,
         )?;
         let Some(tenta_schedule::planner::Word::Mixed { chunks, steps }) = word else {
             return Ok(None);
         };
+        if held_back {
+            return Err(tenta_schedule::planner::Declined::Gap);
+        }
         let riding = steps
             .iter()
             .map(|row| crate::execute::MixedStep {
@@ -4317,7 +4399,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     }
 
     /// **The chunks the planner took**: for each of them, the seat of `order` at its place, that seat's own next pinned
-    /// chunk ([`InFlightGeneration::pending_prefill`]).
+    /// chunk ([`InFlightGeneration::pending_prefill`]), or the first rows of it the planner's word carries (a piece, which
+    /// decides nothing).
     fn chunks_of(
         &self,
         order: &[usize],
@@ -4327,7 +4410,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .iter()
             .filter_map(|taken| {
                 let seat = self.seated.get(*order.get(taken.at)?)?;
-                let pending = seat.flight.pending_prefill()?;
+                let mut pending = seat.flight.pending_prefill()?;
+                let decides = pending.decides && pending.tokens.len() <= taken.rows;
+                pending.tokens.truncate(taken.rows);
                 let slot = seat.flight.slot();
                 Some((
                     slot,
@@ -4335,12 +4420,40 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                         slot,
                         first_position: pending.first_position,
                         tokens: pending.tokens,
-                        decides: pending.decides,
+                        decides,
                         prompt_end: pending.prompt_end,
                     },
                 ))
             })
             .collect()
+    }
+
+    /// Whether `rows` of the next chunk of the seat on `slot` leave a rest of that chunk.
+    fn ends_inside_its_chunk(&self, slot: RequestSlotId, rows: usize) -> bool {
+        self.seated
+            .iter()
+            .find(|seat| seat.flight.slot() == slot)
+            .and_then(|seat| seat.flight.pending_prefill())
+            .is_some_and(|pending| rows < pending.tokens.len())
+    }
+
+    /// **Each chunk of a mixed round's call as its seat's flow is to run it**: the rows the call carries of it, or, once
+    /// the call moved nothing (`rides` false), its pinned end again.
+    fn pieces_of_the_call(
+        &mut self,
+        call: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        rides: bool,
+    ) {
+        for (slot, chunk) in call {
+            if let Some(seat) = self
+                .seated
+                .iter_mut()
+                .find(|seat| seat.flight.slot() == *slot)
+            {
+                seat.flight
+                    .cut_next_chunk(rides.then_some(chunk.tokens.len()));
+            }
+        }
     }
 
     /// **Every seat still prefilling, in the order slices take them** ([`Self::prefill_choice`]'s

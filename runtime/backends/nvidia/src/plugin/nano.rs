@@ -1337,7 +1337,7 @@ impl StepEngine for CudaNanoEngine {
         Ok(())
     }
 
-    fn packs_prompts(&self) -> bool {
+    fn packs_prompts(&self, _rows: usize, _cut: bool) -> bool {
         true
     }
 

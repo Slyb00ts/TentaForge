@@ -435,9 +435,9 @@ pub(crate) trait StepEngine {
     /// **A word that moves seat `slot` gives up the pass a cut left on it** (ABI 80): its next call runs from its first
     /// layer. Nothing on an engine whose cut is given up by its own seat words alone.
     fn drop_prompt_cut(&mut self, _slot: usize) {}
-    /// **Whether the engine cuts the prompt chunks of a call into passes of its own** ([`Self::step_prompts`]), chunks of any
-    /// lengths side by side, and stops the call at a layer's end under a cut budget (ABI 80, ABI 82); none by default.
-    fn packs_prompts(&self) -> bool {
+    /// **Whether the engine takes the prompt chunks of a call of `rows` rows together** ([`Self::step_prompts`]), chunks of
+    /// any lengths side by side, where `cut` says that the call may stop at a layer's end (ABI 80, ABI 82); none by default.
+    fn packs_prompts(&self, _rows: usize, _cut: bool) -> bool {
         false
     }
     /// Whether the call of `runs` is the one that [`Self::step_prompts`] stopped: it goes on, its seats not prepared again.
@@ -1235,6 +1235,12 @@ pub(crate) trait StepEngine {
     fn verify_shadows_missing(&self, _seats: &[usize]) -> usize {
         0
     }
+    /// **The bytes that a prompt call of `seats` which may stop maps for its cut before its pass** (the one budget's
+    /// records: the pages its seats' recurrent state is walked in, a drafter's second capture), beside the seats' own
+    /// pages; zero where it maps none, for a call that runs whole, and for an engine whose cut takes no record of `P`.
+    fn cut_map_bytes(&self, _seats: &[usize]) -> u64 {
+        0
+    }
     /// **The bytes `seat`'s verify records add to what the seats `promised` names still want of `P`** (the shared
     /// `RecordDemand::verify_records_of`); zero for an engine whose verify takes no record of the one budget.
     fn state_verify_records_of(&self, _promised: &[usize], _seat: usize) -> u64 {
@@ -1757,6 +1763,17 @@ impl StepEngine for Engine {
         Self::next_state_page_map_bytes(self)
     }
 
+    fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+        Self::state_takes_map_bytes(self, takes)
+    }
+
+    fn cut_map_bytes(&self, seats: &[usize]) -> u64 {
+        match self.cut_pages_missing(seats) {
+            0 => 0,
+            pages => self.state_takes_map_bytes(pages + self.state_pages_missing(seats)),
+        }
+    }
+
     fn join_device_ledger(
         &mut self,
         p: u64,
@@ -1793,10 +1810,32 @@ impl StepEngine for Engine {
         Self::step_prompt(self, rows, per_seat, headless)
     }
 
+    /// A call that may stop and fits one pass; every other one runs its passes whole.
+    fn packs_prompts(&self, rows: usize, cut: bool) -> bool {
+        cut && rows <= self.limits().max_rows && self.cuts_prompts()
+    }
+
+    fn resumes_prompts(&self, runs: &[crate::engine::MixedRun<'_>], deciding: &[usize]) -> bool {
+        Self::resumes_prompts(self, runs, deciding)
+    }
+
+    fn step_prompts(
+        &mut self,
+        runs: &[crate::engine::MixedRun<'_>],
+        deciding: &[usize],
+        budget: Option<std::time::Duration>,
+    ) -> Result<bool, EngineError> {
+        Self::step_prompts(self, runs, deciding, budget)
+    }
+
+    fn drop_prompt_cut(&mut self, slot: usize) {
+        self.drop_prompt_cut_of(slot);
+    }
+
     fn mixed_pass(&self) -> bool {
-        // a mixed pass runs its prompt rows through the exact attention: with the half-probability prompt attention on,
-        // every prompt chunk is a pass of its own width instead
-        !Self::half_prompt_attention(self)
+        // a mixed pass runs every row through the one attention of the engine; only a model whose prompt rows take an
+        // attention of their own (no one-row tensor-core attention) runs each prompt chunk as a pass of its own width
+        Self::one_attention_order(self)
     }
 
     fn admit_group_origin(&self, firsts: &[u32]) -> Result<(), EngineError> {
@@ -6454,33 +6493,60 @@ impl<E: StepEngine> ServedModel<E> {
         }
         let takes = missing + self.engine.verify_shadows_missing(shadows);
         let maps = self.engine.state_takes_map_bytes(takes);
-        // a pool backed in extents: the pages are grants of the account, mapped inside the step; the room their maps lack
-        // beside the budget's free bytes is given back from the backed tail now, before anything moves, never while a step
-        // or a chained round is on the card (its cut drains the card) nor where work holds the blocks a compaction moves
-        if self.budget.is_some() && self.seats.in_extents() && takes > 0 && maps > 0 {
-            // the drafter's spare rings give their records back first (ruling 2), before the backed tail is asked
-            if tenta_pool_runtime::budget_free(self.account()) < maps {
-                self.give_back_spares();
+        let held_back = self.make_state_room(maps)?;
+        if let Some(why) = held_back {
+            return Err(NvidiaRefusal::StepInFlight(why));
+        }
+        if self.budget.is_some()
+            && self.seats.in_extents()
+            && tenta_pool_runtime::budget_free(self.account()) < maps
+        {
+            self.name_state_short(maps);
+            if self.staged_request_holds_the_room(&seats) {
+                return Err(NvidiaRefusal::StagedRequestHolds);
             }
-            if tenta_pool_runtime::budget_free(self.account()) < maps
-                && !self.plain_step_on_card()
-                && !self.chained.on_card()
-                && let Some(why) = self.record_room(maps)?
-            {
-                return Err(NvidiaRefusal::StepInFlight(why));
-            }
-            if tenta_pool_runtime::budget_free(self.account()) < maps {
-                self.name_state_short(maps);
-                if self.staged_request_holds_the_room(&seats) {
-                    return Err(NvidiaRefusal::StagedRequestHolds);
-                }
-                return Err(NvidiaRefusal::RecordsShort {
-                    bytes: self.bytes_still_short(maps),
-                    need: "state",
-                });
-            }
+            return Err(NvidiaRefusal::RecordsShort {
+                bytes: self.bytes_still_short(maps),
+                need: "state",
+            });
         }
         Ok(())
+    }
+
+    /// **Makes room for `maps` bytes of records**, as far as the pool can: on a pool backed in extents they are grants of the
+    /// account, mapped inside the step, so what they lack beside the budget's free bytes is given back from the backed tail
+    /// before anything moves, never while a step or a chained round is on the card (its cut drains the card) nor where work
+    /// holds the blocks a compaction moves: that reason is answered. Whether the room stands is the caller's to read.
+    ///
+    /// # Errors
+    /// As [`Self::record_room`].
+    fn make_state_room(&mut self, maps: u64) -> NvidiaResult<Option<&'static str>> {
+        if self.budget.is_none() || !self.seats.in_extents() || maps == 0 {
+            return Ok(None);
+        }
+        // the drafter's spare rings give their records back first (ruling 2), before the backed tail is asked
+        if tenta_pool_runtime::budget_free(self.account()) < maps {
+            self.give_back_spares();
+        }
+        if tenta_pool_runtime::budget_free(self.account()) < maps
+            && !self.plain_step_on_card()
+            && !self.chained.on_card()
+        {
+            return self.record_room(maps);
+        }
+        Ok(None)
+    }
+
+    /// **Makes the room for what a cut of a prompt call of `seats` maps** ([`StepEngine::cut_map_bytes`]), as a verify
+    /// shadow's is made: a pool that has served a while keeps memory behind blocks that nobody holds, so the budget's free
+    /// bytes alone hold no page, and the call would run whole beside the decoders. Refuses nothing: a call whose cut still
+    /// finds no room runs whole.
+    ///
+    /// # Errors
+    /// As [`Self::record_room`].
+    pub(crate) fn make_cut_room(&mut self, seats: &[usize]) -> NvidiaResult<()> {
+        self.make_state_room(self.engine.cut_map_bytes(seats))
+            .map(|_| ())
     }
 
     /// **`last_step_occupancy`**: the time of the seat's last step in nanoseconds, `u64::MAX`
@@ -8421,8 +8487,16 @@ mod tests {
             self.mixed
         }
 
-        fn packs_prompts(&self) -> bool {
+        fn packs_prompts(&self, _rows: usize, _cut: bool) -> bool {
             self.prompt_stops.is_some()
+        }
+
+        fn cut_map_bytes(&self, seats: &[usize]) -> u64 {
+            if self.prompt_stops.is_some() && self.stopped.is_none() {
+                self.state_takes_map_bytes(seats.len() + self.state_pages_missing(seats))
+            } else {
+                0
+            }
         }
 
         fn supports_images(&self) -> bool {
@@ -9328,6 +9402,49 @@ mod tests {
             "no room, no ring"
         );
         assert_eq!(account.own_mapped(), 4 * block + 5 * block);
+    }
+
+    /// **The page a cut walks takes its room from the backed tail too, and a call that finds none is not refused**: two
+    /// extents backed under a budget of 8 blocks and a page and a half. A call that may stop asks a page for its seat, which
+    /// the free bytes hold, and one for its cut, which they do not: extent 1 is given back, and the call stops. With seat 1's
+    /// blocks in extent 1 and its verify waiting nothing moves, and the call runs all the same.
+    #[test]
+    fn a_cuts_page_takes_its_room_from_the_backed_tail_and_refuses_nothing() {
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let page = FakeEngine::default().state_page_bytes();
+        for waits in [false, true] {
+            let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+            let budget = 8 * block + page + page / 2;
+            let mut served = served_on_one_budget(&ledger, (10, 8), budget, page);
+            served.engine.prompt_stops = Some(1);
+            assert_eq!(
+                tenta_pool_runtime::back_kv(&mut served, 8),
+                Ok(tenta_pool_runtime::Backing::Backed)
+            );
+            if waits {
+                let seats = &mut served.seats;
+                seats.map_and_row(0, 4 * 16).expect("seat 0's blocks");
+                seats.map_and_row(1, 2 * 16).expect("seat 1's blocks");
+                seats.release(0).expect("seat 0's blocks back");
+                served.pending.insert(1, (2 * 16, 1, 0));
+            }
+            let chunk = [chunk_of(0, true, 0, 6, 1)];
+            let mut row = vec![0.0_f32; VOCABULARY];
+            let mut ask = |served: &mut ServedModel<FakeEngine>| {
+                served.prefill_rows_cut(&chunk, &mut [row.as_mut_slice()], 24)
+            };
+            let stopped = Err(NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT));
+            assert_eq!(ask(&mut served), stopped, "waits {waits}");
+            let account = served.engine.account.clone().expect("the pool's account");
+            let holds_both = tenta_pool_runtime::budget_free(Some(&*account)) >= 2 * page;
+            assert_eq!(holds_both, !waits);
+            let backed = if waits { vec![0, 1, 2] } else { vec![0, 2] };
+            assert_eq!(arenas_of(&served).mapped_in_every_arena(), backed);
+            if waits {
+                assert_eq!(served.seats().blocks_of(1, 2).expect("seat 1"), vec![4, 5]);
+            }
+            assert_eq!(ask(&mut served), Ok(1), "waits {waits}");
+        }
     }
 
     /// A served model of `seats` seats of `window` blocks over a card of `card` blocks whose engine hands scripted arenas in
@@ -14579,6 +14696,41 @@ mod tests {
         let mut views: Vec<&mut [f32]> = one.iter_mut().map(Vec::as_mut_slice).collect();
         assert!(together.prefill_rows(&refused, &mut views).is_err());
         assert_eq!(together.engine.calls.len(), calls, "nothing ran");
+    }
+
+    /// **Chunks of different lengths share the passes of a call past one pass's rows**: twelve rows a pass, chunks of 5, 3, 4
+    /// and 6 run as (5, 3, 4) and (6), each deciding row its lone word's; an engine that folds no runs takes a pass a length.
+    ///
+    /// **Mutation (run).** Fill a pass past its rows, or answer a pass's rows by their place in the pass: this fails.
+    #[test]
+    fn chunks_of_different_lengths_past_one_pass_share_passes() {
+        let chunks = [(0, 5, 7), (1, 3, 8), (2, 4, 9), (3, 6, 10)]
+            .map(|(slot, len, seed)| chunk_of(slot, slot != 1, 0, len, seed));
+        for (folds, passes) in [
+            (true, vec![(12, 0), (6, 6)]),
+            (false, vec![(5, 5), (3, 3), (4, 4), (6, 6)]),
+        ] {
+            let mut together = served(5, 20, 12);
+            together.engine.mixed = folds;
+            let mut alone = served(5, 20, 12);
+            let mut rows = vec![vec![0.0f32; VOCABULARY]; 3];
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            assert_eq!(together.prefill_rows(&chunks, &mut views), Ok(3));
+            assert_eq!(together.engine.calls, passes);
+            let mut rows = rows.into_iter();
+            for chunk in &chunks {
+                let lone = alone
+                    .prefill(chunk.slot, chunk.first, &chunk.tokens, alone.row_bytes())
+                    .expect("a lone chunk");
+                if chunk.decides {
+                    assert_eq!(rows.next(), Some(lone), "seat {}", chunk.slot);
+                }
+                assert_eq!(
+                    together.seats().held(chunk.slot as usize),
+                    chunk.tokens.len()
+                );
+            }
+        }
     }
 
     /// **Flagged chunks are picked on the card and their rows never cross** (ABI 32 group 33, ADR-0062 amendment of

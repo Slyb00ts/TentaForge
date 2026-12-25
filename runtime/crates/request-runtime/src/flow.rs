@@ -328,6 +328,9 @@ pub struct RequestFlow<S: StepCommitStore, B: FlowBackend> {
     next_sequence: u64,
 
     prefilled_through: usize,
+    /// **The next chunk's rows where the driver runs it in pieces** ([`Self::cut_next_chunk`]); taken by the chunk that
+    /// runs next.
+    next_piece: Option<usize>,
     reusable_prefix: usize,
     generated: Vec<u32>,
     /// What step 19 did in the step that ran last, one entry per position it decided.
@@ -606,6 +609,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             next_attempt: 1,
             next_sequence: committed_through.map_or(1, |through| through.get().saturating_add(1)),
             prefilled_through: reusable_prefix,
+            next_piece: None,
             reusable_prefix,
             generated: Vec::new(),
             sampling: Vec::new(),
@@ -642,13 +646,6 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         self.prefill_chunks(usize::MAX)
     }
 
-    /// Steps 11 and 12 for **at most `most` chunks**, resuming where the last call stopped.
-    ///
-    /// The chunks are the ones [`Self::prefill`] runs, cut at the same pinned boundaries and in the
-    /// same order; only where the caller pauses between two of them changes. A serving driver uses
-    /// this to give other seats their decode turns between two chunks of a long prompt, so the
-    /// prompt's own arithmetic is unchanged and a decode client is not held for a whole prefill.
-    /// Answers how many chunks ran; zero once the prompt is written.
     /// The flow's pinned cuts beside the grid ([`FlowCuts`]).
     fn cuts(&self) -> FlowCuts {
         FlowCuts {
@@ -657,18 +654,40 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         }
     }
 
+    /// **The next chunk ends after `rows` of its rows**, short of its pinned end (`None`: at it): a mixed round's piece
+    /// (`tenta_schedule::planner::MixedRounds::piece`), said by the driver before the piece reaches the device.
+    /// [`Self::pending_prefill`] then names the piece and the next chunk [`Self::prefill_chunks`] runs is it; the chunk
+    /// after it ends at the pinned end the piece stopped short of, so no other chunk of the prompt moves.
+    pub const fn cut_next_chunk(&mut self, rows: Option<usize>) {
+        self.next_piece = rows;
+    }
+
+    /// Where the chunk from `from` ends: its pinned end ([`chunk_end_cut`]), or `piece` rows on where that is nearer.
+    fn next_chunk_end(&self, from: usize, piece: Option<usize>) -> usize {
+        let total = self.accepted.tokens().len();
+        let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.cuts());
+        piece.map_or(to, |rows| to.min(from.saturating_add(rows.max(1))))
+    }
+
+    /// Steps 11 and 12 for **at most `most` chunks**, resuming where the last call stopped.
+    ///
+    /// The chunks are the ones [`Self::prefill`] runs, cut at the same pinned boundaries and in the
+    /// same order; only where the caller pauses between two of them changes. A serving driver uses
+    /// this to give other seats their decode turns between two chunks of a long prompt, so the
+    /// prompt's own arithmetic is unchanged and a decode client is not held for a whole prefill.
+    /// Answers how many chunks ran; zero once the prompt is written.
     pub fn prefill_chunks(&mut self, most: usize) -> StepCommitResult<usize> {
+        let mut piece = self.next_piece.take();
         if self.cancelled {
             return Err(StepCommitRefusal::CancelledFlowPlansNoNewWork);
         }
-        let chunk_tokens = self.prefill_chunk_tokens;
         self.guard_live()?;
         let total = self.accepted.tokens().len();
         let mut chunks = 0;
         while self.prefilled_through < total && chunks < most {
             self.recorder.enter(FlowStep::ChunkedPrefill)?;
             let from = self.prefilled_through;
-            let to = chunk_end_cut(from, chunk_tokens, total, self.cuts());
+            let to = self.next_chunk_end(from, piece.take());
             // The attempt is journalled before the chunk reaches the device. Chapter 22 puts the
             // durable record ahead of the external call, so that an attempt with no record is
             // proof that the device was never asked.
@@ -748,7 +767,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             return None;
         }
         let from = self.prefilled_through;
-        let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.cuts());
+        let to = self.next_chunk_end(from, self.next_piece);
         self.backend.pending_prefill(from as u64, to as u64)
     }
 

@@ -4151,6 +4151,12 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
             .map_or_else(|| self.flow.pending_prefill(), |_| None)
     }
 
+    /// **The next prompt chunk ends after `rows` of its rows** (a mixed round's piece,
+    /// `tenta_request_runtime::flow::RequestFlow::cut_next_chunk`), `None` at its pinned end.
+    pub const fn cut_next_chunk(&mut self, rows: Option<usize>) {
+        self.flow.cut_next_chunk(rows);
+    }
+
     /// **What this request's next `most` prefill chunks would ask the device for** (ABI 72, group 48): its own next
     /// pinned chunks in order, as the backend spells them, for one prompt chunk run
     /// ([`crate::ports::FlowRuntime::prepare_chunk_run`]); each is then taken by [`Self::prefill_slice`] as before.

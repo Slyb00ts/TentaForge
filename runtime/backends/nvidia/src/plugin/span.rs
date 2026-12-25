@@ -2607,12 +2607,20 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn packs_prompts(&self) -> bool {
-        matches!(self, Self::Nano(engine) if engine.packs_prompts())
+    fn packs_prompts(&self, rows: usize, cut: bool) -> bool {
+        match self {
+            Self::Nano(engine) => engine.packs_prompts(rows, cut),
+            Self::Card(engine) => engine.packs_prompts(rows, cut),
+            _ => false,
+        }
     }
 
     fn resumes_prompts(&self, runs: &[crate::engine::MixedRun<'_>], deciding: &[usize]) -> bool {
-        matches!(self, Self::Nano(engine) if engine.resumes_prompts(runs, deciding))
+        match self {
+            Self::Nano(engine) => engine.resumes_prompts(runs, deciding),
+            Self::Card(engine) => engine.resumes_prompts(runs, deciding),
+            _ => false,
+        }
     }
 
     fn step_prompts(
@@ -2623,6 +2631,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<bool, EngineError> {
         match self {
             Self::Nano(engine) => engine.step_prompts(runs, deciding, budget),
+            Self::Card(engine) => engine.step_prompts(runs, deciding, budget),
             _ => Err("this engine packs no prompt chunks".into()),
         }
     }
@@ -2632,6 +2641,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => engine.drop_prompt_cut(slot),
             Self::DenseGroup(group) => group.engine.drop_prompt_cut(slot),
             Self::Nano(engine) => engine.drop_prompt_cut(slot),
+            Self::Card(engine) => engine.drop_prompt_cut_of(slot),
             _ => {}
         }
     }
@@ -4438,6 +4448,15 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::verify_shadows_missing(&**engine, seats),
             Self::StreamSpan(engine) => StepEngine::verify_shadows_missing(&**engine, seats),
             Self::StreamGroup(engine) => StepEngine::verify_shadows_missing(&engine.engine, seats),
+            _ => 0,
+        }
+    }
+
+    fn cut_map_bytes(&self, seats: &[usize]) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::cut_map_bytes(&**engine, seats),
+            Self::Dense(engine) => StepEngine::cut_map_bytes(&**engine, seats),
+            Self::Stream(engine) => StepEngine::cut_map_bytes(&**engine, seats),
             _ => 0,
         }
     }

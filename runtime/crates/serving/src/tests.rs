@@ -12886,7 +12886,7 @@ fn the_words_a_set_of_rounds_asks_the_device_are_todays() {
         );
         world.serving.set_rules(&crate::concurrent::BackendRules {
             prefill_call_rows: 256,
-            mixed: Some(crate::concurrent::MixedRounds { pass_rows: 512 }),
+            mixed: Some(crate::concurrent::MixedRounds::whole(512)),
             ..crate::concurrent::BackendRules::UNBATCHED
         });
         staggered(&mut world)
@@ -14486,7 +14486,7 @@ fn packed_card_short_world_on(
     );
     world.serving.set_rules(&crate::concurrent::BackendRules {
         prefill_call_rows: 256,
-        mixed: mixed.then_some(crate::concurrent::MixedRounds { pass_rows: 512 }),
+        mixed: mixed.then_some(crate::concurrent::MixedRounds::whole(512)),
         ..crate::concurrent::BackendRules::UNBATCHED
     });
     world.runtime.join_device_room(room);

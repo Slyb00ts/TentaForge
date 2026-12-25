@@ -2401,6 +2401,18 @@ impl LayeredDrafter {
         Ok(self.free_slot_from(stream, 1, start)?.is_some())
     }
 
+    /// **What the budget must have free for a cut pass's capture** ([`Self::holds_a_kept_slot`]): a slot beside the account's
+    /// promises, as [`Self::map_slot`] asks it; zero where a slot past the first is mapped or the drafter draws on no budget.
+    pub(crate) fn kept_slot_room(&self) -> u64 {
+        let mapped = (1..self.slots.len()).any(|slot| self.slot_mapped(slot));
+        let Some(account) = self.slot_region.account().filter(|_| !mapped) else {
+            return 0;
+        };
+        let held = account.held_ahead();
+        let slack = if held == 0 { 0 } else { account.granule() };
+        self.slot_stride as u64 + held + slack
+    }
+
     /// **Where a narrow pass of `rows` rows and `items` item bytes waits** (`(slot, first f32 row, first item byte)`): after
     /// the narrow passes packed in the slot they pack into, where its rows and items still fit and no prompt pass's capture
     /// shares it, else from the start of a free slot (the oldest waiting appends queued on `stream` first where none is).

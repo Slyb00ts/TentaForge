@@ -272,7 +272,7 @@ struct Sealed {
 
 /// **`model`'s manifest `produced` planned, uploaded through group 13 and sealed on `device`** as the host loads it: the
 /// working set priced beside the manifest and its resident metadata, a workspace of [`SEATS`] ids over `positions` and
-/// prompt passes of `chunk` rows under one byte budget `P` (the plan's `pool-accounting` role, and its `prompt-pass` as the
+/// prompt passes of `chunk` rows under one byte budget of `pool` bytes (the plan's `pool-accounting` role, and its `prompt-pass` as the
 /// host writes it), every chunk written and the model sealed.
 fn load_through_the_words(
     adapter: &mut tenta_device::plugin::hosting::InProcessAdapter,
@@ -280,8 +280,7 @@ fn load_through_the_words(
     model: &AdmittedModel,
     produced: &tenta_serving::producer::ProducedManifest,
     snapshot: &ModelSnapshotRepr,
-    positions: u64,
-    chunk: u64,
+    (positions, chunk, pool): (u64, u64, u64),
 ) -> Sealed {
     // roles strictly increasing, as a plan is admitted
     let plan = [
@@ -343,7 +342,7 @@ fn load_through_the_words(
         struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
         pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
         pool_reserved: 0,
-        pool_value: P,
+        pool_value: pool,
         weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
         weights_on_card_value: 0,
         kv_in_host: 0,
@@ -402,6 +401,58 @@ fn load_through_the_words(
         policy,
         working,
     }
+}
+
+/// **Card 0 with the model of `file`** loaded by [`load_through_the_words`] over `limits`: positions, prompt passes of `chunk`
+/// rows with a pool of `pool` bytes: `body` on the served model and its vocabulary, then everything released.
+pub(super) fn with_served<T>(
+    file: &str,
+    limits: (u64, u64, u64),
+    body: impl FnOnce(&crate::plugin::models::SharedServed, usize) -> T,
+) -> T {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut admission = ModelAdmissionBody::prepare();
+    let path = PathBuf::from(tenta_test_models::path(file));
+    assert!(
+        AdmittedModel::admit(&mut admission, &path),
+        "{file} admitted"
+    );
+    let model = admission.model().expect("the admitted model");
+    let schema = ManifestProducer::decoder_binding_schema().expect("the binding schema");
+    let produced = ManifestProducer::produce(model, &schema).expect("the manifest");
+    let snapshot = snapshot_of(model);
+    let mut adapter = hosting::in_process_adapter(1).expect("the adapter builds");
+    let backend = adapter
+        .create(BackendCreateInfo {
+            struct_size: std::mem::size_of::<BackendCreateInfo>(),
+            abi_version: PLUGIN_ABI_VERSION,
+            generation: u32::try_from(adapter.generation()).expect("small"),
+            security: SECURITY,
+        })
+        .expect("created");
+    let device = adapter
+        .open_device(backend, 1, SECURITY)
+        .expect("card 0 opens");
+    let Sealed { seat, context, .. } =
+        load_through_the_words(&mut adapter, device, model, &produced, &snapshot, limits);
+    let served = {
+        let mut state = crate::plugin::models::models();
+        let dev = state.device_of_model(seat.model).expect("the device");
+        let word = tenta_device::plugin::groups::GroupFunction::PrefillRows;
+        state.served(&dev, &seat, word).expect("the served model")
+    };
+    let answer = body(&served, snapshot.shape.vocabulary as usize);
+    drop(served);
+    adapter
+        .release_workspace(seat.workspace, &context)
+        .expect("the workspace released");
+    adapter
+        .release_model(seat.model, &context)
+        .expect("the model released");
+    adapter.close_device(device).expect("the device closes");
+    adapter.destroy(backend).expect("the backend goes");
+    answer
 }
 
 /// **What the card holds after the seal is what the words price** (the memory contract's C6, ABI 51), the target alone:
@@ -528,8 +579,7 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         model,
         &produced,
         &snapshot,
-        WINDOW,
-        CHUNK,
+        (WINDOW, CHUNK, P),
     );
     let slot = adapter.acquire_seat(&seat).expect("a seat").seat;
     let at = SeatContextRepr { slot, ..seat };
@@ -758,8 +808,7 @@ fn the_plan_answers_each_programs_pass_and_reuse_grid() {
             model,
             &produced,
             &snapshot,
-            WINDOW,
-            chunk,
+            (WINDOW, chunk, P),
         );
         let mut plan = vec![Role::UNWRITTEN; tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES];
         let count = adapter
@@ -910,8 +959,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
         model,
         &produced,
         &snapshot,
-        positions,
-        CHUNK,
+        (positions, CHUNK, P),
     );
     let ledger = adapter.get_stage_ledger(&seat, 0).expect("the ledger");
     let (_, report) = adapter.get_seat_capacity(&seat).expect("the figures");

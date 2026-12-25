@@ -2,7 +2,9 @@
 // File: kquant_tiling_bench.rs
 // Description: Times the Q4_K prompt product at every tiling (row tiles a block, token groups a warp) at a prefill chunk's
 //              shape (default 14,336 rows of 4,096, 256 tokens) on the card's target, so a tiling can be chosen by measurement.
-// Example: cargo run --release -p tenta-backend-nvidia --example kquant_tiling_bench -- 14336 4096 256
+//              Each tiling runs for the seconds of the fourth argument (default 4): a card settles at its power cap only after
+//              a second or two, and a short run times its boost clock. The last quarter of the time is the figure.
+// Example: cargo run --release -p tenta-backend-nvidia --example kquant_tiling_bench -- 14336 4096 256 4
 // =============================================================================
 
 #[cfg(any(target_os = "linux", windows))]
@@ -25,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.get(1).copied().unwrap_or(4096),
         args.get(2).copied().unwrap_or(256),
     );
+    let hold = std::time::Duration::from_secs(args.get(3).copied().unwrap_or(4) as u64);
     let driver = Driver::load()?;
     let card = driver.open(0)?;
     let t = if card.info().compute_capability.0 == 12 {
@@ -120,15 +123,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         run()?;
         card.synchronize()?;
-        let reps = 30;
-        let started = Instant::now();
-        for _ in 0..reps {
-            run()?;
+        let (reps, started) = (30_u32, Instant::now());
+        let (mut each, mut first) = (0.0, None);
+        let (mut late, mut late_runs) = (0.0, 0_u32);
+        while started.elapsed() < hold {
+            let turn = Instant::now();
+            for _ in 0..reps {
+                run()?;
+            }
+            card.synchronize()?;
+            let took = turn.elapsed().as_secs_f64();
+            first.get_or_insert(took / f64::from(reps));
+            if started.elapsed() * 4 >= hold * 3 {
+                (late, late_runs) = (late + took, late_runs + reps);
+            }
+            each = late / f64::from(late_runs.max(1));
         }
-        card.synchronize()?;
-        let each = started.elapsed().as_secs_f64() / f64::from(reps);
+        let first = first.unwrap_or_default();
         println!(
-            "r{rt}_g{groups}: {n} rows of {k}, {m} tokens: {:.1} us, {:.1} TOP/s",
+            "r{rt}_g{groups}: {n} rows of {k}, {m} tokens: first {:.1} us, held {:.1} us, {:.1} TOP/s",
+            first * 1e6,
             each * 1e6,
             2.0 * (n * k * m) as f64 / each / 1e12
         );
