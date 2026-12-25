@@ -8839,17 +8839,19 @@ fn a_park_of_a_seat_holding_an_adopted_step_lands_where_its_request_stands() {
 }
 
 /// **A word that takes the in-flight round in finds every seat that rewinds where its request stands** (the same
-/// amendment, decision 3): a truncation of the prompt's seat cuts back every adopted step, and the seats' next steps then run
-/// on the device and answer the oracle's picks.
+/// amendment, decision 3): a mixed pass's preparation cuts back every adopted step, and the seats' next steps then run on
+/// the device and answer the oracle's picks. (A word on one seat alone keeps the others':
+/// [`a_seat_given_back_unused_keeps_the_others_round`].)
 ///
 /// **Mutation caught.** `absorb_in_flight` never cutting: the adopted steps are still held after the word.
 #[test]
 fn a_word_that_takes_the_round_in_cuts_adopted_steps_back() {
     let vocab = 8_u32;
     let (mut fixture, mut executor, steps) = adopted_beside_a_chunk(vocab);
-    executor
-        .truncate_seat(RequestSlotId::new(3), 0)
-        .expect("the prompt's seat truncated");
+    let taken = executor
+        .prepare_mixed_prefill_batch(&[], &[])
+        .expect("a mixed pass of no chunk");
+    assert_eq!(taken, 0);
     for step in &steps {
         assert!(!executor.holds_prepared_pick(step.slot), "{step:?}");
     }
@@ -9437,6 +9439,73 @@ fn a_promise_given_back_keeps_the_rounds_other_steps() {
         after_end,
         Some((None, true)),
         "a promise given back did not keep the other seat's step adopted"
+    );
+    assert_eq!(chained, plain, "a pick moved");
+}
+
+/// **A seat given back unused keeps the round of the others**: two greedy seats ride the chain on seats that rewind, and
+/// between two rounds a request takes a third seat, finds no room and gives it back, by each of the three words that do so. Both
+/// decoding seats then hold their steps adopted, nothing is in flight, and every pick is the unchained road's.
+///
+/// **Mutation caught:** a word on one seat that settles the round with `CutBack`, or cuts every adopted step back (neither
+/// decoding seat holds a step, and the device runs the round again).
+#[test]
+fn a_seat_given_back_unused_keeps_the_others_round() {
+    use crate::execute::{BatchedStep, DecodedRow};
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    let third = RequestSlotId::new(2);
+    let run = |chain: bool| {
+        let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(8, 4);
+        executor.set_chained_greedy(chain);
+        executor.set_rewinds(true);
+        for slot in slots {
+            executor.reserve_seat(slot, 64).expect("seat reserved");
+            executor.select_row_argmax(slot, true);
+            executor.open_request(slot, false);
+        }
+        let mut state = [(2_u32, 4_u64), (5, 9)];
+        let (mut picks, mut kept) = (Vec::new(), Vec::new());
+        for round in 0..9 {
+            let steps: Vec<BatchedStep> = { slots.iter().zip(&state) }
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            executor.decode_batched(&steps).expect("the batch");
+            for (at, step) in steps.iter().enumerate() {
+                let DecodedRow::Pick(pick) = executor
+                    .decode_greedy(step.slot, step.token, step.position)
+                    .expect("a greedy step")
+                else {
+                    panic!("a marked seat was answered no pick");
+                };
+                picks.push(pick.token);
+                state[at] = (pick.token, step.position + 1);
+            }
+            // (what the backend answers for a seat nobody opened is not asked here)
+            let _answer = match round {
+                2 => executor.truncate_seat(third, 0),
+                4 => executor.release_seat(third),
+                6 => executor.retire_seat(third),
+                _ => continue,
+            };
+            let held = slots.map(|slot| executor.holds_adopted(slot));
+            kept.push((round, executor.chain_in_flight(), held));
+        }
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        fixture.shutdown();
+        (picks, kept)
+    };
+    let (plain, _) = run(false);
+    let (chained, kept) = run(true);
+    assert_eq!(
+        kept,
+        [2, 4, 6].map(|round| (round, None, [true, true])),
+        "a word on the third seat gave up the round of the others"
     );
     assert_eq!(chained, plain, "a pick moved");
 }

@@ -3217,6 +3217,8 @@ struct ScriptedSteps {
     pub(crate) one_move_at_a_time: bool,
     /// **A move pool that takes no export at all** (its chunks short): the image's length is read, then nothing moves.
     pub(crate) refuses_exports: bool,
+    /// How often a whole export was asked for and its image's length read, taken or not.
+    export_asks: usize,
     /// **Handles that move no image** (an AMD tensor group's before its group image): an export's query answers no length,
     /// so nothing is read and nothing moves ([`crate::execute::ModelStepExecutor::export_found_no_image`]).
     pub(crate) exports_no_image: bool,
@@ -3633,6 +3635,7 @@ impl ScriptedSteps {
             virtual_time: None,
             one_move_at_a_time: false,
             refuses_exports: false,
+            export_asks: 0,
             exports_no_image: false,
             short_steps: 0,
             cut_steps: 0,
@@ -5854,6 +5857,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .iter()
             .any(|(held, held_positions, ..)| *held == handle && *held_positions == positions);
         let image = Self::transfer_image(positions);
+        self.export_asks += usize::from(held);
         if !held || !accept(image.len() as u64) || self.refuses_exports {
             return Ok(false);
         }
@@ -24141,6 +24145,148 @@ fn a_full_snapshot_store_gives_back_the_oldest_snapshot_first() {
         (counts.published, counts.snapshot_evicted, counts.live),
         (2, 1, 1)
     );
+}
+
+/// **A publication into a full snapshot store exports nothing on the serve loop** (ADR-0053 amendment of 2026-12-25). One
+/// page, held by a prompt; another prompt is published:
+///
+/// - where moves are asynchronous the boundary copied the first to the memory tier, so its page is taken at once, and the
+///   first prompt comes back from the tier;
+/// - where no copy could be made, a prompt nobody came back for is dropped, and one somebody came back for keeps its
+///   page: the new snapshot is not published;
+/// - an executor that moves nothing asynchronously has no boundary to copy at: it exports the oldest in the publication,
+///   however often it was asked for, and the prompt comes back from the tier.
+///
+/// **Mutation.** Export the oldest in `publish_or_miss` whatever the executor: an `export` is counted where moves are
+/// asynchronous. Leave `copy_the_next_pages_below` out: no `enqueue-export`. Take a page somebody came back for with no
+/// copy (`page_to_take`): the kept page's row publishes.
+#[test]
+fn a_full_snapshot_store_exports_nothing_in_a_publication() {
+    let run = |asynchronous: bool, copies: bool, came_back: bool| {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .not_rewinding()
+            .snapshotting(1);
+        steps.moves_async = asynchronous;
+        steps.refuses_exports = !copies;
+        let tiers = crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES);
+        // (not [`tiered_world`], whose every prefix counts as one somebody came back for)
+        let mut world = ConcurrentWorld::over(steps.transferring()).expect("a one-seat world");
+        let runtime = &world.runtime;
+        runtime.open_cache_tiers(tiers).expect("the tiers open");
+        runtime.reserve_move_pool(None).expect("the move pool");
+        // (the first request of a prompt publishes it, a second attaches)
+        for _ in 0..if came_back { 2 } else { 1 } {
+            ask_until_answered(&mut world, &long_generation());
+        }
+        let first = share_words(&world, "publish")[0].0;
+        ask_until_answered(&mut world, &unrelated_generation());
+        let dropped = { share_words(&world, "drop").into_iter() }.any(|(gone, ..)| gone == first);
+        let counts = world.runtime.prefix_cache_counts().expect("a live cache");
+        let words = ["export", "enqueue-export"].map(|word| share_words(&world, word).len());
+        let again = ask_until_answered(&mut world, &long_generation());
+        (
+            words,
+            dropped,
+            counts.published,
+            again.reused_prefix_tokens() > 0,
+        )
+    };
+    for came_back in [false, true] {
+        let ([exports, copies], dropped, published, again) = run(true, true, came_back);
+        assert_eq!(
+            (exports, dropped, published, again),
+            (0, true, 2, true),
+            "copied, {came_back}"
+        );
+        assert!(copies >= 1, "copied, {came_back}");
+    }
+    assert_eq!(
+        run(true, false, false),
+        ([0, 0], true, 2, false),
+        "no copy, seen once"
+    );
+    assert_eq!(
+        run(true, false, true),
+        ([0, 0], false, 1, true),
+        "no copy, came back"
+    );
+    for came_back in [false, true] {
+        assert_eq!(
+            run(false, true, came_back),
+            ([1, 0], true, 2, true),
+            "synchronous, {came_back}"
+        );
+    }
+}
+
+/// `prompt`'s answer; asked again while its prefix comes back beside the loop, as the driver does.
+fn ask_until_answered(world: &mut ConcurrentWorld, prompt: &ServingRequest) -> ServingAnswer {
+    for _ in 0..500 {
+        match run_one(world, prompt) {
+            Err(
+                ServingRefusal::PrefixPrefetching { .. } | ServingRefusal::TierRoomComing { .. },
+            ) => {
+                crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            answer => return answer.expect("answered"),
+        }
+    }
+    panic!("the prefix never came back")
+}
+
+/// **A full memory tier gives its oldest image for the next page's copy** (ADR-0053 amendment of 2026-12-25), and never one
+/// copied for the page before it. A tier of one chunk below a store of `pages`:
+///
+/// - one page, three prompts: each publication takes the page of the prompt before it, whose copy pushed the older image
+///   out, so the second prompt comes back from the tier;
+/// - two pages, two prompts: both go next and the tier holds one of them, so one copy is made, however many boundaries pass.
+///
+/// **Mutation.** Copy with no room made (`copy_cached_below` in `copy_the_next_pages_below`): the second prompt is cold. Leave
+/// out the weighing of the copies before it: one copy more at every boundary. Forget the image's length: one ask more.
+#[test]
+fn a_full_tier_gives_its_oldest_image_for_the_next_pages_copy() {
+    let world_of = |pages: usize| {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .not_rewinding()
+            .snapshotting(pages);
+        steps.moves_async = true;
+        let tiers = crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES);
+        let world = ConcurrentWorld::over(steps.transferring()).expect("a one-seat world");
+        (world.runtime.open_cache_tiers(tiers)).expect("the tiers open");
+        (world.runtime.reserve_move_pool(None)).expect("the move pool");
+        world
+    };
+    let content = "Witaj! ".repeat(80);
+    let third =
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)]);
+    let mut world = world_of(1);
+    for prompt in [&long_generation(), &unrelated_generation(), &third] {
+        let answer = ask_until_answered(&mut world, prompt);
+        assert_eq!(
+            answer.reused_prefix_tokens(),
+            0,
+            "three prompts of their own"
+        );
+    }
+    assert_eq!(share_words(&world, "export").len(), 0, "none on the loop");
+    let again = ask_until_answered(&mut world, &unrelated_generation());
+    assert!(
+        again.reused_prefix_tokens() > 0,
+        "copied before its page went"
+    );
+
+    let mut world = world_of(2);
+    for prompt in [&long_generation(), &unrelated_generation()] {
+        let _answer = ask_until_answered(&mut world, prompt);
+    }
+    for _ in 0..20 {
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(share_words(&world, "enqueue-export").len(), 1);
+    // an ask waits for the round in flight, so the page whose copy has no place beside the first's is asked for once
+    assert_eq!(world.steps.borrow().export_asks, 2);
 }
 
 // ---- the tiers below the device (ADR-0054) ----------------------------------------------------

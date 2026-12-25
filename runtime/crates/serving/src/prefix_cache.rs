@@ -843,6 +843,8 @@ const SEEN_PENDING_MAX: usize = 4096;
 struct SeenPrompts {
     /// Per grid-point chain key: the prompts that could attach there, and the tick last noted.
     points: std::collections::HashMap<BlockKey, (u32, u64)>,
+    /// The points that are some prompt's deepest: how many prompts end so, and how many of them wait to be opened.
+    ends: std::collections::HashMap<BlockKey, (u32, u32)>,
     /// Prompts noted on arrival and not yet opened, by [`prompt_fingerprint`]: how many, and the
     /// tick of the last note (the oldest go first past [`SEEN_PENDING_MAX`]).
     pending: std::collections::HashMap<(BlockKey, usize), (u32, u64)>,
@@ -855,9 +857,13 @@ struct SeenPrompts {
 impl SeenPrompts {
     /// Counts one prompt of `keys` (its whole blocks' chain keys) and `prompt` tokens at every
     /// multiple of `grid` it could attach a snapshot at.
-    fn count(&mut self, keys: &[BlockKey], prompt: usize, grid: usize) {
+    fn count(&mut self, keys: &[BlockKey], prompt: usize, grid: usize, waits: bool) {
         if grid == 0 || !grid.is_multiple_of(SHARED_BLOCK_TOKENS) {
             return;
+        }
+        if let Some(end) = Self::deepest(keys, prompt, grid) {
+            let ends = self.ends.entry(end).or_insert((0, 0));
+            *ends = (ends.0.saturating_add(1), ends.1 + u32::from(waits));
         }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
@@ -880,7 +886,20 @@ impl SeenPrompts {
                 .copied()
                 .unwrap_or(u64::MAX);
             self.points.retain(|_, (_, at)| *at > cut);
+            self.ends.retain(|key, _| self.points.contains_key(key));
         }
+    }
+
+    /// The deepest point of `grid` a prompt could attach at, at most one token short of it.
+    fn deepest(keys: &[BlockKey], prompt: usize, grid: usize) -> Option<BlockKey> {
+        let blocks = prompt.saturating_sub(1) / grid * grid / SHARED_BLOCK_TOKENS;
+        keys.get(blocks.checked_sub(1)?).copied()
+    }
+
+    /// **Whether one prompt alone ended at the point `key` names, and was opened since**: the turn before, where a
+    /// prompt goes on past it.
+    fn one_answered_ends(&self, key: Option<&BlockKey>) -> bool {
+        key.and_then(|key| self.ends.get(key)) == Some(&(1, 0))
     }
 
     /// **Counts one whole prompt**, by its fingerprint.
@@ -1566,49 +1585,102 @@ impl SharedPrefixes {
         self.at_own_end
     }
 
-    /// **The handles to give back before one more snapshot of `scope` is published**: none while
-    /// the store has a free page or for a tree of blocks alone; otherwise, until one page is free,
-    /// the snapshot used longest ago (attached or not — an attached request's state is in its own
-    /// seat) **among the scopes holding more pages than `scope` does, or `scope`'s own** (critic
-    /// L6). One tenant therefore never evicts another below what it holds itself: two scopes
-    /// filling the store end with equal shares, and a scope holding every page gives back its own.
-    /// Empty when no handle qualifies, and the publication is then a miss. The caller drops each on
-    /// the backend, then [`Self::snapshot_evicted`] and [`Self::forget`]s it.
+    /// **The handles whose page one more snapshot of `scope` may take, used longest ago first**: none while the store
+    /// has a free page or for a tree of blocks alone; otherwise the snapshots (attached or not, an attached request's
+    /// state is in its own seat) of the scopes holding more pages than `scope` does, and `scope`'s own (critic L6). One
+    /// tenant therefore never evicts another below what it holds itself: two scopes filling the store end with equal
+    /// shares, and a scope holding every page gives back its own. Empty when no handle qualifies, and the publication is
+    /// then a miss. The caller takes one ([`Self::page_to_take`]), drops it on the backend, then [`Self::snapshot_evicted`]
+    /// and [`Self::forget`]s it.
     #[must_use]
     pub fn snapshot_room(&self, scope: PrefixScope) -> Vec<u64> {
         let Some((pages, _)) = self.snapshots else {
             return Vec::new();
         };
-        let live = self.tree.handles();
-        if live < pages || pages == 0 {
+        if self.tree.handles() < pages || pages == 0 {
             return Vec::new();
         }
-        let mut held: std::collections::BTreeMap<PrefixScope, usize> =
-            std::collections::BTreeMap::new();
-        let by_age: Vec<(u64, PrefixScope)> = self
-            .tree
-            .all_by_age()
-            .into_iter()
+        let (by_age, held) = self.pages_by_age();
+        let mine = held.get(&scope).copied().unwrap_or(0);
+        { by_age.into_iter() }
+            .filter(|(_, owner)| *owner == scope || held.get(owner).copied().unwrap_or(0) > mine)
+            .map(|(handle, _)| handle)
+            .collect()
+    }
+
+    /// Every handle with its scope, used longest ago first, and how many each scope holds.
+    fn pages_by_age(
+        &self,
+    ) -> (
+        Vec<(u64, PrefixScope)>,
+        std::collections::BTreeMap<PrefixScope, usize>,
+    ) {
+        let by_age: Vec<(u64, PrefixScope)> = { self.tree.all_by_age().into_iter() }
             .filter_map(|handle| Some((handle, self.tree.scope_of(handle)?.0)))
             .collect();
+        let mut held: std::collections::BTreeMap<PrefixScope, usize> =
+            std::collections::BTreeMap::new();
         for (_, owner) in &by_age {
             *held.entry(*owner).or_default() += 1;
         }
-        let mut chosen = Vec::new();
-        for _ in 0..(live + 1 - pages) {
-            let mine = held.get(&scope).copied().unwrap_or(0);
-            let Some(&(victim, owner)) = by_age.iter().find(|(handle, owner)| {
-                !chosen.contains(handle)
-                    && (*owner == scope || held.get(owner).copied().unwrap_or(0) > mine)
-            }) else {
-                return Vec::new();
-            };
-            chosen.push(victim);
-            if let Some(count) = held.get_mut(&owner) {
-                *count -= 1;
-            }
+        (by_age, held)
+    }
+
+    /// **The handle whose page a publication of `scope` takes in a full snapshot store** (ADR-0053 amendment of
+    /// 2026-12-25), of [`Self::snapshot_room`]'s: the first whose image a tier below holds, copied there ahead of need;
+    /// else the first prompt nobody came back for (the rule of ADR-0052's amendment of 2026-12-11); else the first that
+    /// no tier below would take. `None` leaves the new snapshot unpublished: every page is a prefix somebody came back
+    /// for that would be lost. `moving` names a handle a move is reading, which no drop gives back.
+    pub(crate) fn page_to_take(
+        &mut self,
+        scope: PrefixScope,
+        moving: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        let mut victims = self.snapshot_room(scope);
+        victims.retain(|handle| !moving(*handle));
+        let copied = { victims.iter().copied() }.find(|handle| self.copied_below(*handle));
+        copied
+            .or_else(|| {
+                { victims.iter().copied() }
+                    .find(|handle| self.seen_once(*handle, std::time::Duration::ZERO))
+            })
+            .or_else(|| { victims.iter().copied() }.find(|handle| !self.kept_below(*handle)))
+    }
+
+    /// Whether a tier below holds `handle`'s image, so that giving it back loses nothing.
+    pub(crate) fn copied_below(&mut self, handle: u64) -> bool {
+        self.demotion(handle)
+            .is_some_and(|entry| self.below.holds(&entry.key))
+    }
+
+    /// Whether a tier below takes images as long as `handle`'s.
+    fn kept_below(&self, handle: u64) -> bool {
+        self.below.accepts()
+            && self
+                .positions_of(handle)
+                .is_some_and(|positions| self.below.offered(positions))
+    }
+
+    /// **The handles whose pages go next, used longest ago first, and how many of them are to be copied below now** so
+    /// that `ahead` publications find a page at once: zero while that many are free. Of the scopes holding the most
+    /// pages, whose handles make room for every other scope's and their own ([`Self::snapshot_room`]).
+    pub(crate) fn pages_going_next(&self, ahead: usize) -> (usize, Vec<u64>) {
+        let short = match self.snapshots {
+            Some((pages, _)) if pages > 0 => (self.tree.handles() + ahead)
+                .saturating_sub(pages)
+                .min(ahead),
+            _ => 0,
+        };
+        if short == 0 {
+            return (0, Vec::new());
         }
-        chosen
+        let (by_age, held) = self.pages_by_age();
+        let most = held.values().copied().max().unwrap_or(0);
+        let next = { by_age.into_iter() }
+            .filter(|(_, owner)| held.get(owner) == Some(&most))
+            .map(|(handle, _)| handle)
+            .collect();
+        (short, next)
     }
 
     /// **Whether the snapshot store has a page no handle holds** (ADR-0053): a publication that must evict
@@ -1656,7 +1728,7 @@ impl SharedPrefixes {
         if !self.at_own_end {
             return;
         }
-        self.seen.count(keys, prompt, grid);
+        self.seen.count(keys, prompt, grid, true);
         self.seen
             .count_whole(prompt_fingerprint(&root, keys, prompt));
         if self.seen.pending.len() >= SEEN_PENDING_MAX {
@@ -1695,9 +1767,13 @@ impl SharedPrefixes {
             if *pending == 0 {
                 self.seen.pending.remove(&fingerprint);
             }
+            let end = (grid > 0).then(|| SeenPrompts::deepest(keys, prompt, grid));
+            if let Some((_, waiting)) = end.flatten().and_then(|end| self.seen.ends.get_mut(&end)) {
+                *waiting = waiting.saturating_sub(1);
+            }
             return;
         }
-        self.seen.count(keys, prompt, grid);
+        self.seen.count(keys, prompt, grid, false);
         self.seen.count_whole(fingerprint);
     }
 
@@ -1735,7 +1811,9 @@ impl SharedPrefixes {
     /// - **another prompt seen attaches here deepest**: more prompts other than this one could
     ///   attach at `point` than at `point + chunk`, so at least one of them shares this prompt to
     ///   `point` and no further — a copy of the prompt, the next of a shared system message, a
-    ///   prompt beside it in the queue; or
+    ///   prompt beside it in the queue. **Not where that one alone ended there and this prompt goes on**: it is the
+    ///   turn before of the same conversation, and the turn after attaches where this prompt ends (ADR-0053 amendment
+    ///   of 2026-12-25); or
     /// - `point` is the prompt's end and the prompt shares at least one chunk with another prompt
     ///   seen that is not this prompt again (a conversation's next turn extends it); or
     /// - it is a first sight: the point a repeat of the prompt attaches, into a spare page.
@@ -1788,13 +1866,18 @@ impl SharedPrefixes {
         }
         // What other prompts than this one could attach at `at`: this one is counted wherever it
         // could attach itself, a point at most one token short of it.
-        let others = |at: usize| -> u32 {
-            let key = (at / SHARED_BLOCK_TOKENS)
+        let key_at = |at: usize| {
+            (at / SHARED_BLOCK_TOKENS)
                 .checked_sub(1)
-                .and_then(|index| keys.get(index));
-            self.seen.at(key).saturating_sub(u32::from(at < prompt))
+                .and_then(|index| keys.get(index))
         };
-        if others(point) > others(point + chunk) {
+        let others = |at: usize| -> u32 {
+            { self.seen.at(key_at(at)) }.saturating_sub(u32::from(at < prompt))
+        };
+        let repeat = prompt.saturating_sub(1) / chunk * chunk;
+        let here = others(point).saturating_sub(others(point + chunk));
+        let turn_before = here == 1 && point < repeat && self.seen.one_answered_ends(key_at(point));
+        if here > 0 && !turn_before {
             return Weight::Wanted;
         }
         // **The next turn of a conversation extends a prompt**: an end shared to at least one
@@ -1808,7 +1891,6 @@ impl SharedPrefixes {
         }
         // The first sight stands where the same prompt sent again attaches: the deepest grid
         // point at most one token short of it (the end itself for a prompt not on the grid).
-        let repeat = prompt.saturating_sub(1) / chunk * chunk;
         if point != repeat.min(end) {
             return Weight::Skip;
         }
@@ -2739,6 +2821,203 @@ mod tests {
         assert!(!want(&cache, key, &exact_keys, &exact, 512, 0));
     }
 
+    /// Prompts asked of one tree of snapshots, on a grid of 256 tokens with a page for every snapshot.
+    struct Talks {
+        cache: SharedPrefixes,
+        key: (PrefixScope, BlockKey),
+    }
+
+    impl Talks {
+        fn new() -> Self {
+            let mut cache = SharedPrefixes::new();
+            cache.holding_snapshots(64, 150 << 20);
+            let key = keyed(PrefixScope::All);
+            Self { cache, key }
+        }
+
+        /// `length` tokens: `kept` of `before`, then tokens nobody else sends, told apart by `own`.
+        fn on(before: &[u32], kept: usize, own: u32, length: usize) -> Vec<u32> {
+            let mut prompt = before[..kept].to_vec();
+            prompt.extend((kept..length).map(|at| own * 10_000 + at as u32));
+            prompt
+        }
+
+        /// **The prompts arrive together and are written one after another**, as the host has equal beginnings wait for
+        /// each other: where each attached, and the points it published behind that.
+        fn ask(&mut self, prompts: &[&[u32]]) -> Vec<(usize, Vec<usize>)> {
+            for prompt in prompts {
+                let keys = block_keys(&self.key.1, prompt);
+                self.cache.note_prompt(self.key, &keys, prompt.len(), 256);
+            }
+            prompts.iter().map(|prompt| self.write(prompt)).collect()
+        }
+
+        fn write(&mut self, prompt: &[u32]) -> (usize, Vec<usize>) {
+            let (key, keys) = (self.key, block_keys(&self.key.1, prompt));
+            self.cache.opened_prompt(key, &keys, prompt.len(), 256);
+            let hit = self.cache.lookup(key, prompt, 256);
+            let attached = hit.map_or(0, |(_, positions)| positions);
+            let end = publish_positions(GridFrontier::WholePrompt, prompt.len(), 256);
+            let mut published = Vec::new();
+            for point in (attached + 256..=end).step_by(256) {
+                let want = SnapshotWant {
+                    key,
+                    keys: &keys,
+                    tokens: prompt,
+                    prompt: prompt.len(),
+                    point,
+                    chunk: 256,
+                    end,
+                    leader: 0,
+                };
+                if self.cache.wanted_snapshot(want) {
+                    let handle = self.cache.mint();
+                    assert!({ self.cache.published(key, &prompt[..point], handle) }.is_empty());
+                    published.push(point);
+                }
+            }
+            (attached, published)
+        }
+
+        /// The snapshot at the first `point` tokens of `prompt` is given back and no tier keeps it.
+        fn lose(&mut self, prompt: &[u32], point: usize) {
+            let hit = self.cache.lookup(self.key, &prompt[..point + 1], 256);
+            let (handle, positions) = hit.expect("a snapshot to lose");
+            assert_eq!(positions, point);
+            self.cache.forget(handle);
+        }
+    }
+
+    /// **A chat of four turns alone** (ADR-0053 amendment of 2026-12-25): each turn attaches where the one before ended and
+    /// publishes its own end. A snapshot lost in the middle is not published again: the turn behind it attaches a turn
+    /// further back, and the next one is as warm as before. With every snapshot lost, one cold turn publishes one.
+    ///
+    /// **Mutation.** Drop `turn_before` from `weigh`: the turn behind a lost snapshot publishes the turns before it again.
+    #[test]
+    fn a_chat_publishes_each_turns_own_end_also_behind_a_lost_snapshot() {
+        let chat = Talks::on(&[], 0, 1, 1700);
+        let [first, second, third, fourth, fifth] =
+            [600, 850, 1100, 1400, 1700].map(|length| &chat[..length]);
+        let mut talks = Talks::new();
+        assert_eq!(talks.ask(&[first]), [(0, vec![512])]);
+        assert_eq!(talks.ask(&[second]), [(512, vec![768])]);
+        assert_eq!(talks.ask(&[third]), [(768, vec![1024])]);
+        assert_eq!(talks.ask(&[fourth]), [(1024, vec![1280])]);
+
+        let mut talks = Talks::new();
+        talks.ask(&[first]);
+        talks.ask(&[second]);
+        talks.lose(second, 768);
+        assert_eq!(talks.ask(&[third]), [(512, vec![1024])]);
+        assert_eq!(talks.ask(&[fourth]), [(1024, vec![1280])]);
+        talks.lose(first, 512);
+        talks.lose(third, 1024);
+        talks.lose(fourth, 1280);
+        assert_eq!(talks.ask(&[fifth]), [(0, vec![1536])]);
+    }
+
+    /// **Two chats sharing a system message** of 600 tokens: the second publishes the message's last grid point beside its
+    /// own end, and the third chat attaches there; neither chat's turns are any colder for it.
+    ///
+    /// **Mutation.** Take any one prompt that shares a beginning for a turn before (drop `one_answered_ends`): the second
+    /// chat publishes no system message, and the third is cold.
+    #[test]
+    fn chats_sharing_a_system_message_publish_it_once() {
+        let system = Talks::on(&[], 0, 1, 600);
+        let [one, two, three] = [2, 3, 4].map(|own| Talks::on(&system, 600, own, 1100));
+        let mut talks = Talks::new();
+        assert_eq!(talks.ask(&[&one[..850]]), [(0, vec![768])]);
+        assert_eq!(talks.ask(&[&two[..850]]), [(0, vec![512, 768])]);
+        assert_eq!(talks.ask(&[&three[..850]]), [(512, vec![768])]);
+        for chat in [&one, &two, &three] {
+            assert_eq!(talks.ask(&[chat]), [(768, vec![1024])]);
+        }
+    }
+
+    /// **A turn asked for again, with another answer**: the same prompt attaches at its own end and publishes nothing; the
+    /// turn after it goes on from there whichever answer it holds; a question written anew goes on from the turn before.
+    #[test]
+    fn a_turn_asked_again_and_gone_on_from_differently_stays_warm() {
+        let chat = Talks::on(&[], 0, 1, 1100);
+        let mut talks = Talks::new();
+        talks.ask(&[&chat[..600]]);
+        talks.ask(&[&chat[..850]]);
+        assert_eq!(talks.ask(&[&chat[..850]]), [(768, vec![])]);
+        let other_answer = Talks::on(&chat, 850, 2, 1100);
+        assert_eq!(talks.ask(&[&other_answer]), [(768, vec![1024])]);
+        assert_eq!(talks.ask(&[&chat]), [(768, vec![1024])]);
+        let other_question = Talks::on(&chat, 700, 3, 850);
+        assert_eq!(talks.ask(&[&other_question]), [(512, vec![768])]);
+    }
+
+    /// **Two people going on from one shared turn** both attach at its end. **The rule's cost**: where that snapshot is
+    /// lost, the first is taken for the turn after and publishes its own end alone; the second is cold too and publishes the
+    /// shared turn's, and the third finds it.
+    ///
+    /// **Mutation.** Take two prompts that go on from a point for one (`here <= 2`): the third is cold.
+    #[test]
+    fn people_going_on_from_one_shared_turn_attach_at_its_end() {
+        let shared = Talks::on(&[], 0, 1, 600);
+        let [one, two, three] = [2, 3, 4].map(|own| Talks::on(&shared, 600, own, 850));
+        let mut talks = Talks::new();
+        talks.ask(&[&shared]);
+        assert_eq!(talks.ask(&[&one]), [(512, vec![768])]);
+        assert_eq!(talks.ask(&[&two]), [(512, vec![768])]);
+
+        let mut talks = Talks::new();
+        talks.ask(&[&shared]);
+        talks.lose(&shared, 512);
+        assert_eq!(talks.ask(&[&one]), [(0, vec![768])]);
+        assert_eq!(talks.ask(&[&two]), [(0, vec![512, 768])]);
+        assert_eq!(talks.ask(&[&three]), [(512, vec![768])]);
+    }
+
+    /// **An agent that sends the same history three times at once**: one writes it and the two others attach at its end,
+    /// also where the snapshot of the turn before is lost. Three different continuations sent at once are told apart from
+    /// a turn after: the first publishes the lost turn's end for the two behind it.
+    ///
+    /// **Mutation.** Take a prompt that still waits for a turn before (`Some(&(1, 1))` in `one_answered_ends`): the first
+    /// turn behind the second is cold.
+    #[test]
+    fn an_agents_requests_at_once_share_what_the_first_writes() {
+        let history = Talks::on(&[], 0, 1, 850);
+        for lost in [false, true] {
+            let mut talks = Talks::new();
+            talks.ask(&[&history[..600]]);
+            if lost {
+                talks.lose(&history, 512);
+            }
+            let warm = if lost { 0 } else { 512 };
+            assert_eq!(
+                talks.ask(&[&history, &history, &history]),
+                [(warm, vec![768]), (768, vec![]), (768, vec![])],
+                "lost {lost}"
+            );
+        }
+        let tasks = [2, 3, 4].map(|own| Talks::on(&history, 600, own, 850));
+        let mut talks = Talks::new();
+        talks.ask(&[&history[..600]]);
+        talks.lose(&history, 512);
+        assert_eq!(
+            talks.ask(&[&tasks[0], &tasks[1], &tasks[2]]),
+            [(0, vec![512, 768]), (512, vec![768]), (512, vec![768])]
+        );
+        // The first turn waits behind the second of its own chat, asked again with its snapshot lost or never answered
+        // before: published for it.
+        for asked_before in [true, false] {
+            let mut talks = Talks::new();
+            if asked_before {
+                talks.ask(&[&history[..600]]);
+                talks.lose(&history, 512);
+            }
+            assert_eq!(
+                talks.ask(&[&history, &history[..600]]),
+                [(0, vec![512, 768]), (512, vec![])],
+                "asked before {asked_before}"
+            );
+        }
+    }
+
     /// **A first sight is published at its repeat point whatever the store holds, and a run of them
     /// never stops** (ADR-0053 amendment of 2026-11-14, superseding TF-P02-133's free-page rule and
     /// its unattached-run stop): an end nobody was seen sharing is published at the point its repeat
@@ -2778,7 +3057,7 @@ mod tests {
         };
         for seed in 1..=20_u32 {
             assert!(sight(&mut cache, seed), "first sight {seed}");
-            for victim in cache.snapshot_room(PrefixScope::All) {
+            for victim in cache.snapshot_room(PrefixScope::All).into_iter().take(1) {
                 cache.snapshot_evicted(victim);
                 cache.forget(victim);
             }
@@ -2825,12 +3104,12 @@ mod tests {
         assert!(cache.published(key, &a, first).is_empty());
         let second = cache.mint();
         assert!(cache.published(key, &b, second).is_empty());
-        assert_eq!(cache.snapshot_room(PrefixScope::All), vec![first]);
+        assert_eq!(cache.snapshot_room(PrefixScope::All), [first, second]);
         assert_eq!(cache.room_candidates(), vec![first, second]);
         // A hit on the older one renews it: the other is now the one to go.
         cache.attached(first, 256);
         cache.released(first);
-        assert_eq!(cache.snapshot_room(PrefixScope::All), vec![second]);
+        assert_eq!(cache.snapshot_room(PrefixScope::All), [second, first]);
         assert_eq!(cache.room_candidates(), vec![second, first]);
 
         // The scripted cyclic workload: 32 distinct prompts, 26 pages, twice.
@@ -2861,7 +3140,7 @@ mod tests {
                     end: 512,
                     leader: 0,
                 }));
-                for victim in cache.snapshot_room(PrefixScope::All) {
+                for victim in cache.snapshot_room(PrefixScope::All).into_iter().take(1) {
                     cache.snapshot_evicted(victim);
                     cache.forget(victim);
                     given_back += 1;
@@ -2913,7 +3192,7 @@ mod tests {
         let mut keys = vec![[0_u8; 32]; 16];
         for value in 0..(SEEN_PROMPT_POINTS as u32 + 100) {
             keys[15][..4].copy_from_slice(&value.to_le_bytes());
-            cache.seen.count(&keys, 257, 256);
+            cache.seen.count(&keys, 257, 256, false);
         }
         assert!(cache.seen.points.len() <= SEEN_PROMPT_POINTS);
         assert!(
@@ -2983,13 +3262,13 @@ mod tests {
         cache.published(keyed(alice), &[1; 256], a1);
         cache.published(keyed(alice), &[2; 256], a2);
         // Bob holds nothing: Alice's oldest goes.
-        assert_eq!(cache.snapshot_room(bob), vec![a1]);
+        assert_eq!(cache.snapshot_room(bob), [a1, a2]);
         cache.forget(a1);
         let b1 = cache.mint();
         cache.published(keyed(bob), &[3; 256], b1);
         // One each: Bob gives back his own, never Alice's.
-        assert_eq!(cache.snapshot_room(bob), vec![b1]);
-        assert_eq!(cache.snapshot_room(alice), vec![a2]);
+        assert_eq!(cache.snapshot_room(bob), [b1]);
+        assert_eq!(cache.snapshot_room(alice), [a2]);
     }
 
     /// **The tree keeps at most [`MAX_SHARED_PREFIXES`] handles.**
