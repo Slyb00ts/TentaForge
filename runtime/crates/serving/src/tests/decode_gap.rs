@@ -1403,6 +1403,81 @@ fn calls_of_one_gap_share_one_share_and_a_prompt_moves_in_every_gap() {
     }
 }
 
+/// **A late short prompt goes ahead of a long one after a slice's hold, wherever the long one's passes end** (TF-P02-142):
+/// rounds take 48 ms beside a gap of 125 and every pass of the long prompt ends 20 ms behind a round, so none ends with the
+/// gap's share. The slice holds 60 ms, a pass and a half; the short prompt arrives behind the first.
+///
+/// **Mutation caught.** Going on with the carried prompt where the share outlasts the hold (`Carry(head)`, no slice opened
+/// anew) writes the long prompt to its end first.
+#[test]
+fn a_late_short_prompt_waits_a_hold_and_not_for_a_long_ones_end() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600], vec![1, 0, 1, 0], vec![0, 1, 0, 1]])
+        .pausing_prefill_per_token(Duration::from_millis(40) / 128)
+        .pausing_decode(Duration::from_millis(48))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(2)
+        .cutting_packed_passes()
+        .counting_passes();
+    let mut world = ConcurrentWorld::over(steps).expect("a three-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(60));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(125)),
+        prefill_call_rows: 128,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 1,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        share_outlasts_hold: true,
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    let chunks = |world: &ConcurrentWorld, seat: u32| {
+        let steps = world.steps.borrow();
+        let written = |step: &&(u32, StepKind)| **step == (seat, StepKind::Prefill);
+        steps.order.iter().filter(written).count()
+    };
+    world
+        .seat(&prompt_of(95).overriding(ConfigKey::MaxTokens, 1))
+        .expect("the long prompt, seat 1");
+    for _ in 0..100 {
+        if chunks(&world, 1) > 0 {
+            break;
+        }
+        world.advance().expect("a turn");
+    }
+    assert_eq!(chunks(&world, 1), 1, "the long prompt's first chunk");
+    world
+        .seat(&prompt_of(10).overriding(ConfigKey::MaxTokens, 1))
+        .expect("the late prompt, seat 2");
+    for _ in 0..100_000 {
+        if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    let before = steps
+        .order
+        .iter()
+        .take_while(|step| **step != (2, StepKind::Prefill))
+        .filter(|step| **step == (1, StepKind::Prefill))
+        .count();
+    assert_eq!(
+        before, 2,
+        "chunks of the long prompt ahead of the late one: {:?}",
+        steps.order
+    );
+}
+
 /// **A round that was over when it was asked for leaves the prompts no more of the gap** (TF-P02-142): rounds take 48 ms
 /// beside a gap of 125, so every call behind a round is offered 77. One round in the middle ran behind the call before it and
 /// takes 2 ms. Its text came with the offer, so the call behind it is offered 77 as well, and the round's price stands.

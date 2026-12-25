@@ -22708,6 +22708,12 @@ fn precision_of(
         let tensor_group = in_process_tensor_group(arguments);
         // **The wider exact pass a composition names, and the rule that named it** (printed as `pass_rule=`):
         // the first rule that answers wins, in this order.
+        let nano = backend::nano_cut(
+            arguments.backend,
+            arguments.member.is_none() && arguments.devices.len() <= 1,
+            resolved.prompt.0,
+            &classes,
+        );
         let (wide_pass, pass_rule) = if let Some(rows) = backend::wide_exact_pass(
             arguments.backend,
             tensor_group,
@@ -22729,11 +22735,7 @@ fn precision_of(
             &classes,
         ) {
             (Some(rows), "gemma4-wide-pass")
-        } else if let Some(rows) = backend::nvidia_nano_pass(
-            arguments.backend,
-            arguments.member.is_none() && arguments.devices.len() <= 1,
-            &classes,
-        ) {
+        } else if let Some(rows) = nano.chunk {
             (Some(rows), "nano-wide-pass")
         } else {
             (None, "default")
@@ -22766,8 +22768,7 @@ fn precision_of(
                 chunk,
             )
         } else {
-            let on_units = resolved.prompt.0 == precision::Prompt::Fp16;
-            backend::apple_nano_word(arguments.backend, on_units, &classes)
+            nano.word
         };
         if let Some(word) = word {
             for entry in plan

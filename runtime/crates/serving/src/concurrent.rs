@@ -475,6 +475,16 @@ impl PromptSlice {
             leading: false,
         }
     }
+
+    /// The next slice in this one's place, in the same turn: what its calls cost and the turn's last answer stay.
+    fn reopen(&mut self, budget: std::time::Duration, now: Instant) {
+        let next = Self::open(budget, now);
+        *self = Self {
+            price: std::mem::take(&mut self.price),
+            last: self.last.take(),
+            ..next
+        };
+    }
 }
 
 /// **The decode gap one slice segment keeps** (ADR-0062 amendment of 2026-12-05): the backend's gap, when the last
@@ -3823,8 +3833,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             && self.rules.share_outlasts_hold
             && !due
             && !slice.leading;
-        if slice.hold.spent(now) && !shares {
-            return SliceStep::Stop;
+        if slice.hold.spent(now) {
+            if !shares {
+                return SliceStep::Stop;
+            }
+            // **the share outlasts the hold, the prompt's turn does not**: the next slice opens inside the gap and the order
+            // chooses its prompt. Passes that all ended inside the share kept their prompt to its end, and a prompt of
+            // 1,052 tokens waited 3.1 s behind one of 29,217 (2026-12-25)
+            self.count_passed_over_slots(&slice.written);
+            self.gap_counts.0 = self.gap_counts.0.saturating_add(1);
+            slice.reopen(self.prefill_slice, now);
+            return SliceStep::Carry(None);
         }
         // **with no decoder waiting, a packed call whose prompt goes on hands the turn back** (the first burst after a
         // start, 2026-12-11): the server seats only between turns, so requests that arrive while a slice runs would wait
