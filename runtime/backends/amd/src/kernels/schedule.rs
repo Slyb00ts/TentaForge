@@ -6540,6 +6540,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q4GemmF16ExpertsGluT1
         | Program::Q4GemmF16ExpertsT1
         | Program::Q4GemmF16T32
+        | Program::Q4GemmF16T48
         | Program::Q4GemvF16
         | Program::Q4GemvF16C2
         | Program::Q4GemvWave32
@@ -6549,19 +6550,22 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q40GemmF16T16
         | Program::Q40GemmF16T1c
         | Program::Q40GemmF16T32
+        | Program::Q40GemmF16T48
         | Program::Q40W4a8T256
         | Program::Q4LoneRow
         | Program::Q4LoneRowC => GEMM_Q4_BLOCK_BYTES as u64,
         Program::Q5GemmF16
         | Program::Q5GemmF16T1
         | Program::Q5GemmF16T16
-        | Program::Q5GemmF16T32 => GEMM_Q5_BLOCK_BYTES as u64,
+        | Program::Q5GemmF16T32
+        | Program::Q5GemmF16T48 => GEMM_Q5_BLOCK_BYTES as u64,
         Program::Q6GemmF16
         | Program::Q6GemmF16T1
         | Program::Q6GemmF16T1c
         | Program::Q6GemmF16T16
         | Program::Q6GemmF16Experts
         | Program::Q6GemmF16T32
+        | Program::Q6GemmF16T48
         | Program::Q6Gemv => GEMM_Q6_BLOCK_BYTES as u64,
         Program::Nvfp4GemmF16
         | Program::Nvfp4GemmF16T1
@@ -8630,7 +8634,9 @@ fn token_rows(pass: Pass<'_>, real: usize) -> usize {
 /// (matrix products are bit-identical across widths and places in a pass,
 /// `examples/product-row-exactness.rs`). The rows past the live ones are filler that no row of an input reads
 /// (the attention reads each input's own rows), so they are left as they were. The parts after the
-/// first start beside it: they read what the whole product read and write rows it does not.
+/// first start beside it: they read what the whole product read and write rows it does not. **A rank's product that
+/// stores its rows in its peer's buffer too** (`tensor::mirror_partial`) does so part by part, each its own rows, and a
+/// share of a head, told the whole head's height as the distance between two tokens' rows, keeps its own row groups.
 pub(super) fn split_padded_products(plan: &mut Vec<Dispatch>, live: usize) {
     if live == 0 {
         return;
@@ -8668,6 +8674,7 @@ pub(super) fn split_padded_products(plan: &mut Vec<Dispatch>, live: usize) {
             continue;
         }
         let groups = u64::from(dispatch.workgroups) / tiles;
+        // (the distance between two tokens' rows: the plane's height, or the whole head's where the plane is a share)
         let (steps, rows) = (word(&dispatch, 24), word(&dispatch, 28));
         let (output, activation) = (word(&dispatch, 0), word(&dispatch, 16));
         let mut done = 0u64;
@@ -8704,6 +8711,7 @@ pub(super) fn split_padded_products(plan: &mut Vec<Dispatch>, live: usize) {
                     part.arguments.push((at, value));
                 }
             }
+            tensor::move_mirror(&mut part, done * tile, rows);
             part.workgroups = u32::try_from(groups * count).unwrap_or(u32::MAX);
             part.barrier = dispatch.barrier && first;
             first = false;
@@ -8720,9 +8728,13 @@ pub(super) fn split_padded_products(plan: &mut Vec<Dispatch>, live: usize) {
             let pass_tokens = if narrow_rest <= 16 { 16 } else { 32 };
             let (program, narrow_tile, one_tile) =
                 crate::kernels::product::matrix_program(plane, pass_tokens, false);
+            let (_, _, wide_tile) =
+                crate::kernels::product::matrix_program(plane, tile as usize, false);
             let count = narrow_rest.div_ceil(narrow_tile as u64).next_power_of_two();
             // a contraction cut into slices runs its grid once a slice (`product::slice_contraction`)
             let slices = word(&dispatch, crate::kernels::product::SLICE_ARGUMENT) & 0xffff_ffff;
+            // (the plane's own rows, which a share's stride does not say)
+            let one_tile = (groups >> slices) * u64::from(one_tile) / u64::from(wide_tile.max(1));
             let mut part = dispatch.clone();
             part.program = program;
             let moved = [
@@ -8738,8 +8750,8 @@ pub(super) fn split_padded_products(plan: &mut Vec<Dispatch>, live: usize) {
                     }
                 }
             }
-            part.workgroups =
-                u32::try_from((u64::from(one_tile) * count) << slices).unwrap_or(u32::MAX);
+            tensor::move_mirror(&mut part, done * tile, rows);
+            part.workgroups = u32::try_from((one_tile * count) << slices).unwrap_or(u32::MAX);
             part.barrier = dispatch.barrier && first;
             split.push(part);
         }
@@ -8824,32 +8836,15 @@ pub(super) fn flat_row_products(plan: &mut [Dispatch], rows: usize) {
     }
 }
 
-/// **A pass of 33 to 48 real rows leaves its padding uncomputed** (TF-P02-101): a batched step or a
-/// verify pass is as wide as a power of two of its rows (`batch_width`), so 33 to 63 rows run 64,
-/// and the wide MXFP4 product of 64 tokens computed every padding row. Where the real rows fit 48,
-/// each such product is `Mxfp4GemmF16T48`, the same workgroups over the first 48 tokens: the same
-/// rows, steps and canonical pieces in the same order, every row the bits the wide product answers
-/// (`examples/mxfp4-ops.rs`), a quarter of its matrix instructions fewer. Rows 48 to 63 of its
-/// output are left as they were; they are padding, which no row of the pass reads (every stage
-/// after a product is a row's own, and the selection, the exchange and the head read the real
-/// rows).
+/// **A pass of 33 to 48 real rows leaves its padding uncomputed** (TF-P02-101; the GGUF encodings since 2026-12-25):
+/// a batched step or a verify pass is as wide as a power of two of its rows (`batch_width`), so 33 to 63 rows run 64,
+/// and the wide products of 64 tokens computed every padding row. Where the real rows fit 48, each is its form over the
+/// first 48 tokens (`product::narrow_to_live_rows`), every row the bits the wide product answers. Rows 48 to 63 of its
+/// output are left as they were; they are padding, which no row of the pass reads (every stage after a product is a
+/// row's own, and the selection, the exchange and the head read the real rows).
 pub(super) fn narrow_products(plan: &mut [Dispatch], live: usize) {
-    if live.next_multiple_of(16) > 48 || live <= 32 {
-        return;
-    }
-    let mask = |dispatch: &Dispatch| {
-        dispatch
-            .arguments
-            .iter()
-            .rev()
-            .find(|(at, _)| *at == 36)
-            .map_or(u64::MAX, |(_, value)| *value)
-    };
     for dispatch in plan.iter_mut() {
-        // the wide product over one tile of 64 tokens, and nothing else
-        if dispatch.program == Program::Mxfp4GemmF16 && mask(dispatch) == 0 {
-            dispatch.program = Program::Mxfp4GemmF16T48;
-        }
+        crate::kernels::product::narrow_to_live_rows(dispatch, live);
     }
 }
 
@@ -16767,7 +16762,8 @@ impl ScheduleEngine {
     }
 
     /// **The rows a prompt pass of `count` computes**: up to its last token's ([`token_rows`]), to a whole key tile, which
-    /// is appended whole. A tensor group computes them all, whose ranks meet over the pass.
+    /// is appended whole. A tensor group's ranks meet over the pass, so there its products alone leave the padding out
+    /// ([`tensor::TensorStep::computed`]).
     fn computed_rows(&self, tokens: usize, count: usize) -> usize {
         if self.tensor.is_some() || crate::kernels::working::keeps_padding() {
             return count;
@@ -21607,6 +21603,13 @@ impl ScheduleEngine {
         }
         if let Some(step) = tensor.as_mut() {
             step.live = real;
+            step.computed = if encode.is_none() && !crate::kernels::working::keeps_padding() {
+                token_rows(pass, real)
+                    .next_multiple_of(KV_BLOCK_POSITIONS)
+                    .min(count)
+            } else {
+                count
+            };
             step.fp8_rows = fp8_rows;
             step.fp8_tail = fp8_tail;
             // **from here a chained pass's segments reach the card** (ABI 44 group 41): every card
@@ -34226,12 +34229,6 @@ mod s18_rewrite_tests {
         }
     }
 
-    /// **A 33-to-48-row pass swaps only the wide product over one tile of 64 tokens for the
-    /// 48-token one** (TF-P02-101): nothing narrower or wider, no other program, and no product
-    /// that masks tiles.
-    ///
-    /// **Mutation.** `live <= 33`, `live.next_multiple_of(16) > 64`, dropping the mask test or
-    /// swapping any other program: a row below changes.
     /// **A packed encode pass computes the tiles that hold an input** (TF-P02-104): a wide `Q8_0`
     /// product of eight token tiles over 566 live rows becomes a dispatch of four tiles and one of one,
     /// the second over the rows and the activation groups after the first's, and nothing else changes;
@@ -34364,8 +34361,76 @@ mod s18_rewrite_tests {
         assert_eq!(cut, whole, "each part's grid once a slice");
     }
 
+    /// **A rank's product that stores its rows in its peer's buffer too keeps doing so part by part, and a share of a
+    /// head keeps its own row groups** (2026-12-25): a wide `Q8_0` product of 1,024 rows that mirrors its first 550,
+    /// split at 566: the first part mirrors its 512 rows where the whole did, the narrow one the 38 left behind them, as
+    /// `f32` rows or `BF16` ones; one that mirrors 500 has no mirror in its second part. A share of 1,024 rows under a
+    /// head of 2,048 has half the workgroups in both parts, its rows a whole head's height apart.
+    ///
+    /// **Mutation.** A mirror left where the whole product's began, its rows not lowered, a `BF16` mirror moved by four
+    /// bytes a value, or the narrow part's workgroups read off the stride.
     #[test]
-    fn a_pass_of_thirty_three_to_forty_eight_rows_swaps_only_the_wide_product() {
+    fn a_split_product_mirrors_its_parts_rows_and_keeps_a_shares_row_groups() {
+        use crate::kernels::qwen::{
+            GEMM_MXFP4_MIRROR_ARGUMENT, GEMM_MXFP4_MIRROR_BF16, GEMM_MXFP4_SPLIT_ARGUMENT,
+        };
+        let (rows, columns) = (2_048usize, 2_048usize);
+        let product = || Dispatch {
+            program: by_name("Q8GemmF16"),
+            barrier: true,
+            workgroups: (rows / 64 * 8) as u32,
+            arguments: crate::kernels::qwen::gemm_arguments(
+                0x10_0000, 0x20_0000, 0x30_0000, rows, columns, 8, 0, false, 0,
+            ),
+        };
+        let word = |dispatch: &Dispatch, at: usize| {
+            let held = dispatch.arguments.iter().rev();
+            held.clone()
+                .find(|(offset, _)| *offset == at)
+                .map_or(0, |(_, value)| *value)
+        };
+        for (bf16, value_bytes) in [(0, 4), (GEMM_MXFP4_MIRROR_BF16, 2)] {
+            for (mirrored, second) in [(550_u64, 38_u64), (500, 0)] {
+                let mut whole = product();
+                tensor::mirror_rows(&mut whole, 0x900_0000, (mirrored | bf16) as usize);
+                let mut plan = vec![whole];
+                split_padded_products(&mut plan, 566);
+                assert_eq!(plan.len(), 2);
+                assert_eq!(word(&plan[0], GEMM_MXFP4_MIRROR_ARGUMENT), 0x900_0000);
+                assert_eq!(
+                    word(&plan[0], GEMM_MXFP4_SPLIT_ARGUMENT) >> 32,
+                    mirrored | bf16
+                );
+                let moved = 0x900_0000 + 512 * rows as u64 * value_bytes;
+                assert_eq!(
+                    word(&plan[1], GEMM_MXFP4_MIRROR_ARGUMENT),
+                    if second == 0 { 0 } else { moved }
+                );
+                assert_eq!(
+                    word(&plan[1], GEMM_MXFP4_SPLIT_ARGUMENT) >> 32,
+                    second | bf16
+                );
+            }
+        }
+        let mut share = product();
+        share.workgroups /= 2;
+        let (mut whole, mut half) = (vec![product()], vec![share]);
+        split_padded_products(&mut whole, 566);
+        split_padded_products(&mut half, 566);
+        for (whole, half) in whole.iter().zip(&half) {
+            assert_eq!(half.workgroups * 2, whole.workgroups);
+            assert_eq!(half.program, whole.program);
+        }
+    }
+
+    /// **A 33-to-48-row pass swaps only the wide product over one tile of 64 tokens for the
+    /// 48-token one** (TF-P02-101): nothing narrower or wider, no other program, and no product
+    /// that masks tiles.
+    ///
+    /// **Mutation.** `live <= 33`, `live.next_multiple_of(16) > 64`, dropping the mask test or
+    /// swapping any other program: a row below changes.
+    #[test]
+    fn a_pass_of_thirty_three_to_forty_eight_rows_swaps_only_the_wide_products() {
         let product = |name: &str, mask: u64| Dispatch {
             program: by_name(name),
             barrier: true,
@@ -34374,6 +34439,12 @@ mod s18_rewrite_tests {
         };
         let plan = || {
             vec![
+                product("Q4GemmF16", 0),
+                product("Q40GemmF16", 0),
+                product("Q5GemmF16", 0),
+                product("Q6GemmF16", 0),
+                product("Q40GemmF16", 1),
+                product("Q40GemmF16T32", 0),
                 product("Mxfp4GemmF16", 0),
                 product("Mxfp4GemmF16", 1),
                 product("Mxfp4GemmF16T64", 0),
@@ -34402,6 +34473,12 @@ mod s18_rewrite_tests {
             assert_eq!(
                 programs,
                 vec![
+                    by_name("Q4GemmF16T48"),
+                    by_name("Q40GemmF16T48"),
+                    by_name("Q5GemmF16T48"),
+                    by_name("Q6GemmF16T48"),
+                    by_name("Q40GemmF16"),
+                    by_name("Q40GemmF16T32"),
                     by_name("Mxfp4GemmF16T48"),
                     by_name("Mxfp4GemmF16"),
                     by_name("Mxfp4GemmF16T64"),
@@ -34410,8 +34487,10 @@ mod s18_rewrite_tests {
                 ],
                 "{live} live rows"
             );
-            assert_eq!(narrowed[0].workgroups, 4);
-            assert_eq!(narrowed[0].arguments, plan()[0].arguments);
+            for (after, before) in narrowed.iter().zip(plan()) {
+                assert_eq!(after.workgroups, before.workgroups);
+                assert_eq!(after.arguments, before.arguments);
+            }
         }
     }
 

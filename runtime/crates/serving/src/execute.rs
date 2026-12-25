@@ -29922,15 +29922,9 @@ impl ExecutorFlowRuntime {
             }
         }
         let executor = self.executor.try_borrow().ok();
-        // The store's block, or — on an engine whose store parks whole seats and names no block —
-        // the sixteen positions every pooled backend in this tree cuts a block of.
-        let block = match executor
-            .as_ref()
-            .map_or(0, |executor| executor.swap_block_positions())
-        {
-            0 => 16,
-            block => block,
-        };
+        let block = executor.as_ref().map_or(POOL_BLOCK_POSITIONS, |executor| {
+            block_positions_of(&**executor)
+        });
         let room = executor
             .as_ref()
             .and_then(|executor| executor.kv_pool_figures())
@@ -34279,6 +34273,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
             .decode_batched(steps)
     }
 
+    fn pool_block_positions(&self) -> usize {
+        self.executor
+            .try_borrow()
+            .map_or(0, |executor| block_positions_of(&*executor))
+    }
+
     /// What the executor reports for the step it just ran.
     ///
     /// `None` where the executor has no such instrument **and** `None` where the executor is
@@ -34316,6 +34316,18 @@ impl FlowRuntime for ExecutorFlowRuntime {
             .try_borrow()
             .ok()
             .map(|executor| executor.declarations().clone())
+    }
+}
+
+/// The positions every pooled backend in this tree cuts a block of.
+const POOL_BLOCK_POSITIONS: usize = 16;
+
+/// The positions of one block of the pool: the store's block, or [`POOL_BLOCK_POSITIONS`] on an engine whose store parks
+/// whole seats and names no block.
+fn block_positions_of(executor: &dyn ModelStepExecutor) -> usize {
+    match executor.swap_block_positions() {
+        0 => POOL_BLOCK_POSITIONS,
+        block => block,
     }
 }
 

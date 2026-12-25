@@ -31,7 +31,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 363] = [
+pub const COMPARED_ELSEWHERE: [&str; 367] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // `kernels::nemochonk::device_tests::a_lone_row_holds_the_definition` holds both to the host's definition.
@@ -180,6 +180,7 @@ pub const COMPARED_ELSEWHERE: [&str; 363] = [
     // alone equal to every wider pass
     "Q40GemmF16",
     "Q40GemmF16T128",
+    "Q40GemmF16T48",
     "Q40GemmF16T32",
     "Q40GemmF16T16",
     "Q40GemmF16T1c",
@@ -485,6 +486,11 @@ pub const COMPARED_ELSEWHERE: [&str; 363] = [
     // different activation layout and is compared through the engine's own differential once the
     // dense `qwen3` profile dispatches it.
     "Q5GemmF16",
+    // `kernels::q4_0_product_device_tests::a_step_of_33_to_48_rows_answers_the_wide_products_bits` (2026-12-25): the
+    // products over the first 48 tokens of a 64-token tile, every row the wide product's, bit for bit
+    "Q4GemmF16T48",
+    "Q5GemmF16T48",
+    "Q6GemmF16T48",
     "Q5GemmF16T32",
     "Q5GemmF16T16",
     "Q5GemmF16T1",

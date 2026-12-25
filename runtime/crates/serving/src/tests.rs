@@ -2925,6 +2925,8 @@ struct ScriptedSteps {
     truncations: Vec<(u32, usize)>,
     /// Whether a batched offer is refused, as a pool with no block for one stream's position does.
     refuse_batches: bool,
+    /// Whether a batched offer is refused for room where one of its steps begins a block of sixteen positions.
+    no_new_block: bool,
     /// Whether a batched offer is answered prepared ([`Self::forming_rounds`]).
     forms_rounds: bool,
     /// The one `truncate_seat` call (counting from one) this fixture refuses, if any.
@@ -3536,6 +3538,7 @@ impl ScriptedSteps {
             grafts: Vec::new(),
             truncations: Vec::new(),
             refuse_batches: false,
+            no_new_block: false,
             forms_rounds: false,
             refuse_truncation: None,
             wrote: Vec::new(),
@@ -4416,6 +4419,12 @@ impl ScriptedSteps {
     /// Refuses every batched offer, the way a pool with no free block refuses one.
     fn refusing_batches(mut self) -> Self {
         self.refuse_batches = true;
+        self
+    }
+
+    /// Refuses a batched offer for room where one of its steps begins a block; a lone step finds its block.
+    fn without_a_new_block(mut self) -> Self {
+        self.no_new_block = true;
         self
     }
 
@@ -7120,6 +7129,12 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                     .iter()
                     .map(|step| (step.slot.get(), step.token, step.position)),
             );
+        }
+        if self.no_new_block && steps.iter().any(|step| step.position % 16 == 0) {
+            return Err(ServingRefusal::KvPoolExhausted {
+                wanted_blocks: 1,
+                room_blocks: 0,
+            });
         }
         if self.refuse_batches {
             return Err(ServingRefusal::ExecutorRefused {
@@ -13398,6 +13413,68 @@ fn a_refused_batched_offer_is_not_a_refused_round() {
         2,
         "a request did not finish after its batch was refused"
     );
+}
+
+/// **A batch refused for the block of one of its rows steps the others at once**, and the texts are those of a pool with
+/// room. The row left out is offered again with the next round, and takes its own step where that is refused too.
+///
+/// **Mutations.** Answer nothing where the offer is refused, and the row behind a refusal is no batch of the others; leave the
+/// row out for ever, and its request never ends.
+#[test]
+fn a_batch_short_of_one_rows_block_steps_the_others() {
+    let turns = [1, 4, 9];
+    let run = |short: bool| {
+        let script = |first: u32| {
+            let tokens = (0..24).map(|at| (first + at) % 2);
+            tokens.chain([6]).collect::<Vec<_>>()
+        };
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![script(0), script(1), script(0)])
+            .forming_rounds();
+        let steps = if short {
+            steps.without_a_new_block()
+        } else {
+            steps
+        };
+        let mut world = ConcurrentWorld::wide(steps, true, 3).expect("a world of three seats");
+        for words in turns {
+            let content = "Witaj ".repeat(words);
+            world
+                .seat(&ServingRequest::generation(
+                    credential(),
+                    MODEL,
+                    vec![PromptTurn::of("user", &content)],
+                ))
+                .expect("a seated request");
+        }
+        while world.serving.in_flight() > 0 {
+            world.advance().expect("a refused offer ends no round");
+        }
+        let mut answers = world.serving.take_answers();
+        answers.sort_by_key(|answer| answer.request().get());
+        let texts = answers
+            .iter()
+            .map(|answer| answer.text().to_owned())
+            .collect::<Vec<_>>();
+        let offered = world.steps.borrow().offered.clone();
+        (texts, offered)
+    };
+    let (whole, _) = run(false);
+    let (texts, offered) = run(true);
+    assert_eq!(texts, whole);
+    let begins = |step: &(u32, u32, u64)| step.2.is_multiple_of(16);
+    let refused = offered
+        .windows(2)
+        .filter(|two| two[0].iter().any(begins))
+        .collect::<Vec<_>>();
+    assert!(refused.len() >= 3, "{offered:?}");
+    for two in refused {
+        let others = two[0].iter().copied().filter(|step| !begins(step));
+        let others = others.collect::<Vec<_>>();
+        if others.len() > 1 {
+            assert_eq!(two[1], others);
+        }
+    }
 }
 
 /// **A request refused before its flow opens leaves a warm seat exactly as it was.**

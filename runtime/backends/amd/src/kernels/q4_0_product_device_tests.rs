@@ -821,6 +821,130 @@ fn q6_k_plane_bytes(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
     bytes
 }
 
+/// A row-major `Q5_K` plane as the file stores it: the `Q4_K` header, thirty-two mixed bytes of fifth bits and 128 mixed
+/// code bytes a 256-value super-block, its `d` and `dmin` small positive halves.
+fn q5_k_plane_bytes(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
+    let blocks = rows * columns / 256;
+    let mut bytes = vec![0_u8; blocks * 176];
+    for (index, block) in bytes.chunks_mut(176).enumerate() {
+        for (at, byte) in block.iter_mut().enumerate() {
+            *byte = mix(seed, index * 176 + at) as u8;
+        }
+        let d = 0.0001 + (mix(seed ^ 0x77, index) % 1_000) as f32 * 0.000_001;
+        let dmin = 0.0001 + (mix(seed ^ 0x99, index) % 1_000) as f32 * 0.000_002;
+        block[0..2].copy_from_slice(&half_bits(d).to_le_bytes());
+        block[2..4].copy_from_slice(&half_bits(dmin).to_le_bytes());
+    }
+    bytes
+}
+
+/// **A step of 33 to 48 rows answers the wide products' bits and computes no row past the forty-eighth** (2026-12-25):
+/// each encoding whose pass of 64 tokens is one tile of 64 (`Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`), over a feed-forward's two
+/// shapes and a plane of one step, in the row-major and the interleaved layout, at 33, 40 and 48 rows through
+/// [`narrow_to_live_rows`]: the swap takes place, the first 48 rows are bit for bit the 64-token tile's and rows 48 to 63
+/// keep the value written there before. The line prints both tiles' time over sixteen passes a submission.
+///
+/// **Mutation caught:** a tile whose tokens' offset is cut for 64 and its accumulators for 48, or a swap that leaves the
+/// wide program in place.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_step_of_33_to_48_rows_answers_the_wide_products_bits() {
+    use super::product::narrow_to_live_rows;
+    use super::resident::{INTERLEAVE, interleaved};
+    const WIDTH: usize = 64;
+    const KEPT: f32 = -1234.5;
+    const SHAPES: [(usize, usize); 3] = [(17_408, 5_120), (5_120, 17_408), (1_024, 256)];
+    type PlaneBytes = fn(usize, usize, u64) -> Vec<u8>;
+    let kinds: [(Kind, PlaneBytes); 4] = [
+        (Kind::Q40, |rows, columns, seed| {
+            plane_bytes(Kind::Q40, rows, columns, seed)
+        }),
+        (Kind::Q4, q4_k_plane_bytes),
+        (Kind::Q5, q5_k_plane_bytes),
+        (Kind::Q6, q6_k_plane_bytes),
+    ];
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (at, (kind, write)) in kinds.into_iter().enumerate() {
+        let block = kernel_block_bytes(kind);
+        for (shape, (rows, columns)) in SHAPES.into_iter().enumerate() {
+            let seed = 0x48_0000 + (at * 16 + shape) as u64;
+            let bytes = write(rows, columns, seed);
+            let steps = bytes.len() / rows / block;
+            let mut laid = vec![0_u8; bytes.len()];
+            for row in 0..rows {
+                for step in 0..steps {
+                    let from = (row * steps + step) * block;
+                    let to = interleaved(row, step, steps, block);
+                    laid[to..to + block].copy_from_slice(&bytes[from..from + block]);
+                }
+            }
+            let input: Vec<f32> = (0..WIDTH * columns)
+                .map(|index| pseudo_random(seed ^ 0x33, index))
+                .collect();
+            let source = upload(&runner, &floats(&input));
+            let tile = runner
+                .allocate_device((WIDTH * columns * 2) as u64)
+                .expect("a buffer");
+            runner
+                .submit(&[Dispatch {
+                    program: Program::PrefillHalf,
+                    barrier: true,
+                    workgroups: sliced_workgroups(columns, WIDTH),
+                    arguments: half_arguments(tile.va(), source.va(), columns),
+                }])
+                .expect("the activation tile is written");
+            for (layout, bytes, shift) in [
+                ("row-major", &bytes, 0),
+                ("interleaved", &laid, INTERLEAVE.trailing_zeros()),
+            ] {
+                let weights = upload(&runner, bytes);
+                let mut plane = Plane::row_major(0, rows, columns, kind, block);
+                plane.group_shift = shift;
+                let output = runner
+                    .allocate_device((WIDTH * rows * 4) as u64)
+                    .expect("a buffer");
+                let wide = dispatch(plane, &weights, &tile, &output, WIDTH);
+                let wide_program = wide.program;
+                let wide_us = runner
+                    .submit(&vec![wide.clone(); 16])
+                    .expect("the wide tile runs")
+                    / 16;
+                let expected = output.read_f32(0, WIDTH * rows).expect("read");
+                assert!(expected.iter().all(|value| value.is_finite()), "{kind:?}");
+                for live in [33_usize, 40, 48] {
+                    let kept = upload(&runner, &floats(&vec![KEPT; WIDTH * rows]));
+                    let mut narrow = dispatch(plane, &weights, &tile, &kept, WIDTH);
+                    narrow_to_live_rows(&mut narrow, live);
+                    let program = narrow.program;
+                    assert_ne!(program, wide_program, "{kind:?} at {live} rows");
+                    let took = runner
+                        .submit(&vec![narrow; 16])
+                        .expect("the 48-token tile runs")
+                        / 16;
+                    let got = kept.read_f32(0, WIDTH * rows).expect("read");
+                    let differing = got[..48 * rows]
+                        .iter()
+                        .zip(&expected)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    let written = got[48 * rows..]
+                        .iter()
+                        .filter(|value| value.to_bits() != KEPT.to_bits())
+                        .count();
+                    println!(
+                        "forty_eight kind={kind:?} rows={rows} columns={columns} layout={layout} live={live} \
+                         program={program:?} differing={differing} written_past={written} wide_us={:.1} narrow_us={:.1}",
+                        wide_us.as_secs_f64() * 1e6,
+                        took.as_secs_f64() * 1e6
+                    );
+                    assert_eq!(differing, 0, "{kind:?} {layout} at {live} rows");
+                    assert_eq!(written, 0, "{kind:?} {layout} at {live} rows");
+                }
+            }
+        }
+    }
+}
+
 /// **The head answers a row's bits whatever the number of rows read** (the review of lever 3, 2026-12-03):
 /// the engine hands the head `batch_width` of the rows a wave reads, so one read row runs `Q6GemmF16T16`,
 /// seventeen to thirty-two `Q6GemmF16T32` and thirty-three or more the wide tile, and a lone decode row runs

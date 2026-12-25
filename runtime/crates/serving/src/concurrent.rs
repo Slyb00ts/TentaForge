@@ -315,6 +315,19 @@ struct StepBusy {
     liftable: bool,
 }
 
+/// **A batched decode the device refused**: a refused offer is spaced as a refused step is.
+#[derive(Debug)]
+struct OfferRefused {
+    /// When it may be sent again, and the wait that set this.
+    retry_at: Instant,
+    wait: std::time::Duration,
+    seats: Vec<RequestSlotId>,
+    /// Whether the pool had no room for it.
+    for_room: bool,
+    /// The seats the last round over the others left out ([`ConcurrentServing::offer_within_blocks`]).
+    left_out: Vec<RequestSlotId>,
+}
+
 /// **How many committed tokens a request's first text is waited for** ([`FlowRuntime::note_first_text_waits`]): a model
 /// that reasons opens with a marker that is no text (one token, or a marker and a line's end), and its text starts right
 /// behind it. A request that gives none past them (a tool call read whole) holds no other request's drafts any longer.
@@ -789,9 +802,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// fairness, and its prepared rows wait while the others step alone.
     round_waiting: Vec<RequestSlotId>,
     round_stepped: Vec<RequestSlotId>,
-    /// **When a refused batched decode offer may be sent again, and the wait that set it**
-    /// ([`Self::offer_batched_decode`]): a refused offer is spaced as a refused step is.
-    offer_refused: std::cell::RefCell<Option<(Instant, std::time::Duration, Vec<RequestSlotId>)>>,
+    /// The last batched decode the device refused ([`Self::offer_batched_decode`]), until one is prepared.
+    offer_refused: std::cell::RefCell<Option<OfferRefused>>,
     /// How long one prefill slice runs at most ([`tenta_schedule::planner::HOLD`]).
     prefill_slice: std::time::Duration,
     /// **The requests queued for this driver and not seated yet** ([`Self::note_queued`]): a prompt chunk run (ABI 72)
@@ -855,7 +867,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     piece_cost: tenta_schedule::planner::PieceCost,
     /// The rows of the open round, and of the last one that ran a device pass.
     round_rows: [usize; 2],
-    /// Whether the open round steps one client ahead of others' first tokens ([`Self::steps_before_first_tokens`]).
+    /// Whether the round of all follows the open one in the same gap: it steps one client ahead of others' first tokens
+    /// ([`Self::steps_before_first_tokens`]), or left seats out for want of room ([`Self::offer_within_blocks`]).
     round_leads: bool,
     /// Whether the last round was over when it was asked for, and its time no price ([`Self::note_round_turn`]).
     round_was_over: bool,
@@ -2088,6 +2101,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **The rows a mixed call computed form this round** (TF-P02-128): every riding seat
             // takes the row held for its step, so nothing is gathered or dispatched again.
             let riding = std::mem::take(&mut self.mixed_riding);
+            let whole = !self.leaves_seats_out(&[]);
             let mut round = if riding.is_empty() {
                 self.offer_batched_decode(runtime)?.unwrap_or_default()
             } else {
@@ -2096,6 +2110,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if round.is_empty() {
                 round.extend(self.steps_before_first_tokens());
                 self.round_leads = !round.is_empty();
+            } else {
+                // a seat left out has waited a gap by now: the round of all follows in the same one, once
+                self.round_leads = whole && self.leaves_seats_out(&round);
             }
             self.round_rows[0] = round.len();
             // **Every prompt written by the last slice claims its first token in this round**
@@ -2199,6 +2216,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     seat.step_busy = None;
                     seat.progressed = Instant::now();
                 }
+                // a seat left out found its block, so the whole batch is offered again
+                self.offer_refused
+                    .get_mut()
+                    .take_if(|refused| refused.left_out.contains(&slot));
                 progress
             }
             // **a decoding seat's step the backend refused with no effect waits seated** (an ordinary `BUSY`, ADR-0023; the
@@ -2890,26 +2911,23 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 drafts: run.tokens.len() > 1,
             })
             .collect();
-        let (last_wait, word) = {
+        let word = {
             let refused = self.offer_refused.borrow();
-            let offer = refused.as_ref().map(|(retry_at, _, seats)| {
-                tenta_schedule::planner::RefusedOffer {
-                    retry_at: *retry_at,
-                    seats: seats.as_slice(),
-                }
-            });
+            let offer = refused
+                .as_ref()
+                .map(|refused| tenta_schedule::planner::RefusedOffer {
+                    retry_at: refused.retry_at,
+                    seats: refused.seats.as_slice(),
+                });
             let ready = tenta_schedule::planner::Ready {
                 steps: &ready,
                 prompts: &[],
                 held: &[],
             };
-            (
-                refused.as_ref().map(|(_, wait, _)| *wait),
-                tenta_schedule::planner::plan_steps(&ready, offer, now),
-            )
+            tenta_schedule::planner::plan_steps(&ready, offer, now)
         };
         let Some(tenta_schedule::planner::Word::Steps { seats: offered }) = word else {
-            return Ok(None);
+            return Ok(self.offer_within_blocks(runtime, &steps));
         };
         match runtime.prepare_batched_decode(&steps) {
             Ok(prepared) => {
@@ -2918,14 +2936,85 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     return Ok(Some(offered));
                 }
             }
-            Err(_) => {
-                let wait = last_wait.map_or(STEP_BUSY_RETRY_LEAST, |wait| {
-                    (wait * 2).min(STEP_BUSY_RETRY_MOST)
+            Err(refusal) => {
+                let last = self.offer_refused.take();
+                let for_room = matches!(refusal, ServingRefusal::KvPoolExhausted { .. });
+                // **the room is asked for while the refusal says what is short**: where the cache gives it at once nobody is
+                // left out of the round. Once a shortfall: a refusal behind another waits for what that one asked for
+                let room = for_room && last.is_none() && self.room_for_a_batch(runtime, &steps);
+                if room && matches!(runtime.prepare_batched_decode(&steps), Ok(rows) if rows > 0) {
+                    return Ok(Some(offered));
+                }
+                let wait = last.as_ref().map_or(STEP_BUSY_RETRY_LEAST, |last| {
+                    (last.wait * 2).min(STEP_BUSY_RETRY_MOST)
                 });
-                *self.offer_refused.borrow_mut() = Some((now + wait, wait, offered));
+                *self.offer_refused.borrow_mut() = Some(OfferRefused {
+                    retry_at: now + wait,
+                    wait,
+                    seats: offered,
+                    for_room,
+                    left_out: last.map(|last| last.left_out).unwrap_or_default(),
+                });
+                return Ok(self.offer_within_blocks(runtime, &steps));
             }
         }
         Ok(None)
+    }
+
+    /// Whether an offer refused for room left seats out ([`Self::offer_within_blocks`]) that have not stepped since and
+    /// are not in `round` either.
+    fn leaves_seats_out(&self, round: &[RequestSlotId]) -> bool {
+        let refused = self.offer_refused.borrow();
+        refused
+            .as_ref()
+            .is_some_and(|refused| refused.left_out.iter().any(|slot| !round.contains(slot)))
+    }
+
+    /// **Asks for the room a batch was just refused for**, as a lone step's refusal does ([`FlowRuntime::room_for_a_busy_step`]),
+    /// in the name of its first row that begins a block. Answers whether room may have come.
+    fn room_for_a_batch(&self, runtime: &R, steps: &[BatchedStep]) -> bool {
+        let block = runtime.pool_block_positions() as u64;
+        let begins = steps.iter().find(|step| {
+            block != 0 && !tenta_schedule::planner::step_begins_no_block(step.position, block)
+        });
+        begins.is_some_and(|step| {
+            runtime.room_for_a_busy_step(step.slot) == crate::ports::BusyRoom::MayCome
+        })
+    }
+
+    /// **The rows of a batch refused for room that begin no block step at once, as one batch.** A pool that runs dry is
+    /// short of the few blocks the round's rows begin, and most rows begin none: refused whole, every seat of the batch
+    /// lost a round and more (Gemma 4 31B on one R9700, 32 seats beside a 12.6K prompt: a wait of 175 ms at the prompt's
+    /// end, for 6 blocks). A seat left out is offered again in the next round, where room may have come. Left out twice
+    /// it takes its own step in the round, whose refusal swaps it out or ends it ([`Self::wait_after_busy`]).
+    ///
+    /// **Where no two rows go without a block, the round is every seat's own step**: clients whose prompts are equally long
+    /// begin their blocks together. A round of one step gave each of them a gap of its own beside a prompt, so three
+    /// waited 630 ms where the gap is 125.
+    ///
+    /// Answers the seats of the round, or `None` for an offer refused for another reason than room.
+    fn offer_within_blocks(
+        &self,
+        runtime: &R,
+        steps: &[BatchedStep],
+    ) -> Option<Vec<RequestSlotId>> {
+        let mut refused = self.offer_refused.borrow_mut();
+        let refused = refused.as_mut().filter(|refused| refused.for_room)?;
+        let block = runtime.pool_block_positions() as u64;
+        let (within, left): (Vec<_>, Vec<_>) = steps
+            .iter()
+            .copied()
+            .partition(|step| tenta_schedule::planner::step_begins_no_block(step.position, block));
+        let left = left.iter().map(|step| step.slot).collect::<Vec<_>>();
+        let before = std::mem::replace(&mut refused.left_out, left.clone());
+        let batched = !left.is_empty()
+            && within.len() >= tenta_schedule::planner::BATCH_LEAST_ROWS
+            && matches!(runtime.prepare_batched_decode(&within), Ok(prepared) if prepared > 0);
+        if !batched {
+            return Some(steps.iter().map(|step| step.slot).collect());
+        }
+        let again = left.into_iter().filter(|slot| before.contains(slot));
+        Some(within.iter().map(|step| step.slot).chain(again).collect())
     }
 
     /// **One prefill slice, shared by the seats still prefilling**, or `None` when every seated

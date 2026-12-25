@@ -6642,6 +6642,13 @@ impl NativePrefillEngine {
         {
             plan.push(port.export(0, vas.hidden, count * HIDDEN * 4)?);
         }
+        // **A step of 33 to 48 streams computes no padding past the forty-eighth** (2026-12-25): the products alone read
+        // the width, every stream's bits the wide tile's. A group's exchange reads the whole width and keeps it.
+        if tensor.is_none() {
+            for dispatch in &mut plan {
+                super::product::narrow_to_live_rows(dispatch, real);
+            }
+        }
         self.dispatch_count = dispatched + plan.len();
         let stepped: Vec<usize> = ready.iter().map(|(seat, ..)| seat.index()).collect();
         Ok(DenseRowsPlan {

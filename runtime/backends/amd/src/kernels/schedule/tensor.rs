@@ -846,6 +846,9 @@ pub(super) struct TensorStep {
     /// of 33 to 48 real rows leaves uncomputed ([`super::narrow_products`]). The width until the
     /// pass names them.
     pub(super) live: usize,
+    /// **The rows this pass's products compute**: up to the last row that holds a token, to a whole key tile
+    /// ([`super::split_padded_products`]). The width until the pass names them.
+    pub(super) computed: usize,
     /// **The rows of a flat pass** (TF-P02-104, [`super::FLAT_ROWS_MOST`]): the pass's activations
     /// are row-major flat rows and every sixteen-token product of a segment is turned into the
     /// single-token form over these rows as it is published ([`super::flat_row_products`]); zero for a
@@ -1014,6 +1017,7 @@ pub(crate) const fn mirrors(program: Program) -> bool {
             | Program::Q40GemmF16T1c
             | Program::Q40GemmF16T16
             | Program::Q40GemmF16T32
+            | Program::Q40GemmF16T48
             | Program::Q40GemmF16
             | Program::Q40GemmF16T128
             | Program::Q40W4a8T256
@@ -1063,6 +1067,38 @@ pub(super) fn mirror_rows(dispatch: &mut Dispatch, mirror: u64, rows: usize) {
     dispatch
         .arguments
         .push((GEMM_MXFP4_MIRROR_ARGUMENT, mirror));
+}
+
+/// **Moves the mirror of a product's part to the part's own rows**: `tokens` of the whole product's tokens lie before
+/// it, each `stride` values. Its mirror starts that far on and stores that many tokens fewer; a part past the mirrored
+/// tokens mirrors nothing. A product without a mirror is left as it is.
+pub(super) fn move_mirror(part: &mut Dispatch, tokens: u64, stride: u64) {
+    use crate::kernels::qwen::{
+        GEMM_MXFP4_MIRROR_ARGUMENT, GEMM_MXFP4_MIRROR_BF16, GEMM_MXFP4_SPLIT_ARGUMENT,
+    };
+    let argument = |at: usize| part.arguments.iter().rposition(|(offset, _)| *offset == at);
+    let (Some(mirror), Some(split)) = (
+        argument(GEMM_MXFP4_MIRROR_ARGUMENT),
+        argument(GEMM_MXFP4_SPLIT_ARGUMENT),
+    ) else {
+        return;
+    };
+    if part.arguments[mirror].1 == 0 {
+        return;
+    }
+    let word = part.arguments[split].1;
+    let (mirrored, bf16) = (
+        (word >> 32) & !GEMM_MXFP4_MIRROR_BF16,
+        (word >> 32) & GEMM_MXFP4_MIRROR_BF16,
+    );
+    let left = mirrored.saturating_sub(tokens);
+    let value_bytes = if bf16 == 0 { 4 } else { 2 };
+    part.arguments[split].1 = (word & 0xffff_ffff) | ((left | bf16) << 32);
+    if left == 0 {
+        part.arguments[mirror].1 = 0;
+    } else {
+        part.arguments[mirror].1 += tokens * stride * value_bytes;
+    }
 }
 
 /// **The gated product a pair of `program` products folds into** (`schedule::fold_gated_tiles`),
@@ -3175,6 +3211,7 @@ impl ScheduleEngine {
             head_cut: false,
             width,
             live: width,
+            computed: width,
             flat_rows: 0,
             fp8_rows: false,
             fp8_tail: 0,
@@ -3343,6 +3380,9 @@ impl TensorStep {
         // a pair's attention output projection takes the residual addition after it (S22)
         super::fold_product_residuals(plan);
         super::flat_row_products(plan, self.flat_rows);
+        if self.computed < self.width {
+            super::split_padded_products(plan, self.computed);
+        }
         if plan_dump() {
             for dispatch in plan.iter() {
                 let rows = dispatch
@@ -4872,6 +4912,7 @@ mod head_tests {
             head_cut: false,
             width: 16,
             live: 16,
+            computed: 16,
             flat_rows: 0,
             fp8_rows: false,
             fp8_tail: 0,
@@ -6363,6 +6404,7 @@ mod tree_tests {
             head_cut: false,
             width: 1,
             live: 1,
+            computed: 1,
             flat_rows: 0,
             fp8_rows: false,
             fp8_tail: 0,

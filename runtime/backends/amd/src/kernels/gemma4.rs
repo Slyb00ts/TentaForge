@@ -31,7 +31,7 @@ use super::chunk::TensorState;
 use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP, dense_geometry_of};
 use super::fences::{Access, Extents, Reach};
 use super::group::frame::{GroupFrame, SegmentRoad};
-use super::product::{Product, batch_width, matrix_product, q6_tile_column};
+use super::product::{Product, batch_width, matrix_product, narrow_to_live_rows, q6_tile_column};
 use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, kernel_block_bytes};
@@ -5940,6 +5940,8 @@ impl Gemma4Engine {
             accumulate: false,
             narrow_long: false,
         })?;
+        // (a pass of 33 to 48 rows computes no padding past the forty-eighth, every row the wide tile's bits)
+        narrow_to_live_rows(&mut dispatch, rows);
         self.widen(&mut dispatch, plane);
         self.runner
             .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
@@ -6017,6 +6019,7 @@ impl Gemma4Engine {
                 vocabulary,
             ),
         };
+        narrow_to_live_rows(&mut dispatch, rows);
         self.widen(&mut dispatch, plane);
         self.runner
             .name_next(|| format!("{:?}Share:{}x{}", plane.kind, share.rows, plane.columns));

@@ -2090,6 +2090,13 @@ pub fn plan_steps<S: Copy + PartialEq>(
     Some(Word::Steps { seats })
 }
 
+/// **Whether a step that writes `position` begins no block** of a table whose blocks hold `block` positions: its seat
+/// already holds the block it writes in. No answer where the block is not known (zero).
+#[must_use]
+pub const fn step_begins_no_block(position: u64, block: u64) -> bool {
+    block != 0 && !position.is_multiple_of(block)
+}
+
 /// **One seat of a round whose request may draft, as the verify road reads it** (S6-1c, the design note's
 /// `DraftReady`): its seat; whether its request speculates at all (a constrained answer does not, and holds no lane);
 /// its expected per-token acceptance (the executor's blend of its own decayed counts and the pooled ones); how many

@@ -44,6 +44,17 @@ fn texts_beside_bursts(
     burst: usize,
     leaves_room_for_rows: bool,
 ) -> Vec<Vec<Duration>> {
+    texts_over(|steps| steps, |_| 1, decoders, burst, leaves_room_for_rows)
+}
+
+/// [`texts_beside_bursts`] over the device `made` makes of the scripted one, each decoder's prompt `words` long.
+fn texts_over(
+    made: impl FnOnce(ScriptedSteps) -> ScriptedSteps,
+    words: impl Fn(usize) -> usize,
+    decoders: usize,
+    burst: usize,
+    leaves_room_for_rows: bool,
+) -> Vec<Vec<Duration>> {
     let seats = decoders + 2 * burst;
     let scripts = (0..seats).map(|_| vec![0; 400]).collect();
     let steps = ScriptedSteps::new(Vec::new())
@@ -54,6 +65,7 @@ fn texts_beside_bursts(
         .packing_prefill()
         .cutting_by_budget()
         .on_virtual_time();
+    let steps = made(steps);
     let mut world = ConcurrentWorld::wide(steps, true, seats as u32).expect("a batching world");
     world.serving.set_rules(&BackendRules {
         decode_gap: Some(GAP),
@@ -80,7 +92,7 @@ fn texts_beside_bursts(
             .expect("a seat");
     };
     for decoder in 0..decoders {
-        seat(&mut world, decoder, 1, 32);
+        seat(&mut world, decoder, words(decoder), 32);
     }
     // the driver learns what a round of the decoders alone costs
     for _ in 0..4 * decoders {
@@ -161,4 +173,28 @@ fn a_backend_that_leaves_no_room_for_rows_keeps_its_prompts_whole_gap() {
     let last = |texts: &[Vec<Duration>]| texts[3..].iter().map(|own| own[0]).max();
     assert_eq!(last(&without), last(&with));
     assert!(longest(&without, 3) > GAP + TURN * 8);
+}
+
+/// **A client left out of a round for want of a block steps before the prompts go on** (TF-P02-142): the device refuses
+/// every batch with a row that begins a block, and a lone step finds its block. Clients of different prompts begin their
+/// blocks one at a time, so one is left out of a round and steps in the round behind it; clients of equal ones begin them
+/// together, so no batch is left and each steps alone. No client waits a second gap for it.
+///
+/// **Mutation caught.** A driver whose round of everybody waits for the next gap makes a client of different prompts wait
+/// 230 ms. One whose round is one client's step where no batch is left makes three equal ones wait 630 ms.
+#[test]
+fn a_client_left_out_for_want_of_a_block_waits_no_second_gap() {
+    // (the clients that decode, the prompts of a burst, the words between two clients' prompts)
+    for (decoders, burst, apart) in [(3, 4, 0), (4, 6, 0), (3, 4, 3)] {
+        let words = |decoder: usize| 1 + apart * decoder;
+        let short = ScriptedSteps::without_a_new_block;
+        let texts = texts_over(short, words, decoders, burst, true);
+        let wait = longest(&texts, decoders);
+        // two rounds of the clients that decode, and the lone step of the one that begins a block
+        let rounds = Duration::from_millis(2 * (17 + 3 * decoders as u64) + 20);
+        assert!(
+            wait <= GAP + rounds + TURN * (4 + burst as u32),
+            "{decoders} beside {burst}, prompts {apart} words apart: {wait:?} in {texts:?}"
+        );
+    }
 }

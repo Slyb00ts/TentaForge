@@ -1146,6 +1146,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::activation::half_flat_mx(),
             "half_flat_mx_gfx1201_v1.s",
         ),
+        // the gemm-q4 tile over 48 of its 64 tokens, for a decode step of 33 to 48 rows
+        "gemm-q4-t48" => (
+            kernels::gemm_q4::write_pipelined(3, 2, false, kernels::gemm_q4::WIDE_WAVES, true),
+            "q4_gemm_f16_t48_gfx1201_v1.s",
+        ),
         "gemm-q4" => (
             kernels::gemm_q4::write_pipelined(4, 2, false, kernels::gemm_q4::WIDE_WAVES, true),
             "q4_gemm_f16_gfx1201_v1.s",
@@ -1241,6 +1246,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // **The `Q4_0` products** (Gemma 4, ADR-0016 amendment of 2026-12-02, slice 5): the `Q4_K`
         // program body over the file's 18-byte blocks, at the `Q4_K` prompt shapes; a single token
         // is a sixteen-token tile's column. See `kernels::gemm_q4::Format`.
+        // the gemm-q4-0 tile over 48 of its 64 tokens, for a decode step of 33 to 48 rows
+        "gemm-q4-0-t48" => (
+            kernels::gemm_q4::write_q4_0(3, 2, kernels::gemm_q4::WIDE_WAVES),
+            "q4_0_gemm_f16_t48_gfx1201_v1.s",
+        ),
         "gemm-q4-0" => (
             kernels::gemm_q4::write_q4_0(4, 2, kernels::gemm_q4::WIDE_WAVES),
             "q4_0_gemm_f16_gfx1201_v1.s",
@@ -1266,6 +1276,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_tile_column(kernels::gemm_q4::Format::Q40),
             "q4_0_gemm_f16_t1c_gfx1201_v1.s",
         ),
+        // the gemm-q5 tile over 48 of its 64 tokens, for a decode step of 33 to 48 rows
+        "gemm-q5-t48" => (
+            kernels::gemm_q4::write_q5(3, 1, false, true),
+            "q5_gemm_f16_t48_gfx1201_v1.s",
+        ),
         "gemm-q5" => (
             kernels::gemm_q4::write_q5(4, 1, false, true),
             "q5_gemm_f16_gfx1201_v1.s",
@@ -1281,6 +1296,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "gemm-q5-t32" => (
             kernels::gemm_q4::write_q5(2, 1, false, true),
             "q5_gemm_f16_t32_gfx1201_v1.s",
+        ),
+        // the gemm-q6 tile over 48 of its 64 tokens, for a decode step of 33 to 48 rows
+        "gemm-q6-t48" => (
+            kernels::gemm_q6::write(3, 1),
+            "q6_gemm_f16_t48_gfx1201_v1.s",
         ),
         "gemm-q6" => (kernels::gemm_q6::write(4, 1), "q6_gemm_f16_gfx1201_v1.s"),
         "gemm-q6-t1" => (kernels::gemm_q6::write(1, 1), "q6_gemm_f16_t1_gfx1201_v1.s"),
@@ -1982,9 +2002,13 @@ const EVERY: &[(&str, &str)] = &[
     ("attention-wide-rows", "attention_wide_rows"),
     ("gemm-q8", "q8_gemm_f16"),
     ("gemm-q4", "q4_gemm_f16"),
+    ("gemm-q4-t48", "q4_gemm_f16_t48"),
     ("gemm-q6", "q6_gemm_f16"),
+    ("gemm-q6-t48", "q6_gemm_f16_t48"),
     ("gemm-q5", "q5_gemm_f16"),
+    ("gemm-q5-t48", "q5_gemm_f16_t48"),
     ("gemm-q4-0", "q4_0_gemm_f16"),
+    ("gemm-q4-0-t48", "q4_0_gemm_f16_t48"),
     ("gemm-q4-0-t128", "q4_0_gemm_f16_t128"),
     ("gemm-q4-0-t32", "q4_0_gemm_f16_t32"),
     ("gemm-q4-0-t16", "q4_0_gemm_f16_t16"),
@@ -2930,6 +2954,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "GEMM_Q4_ROWS_PER_GROUP",
     },
     HostGeometry {
+        source: "q4_0_gemm_f16_t48_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_ROWS_PER_GROUP",
+    },
+    HostGeometry {
         source: "q4_0_gemm_f16_gfx1201_v1.s",
         instruction: "s_lshl_b32 s19, s15,",
         shift: true,
@@ -2938,6 +2969,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q4_0_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t48_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -3121,6 +3159,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "GEMM_Q5_ROWS_PER_GROUP",
     },
     HostGeometry {
+        source: "q5_gemm_f16_t48_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q5_ROWS_PER_GROUP",
+    },
+    HostGeometry {
         source: "q5_gemm_f16_gfx1201_v1.s",
         instruction: "s_lshl_b32 s19, s15,",
         shift: true,
@@ -3129,6 +3174,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q5_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q5_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q5_gemm_f16_t48_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -3198,7 +3250,21 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "GEMM_Q4_ROWS_PER_GROUP",
     },
     HostGeometry {
+        source: "q4_gemm_f16_t48_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_ROWS_PER_GROUP",
+    },
+    HostGeometry {
         source: "q6_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q6_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q6_gemm_f16_t48_gfx1201_v1.s",
         instruction: "s_mul_i32 s17, s16,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -3633,6 +3699,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "GEMM_Q4_BLOCK_BYTES",
     },
     HostGeometry {
+        source: "q4_gemm_f16_t48_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
         source: "q4_gemm_f16_t1_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
@@ -3641,6 +3714,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q6_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q6_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q6_gemm_f16_t48_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",

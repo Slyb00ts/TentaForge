@@ -697,6 +697,12 @@ pub trait FlowRuntime {
         Ok(0)
     }
 
+    /// **The positions one block of the pool holds**, zero where there is no pool or the runtime does not know: the driver
+    /// reads which rows of a batch refused for room begin no block. The default knows none.
+    fn pool_block_positions(&self) -> usize {
+        0
+    }
+
     /// **The device passes this runtime's decode steps have run so far** (batched, chained, verify and lone alike): the
     /// driver reads it around a decode round, and a round whose turns ran more than two passes was walked seat by seat,
     /// so its time is no round's cost (ADR-0062 amendment of 2026-12-08). The default counts nothing, and every round

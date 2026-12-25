@@ -131,12 +131,16 @@ pub(crate) enum Gemma4Kernel {
     /// The dense engine's `Q4_0` products at its four tiles.
     Q40,
     Q40T128,
+    /// The first 48 tokens of the 64-token tile: a step of 33 to 48 rows.
+    Q40T48,
     Q40T32,
     Q40T16,
     /// The dense engine's `Q4_0` product of a one-row pass (token zero of the sixteen-token tile).
     Q40T1c,
     /// The dense engine's `Q6_K` products at its three tiles: the tied head.
     Q6,
+    /// The first 48 tokens of the 64-token tile: a step of 33 to 48 rows.
+    Q6T48,
     Q6T32,
     Q6T16,
     /// The dense engine's `Q6_K` product of a one-row pass (token zero of the sixteen-token tile): the head of a
@@ -212,6 +216,8 @@ pub(crate) enum Gemma4Kernel {
     /// tiles over the resident MXFP4 planes, the in-place MX FP4 quantization of their activation tile (the release's
     /// dynamic activations), the `BF16` products of the tied head and the `BF16` word table's gather.
     Mxfp4,
+    /// The first 48 tokens of the 64-token tile: a step of 33 to 48 rows.
+    Mxfp4T48,
     Mxfp4T64,
     Mxfp4T16,
     Mxfp4T256,
@@ -369,14 +375,16 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 119] = [
+    pub(crate) const ALL: [Self; 122] = [
         Self::Half,
         Self::Q40,
         Self::Q40T128,
+        Self::Q40T48,
         Self::Q40T32,
         Self::Q40T16,
         Self::Q40T1c,
         Self::Q6,
+        Self::Q6T48,
         Self::Q6T32,
         Self::Q6T16,
         Self::Q6T1c,
@@ -415,6 +423,7 @@ impl Gemma4Kernel {
         Self::GridMerge,
         Self::ExchangeFlags,
         Self::Mxfp4,
+        Self::Mxfp4T48,
         Self::Mxfp4T64,
         Self::Mxfp4T16,
         Self::Mxfp4T256,
@@ -501,10 +510,12 @@ impl Gemma4Kernel {
             Self::Half => Program::PrefillHalf,
             Self::Q40 => Program::Q40GemmF16,
             Self::Q40T128 => Program::Q40GemmF16T128,
+            Self::Q40T48 => Program::Q40GemmF16T48,
             Self::Q40T32 => Program::Q40GemmF16T32,
             Self::Q40T16 => Program::Q40GemmF16T16,
             Self::Q40T1c => Program::Q40GemmF16T1c,
             Self::Q6 => Program::Q6GemmF16,
+            Self::Q6T48 => Program::Q6GemmF16T48,
             Self::Q6T32 => Program::Q6GemmF16T32,
             Self::Q6T16 => Program::Q6GemmF16T16,
             Self::Q6T1c => Program::Q6GemmF16T1c,
@@ -522,6 +533,7 @@ impl Gemma4Kernel {
             Self::GridMerge => Program::AttentionGridMerge,
             Self::ExchangeFlags => Program::ExchangeFlags,
             Self::Mxfp4 => Program::Mxfp4GemmF16,
+            Self::Mxfp4T48 => Program::Mxfp4GemmF16T48,
             Self::Mxfp4T64 => Program::Mxfp4GemmF16T64,
             Self::Mxfp4T16 => Program::Mxfp4GemmF16T16,
             Self::Mxfp4T256 => Program::Mxfp4GemmF16T256,
@@ -640,10 +652,12 @@ impl Gemma4Kernel {
             Self::Half => super::PrefillHalfKernelIr::V1.kernarg_bytes,
             Self::Q40 => super::Q40GemmF16KernelIr::V1.kernarg_bytes,
             Self::Q40T128 => super::Q40GemmF16T128KernelIr::V1.kernarg_bytes,
+            Self::Q40T48 => super::Q40GemmF16T48KernelIr::V1.kernarg_bytes,
             Self::Q40T32 => super::Q40GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::Q40T16 => super::Q40GemmF16T16KernelIr::V1.kernarg_bytes,
             Self::Q40T1c => super::Q40GemmF16T1cKernelIr::V1.kernarg_bytes,
             Self::Q6 => super::Q6GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Q6T48 => super::Q6GemmF16T48KernelIr::V1.kernarg_bytes,
             Self::Q6T32 => super::Q6GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::Q6T16 => super::Q6GemmF16T16KernelIr::V1.kernarg_bytes,
             Self::Q6T1c => super::Q6GemmF16T1cKernelIr::V1.kernarg_bytes,
@@ -661,6 +675,7 @@ impl Gemma4Kernel {
             Self::GridMerge => super::AttentionGridMergeKernelIr::V1.kernarg_bytes,
             Self::ExchangeFlags => super::ExchangeFlagsKernelIr::V1.kernarg_bytes,
             Self::Mxfp4 => super::Mxfp4GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Mxfp4T48 => super::Mxfp4GemmF16T48KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T64 => super::Mxfp4GemmF16T64KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T16 => super::Mxfp4GemmF16T16KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T256 => super::Mxfp4GemmF16T256KernelIr::V1.kernarg_bytes,

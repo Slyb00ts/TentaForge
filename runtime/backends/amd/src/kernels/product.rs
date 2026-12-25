@@ -1109,6 +1109,44 @@ const fn tiled_tokens(program: Program) -> Option<usize> {
     }
 }
 
+/// **The product over the first 48 tokens of a wide product's tile of 64**, `None` for a program that has none: the
+/// same workgroups of 128 rows over the same steps in the same order, with a quarter of the matrix instructions fewer
+/// and the bits of every row the wide product's (`q4_0_product_device_tests`, `examples/mxfp4-ops.rs`). A pass is as
+/// wide as a power of two of its rows ([`batch_width`]), so 33 to 48 rows would otherwise compute sixteen rows and more
+/// that nobody asked for. It carries one token tile and no more: its tiles do not lie end to end.
+/// `Q8_0`'s wide tile is 128 tokens, so a pass of 64 already runs its narrow one twice.
+pub(crate) const fn over_forty_eight_tokens(program: Program) -> Option<Program> {
+    match program {
+        Program::Mxfp4GemmF16 => Some(Program::Mxfp4GemmF16T48),
+        Program::Q4GemmF16 => Some(Program::Q4GemmF16T48),
+        Program::Q40GemmF16 => Some(Program::Q40GemmF16T48),
+        Program::Q5GemmF16 => Some(Program::Q5GemmF16T48),
+        Program::Q6GemmF16 => Some(Program::Q6GemmF16T48),
+        _ => None,
+    }
+}
+
+/// **Leaves the padding of a pass of 33 to 48 real rows uncomputed** (TF-P02-101): the wide product of one tile of 64
+/// tokens becomes [`over_forty_eight_tokens`]'s, with its grid and its arguments; any other dispatch and any other count
+/// of rows is left as it is. Rows 48 to 63 of the output keep what they held: they are padding, which no row of the pass
+/// reads.
+pub(crate) fn narrow_to_live_rows(dispatch: &mut Dispatch, live: usize) {
+    if live <= 32 || live > 48 {
+        return;
+    }
+    // (the last word written at an argument is the one the program reads; a block without the tiles' mask is no
+    // product of this table's)
+    let one_tile = dispatch
+        .arguments
+        .iter()
+        .rev()
+        .find(|(at, _)| *at == 36)
+        .is_some_and(|(_, mask)| *mask == 0);
+    if one_tile && let Some(narrow) = over_forty_eight_tokens(dispatch.program) {
+        dispatch.program = narrow;
+    }
+}
+
 /// **Tells an MXFP4 product the canonical pieces of its rows' sums** (TF-P02-095 S9, ADR-0049 slice
 /// S24-3): the cut word in the split word's low half (its high half, the mirror's tokens, kept),
 /// and where a tiled program keeps levels one and two when it holds four pieces or more. A product

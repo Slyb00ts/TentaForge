@@ -223,7 +223,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 243 * 65_536; // Includes the Nano programs, 431 slots.
+pub const CODE_BYTES: u64 = 245 * 65_536; // Includes the Nano programs and the 48-token products, 435 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -423,12 +423,18 @@ pub enum Program {
     PrefillHalf,
     /// The wide Q4_K matrix product.
     Q4GemmF16,
+    /// The Q4_K product over the first 48 tokens of its 64-token tile: a decode step of 33 to 48 rows.
+    Q4GemmF16T48,
     /// The wide Q4_0 matrix product (Gemma 4): the Q4_K program body over the file's 18-byte blocks.
     Q40GemmF16,
+    /// The Q4_0 product over the first 48 tokens of its 64-token tile: a decode step of 33 to 48 rows.
+    Q40GemmF16T48,
     /// The Q4_0 product at a 128-token tile (Gemma 4), its operands staged through local memory.
     Q40GemmF16T128,
     /// The wide Q6_K matrix product.
     Q6GemmF16,
+    /// The Q6_K product over the first 48 tokens of its 64-token tile: a decode step of 33 to 48 rows.
+    Q6GemmF16T48,
     /// The same product over a thirty-two token tile.
     Q4GemmF16T32,
     /// The Q4_0 product over a thirty-two token tile.
@@ -752,6 +758,8 @@ pub enum Program {
     /// The `Q5_K` products, at the `Q4_K` shapes (TF-P02-079): the wide tile of sixty-four tokens
     /// over one row tile, thirty-two, sixteen and the single token.
     Q5GemmF16,
+    /// The Q5_K product over the first 48 tokens of its 64-token tile: a decode step of 33 to 48 rows.
+    Q5GemmF16T48,
     Q5GemmF16T32,
     Q5GemmF16T16,
     Q5GemmF16T1,
@@ -1288,7 +1296,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 431;
+    pub const COUNT: usize = 435;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1325,9 +1333,12 @@ impl Program {
         Self::AttentionDecodeInt4KeysFp8Values,
         Self::PrefillHalf,
         Self::Q4GemmF16,
+        Self::Q4GemmF16T48,
         Self::Q40GemmF16,
+        Self::Q40GemmF16T48,
         Self::Q40GemmF16T128,
         Self::Q6GemmF16,
+        Self::Q6GemmF16T48,
         Self::Q4GemmF16T32,
         Self::Q40GemmF16T32,
         Self::Q6GemmF16T32,
@@ -1463,6 +1474,7 @@ impl Program {
         Self::Mxfp4Fp8CostProbe,
         Self::EmbedGatherQ8,
         Self::Q5GemmF16,
+        Self::Q5GemmF16T48,
         Self::Q5GemmF16T32,
         Self::Q5GemmF16T16,
         Self::Q5GemmF16T1,
@@ -1785,9 +1797,12 @@ impl Program {
             Self::AttentionDecodeInt4KeysFp8Values => "emit_attention_decode_int4_keys_fp8_values",
             Self::PrefillHalf => "emit_prefill_half",
             Self::Q4GemmF16 => "emit_q4_gemm_f16",
+            Self::Q4GemmF16T48 => "emit_q4_gemm_f16_t48",
             Self::Q40GemmF16 => "emit_q40_gemm_f16",
+            Self::Q40GemmF16T48 => "emit_q40_gemm_f16_t48",
             Self::Q40GemmF16T128 => "emit_q40_gemm_f16_t128",
             Self::Q6GemmF16 => "emit_q6_gemm_f16",
+            Self::Q6GemmF16T48 => "emit_q6_gemm_f16_t48",
             Self::Q4GemmF16T32 => "emit_q4_gemm_f16_t32",
             Self::Q40GemmF16T32 => "emit_q40_gemm_f16_t32",
             Self::Q6GemmF16T32 => "emit_q6_gemm_f16_t32",
@@ -2051,6 +2066,7 @@ impl Program {
             Self::Mxfp4Fp8CostProbe => "emit_mxfp4_fp8_cost_probe",
             Self::EmbedGatherQ8 => "emit_embed_gather_q8",
             Self::Q5GemmF16 => "emit_q5_gemm_f16",
+            Self::Q5GemmF16T48 => "emit_q5_gemm_f16_t48",
             Self::Q5GemmF16T32 => "emit_q5_gemm_f16_t32",
             Self::Q5GemmF16T16 => "emit_q5_gemm_f16_t16",
             Self::Q5GemmF16T1 => "emit_q5_gemm_f16_t1",
@@ -2266,9 +2282,12 @@ impl Program {
             }
             Self::PrefillHalf => emitter.emit_prefill_half(),
             Self::Q4GemmF16 => emitter.emit_q4_gemm_f16(),
+            Self::Q4GemmF16T48 => emitter.emit_q4_gemm_f16_t48(),
             Self::Q40GemmF16 => emitter.emit_q40_gemm_f16(),
+            Self::Q40GemmF16T48 => emitter.emit_q40_gemm_f16_t48(),
             Self::Q40GemmF16T128 => emitter.emit_q40_gemm_f16_t128(),
             Self::Q6GemmF16 => emitter.emit_q6_gemm_f16(),
+            Self::Q6GemmF16T48 => emitter.emit_q6_gemm_f16_t48(),
             Self::Q4GemmF16T32 => emitter.emit_q4_gemm_f16_t32(),
             Self::Q40GemmF16T32 => emitter.emit_q40_gemm_f16_t32(),
             Self::Q6GemmF16T32 => emitter.emit_q6_gemm_f16_t32(),
@@ -2538,6 +2557,7 @@ impl Program {
             Self::Mxfp4Fp8CostProbe => emitter.emit_mxfp4_fp8_cost_probe(),
             Self::EmbedGatherQ8 => emitter.emit_embed_gather_q8(),
             Self::Q5GemmF16 => emitter.emit_q5_gemm_f16(),
+            Self::Q5GemmF16T48 => emitter.emit_q5_gemm_f16_t48(),
             Self::Q5GemmF16T32 => emitter.emit_q5_gemm_f16_t32(),
             Self::Q5GemmF16T16 => emitter.emit_q5_gemm_f16_t16(),
             Self::Q5GemmF16T1 => emitter.emit_q5_gemm_f16_t1(),
@@ -2755,9 +2775,12 @@ impl Program {
             }
             Self::PrefillHalf => Some("prefill_half_gfx1201_v1.s"),
             Self::Q4GemmF16 => Some("q4_gemm_f16_gfx1201_v1.s"),
+            Self::Q4GemmF16T48 => Some("q4_gemm_f16_t48_gfx1201_v1.s"),
             Self::Q40GemmF16 => Some("q4_0_gemm_f16_gfx1201_v1.s"),
+            Self::Q40GemmF16T48 => Some("q4_0_gemm_f16_t48_gfx1201_v1.s"),
             Self::Q40GemmF16T128 => Some("q4_0_gemm_f16_t128_gfx1201_v1.s"),
             Self::Q6GemmF16 => Some("q6_gemm_f16_gfx1201_v1.s"),
+            Self::Q6GemmF16T48 => Some("q6_gemm_f16_t48_gfx1201_v1.s"),
             Self::Q4GemmF16T32 => Some("q4_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q40GemmF16T32 => Some("q4_0_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q6GemmF16T32 => Some("q6_gemm_f16_t32_gfx1201_v1.s"),
@@ -3031,6 +3054,7 @@ impl Program {
             Self::Mxfp4Fp8CostProbe => Some("mxfp4_fp8_cost_probe_gfx1201_v1.s"),
             Self::EmbedGatherQ8 => Some("embed_gather_q8_gfx1201_v1.s"),
             Self::Q5GemmF16 => Some("q5_gemm_f16_gfx1201_v1.s"),
+            Self::Q5GemmF16T48 => Some("q5_gemm_f16_t48_gfx1201_v1.s"),
             Self::Q5GemmF16T32 => Some("q5_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q5GemmF16T16 => Some("q5_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q5GemmF16T1 => Some("q5_gemm_f16_t1_gfx1201_v1.s"),
@@ -3281,9 +3305,12 @@ impl Program {
             Self::AttentionDecodeInt4KeysFp8Values => ATTENTION_DECODE_WAVES * 32,
             Self::PrefillHalf => 256,
             Self::Q4GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
+            Self::Q4GemmF16T48 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
             Self::Q40GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
+            Self::Q40GemmF16T48 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
             Self::Q40GemmF16T128 => 256,
             Self::Q6GemmF16 => 256,
+            Self::Q6GemmF16T48 => 256,
             Self::Q4GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q40GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16T32 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
@@ -3527,6 +3554,7 @@ impl Program {
             Self::Mxfp4Fp8CostProbe => 256,
             Self::EmbedGatherQ8 => 256,
             Self::Q5GemmF16 => 256,
+            Self::Q5GemmF16T48 => 256,
             Self::Q5GemmF16T32 => 256,
             Self::Q5GemmF16T16 => 256,
             Self::Q5GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
@@ -3725,9 +3753,12 @@ impl Program {
             Self::AttentionDecodeInt4KeysFp8Values => ATTENTION_DECODE_GROUP_SEGMENT,
             Self::PrefillHalf => 0,
             Self::Q4GemmF16 => 0,
+            Self::Q4GemmF16T48 => 0,
             Self::Q40GemmF16 => 0,
+            Self::Q40GemmF16T48 => 0,
             Self::Q40GemmF16T128 => crate::kernels::qwen::GEMM_Q40_WIDE_GROUP_SEGMENT,
             Self::Q6GemmF16 => 0,
+            Self::Q6GemmF16T48 => 0,
             Self::Q4GemmF16T32 => 0,
             Self::Q40GemmF16T32 => 0,
             Self::Q6GemmF16T32 => 0,
@@ -3979,6 +4010,7 @@ impl Program {
             Self::Mxfp4Fp8CostProbe => 0,
             Self::EmbedGatherQ8 => 0,
             Self::Q5GemmF16 => 0,
+            Self::Q5GemmF16T48 => 0,
             Self::Q5GemmF16T32 => 0,
             Self::Q5GemmF16T16 => 0,
             Self::Q5GemmF16T1 => 0,
@@ -4520,7 +4552,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 109] = [
+        const MIXED_ONLY: [(&str, &str); 107] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -4592,14 +4624,6 @@ mod tests {
             (
                 "F32ArgmaxPick",
                 "the greedy pick of ABI 32 group 33 (ADR-0063), which only the mixed engine makes on the card; the dense engine's picks are its rows' scans on the host",
-            ),
-            (
-                "Mxfp4GemmF16",
-                "the wide MXFP4 product a pass of 33 to 48 real rows narrows to 48 tokens (TF-P02-101)",
-            ),
-            (
-                "Mxfp4GemmF16T48",
-                "the wide MXFP4 product over the 48 tokens of a pass of 33 to 48 real rows (TF-P02-101)",
             ),
             (
                 "Mxfp4GemmF16T256Glu",

@@ -2590,9 +2590,12 @@ fn ablation_families() -> Vec<(&'static str, Vec<String>)> {
         ("whole", Vec::new()),
         (
             "q4_0-products",
-            names(&["Q40", "Q40T32", "Q40T16", "Q40T1c"]),
+            names(&["Q40", "Q40T48", "Q40T32", "Q40T16", "Q40T1c"]),
         ),
-        ("head-q6_k", names(&["Q6", "Q6T32", "Q6T16", "Q6T1c"])),
+        (
+            "head-q6_k",
+            names(&["Q6", "Q6T48", "Q6T32", "Q6T16", "Q6T1c"]),
+        ),
         ("norms", names(&["Norm", "NormWide", "HeadNorm"])),
         ("attention", attention),
         ("gelu", names(&["GeluGate"])),

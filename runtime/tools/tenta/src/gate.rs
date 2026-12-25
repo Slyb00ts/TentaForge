@@ -2068,6 +2068,7 @@ fn closed_loop(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     /// The reduction is the profile's: the mean of the trial p50s, `t(9) · sd / √10`, `sd / mean`.
     /// Mutation: a population deviation (`/ n`) or a normal 1.96 changes both figures.
@@ -2876,53 +2877,57 @@ pub(crate) mod tests {
 
     /// **A loopback detection server**, healthy or with one of the defects of [`Defect`]. It
     /// starts as if its last request had carried photograph `previous` (a cell before this one).
-    /// Photographs are told apart by the marker in the fake file.
+    /// Photographs are told apart by the marker in the fake file. Each connection has a thread and a
+    /// read limit, so one that says nothing holds no other up.
     pub(crate) fn detection_server(previous: usize, defect: Defect) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let address = listener.local_addr().expect("its address").to_string();
         std::thread::spawn(move || {
-            let (mut last, mut streak, mut request) = (previous, 3_usize, 0_u64);
+            // the last photograph, how many answers it has had since the switch to it, and the requests
+            let shown = Arc::new(Mutex::new((previous, 3_usize, 0_u64)));
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                if stream.set_read_timeout(Some(EXCHANGE_TIMEOUT)).is_err() {
+                    continue;
+                }
+                let shown = Arc::clone(&shown);
                 // one connection carries many requests (a `--keep-alive` client), answered in order until the client closes it:
                 // a client that opens a connection a request would take thousands of loopback ports in one run, and the
                 // ephemeral range is 16,384 wide on Windows
-                while let Some(body) = read_request(&mut stream) {
-                    let Some(photo) = (1..=24).find(|k| {
-                        let marker = format!("fake-photo-{k:02};");
-                        body.windows(marker.len()).any(|w| w == marker.as_bytes())
-                    }) else {
-                        break;
-                    };
-                    request += 1;
-                    let switched = photo != last;
-                    if switched {
-                        streak = 0;
+                std::thread::spawn(move || {
+                    while let Some(body) = read_request(&mut stream) {
+                        let Some(photo) = (1..=24).find(|k| {
+                            let marker = format!("fake-photo-{k:02};");
+                            body.windows(marker.len()).any(|w| w == marker.as_bytes())
+                        }) else {
+                            break;
+                        };
+                        let (stale, streak, request) = {
+                            let mut shown = shown.lock().expect("the server's state");
+                            let (last, streak, request) = *shown;
+                            let streak = if photo == last { streak + 1 } else { 1 };
+                            *shown = (photo, streak, request + 1);
+                            (last, streak, request + 1)
+                        };
+                        let detections = match (defect, streak) {
+                            (Defect::Stale, 1) => fake_detections(stale),
+                            (Defect::Stale, 2) | (Defect::Wrong, 1) => wrong_detections(photo),
+                            _ => fake_detections(photo),
+                        };
+                        let answer = format!(
+                            "{{\"object\":\"vision.detection\",\"model\":\"yunet\",\"request\":{request},\
+                             \"profile\":\"yunet-v1\",\"detections\":{},\"candidates_before_nms\":{},\
+                             \"timings\":{{\"decode_wall_us\":1,\"run_wall_us\":2}}}}",
+                            json_of(&detections),
+                            detections.len()
+                        );
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            answer.len()
+                        );
+                        let _ = stream.write_all((head + &answer).as_bytes());
                     }
-                    streak += 1;
-                    let stale = last;
-                    last = photo;
-                    let detections = match (defect, streak) {
-                        (Defect::Stale, 1) => fake_detections(stale),
-                        (Defect::Stale, 2) | (Defect::Wrong, 1) => wrong_detections(photo),
-                        _ => fake_detections(photo),
-                    };
-                    let answer = format!(
-                        "{{\"object\":\"vision.detection\",\"model\":\"yunet\",\"request\":{request},\
-                     \"profile\":\"yunet-v1\",\"detections\":{},\"candidates_before_nms\":{},\
-                     \"timings\":{{\"decode_wall_us\":1,\"run_wall_us\":2}}}}",
-                        json_of(&detections),
-                        detections.len()
-                    );
-                    let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                         \r\n{answer}",
-                        answer.len()
-                    )
-                    .as_bytes(),
-                );
-                }
+                });
             }
         });
         address
@@ -2962,10 +2967,12 @@ pub(crate) mod tests {
     /// with the previous photograph's answer — consistently, so every photograph's answers agree
     /// with its first: only the reference check catches them (96 of 96 fail it). The production
     /// `cycle_cell` refuses the fake photographs (not the gate's), and a list in the natural order
-    /// (face-free p01–p04 consecutive) is refused before any request.
+    /// (face-free p01–p04 consecutive) is refused before any request. A connection that says nothing
+    /// stands beside the first cycle and holds it up by nothing.
     ///
     /// **Mutation.** Delete `failing += …` in `cycle_run` (the stale cycle reads `correct`), its
-    /// `cycle_order` call (the natural list runs), or the verdict check in `cycle_checked`.
+    /// `cycle_order` call (the natural list runs), or the verdict check in `cycle_checked`. Serve the
+    /// connections one after the other in `detection_server`: the first cycle waits its whole limit.
     #[test]
     fn the_correctness_cell_fails_a_server_that_answers_the_previous_photograph() {
         let (dir, fake) = fake_photographs("cycle");
@@ -2976,7 +2983,10 @@ pub(crate) mod tests {
             cycle_run("yunet", model, &list, address, &bearer, &fake).expect("the cycle ran")
         };
         let checked = |address: &str| cycle_checked("yunet", model, &list, address, &bearer, &fake);
-        assert_eq!(run(&detection_server(24, Defect::Healthy)), "correct");
+        let healthy = detection_server(24, Defect::Healthy);
+        let silent = std::net::TcpStream::connect(&healthy).expect("a silent connection");
+        assert_eq!(run(&healthy), "correct");
+        drop(silent);
         assert_eq!(
             run(&detection_server(24, Defect::Stale)),
             "error-answers-fail-reference"
