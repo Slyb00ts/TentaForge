@@ -330,14 +330,15 @@ fn a_model_past_one_card_leaves_its_weights_to_the_manifest() {
     }
 }
 
-/// **Mutation caught.** Leaving [`FIRST_PASSES`] out of the price, or pricing one target's figure on another.
+/// **Mutation caught.** Leaving [`FIRST_PASSES`] out of the price, pricing one target's figure on another, or one figure for
+/// a stage of any length.
 #[test]
-fn what_the_driver_takes_behind_the_load_is_priced_by_target() {
-    for ((major, minor), bytes) in FIRST_PASSES {
-        let target = Some((*major, *minor));
+fn what_the_driver_takes_behind_the_load_is_priced_by_target_and_layers() {
+    let (rtx, spark) = (Some((8, 6)), Some((12, 1)));
+    for (target, layers, mib) in [(rtx, 10, 80), (rtx, 21, 168), (spark, LAYERS.len(), 136)] {
         let kept = crate::plugin::runtime_overhead::runtime_overhead_bytes(target);
-        assert_eq!(code_bytes(target), [kept + bytes]);
+        assert_eq!(code_bytes(target, layers), [kept + (mib << 20)]);
     }
-    assert!(code_bytes(Some((8, 0))).is_empty());
-    assert!(code_bytes(None).is_empty());
+    assert!(code_bytes(Some((8, 0)), LAYERS.len()).is_empty());
+    assert!(code_bytes(None, LAYERS.len()).is_empty());
 }

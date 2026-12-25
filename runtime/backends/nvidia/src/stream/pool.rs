@@ -187,7 +187,9 @@ impl PageMaps {
             return Ok(true);
         }
         let (ranges, needed) = self.ranges_up_to(page);
-        if needed as u64 > free {
+        // the budget is asked for the whole page before its first arena is mapped: a page it cannot hold is refused at once,
+        // never mapped arena by arena up to the refusal and unmapped again while others wait for their next token
+        if needed as u64 > free || self.arenas[0].0.budget_refuses(needed as u64, free) {
             return Ok(false);
         }
         for (index, &(from, len)) in ranges.iter().enumerate() {

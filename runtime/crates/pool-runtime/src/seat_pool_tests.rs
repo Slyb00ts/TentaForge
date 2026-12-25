@@ -1027,3 +1027,81 @@ fn seat_pool_an_extent_already_backed_never_hides_a_short_verify_record() {
         "no verify record: the hold answers"
     );
 }
+
+/// **A promise short of its records never answers a want past the pool while the request fits it**
+/// (`SeatPool::short_of_records`): over every ask that fits, every gap and every holding of the seat, the
+/// want and the holding stay within the limit and the difference of the figures is the gap, at least one
+/// block and at most what the pool leaves the seat; the GB10's own figures of 2026-12-25 (29 asked, 122 in
+/// the way, a pool of 512) answer 122 and 0. An ask past the pool is answered whole: it never fits.
+/// **Mutation caught:** the room added to the gap (518 of 512), or the gap left uncapped.
+#[test]
+fn seat_pool_a_promise_short_of_records_wants_no_more_than_the_pool() {
+    assert_eq!(SeatPool::short_of_records(29, 0, 122, 512), (122, 0));
+    assert_eq!(SeatPool::short_of_records(29, 0, 3, 512), (29, 26));
+    let limit = 12;
+    for held in 0..limit {
+        for asked in 0..=limit - held {
+            for gap in 0..2 * limit {
+                let (wanted, room) = SeatPool::short_of_records(asked, held, gap, limit);
+                assert!(wanted + held <= limit, "{asked} {held} {gap}");
+                assert_eq!(wanted - room, gap.clamp(1, limit - held));
+                assert!(wanted >= asked);
+            }
+        }
+        let (wanted, room) = SeatPool::short_of_records(limit + 1, held, 1, limit);
+        assert_eq!(
+            (wanted, room),
+            (limit + 1, limit),
+            "a request past the pool"
+        );
+    }
+}
+
+/// **A promise given back is one the table never refuses, and an idle pool holds what an empty one
+/// does, whatever order the requests ended in** ([`SeatPool::gives_back`]): four seats promise the
+/// pool's every block, then each gives its promise back whole or in two halves, in every order. Each
+/// such word gives back by the rule and is granted by the table; a word one block larger does not give
+/// back; and with nothing promised a request of the whole pool is granted.
+/// **Mutation caught:** a give-back read as a growth (a backend then weighs it against the budget and
+/// may put the promise back), or the promise as it stands read as one.
+#[test]
+fn seat_pool_a_promise_given_back_is_never_refused_and_leaves_an_empty_pools_room() {
+    let block = 16;
+    let whole = EXTENTS * EXTENT_BLOCKS - 1;
+    let promises = [6, 6, 6, whole - 18];
+    let mut orders = Vec::new();
+    for a in 0..4 {
+        for b in (0..4).filter(|b| *b != a) {
+            for c in (0..4).filter(|c| *c != a && *c != b) {
+                orders.push([a, b, c, 6 - a - b - c]);
+            }
+        }
+    }
+    for halves in [false, true] {
+        for order in &orders {
+            let mut pool = host(Device::default()).pool;
+            pool.table.limit_blocks(whole).expect("every block backed");
+            for (seat, blocks) in promises.into_iter().enumerate() {
+                assert!(!pool.gives_back(seat, blocks * block), "a promise grows");
+                pool.table.reserve(seat, blocks * block).expect("room");
+                pool.grant(seat, blocks * block);
+            }
+            for &seat in order {
+                assert!(!pool.gives_back(seat, (promises[seat] + 1) * block));
+                assert!(
+                    pool.gives_back(seat, promises[seat] * block),
+                    "as it stands"
+                );
+                let steps: &[usize] = if halves { &[2, 0] } else { &[0] };
+                for &left in steps {
+                    assert!(pool.gives_back(seat, left * block));
+                    pool.table.reserve(seat, left * block).expect("given back");
+                    pool.grant(seat, left * block);
+                }
+            }
+            pool.table
+                .reserve(order[0], whole * block)
+                .expect("an empty pool's room");
+        }
+    }
+}

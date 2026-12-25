@@ -1769,6 +1769,16 @@ pub const ROOM_PRECHECK_SHORT: &str =
 /// The refusal of a map the device's one byte budget has no room for (the budget, not the card, is what is spent).
 pub const BUDGET_SHORT: &str = "the device's one byte budget has no room for the range";
 
+/// **Whether `account` refuses `bytes` more now**, nothing asked of it or granted: its own rule read
+/// ([`tenta_cache::device_ledger::Account::bounds_short`]), the bytes a refused map took off its budget given back first
+/// where the card has them free again (`free`, read just before).
+fn account_refuses(account: &tenta_cache::device_ledger::Account, bytes: u64, free: u64) -> bool {
+    if account.pool_shrunk() > 0 {
+        account.recovered(free);
+    }
+    account.bounds_short(bytes).is_some()
+}
+
 /// The driver's `CUDA_ERROR_OUT_OF_MEMORY`.
 pub const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
 
@@ -1965,6 +1975,17 @@ impl GrowableBuffer {
     /// in it back.
     pub fn extent_bytes(&self) -> usize {
         self.extent * self.granule
+    }
+
+    /// **Whether the budget this buffer's maps are charged to refuses `bytes` more now**, read by the account's own rule
+    /// without asking ([`tenta_cache::device_ledger::Account::bounds_short`]): a map over several buffers is refused so
+    /// before the first of them is mapped. `free` is the card's free memory read just before, nothing mapped since: a
+    /// budget a refused map shrank takes back what the card can give again first, as [`Self::map_beside`] does. Never
+    /// without an account.
+    pub fn budget_refuses(&self, bytes: u64, free: u64) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account_refuses(account, bytes, free))
     }
 
     /// The account of the card's ledger this buffer's maps are charged to, if any.
@@ -4922,6 +4943,36 @@ impl CapturedGraph {
         self.card.driver.check("cuGraphLaunch", unsafe {
             (self.card.driver.entries.graph_launch)(self.exec, stream.handle)
         })
+    }
+}
+
+#[cfg(test)]
+mod account_refuses_tests {
+    use super::account_refuses;
+    use tenta_cache::device_ledger::DeviceLedger;
+
+    const GRANULE: u64 = 2 << 20;
+
+    /// **A map over many buffers is refused by its whole size before the first of them is mapped**: a state page of 60
+    /// granules beside a budget with 31 free (one RTX 3090's in a crowd) is refused and leaves the budget as it was, the
+    /// 31 it holds are not, and bytes a refused map once took off the budget count again as soon as the card has them.
+    /// **Mutation.** Answer `false` always (the arenas are then mapped one by one up to the refusal), or leave the
+    /// recovery out: this fails.
+    #[test]
+    fn a_page_past_the_budget_is_refused_before_any_of_it_is_mapped() {
+        let account = DeviceLedger::new()
+            .account(100 * GRANULE, GRANULE)
+            .expect("an account");
+        let held = account.request(69 * GRANULE).expect("69 of 100");
+        account.mapped(held);
+        let before = (account.own_mapped(), account.free());
+        assert!(account_refuses(&account, 60 * GRANULE, u64::MAX));
+        assert!(!account_refuses(&account, 31 * GRANULE, u64::MAX));
+        assert_eq!((account.own_mapped(), account.free()), before);
+        // another process took the card's room for a while and gave it back
+        account.refused_for_room(10 * GRANULE);
+        assert!(account_refuses(&account, 31 * GRANULE, 10 * GRANULE));
+        assert!(!account_refuses(&account, 31 * GRANULE, 40 * GRANULE));
     }
 }
 

@@ -4267,6 +4267,17 @@ impl<E: StepEngine> ServedModel<E> {
         positions: u64,
         before: usize,
     ) -> NvidiaResult<(BlocksShort, Option<u64>)> {
+        // **a promise given back is granted, whatever the promises that stand lack** (the shared rule,
+        // `SeatPool::gives_back`; one 3090 of 2026-12-25: sixteen requests ended while the hold for the others' verify
+        // records was short by one page, each word of zero was refused and its promise put back, and the idle server then
+        // answered every request 400): the rings are priced again for the promises left, and the hold is stated again at
+        // the word's end as far as the budget holds it
+        let asked = position(positions)?;
+        if self.seats.shared().gives_back(seat, asked) && self.seats.reserve(seat, asked)?.is_none()
+        {
+            let _ = self.rings_for_the_promises(self.seats.longest_reach(), false, &[])?;
+            return Ok((None, None));
+        }
         // **a fresh promise is weighed after its rings are priced too** (the 3090's drafter-on own-8K of 2026-12-12: the
         // check read the records before the streaming rings were priced, the retry after the price skipped it as a seat
         // already admitted, and a lone 8K request was seated with 75 MB of `P` past its records, short of one 80 MiB extent,
@@ -4376,9 +4387,9 @@ impl<E: StepEngine> ServedModel<E> {
         // **The promise is held in the device's ledger** (the memory plan's A12, the Mac's point 1): the bytes of the blocks
         // promised and not yet held are no other workspace's to map, so a promised growth never comes back short because
         // another model on the card mapped first; a hold the ledger refuses once its room was made
-        // ([`Self::hold_making_room`]) takes the promise back and answers the shortfall: beside the budget's free bytes in
-        // blocks, the blocks that must go before the pool can give the hold's bytes back, so the host gives a cached prefix
-        // only where that closes the gap
+        // ([`Self::hold_making_room`]) takes the promise back and answers the shortfall: the blocks that
+        // must go before the pool can give the hold's bytes back, so the host gives a cached prefix only where that closes the
+        // gap, and never a want past the pool for a request that fits it (`SeatPool::short_of_records`)
         if shortfall.is_none()
             && let Some((short, in_the_way)) = self.hold_making_room(seat)?
         {
@@ -4386,15 +4397,25 @@ impl<E: StepEngine> ServedModel<E> {
             self.seats.reserve(seat, before * block)?;
             let block = self.seats.block_bytes().max(1);
             rings_short = None;
-            let room = usize::try_from(short.free / block).unwrap_or(usize::MAX);
-            let wanted = if in_the_way > 0 {
-                room.saturating_add(in_the_way)
+            let gap = if in_the_way > 0 {
+                in_the_way
             } else {
-                usize::try_from(short.asked.div_ceil(block))
-                    .unwrap_or(usize::MAX)
-                    .max(room.saturating_add(1))
+                usize::try_from(
+                    short
+                        .asked
+                        .div_ceil(block)
+                        .saturating_sub(short.free / block),
+                )
+                .unwrap_or(usize::MAX)
             };
-            shortfall = Some((wanted, room));
+            let held = self.seats.held_blocks(seat);
+            let asked = self.asked_blocks(positions)?.saturating_sub(held);
+            shortfall = Some(tenta_pool_runtime::SeatPool::short_of_records(
+                asked,
+                held,
+                gap,
+                self.seats.block_limit(),
+            ));
         }
         // the rings' shortfall stands only for a shortfall the rings decided, less the blocks the limit gained since (the
         // recurrent pages and the idle seats' drafter rings given back above raise it, the streaming rings unchanged)
@@ -9381,15 +9402,55 @@ mod tests {
         assert_eq!(
             (
                 answer.granted,
-                answer.blocks_wanted - answer.blocks_available
+                answer.blocks_wanted,
+                answer.blocks_available
             ),
-            (0, 3),
-            "the blocks that must go, not the page's bytes"
+            (0, 3, 0),
+            "the blocks that must go, not the page's bytes, nor the budget's free bytes beside them"
         );
         assert_eq!(served.seats().blocks_of(1, 5).expect("seat 1"), stood);
         assert_eq!(served.seats().promised_blocks(0), 0, "nothing promised");
         served.seats.truncate(1, 2 * 16).expect("seat 1 cut");
         assert_eq!(served.reserve_seat(0, 2 * 16).expect("asked").granted, 1);
+    }
+
+    /// **With nothing running, a request that fits an empty pool is never refused, whatever the requests before it left
+    /// behind** (one RTX 3090, 2026-12-25: sixteen requests had ended while the hold for the others' verify records was
+    /// short, each word that gave a promise back was refused and the promise put back, and the idle server answered every
+    /// request 400, 22 blocks wanted and 6 of room, for good). `P` holds one extent of four blocks and two pages and a half.
+    /// Two seats are promised a block each while two spare pages stand for their states, so nothing is held ahead; the
+    /// spares go and another record takes their bytes, so the hold of one page is short. Both promises are given back all
+    /// the same, nothing stays promised or held ahead, and once the record's bytes are back a promise of the whole extent
+    /// is granted. **Mutation caught:** a promise given back weighed against the hold (refused, both promises standing, and
+    /// the last request refused for the blocks they name).
+    #[test]
+    fn an_idle_pool_refuses_no_request_that_fits_it_whatever_the_last_ones_left() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let page = FakeEngine::default().state_page_bytes();
+        let mut served =
+            served_on_one_budget(&ledger, (10, 8), 4 * block + 2 * page + page / 2, page);
+        let account = served.engine.account.clone().expect("the pool's account");
+        for seat in [0, 1] {
+            assert_eq!(served.acquire_seat().expect("a seat").seat, seat);
+        }
+        for seat in [0, 1] {
+            served.retire_seat(seat).expect("its page stays mapped");
+        }
+        for seat in [0, 1] {
+            assert_eq!(served.reserve_seat(seat, 16).expect("asked").granted, 1);
+        }
+        assert_eq!(account.held_ahead(), 0, "two spare pages stand for both");
+        served.engine.mapped_pages.set(0);
+        for seat in [0, 1] {
+            let answer = served.reserve_seat(seat, 0).expect("the request ended");
+            assert_eq!(answer.granted, 1, "{answer:?}");
+        }
+        assert_eq!(served.seats().promised_unheld(), 0);
+        assert_eq!(account.held_ahead(), 0);
+        account.unmapped(2 * page);
+        let answer = served.reserve_seat(0, 4 * 16).expect("asked");
+        assert_eq!(answer.granted, 1, "{answer:?}");
     }
 
     /// **A drafter ring's room on a pool in extents is given back by the shared `give_back_kv_for`, and a take with no room

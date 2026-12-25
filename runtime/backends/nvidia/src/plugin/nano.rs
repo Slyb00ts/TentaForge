@@ -507,7 +507,7 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
     };
     Ok(WorkingParts {
         device_weights: one_cards_weights(held.weights, query.card_total),
-        code: code_bytes(query.compute_capability),
+        code: code_bytes(query.compute_capability, LAYERS.len()),
         pass_scratch: vec![held.scratch],
         unattributed: state,
         host_held: held.host,
@@ -526,20 +526,23 @@ fn one_cards_weights(weights: u64, total: Option<u64>) -> u64 {
     }
 }
 
-/// **What the driver takes on a card once Nano's passes have run**, by compute capability. No allocation names it. The
-/// decode passes run at the load, whose check of the ceiling sees what they take; all prompt passes come behind it. On the
-/// GB10 decode passes of 2 to 32 rows take 88 to 106 MiB, prompt passes and decode passes of one row nothing, and with
-/// prompts written between them it is 118 to 136 (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5, and
-/// `evidence/TF-P02-142/tower-room-20261224.md`, section 3). On an RTX 3090 the
-/// decode passes of 1 to 32 rows over the 16-bit codes take up to 48 MiB, and the prompt passes and the rounds behind them
-/// 6 more (`evidence/TF-P02-142/nvidia-vision-20261224.md`, section 5). A target that is not measured answers zero.
-const FIRST_PASSES: &[((u32, u32), u64)] = &[((8, 6), 56 << 20), ((12, 1), 136 << 20)];
+/// **What the driver takes on a card for its first passes, a layer that runs there**, by compute capability. No allocation
+/// names it, and it goes with the layers of a stage and not with the encodings of the file. The decode passes run at the
+/// load, whose check of the ceiling sees what they take; prompts, drafts and full rounds come behind it and take more.
+///
+/// - An RTX 3090, stages of 10 to 21 layers of three files: 2.1 to 3.9 MiB a layer at the load. Behind prompts and rounds of
+///   32 seats it levels off at 6.8 and 7.1 (`evidence/TF-P02-142/nvidia-driver-part-20261225.md`).
+/// - One GB10, all 40 layers: 88 to 106 MiB at the load, 118 to 136 behind prompts and rounds
+///   (`evidence/TF-P02-142/nvidia-seats-20261223.md`, section 5, and `tower-room-20261224.md` beside it, section 3).
+///
+/// A target that is not measured answers zero.
+const FIRST_PASSES: &[((u32, u32), u64)] = &[((8, 6), 8 << 20), ((12, 1), (136 << 20) / 40)];
 
-/// What the driver keeps on a card of the target beside every allocation.
-fn code_bytes(target: Option<(u32, u32)>) -> Vec<u64> {
+/// What the driver keeps on a card of the target beside every allocation, for a stage of so many `layers`.
+fn code_bytes(target: Option<(u32, u32)>, layers: usize) -> Vec<u64> {
     let first = FIRST_PASSES.iter().find(|row| Some(row.0) == target);
     let bytes = crate::plugin::runtime_overhead::runtime_overhead_bytes(target)
-        + first.map_or(0, |row| row.1);
+        + granules(layers * first.map_or(0, |row| row.1 as usize));
     Some(bytes).filter(|bytes| *bytes > 0).into_iter().collect()
 }
 
@@ -605,7 +608,7 @@ pub(crate) fn stage_working_parts(
             };
             let charged = charged_weights(&beside.manifest, layers);
             WorkingParts {
-                code: code_bytes(query.compute_capability),
+                code: code_bytes(query.compute_capability, layers.len()),
                 pass_scratch: vec![held.scratch - inbox],
                 exchange: Some(inbox).filter(|bytes| *bytes > 0).into_iter().collect(),
                 unattributed: vec![held.state, held.weights.saturating_sub(charged)],

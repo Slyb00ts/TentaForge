@@ -4978,7 +4978,8 @@ impl Engine {
         let (ranges, needed) = maps.ranges_up_to(page);
         // one reading of the card's free memory for every arena, as the attention pools take theirs
         let free = self.card.free_memory().map_err(fail)?;
-        if needed as u64 > free {
+        // the budget is asked for the whole page before its first arena is mapped, as the stream engine's pages ask it
+        if needed as u64 > free || maps.arenas[0].budget_refuses(needed as u64, free) {
             return Err(EngineError(NO_STATE_PAGE_ROOM.into()));
         }
         for (index, &(from, len)) in ranges.iter().enumerate() {

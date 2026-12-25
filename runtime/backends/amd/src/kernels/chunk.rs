@@ -6868,11 +6868,15 @@ impl NativePrefillEngine {
         }
         // the spill order and the fill ahead read which seats hold a promise (a live request), each lane's region
         if answer.is_none() {
+            // (a promise given back is granted, whatever the contexts of the others lack: `SeatPool::gives_back`)
+            let gives_back = self.pool.gives_back(region, positions);
             self.grant_lanes(region, positions);
             // **the drafter's context is promised with the blocks** (the one-pool rule of 2026-12-08): where the budget
             // cannot hold the promised seats' contexts, the promise is taken back and the room it lacks answered, which
             // the host's room road makes as for any block (a cached prefix dropped, an idle seat spilled, or a wait)
-            if let Some(short) = self.drafter_room_short()? {
+            if let Some(short) = self.drafter_room_short()?
+                && !gives_back
+            {
                 self.reserve_lanes(region, before)?
                     .map_err(io::Error::other)?;
                 self.grant_lanes(region, before);

@@ -860,6 +860,34 @@ impl SeatPool {
             + self.more_extents_charge(account, extents_short)
     }
 
+    /// **Whether a word of `positions` gives `seat`'s promise back**, whole or in part, or leaves it as
+    /// it stands: the seat's granted promise names as many or more. **Such a word is granted whatever
+    /// the budget lacks.** It asks for nothing, and refused it would leave standing a promise nobody
+    /// needs, which every later request is weighed against: on a 3090 of 2026-12-25 sixteen finished
+    /// requests kept their promises that way, and an idle server answered every request 400 for good.
+    /// Only a promise that grows is refused for the room of the others.
+    #[must_use]
+    pub fn gives_back(&self, seat: usize, positions: usize) -> bool {
+        self.granted
+            .get(self.lanes.region(seat, 0))
+            .is_some_and(|granted| positions <= *granted)
+    }
+
+    /// **What a promise refused for its records answers** (the blocks it wants, the room it found):
+    /// `gap` is the blocks that must go before those records fit, `asked` the blocks the promise
+    /// grows by, `held` what its seat holds, `limit` the pool's. The difference of the two figures is
+    /// the gap, which the host closes with cached prefixes or waits for. **The want is never more than
+    /// the pool leaves the seat, unless the request itself asks more**: the host reads a want past the
+    /// pool as a request that never fits. A want of the room and the gap together did that on a
+    /// GB10 of 2026-12-25: 29 blocks asked, 518 answered against a pool of 512, and a request that had
+    /// only to wait for the running ones got a 400.
+    #[must_use]
+    pub fn short_of_records(asked: usize, held: usize, gap: usize, limit: usize) -> (usize, usize) {
+        let gap = gap.clamp(1, limit.saturating_sub(held).max(1));
+        let wanted = asked.max(gap);
+        (wanted, wanted - gap)
+    }
+
     /// **Holds ahead the records the promised seats will still map** (`Account::hold_ahead`, the
     /// hold stated whole each time); nothing for a pool cut at its size.
     ///
