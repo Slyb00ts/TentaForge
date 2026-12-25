@@ -2449,11 +2449,20 @@ pub(crate) fn mixed_rounds_declared(
             pending: "a serving run of the CPU qwen35-hybrid whose digests equal the separate words",
         },
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => MixedRoundsDeclaration::Refused(
-            "a decode row in a wide prompt pass cost 10-15 ms on the M5 Max, so the 32-client burst \
-             got slower (TTFT mean 3.2 -> 4.5 s, decode 24.5 -> 18.4 tok/s a client; PERF-EXCHANGE, \
-             ADR-0062 S5)",
-        ),
+        // Gemma 4's dense program (`DenseEngine::step_prompts`): prompt chunks of several seats and the decode rows riding
+        // them in one pass, each row its own pass's bits and an attached drafter fed run by run
+        // (`gemma4_engine_tests::a_31b_packed_pass_answers_each_seats_own_rows`, `a_drafted_packed_pass_feeds_each_seats_drafter`)
+        Backend::AppleGpu => match crate::precision::startup()
+            .and_then(|startup| apple_mixed_piece(&startup.models))
+        {
+            Some(piece) if scope.cards == 1 => {
+                MixedRoundsDeclaration::Declared(tenta_serving::concurrent::MixedRounds {
+                    pass_rows: crate::precision::serving_pass(),
+                    piece: Some(piece),
+                })
+            }
+            _ => MixedRoundsDeclaration::Refused(APPLE_MIXES_ELSEWHERE_NOT),
+        },
         // The dense engine's mixed pass (`DenseEngine::step_runs`): Gemma 4 with no per-layer inputs on one card, each run
         // the bits of its own pass alone (a decode row its lone step's, a chunk its plain pass's), its drafter fed by the
         // pass's rows; proven per entry of `NVIDIA_DENSE_MIXED_PROVEN`.
@@ -2534,16 +2543,15 @@ pub(crate) const fn chunk_run_feeds_drafter(
     }
 }
 
-/// Whether `backend`'s mixed pass extends an attached drafter's context (the NVIDIA hybrid engine does).
-pub(crate) fn mixed_pass_feeds_drafter(backend: Backend) -> bool {
-    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-    {
-        backend.is_nvidia()
-    }
-    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
-    {
-        let _ = backend;
-        false
+/// Whether `backend`'s mixed pass extends an attached drafter's context: the NVIDIA hybrid engine's does, and the Apple
+/// GPU's dense engine follows each run of a pass from its own rows (`a_drafted_packed_pass_feeds_each_seats_drafter`).
+pub(crate) const fn mixed_pass_feeds_drafter(backend: Backend) -> bool {
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => true,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => true,
+        _ => false,
     }
 }
 
@@ -4622,6 +4630,42 @@ const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
     // (`stream_engine_tests::qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows`)
     layout("7718c3496ae14456a78ccf59b42641c28a38b437cb29f31ecb9ad7782564af55"),
 ];
+
+/// **The layouts whose rounds mix on the Apple GPU and how each cuts a prompt beside its decode rows**, a row each: keyed on
+/// the whole layout as [`APPLE_512_PASS_TESTED`] is, because a row is one release's measured prices. A pass's price climbs by
+/// the matrix units' 64-row tile whatever the rows in it, and the decode rows need no walk of the weights of their own
+/// (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_MIXED_ROUNDS: &[([u8; 32], Piece)] = &[
+    // Gemma 4 31B Q4_0: a round of two tiles takes 199 ms with one decode row in it, 232 with 8 and 250 with 15; past some 16
+    // the gap holds one tile alone, which writes fewer prompt rows a second than a call stopped at a layer, so that one runs
+    (
+        layout("fbdf69e330c38c14f6e963bdcff54bc8bd2a8356e0f7d5f435f28708fd5b5832"),
+        Piece {
+            least: 96,
+            tile: 64,
+            group: 1,
+            floor: false,
+        },
+    ),
+];
+
+/// Why no other model's rounds mix on the Apple GPU.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_MIXES_ELSEWHERE_NOT: &str = "no measured row for this model on the Apple GPU (APPLE_MIXED_ROUNDS); its decode rows step in a pass of their own";
+
+/// The [`APPLE_MIXED_ROUNDS`] row of a process that serves models of one listed layout alone.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+fn apple_mixed_piece(classes: &[tenta_serving::ModelClass]) -> Option<Piece> {
+    let (first, others) = classes.split_first()?;
+    let row = APPLE_MIXED_ROUNDS
+        .iter()
+        .find(|(layout, _)| *layout == first.layout)?;
+    others
+        .iter()
+        .all(|class| class.layout == row.0)
+        .then_some(row.1)
+}
 
 /// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the
 /// build).
@@ -11509,33 +11553,46 @@ mod pass_rules_tests {
         }
     }
 
-    /// **The Apple GPU's row is today's**: mixed rounds refused by name, its DSpine table its own sweep's and its round
-    /// cost the verify part of `apple_dspine::pass_cost`, no DFlash table and no round cost beside a DFlash drafter.
+    /// **The Apple GPU mixes the listed layouts alone**: any other model is refused by name with a drafter or without,
+    /// every listed layout runs the 512-row pass its row was measured on and cuts at the matrix units' tile, and two
+    /// models of which one is not listed mix nothing. The DSpine table is its own sweep's and its round cost the verify
+    /// part of `apple_dspine::pass_cost`, no DFlash table and no round cost beside a DFlash drafter.
+    ///
+    /// **Mutation.** Answer the first model's row whatever the others are: the pair mixes, and this fails.
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn the_apple_gpu_refuses_mixed_rounds() {
+    fn the_apple_gpu_mixes_its_listed_layouts_alone() {
+        for (layout, piece) in super::APPLE_MIXED_ROUNDS {
+            assert!(super::APPLE_512_PASS_TESTED.contains(layout));
+            assert!(piece.tile == 64 && piece.least > piece.tile);
+            let listed = tenta_serving::ModelClass {
+                layout: *layout,
+                ..super::release_classes::BIELIK_7B
+            };
+            let other = super::release_classes::BIELIK_7B;
+            assert_eq!(super::apple_mixed_piece(&[listed]), Some(*piece));
+            assert_eq!(super::apple_mixed_piece(&[listed, other]), None);
+            assert_eq!(super::apple_mixed_piece(&[other]), None);
+        }
+        assert_eq!(super::apple_mixed_piece(&[]), None);
         let shape = qwen38_27b();
         let (rules, line) = compose_pass_rules(
             Backend::AppleGpu,
             hybrid(&shape, DrafterTable::DSpine { devices: 1 }),
             fixed(),
         );
-        assert_eq!(rules.mixed, None);
-        // a drafter is attached, and that reason comes first; without one the line is the Apple GPU's own
-        assert!(
-            line.starts_with("mixed_rounds=off reason=\"a drafter is attached"),
-            "{line}"
-        );
-        let (undrafted, line) = compose_pass_rules(
+        let (undrafted, undrafted_line) = compose_pass_rules(
             Backend::AppleGpu,
             hybrid(&shape, DrafterTable::None),
             fixed(),
         );
-        assert_eq!(undrafted.mixed, None);
-        assert!(
-            line.starts_with("mixed_rounds=off reason=\"a decode row in a wide prompt pass"),
-            "{line}"
-        );
+        for (mixed, line) in [(rules.mixed, line), (undrafted.mixed, undrafted_line)] {
+            assert_eq!(mixed, None);
+            assert!(
+                line.starts_with("mixed_rounds=off reason=\"no measured row for this model"),
+                "{line}"
+            );
+        }
         assert_eq!(
             rules.drafter_verify_rows,
             Some(apple_dspine::dspine_verify_rows())

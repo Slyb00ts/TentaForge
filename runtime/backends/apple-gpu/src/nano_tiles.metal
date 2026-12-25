@@ -43,6 +43,13 @@ struct NanoTile {
     uint slot[8];
 };
 
+// The clipped squared activation: 16 tanh(sum / 16) squared, and zero for a sum below zero. A sum that is no number stays
+// none, where Metal's max(0, sum) answers zero and the row would go on as if it held numbers.
+inline float nano_positive_square(float sum) {
+    const float a = 16.0f * precise::tanh((sum <= 0.0f ? 0.0f : sum) * (1.0f / 16.0f));
+    return a * a;
+}
+
 // A K block starts at an even byte, so no wider element may be loaded.
 inline uint nano_word(device const uchar *p) {
     return as_type<uint>(ushort2(*(device const packed_ushort2 *)p));
@@ -313,11 +320,7 @@ kernel void nano_block_product(device const uchar *raw [[buffer(0)]],
             const float2 pair = total.xy + total.zw;
             if (k == 0 && first + r < shape.rows && j < count) {
                 float answer = pair.x + pair.y;
-                if (shape.square != 0) {
-                    // nano_positive_square, operation by operation.
-                    const float a = 16.0f * precise::tanh(max(0.0f, answer) * (1.0f / 16.0f));
-                    answer = a * a;
-                }
+                if (shape.square != 0) answer = nano_positive_square(answer);
                 y[to[j] + first + r] = answer;
             }
         }
@@ -451,11 +454,7 @@ kernel void nano_shared_four(device const uchar *raw [[buffer(0)]],
     const uint j = at % nano_lane_inputs;
     if (at < 4 * nano_lane_inputs && j < count && first + r < shape.rows) {
         float answer = sum[0];
-        if (shape.square != 0) {
-            // nano_positive_square, operation by operation.
-            const float a = 16.0f * precise::tanh(max(0.0f, answer) * (1.0f / 16.0f));
-            answer = a * a;
-        }
+        if (shape.square != 0) answer = nano_positive_square(answer);
         const uint slot = nano_listed ? tiles[shape.first + own].slot[j] : own * nano_lane_inputs + j;
         y[slot * shape.pitch + first + r] = answer;
     }
@@ -680,11 +679,7 @@ kernel void nano_matrix(device const uchar *raw [[buffer(0)]],
         // Distances 2 and 1 stay in the lane.
         const float2 pair = held[0].xy + held[0].zw;
         float answer = pair.x + pair.y;
-        if (shape.square != 0) {
-            // nano_positive_square, operation by operation.
-            const float a = 16.0f * precise::tanh(max(0.0f, answer) * (1.0f / 16.0f));
-            answer = a * a;
-        }
+        if (shape.square != 0) answer = nano_positive_square(answer);
         y[slot * shape.pitch + row] = answer;
     }
 }

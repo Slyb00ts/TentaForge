@@ -115,7 +115,7 @@ const MPP_ROWS_TILE: usize = 64;
 /// The wide and the narrow token tile of the prompt product (`nax_gemm_h<Format, BM>`): a SIMD
 /// group owns 32 tokens by half the weight rows, so a tile has `BM / 32 * 2` of them.
 const MPP_TOKENS_TILE: usize = 128;
-const MPP_TOKENS_TILE_NARROW: usize = 64;
+pub(crate) const MPP_TOKENS_TILE_NARROW: usize = 64;
 /// The narrow tile serves above the tie cores where its modelled time is under 100/105 (95.2 %) of the wide tile's,
 /// except for the products [`short_cheap_product`] names, which take it wherever it is modelled no slower.
 const MPP_NARROW_GAIN_PERCENT: usize = 5;

@@ -993,7 +993,8 @@ impl DenseEngine {
         self.half_given.set(false);
         self.i8_ready.set(false);
         self.token_int8_ready.set(false);
-        self.rows_mode = verify || runs.len() > 1;
+        // (a pass of several seats marked a prompt's, decode rows riding it or not, takes the prompt's tiles)
+        self.rows_mode = verify || (runs.len() > 1 && !self.prompt_rows);
         self.one_row_pass = !verify && count == 1;
         let figures = self.gemma4()?.figures();
         let Figures {

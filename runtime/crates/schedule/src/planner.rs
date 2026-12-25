@@ -23,6 +23,7 @@
 //! ([`BackendRules::pass_cost`]), which [`prompt_fits`] prices the next prompt by where a row is stated and
 //! [`ObservedCost`] where none is (every backend today, so nothing moves).
 
+use crate::layer_prices::ByDepth;
 use std::time::{Duration, Instant};
 
 use tenta_execution_artifact::pass_cost::{PassCost, PassCostRow};
@@ -265,8 +266,12 @@ impl RowPrices {
 /// saw it. The decode rows are part of the pass, and a pass one row past a tile costs the next one whole, so no price of a
 /// row can say what fits a gap: Gemma 4 31B on an M5 Max takes about 120 ms up to 64 rows and 203 ms up to 128
 /// (`evidence/TF-P02-104/nvidia-hybrid-prompt-cut-20261225.md`).
+///
+/// **A price belongs to a depth**, by the rule of [`crate::layer_prices`]: 120 prompt rows beside 8 decode rows took that model
+/// 232 ms near the start of a context and 281 at position 17,400, twice in a row on a gap of 250, for the first was the only
+/// price known (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
 #[derive(Clone, Debug, Default)]
-pub struct PieceCost(Vec<TilePrice>);
+pub struct PieceCost(ByDepth<Vec<TilePrice>>);
 
 /// What passes of `tiles` tiles took past the decode round: the last one, and the one before it.
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +281,8 @@ struct TilePrice {
     before: Option<Duration>,
     /// What they take where nothing disturbs the card: the least seen, a slower pass moving it an eighth of the way.
     quiet: Duration,
+    /// [`Self::price`] as the last pass left it, which no round fades.
+    told: Duration,
 }
 
 impl TilePrice {
@@ -287,6 +294,7 @@ impl TilePrice {
         } else {
             self.quiet + (past - self.quiet) / 8
         };
+        self.told = self.price();
     }
 
     /// **What a round forgets of a price it did not renew**: a sixteenth of what a disturbed pass took more than a quiet
@@ -311,56 +319,99 @@ impl TilePrice {
         self.before
             .map_or(self.last, |before| before.min(self.last))
     }
+
+    /// **What it says of a size never seen: the higher of its last two.** One cheap pass, of short prompts at the start of
+    /// their contexts, would let a larger size through that no gap holds.
+    fn at_most(&self) -> Duration {
+        self.before
+            .map_or(self.last, |before| before.max(self.last))
+    }
 }
 
 impl PieceCost {
-    /// A mixed round of `rows` rows, the decode rows among them, took `past` longer than their round alone. A pass that
-    /// leaves a quarter of its last tile or more empty says nothing of a full one.
-    pub fn told(&mut self, piece: Piece, rows: usize, past: Duration) {
+    /// A mixed round of `rows` rows, the decode rows among them, whose deepest prompt chunk ended at position `end`, took `past`
+    /// longer than their round alone. A pass that leaves a quarter of its last tile or more empty says nothing of a full one.
+    pub fn told(&mut self, piece: Piece, (rows, end): (usize, usize), past: Duration) {
         let tile = piece.whole_tile();
         let tiles = rows.div_ceil(tile);
         if tiles == 0 || tiles * tile - rows >= piece.group().max(tile / 4) {
             return;
         }
-        let at = self.0.partition_point(|seen| seen.tiles < tiles);
-        match self.0.get_mut(at) {
-            Some(seen) if seen.tiles == tiles => seen.took(past),
-            _ => self.0.insert(
-                at,
-                TilePrice {
-                    tiles,
-                    last: past,
-                    before: None,
-                    quiet: past,
-                },
-            ),
-        }
-        self.fade(at + 1);
+        self.0.told(end, |sizes| {
+            let at = sizes.partition_point(|seen| seen.tiles < tiles);
+            match sizes.get_mut(at) {
+                Some(seen) if seen.tiles == tiles => seen.took(past),
+                _ => sizes.insert(
+                    at,
+                    TilePrice {
+                        tiles,
+                        last: past,
+                        before: None,
+                        quiet: past,
+                        told: past,
+                    },
+                ),
+            }
+            sizes.iter_mut().skip(at + 1).for_each(TilePrice::fade);
+        });
     }
 
     /// The gap held no piece ([`Self::piece`] was `None`), so the round ran without one and no price was renewed.
     pub fn passed_over(&mut self) {
-        self.fade(0);
+        self.0.every().flatten().for_each(TilePrice::fade);
     }
 
-    fn fade(&mut self, from: usize) {
-        self.0.iter_mut().skip(from).for_each(TilePrice::fade);
-    }
-
-    /// Whether a pass of `tiles` tiles ends within `room` past the decode round, by its own price, else at the rate of the
-    /// nearest smaller size seen, else of the smallest. A size seen once and too slow runs once more.
-    fn fits(&self, tiles: usize, room: Duration) -> bool {
-        let under = self.0.partition_point(|seen| seen.tiles <= tiles);
-        let Some(nearest) = self.0.get(under.saturating_sub(1)) else {
-            return false;
-        };
-        if nearest.tiles == tiles {
-            return nearest.price() < room || (nearest.before.is_none() && !room.is_zero());
+    /// What a pass of `tiles` tiles takes past a decode round of `round` by the `sizes` of one depth: its own price, else by
+    /// the nearest smaller size seen, else by the smallest.
+    fn price(sizes: &[TilePrice], tiles: usize, round: Duration) -> Option<Duration> {
+        match sizes.iter().find(|seen| seen.tiles == tiles) {
+            Some(own) => Some(own.price()),
+            None => Self::by_smaller(sizes, tiles, round).or_else(|| {
+                let least = sizes.first()?;
+                Some(least.at_most().mul_f64(tiles as f64 / least.tiles as f64))
+            }),
         }
-        nearest.price().mul_f64(tiles as f64 / nearest.tiles as f64) < room
     }
 
-    /// **The prompt rows a round of `riders` decode rows carries** ([`MixedRounds::piece`]): the most tiles of a pass of
+    /// **What is surely enough for `tiles` tiles by the nearest smaller size seen**: as much a tile, the decode round's own
+    /// part counted in. That part is no fixed one: beside a drafter it is a verify's, 75 ms, where the row that rides costs 37,
+    /// and three tiles priced past it at 171 ms took 223 (Gemma 4 31B on an M5 Max).
+    fn by_smaller(sizes: &[TilePrice], tiles: usize, round: Duration) -> Option<Duration> {
+        let smaller = sizes.iter().take_while(|seen| seen.tiles < tiles).last()?;
+        let whole = smaller.at_most() + round;
+        Some(whole.mul_f64(tiles as f64 / smaller.tiles as f64) - round)
+    }
+
+    /// Whether a pass of `tiles` tiles for a prompt that then stands at `end` leaves `room` past a decode round of `round`.
+    ///
+    /// **A size too slow when it last ran runs again** once its price has faded, or at once where it ran only once, for a stall
+    /// may have held it; but only where no smaller size says that it is too slow still. Three tiles that took 257 ms beside
+    /// one decode row came back beside four, seven seconds on, and took 292. A size never seen at its depth costs no less than at
+    /// a lesser one.
+    fn fits(&self, tiles: usize, end: usize, (room, round): (Duration, Duration)) -> bool {
+        let price = |sizes: &Vec<TilePrice>| Self::price(sizes, tiles, round);
+        let own = |sizes: &Vec<TilePrice>| sizes.iter().find(|seen| seen.tiles == tiles).copied();
+        let past = match self.0.seen(end) {
+            Some(sizes) => match own(sizes) {
+                Some(seen) if seen.told >= room => {
+                    let again = seen.before.is_none() && !room.is_zero() || seen.price() < room;
+                    let smaller = Self::by_smaller(sizes, tiles, round);
+                    again.then(|| smaller.unwrap_or_default())
+                }
+                Some(seen) => Some(seen.price()),
+                None => {
+                    let lesser = self.0.lesser(end).filter_map(own);
+                    price(sizes)
+                        .map(|past| lesser.map(|seen| seen.price()).fold(past, Duration::max))
+                }
+            },
+            None => self.0.bound(end, price),
+        };
+        past.is_some_and(|past| past < room)
+    }
+
+    /// **The prompt rows a round of `riders` decode rows carries** ([`MixedRounds::piece`]) for a prompt that stands at position
+    /// `at`: the most tiles of a pass of
     /// `pass_rows` that end within `gap` beside a round of `round_cost`, less the decode rows. Where that is under the
     /// backend's least, the least ([`Piece::beside`]) or `None`, as [`Piece::floor`] says. The least too before a round was
     /// seen or where no gap is kept.
@@ -369,7 +420,7 @@ impl PieceCost {
         &self,
         piece: Piece,
         pass_rows: usize,
-        riders: usize,
+        (riders, at): (usize, usize),
         gap: Option<Duration>,
         round_cost: Duration,
     ) -> Option<usize> {
@@ -379,7 +430,7 @@ impl PieceCost {
         let room = gap.saturating_sub(round_cost);
         let filled = (1..=pass_rows / piece.whole_tile())
             .rev()
-            .find(|tiles| self.fits(*tiles, room))
+            .find(|tiles| self.fits(*tiles, at + tiles * piece.whole_tile(), (room, round_cost)))
             .map_or(0, |tiles| piece.grouped(tiles * piece.whole_tile(), riders));
         if piece.floor {
             Some(piece.beside(riders).max(filled))
@@ -2637,20 +2688,28 @@ mod tests {
         let past = |tiles: usize| ms([0.0, 120.0, 203.0, 290.0][tiles] - 40.0);
         let mut cost = PieceCost::default();
         assert_eq!(
-            cost.piece(floor, 512, 8, gap, round(8)),
+            cost.piece(floor, 512, (8, 700), gap, round(8)),
             Some(56),
             "none seen"
         );
-        assert_eq!(cost.piece(condition, 512, 8, gap, round(8)), Some(120));
-        cost.told(floor, 64, past(1));
-        // two tiles at the first one's rate fit; the passes then say what they take
-        assert_eq!(cost.piece(floor, 512, 8, gap, round(8)), Some(120));
-        cost.told(floor, 128, past(2));
-        cost.told(floor, 128, past(2));
+        assert_eq!(
+            cost.piece(condition, 512, (8, 700), gap, round(8)),
+            Some(120)
+        );
+        cost.told(floor, (64, 900), past(1));
+        // two tiles at the first one's rate, the decode rows counted, would take 278 ms; the passes then say what they take
+        assert_eq!(cost.piece(floor, 512, (8, 700), gap, round(8)), Some(56));
+        let longer = Some(ms(280.0));
+        assert_eq!(
+            cost.piece(floor, 512, (8, 700), longer, round(8)),
+            Some(120)
+        );
+        cost.told(floor, (128, 900), past(2));
+        cost.told(floor, (128, 900), past(2));
         for riders in 1..=60 {
             let two = 128 - riders;
             assert_eq!(
-                cost.piece(floor, 512, riders, gap, round(riders)),
+                cost.piece(floor, 512, (riders, 700), gap, round(riders)),
                 Some(if riders <= 19 {
                     two
                 } else {
@@ -2659,26 +2718,26 @@ mod tests {
                 "{riders} decode rows"
             );
             assert_eq!(
-                cost.piece(condition, 512, riders, gap, round(riders)),
+                cost.piece(condition, 512, (riders, 700), gap, round(riders)),
                 (riders <= 19).then_some(two),
                 "{riders} decode rows"
             );
         }
         assert_eq!(
-            cost.piece(floor, 512, 8, None, round(8)),
+            cost.piece(floor, 512, (8, 700), None, round(8)),
             Some(56),
             "no gap"
         );
-        assert_eq!(cost.piece(floor, 512, 8, gap, ms(251.0)), Some(56));
+        assert_eq!(cost.piece(floor, 512, (8, 700), gap, ms(251.0)), Some(56));
         assert_eq!(
-            cost.piece(condition, 512, 8, gap, ms(251.0)),
+            cost.piece(condition, 512, (8, 700), gap, ms(251.0)),
             None,
             "the round alone passes the gap"
         );
         // a small model fills its pass
         let mut cheap = PieceCost::default();
-        cheap.told(floor, 64, ms(5.0));
-        assert_eq!(cheap.piece(floor, 512, 8, gap, ms(9.0)), Some(504));
+        cheap.told(floor, (64, 900), ms(5.0));
+        assert_eq!(cheap.piece(floor, 512, (8, 700), gap, ms(9.0)), Some(504));
     }
 
     /// **One slow pass rules no size out, two do, and not for good; a pass that is not full is not counted.**
@@ -2699,27 +2758,27 @@ mod tests {
             floor: false,
             ..floor
         };
-        let of = |cost: &PieceCost, piece| cost.piece(piece, 128, 8, Some(ms(125)), ms(20));
+        let of = |cost: &PieceCost, piece| cost.piece(piece, 128, (8, 700), Some(ms(125)), ms(20));
         let mut cost = PieceCost::default();
-        cost.told(floor, 24, ms(1));
+        cost.told(floor, (24, 900), ms(1));
         assert_eq!(of(&cost, floor), Some(48), "a prompt's tail: nothing seen");
-        cost.told(floor, 64, ms(40));
-        cost.told(floor, 128, ms(400));
+        cost.told(floor, (64, 900), ms(40));
+        cost.told(floor, (128, 900), ms(400));
         assert_eq!(
             of(&cost, floor),
             Some(112),
             "a size seen once runs once more"
         );
-        cost.told(floor, 128, ms(80));
+        cost.told(floor, (128, 900), ms(80));
         assert_eq!(of(&cost, floor), Some(112));
-        cost.told(floor, 128, ms(400));
+        cost.told(floor, (128, 900), ms(400));
         assert_eq!(of(&cost, floor), Some(112), "a stall of the host");
-        cost.told(floor, 128, ms(400));
+        cost.told(floor, (128, 900), ms(400));
         let (mut declined, mut rounds) = (cost.clone(), 0);
         assert_eq!(of(&cost, floor), Some(48));
         assert_eq!(of(&cost, condition), None);
         while of(&cost, floor) == Some(48) && rounds < 5_000 {
-            cost.told(floor, 64, ms(40));
+            cost.told(floor, (64, 900), ms(40));
             rounds += 1;
         }
         assert!((300..600).contains(&rounds), "{rounds}");
@@ -2749,14 +2808,20 @@ mod tests {
         };
         let round = |riders: u64| ms(38 + 3 * riders);
         let of = |cost: &PieceCost, riders: u64| {
-            cost.piece(piece, 512, riders as usize, Some(ms(250)), round(riders))
+            cost.piece(
+                piece,
+                512,
+                (riders as usize, 700),
+                Some(ms(250)),
+                round(riders),
+            )
         };
         let mut cost = PieceCost::default();
-        cost.told(piece, 128, ms(174));
-        cost.told(piece, 128, ms(174));
+        cost.told(piece, (128, 900), ms(174));
+        cost.told(piece, (128, 900), ms(174));
         assert_eq!(of(&cost, 2), Some(126));
-        cost.told(piece, 128, ms(208));
-        cost.told(piece, 128, ms(208));
+        cost.told(piece, (128, 900), ms(208));
+        cost.told(piece, (128, 900), ms(208));
         assert_eq!(of(&cost, 2), None, "two slow rounds rule the size out");
         let back = (0..100u64).find(|declined| {
             cost.passed_over();
@@ -2769,6 +2834,98 @@ mod tests {
             }
             assert_eq!(of(&cost, riders.max(28)), None, "{riders} decode rows");
         }
+    }
+
+    /// **A size that fits near the start of a context is not tried deep in it**, and a prompt that goes on from a depth known takes
+    /// its pieces along, until they pass the gap. The figures are Gemma 4 31B's on an M5 Max beside 8 decode rows: 232 ms at the
+    /// start, 2.8 more for every 1,000 positions, rounds of 66 (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
+    ///
+    /// **Mutation caught:** one price for every depth (two tries at position 17,400, 281 ms each), and a depth never seen priced
+    /// by its class (no piece past position 1,024).
+    #[test]
+    fn a_piece_is_not_tried_deep_on_a_price_from_the_start() {
+        let ms = Duration::from_secs_f64;
+        let piece = Piece {
+            least: 96,
+            tile: 64,
+            group: 1,
+            floor: false,
+        };
+        let took = |end: usize| 0.232 + 0.0028 * end as f64 / 1_000.0;
+        let of = |cost: &PieceCost, at| cost.piece(piece, 512, (8, at), Some(ms(0.250)), ms(0.066));
+        let mut cost = PieceCost::default();
+        cost.told(piece, (128, 512), ms(took(512) - 0.066));
+        for _ in 0..200 {
+            assert_eq!(of(&cost, 17_400), None);
+            cost.passed_over();
+        }
+        let (mut at, mut last) = (512, 0);
+        while at < 29_000 {
+            match of(&cost, at) {
+                Some(rows) => {
+                    at += rows;
+                    cost.told(piece, (rows + 8, at), ms(took(at) - 0.066));
+                    last = at;
+                }
+                None => {
+                    at += 113;
+                    cost.passed_over();
+                }
+            }
+        }
+        assert!(
+            (6_000..8_400).contains(&last),
+            "the last piece ended at {last}"
+        );
+    }
+
+    /// **A larger piece is tried where it surely fits, and one that ran late does not come back beside more decode rows**: Gemma 4
+    /// 31B on an M5 Max, a gap of 250 ms (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
+    ///
+    /// **Mutation caught:** the lower of two prices for a size never seen (five short prompts at their contexts' start took two
+    /// tiles in 172 ms: three were tried beside 8 decode rows and took 318), the decode round's part taken as fixed (beside
+    /// a drafter: 298), once more for every size seen once (338), or a faded price believed alone (292).
+    #[test]
+    fn a_larger_piece_is_tried_where_it_surely_fits() {
+        let ms = Duration::from_millis;
+        let piece = Piece {
+            least: 96,
+            tile: 64,
+            group: 1,
+            floor: false,
+        };
+        let of = |cost: &PieceCost, riders, round| {
+            cost.piece(piece, 512, (riders, 400), Some(ms(250)), ms(round))
+        };
+        let mut cost = PieceCost::default();
+        cost.told(piece, (128, 1_000), ms(175));
+        cost.told(piece, (128, 48), ms(104));
+        assert_eq!(of(&cost, 8, 57), Some(120));
+        cost.told(piece, (192, 184), ms(261));
+        assert_eq!(of(&cost, 8, 57), Some(120));
+        // beside a drafter the round before was a verify
+        let mut cost = PieceCost::default();
+        cost.told(piece, (128, 254), ms(186 - 75));
+        cost.told(piece, (128, 381), ms(190 - 75));
+        assert_eq!(of(&cost, 1, 75), Some(127));
+        // three tiles beside one decode row, then two beside three, the round's price standing still meanwhile
+        let mut cost = PieceCost::default();
+        cost.told(piece, (128, 127), ms(171 - 37));
+        cost.told(piece, (192, 318), ms(254 - 37));
+        cost.told(piece, (192, 509), ms(257 - 37));
+        for _ in 0..60 {
+            cost.told(piece, (128, 900), ms(218 - 37));
+        }
+        assert_eq!(of(&cost, 4, 37), Some(124));
+        // a small model's passes go to the widest one, and the least size, with nothing below it, gets its second try
+        let mut cost = PieceCost::default();
+        cost.told(piece, (128, 500), ms(20));
+        assert_eq!(of(&cost, 8, 12), Some(504));
+        let mut cost = PieceCost::default();
+        cost.told(piece, (128, 1_000), ms(261));
+        assert_eq!(of(&cost, 8, 57), Some(120));
+        cost.told(piece, (128, 1_000), ms(261));
+        assert_eq!(of(&cost, 8, 57), None);
     }
 
     /// **A piece ends where its round's rows end a tile**, the decode rows counted among them: the least goes up to that end,

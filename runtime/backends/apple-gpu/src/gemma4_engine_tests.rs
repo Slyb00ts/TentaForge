@@ -1021,6 +1021,314 @@ fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     );
 }
 
+/// **A packed pass answers each seat's own rows** (`DenseEngine::step_prompts`): prompt chunks of unequal lengths of
+/// seats at unequal depths, one of them deciding nothing and one under the prompt attention's floor, and, where the
+/// engine's decode rows ride ([`DenseEngine::decode_rows_ride`]), decode rows of [`RIDERS`] other seats, the last at the
+/// window's edge. Every row and every seat's next decode row is bit for bit its twin's, a seat given the same tokens in
+/// passes of its own. Then the served shape: 32 prompt rows and every rider in one pass of the prompt's 64-row tile.
+///
+/// **Mutation.** Let every plane's decode rows ride (`decode_rows_ride` answering true: the MLX releases and Muse Glimmer
+/// fail), give a short run the prompt's attention over its neighbour's rows, or answer a run's first row.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_gemma4_packed_pass_answers_each_seats_own_rows() {
+    let Some(image) = Image::get() else { return };
+    packed_passes_answer_each_seats_own_rows(image, true);
+}
+
+/// [`a_gemma4_packed_pass_answers_each_seats_own_rows`] on E4B (42 layers, two key heads, its own widths).
+#[test]
+#[ignore = "opens the Metal device"]
+fn an_e4b_packed_pass_answers_each_seats_own_rows() {
+    let Some(image) = Image::e4b() else { return };
+    packed_passes_answer_each_seats_own_rows(image, true);
+}
+
+/// [`a_gemma4_packed_pass_answers_each_seats_own_rows`] on the 12B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_12b_packed_pass_answers_each_seats_own_rows() {
+    let Some(image) = Image::g12b() else { return };
+    packed_passes_answer_each_seats_own_rows(image, true);
+}
+
+/// [`a_gemma4_packed_pass_answers_each_seats_own_rows`] on the 31B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_packed_pass_answers_each_seats_own_rows() {
+    let Some(image) = Image::g31b() else { return };
+    packed_passes_answer_each_seats_own_rows(image, true);
+}
+
+/// [`a_gemma4_packed_pass_answers_each_seats_own_rows`] on the 31B's 4-bit MLX release, whose planes order a prompt row
+/// and a decode row each their own way: its prompts pack and no decode row rides.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_4bit_release_packed_pass_answers_each_seats_own_rows() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    packed_passes_answer_each_seats_own_rows(&image, false);
+}
+
+/// [`a_gemma4_packed_pass_answers_each_seats_own_rows`] on Muse Glimmer 30B under its per-token INT8 prompts: they pack,
+/// and no decode row rides.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_glimmer_packed_pass_answers_each_seats_own_rows() {
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    packed_passes_answer_each_seats_own_rows(image, false);
+}
+
+/// The seats whose decode rows ride a packed pass of the test above.
+const RIDERS: usize = 31;
+
+fn packed_passes_answer_each_seats_own_rows(image: &Image, rides: bool) {
+    /// Each prompt run's depth, its rows and whether it answers.
+    const CHUNKS: [(usize, usize, bool); 4] = [
+        (0, 33, true),
+        (700, 100, false),
+        (40, 5, true),
+        (256, 32, true),
+    ];
+    /// The served shape's prompt rows, of the first seat after its run above.
+    const PIECE: usize = 32;
+    let Opened { device, .. } = &open!();
+    let riders = if rides { RIDERS } else { 0 };
+    let seats = CHUNKS.len() + riders;
+    let sliding = image.sliding_window();
+    let window = sliding.max(CHUNKS[1].0 + CHUNKS[1].1) + 3 * PIECE;
+    let (mut engine, weights) = load(device, image, 2 * seats, window);
+    let arena = arena(&weights);
+    assert_eq!(engine.decode_rows_ride(), rides, "whether decode rows ride");
+    // seat `s` runs in the packed passes, its twin `seats + s` alone
+    let depth = |seat: usize| match CHUNKS.get(seat) {
+        Some(&(first, ..)) => first,
+        // (the last at the window's edge, the others an odd number of positions apart)
+        None => sliding - (seats - 1 - seat) * (sliding / (RIDERS + 1) - 1),
+    };
+    let rows_of = |seat: usize| CHUNKS.get(seat).map_or(1, |&(_, rows, _)| rows);
+    let prompts: Vec<Vec<u32>> = (0..seats)
+        .map(|seat| prompt(700 + seat as u32, depth(seat) + rows_of(seat) + PIECE + 2))
+        .collect();
+    for seat in (0..seats).filter(|&seat| depth(seat) > 0) {
+        for own in [seat, seats + seat] {
+            let before = &prompts[seat][..depth(seat)];
+            prompt_from(
+                &mut engine,
+                device,
+                &arena,
+                own,
+                0,
+                before,
+                PASS,
+                Pick::Nothing,
+            )
+            .expect("a seat's prompt");
+        }
+    }
+    let vocabulary = image.vocabulary();
+    // one packed pass of `runs` (seat, first, rows, answers) against the twins' own passes
+    let packed = |engine: &mut DenseEngine, runs: &[(usize, usize, usize, bool)], what: &str| {
+        let passes: Vec<crate::platform::PackedPrompt<'_>> = runs
+            .iter()
+            .map(
+                |&(seat, first, rows, answers)| crate::platform::PackedPrompt {
+                    seat,
+                    first,
+                    tokens: &prompts[seat][first..first + rows],
+                    images: None,
+                    pick: if answers { Pick::Logits } else { Pick::Nothing },
+                },
+            )
+            .collect();
+        engine.set_prompt_rows(true);
+        let together = engine.step_prompts(device, &arena, &passes);
+        engine.set_prompt_rows(false);
+        let mut together = together.expect(what).rows.into_iter();
+        for run in &passes {
+            let twin = seats + run.seat;
+            engine.set_prompt_rows(run.seat < CHUNKS.len());
+            let own = engine.step_from(device, &arena, twin, run.first, run.tokens, PASS, run.pick);
+            engine.set_prompt_rows(false);
+            let own = own.expect("a twin's pass").rows;
+            let row: Vec<f32> = together.by_ref().take(own.len()).collect();
+            assert!(
+                own.is_empty() || own.len() == vocabulary,
+                "{what}: a run answers one row or none"
+            );
+            assert_eq!(bits(&row), bits(&own), "{what}: seat {}", run.seat);
+        }
+        assert_eq!(
+            together.next(),
+            None,
+            "{what}: a row more than the runs asked"
+        );
+    };
+    // every seat's next row, all of them in one round and their twins in another
+    let decoded = |engine: &mut DenseEngine, at: &dyn Fn(usize) -> usize, what: &str| {
+        let round = |engine: &mut DenseEngine, from: usize| {
+            let steps: Vec<(usize, usize, u32)> = (0..seats)
+                .map(|seat| (from + seat, at(seat), prompts[seat][at(seat)]))
+                .collect();
+            let answers =
+                engine.step_batch(device, &arena, &steps, PASS, &vec![Pick::Logits; seats]);
+            bits(&answers.expect("a round").rows)
+        };
+        assert!(
+            round(engine, 0) == round(engine, seats),
+            "{what}: the round behind it"
+        );
+    };
+    let unequal: Vec<(usize, usize, usize, bool)> = (0..seats)
+        .map(|seat| {
+            let answers = CHUNKS.get(seat).is_none_or(|&(_, _, answers)| answers);
+            (seat, depth(seat), rows_of(seat), answers)
+        })
+        .collect();
+    packed(&mut engine, &unequal, "unequal prompts");
+    let after = |seat: usize| depth(seat) + rows_of(seat);
+    decoded(&mut engine, &after, "unequal prompts");
+    // the served shape: the first seat's next rows beside a row of every rider
+    let served: Vec<(usize, usize, usize, bool)> = std::iter::once((0, after(0) + 1, PIECE, false))
+        .chain((CHUNKS.len()..seats).map(|seat| (seat, after(seat) + 1, 1, true)))
+        .collect();
+    packed(&mut engine, &served, "the served shape");
+    let behind = |seat: usize| {
+        let own = served.iter().find(|run| run.0 == seat);
+        after(seat) + 1 + own.map_or(0, |run| run.2)
+    };
+    decoded(&mut engine, &behind, "the served shape");
+    println!(
+        "{} prompt runs of unequal depths and {riders} decode rows in one pass: each its own pass's bits",
+        CHUNKS.len()
+    );
+}
+
+/// **A packed pass feeds each seat's drafter what the seat's own pass feeds it**: two prompt runs of unequal depths and
+/// two riding decode rows with a synthetic DFlash drafter attached (`real_model_tests::synthetic_dflash_of`), then a
+/// round of every seat; each seat's drafter context after either and its proposals at the end are those of a twin that ran
+/// alone.
+///
+/// **Mutation.** Follow a run from the pass's first captured row instead of its own (`follow_drafter`'s `row`): the
+/// contexts differ, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_drafted_packed_pass_feeds_each_seats_drafter() {
+    use crate::hybrid::DflashDrive as _;
+    /// Each seat's depth and the rows it brings: two prompt runs, then the riders; no more seats than hold a drafter's ring
+    /// beside their twins.
+    const RUNS: [(usize, usize); crate::dspine::DFLASH_POOL_RINGS / 2] =
+        [(0, 48), (300, 96), (64, 1), (430, 1)];
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        image.hidden(),
+    );
+    let seats = RUNS.len();
+    let (mut engine, weights) = load(device, image, 2 * seats, 512);
+    let arena = arena(&weights);
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter_image),
+            &drafter_shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
+        )
+        .expect("the drafter attached");
+    let prompts: Vec<Vec<u32>> = RUNS
+        .iter()
+        .enumerate()
+        .map(|(seat, &(first, rows))| prompt(800 + seat as u32, first + rows + 1))
+        .collect();
+    for (seat, &(first, _)) in RUNS.iter().enumerate().filter(|(_, run)| run.0 > 0) {
+        for own in [seat, seats + seat] {
+            let before = &prompts[seat][..first];
+            prompt_from(
+                &mut engine,
+                device,
+                &arena,
+                own,
+                0,
+                before,
+                PASS,
+                Pick::Nothing,
+            )
+            .expect("a seat's prompt");
+        }
+    }
+    let passes: Vec<crate::platform::PackedPrompt<'_>> = RUNS
+        .iter()
+        .enumerate()
+        .map(|(seat, &(first, rows))| crate::platform::PackedPrompt {
+            seat,
+            first,
+            tokens: &prompts[seat][first..first + rows],
+            images: None,
+            pick: Pick::Logits,
+        })
+        .collect();
+    engine.set_prompt_rows(true);
+    let together = engine.step_prompts(device, &arena, &passes);
+    engine.set_prompt_rows(false);
+    let together = bits(&together.expect("the packed pass").rows);
+    let mut alone = Vec::new();
+    for run in &passes {
+        engine.set_prompt_rows(run.tokens.len() > 1);
+        let twin = seats + run.seat;
+        let own = engine.step_from(device, &arena, twin, run.first, run.tokens, PASS, run.pick);
+        engine.set_prompt_rows(false);
+        alone.extend(bits(&own.expect("a twin's pass").rows));
+    }
+    assert!(together == alone, "the target's rows differ");
+    let same_contexts = |engine: &mut DenseEngine, what: &str| {
+        for (seat, &(first, rows)) in RUNS.iter().enumerate() {
+            let packed = engine.dflash_context_of(device, seat);
+            assert!(
+                packed.is_some(),
+                "{what}: seat {seat} of {first} and {rows} rows holds no context"
+            );
+            assert!(
+                packed == engine.dflash_context_of(device, seats + seat),
+                "{what}: seat {seat}'s context differs from its twin's"
+            );
+        }
+    };
+    same_contexts(&mut engine, "after the packed pass");
+    // a round of every seat behind it, whose follows the stash plans
+    let steps: Vec<(usize, usize, u32)> = (0..2 * seats)
+        .map(|own| {
+            let (first, rows) = RUNS[own % seats];
+            (own, first + rows, prompts[own % seats][first + rows])
+        })
+        .collect();
+    engine
+        .step_batch(device, &arena, &steps, PASS, &vec![Pick::Logits; 2 * seats])
+        .expect("a round");
+    same_contexts(&mut engine, "after the round behind it");
+    let mut proposals = |from: usize| {
+        let asked: Vec<crate::hybrid::DflashRequest> = (0..seats)
+            .map(|seat| crate::hybrid::DflashRequest {
+                seat: from + seat,
+                anchor: prompt(900 + seat as u32, 2)[1],
+            })
+            .collect();
+        engine
+            .dflash_draft(device, &arena, &asked, 7)
+            .expect("the drafter's proposals")
+    };
+    let packed = proposals(0);
+    assert!(
+        packed.iter().all(|proposal| !proposal.is_empty()),
+        "a seat's drafter proposes nothing"
+    );
+    assert_eq!(packed, proposals(seats), "the proposals differ");
+}
+
 /// **A row's bits do not depend on where its prompt's passes are cut**: each of [`CUT_PROMPTS`] on one seat in the
 /// engine's passes of 512 (cut at the sliding window's edge), in passes of 64, and in a pass of 320 then passes of 512
 /// (each off the 512 grid); the last row and four decode steps after it bit for bit.

@@ -31,29 +31,151 @@ fn depth_of(end: usize) -> usize {
     end.next_power_of_two().max(LEAST_DEPTH)
 }
 
+/// **The prices `T` of each depth of the context**, least depth first: one rule of depth for a layer's price here and for a
+/// mixed round's ([`crate::planner::PieceCost`]).
+#[derive(Clone, Debug)]
+pub(crate) struct ByDepth<T>(Vec<Depth<T>>);
+
+#[derive(Clone, Debug)]
+struct Depth<T> {
+    depth: usize,
+    /// The position behind the deepest call told here.
+    end: usize,
+    prices: T,
+}
+
+impl<T> Default for ByDepth<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ByDepth<T> {
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Whether no call was told at any depth.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn every(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut().map(|seen| &mut seen.prices)
+    }
+
+    /// The prices of the depths less than a call's that ends at `end`, least first.
+    pub(crate) fn lesser(&self, end: usize) -> impl Iterator<Item = &T> {
+        let depth = depth_of(end);
+        self.0
+            .iter()
+            .take_while(move |seen| seen.depth < depth)
+            .map(|seen| &seen.prices)
+    }
+
+    /// The prices of the depth of a call that ends at `end`, `None` where no call was told there.
+    pub(crate) fn seen(&self, end: usize) -> Option<&T> {
+        let depth = depth_of(end);
+        self.0
+            .iter()
+            .find(|seen| seen.depth == depth)
+            .map(|seen| &seen.prices)
+    }
+
+    /// **What is surely enough at a depth never seen**, `price` the price among those of one depth: the price at the next
+    /// lesser depth, as many times as the call ends deeper than the deepest told there, or the one at the next greater depth
+    /// if that is less. Both ends count [`LEAST_DEPTH`] more, for the rest of a layer costs more than attention over so many:
+    /// a prompt that goes on past a power of two is priced a little higher there, not twice.
+    pub(crate) fn bound(
+        &self,
+        end: usize,
+        price: impl Fn(&T) -> Option<Duration>,
+    ) -> Option<Duration> {
+        let (lesser, greater) = self
+            .0
+            .split_at(self.0.partition_point(|seen| seen.depth < depth_of(end)));
+        let greater = greater.first().and_then(|seen| price(&seen.prices));
+        let lesser = lesser.last().and_then(|seen| {
+            let deeper = (end + LEAST_DEPTH) as f64 / (seen.end + LEAST_DEPTH) as f64;
+            Some(price(&seen.prices)?.mul_f64(deeper.max(1.0)))
+        });
+        greater.into_iter().chain(lesser).min()
+    }
+}
+
+impl<T: Default> ByDepth<T> {
+    /// A call that ends at `end` is told to the prices of its depth.
+    pub(crate) fn told(&mut self, end: usize, tell: impl FnOnce(&mut T)) {
+        let depth = depth_of(end);
+        let at = self.0.partition_point(|seen| seen.depth < depth);
+        match self.0.get_mut(at) {
+            Some(seen) if seen.depth == depth => {
+                seen.end = seen.end.max(end);
+                tell(&mut seen.prices);
+            }
+            _ => {
+                let mut prices = T::default();
+                tell(&mut prices);
+                self.0.insert(at, Depth { depth, end, prices });
+            }
+        }
+    }
+}
+
+/// What one layer took for `rows` rows, and which told call said so last (a count over the whole table).
+#[derive(Clone, Copy, Debug)]
+struct Price {
+    rows: usize,
+    layer: Duration,
+    call: u64,
+}
+
+impl Price {
+    /// As much a row, over `rows` rows.
+    fn by_row(&self, rows: usize) -> Duration {
+        self.layer.mul_f64(rows as f64 / self.rows as f64)
+    }
+}
+
 /// The price of `rows` rows themselves among the `prices` of one depth.
-fn own(prices: &[(usize, Duration)], rows: usize) -> Option<Duration> {
+fn own(prices: &[Price], rows: usize) -> Option<&Price> {
     prices
         .iter()
-        .find(|(seen, _)| (rows..rows + GRAIN).contains(seen))
-        .map(|(_, price)| *price)
+        .find(|seen| (rows..rows + GRAIN).contains(&seen.rows))
+}
+
+/// **What `rows` rows with a price of their own (`own`) cost now**: that, and no less a row than any more rows told since at the
+/// same depth. A pass has a part that costs the same however few its rows are, so fewer rows never cost less a row: a price
+/// that says so is an old one. The next call of these rows sets their price again.
+///
+/// Gemma 4 31B on the M5 Max told 471 rows at the start of a load; some minutes on, the chip a third slower, its first calls of
+/// 489 and 479 rows ran 247 ms on a budget of 188 and 224 on 179, while 512 rows, told every round, kept to theirs
+/// (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
+fn renewed(prices: &[Price], own: &Price, rows: usize) -> Duration {
+    prices
+        .iter()
+        .filter(|more| more.rows > own.rows && more.call > own.call)
+        .map(|more| more.by_row(rows))
+        .fold(own.layer, Duration::max)
 }
 
 /// **What is surely enough for `rows` rows by the `prices` of one depth**: their own price or, for rows never seen, the dearest
-/// price of more rows, or as much a row as the next fewer cost if that is less.
+/// price of more rows, or as much a row as the next fewer cost if that is less. A device whose pass costs by whole tiles of
+/// rows (`tile`) counts them in tiles there: Gemma 4 31B on the M5 Max stopped its first call of 74 rows after 183 ms on a
+/// budget of 127, for it knew calls of 64 rows, one tile, and none of two (`evidence/TF-P02-142/apple-mixed-rounds-20261225.md`).
 ///
 /// A line between two neighbours is too little: on Gemma 4 31B 32 rows took 43 ms, 112 took 86 and 256 took 122, and 34 rows
 /// ran 55 ms on a budget of 43. So is the next more rows' price alone: on Muse Glimmer 240 rows took 118 ms and the 256 of a
 /// full pass 83 (one R9700, 2026-12-25).
-fn enough(prices: &[(usize, Duration)], rows: usize) -> Option<Duration> {
-    if let Some(price) = own(prices, rows) {
-        return Some(price);
+fn enough(prices: &[Price], rows: usize, tile: usize) -> Option<Duration> {
+    if let Some(own) = own(prices, rows) {
+        return Some(renewed(prices, own, rows));
     }
-    let (fewer, more) = prices.split_at(prices.partition_point(|(seen, _)| *seen < rows));
-    let more = more.iter().map(|(_, price)| *price).max();
+    let (fewer, more) = prices.split_at(prices.partition_point(|seen| seen.rows < rows));
+    let more = more.iter().map(|seen| seen.layer).max();
     let by_row = fewer
         .last()
-        .map(|(seen, price)| price.mul_f64(rows as f64 / *seen as f64));
+        .map(|seen| seen.by_row(rows.next_multiple_of(tile)));
     match (more, by_row) {
         (Some(more), Some(by_row)) => Some(more.min(by_row)),
         (more, by_row) => more.or(by_row),
@@ -65,14 +187,36 @@ fn enough(prices: &[(usize, Duration)], rows: usize) -> Option<Duration> {
 ///
 /// A call is named `(rows, end)`: its rows, and the position behind its last real row, padding not counted (the greatest of a
 /// packed call's runs).
-#[derive(Clone, Debug, Default)]
-pub struct LayerPrices(Vec<(usize, Vec<(usize, Duration)>)>);
+#[derive(Clone, Debug)]
+pub struct LayerPrices {
+    by_depth: ByDepth<Vec<Price>>,
+    /// The calls told so far.
+    calls: u64,
+    /// The rows a layer costs the same for, one where it costs by the row.
+    tile: usize,
+}
+
+impl Default for LayerPrices {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl LayerPrices {
     /// No price yet.
     #[must_use]
     pub const fn new() -> Self {
-        Self(Vec::new())
+        Self::of_tiles(1)
+    }
+
+    /// No price yet, on a device whose layer costs by whole tiles of `tile` rows.
+    #[must_use]
+    pub const fn of_tiles(tile: usize) -> Self {
+        Self {
+            by_depth: ByDepth::new(),
+            calls: 0,
+            tile: if tile == 0 { 1 } else { tile },
+        }
     }
 
     /// **`layers` layers of a call took `spent`**: a segment that stopped behind a layer, or a call that ran whole, over the
@@ -89,55 +233,52 @@ impl LayerPrices {
         else {
             return;
         };
-        let (rows, depth) = (rows.div_ceil(GRAIN) * GRAIN, depth_of(end));
-        let at = self.0.partition_point(|(seen, _)| *seen < depth);
+        let rows = rows.div_ceil(GRAIN) * GRAIN;
         let first = self
-            .0
-            .iter()
-            .take(at)
-            .filter_map(|(_, prices)| own(prices, rows))
+            .by_depth
+            .lesser(end)
+            .filter_map(|prices| own(prices, rows))
+            .map(|own| own.layer)
             .fold(layer, Duration::max);
-        if self.0.get(at).is_none_or(|(seen, _)| *seen != depth) {
-            self.0.insert(at, (depth, Vec::new()));
-        }
-        let Some((_, prices)) = self.0.get_mut(at) else {
-            return;
-        };
-        let at = prices.partition_point(|(seen, _)| *seen < rows);
-        match prices.get_mut(at) {
-            Some((seen, price)) if *seen == rows => {
-                *price = layer.max((*price * 3 + layer) / 4);
+        self.calls += 1;
+        let call = self.calls;
+        self.by_depth.told(end, |prices| {
+            let at = prices.partition_point(|seen| seen.rows < rows);
+            match prices.get_mut(at) {
+                Some(seen) if seen.rows == rows => {
+                    (seen.layer, seen.call) = (layer.max((seen.layer * 3 + layer) / 4), call);
+                }
+                _ => prices.insert(
+                    at,
+                    Price {
+                        rows,
+                        layer: first,
+                        call,
+                    },
+                ),
             }
-            _ => prices.insert(at, (rows, first)),
-        }
+        });
     }
 
-    /// **One layer of a call**: what is [`enough`] for its rows by the prices of its depth. At a depth never seen, what is enough
-    /// at the next lesser one, as many times as this depth is greater, or at the next greater one if that is less. A layer is far
-    /// from all attention, so twice the depth takes less than twice the time.
+    /// **One layer of a call**: what is [`enough`] for its rows by the prices of its depth, or by [`ByDepth::bound`] at a depth
+    /// never seen.
     ///
     /// Never less than the same rows cost at a lesser depth: where a full pass is cheaper than one a little shorter, a depth that
     /// saw only full passes knows too little of the shorter one. `None` before any price was told.
     #[must_use]
     pub fn of(&self, (rows, end): (usize, usize)) -> Option<Duration> {
-        let depth = depth_of(end);
-        let at = self.0.partition_point(|(seen, _)| *seen < depth);
-        let (lesser, others) = self.0.split_at(at);
-        let price = match others.first() {
-            Some((seen, prices)) if *seen == depth => match own(prices, rows) {
-                Some(price) => return Some(price),
-                None => enough(prices, rows),
+        let price = match self.by_depth.seen(end) {
+            Some(prices) => match own(prices, rows) {
+                Some(own) => return Some(renewed(prices, own, rows)),
+                None => enough(prices, rows, self.tile),
             },
-            greater => {
-                let greater = greater.and_then(|(_, prices)| enough(prices, rows));
-                let lesser = lesser.last().and_then(|(seen, prices)| {
-                    Some(enough(prices, rows)?.mul_f64(depth as f64 / *seen as f64))
-                });
-                greater.into_iter().chain(lesser).min()
-            }
+            None => self
+                .by_depth
+                .bound(end, |prices| enough(prices, rows, self.tile)),
         }?;
-        let seen = lesser.iter().filter_map(|(_, prices)| own(prices, rows));
-        Some(seen.fold(price, Duration::max))
+        let lesser = self.by_depth.lesser(end);
+        let seen = lesser.filter_map(|prices| own(prices, rows));
+        Some(seen.map(|own| own.layer).fold(price, Duration::max))
     }
 
     /// **The layer behind which a call stops** that goes on from layer `from` of `layers`: as many layers as fit `budget`, an
@@ -236,31 +377,63 @@ mod tests {
         );
     }
 
+    /// **An old price of fewer rows gives way to a new one of more**: 480 rows told at the start of a load and the full passes
+    /// told since, slower as the chip warms (Gemma 4 31B on the M5 Max, 2026-12-25: 610 ms for 471 rows, then 800 for 512).
+    ///
+    /// **Mutation caught:** a seen number of rows priced by its own calls alone (18 layers on a budget that holds 15), and one
+    /// held up by an older price of more rows (one slow full pass keeps every shorter call behind it short).
+    #[test]
+    fn an_old_price_of_fewer_rows_gives_way_to_a_new_one_of_more() {
+        let mut prices = LayerPrices::new();
+        prices.told((471, 983), 60, us(610_000));
+        assert_eq!(prices.stop((0, 60), (479, 991), us(188_000)), 18);
+        prices.told((512, 1_024), 60, us(800_000));
+        assert_eq!(prices.stop((0, 60), (479, 991), us(188_000)), 15);
+        prices.told((479, 991), 15, us(15 * 11_000));
+        assert_eq!(prices.of((479, 991)), Some(us(11_000)));
+        // the few rows a prompt ends with keep their own price
+        prices.told((16, 768), 60, us(60_000));
+        assert_eq!(prices.of((16, 768)), Some(us(1_000)));
+    }
+
+    /// **On a device that costs by tiles a call of few rows into the next tile is priced with that tile**: 74 rows behind 64
+    /// under a budget of 127 ms, as on Gemma 4 31B on the M5 Max of 2026-12-25 (the price of the 64 is made up).
+    ///
+    /// **Mutation caught:** as much a row as the next fewer cost (57 of the 60 layers on that budget).
+    #[test]
+    fn a_call_a_little_past_a_tile_is_priced_with_the_next_one() {
+        let of = |mut prices: LayerPrices| {
+            prices.told((64, 1_072), 60, us(60 * 1_900));
+            prices.stop((0, 60), (74, 1_098), us(127_000))
+        };
+        assert_eq!(of(LayerPrices::new()), 57);
+        assert_eq!(of(LayerPrices::of_tiles(64)), 33);
+        // a tile seen in part says less of a whole one than its rows do
+        let mut prices = LayerPrices::of_tiles(64);
+        prices.told((16, 768), 10, us(3_000));
+        assert_eq!(prices.of((48, 768)), Some(us(1_200)));
+    }
+
     /// **The end of a long prompt is not priced as the start of a short one**: the served calls of 2026-12-25 on Bielik 7B (Apple
     /// M5 Max, 40 layers; 295 rows took 117 ms at a prompt's start, 512 took 563 at 27,648) under the budget of 234 ms that the
     /// last 301 rows were offered.
     ///
     /// **Mutation caught:** one price for every depth (the 301 rows run all 40 layers), a depth never seen priced as the lesser one
-    /// (its first call ends late), or full passes alone believed at a greater depth (Muse Glimmer's 240 rows run on the price of
+    /// (its first call ends late) or by its power of two (a prompt that passes one gets half a call), or full passes alone believed at a greater depth (Muse Glimmer's 240 rows run on the price of
     /// 256, which cost less).
     #[test]
     fn a_call_deep_in_the_context_is_not_priced_as_one_at_its_start() {
         let mut prices = LayerPrices::new();
         prices.told((295, 807), 40, us(117_374));
         prices.told((512, 1_024), 40, us(200_000));
-        assert_eq!(prices.of((512, 1_025)), Some(us(10_000)));
+        let of = |prices: &LayerPrices, end| prices.of((512, end)).map(|layer| layer.as_micros());
+        assert_eq!(of(&prices, 1_025), Some(5_002));
         prices.told((512, 27_648), 16, us(224_757));
         assert_eq!(prices.stop((0, 40), (301, 27_949), us(234_000)), 16);
         assert_eq!(prices.stop((0, 40), (301, 813), us(234_000)), 40);
-        // between two depths the lesser of both bounds, and past the greatest one as many times it
-        assert_eq!(
-            prices.of((512, 8_000)),
-            Some(us(14_047) + Duration::from_nanos(312))
-        );
-        assert_eq!(
-            prices.of((512, 60_000)),
-            Some(us(28_094) + Duration::from_nanos(624))
-        );
+        // between two depths the lesser of both bounds, and past the greatest one more by the depth
+        assert_eq!(of(&prices, 8_000), Some(14_047));
+        assert_eq!(of(&prices, 60_000), Some(29_897));
         let mut prices = LayerPrices::new();
         prices.told((240, 768), 1, us(1_180));
         prices.told((256, 2_048), 1, us(880));

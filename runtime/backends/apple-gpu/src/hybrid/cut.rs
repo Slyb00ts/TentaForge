@@ -95,6 +95,7 @@ impl PassCuts {
         records: usize,
     ) -> AppleResult<()> {
         self.give_up();
+        self.prices = LayerPrices::of_tiles(crate::kernels::MPP_TOKENS_TILE_NARROW);
         self.spares.clear();
         for bytes in spares {
             self.spares.push(device.allocate(bytes.max(4))?);

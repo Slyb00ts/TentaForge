@@ -2927,6 +2927,110 @@ impl DenseEngine {
         self.run_pass(device, arena, &runs, false, picked)
     }
 
+    /// **What one pass of several seats' runs carries** (group 31's `prefill_rows` of several chunks,
+    /// [`Self::step_prompts`]): Gemma 4's program, at most a prompt pass of rows in all, a run no wider than its seat's
+    /// rings are bound for. `None` under the Llama family's program and beside a disk tier's window, whose passes read their
+    /// blocks a run at a time.
+    pub(crate) fn prompt_packing(&self) -> Option<crate::stream_program::PromptPacking> {
+        if !matches!(self.program, EngineProgram::Gemma4(_)) || self.stream_window.is_some() {
+            return None;
+        }
+        let rows = usize::try_from(self.pass_chunk).ok()?;
+        let runs = usize::try_from(crate::placement::PASS_ANSWER_ROWS).ok()?;
+        let most = if self.pool.laned() {
+            rows.min(self.pool.ring_word())
+        } else {
+            rows
+        };
+        Some(crate::stream_program::PromptPacking {
+            rows,
+            runs: runs.min(rows),
+            least: 1,
+            most,
+        })
+    }
+
+    /// **Whether a decode row answers its step's bits inside a prompt pass**: Gemma 4's program where a prompt row and a
+    /// decode row take one order. A plane that orders them by their kind, and an int8 prompt product, give a row other bits
+    /// in a pass marked a prompt's, so a decode row keeps a pass of its own there.
+    pub(crate) fn decode_rows_ride(&self) -> bool {
+        matches!(self.program, EngineProgram::Gemma4(_))
+            && !self.orders_rows_by_kind()
+            && !self.prompt_int8
+            && self.token_int8.is_none()
+    }
+
+    /// **Several seats' prompt chunks, and the decode rows riding them, in one pass** (group 31's `prefill_rows`): each run
+    /// from its own position, its last row answered where its pick asks one, every row bit for bit the row of its seat's own
+    /// pass. A run of [`ATTENTION_PROMPT_MIN_ROWS`] rows walks the prompt's attention and a shorter one a step's
+    /// (`gemma4::layer_attention`), and the products take the prompt's tile over all the rows together.
+    ///
+    /// Everything a refusal can name is decided before any seat moves, and the whole pass's blocks before any is mapped
+    /// ([`Self::admit_pass`]).
+    pub(crate) fn step_prompts(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[crate::platform::PackedPrompt<'_>],
+    ) -> AppleResult<PassAnswers> {
+        let packing = self.prompt_packing().ok_or_else(|| {
+            AppleRefusal::NotComputed(
+                "a packed prompt pass of a dense model that is not Gemma 4, or beside a disk tier"
+                    .to_owned(),
+            )
+        })?;
+        let total: usize = runs.iter().map(|run| run.tokens.len()).sum();
+        if runs.is_empty() || runs.len() > packing.runs || total > packing.rows {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a packed prompt pass of {} runs and {total} rows, past its {} runs or {} rows",
+                runs.len(),
+                packing.runs,
+                packing.rows
+            )));
+        }
+        let capacity = self.pool.window();
+        let vocabulary = self.vocabulary();
+        for (index, run) in runs.iter().enumerate() {
+            self.pool.admit(run.seat)?;
+            if self.verify_pending(run.seat) {
+                return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
+            }
+            let held = self.pool.held(run.seat);
+            if run.first > held
+                || !packing.takes(run.tokens.len())
+                || run.first + run.tokens.len() > capacity
+            {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a packed run of {} tokens from position {} of a seat that holds {held} in {capacity} positions, \
+                     at most {} a run",
+                    run.tokens.len(),
+                    run.first,
+                    packing.most
+                )));
+            }
+            if let Some(token) = run
+                .tokens
+                .iter()
+                .find(|token| **token as usize >= vocabulary)
+            {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "token {token} is outside a {vocabulary}-token vocabulary"
+                )));
+            }
+            if runs[..index].iter().any(|other| other.seat == run.seat) {
+                return Err(AppleRefusal::NotComputed(
+                    "a packed prompt pass that names one seat twice".to_owned(),
+                ));
+            }
+        }
+        for run in runs {
+            self.pool.step_at(run.seat, run.first)?;
+        }
+        let passes: Vec<(usize, &[u32])> = runs.iter().map(|run| (run.seat, run.tokens)).collect();
+        let picked: Vec<Pick> = runs.iter().map(|run| run.pick).collect();
+        self.run_pass(device, arena, &passes, false, &picked)
+    }
+
     /// **A speculative verify over several seats in one pass**: `(seat, position, tokens)` per run,
     /// every row's logits in run then token order, each row bit for bit what that seat's own
     /// verify answers. Every run is checked as [`Self::verify_from`] checks it, before any runs.

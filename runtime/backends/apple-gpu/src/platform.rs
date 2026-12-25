@@ -3350,6 +3350,15 @@ mod imp {
             }
         }
 
+        /// **Whether a chunk marked a decode row runs inside a packed prompt pass**
+        /// ([`crate::engine::DenseEngine::decode_rows_ride`]); every other engine runs it as a pass of its own.
+        pub(crate) fn decode_rows_ride(&self) -> bool {
+            match self {
+                Self::Dense(engine) => engine.decode_rows_ride(),
+                _ => false,
+            }
+        }
+
         /// **The cut budget of the prompt word about to run** (ABI 80), `None` after it: the hybrid engine's Stream program,
         /// the dense engine's Gemma 4 program and NemoChonk Nano on the matrix units may stop a prompt pass at a layer's end;
         /// every other engine runs its passes whole.
@@ -3398,10 +3407,11 @@ mod imp {
         }
 
         /// **What a packed prompt pass of several seats carries**
-        /// ([`crate::hybrid::HybridEngine::prompt_packing`], [`crate::nano::NanoEngine::prompt_packing`]); `None` where none
-        /// runs.
+        /// ([`crate::hybrid::HybridEngine::prompt_packing`], [`crate::nano::NanoEngine::prompt_packing`],
+        /// [`crate::engine::DenseEngine::prompt_packing`]); `None` where none runs.
         pub(crate) fn prompt_packing(&self) -> Option<crate::stream_program::PromptPacking> {
             match self {
+                Self::Dense(engine) => engine.prompt_packing(),
                 Self::Hybrid(engine) => engine.prompt_packing(),
                 Self::Nano(engine) => engine.prompt_packing(),
                 _ => None,
@@ -3442,16 +3452,17 @@ mod imp {
             runs: &[super::PackedPrompt<'_>],
         ) -> crate::refusal::AppleResult<super::PassAnswers> {
             let view = view_of(arena)?;
+            let pictured = |run: &super::PackedPrompt<'_>| {
+                run.images.is_some_and(|own| !own.plan.segments.is_empty())
+            };
             match self {
+                Self::Hybrid(_) | Self::Dense(_) if runs.iter().any(pictured) => {
+                    Err(crate::refusal::AppleRefusal::NotComputed(
+                        "image rows in this engine's packed prompt pass".to_owned(),
+                    ))
+                }
+                Self::Dense(engine) => engine.step_prompts(device.metal(), &view, runs),
                 Self::Hybrid(engine) => {
-                    let pictured = |run: &super::PackedPrompt<'_>| {
-                        run.images.is_some_and(|own| !own.plan.segments.is_empty())
-                    };
-                    if runs.iter().any(pictured) {
-                        return Err(crate::refusal::AppleRefusal::NotComputed(
-                            "image rows in a hybrid model's packed prompt pass".to_owned(),
-                        ));
-                    }
                     let runs = runs
                         .iter()
                         .map(|run| (run.seat, run.first, run.tokens, run.pick));
@@ -5031,6 +5042,10 @@ mod imp {
         }
 
         pub(crate) fn orders_rows_by_kind(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn decode_rows_ride(&self) -> bool {
             match *self {}
         }
 

@@ -123,20 +123,22 @@ fn alone_for_images(plan: Option<&CallPlan>, any_pass: bool) -> bool {
     !any_pass && plan.is_some_and(|plan| plan.after != ImageCursor::default())
 }
 
-/// **The packed groups of a batched prefill's chunks** (`executor`'s `prefill_answers`): every chunk not a decode row,
-/// not kept out for its image rows (`imaged`, [`alone_for_images`]) and of the packing's lengths, grouped in call order into
-/// passes of at most `packing.rows` rows and `packing.runs` runs; a group of one is no group (its chunk runs alone).
+/// **The packed groups of a batched prefill's chunks** (`executor`'s `prefill_answers`): every chunk not kept out for its
+/// image rows (`imaged`, [`alone_for_images`]) and of the packing's lengths, grouped in call order into passes of at most
+/// `packing.rows` rows and `packing.runs` runs; a group of one is no group (its chunk runs alone). A chunk marked a decode
+/// row joins them where the engine's decode rows `ride` a prompt pass, and runs alone elsewhere.
 pub(crate) fn packed_groups(
     chunks: &[PlannedChunk],
     imaged: &[bool],
     packing: crate::stream_program::PromptPacking,
+    ride: bool,
 ) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut open_rows = 0_usize;
     for (index, chunk) in chunks.iter().enumerate() {
         let length = chunk.tokens.len();
-        if chunk.decode_row
+        if (chunk.decode_row && !ride)
             || imaged.get(index).is_none_or(|imaged| *imaged)
             || !packing.takes(length)
         {
@@ -1622,8 +1624,12 @@ impl AppleBackend {
             let plans = images
                 .iter()
                 .map(|image| image.as_ref().map(|(plan, _)| plan));
-            let imaged: Vec<bool> = plans.map(|plan| alone_for_images(plan, any_pass)).collect();
-            packed_groups(chunks, &imaged, packing)
+            // (a decode row takes no image row, whatever its seat's prompt took)
+            let imaged: Vec<bool> = plans
+                .zip(chunks)
+                .map(|(plan, chunk)| !chunk.decode_row && alone_for_images(plan, any_pass))
+                .collect();
+            packed_groups(chunks, &imaged, packing, engine.engine.decode_rows_ride())
         });
         // **the cut budget** (ABI 80, ABI 82): a lone chunk's, or a packed call's whose chunks are all one packed pass;
         // any other call of several chunks runs every pass whole
@@ -1663,8 +1669,8 @@ impl AppleBackend {
             ),
         ) in chunks.iter().zip(&images).enumerate()
         {
-            // **a packed group runs at its first chunk**, one pass of its chunks marked a prompt's, its deciding chunks
-            // answered in call order
+            // **a packed group runs at its first chunk**, one pass of its chunks marked a prompt's where one is (the decode
+            // rows riding it are the same bits either way), its deciding chunks answered in call order
             if let Some(group) = group_of[at] {
                 let members = &groups[group];
                 if members.first() != Some(&at) {
@@ -1711,7 +1717,9 @@ impl AppleBackend {
                         pick,
                     });
                 }
-                engine.engine.set_prompt_rows(true);
+                engine
+                    .engine
+                    .set_prompt_rows(members.iter().any(|member| !chunks[*member].decode_row));
                 // (ABI 82) a packed call's cut budget, for its one pass alone
                 engine.engine.set_prompt_cut(cut);
                 let answers = engine
@@ -2417,11 +2425,11 @@ mod tests {
         ));
     }
 
-    /// **A batched prefill's chunks pack in call order** (`packed_groups`): a decode row, a chunk with image rows and a
-    /// chunk outside the packing's lengths run alone; the rest fill groups of at most the packing's rows and runs, and
-    /// a group of one is no group.
+    /// **A batched prefill's chunks pack in call order** (`packed_groups`): a decode row that does not ride, a chunk with
+    /// image rows and a chunk outside the packing's lengths run alone; the rest fill groups of at most the packing's rows
+    /// and runs, and a group of one is no group.
     ///
-    /// **Mutation.** Pack a decode row, or let a group pass the packing's rows: this fails.
+    /// **Mutation.** Pack a decode row where none rides, or let a group pass the packing's rows: this fails.
     #[test]
     fn a_batched_prefills_prompt_chunks_pack_in_call_order() {
         let chunk = |tokens: usize, decode_row: bool| PlannedChunk {
@@ -2456,11 +2464,31 @@ mod tests {
         let mut imaged = vec![false; chunks.len()];
         imaged[9] = true;
         assert_eq!(
-            packed_groups(&chunks, &imaged, packing),
+            packed_groups(&chunks, &imaged, packing, false),
             [vec![0, 2, 4], vec![5, 7], vec![8, 10, 11]]
         );
         // a lone prompt chunk packs nothing
-        assert!(packed_groups(&chunks[..1], &imaged[..1], packing).is_empty());
+        assert!(packed_groups(&chunks[..1], &imaged[..1], packing, true).is_empty());
+        // decode rows that ride join the chunks before them, and make passes of their own where no chunk has room
+        let mixed = crate::stream_program::PromptPacking {
+            rows: 64,
+            runs: 128,
+            least: 1,
+            most: 512,
+        };
+        let riders = |count: usize| std::iter::repeat_with(|| chunk(1, true)).take(count);
+        let beside: Vec<PlannedChunk> = std::iter::once(chunk(32, false))
+            .chain(riders(31))
+            .collect();
+        assert_eq!(
+            packed_groups(&beside, &[false; 32], mixed, true),
+            [(0..32).collect::<Vec<_>>()]
+        );
+        let full: Vec<PlannedChunk> = std::iter::once(chunk(64, false)).chain(riders(3)).collect();
+        assert_eq!(
+            packed_groups(&full, &[false; 4], mixed, true),
+            [vec![1, 2, 3]]
+        );
     }
 
     /// **A tower attached to a model keeps no prompt of text out of a packed pass**: every chunk has an image plan then, and

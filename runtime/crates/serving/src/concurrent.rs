@@ -3747,9 +3747,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if !claimed.segment && claimed.tokens > 0 {
             let piece = self.rules.mixed.and_then(|mixed| mixed.piece);
             if let Some(piece) = piece.filter(|_| !self.mixed_riding.is_empty()) {
+                let riders = self.mixed_riding.len();
+                let ends = call.iter().map(|(_, chunk)| {
+                    usize::try_from(chunk.first_position)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(chunk.tokens.len())
+                });
                 self.piece_cost.told(
                     piece,
-                    claimed.tokens + self.mixed_riding.len(),
+                    (claimed.tokens + riders, ends.max().unwrap_or_default()),
                     took.saturating_sub(self.round_cost.unwrap_or_default()),
                 );
             }
@@ -4183,10 +4189,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if let Some(mixed) = rules.mixed.as_mut()
             && let Some(piece) = mixed.piece.as_mut()
         {
+            let riders = ready.stepping().count();
+            let head = order.first().and_then(|index| self.seated.get(*index));
+            let at = head
+                .and_then(|seat| seat.flight.pending_prefill())
+                .map_or(0, |pending| {
+                    usize::try_from(pending.first_position).unwrap_or(usize::MAX / 2)
+                });
             let rows = self.piece_cost.piece(
                 *piece,
                 mixed.pass_rows,
-                ready.stepping().count(),
+                (riders, at),
                 self.rules.decode_gap,
                 self.round_cost.unwrap_or_default(),
             );

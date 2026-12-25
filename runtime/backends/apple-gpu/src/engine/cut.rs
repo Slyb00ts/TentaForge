@@ -306,6 +306,7 @@ impl DenseEngine {
         }
         .ok_or(AppleRefusal::OutOfRange)?;
         self.cuts.drop_held();
+        self.cuts.prices = LayerPrices::of_tiles(crate::kernels::MPP_TOKENS_TILE_NARROW);
         self.cuts.given_up.clear();
         self.cuts.spares.clear();
         for bytes in sizes {

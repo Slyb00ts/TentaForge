@@ -371,6 +371,93 @@ fn an_exact_product_is_the_chain_over_every_types_weights() {
     }
 }
 
+/// **A row that holds no number has none behind the experts' activation either**, in every form that computes it in `f32`:
+/// rows behind one another, one, a few and a band, and the jobs of an expert, alone and sharing a tile. The rows beside it
+/// keep their bits.
+///
+/// **Mutation caught:** `max(0, sum)` in place of [`nano_positive_square`]'s comparison (Metal's `max` answers the number, so
+/// the row reads zeros and its pass ends in a token).
+///
+/// [`nano_positive_square`]: ../nano_tiles.metal
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn a_row_without_a_number_has_none_behind_the_exact_activation() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let mut draw = Draw::new();
+    let (width, tall, rows) = (LATENT_CHANNELS, 16, 16);
+    // every row names expert 300, sixteen jobs of one tile, and nine experts of its own
+    let picked: [[usize; ROUTE_PICKS]; 16] = std::array::from_fn(|row| {
+        std::array::from_fn(|place| if place == 1 { 300 } else { 10 * row + place })
+    });
+    // and three of them alone share a smaller one
+    let picked = [&picked[..], &picked[..3], &picked[..1]];
+    let listed = picked.map(|own| {
+        let (list, runs) = pack(own).expect("experts of the model");
+        let list = held(device, &super::words(list)).expect("the list");
+        (list, runs, own.len() * ROUTE_PICKS)
+    });
+    let numbers = draw.halves(rows * width);
+    for (code, ..) in DECODED {
+        let experts = matrix_of(code, EXPERTS * tall);
+        let few = NanoPlace {
+            rows: tall,
+            ..experts
+        };
+        let tiles = NanoTiles::compile(device, &[(few, false), (experts, true)]).expect("kernels");
+        let matrix = held(device, &draw.weights(experts)).expect("the experts");
+        // the answers of the rows of `x`, and those of every list's jobs
+        let answers = |x: &[f32], count: usize| {
+            let x = floats_of(device, x);
+            let mut y = empty(device, count * tall * 4);
+            let from = Inputs::Rows(count);
+            run(
+                device,
+                tiles.product(few, &matrix, sides(&x, &mut y), from, true),
+            );
+            let jobs = listed.iter().map(|(list, runs, slots)| {
+                let mut y = empty(device, slots * tall * 4);
+                for &own in runs {
+                    let from = Inputs::Jobs {
+                        list,
+                        run: own,
+                        picks: ROUTE_PICKS,
+                        slots: *slots,
+                        grid: None,
+                    };
+                    run(
+                        device,
+                        tiles.product(experts, &matrix, sides(&x, &mut y), from, true),
+                    );
+                }
+                (words_of(&y), ROUTE_PICKS * tall)
+            });
+            std::iter::once((words_of(&y), tall))
+                .chain(jobs)
+                .collect::<Vec<_>>()
+        };
+        for (count, row) in [(1, 0), (5, 1), (rows, 2)] {
+            let mut holed = numbers.clone();
+            holed[row * width + 77] = f32::NAN;
+            let (whole, holed) = (answers(&numbers, count), answers(&holed, count));
+            for ((whole, each), (holed, _)) in whole.iter().zip(&holed) {
+                for (at, (own, beside)) in holed.iter().zip(whole).enumerate() {
+                    let (own, beside) = (f32::from_bits(*own), f32::from_bits(*beside));
+                    assert!(beside.is_finite(), "type {code}, {count} rows");
+                    if at / each == row {
+                        assert!(
+                            own.is_nan(),
+                            "type {code}, {count} rows, answer {at}: {own}"
+                        );
+                    } else {
+                        assert_eq!(own.to_bits(), beside.to_bits(), "type {code}, answer {at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "opens the Apple GPU"]
 fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
