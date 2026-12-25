@@ -24,12 +24,15 @@ use tenta_quant::coarse_rows::{self, POOL};
 pub(super) const MOST: usize = 8;
 const SHAPE: [u32; 2] = [MODEL.vocabulary as u32, MODEL.hidden as u32];
 const BANDS: usize = coarse_rows::bytes(MODEL.vocabulary, MODEL.hidden);
-const CANDIDATES: usize = coarse_rows::count(MODEL.vocabulary);
-/// Where each part of the scratch starts: the readouts' planes, their candidates, the picks and the tokens that none is.
+/// The candidates of a readout, each with a score.
+pub(super) const CANDIDATES: usize = coarse_rows::count(MODEL.vocabulary);
+/// Where each part of the scratch starts: the readouts' planes, their candidates, the picks, the tokens that none is and the
+/// candidates' scores.
 const LISTS_AT: usize = (MOST * coarse_planes_bytes(SHAPE[1])).next_multiple_of(256);
 const PICKS_AT: usize = LISTS_AT + MOST * CANDIDATES * 4;
 const HUSHED_AT: usize = PICKS_AT + (MOST * PICK).next_multiple_of(256);
-const SCRATCH: usize = HUSHED_AT + 4 * COARSE_HUSHED;
+const SCORES_AT: usize = HUSHED_AT + (4 * COARSE_HUSHED).next_multiple_of(256);
+const SCRATCH: usize = SCORES_AT + MOST * CANDIDATES * 4;
 /// Bytes of a pick: [`record_of`].
 pub(super) const PICK: usize = 8;
 /// The allocations of the proposals.
@@ -107,6 +110,7 @@ impl Proposals {
         let lists = self.scratch.view(LISTS_AT, count * CANDIDATES * 4)?;
         let hushed = self.scratch.view(HUSHED_AT, 4 * COARSE_HUSHED)?;
         let picks = self.picks(count)?;
+        let scores = self.scores(count)?;
         let grid = coarse_planes_grid(SHAPE[1], own);
         let args = [readouts, &planes, &picks].map(Arg::View);
         self.planes.launch(&grid, &args, None).map_err(error)?;
@@ -127,10 +131,16 @@ impl Proposals {
             Arg::View(&lists),
             Arg::View(&hushed),
             Arg::View(&picks),
+            Arg::View(&scores),
             Arg::U32(CANDIDATES as u32),
             Arg::U32(turns),
         ];
         self.picks.launch(&grid, &args, None).map_err(error)
+    }
+
+    /// Where the queued picks leave the scores of so many readouts' candidates, [`CANDIDATES`] floats each.
+    pub(super) fn scores(&self, count: usize) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.scratch.view(SCORES_AT, count * CANDIDATES * 4)?)
     }
 
     /// Where the queued picks lie, a [`PICK`] each.

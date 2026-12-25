@@ -17,7 +17,11 @@
 //! **A draft is as long as its seat asked for, or shorter, never longer**: the host verifies what it asked for and has no room
 //! for more. Seats drafted for in the same passes each leave behind the last token of their own ([`HeadDraft`]), and a kept
 //! draft is cut to what its seat asks for when it does.
+//!
+//! **A draft ends where the head is unsure**, by [`crate::head_chance`], on a backend whose head says how sure it is
+//! ([`HeadToken::share`]). It may end up empty, and that is what its seat is answered: no pass runs again for it.
 
+use crate::head_chance::DraftChance;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -211,13 +215,13 @@ impl<R: Clone> HeadSeat<R> {
         !self.let_go && self.last.as_ref().map(|own| own.0 + 1) == Some(held)
     }
 
-    /// **The seat asks for `depth` tokens behind `token` at `position`**: those kept for it, no more than it asks for, or none
-    /// where a draft has to run.
+    /// **The seat asks for `depth` tokens behind `token` at `position`**: those kept for it, no more than it asks for, or `None`
+    /// where a draft has to run. A kept draft may be empty: the head was unsure of its first token.
     pub fn asks(&mut self, position: usize, token: u32, depth: usize) -> Option<Vec<u32>> {
         (self.asked, self.quiet, self.wants) = (true, 0, depth);
         self.answered = Some(position);
         let mut kept = self.kept.take()?;
-        if (kept.position, kept.token) != (position, token) || kept.drafts.is_empty() {
+        if (kept.position, kept.token) != (position, token) {
             return None;
         }
         kept.drafts.truncate(depth);
@@ -298,10 +302,39 @@ pub struct HeadPart<R> {
     pub wants: usize,
 }
 
+/// **What a call that runs a whole draft answers for a part**: the tokens behind its last row that go to the verify, and why
+/// there may be fewer than it wanted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadTokens {
+    pub tokens: Vec<u32>,
+    /// One of the part's rows has no number. A draft that ended by [`crate::head_chance`] is short without it.
+    pub no_number: bool,
+}
+
+impl HeadTokens {
+    /// The answer of a head that drafts to the length it is asked for (`wants`): it is short only where a row has no number.
+    #[must_use]
+    pub fn to_the_length(tokens: Vec<u32>, wants: usize) -> Self {
+        let no_number = tokens.len() < wants;
+        Self { tokens, no_number }
+    }
+}
+
+/// **What a pass answers behind the last row of a part**: the head's best token, the row's own readout and the token's share of the
+/// head's softmax over its candidates, none from a head that drafts to the length it is asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadToken<R> {
+    pub token: u32,
+    pub readout: R,
+    pub share: Option<f32>,
+}
+
 /// **A draft that runs**: a pass of the head for every token, over the seats that ask for one more.
 pub struct HeadDraft {
     asks: Vec<HeadAsk>,
     drafts: Vec<Vec<u32>>,
+    /// How likely each draft is to hold so far.
+    chances: Vec<DraftChance>,
     /// The asks the pass that runs answers, and the rows it reads that are a seat's own.
     on: Vec<usize>,
     owed: Vec<usize>,
@@ -332,6 +365,7 @@ impl HeadDraft {
         }
         let own = Self {
             drafts: vec![Vec::new(); asks.len()],
+            chances: vec![DraftChance::default(); asks.len()],
             on: (0..asks.len()).collect(),
             owed: parts.iter().map(|own| own.rows.len() - 1).collect(),
             step: 0,
@@ -340,18 +374,22 @@ impl HeadDraft {
         Some((own, parts))
     }
 
-    /// The pass over the last parts answered, a token and its readout for each, none where its row has no number: what the next
-    /// pass reads, nothing once every seat has its draft.
+    /// The pass over the last parts answered, a token for each, none where its row has no number: what the next pass reads, nothing
+    /// once every seat has its draft. A seat whose head is unsure has it before the others.
     pub fn next<R: Clone>(
         &mut self,
         seats: &mut [impl DraftsWithHead<R>],
-        answers: Vec<Option<(u32, R)>>,
+        answers: Vec<Option<HeadToken<R>>>,
     ) -> Vec<HeadPart<R>> {
         let mut parts = Vec::new();
         let on = std::mem::take(&mut self.on);
         let owed = std::mem::take(&mut self.owed);
         for (at, answer) in on.iter().copied().zip(answers) {
-            let (Some(ask), Some(drafts)) = (self.asks.get(at), self.drafts.get_mut(at)) else {
+            let (Some(ask), Some(drafts), Some(chance)) = (
+                self.asks.get(at),
+                self.drafts.get_mut(at),
+                self.chances.get_mut(at),
+            ) else {
                 continue;
             };
             let Some(own) = seats.get_mut(ask.seat).map(DraftsWithHead::head_seat) else {
@@ -362,12 +400,20 @@ impl HeadDraft {
                 own.begun = Some((ask.position, ask.token));
             }
             own.drafted = self.step + 1;
-            let Some((token, readout)) = answer else {
+            let Some(HeadToken {
+                token,
+                readout,
+                share,
+            }) = answer
+            else {
                 own.clear();
                 continue;
             };
-            drafts.push(token);
-            if drafts.len() < ask.depth {
+            let step = share.map(|share| chance.takes(share));
+            if step.is_none_or(|own| own.verified) {
+                drafts.push(token);
+            }
+            if drafts.len() < ask.depth && step.is_none_or(|own| own.goes_on) {
                 parts.push(HeadPart {
                     seat: ask.seat,
                     rows: vec![HeadRow {
@@ -383,21 +429,25 @@ impl HeadDraft {
         parts
     }
 
-    /// **One call answered the whole draft**: for each of the first parts the tokens behind its last row, fewer than it wanted
-    /// where one of its rows has no number.
-    pub fn told<R: Clone>(&mut self, seats: &mut [impl DraftsWithHead<R>], answers: Vec<Vec<u32>>) {
+    /// **One call answered the whole draft**, for each of the first parts. A seat whose draft is short because the head was unsure
+    /// keeps what the head holds of it; one with a row that has no number begins again.
+    pub fn told<R: Clone>(
+        &mut self,
+        seats: &mut [impl DraftsWithHead<R>],
+        answers: Vec<HeadTokens>,
+    ) {
         let every = self.asks.iter().zip(&mut self.drafts).zip(&self.owed);
-        for (((ask, drafts), owed), tokens) in every.zip(answers) {
+        for (((ask, drafts), owed), answer) in every.zip(answers) {
             let Some(own) = seats.get_mut(ask.seat).map(DraftsWithHead::head_seat) else {
                 continue;
             };
             own.read += owed;
             own.begun = Some((ask.position, ask.token));
             own.drafted = ask.depth;
-            if tokens.len() < ask.depth {
+            if answer.no_number {
                 own.clear();
             }
-            *drafts = tokens;
+            *drafts = answer.tokens;
             drafts.truncate(ask.depth);
         }
         self.on.clear();

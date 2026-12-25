@@ -3242,6 +3242,12 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **Whether the drafter ends a draft by itself where it is unsure**, so that a draft with no token is its word on the position
+    /// (`BackendRules::drafter_ends_drafts`, read by [`ExecutorFlowRuntime::speculating`]).
+    fn drafter_ends_drafts(&self) -> bool {
+        false
+    }
+
     /// **Whether a lone request held plain probes again late** (`BackendRules::late_probes`, read by
     /// [`ExecutorFlowRuntime::speculating`]): only where the attached drafter keeps a held seat's rows for it.
     fn late_probes(&self) -> bool {
@@ -4046,6 +4052,8 @@ pub struct AdapterModelStepExecutor {
     verify_run_rows: Option<usize>,
     /// Whether each token of a draft costs the drafter a pass ([`ModelStepExecutor::set_pass_rules`]).
     draft_pass_a_token: bool,
+    /// Whether the drafter ends a draft by itself (`BackendRules::drafter_ends_drafts`).
+    drafter_ends_drafts: bool,
     /// What the verify of a drafted token costs, in passes of the drafter (`BackendRules::draft_verify_share`).
     draft_verify_share: f64,
     /// Whether a lone request held plain probes late ([`ModelStepExecutor::set_pass_rules`], `BackendRules::late_probes`).
@@ -4673,6 +4681,7 @@ impl AdapterModelStepExecutor {
             first_probe_after: None,
             verify_run_rows: None,
             draft_pass_a_token: false,
+            drafter_ends_drafts: false,
             draft_verify_share: 0.0,
             late_probes: false,
             tail_balance: None,
@@ -11232,6 +11241,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.draft_break_even = rules.draft_break_even;
         self.first_probe_after = rules.first_probe_after;
         self.draft_pass_a_token = rules.draft_pass_a_token;
+        self.drafter_ends_drafts = rules.drafter_ends_drafts;
         self.draft_verify_share = rules.draft_verify_share.max(0.0);
         self.depth_prices = rules
             .draft_rounds
@@ -11283,6 +11293,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn draft_pass_a_token(&self) -> bool {
         self.draft_pass_a_token
+    }
+
+    fn drafter_ends_drafts(&self) -> bool {
+        self.drafter_ends_drafts && self.drafter_attached
     }
 
     fn late_probes(&self) -> bool {
@@ -15730,6 +15744,9 @@ pub(crate) struct SpeculationTally {
     run_rows: std::cell::Cell<Option<usize>>,
     /// Whether each token of a draft costs the drafter a pass ([`ModelStepExecutor::draft_pass_a_token`]), read beside it.
     pass_a_token: std::cell::Cell<bool>,
+    /// Whether a draft with no token is the drafter's word on the position ([`ModelStepExecutor::drafter_ends_drafts`]), read
+    /// beside it.
+    ends_drafts: std::cell::Cell<bool>,
     /// **The seats held undrafted past the break-even** ([`Self::hold_past_break_even`]): they draft nothing, are
     /// priced as drafting nothing and ride the chain until the measured acceptance pays or the load falls to it.
     seats_undrafted: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -20085,8 +20102,12 @@ impl ExecutorBackend {
                     );
                 }
                 // an empty answer (the drafter holds no context of this seat: many seats are live, or its ring pool is
-                // dry) is no proposal: the request's own prompt lookup below drafts instead
-                let answered = proposal.as_ref().is_some_and(|tokens| !tokens.is_empty());
+                // dry) is no proposal: the request's own prompt lookup below drafts instead. From a drafter that ends its
+                // drafts by itself it is the answer that no token pays here, and nobody else drafts
+                let ends = speculation.tally.ends_drafts.get();
+                let answered = proposal
+                    .as_ref()
+                    .is_some_and(|tokens| ends || !tokens.is_empty());
                 if proposal.as_ref().is_some_and(Vec::is_empty) {
                     SpeculationTally::add(&speculation.tally.drafter_empty, 1);
                 }
@@ -20118,6 +20139,9 @@ impl ExecutorBackend {
                         speculation.lookup_chosen.set(None);
                     }
                     break 'draft tokens;
+                }
+                if answered {
+                    break 'draft Vec::new();
                 }
             }
             let lookup = speculation.drafter.draft(&self.prompt, continuation, limit);
@@ -27352,6 +27376,10 @@ impl ExecutorFlowRuntime {
             .executor
             .try_borrow()
             .is_ok_and(|executor| executor.draft_pass_a_token());
+        let ends_drafts = self
+            .executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.drafter_ends_drafts());
         let (calls, lanes, whole_block, verify_rows, verify_cost, break_even, call_rows, late) =
             self.executor.try_borrow().map_or(
                 (1, None, 0, Vec::new(), None, None, 0, false),
@@ -27380,6 +27408,7 @@ impl ExecutorFlowRuntime {
             tally.break_even.set(break_even);
             tally.run_rows.set(run_rows);
             tally.pass_a_token.set(pass_a_token);
+            tally.ends_drafts.set(ends_drafts);
             tally.lone.borrow_mut().set_late_probes(late);
             tally
                 .lone

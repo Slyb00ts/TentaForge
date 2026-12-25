@@ -1630,6 +1630,10 @@ pub struct BackendRules {
     /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
     /// ask too.
     pub draft_pass_a_token: bool,
+    /// **Whether the attached drafter ends a draft by itself where it is unsure** (`tenta_pool_runtime::head_chance`), before its
+    /// first token too: an answer with no token is then its word on that position, so the round steps plain there, and prompt
+    /// lookup does not draft in its place. `false` elsewhere: a drafter that answers nothing holds no context of the seat.
+    pub drafter_ends_drafts: bool,
     /// **What the verify of a drafted token costs beside other seats, as a multiple of the drafter's pass for it**, read
     /// where [`Self::draft_pass_a_token`] is set. Rounds whose drafts are all as long do not show what a row more would
     /// cost, and priced by the drafter's pass alone the longest draft always looks best. A lone seat's rows are not
@@ -1838,6 +1842,7 @@ impl BackendRules {
         draft_pass_a_token: false,
         draft_verify_share: 0.0,
         draft_rounds: None,
+        drafter_ends_drafts: false,
         late_probes: false,
         drafts_by_lookup: true,
         tail_balance: None,

@@ -830,15 +830,19 @@ fn a_proposal_is_the_best_of_the_candidates_of_the_shared_definition() {
         let mut hushed = [u32::MAX; COARSE_HUSHED];
         for round in 0..2 {
             let list = bench.buffer(&listed);
-            let silent: Vec<u8> = hushed.iter().flat_map(|word| word.to_le_bytes()).collect();
+            // the words this round is told to leave out; its picks join them for the next one
+            let told = hushed;
+            let silent: Vec<u8> = told.iter().flat_map(|word| word.to_le_bytes()).collect();
             let silent = bench.buffer(&silent);
             let program = bench.load(&coarse_picks(bench.target, weights, columns as u32).unwrap());
             let (grid, turns) = coarse_picks_grid(weights, shape, readouts as u32, units).unwrap();
             picks.write(&vec![0; readouts * 8]).unwrap();
-            let mut args = vec![Arg::Ptr(&matrix), Arg::Ptr(&input), Arg::Ptr(&list)];
-            args.extend([Arg::Ptr(&silent), Arg::Ptr(&picks)]);
-            args.extend([count as u32, turns].map(Arg::U32));
-            program.launch(&grid, &args, None).unwrap();
+            let left = bench.answer(readouts * count * 4, |to| {
+                let mut args = vec![Arg::Ptr(&matrix), Arg::Ptr(&input), Arg::Ptr(&list)];
+                args.extend([Arg::Ptr(&silent), Arg::Ptr(&picks), Arg::View(to)]);
+                args.extend([count as u32, turns].map(Arg::U32));
+                program.launch(&grid, &args, None).unwrap();
+            });
             let mut found = vec![0; readouts * 8];
             picks.read(&mut found).unwrap();
             for (at, readout) in answered.chunks(columns).enumerate() {
@@ -846,12 +850,20 @@ fn a_proposal_is_the_best_of_the_candidates_of_the_shared_definition() {
                 let list = words(&listed[at * count * 4..][..count * 4]);
                 assert!(list == own, "{weights:?} candidates of readout {at}");
                 let word = u64::from_le_bytes(found[at * 8..][..8].try_into().unwrap());
+                let left = words(&left[at * count * 4..][..count * 4]);
+                let silent = f32::NEG_INFINITY.to_bits();
                 if at == 1 {
                     assert_eq!(word, 0, "{weights:?}: a readout without a number");
+                    assert!(left.iter().all(|own| *own == silent));
                     continue;
                 }
                 let scores = int16_answers(weights, &stored, readout);
-                let kept = own.iter().filter(|token| !hushed.contains(token));
+                for (token, left) in own.iter().zip(left) {
+                    let whole = scores[*token as usize].to_bits();
+                    let wanted = if told.contains(token) { silent } else { whole };
+                    assert_eq!(left, wanted, "{weights:?} score of {token}");
+                }
+                let kept = own.iter().filter(|token| !told.contains(token));
                 let best = kept.fold(None, |best: Option<u32>, &token| match best {
                     Some(own) if scores[own as usize] >= scores[token as usize] => Some(own),
                     _ => Some(token),
@@ -869,4 +881,57 @@ fn a_proposal_is_the_best_of_the_candidates_of_the_shared_definition() {
             }
         }
     }
+}
+
+/// **What the head says of its pick is the pick's share of the softmax over the row's scores**, scores of negative infinity left
+/// out, and a row's share has the same bits alone and beside others.
+#[test]
+#[ignore = "opens card 0"]
+fn a_share_is_the_greatest_scores_part_of_its_softmax() {
+    let mut bench = Bench::open();
+    let program = bench.load(&head_shares(bench.target).unwrap());
+    let (count, rows) = (8 * SHARES_TURN as usize, 5);
+    let mut scores = bench.noise.row(rows * count);
+    // rows as sure as a head is of a word it copies, down to one that knows nothing, and one without a number
+    for (row, own) in scores.chunks_mut(count).enumerate() {
+        let spread = [1., 4., 0., 9., 1.][row];
+        own.iter_mut().for_each(|value| *value *= spread);
+        own[37 * row + 5] = [12., 60., 0., 25., f32::NAN][row];
+        own[count - 1 - row] = f32::NEG_INFINITY;
+    }
+    let run = |scores: &[f32]| {
+        let rows = scores.len() / count;
+        let bytes: Vec<u8> = scores.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let input = bench.buffer(&bytes);
+        let grid = head_shares_grid(count as u32, rows as u32).unwrap();
+        let answer = bench.answer(4 * rows, |to| {
+            let args = [Arg::Ptr(&input), Arg::View(to), Arg::U32(count as u32)];
+            program.launch(&grid, &args, None).unwrap();
+        });
+        let words = answer.as_chunks::<4>().0.iter();
+        words
+            .map(|word| f32::from_le_bytes(*word))
+            .collect::<Vec<_>>()
+    };
+    let beside = run(&scores);
+    for (row, own) in scores.chunks(count).enumerate() {
+        let alone = run(own);
+        assert_eq!(alone[0].to_bits(), beside[row].to_bits(), "row {row}");
+        if row == 4 {
+            assert!(alone[0].is_nan());
+            continue;
+        }
+        let wanted = coarse_rows::share(own);
+        let off = (f64::from(alone[0]) / wanted - 1.).abs();
+        eprintln!(
+            "row {row}: share {} wanted {wanted} off {off:.1e}",
+            alone[0]
+        );
+        assert!(
+            off < coarse_rows::SHARE_BOUND,
+            "row {row}: {} for {wanted}",
+            alone[0]
+        );
+    }
+    assert_eq!(head_shares_grid(count as u32 + 4, 1), None);
 }

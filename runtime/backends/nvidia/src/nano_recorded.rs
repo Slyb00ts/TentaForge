@@ -975,14 +975,16 @@ mod tests {
                         let cosine =
                             dot(&mine, wanted) / (dot(&mine, &mine) * dot(wanted, wanted)).sqrt();
                         let case = format!("coded {coded} seat {seat} of {seats} step {step}");
-                        eprintln!("nano head {case}: {} cosine {cosine:.6}", pick[0]);
-                        assert_eq!(Some(pick[0] as usize), most, "{case}");
+                        let token = pick.record[0];
+                        let share = pick.share;
+                        eprintln!("nano head {case}: {token} cosine {cosine:.6} share {share:?}");
+                        assert_eq!(Some(token as usize), most, "{case}");
                         assert!(cosine >= NEAR, "{case}: {cosine}");
                         readouts.push(bytes);
                     }
                     last = answers
                         .into_iter()
-                        .map(|(pick, own)| (pick[0], own))
+                        .map(|(pick, own)| (pick.record[0], own))
                         .collect();
                 }
                 match &alone {

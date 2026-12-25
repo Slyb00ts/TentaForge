@@ -20,6 +20,8 @@ struct Script {
     passes: usize,
     /// Whether a pass answers a whole draft.
     whole: bool,
+    /// The positions whose token the head is unsure of: every so many, none where it does not say.
+    unsure: Option<usize>,
 }
 
 const DEPTH: usize = 3;
@@ -33,6 +35,7 @@ impl Script {
             ring: vec![Vec::new(); seats],
             passes: 0,
             whole: false,
+            unsure: None,
         }
     }
 
@@ -87,6 +90,18 @@ impl Script {
         answers
     }
 
+    /// How sure the script is of the token behind a part's last row.
+    fn share(&self, part: &HeadPart<usize>) -> Option<f32> {
+        let every = self.unsure?;
+        let before = part.rows.last().and_then(|own| own.before);
+        let at = before.map_or(0, |at| at + 1);
+        Some(if (at + 1).is_multiple_of(every) {
+            0.2
+        } else {
+            0.999
+        })
+    }
+
     fn draft(&mut self, seat: usize, depth: usize) -> Vec<u32> {
         let position = self.held[seat];
         let token = told(seat, position);
@@ -115,12 +130,25 @@ impl Script {
         while !parts.is_empty() {
             let answers = self.pass(&parts).into_iter();
             if self.whole {
-                let tokens = answers.map(|own| own.0);
-                draft.told(&mut self.seats, tokens.collect());
+                let answers = answers.zip(&parts);
+                let answers =
+                    answers.map(|(own, part)| HeadTokens::to_the_length(own.0, part.wants));
+                draft.told(&mut self.seats, answers.collect());
                 break;
             }
-            let answers = answers.map(|(tokens, last)| Some((tokens[0], last)));
-            parts = draft.next(&mut self.seats, answers.collect());
+            let shares = parts
+                .iter()
+                .map(|part| self.share(part))
+                .collect::<Vec<_>>();
+            let answers = answers.zip(shares).map(|((tokens, last), share)| {
+                Some(HeadToken {
+                    token: tokens[0],
+                    readout: last,
+                    share,
+                })
+            });
+            let answers = answers.collect();
+            parts = draft.next(&mut self.seats, answers);
         }
         draft.end(&mut self.seats)
     }
@@ -211,6 +239,49 @@ fn a_kept_draft_is_never_longer_than_its_seat_asks_for() {
     );
 }
 
+/// **A draft ends in front of a token the head is unsure of**, alone and beside others, and the head still reads a seat's own rows
+/// once and in order. The script is unsure exactly where it is wrong, so every token it proposes holds. An empty draft is an
+/// answer: the seat it was kept for does not make the head run again.
+///
+/// **Mutation:** take an empty kept draft for none: the seats behind the first each run passes of their own.
+#[test]
+fn a_draft_ends_where_the_head_is_unsure() {
+    const SEATS: usize = 6;
+    let mut own = Script::new(SEATS);
+    own.unsure = Some(5);
+    let mut alone = (0..SEATS).map(|_| Script::new(SEATS)).collect::<Vec<_>>();
+    for (seat, alone) in alone.iter_mut().enumerate() {
+        alone.unsure = Some(5);
+        own.step(seat, 3 + seat);
+        alone.step(seat, 3 + seat);
+    }
+    let (mut empty, mut passes) = (0, 0);
+    for round in 0..60 {
+        let before = own.passes;
+        for (seat, alone) in alone.iter_mut().enumerate() {
+            let position = own.held[seat];
+            let drafts = own.draft(seat, DEPTH);
+            assert_eq!(
+                drafts,
+                alone.draft(seat, DEPTH),
+                "round {round} seat {seat}"
+            );
+            // the tokens in front of the next position that is a multiple of five
+            let sure = (position + 1).next_multiple_of(5) - (position + 1);
+            assert_eq!(drafts.len(), sure.min(DEPTH), "round {round} seat {seat}");
+            empty += usize::from(drafts.is_empty());
+            assert_eq!(own.verify(seat, &drafts), 1 + drafts.len());
+            alone.verify(seat, &drafts);
+        }
+        if round > 0 {
+            passes = passes.max(own.passes - before);
+        }
+        (0..SEATS).for_each(|seat| own.is_read(seat, 0));
+    }
+    assert!(empty > 40, "{empty} drafts were empty");
+    assert!(passes <= DEPTH, "{passes} passes in a round");
+}
+
 /// **A head that answers a whole draft in one call** proposes what one that answers a token a pass does, and reads the same rows.
 #[test]
 fn a_whole_draft_is_the_draft_of_its_passes() {
@@ -238,9 +309,27 @@ fn a_whole_draft_is_the_draft_of_its_passes() {
         depth: 3,
     };
     let (mut draft, _) = HeadDraft::begin(&mut whole.seats, vec![ask]).unwrap();
-    draft.told(&mut whole.seats, vec![vec![7]]);
+    draft.told(
+        &mut whole.seats,
+        vec![HeadTokens::to_the_length(vec![7], 3)],
+    );
     assert_eq!(draft.end(&mut whole.seats), [7]);
     assert_eq!(whole.seats[0].written(), 0);
+    // a head that was unsure behind its first token: the draft is as short, and the seat keeps its head
+    let ask = HeadAsk {
+        seat: 1,
+        position: whole.held[1],
+        token: told(1, whole.held[1]),
+        depth: 3,
+    };
+    let (mut draft, _) = HeadDraft::begin(&mut whole.seats, vec![ask]).unwrap();
+    let unsure = HeadTokens {
+        tokens: vec![7],
+        no_number: false,
+    };
+    draft.told(&mut whole.seats, vec![unsure]);
+    assert_eq!(draft.end(&mut whole.seats), [7]);
+    assert!(whole.seats[1].written() > 0);
 }
 
 /// **Seats that all ask share one draft from their second round on**, however many they are: a seat already answered where it
@@ -338,7 +427,13 @@ fn a_failed_draft_leaves_nothing_read() {
     let asks = vec![ask(0, 3), ask(1, 1)];
     let (mut draft, parts) = HeadDraft::begin(&mut own.seats, asks).unwrap();
     let answers = own.pass(&parts).into_iter();
-    let answers = answers.map(|(tokens, last)| Some((tokens[0], last)));
+    let answers = answers.map(|(tokens, last)| {
+        Some(HeadToken {
+            token: tokens[0],
+            readout: last,
+            share: None,
+        })
+    });
     let parts = draft.next(&mut own.seats, answers.collect());
     assert_eq!(parts.iter().map(|own| own.seat).collect::<Vec<_>>(), [0]);
     draft.failed(&mut own.seats);

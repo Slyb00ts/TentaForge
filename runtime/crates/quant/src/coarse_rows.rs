@@ -184,6 +184,22 @@ pub fn short_list(copy: &[u8], width: usize, readout: &[f32]) -> Vec<u32> {
     best(leaders.collect(), LISTED)
 }
 
+/// **How far a device's [`share`] may lie from this one**, as a part of it.
+pub const SHARE_BOUND: f64 = 1e-4;
+
+/// **How sure a head is of its best candidate**: that candidate's part of the softmax over the scores of all of them. A score of
+/// negative infinity has no part in it, and candidates without a number have a share without one.
+///
+/// A device adds up in an order of its own and takes the exponential it has, within [`SHARE_BOUND`]. A share only says how long
+/// a draft becomes, never which token a text gets, so its bits have to be the same alone and beside other seats, not on
+/// every device.
+#[must_use]
+pub fn share(scores: &[f32]) -> f64 {
+    let top = f64::from(scores.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let parts = scores.iter().map(|own| (f64::from(*own) - top).exp());
+    1. / parts.sum::<f64>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +305,19 @@ mod tests {
     fn codes_are_shares_of_the_greatest() {
         assert_eq!(codes(&[2., -1., 0.5, 0.]), [127, -64, 32, 0]);
         assert_eq!(codes(&[0.; 3]), [0; 3]);
+    }
+
+    /// Two candidates that score alike share evenly, one far ahead has all of it, one that is none takes no part, and a row
+    /// without a number has no share.
+    ///
+    /// **Mutation:** count a score of negative infinity as a candidate: the pair has a third each.
+    #[test]
+    fn a_share_is_the_best_candidates_part() {
+        assert_eq!(share(&[3., 3.]), 0.5);
+        assert_eq!(share(&[3., f32::NEG_INFINITY, 3.]), 0.5);
+        assert!(share(&[90., 1., -4.]) > 0.999_999);
+        assert!((share(&[2_f32.ln(), 0.]) - 2. / 3.).abs() < 1e-6);
+        assert!(share(&[1., f32::NAN]).is_nan());
+        assert!(share(&[f32::NEG_INFINITY; 2]).is_nan());
     }
 }

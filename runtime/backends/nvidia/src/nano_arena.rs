@@ -652,7 +652,7 @@ mod operators;
 use operators::{GROUP_ROWS, GROUP_SLOTS, HEAD_TOKENS, STREAMS, unsure_bytes};
 pub use operators::{
     HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout, RowToken,
-    SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes,
+    SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes, nano_head_ends_drafts,
 };
 
 /// Every loaded form is `Send` and `Sync`. A part that is only `Send`, such as

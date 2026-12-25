@@ -10,7 +10,7 @@
 //! until then, so no row meets the readout of another.
 
 use super::{EngineError, MODEL, NanoSpan, Stage, held, invalid};
-use crate::nano_arena::operators::session::{NanoHeadRow, NanoHeadRun, READOUTS, RINGS};
+use crate::nano_arena::operators::session::{HeadPick, NanoHeadRow, NanoHeadRun, READOUTS, RINGS};
 use crate::nano_arena::{NanoArenas, head_tensors};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -187,7 +187,7 @@ impl NanoSpan {
     }
 
     /// Run the head over rows of some seats, each of which has a ring that took `taken` rows before. With `answers` it says what
-    /// it picks behind the last row of each, as the words of `GreedyPickRepr`, and where its own readout of that row is.
+    /// it picks behind the last row of each, and where its own readout of that row is.
     ///
     /// # Errors
     /// Seats without a ring, or no place for a readout, before any work. A later failure ends the span.
@@ -195,7 +195,7 @@ impl NanoSpan {
         &mut self,
         parts: &[(usize, usize, Vec<HeadInput<'_>>)],
         answers: bool,
-    ) -> Result<Vec<([u32; 4], Readout)>, EngineError> {
+    ) -> Result<Vec<(HeadPick, Readout)>, EngineError> {
         let seats: Vec<_> = parts.iter().map(|part| part.0).collect();
         // the readouts of a prompt's last rows may still be on their way
         self.end_prompts(&seats)?;

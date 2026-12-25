@@ -579,7 +579,7 @@ mod passes;
 #[path = "nano_session.rs"]
 mod session;
 pub(in crate::nano_arena) use session::HEAD_TOKENS;
-pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes};
+pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes, nano_head_ends_drafts};
 #[path = "nano_span.rs"]
 mod span;
 pub(super) use span::{GROUP_ROWS, GROUP_SLOTS, beside, pinned_bytes};

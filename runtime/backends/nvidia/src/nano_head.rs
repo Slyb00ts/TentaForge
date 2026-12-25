@@ -22,7 +22,7 @@ use super::{EngineError, NanoSession, NanoTurn, PromptShape, error};
 use crate::driver::{
     Arg, DeviceBuffer, DeviceView, Event, LoadedKernel, ModuleMap, PinnedBuffer, Stream, StreamKind,
 };
-use crate::emitter::kernels::nemochonk::int8::Int8Codes;
+use crate::emitter::kernels::nemochonk::int8::{Int8Codes, head_shares, head_shares_grid};
 use crate::emitter::kernels::nemochonk::join::{
     NANO_LEFT, nano_join, nano_join_grid, nano_leave, nano_leave_grid,
 };
@@ -63,7 +63,25 @@ const GAINS_AT: usize = (PLACES_AT + 8 * HEAD_ROWS).next_multiple_of(256);
 const COPIES_AT: usize = GAINS_AT + 2 * ROW;
 /// The most readouts that one pass of the target leaves.
 pub(in crate::nano_arena) const MOST_LEFT: usize = 1024;
-const OWN: usize = COPIES_AT + MOST_LEFT * NANO_LEFT;
+/// Where the shares of a pass's picks lie, a float each, and the records of a pass that the host reads: its picks, then these.
+const SHARES_AT: usize = (COPIES_AT + MOST_LEFT * NANO_LEFT).next_multiple_of(256);
+const OWN: usize = SHARES_AT + 4 * HEAD_ROWS;
+const RECORDS: usize = HEAD_ROWS * (picks::RECORD + 4);
+
+/// **Whether a draft ends where the head is unsure on a card of `target`** (`tenta_pool_runtime::head_chance`): on those where the
+/// served cell gained with every kind of text (`evidence/TF-P02-142/nano-certainty-and-copy-20261225.md`).
+#[must_use]
+pub const fn nano_head_ends_drafts(target: Option<(u32, u32)>) -> bool {
+    matches!(target, Some((12, 1) | (8, 6)))
+}
+
+/// What the head picks behind a row: the words of `GreedyPickRepr`, and the pick's share of the softmax over its candidates where
+/// drafts end by it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HeadPick {
+    pub(crate) record: [u32; 4],
+    pub(crate) share: Option<f32>,
+}
 
 /// A row that the head reads: a token, and the address of the target's readout of the position before it. Zero for none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +100,7 @@ pub(in crate::nano_arena) struct NanoHeadRun {
 }
 
 /// The embeddings of the head's rows, which come from the card of the target's first layer.
-pub(in crate::nano_arena) struct HeadTokens {
+pub(in crate::nano_arena) struct HeadEmbeddings {
     /// The head has a stream of its own there, which does not wait behind the layers of a prompt. The card's wait leaves its
     /// work out, so it goes before the memory that the work uses.
     stream: Stream,
@@ -108,7 +126,7 @@ pub fn nano_head_bytes() -> Result<u64, EngineError> {
     NanoPredictionHead::work()
 }
 
-impl HeadTokens {
+impl HeadEmbeddings {
     /// Queue the embeddings of some tokens to the start of `to`, whose card waits for them on `link`.
     /// `taken` ends the copy of the pass before.
     fn queue(
@@ -145,7 +163,7 @@ pub(super) struct NanoPredictionHead {
     sparse: SparseContext,
     /// The parts of a pass of each row count, recorded when the first such pass comes.
     passes: [Option<Vec<RowPart>>; HEAD_ROWS],
-    tokens: HeadTokens,
+    tokens: HeadEmbeddings,
     uploads: Uploads,
     /// The cache of the rings.
     rings: DeviceBuffer,
@@ -155,6 +173,8 @@ pub(super) struct NanoPredictionHead {
     leave: Arc<LoadedKernel>,
     /// What finds the tokens of a few readouts, where the output matrix has a coarse copy.
     proposals: Option<Proposals>,
+    /// What says how sure the head is of its picks, where drafts end by it.
+    shares: Option<Arc<LoadedKernel>>,
     records: PinnedBuffer,
     /// It takes turns with the default stream, which every operator runs on.
     link: Stream,
@@ -222,7 +242,7 @@ impl NanoPredictionHead {
     fn bind(
         weights: Arc<NanoArenas>,
         tensors: &[ManifestTensorDescriptor],
-        tokens: HeadTokens,
+        tokens: HeadEmbeddings,
         proposals: Option<Proposals>,
     ) -> Result<Self, EngineError> {
         let card = Arc::clone(weights.buffers[0].card());
@@ -242,6 +262,8 @@ impl NanoPredictionHead {
             let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
             loaded.map_err(error)
         };
+        let shares = nano_head_ends_drafts(Some(card.info().compute_capability));
+        let shares = shares.then(|| load(head_shares(target))).transpose()?;
         let own = card.alloc(OWN)?;
         let gains = [
             vector(&ops.gains, HEAD_LAYER, "nextn.enorm.weight")?,
@@ -262,7 +284,8 @@ impl NanoPredictionHead {
             join: load(nano_join(target))?,
             leave: load(nano_leave(target))?,
             proposals,
-            records: card.alloc_pinned(HEAD_ROWS * picks::RECORD)?,
+            shares,
+            records: card.alloc_pinned(RECORDS)?,
             link: card.create_stream(StreamKind::blocking())?,
             taken: card.create_event()?,
         })
@@ -338,17 +361,39 @@ impl NanoPredictionHead {
     }
 
     /// Answer the token that each readout of a pass proposes.
-    fn propose(&self, pass: NanoTurn) -> Result<Vec<[u32; 4]>, EngineError> {
+    fn propose(&self, pass: NanoTurn) -> Result<Vec<HeadPick>, EngineError> {
         let rows = pass.tokens();
         let proposals = self.proposals.as_ref().ok_or("no Nano proposals")?;
         proposals.queue(&self.ops.products.rows(ROW_AT, pass)?, rows)?;
-        let picks = proposals.picks(rows)?;
+        let scores = proposals.scores(rows)?;
+        let (words, shares) = self.told(&proposals.picks(rows)?, &scores, rows)?;
+        let words = words.as_chunks::<{ proposals::PICK }>().0.iter();
+        let words = words.map(|word| proposals::record_of(u64::from_le_bytes(*word)));
+        Ok(head_picks(words, shares))
+    }
+
+    /// The bytes of the queued `picks` of some rows, and the share of each in the softmax over its row of `scores`, where drafts end
+    /// by it.
+    fn told(
+        &self,
+        picks: &DeviceView<'_>,
+        scores: &DeviceView<'_>,
+        rows: usize,
+    ) -> Result<(&[u8], Option<&[u8]>), EngineError> {
         let bytes = picks.len();
+        let own = 4 * rows;
+        if let Some(program) = &self.shares {
+            let shares = self.own.view(SHARES_AT, own)?;
+            let count = (scores.len() / own) as u32;
+            let grid = head_shares_grid(count, rows as u32).ok_or("invalid Nano scores")?;
+            let args = [Arg::View(scores), Arg::View(&shares), Arg::U32(count)];
+            program.launch(&grid, &args, None).map_err(error)?;
+            shares.read_async(&self.records, bytes, &self.link)?;
+        }
         picks.read_async(&self.records, 0, &self.link)?;
         self.link.synchronize()?;
-        let words = self.records.as_slice()[..bytes].as_chunks::<{ proposals::PICK }>();
-        let words = words.0.iter().map(|word| u64::from_le_bytes(*word));
-        Ok(words.map(proposals::record_of).collect())
+        let (words, behind) = self.records.as_slice().split_at(bytes);
+        Ok((words, self.shares.as_ref().map(|_| &behind[..own])))
     }
 
     /// Queue the first `count` copies of the table, which [`put_copies`] has written.
@@ -361,6 +406,18 @@ impl NanoPredictionHead {
         let launched = self.leave.launch(&grid, &[Arg::View(&table)], None);
         launched.map_err(error).map(drop)
     }
+}
+
+/// Picks beside their shares.
+fn head_picks(records: impl Iterator<Item = [u32; 4]>, shares: Option<&[u8]>) -> Vec<HeadPick> {
+    let shares = shares.map(|own| own.as_chunks::<4>().0);
+    let share = |at: usize| Some(f32::from_le_bytes(*shares?.get(at)?));
+    let picks = records.enumerate();
+    let picks = picks.map(|(at, record)| HeadPick {
+        record,
+        share: share(at),
+    });
+    picks.collect()
 }
 
 /// Write the table of the copies of some hidden rows, each from one address to another, at most [`MOST_LEFT`]. It goes with the
@@ -386,13 +443,13 @@ impl NanoSession {
     }
 
     /// What the head needs of the target's first stage, `None` from every other.
-    pub(in crate::nano_arena) fn head_tokens(&self) -> Result<Option<HeadTokens>, EngineError> {
+    pub(in crate::nano_arena) fn head_tokens(&self) -> Result<Option<HeadEmbeddings>, EngineError> {
         let Some(lookup) = &self.ops.lookup else {
             return Ok(None);
         };
         let weights = Arc::clone(&self.ops.weights);
         let card = Arc::clone(self.card());
-        Ok(Some(HeadTokens {
+        Ok(Some(HeadEmbeddings {
             arena: weights.buffers[0].alias(0, weights.buffers[0].len())?,
             _weights: weights,
             lookup: lookup.beside(HEAD_ROWS)?,
@@ -413,7 +470,7 @@ impl NanoSession {
         &mut self,
         weights: Arc<NanoArenas>,
         tensors: &[ManifestTensorDescriptor],
-        tokens: HeadTokens,
+        tokens: HeadEmbeddings,
     ) -> Result<u64, EngineError> {
         if self.ops.picks.is_none() || self.own_head()?.is_some() {
             return Err("no place for a Nano head".into());
@@ -524,7 +581,7 @@ impl NanoSession {
         &mut self,
         runs: &[NanoHeadRun],
         places: &[u64],
-    ) -> Result<Vec<[u32; 4]>, EngineError> {
+    ) -> Result<Vec<HeadPick>, EngineError> {
         self.guarded(|session| {
             let mut head = session.own_head()?.take().ok_or("no Nano head")?;
             let ran = session.head_over(&mut head, runs, places);
@@ -538,7 +595,7 @@ impl NanoSession {
         head: &mut NanoPredictionHead,
         runs: &[NanoHeadRun],
         places: &[u64],
-    ) -> Result<Vec<[u32; 4]>, EngineError> {
+    ) -> Result<Vec<HeadPick>, EngineError> {
         if !places.is_empty() && places.len() != runs.len() {
             return Err("invalid Nano head places".into());
         }
@@ -595,17 +652,16 @@ impl NanoSession {
             }
             self.ops.products.queue_scores_rows(pass)?;
             self.ops.picks()?.queue(true, rows)?;
-            let [records, _] = self.ops.picks()?.answers(true, rows)?;
+            let [records, scores] = self.ops.picks()?.answers(true, rows)?;
             let records = records.view(0, rows * picks::RECORD)?;
-            records.read_async(&head.records, 0, &head.link)?;
-            head.link.synchronize()?;
-            let words = head.records.as_slice()[..rows * picks::RECORD].as_chunks::<4>();
-            let words: Vec<_> = words
-                .0
-                .iter()
-                .map(|word| u32::from_le_bytes(*word))
-                .collect();
-            answers.extend(words.as_chunks::<4>().0);
+            let scores = scores.view(0, scores.len())?;
+            let (words, shares) = head.told(&records, &scores, rows)?;
+            let words = words.as_chunks::<{ picks::RECORD }>().0.iter();
+            let words = words.map(|own| {
+                let own = own.as_chunks::<4>().0;
+                [0, 1, 2, 3].map(|at| u32::from_le_bytes(own[at]))
+            });
+            answers.extend(head_picks(words, shares));
         }
         Ok(answers)
     }

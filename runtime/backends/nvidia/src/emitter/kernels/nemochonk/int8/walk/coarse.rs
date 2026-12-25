@@ -664,7 +664,8 @@ pub fn coarse_picks_grid(
 }
 
 /// The greatest score among each readout's candidates: its place in the order of floats above the token's complement, or zero
-/// where no candidate has a number. `hushed` are [`COARSE_HUSHED`] tokens that none is.
+/// where no candidate has a number. `hushed` are [`COARSE_HUSHED`] tokens that none is. `scores` takes the score of every
+/// candidate at its place in the list, negative infinity for one that has no number or is hushed.
 ///
 /// # Errors
 /// Weights that a table spells, or invalid PTX.
@@ -680,7 +681,14 @@ pub fn coarse_picks(
     k.exact_block([32, walk.warps(), 1])?;
     k.min_ctas(walk.resident);
     k.shared(walk.shared(), 0);
-    for name in ["weights", "readouts", "candidates", "hushed", "picks"] {
+    for name in [
+        "weights",
+        "readouts",
+        "candidates",
+        "hushed",
+        "picks",
+        "scores",
+    ] {
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("count", ArgKind::U32)?;
@@ -690,6 +698,7 @@ pub fn coarse_picks(
     let list = k.ld_param("candidates")?;
     let hushed = k.ld_param("hushed")?;
     let picks = k.ld_param("picks")?;
+    let scores = k.ld_param("scores")?;
     let count = k.ld_param("count")?;
     let turns = k.ld_param("turns")?;
     let own = Own::of(k, walk);
@@ -710,6 +719,7 @@ pub fn coarse_picks(
     k.line(format!("mul.lo.u32 {tmp}, {readout}, {count};"));
     k.line(format!("mad.lo.u32 {tmp}, {first}, {}, {tmp};", walk.side));
     k.line(format!("mad.wide.u32 {list}, {tmp}, 4, {list};"));
+    k.line(format!("mad.wide.u32 {scores}, {tmp}, 4, {scores};"));
     k.line(format!("mov.u32 {room}, smem;"));
     k.line(format!("add.u32 {room}, {room}, {};", walk.room()[0]));
     k.line(format!("mov.u32 {turn}, 0;"));
@@ -789,6 +799,9 @@ pub fn coarse_picks(
     let token = k.reg(RegClass::B32);
     k.line(format!("mov.b64 {best}, 0;"));
     k.line(format!("mad.wide.u32 {list}, {}, 4, {list};", sum.side));
+    k.line(format!("mad.wide.u32 {scores}, {}, 4, {scores};", sum.side));
+    let first = k.reg(RegClass::Pred);
+    k.line(format!("setp.lt.u32 {first}, {thread}, {};", walk.side));
     k.line("bar.sync 0;");
     k.line("bar.sync 0;");
     k.label("sums_of_a_turn")?;
@@ -802,19 +815,25 @@ pub fn coarse_picks(
     k.line(format!("@{p} bra the_last_sums;"));
     k.line("bar.sync 0;");
     sum.add(k, "second_half")?;
-    better(k, [token, sum.sum, best], &silent);
+    better(k, [token, sum.sum, best], &silent, [first, scores]);
+    k.line(format!("add.u64 {scores}, {scores}, {};", 4 * walk.side));
     k.line("bra sums_of_a_turn;");
     k.label("the_last_sums")?;
     sum.add(k, "last_half")?;
-    better(k, [token, sum.sum, best], &silent);
-    k.line(format!("setp.lt.u32 {p}, {thread}, {};", walk.side));
-    k.line(format!("@{p} red.global.max.u64 [{picks}], {best};"));
+    better(k, [token, sum.sum, best], &silent, [first, scores]);
+    k.line(format!("@{first} red.global.max.u64 [{picks}], {best};"));
     k.line("ret;");
     builder.finish()
 }
 
-/// Let the token stand for `best` where its score is a greater number and the token is none of the silent.
-fn better(k: &mut KernelBuilder, [token, score, best]: [Reg; 3], silent: &[Reg]) {
+/// Let the token stand for `best` where its score is a greater number and the token is none of the silent. A thread that is the
+/// `first` of its row leaves the score at `to`.
+fn better(
+    k: &mut KernelBuilder,
+    [token, score, best]: [Reg; 3],
+    silent: &[Reg],
+    [first, to]: [Reg; 2],
+) {
     let p = k.reg(RegClass::Pred);
     let [order, back] = regs(k);
     let key = k.reg(RegClass::B64);
@@ -826,4 +845,121 @@ fn better(k: &mut KernelBuilder, [token, score, best]: [Reg; 3], silent: &[Reg])
     k.line(format!("not.b32 {back}, {token};"));
     k.line(format!("mov.b64 {key}, {{{back}, {order}}};"));
     k.line(format!("@{p} max.u64 {best}, {best}, {key};"));
+    let left = k.reg(RegClass::F32);
+    k.line(format!("selp.f32 {left}, {score}, 0fff800000, {p};"));
+    k.line(format!("@{first} st.global.f32 [{to}], {left};"));
+}
+
+/// Warps of a block of [`head_shares`], and the scores that each of its threads reads at once.
+const SHARERS: u32 = 8;
+const SHARED: u32 = 4;
+/// The scores that a block of [`head_shares`] reads a turn. A row holds whole turns.
+pub const SHARES_TURN: u32 = 32 * SHARERS * SHARED;
+
+/// The launch of [`head_shares`] over so many rows of `scores` scores.
+#[must_use]
+pub fn head_shares_grid(scores: u32, rows: u32) -> Option<LaunchConfig> {
+    let whole = rows > 0 && scores > 0 && scores.is_multiple_of(SHARES_TURN);
+    whole.then_some(LaunchConfig {
+        grid: [rows, 1, 1],
+        block: [32, SHARERS, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// The share of each row's greatest score in the row's softmax, one float a row: what the prediction head says of how sure it is.
+/// A score of negative infinity has no part in it. A row is added up by one block in one order, so its share has the same bits
+/// beside any others. A row without a number has a share without one.
+///
+/// # Errors
+/// Invalid PTX.
+pub fn head_shares(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut builder = KernelBuilder::new(target, "nano_head_shares")?;
+    let k = &mut builder;
+    k.exact_block([32, SHARERS, 1])?;
+    k.shared(4 * SHARERS, 0);
+    k.param("scores", ArgKind::Ptr)?;
+    k.param("shares", ArgKind::Ptr)?;
+    k.param("count", ArgKind::U32)?;
+    let from = k.ld_param("scores")?;
+    let to = k.ld_param("shares")?;
+    let count = k.ld_param("count")?;
+    let [lane, warp, row, thread, turns, left, base, tmp] = regs(k);
+    let [at, line] = [0; 2].map(|_| k.reg(RegClass::B64));
+    let [p, leads] = [0; 2].map(|_| k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {warp}, %tid.y;"));
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {thread}, {warp}, 32, {lane};"));
+    k.line(format!("setp.eq.u32 {leads}, {lane}, 0;"));
+    k.line(format!("mul.wide.u32 {line}, {row}, {count};"));
+    k.line(format!("shl.b64 {line}, {line}, 2;"));
+    k.line(format!("add.u64 {line}, {line}, {from};"));
+    k.line(format!(
+        "mad.wide.u32 {line}, {thread}, {}, {line};",
+        4 * SHARED
+    ));
+    k.line(format!("div.u32 {turns}, {count}, {SHARES_TURN};"));
+    k.line(format!("mov.u32 {base}, smem;"));
+    let own = floats::<{ SHARED as usize }>(k);
+    let [top, sum, other] = floats(k);
+    let read = |k: &mut KernelBuilder| {
+        k.line(format!("ld.global.v4.f32 {}, [{at}];", list_of(&own)));
+    };
+    let next = |k: &mut KernelBuilder, label: &str| {
+        k.line(format!("add.u64 {at}, {at}, {};", 4 * SHARES_TURN));
+        k.line(format!("sub.u32 {left}, {left}, 1;"));
+        k.line(format!("setp.ne.u32 {p}, {left}, 0;"));
+        k.line(format!("@{p} bra {label};"));
+    };
+    // each warp's part of a block's answer, joined over the lanes and then over the warps, in one order
+    let join = |k: &mut KernelBuilder, value: Reg, by: &str| {
+        for distance in [16, 8, 4, 2, 1] {
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other}, {value}, {distance}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("{by} {value}, {value}, {other};"));
+        }
+        k.line(format!("mad.lo.u32 {tmp}, {warp}, 4, {base};"));
+        k.line(format!("@{leads} st.shared.f32 [{tmp}], {value};"));
+        k.line("bar.sync 0;");
+        k.line(format!("ld.shared.f32 {value}, [{base}];"));
+        for warp in 1..SHARERS {
+            k.line(format!("ld.shared.f32 {other}, [{base}+{}];", 4 * warp));
+            k.line(format!("{by} {value}, {value}, {other};"));
+        }
+        k.line("bar.sync 0;");
+    };
+    k.line(format!("mov.b32 {top}, 0fff800000;"));
+    k.line(format!("mov.b64 {at}, {line};"));
+    k.line(format!("mov.u32 {left}, {turns};"));
+    k.label("greatest")?;
+    read(k);
+    for value in own {
+        k.line(format!("max.f32 {top}, {top}, {value};"));
+    }
+    next(k, "greatest");
+    join(k, top, "max.f32");
+    k.line(format!("mov.b32 {sum}, 0f00000000;"));
+    k.line(format!("mov.b64 {at}, {line};"));
+    k.line(format!("mov.u32 {left}, {turns};"));
+    k.label("parts")?;
+    read(k);
+    for value in own {
+        k.line(format!("sub.rn.f32 {value}, {value}, {top};"));
+        k.line(format!(
+            "mul.rn.f32 {value}, {value}, 0f{:08x};",
+            std::f32::consts::LOG2_E.to_bits()
+        ));
+        k.line(format!("ex2.approx.ftz.f32 {value}, {value};"));
+        k.line(format!("add.rn.f32 {sum}, {sum}, {value};"));
+    }
+    next(k, "parts");
+    join(k, sum, "add.rn.f32");
+    k.line(format!("rcp.rn.f32 {sum}, {sum};"));
+    k.line(format!("setp.eq.u32 {p}, {thread}, 0;"));
+    k.line(format!("mad.wide.u32 {to}, {row}, 4, {to};"));
+    k.line(format!("@{p} st.global.f32 [{to}], {sum};"));
+    k.line("ret;");
+    builder.finish()
 }

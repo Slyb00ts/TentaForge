@@ -3097,6 +3097,8 @@ struct ScriptedSteps {
     rewinds: bool,
     /// What [`crate::execute::ModelStepExecutor::draft_pass_a_token`] answers.
     pass_a_token: bool,
+    /// What [`crate::execute::ModelStepExecutor::drafter_ends_drafts`] answers.
+    ends_drafts: bool,
     /// The verify passes behind which [`crate::execute::ModelStepExecutor::price_round_due`] answers yes, until the next one.
     price_due_behind: Option<usize>,
     /// The rows a verify of a seat holds, and what a lone round takes with each number of drafts.
@@ -3595,6 +3597,7 @@ impl ScriptedSteps {
             refuse_park: None,
             rewinds: true,
             pass_a_token: false,
+            ends_drafts: false,
             price_due_behind: None,
             run_rows: None,
             lone_rounds: None,
@@ -4981,6 +4984,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn draft_pass_a_token(&self) -> bool {
         self.pass_a_token
+    }
+
+    fn drafter_ends_drafts(&self) -> bool {
+        self.ends_drafts
     }
 
     fn price_round_due(&self) -> bool {
@@ -22205,6 +22212,47 @@ fn a_seat_without_a_drafter_ring_answers_as_a_seat_that_never_drafted() {
     assert!(asks > 1, "an empty answer stopped the asking: {asks}");
     assert!(counts.drafter_empty > 1, "{counts:?}");
     assert_eq!(counts.drafted, counts.lookup_drafted, "{counts:?}");
+}
+
+/// **A drafter that ends its drafts by itself says with an empty one that no token pays here**
+/// (`BackendRules::drafter_ends_drafts`): the position steps plain, prompt lookup does not draft in its place, the drafter is
+/// asked again at the next, and the committed tokens are speculation off's.
+///
+/// **Mutation.** Let the empty answer fall to the request's own prompt lookup: the script repeats itself, so it drafts.
+#[test]
+fn an_unsure_drafters_empty_draft_is_no_lookups_turn() {
+    let prompt = [5_u32, 5, 5, 5];
+    let script = [0_u32, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3];
+    let run = |speculating: bool, ends: bool| {
+        let mut executor = ScriptedSteps::new(script.to_vec())
+            .not_rewinding()
+            .verifying()
+            .drafting(3)
+            .ringless();
+        executor.ends_drafts = ends;
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
+        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
+            .expect("a plan variant");
+        flow.prefill().expect("the prompt runs");
+        flow.run_to_stop().expect("the continuation runs");
+        let asks = steps.borrow().draft_limits.len();
+        let counts = runtime.speculation_counts();
+        (flow.generated().to_vec(), counts, asks)
+    };
+    let (never, _, _) = run(false, true);
+    let (lost, counts, _) = run(true, false);
+    assert_eq!(lost, never);
+    assert!(counts.expect("speculation was on").lookup_drafted > 0);
+    let (unsure, counts, asks) = run(true, true);
+    assert_eq!(unsure, never, "an empty draft changed the answer");
+    let counts = counts.expect("speculation was on");
+    assert_eq!(
+        (counts.drafted, counts.lookup_drafted),
+        (0, 0),
+        "{counts:?}"
+    );
+    assert!(asks > 1, "an empty draft stopped the asking: {asks}");
 }
 
 /// **The adaptive verify width is priced at the seat's whole context, its prompt and what it generated**

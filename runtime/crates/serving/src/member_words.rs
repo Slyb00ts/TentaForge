@@ -937,6 +937,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.draft_pass_a_token()
     }
 
+    fn drafter_ends_drafts(&self) -> bool {
+        self.inner.drafter_ends_drafts()
+    }
+
     fn verify_run(&mut self, run: &DraftRun) -> ServingResult<Vec<Vec<f32>>> {
         self.run(
             &MirroredWord::Verify {

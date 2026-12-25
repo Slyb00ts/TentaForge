@@ -50,8 +50,9 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use grids::Grids;
 pub use walk::coarse::{
-    COARSE_HUSHED, coarse_bands, coarse_bands_grid, coarse_picks, coarse_picks_grid, coarse_planes,
-    coarse_planes_bytes, coarse_planes_grid, coarse_scan, coarse_scan_grid, coarse_takes,
+    COARSE_HUSHED, SHARES_TURN, coarse_bands, coarse_bands_grid, coarse_picks, coarse_picks_grid,
+    coarse_planes, coarse_planes_bytes, coarse_planes_grid, coarse_scan, coarse_scan_grid,
+    coarse_takes, head_shares, head_shares_grid,
 };
 pub use weights::Int8Weights;
 

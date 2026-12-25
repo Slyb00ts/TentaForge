@@ -15,7 +15,8 @@
 
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, READ_ROWS, drafted_beside,
+    DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, HeadTokens, READ_ROWS,
+    drafted_beside,
 };
 use tenta_schedule::nemochonk::{Alone, hand_out};
 
@@ -298,7 +299,9 @@ impl NanoEngine {
         let (mut draft, parts) = begun.ok_or(AppleRefusal::OutOfRange)?;
         match self.pass(device, arena, &parts) {
             Ok(answers) => {
-                draft.told(&mut self.seats, answers);
+                let answers = answers.into_iter().zip(&parts);
+                let answers = answers.map(|(own, part)| HeadTokens::to_the_length(own, part.wants));
+                draft.told(&mut self.seats, answers.collect());
                 Ok(draft.end(&mut self.seats))
             }
             Err(refusal) => {

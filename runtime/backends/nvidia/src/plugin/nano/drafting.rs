@@ -16,15 +16,16 @@ use crate::nano_arena::{HEAD_ROWS, HeadInput, Readout, RowToken, SpanRow, SpanRu
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::GreedyPickRepr;
 use tenta_pool_runtime::head_drafts::{
-    HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, READ_ROWS, drafted_beside,
+    HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, HeadToken, READ_ROWS, drafted_beside,
 };
 
 /// **The most tokens of a draft on a card of `target`**. A verify's rows are the row a round begins with and these. A lone
-/// client of one GB10 (sm_121a) drafts up to five, which its served cell measured
-/// (`evidence/TF-P02-142/nano-head-depth-20261225.md`); every other target drafts three.
+/// client of one GB10 (sm_121a) or of a span of RTX 3090s (sm_86) drafts up to five, which their served cells measured
+/// (`evidence/TF-P02-142/nano-head-depth-20261225.md`, `nano-head-certainty-20261225.md` beside it); every other target drafts
+/// three.
 pub(super) const fn drafts_on(target: Option<(u32, u32)>) -> usize {
     match target {
-        Some((12, 1)) => 5,
+        Some((8, 6) | (12, 1)) => 5,
         _ => 3,
     }
 }
@@ -383,13 +384,12 @@ impl CudaNanoEngine {
     }
 
     /// One pass of the head over the rows of some seats, behind the `taken` rows of each that its ring has. Answers the best
-    /// token behind the last row of each and that row's readout, where the parts ask.
-    #[allow(clippy::type_complexity)]
+    /// token behind the last row of each, with that row's readout, where the parts ask.
     fn head_answers<'a>(
         &mut self,
         parts: &'a [HeadPart<Readout>],
         taken: Vec<usize>,
-    ) -> Result<Vec<Option<(u32, Readout)>>, EngineError> {
+    ) -> Result<Vec<Option<HeadToken<Readout>>>, EngineError> {
         let mut runs = Vec::with_capacity(parts.len());
         for (part, taken) in parts.iter().zip(taken) {
             let row = |row: &'a HeadRow<Readout>| (row.token, row.before.as_ref());
@@ -398,7 +398,13 @@ impl CudaNanoEngine {
         }
         let asks = parts.iter().any(|part| part.wants > 0);
         let answers = self.span.run_head(&runs, asks)?;
-        let answer = |(record, readout)| pick_of(record).map(|token| (token, readout));
-        Ok(answers.into_iter().map(answer).collect())
+        let answers = answers.into_iter().map(|(pick, readout)| {
+            pick_of(pick.record).map(|token| HeadToken {
+                token,
+                readout,
+                share: pick.share,
+            })
+        });
+        Ok(answers.collect())
     }
 }

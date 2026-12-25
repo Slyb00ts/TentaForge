@@ -3064,6 +3064,7 @@ pub(crate) fn compose_pass_rules(
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
         verify_run_rows: verify_run_rows(backend, facts.shape, compute_capability),
         draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
+        drafter_ends_drafts: drafter_ends_drafts(backend, &facts, compute_capability),
         draft_verify_share: draft_verify_share(backend, &facts),
         draft_rounds: draft_rounds(backend, &facts, compute_capability),
         late_probes: late_probes(backend, facts.shape),
@@ -3090,7 +3091,9 @@ fn draft_verify_share(backend: Backend, facts: &PassFacts<'_>) -> f64 {
 /// ([`tenta_serving::concurrent::BackendRules::draft_rounds`]): the verify of the drafts and the last token, a pass of the
 /// head for each draft and the host's part. A target has a row once longer drafts were served on it and gained: two R9700s
 /// (the medians of their served rounds) and one GB10 (sm_121a, its kernels' rounds), both with MXFP4
-/// (`evidence/TF-P02-142/nano-head-depth-20261225.md`). Everywhere else a request drafts at most three tokens at one mean
+/// (`evidence/TF-P02-142/nano-head-depth-20261225.md`), and a span of RTX 3090s (sm_86, UD-Q3_K_XL), served on three cards with
+/// the head ending its drafts; four take the same row, since their layers run one after the other as well
+/// (`evidence/TF-P02-142/nano-head-certainty-20261225.md`). Everywhere else a request drafts at most three tokens at one mean
 /// price.
 fn draft_rounds(
     backend: Backend,
@@ -3104,7 +3107,30 @@ fn draft_rounds(
         (Backend::Amd, _, 2, _) => Some([9.9, 10.9, 12.1, 13.3, 14.5]),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((12, 1)), 1, 1) => Some([31.7, 35.7, 39.9, 43.7, 47.6]),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, Some((8, 6)), 1, 3 | 4) => Some([10.8, 12.8, 15.0, 16.5, 18.1]),
         _ => None,
+    }
+}
+
+/// **Whether the drafter ends a draft by itself where it is unsure**
+/// ([`tenta_serving::concurrent::BackendRules::drafter_ends_drafts`]): NemoChonk Nano's prediction head on the targets that
+/// NVIDIA's own table names (`nano_head_ends_drafts`), and nowhere else.
+fn drafter_ends_drafts(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> bool {
+    if facts.drafter_table != DrafterTable::PassAToken || facts.shape.gdp[0] == 0 {
+        return false;
+    }
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::plugin::nano_head_ends_drafts(compute_capability),
+        _ => {
+            let _ = compute_capability;
+            false
+        }
     }
 }
 
@@ -11147,6 +11173,7 @@ mod pass_rules_tests {
                 first_probe_after: None,
                 verify_run_rows: None,
                 draft_pass_a_token: false,
+                drafter_ends_drafts: false,
                 draft_verify_share: 0.0,
                 draft_rounds: None,
                 late_probes: false,
@@ -11491,30 +11518,33 @@ mod pass_rules_tests {
         }
     }
 
-    /// **A lone round of NemoChonk Nano's head has a price for each number of drafts on two R9700s and on one GB10 alone**
-    /// ([`draft_rounds`]), the row rises, so a longer draft never looks free, and a verify there holds as many rows as the row
-    /// prices.
+    /// **A lone round of NemoChonk Nano's head has a price for each number of drafts on two R9700s, on one GB10 and on a span of
+    /// RTX 3090s alone** ([`draft_rounds`]), the row rises, so a longer draft never looks free, and a verify there holds as many
+    /// rows as the row prices.
     ///
     /// **Mutation caught:** the row stated with no drafter, on one R9700, on a target whose longer drafts were not served (an
-    /// RTX 3090, the Apple GPU), or beside another model whose drafter runs a pass a token; the GB10's engine left at three.
+    /// RTX 4090, the Apple GPU), or beside another model whose drafter runs a pass a token; an NVIDIA engine left at three.
     #[test]
     fn nanos_head_has_a_price_for_every_depth_where_it_was_served() {
         let shape = qwen38_27b();
         let mut nano = shape;
         nano.gdp = [1; 4];
-        let on = |backend, shape, table, cards, capability| {
+        let on = |backend, shape, table, (cards, stages), capability| {
             let facts = PassFacts {
                 cards,
+                stages,
                 ..hybrid(shape, table)
             };
             draft_rounds(backend, &facts, capability)
         };
-        let row = |backend, shape, table, cards| on(backend, shape, table, cards, None);
+        let row = |backend, shape, table, cards| on(backend, shape, table, (cards, 1), None);
         let table = DrafterTable::PassAToken;
         let priced = [
-            (Backend::Amd, 2, None),
+            (Backend::Amd, (2, 1), None),
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-            (Backend::Nvidia, 1, Some((12, 1))),
+            (Backend::Nvidia, (1, 1), Some((12, 1))),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            (Backend::Nvidia, (1, 3), Some((8, 6))),
         ];
         for (backend, cards, capability) in priced {
             let own = on(backend, &nano, table, cards, capability).expect("it was served");
@@ -11522,12 +11552,39 @@ mod pass_rules_tests {
             let rows = verify_run_rows(backend, &nano, capability);
             assert_eq!(rows, Some(1 + own.len()));
         }
+        // the host reads an empty draft as the head's word exactly where the head ends its drafts
+        let ends = |backend, shape, table, capability| {
+            drafter_ends_drafts(backend, &hybrid(shape, table), capability)
+        };
+        assert!(!ends(Backend::Amd, &nano, table, None));
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        for capability in [(8, 6), (8, 9)] {
+        for capability in [(12, 1), (8, 6), (8, 9)] {
+            let own = tenta_backend_nvidia::plugin::nano_head_ends_drafts(Some(capability));
+            assert_eq!(ends(Backend::Nvidia, &nano, table, Some(capability)), own);
+            assert!(!ends(Backend::Nvidia, &shape, table, Some(capability)));
+            assert!(!ends(
+                Backend::Nvidia,
+                &nano,
+                DrafterTable::None,
+                Some(capability)
+            ));
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        for (capability, stages, rows) in [
+            ((8, 6), 1, 6),
+            ((8, 9), 1, 4),
+            ((8, 9), 3, 4),
+            ((12, 1), 2, 6),
+        ] {
             let capability = Some(capability);
-            assert_eq!(on(Backend::Nvidia, &nano, table, 1, capability), None);
-            let rows = verify_run_rows(Backend::Nvidia, &nano, capability);
-            assert_eq!(rows, Some(4));
+            assert_eq!(
+                on(Backend::Nvidia, &nano, table, (1, stages), capability),
+                None
+            );
+            assert_eq!(
+                verify_run_rows(Backend::Nvidia, &nano, capability),
+                Some(rows)
+            );
         }
         for (backend, shape, table, cards) in [
             (Backend::Amd, &nano, DrafterTable::None, 2),

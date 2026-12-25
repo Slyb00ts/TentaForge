@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::SampledPickRepr;
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    HeadAsk, HeadDraft, HeadPart, HeadSeat, READ_ROWS, drafted_beside,
+    HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS, drafted_beside,
 };
 
 /// The rows of a seat in a pass that has not ended.
@@ -550,7 +550,9 @@ impl NanoResidentPair {
         };
         match self.head_tokens(&parts) {
             Ok(answers) => {
-                draft.told(&mut self.drafting.seats, answers);
+                let answers = answers.into_iter().zip(&parts);
+                let answers = answers.map(|(own, part)| HeadTokens::to_the_length(own, part.wants));
+                draft.told(&mut self.drafting.seats, answers.collect());
                 Ok(draft.end(&mut self.drafting.seats))
             }
             Err(refusal) => {
