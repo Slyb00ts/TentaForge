@@ -138,6 +138,61 @@ kernel void stream_norm_bf16(device const bfloat *stream [[buffer(0)]],
                                                    sums);
 }
 
+// The elements a thread of a norm owns where the hidden rows are 2,048 wide, the release's.
+constant uint STREAM_NORM_HELD = 8;
+
+// **[`stream_write_norm_body`] with a thread's elements held in registers** (rows of `STREAM_NORM_HELD * STREAM_NORM_THREADS`):
+// each of its reads is asked for before the first is waited for, and a written value is not read back. The same words: a thread's squares
+// in ascending order, then `stream_block_total`. Six rows took 2.6 against 3.9 us (M5 Max, 2026-12-26).
+template <bool HALF, bool INVERSE, typename S, typename N>
+inline void stream_write_norm_held(thread const float (&y)[STREAM_NORM_HELD],
+                                   device S *x,
+                                   float scalar,
+                                   device const float *gain,
+                                   device N *normed,
+                                   device N *inverse_at,
+                                   device half *half_normed,
+                                   constant StreamNormParams &params,
+                                   uint tid,
+                                   uint lane,
+                                   uint simd_group,
+                                   threadgroup float *sums) {
+    #pragma clang fp contract(off)
+    float value[STREAM_NORM_HELD];
+    float gains[STREAM_NORM_HELD];
+    #pragma unroll
+    for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+        value[k] = float(x[k * STREAM_NORM_THREADS]);
+        gains[k] = gain[k * STREAM_NORM_THREADS];
+    }
+    float partial = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+        const float term = y[k] * scalar;
+        value[k] = float(S(value[k] + term));
+        partial += value[k] * value[k];
+    }
+    #pragma unroll
+    for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+        x[k * STREAM_NORM_THREADS] = S(value[k]);
+    }
+    const float total = stream_block_total(partial, sums, lane, simd_group);
+    const float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
+    if (INVERSE && tid == 0) {
+        *inverse_at = N(inverse);
+    }
+    #pragma unroll
+    for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+        const float out = (value[k] * inverse) * gains[k];
+        if (!INVERSE) {
+            normed[k * STREAM_NORM_THREADS] = N(out);
+        }
+        if (HALF) {
+            half_normed[k * STREAM_NORM_THREADS] = half(out);
+        }
+    }
+}
+
 // **The write, then the next read's norm** (threadgroup (branch, row)): `R_b = R_b + y * s_b` for each element the
 // thread owns, written back, and the norm of the written values as `stream_norm_f32` takes it (under HALF its half
 // copy too, as `stream_norm_f16` writes it).
@@ -159,6 +214,17 @@ inline void stream_write_norm_body(device S *stream,
     device S *x = stream + at;
     device const S *y = output + ulong(group.y) * params.hidden;
     float s = scalars[ulong(group.y) * params.scalar_stride + group.x];
+    if (params.hidden == STREAM_NORM_HELD * STREAM_NORM_THREADS) {
+        float held[STREAM_NORM_HELD];
+        #pragma unroll
+        for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+            held[k] = float(y[k * STREAM_NORM_THREADS + tid]);
+        }
+        stream_write_norm_held<HALF, INVERSE>(held, x + tid, s, gain + ulong(group.x) * params.hidden + tid,
+                                              normed + at + tid, normed + ulong(group.y) * params.branches + group.x,
+                                              half_normed + at + tid, params, tid, lane, simd_group, sums);
+        return;
+    }
     float partial = 0.0f;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
         // (bf16) the sum rounded once where it is stored, its norm the stored value's
@@ -2948,6 +3014,65 @@ STREAM_COMBINE_INSTANCE("stream_combine_f32", float, float)
 // block's output bf16, every sum `f32`
 STREAM_COMBINE_INSTANCE("stream_combine_bf16", bfloat, bfloat)
 
+// The routed experts a row of the joined combine, the release's.
+constant uint STREAM_COMBINE_EXPERTS = 8;
+
+// **The combine, the write and the next read's norm in one launch** (threadgroup (branch, row), 256 threads; rows of
+// `STREAM_NORM_HELD * STREAM_NORM_THREADS`, eight experts a row): each branch's threadgroup makes its row's combine for itself as `stream_combine_f32` writes it,
+// then runs `stream_write_norm_f16` over it. The words of the two launches; the combined rows are not written. Six rows took
+// 4.9 against 6.8 us (M5 Max, 2026-12-26).
+kernel void stream_combine_write_norm_f16(device float *stream [[buffer(0)]],
+                                          device const float *outputs [[buffer(1)]],
+                                          device const uint *slot_of [[buffer(2)]],
+                                          device const float *weights [[buffer(3)]],
+                                          device const float *shared [[buffer(4)]],
+                                          device const float *gates [[buffer(5)]],
+                                          device const float *scalars [[buffer(6)]],
+                                          device const float *gain [[buffer(7)]],
+                                          device float *normed [[buffer(8)]],
+                                          device half *half_normed [[buffer(9)]],
+                                          constant StreamNormParams &params [[buffer(10)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    const uint row = group.y;
+    float weight[STREAM_COMBINE_EXPERTS];
+    device const float *from[STREAM_COMBINE_EXPERTS];
+    #pragma unroll
+    for (uint rank = 0; rank < STREAM_COMBINE_EXPERTS; ++rank) {
+        const uint slot = row * STREAM_COMBINE_EXPERTS + rank;
+        weight[rank] = weights[slot];
+        from[rank] = outputs + ulong(slot_of[slot]) * params.hidden + tid;
+    }
+    float y[STREAM_NORM_HELD];
+    #pragma unroll
+    for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+        y[k] = 0.0f;
+    }
+    #pragma unroll
+    for (uint rank = 0; rank < STREAM_COMBINE_EXPERTS; ++rank) {
+        #pragma unroll
+        for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+            const float term = weight[rank] * from[rank][k * STREAM_NORM_THREADS];
+            y[k] += term;
+        }
+    }
+    device const float *own = shared + ulong(row) * params.hidden + tid;
+    #pragma unroll
+    for (uint k = 0; k < STREAM_NORM_HELD; ++k) {
+        const float term = gates[row] * own[k * STREAM_NORM_THREADS];
+        y[k] = y[k] + term;
+    }
+    const ulong at = (ulong(row) * params.branches + group.x) * params.hidden + tid;
+    stream_write_norm_held<true, false>(y, stream + at, scalars[ulong(row) * params.scalar_stride + group.x],
+                                        gain + ulong(group.x) * params.hidden + tid, normed + at,
+                                        (device float *)nullptr, half_normed + at, params, tid, lane, simd_group, sums);
+}
+
+
 // ---------------------------------------------------------------------------------------------
 // A pass's rows, as the indexer, the masked attention and the n-gram layer read them (slice 4): five words a row,
 // `[position, first row, last row, record, table]`. A seat's rows in a pass are consecutive rows at consecutive
@@ -3798,6 +3923,147 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+    }
+}
+
+// **The same walk for heads of 256**, the width of the release (`stream_masked_attention_f16`'s order, word for word): a lane's
+// eight columns are two vectors of four, so a block's four positions stay in registers with no column predicated off. On
+// the M5 Max six rows of sixteen heads took 49 against 56 us at 500 positions, 99 against 139 at 2,000 and 141 against 167 at
+// 8,000 (with their combine, 2026-12-26). Tried there and left out: a block's four positions weighed side by side (65 to 67 us),
+// and one read of a block for two, four or eight query heads (51, 74 and 326 us: the heads' sums leave the registers).
+kernel void stream_masked_attention_w256_f16(device const float *query [[buffer(0)]],
+                                             device const half *keys [[buffer(1)]],
+                                             device const half *values [[buffer(2)]],
+                                             device float *output [[buffer(3)]],
+                                             device const uint *table [[buffer(4)]],
+                                             device const uint *rows [[buffer(5)]],
+                                             device const uint *mask [[buffer(6)]],
+                                             constant MaskedAttentionParams &params [[buffer(7)]],
+                                             device float *partials [[buffer(8)]],
+                                             device const float *gate [[buffer(9)]],
+                                             uint3 group [[threadgroup_position_in_grid]],
+                                             uint lane [[thread_index_in_simdgroup]],
+                                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float exchange[4][MASKED_SIMD_GROUPS * 32];
+    threadgroup float partial_maxima[MASKED_SIMD_GROUPS];
+    threadgroup float partial_denominators[MASKED_SIMD_GROUPS];
+    const uint head = group.x;
+    const uint row = group.y;
+    const uint split = group.z;
+    const StreamRow r = stream_row(rows, row);
+    const uint attended = r.position / QSA_BLOCK + 1;
+    const uint splits = masked_splits(attended, params.query_heads);
+    if (split >= splits) {
+        return;
+    }
+    const uint kv_head = head / (params.query_heads / params.kv_heads);
+    const ulong row_elements = ulong(params.kv_heads) * MASKED_MOST_WIDTH;
+    device const uint *row_mask = mask + ulong(row) * params.mask_stride;
+    device const float *own = query + (ulong(row) * params.query_heads + head) * MASKED_MOST_WIDTH + lane * 8;
+    const float4 q[2] = {float4(*(device const packed_float4 *)own), float4(*(device const packed_float4 *)(own + 4))};
+    float4 accumulated[2] = {float4(0.0f), float4(0.0f)};
+    float maximum = -INFINITY;
+    float denominator = 0.0f;
+    const uint mask_words = (attended + 31) / 32;
+    const uint split_words = mask_words > split ? (mask_words - split + splits - 1) / splits : 0u;
+    for (uint chunk = 0; chunk < split_words; chunk += 32) {
+        const uint word = split + (chunk + lane) * splits;
+        const bool selected = chunk + lane < split_words
+            && (params.every_block != 0u || ((row_mask[word] >> simd_group) & 1u) != 0u);
+        uint chosen = uint(static_cast<simd_vote::vote_t>(simd_ballot(selected)));
+        while (chosen != 0u) {
+            const uint k = split + (chunk + ctz(chosen)) * splits;
+            chosen &= chosen - 1u;
+            const uint block = k * 32 + simd_group;
+            if (block >= attended) {
+                break;
+            }
+            const uint first = block * QSA_BLOCK;
+            const uint count = min(first + QSA_BLOCK, r.position + 1) - first;
+            const ulong at = (ulong(table[r.table + first / STREAM_POOL_POSITIONS]) * STREAM_POOL_POSITIONS
+                              + first % STREAM_POOL_POSITIONS) * row_elements
+                + ulong(kv_head) * MASKED_MOST_WIDTH + lane * 8;
+            half4 key[QSA_BLOCK][2];
+            half4 value[QSA_BLOCK][2];
+            #pragma unroll
+            for (uint j = 0; j < QSA_BLOCK; ++j) {
+                const ulong from = at + j * row_elements;
+                const bool held = j < count;
+                key[j][0] = held ? *(device const half4 *)(keys + from) : half4(0.0h);
+                key[j][1] = held ? *(device const half4 *)(keys + from + 4) : half4(0.0h);
+                value[j][0] = held ? *(device const half4 *)(values + from) : half4(0.0h);
+                value[j][1] = held ? *(device const half4 *)(values + from + 4) : half4(0.0h);
+            }
+            #pragma unroll
+            for (uint j = 0; j < QSA_BLOCK; ++j) {
+                if (j < count) {
+                    const float4 low = q[0] * float4(key[j][0]);
+                    const float4 high = q[1] * float4(key[j][1]);
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (uint e = 0; e < 4; ++e) {
+                        dot += low[e];
+                    }
+                    #pragma unroll
+                    for (uint e = 0; e < 4; ++e) {
+                        dot += high[e];
+                    }
+                    const float score = simd_sum(dot) * params.scale;
+                    const float next_maximum = max(maximum, score);
+                    const float rescale = exp(maximum - next_maximum);
+                    const float weight = exp(score - next_maximum);
+                    denominator = denominator * rescale + weight;
+                    #pragma unroll
+                    for (uint e = 0; e < 2; ++e) {
+                        const float4 kept = accumulated[e] * rescale;
+                        const float4 term = weight * float4(value[j][e]);
+                        accumulated[e] = kept + term;
+                    }
+                    maximum = next_maximum;
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+        partial_maxima[simd_group] = maximum;
+        partial_denominators[simd_group] = denominator;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float overall = simd_max(partial_maxima[lane]);
+    const float factor = overall == -INFINITY ? 0.0f : exp(partial_maxima[lane] - overall);
+    const float total = simd_sum(partial_denominators[lane] * factor);
+    const bool whole = splits == 1u;
+    device float *destination = whole
+        ? output + (ulong(row) * params.query_heads + head) * MASKED_MOST_WIDTH
+        : partials + ((ulong(row) * params.query_heads + head) * masked_most_splits(params.query_heads) + split)
+              * (MASKED_MOST_WIDTH + 2);
+    if (!whole && simd_group == 0 && lane == 0) {
+        destination[0] = overall;
+        destination[1] = total;
+    }
+    // four columns behind a barrier: SIMD group `g`'s lanes read the 32 groups' parts of its own
+    #pragma unroll
+    for (uint part = 0; part < 2; ++part) {
+        #pragma unroll
+        for (uint e = 0; e < 4; ++e) {
+            exchange[e][lane * MASKED_SIMD_GROUPS + simd_group] = accumulated[part][e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint e = 0; e < 4; ++e) {
+            const float term = exchange[e][simd_group * MASKED_SIMD_GROUPS + lane] * factor;
+            const float sum = simd_sum(term);
+            const uint column = simd_group * 8 + 4 * part + e;
+            if (lane == e) {
+                if (whole) {
+                    destination[column] = masked_gated(sum / total, gate, params, row, head, column);
+                } else {
+                    destination[2 + column] = sum;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

@@ -46,6 +46,28 @@ use crate::kernels::ByHeader;
 
 const SIMD_WIDTH: usize = 32;
 
+/// The experts a row and the hidden width of [`StreamKernels::combine_write_norm`] (`STREAM_COMBINE_EXPERTS`,
+/// `STREAM_NORM_HELD * STREAM_NORM_THREADS`).
+const COMBINE_WRITE_EXPERTS: usize = 8;
+const NORM_HELD_HIDDEN: usize = 8 * STREAM_NORM_THREADS;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word that the attention runs the kernel of any head width, to hold the one for heads of 256 to it.
+    pub(crate) static ANY_WIDTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn any_width_asked() -> bool {
+    #[cfg(test)]
+    {
+        ANY_WIDTH.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// **The compiled kernels.**
 /// [`StreamKernels`]'s bf16 road (its `bf16` field).
 struct StreamBf16 {
@@ -88,6 +110,8 @@ pub(crate) struct StreamKernels {
     /// A pass of one row's route and slot order in one launch.
     route_order_one_row: MetalPipeline,
     combine: MetalPipeline,
+    /// The combine, the write and the next read's norm in one launch ([`StreamKernels::combine_write_norm`]).
+    combine_write_norm: MetalPipeline,
     /// One a format of [`EXPERT_FORMATS`], in its order.
     gate_up: Vec<MetalPipeline>,
     down: Vec<MetalPipeline>,
@@ -104,6 +128,8 @@ pub(crate) struct StreamKernels {
     qsa_scores: MetalPipeline,
     qsa_select: MetalPipeline,
     masked_attention: MetalPipeline,
+    /// [`Self::masked_attention`] for heads of 256 (`stream_masked_attention_w256_f16`), the same words.
+    masked_attention_w256: MetalPipeline,
     masked_combine: MetalPipeline,
     ngram_gate: MetalPipeline,
     ngram_conv: MetalPipeline,
@@ -609,6 +635,7 @@ impl StreamKernels {
             order_count: pipeline("stream_route_order_count")?,
             route_order_one_row: pipeline("stream_route_order_one_row")?,
             combine: pipeline("stream_combine_f32")?,
+            combine_write_norm: pipeline("stream_combine_write_norm_f16")?,
             gate_up,
             down,
             affine_gate_up,
@@ -619,6 +646,7 @@ impl StreamKernels {
             qsa_scores: pipeline("stream_qsa_scores_f32")?,
             qsa_select: pipeline("stream_qsa_select_u32")?,
             masked_attention: pipeline("stream_masked_attention_f16")?,
+            masked_attention_w256: pipeline("stream_masked_attention_w256_f16")?,
             masked_combine: pipeline("stream_masked_combine_f32")?,
             ngram_gate: pipeline("stream_ngram_gate_f32")?,
             ngram_conv: pipeline("stream_ngram_conv_f32")?,
@@ -2043,6 +2071,70 @@ impl StreamKernels {
         ))
     }
 
+    /// Whether [`Self::combine_write_norm`] serves the shapes: its kernel's hidden width and experts a row.
+    pub(crate) fn combine_write_norm_serves(routed: RoutedShape, read: StreamReadShape) -> bool {
+        routed.top_k() == COMBINE_WRITE_EXPERTS
+            && read.hidden() == NORM_HELD_HIDDEN
+            && routed.hidden() == read.hidden()
+            && routed.rows() == read.rows()
+    }
+
+    /// **[`Self::combine`] and [`Self::stream_write_norm`] with its half copy in one launch** (`stream_combine_write_norm_f16`): the two launches'
+    /// words, the combined rows themselves not written. [`Self::combine_write_norm_serves`] says for which shapes.
+    pub(crate) fn combine_write_norm<'a>(
+        &'a self,
+        (routed, read): (RoutedShape, StreamReadShape),
+        (outputs, slot_of, weights): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        (shared, gates): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (scalars, gain): (impl KernelInput<'a>, impl KernelInput<'a>),
+        stream: impl KernelOutput<'a>,
+        (normed, half): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !Self::combine_write_norm_serves(routed, read) {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_combine_write_norm_f16",
+                reason: format!(
+                    "{} experts a row over {} hidden values; the launch serves {COMBINE_WRITE_EXPERTS} and {NORM_HELD_HIDDEN}",
+                    routed.top_k(),
+                    read.hidden()
+                ),
+            });
+        }
+        at_least("outputs", outputs.byte_len(), routed.output_bytes())?;
+        at_least("slot_of", slot_of.byte_len(), routed.slot_bytes())?;
+        at_least("weights", weights.byte_len(), routed.slot_bytes())?;
+        at_least("shared", shared.byte_len(), routed.hidden_bytes())?;
+        at_least("gates", gates.byte_len(), routed.gate_bytes())?;
+        at_least("scalars", scalars.byte_len(), read.write_scalar_bytes())?;
+        at_least("gain", gain.byte_len(), read.gain_bytes())?;
+        at_least("stream", stream.byte_len(), read.stream_bytes())?;
+        at_least("normed", normed.byte_len(), read.stream_bytes())?;
+        at_least("half", half.byte_len(), read.stream_bytes() / 2)?;
+        let threads = fixed_threads(&self.combine_write_norm, STREAM_NORM_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.combine_write_norm,
+            vec![
+                stream.bind(),
+                outputs.bind(),
+                slot_of.bind(),
+                weights.bind(),
+                shared.bind(),
+                gates.bind(),
+                scalars.bind(),
+                gain.bind(),
+                normed.bind(),
+                half.bind(),
+                MetalBinding::Inline(read.norm_words()),
+            ],
+            read.norm_groups(),
+            [threads, 1, 1],
+        ))
+    }
+
     /// **[`Self::stream_norm`] for a read folded over the stream** (`stream_norm_inverse_f16`): the normed values only
     /// as their half copy `half`, and each (row, branch)'s inverse to `inverses` (`branches` a row), from which
     /// [`crate::kernels::KernelSet::gemm_affine_mix_read_stream`] makes each normed value again; no `f32` normed rows.
@@ -3385,9 +3477,14 @@ impl StreamKernels {
         at_least("gate", gate.byte_len(), shape.gate_bytes(count))?;
         let pool_blocks = keys.byte_len().min(values.byte_len()) / shape.pool_block_bytes();
         rows.hold_table(k, table.host_bytes(), pool_blocks)?;
-        let threads = fixed_threads(&self.masked_attention, MASKED_ATTENTION_THREADS)?;
+        let pipeline = if shape.widest() && !any_width_asked() {
+            &self.masked_attention_w256
+        } else {
+            &self.masked_attention
+        };
+        let threads = fixed_threads(pipeline, MASKED_ATTENTION_THREADS)?;
         Ok(MetalDispatch::checked(
-            &self.masked_attention,
+            pipeline,
             vec![
                 query.bind(),
                 keys.bind(),

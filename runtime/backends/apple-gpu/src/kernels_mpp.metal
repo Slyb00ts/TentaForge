@@ -473,6 +473,10 @@ inline half4 fp8_half4(Fp8Ref ref, uint column) {
 #ifndef MATRIX_NARROW_TILE
 #define MATRIX_NARROW_TILE 0
 #endif
+// Whether the affine decode tile of 16 weight rows is compiled: set at open by `short_tile_of`.
+#ifndef MATRIX_SHORT_TILE
+#define MATRIX_SHORT_TILE 0
+#endif
 
 constant uint OPERAND_A16 = 0;
 constant uint OPERAND_A32 = 1;
@@ -7908,6 +7912,253 @@ NAXD_AFFINE_WIDTH(4)
 NAXD_AFFINE_WIDTH(5)
 NAXD_AFFINE_WIDTH(6)
 NAXD_AFFINE_WIDTH(8)
+
+#if MATRIX_SHORT_TILE
+// One 16 x 16 x 32 operation on the hand layout (`short_tile_probe`): with `fm` and `fn` of the lane, `a[8 u + 4 ri + j]`
+// token row `fm + 8 ri` and `b[8 u + 4 ri + j]` weight row `fm + 8 ri` at k `16 u + fn + j`, `c[4 ri + j]` token row
+// `fm + 8 ri` at weight row `fn + j`.
+inline void naxa_mma_short(thread float (&c)[8], thread const half (&a)[16], thread const half (&b)[16]) {
+    constexpr auto descriptor = matmul2d_descriptor(
+        16, 16, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto ct_a = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        ct_a[i] = a[i];
+        ct_b[i] = b[i];
+    }
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        ct_c[i] = c[i];
+    }
+    op.run(ct_a, ct_b, ct_c);
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        c[i] = ct_c[i];
+    }
+}
+
+// **A K group's sums over a tile of 16 weight rows** from `n0` by the 16 tokens from `token0`: the order of
+// `nax_decode_affine_t` (step b in group b % SPLIT, a group's steps in order, k ascending). One 32-wide operation adds as
+// two 16-wide ones in order (`wide_steps_of`), and an operation's 16 weight rows as half of 32 (`short_tile_of`), so
+// `sums[4 ri + j]`, token `fm + 8 ri` at weight row `fn + j`, holds the 32-row tile's bits.
+template <uint SPLIT, uint BITS>
+inline void naxd_short_walk(thread float (&sums)[8], device const uchar *weights, device const half *input,
+                            constant AffineGemmParams &params, uint n0, uint token0, uint tokens_here, uint kgroup,
+                            uint fm, uint fn) {
+    const uint columns = params.columns;
+    const uint shift = ctz(params.group);
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(params.group, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
+    const uint steps_per_row = columns / 128;
+    const ulong stride = ulong(step_bytes) << params.group_shift;
+    device const half *activation[2];
+    device const uchar *first_step[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        activation[ri] = input + ulong(token0 + min(fm + 8 * ri, tokens_here - 1)) * columns + fn;
+        first_step[ri] = weights + block_offset(min(n0 + fm + 8 * ri, params.rows - 1), 0, steps_per_row, step_bytes,
+                                                params.group_shift);
+    }
+    #pragma unroll
+    for (uint e = 0; e < 8; ++e) {
+        sums[e] = 0.0f;
+    }
+    for (uint b = kgroup; b < steps_per_row; b += SPLIT) {
+        #pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            half a[16];
+            half w[16];
+            #pragma unroll
+            for (uint ri = 0; ri < 2; ++ri) {
+                device const uchar *step = first_step[ri] + b * stride;
+                const float2 pair = affine_pair(step, (s * 32) >> shift, header);
+                const half scale = half(pair.x);
+                const half bias = half(pair.y);
+                #pragma unroll
+                for (uint u = 0; u < 2; ++u) {
+                    const uint chunk = s * 4 + 2 * u + fn / 8;
+                    const ulong packed = affine_chunk<BITS>(step + header_bytes + ((chunk % 2) * 8 + chunk / 2) * BITS);
+                    const half4 x = *(device const half4 *)(activation[ri] + b * 128 + s * 32 + 16 * u);
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) {
+                        a[8 * u + 4 * ri + j] = x[j];
+                        w[8 * u + 4 * ri + j] = affine_weight(affine_code<BITS>(packed, fn % 8 + j), scale, bias);
+                    }
+                }
+            }
+            naxa_mma_short(sums, a, w);
+        }
+    }
+}
+
+// A lane's place on the hand layout, and its K group's sums over the tile of weight rows from N0 into PARTIAL.
+#define NAXD_SHORT_PARTIAL(SPLIT, N0, KGROUP, PARTIAL)                                             \
+    const uint token0 = tile.y * 16;                                                               \
+    const uint tokens_here = min(16u, params.tokens - token0);                                     \
+    const uint fm = (lane >> 2 & 4) | ((lane >> 1) & 3);                                           \
+    const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 4;                                            \
+    float sums[8];                                                                                 \
+    naxd_short_walk<SPLIT, BITS>(sums, weights, input, params, N0, token0, tokens_here, KGROUP, fm, fn); \
+    _Pragma("unroll") for (uint ri = 0; ri < 2; ++ri) {                                            \
+        _Pragma("unroll") for (uint j = 0; j < 4; ++j) {                                           \
+            PARTIAL[fm + 8 * ri][fn + j] = sums[4 * ri + j];                                       \
+        }                                                                                          \
+    }                                                                                              \
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// **The short affine decode tile**: the order of `nax_decode_affine_t` over tiles of 16 weight rows. A K group's chain is
+// as long as in the 32-row tile and each of its operations half as wide, so a matrix of few rows, whose launch lasts as
+// long as one chain, ends sooner; a matrix of many rows only pays the second threadgroup (`AFFINE_SHORT_TILES`,
+// `kernels.rs`).
+template <uint SPLIT, uint BITS>
+kernel void nax_decode_affine_short_t(device const uchar *weights [[buffer(0)]],
+                                      device const half *input [[buffer(1)]],
+                                      device float *output [[buffer(2)]],
+                                      constant AffineGemmParams &params [[buffer(3)]],
+                                      uint2 tile [[threadgroup_position_in_grid]],
+                                      uint thread_index [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint kgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[SPLIT][16][16];
+    const uint n0 = tile.x * 16;
+    NAXD_SHORT_PARTIAL(SPLIT, n0, kgroup, partial[kgroup])
+    for (uint index = thread_index; index < tokens_here * 16; index += SPLIT * 32) {
+        const uint token = index / 16;
+        const uint row = index % 16;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint split = 0; split < SPLIT; ++split) {
+            sum += partial[split][token][row];
+        }
+        if (n0 + row < params.rows) {
+            output[ulong(token0 + token) * params.rows + n0 + row] = sum;
+        }
+    }
+}
+
+// **A few decode rows' read of the gated residual in two launches** (`stream.metal`'s read): each product over tiles of
+// 16 weight rows with the launch behind it as its epilogue, so neither waits behind the other's barrier and the product's
+// own rows are never written.
+struct ShortReadParams {
+    uint rank;
+    uint injects;
+    uint hidden;
+    float branches;
+};
+
+// The `[down | inject]` product and `stream_mix_scalars_f16`: the activations as the `up` product's half operand, and
+// the write scalars.
+template <uint SPLIT, uint BITS>
+kernel void nax_short_read_down_t(device const uchar *weights [[buffer(0)]],
+                                  device const half *input [[buffer(1)]],
+                                  device half *low [[buffer(2)]],
+                                  device float *scalars [[buffer(3)]],
+                                  constant AffineGemmParams &params [[buffer(4)]],
+                                  constant ShortReadParams &read [[buffer(5)]],
+                                  uint2 tile [[threadgroup_position_in_grid]],
+                                  uint thread_index [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint kgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[SPLIT][16][16];
+    const uint n0 = tile.x * 16;
+    NAXD_SHORT_PARTIAL(SPLIT, n0, kgroup, partial[kgroup])
+    for (uint index = thread_index; index < tokens_here * 16; index += SPLIT * 32) {
+        #pragma clang fp contract(off)
+        const ulong token = token0 + index / 16;
+        const uint row = n0 + index % 16;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint split = 0; split < SPLIT; ++split) {
+            sum += partial[split][index / 16][index % 16];
+        }
+        if (row >= params.rows) {
+            continue;
+        }
+        const float v = sum / read.branches;
+        const float sigmoid = naxa_mix_sigmoid(v);
+        if (row < read.rank) {
+            const float activation = v * sigmoid;
+            low[token * read.rank + row] = half(activation);
+        } else {
+            scalars[token * read.injects + (row - read.rank)] = 2.0f * sigmoid;
+        }
+    }
+}
+
+// The `up` product and `stream_mix_read_f16`: a threadgroup owns 16 hidden columns of every branch, eight SIMD groups the
+// two K groups of the eight that hold a step (K of 256; the other six sums are +0.0, which adding leaves as they are) by
+// the four branches. The block input and its half copy.
+constant uint SHORT_READ_GROUPS = 2;
+template <uint SPLIT, uint BITS>
+kernel void nax_short_read_up_t(device const uchar *weights [[buffer(0)]],
+                                device const half *input [[buffer(1)]],
+                                device const float *normed [[buffer(2)]],
+                                device float *mixed [[buffer(3)]],
+                                device half *copy [[buffer(4)]],
+                                constant AffineGemmParams &params [[buffer(5)]],
+                                constant ShortReadParams &read [[buffer(6)]],
+                                uint2 tile [[threadgroup_position_in_grid]],
+                                uint thread_index [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[NAXA_MIX_BRANCHES][SHORT_READ_GROUPS][16][16];
+    const uint kgroup = simd_gid % SHORT_READ_GROUPS;
+    const uint branch = simd_gid / SHORT_READ_GROUPS;
+    const uint column0 = tile.x * 16;
+    NAXD_SHORT_PARTIAL(SPLIT, branch * read.hidden + column0, kgroup, partial[branch][kgroup])
+    const float unread[NAXA_MIX_BRANCHES] = {};
+    for (uint index = thread_index; index < tokens_here * 16; index += NAXA_MIX_BRANCHES * SHORT_READ_GROUPS * 32) {
+        const ulong token = token0 + index / 16;
+        const uint column = column0 + index % 16;
+        float u[NAXA_MIX_BRANCHES];
+        #pragma unroll
+        for (uint b = 0; b < NAXA_MIX_BRANCHES; ++b) {
+            u[b] = 0.0f;
+            #pragma unroll
+            for (uint g = 0; g < SHORT_READ_GROUPS; ++g) {
+                u[b] += partial[b][g][index / 16][index % 16];
+            }
+        }
+        const float value = naxa_mix_value<false>(u, normed + token * NAXA_MIX_BRANCHES * read.hidden + column, nullptr,
+                                                  unread, int(read.hidden));
+        mixed[token * read.hidden + column] = value;
+        copy[token * read.hidden + column] = half(value);
+    }
+}
+
+#define NAXD_AFFINE_SHORT_INSTANCE(bits)                                                           \
+    template [[host_name("nax_decode_affine_short_b" #bits)]] kernel void                         \
+    nax_decode_affine_short_t<8, bits>(                                                            \
+        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],         \
+        device float *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],       \
+        uint2 tile [[threadgroup_position_in_grid]],                                               \
+        uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
+        uint kgroup [[simdgroup_index_in_threadgroup]]);                                           \
+    template [[host_name("nax_short_read_down_b" #bits)]] kernel void                             \
+    nax_short_read_down_t<8, bits>(                                                                \
+        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],         \
+        device half *low [[buffer(2)]], device float *scalars [[buffer(3)]],                       \
+        constant AffineGemmParams &params [[buffer(4)]], constant ShortReadParams &read [[buffer(5)]], \
+        uint2 tile [[threadgroup_position_in_grid]],                                               \
+        uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
+        uint kgroup [[simdgroup_index_in_threadgroup]]);                                           \
+    template [[host_name("nax_short_read_up_b" #bits)]] kernel void                               \
+    nax_short_read_up_t<8, bits>(                                                                  \
+        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],         \
+        device const float *normed [[buffer(2)]], device float *mixed [[buffer(3)]],               \
+        device half *copy [[buffer(4)]], constant AffineGemmParams &params [[buffer(5)]],          \
+        constant ShortReadParams &read [[buffer(6)]],                                              \
+        uint2 tile [[threadgroup_position_in_grid]],                                               \
+        uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
+        uint simd_gid [[simdgroup_index_in_threadgroup]]);
+NAXD_AFFINE_SHORT_INSTANCE(4)
+NAXD_AFFINE_SHORT_INSTANCE(6)
+NAXD_AFFINE_SHORT_INSTANCE(8)
+#endif
 
 // **The one-accumulator decode tile** (MLX 2-8 bit, a matrix whose `product_split` is one): the order of
 // `nax_affine_gemm_t<.., true>`, one accumulator from +0.0 over every 16 x 32 x 16 operation in k order, the accumulator

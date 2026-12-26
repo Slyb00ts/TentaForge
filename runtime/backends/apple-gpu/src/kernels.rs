@@ -71,6 +71,7 @@ pub const MPP_SOURCE: &str = include_str!("kernels_mpp.metal");
 const PROBE_SOURCE: &str = include_str!("matrix_probe.metal");
 const WIDE_STEPS_SOURCE: &str = include_str!("wide_steps_probe.metal");
 const NARROW_TILE_SOURCE: &str = include_str!("narrow_tile_probe.metal");
+const SHORT_TILE_SOURCE: &str = include_str!("short_tile_probe.metal");
 
 // The token-int8 products (Muse Glimmer's int8 activations against one-run `Q4_K` planes), compiled after [`MPP_SOURCE`].
 mod picks;
@@ -601,6 +602,19 @@ fn affine_gemm_entry(
 /// The widths with a one-accumulator prompt product and decode tile (`nax_affine_gemm_one_b*`,
 /// `nax_decode_affine_one_b*`), in their order: the widths of [`AFFINE_ONE_ACCUMULATOR`].
 const AFFINE_ONE_BITS: [u32; 2] = [4, 8];
+/// The widths `nax_decode_affine_short_t` is built for.
+const AFFINE_SHORT_BITS: [u32; 3] = [4, 6, 8];
+/// **The most threadgroups an affine decode launch runs in tiles of 16 weight rows** (`nax_decode_affine_short_t`, by 16
+/// tokens); one that would need more runs the 32-row tile, the same bits either way. A launch of few tiles lasts as long
+/// as one K group's chain, which the narrower operations shorten; past two a core the tiles queue and the second
+/// threadgroup is paid for. Measured on the M5 Max (40 cores), 2026-12-26, one launch behind another, best of twelve
+/// alternated, us, the 32-row tile then this one (diagnostic):
+/// - 8 bits, 260 x 8192 (17 tiles) 15.13 and 11.77 at 6 tokens, 18.88 and 14.63 at 64 (68 tiles); 32 x 2048 4.88 and
+///   3.89; 640 x 2048 (40) 6.58 and 5.04, 5.90 and 5.32 at 32 tokens (80), 7.81 and 8.13 at 64 (160); 512 x 2048 5.35
+///   and 4.64; 1024 x 4096 (64) 11.65 and 10.86, 12.91 and 14.69 at 32 tokens (128); 2048 x 4096 (128) 18.94 and 20.23.
+/// - 6 bits, 640 x 2048 9.78 and 5.95. 4 bits, 1024 x 4096 9.07 and 7.73, 64 x 1024 3.36 and 2.96, 2048 x 6144 (128)
+///   17.77 and 19.79.
+const AFFINE_SHORT_TILES: usize = 80;
 
 /// The SIMD groups of the one-accumulator affine decode tile (`NAXO_SIMD_GROUPS` in the source).
 const NAXO_SIMD_GROUPS: usize = 2;
@@ -889,24 +903,26 @@ impl ExpertOperands {
 }
 
 /// **The matrix-unit source for `device`** with `defines` put in front: the device's cooperative tensors' layout, wide
-/// steps and narrow tile baked in (`MATRIX_*`, answered beside it), then [`KERNEL_SOURCE`], [`MPP_SOURCE`] and
+/// steps, narrow tile and short tile baked in (`MATRIX_*`, answered beside it), then [`KERNEL_SOURCE`], [`MPP_SOURCE`] and
 /// [`TOKEN_INT8_SOURCE`].
-fn mpp_source(device: &MetalDevice, defines: &str) -> Result<(String, [bool; 3]), MetalError> {
+fn mpp_source(device: &MetalDevice, defines: &str) -> Result<(String, [bool; 4]), MetalError> {
     let hand_layout = hand_layout_of(device)?;
     let wide_steps = hand_layout && wide_steps_of(device)?;
     let narrow_tile = narrow_tile_of(device, hand_layout)?;
+    let short_tile = wide_steps && short_tile_of(device)?;
     Ok((
         format!(
-            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}\n{TOKEN_INT8_SOURCE}",
+            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define MATRIX_SHORT_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}\n{TOKEN_INT8_SOURCE}",
             u32::from(hand_layout),
             u32::from(wide_steps),
             u32::from(narrow_tile),
+            u32::from(short_tile),
             crate::stream_shape::ExpertTile::MATRIX.height,
             crate::stream_shape::ExpertTile::MATRIX.fragments,
             crate::stream_shape::ExpertTile::MATRIX.column_groups,
             crate::stream_shape::ExpertTile::MATRIX.across,
         ),
-        [hand_layout, wide_steps, narrow_tile],
+        [hand_layout, wide_steps, narrow_tile, short_tile],
     ))
 }
 
@@ -1140,6 +1156,13 @@ struct MppKernels {
     /// four ways and (`_s8`) eight.
     nax_decode_affine: ByHeader,
     nax_decode_affine_s8: ByHeader,
+    /// The eight-way tile over 16 weight rows, a width of [`AFFINE_SHORT_BITS`] each, where the device takes it
+    /// ([`short_tile_of`]).
+    nax_decode_affine_short: Option<ByHeader>,
+    /// A few decode rows' read of the gated residual, its two launches, laid out as
+    /// [`Self::nax_decode_affine_short`] ([`KernelSet::short_read_serves`]).
+    nax_short_read_down: Option<ByHeader>,
+    nax_short_read_up: Option<ByHeader>,
     /// The one-accumulator affine decode tile (`nax_decode_affine_one_t`), one pipeline a width of
     /// [`AFFINE_ONE_BITS`] and group of `AFFINE_GROUPS`, the groups of a width side by side.
     nax_decode_affine_one: ByHeader,
@@ -1315,6 +1338,48 @@ pub(crate) fn accumulation_is_ordered(
     Ok(answer(0)?.to_bits() != answer(COLUMNS - 1)?.to_bits())
 }
 
+/// The values of an open-time probe's trials: uniform in [-1, 1) from `state` on.
+fn trial_values(mut state: u64) -> impl FnMut() -> f32 {
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 23) as f32 * 2.0 - 1.0
+    }
+}
+
+/// The operands of `trials` products of a 16 x 32 block of halves by a 32 x 32 one, the left one in mix 0 uniform, in 1
+/// of magnitudes from 1e-3 to 64 interleaved, in 2 one term of 900 a row among terms of 1e-2.
+fn trial_halves(
+    device: &MetalDevice,
+    trials: usize,
+    mix: usize,
+    unit: &mut impl FnMut() -> f32,
+) -> Result<[MetalBuffer; 2], MetalError> {
+    let mut a = device.allocate(trials * 16 * 32 * 2)?;
+    let mut b = device.allocate(trials * 32 * 32 * 2)?;
+    for (index, pair) in a
+        .as_bytes_mut()
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let value = unit();
+        let value = match mix {
+            0 => value,
+            1 => value * [1.0e-3, 1.0, 64.0, 2.0e-2][index % 4],
+            _ if index % 32 == (index / 32) % 32 => value * 900.0,
+            _ => value * 1.0e-2,
+        };
+        pair.copy_from_slice(&tenta_quant::f32_to_fp16(value).to_le_bytes());
+    }
+    for pair in b.as_bytes_mut().as_chunks_mut::<2>().0 {
+        pair.copy_from_slice(&tenta_quant::f32_to_fp16(unit()).to_le_bytes());
+    }
+    Ok([a, b])
+}
+
 /// **Asks the device whether one 32-wide matrix op sums as two 16-wide ones in order** (`wide_steps_probe.metal`): 1,536
 /// products of halves in three mixes (uniform; magnitudes from 1e-3 to 64 interleaved; one term of 900 a row among terms
 /// of 1e-2), both ways, every output compared bit for bit. Only a device that agrees everywhere runs the attention's
@@ -1328,35 +1393,9 @@ pub(crate) fn wide_steps_of(device: &MetalDevice) -> Result<bool, MetalError> {
     let Ok(probe) = device.pipeline(&library, "wide_steps_probe") else {
         return Ok(false);
     };
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut unit = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 40) as f32 / (1u64 << 23) as f32 * 2.0 - 1.0
-    };
+    let mut unit = trial_values(0x9e37_79b9_7f4a_7c15);
     for mix in 0..3_usize {
-        let mut a = device.allocate(TRIALS * 16 * 32 * 2)?;
-        let mut b = device.allocate(TRIALS * 32 * 32 * 2)?;
-        for (index, pair) in a
-            .as_bytes_mut()
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let value = unit();
-            let value = match mix {
-                0 => value,
-                1 => value * [1.0e-3, 1.0, 64.0, 2.0e-2][index % 4],
-                _ if index % 32 == (index / 32) % 32 => value * 900.0,
-                _ => value * 1.0e-2,
-            };
-            pair.copy_from_slice(&tenta_quant::f32_to_fp16(value).to_le_bytes());
-        }
-        for pair in b.as_bytes_mut().as_chunks_mut::<2>().0 {
-            pair.copy_from_slice(&tenta_quant::f32_to_fp16(unit()).to_le_bytes());
-        }
+        let [a, b] = trial_halves(device, TRIALS, mix, &mut unit)?;
         let mut wide = device.allocate(TRIALS * 16 * 32 * 4)?;
         let mut steps = device.allocate(TRIALS * 16 * 32 * 4)?;
         device.run(&[MetalDispatch::checked(
@@ -1428,35 +1467,9 @@ pub(crate) fn narrow_tile_probe(device: &MetalDevice) -> Result<Option<NarrowPro
     };
     let mut layout_words = Vec::new();
     let mut order_agrees = true;
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let mut unit = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 40) as f32 / (1u64 << 23) as f32 * 2.0 - 1.0
-    };
+    let mut unit = trial_values(0x2545_f491_4f6c_dd1d);
     for mix in 0..3_usize {
-        let mut a = device.allocate(TRIALS * 16 * 32 * 2)?;
-        let mut b = device.allocate(TRIALS * 32 * 32 * 2)?;
-        for (index, pair) in a
-            .as_bytes_mut()
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let value = unit();
-            let value = match mix {
-                0 => value,
-                1 => value * [1.0e-3, 1.0, 64.0, 2.0e-2][index % 4],
-                _ if index % 32 == (index / 32) % 32 => value * 900.0,
-                _ => value * 1.0e-2,
-            };
-            pair.copy_from_slice(&tenta_quant::f32_to_fp16(value).to_le_bytes());
-        }
-        for pair in b.as_bytes_mut().as_chunks_mut::<2>().0 {
-            pair.copy_from_slice(&tenta_quant::f32_to_fp16(unit()).to_le_bytes());
-        }
+        let [a, b] = trial_halves(device, TRIALS, mix, &mut unit)?;
         let mut whole = device.allocate(TRIALS * 16 * 32 * 4)?;
         let mut halves = device.allocate(TRIALS * 16 * 32 * 4)?;
         let mut layout = device.allocate(SIMD_WIDTH * 48 * 4)?;
@@ -1495,6 +1508,62 @@ pub(crate) fn narrow_layout_misses(words: &[u32]) -> usize {
         .enumerate()
         .filter(|&(at, &word)| word != narrow_layout_word(at as u32 / 48, at as u32 % 48))
         .count()
+}
+
+/// Where the hand layout keeps a lane's elements of the 16-row op (`short_tile_probe.metal`'s words, 48 a lane, as
+/// [`narrow_layout_word`] reads them): each operand's 16 at (16 * (e / 8) + fn + e % 4, fm + 8 * (e / 4 % 2)), the
+/// result's 8 at (fn + e % 4, fm + 8 * (e / 4)).
+pub(crate) fn short_layout_word(lane: u32, slot: u32) -> u32 {
+    let qid = lane >> 2;
+    let fm = (qid & 4) | ((lane >> 1) & 3);
+    let fn_ = ((qid & 2) | (lane & 1)) * 4;
+    let e = slot % 16;
+    if slot >= 40 {
+        return u32::MAX;
+    }
+    0x8000_0000 | ((fm + 8 * ((e >> 2) & 1)) << 12) | (16 * (e >> 3) + fn_ + (e & 3))
+}
+
+/// **Asks a hand-laid device whether an affine decode tile of 16 weight rows gives the 32-row tile's bits**
+/// (`short_tile_probe.metal`): two 16 x 16 x 32 ops against one 16 x 32 x 32 op over [`trial_halves`], 512 trials in each
+/// mix, every output compared bit for bit, and every lane's elements where [`short_layout_word`] puts them. A device whose
+/// probe does not compile, or differs anywhere, runs every affine decode tile at 32 rows.
+pub(crate) fn short_tile_of(device: &MetalDevice) -> Result<bool, MetalError> {
+    const TRIALS: usize = 512;
+    let Ok(library) = device.compile(SHORT_TILE_SOURCE) else {
+        return Ok(false);
+    };
+    let Ok(probe) = device.pipeline(&library, "short_tile_probe") else {
+        return Ok(false);
+    };
+    let mut unit = trial_values(0x6a09_e667_f3bc_c909);
+    for mix in 0..3_usize {
+        let [a, b] = trial_halves(device, TRIALS, mix, &mut unit)?;
+        let mut whole = device.allocate(TRIALS * 16 * 32 * 4)?;
+        let mut halves = device.allocate(TRIALS * 16 * 32 * 4)?;
+        let mut layout = device.allocate(SIMD_WIDTH * 48 * 4)?;
+        device.run(&[MetalDispatch::checked(
+            &probe,
+            vec![
+                (&a).bind(),
+                (&b).bind(),
+                (&mut whole).bind(),
+                (&mut halves).bind(),
+                (&mut layout).bind(),
+            ],
+            [TRIALS, 1, 1],
+            [fixed_threads(&probe, SIMD_WIDTH)?, 1, 1],
+        )])?;
+        let laid = layout.as_bytes().as_chunks::<4>().0.iter().enumerate();
+        if whole.as_bytes() != halves.as_bytes()
+            || !laid.into_iter().all(|(at, word)| {
+                u32::from_le_bytes(*word) == short_layout_word(at as u32 / 48, at as u32 % 48)
+            })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// **Asks the device whether its cooperative tensors have the layout the hand-mapped kernels are
@@ -1553,7 +1622,7 @@ impl KernelSet {
         // The device is asked first how its cooperative tensors are laid out; the answer is baked
         // into the source as `MATRIX_HAND_LAYOUT`, so the library (and any cache keyed by its
         // source) is the one for that layout.
-        let (combined, [hand_layout, wide_steps, narrow_tile]) =
+        let (combined, [hand_layout, wide_steps, narrow_tile, short_tile]) =
             mpp_source(device, probe.unwrap_or(""))?;
         let library = device.compile(&combined)?;
         let pipeline = |name: &str| device.pipeline(&library, name);
@@ -1568,6 +1637,20 @@ impl KernelSet {
                         .map(move |group| (format!("{stem}_b{bits}_g{group}"), Some(*group)))
                 }),
             )
+        };
+        // the tiles of 16 weight rows, a width of `AFFINE_SHORT_BITS` each, where the device takes them
+        let short_tiles = |stem: &str| {
+            short_tile
+                .then(|| {
+                    ByHeader::build(
+                        device,
+                        &library,
+                        AFFINE_SHORT_BITS
+                            .iter()
+                            .map(|bits| (format!("{stem}_b{bits}"), None)),
+                    )
+                })
+                .transpose()
         };
         let mpp = {
             (|| -> Result<MppKernels, MetalError> {
@@ -1741,6 +1824,9 @@ impl KernelSet {
                             .iter()
                             .map(|bits| (format!("nax_decode_affine_s8_b{bits}"), None)),
                     )?,
+                    nax_decode_affine_short: short_tiles("nax_decode_affine_short")?,
+                    nax_short_read_down: short_tiles("nax_short_read_down")?,
+                    nax_short_read_up: short_tiles("nax_short_read_up")?,
                     nax_affine_gemm: by_header(
                         &tenta_execution_artifact::AFFINE_BITS,
                         "nax_affine_gemm",
@@ -3536,11 +3622,202 @@ impl KernelSet {
         self.gemv_nax_decode_spread(shape, tokens, simd_groups, weights, input, output)
     }
 
+    /// The 16-row tile an affine decode launch of `tokens` rows runs ([`AFFINE_SHORT_TILES`]); `None` where it runs the
+    /// 32-row one.
+    pub(crate) fn affine_short_tile(
+        &self,
+        shape: GemvShape,
+        tokens: u32,
+    ) -> Option<&MetalPipeline> {
+        let BlockFormat::Affine(setting) = shape.format() else {
+            return None;
+        };
+        let tiles = shape.rows().div_ceil(16) as usize * tokens.div_ceil(16) as usize;
+        if tiles > AFFINE_SHORT_TILES || self.product_split_of(shape) != NAXD_SPLIT_SMALL_AFFINE {
+            return None;
+        }
+        let width = AFFINE_SHORT_BITS
+            .iter()
+            .position(|bits| *bits == setting.bits())?;
+        self.mpp
+            .as_ref()?
+            .nax_decode_affine_short
+            .as_ref()?
+            .of(width, setting)
+    }
+
+    /// **Whether a few decode rows' read of the gated residual runs in two launches** ([`Self::short_read_down`],
+    /// [`Self::short_read_up`]) over the planes `down` (`[down | inject]`) and `up`: both affine and split eight ways, `up`
+    /// of a K of 256 (two of the eight K groups hold a step), four branches, on a device that takes the 16-row tile.
+    pub(crate) fn short_read_serves(
+        &self,
+        read: crate::stream_shape::StreamReadShape,
+        [down, up]: [GemvShape; 2],
+    ) -> bool {
+        let width = read.branches() * read.hidden();
+        let planes = [
+            (down, read.rank() + read.injects(), width),
+            (up, width, read.rank()),
+        ];
+        read.branches() == 4
+            && read.hidden().is_multiple_of(16)
+            && read.rank() == 256
+            && width.is_multiple_of(128)
+            && planes.into_iter().all(|(plane, rows, columns)| {
+                plane.rows() as usize == rows
+                    && plane.columns() as usize == columns
+                    && self.product_split_of(plane) == NAXD_SPLIT_SMALL_AFFINE
+                    && self
+                        .short_read_pipelines(plane)
+                        .is_some_and(|pipelines| pipelines.iter().all(Option::is_some))
+            })
+    }
+
+    /// The two launches of a read built for `plane`'s setting, `[down | inject]`'s and `up`'s.
+    fn short_read_pipelines(&self, plane: GemvShape) -> Option<[Option<&MetalPipeline>; 2]> {
+        let BlockFormat::Affine(setting) = plane.format() else {
+            return None;
+        };
+        let width = AFFINE_SHORT_BITS
+            .iter()
+            .position(|bits| *bits == setting.bits())?;
+        let mpp = self.mpp.as_ref()?;
+        Some(
+            [&mpp.nax_short_read_down, &mpp.nax_short_read_up]
+                .map(|family| family.as_ref()?.of(width, setting)),
+        )
+    }
+
+    /// The words of a read's launch over `plane`: `AffineGemmParams`, then `ShortReadParams`.
+    fn short_read_words(
+        read: crate::stream_shape::StreamReadShape,
+        plane: GemvShape,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> [MetalBinding<'static>; 2] {
+        [
+            MetalBinding::Inline(words(&[
+                read.rows() as u32,
+                plane.rows(),
+                plane.columns(),
+                plane.group_shift(),
+                setting.bits(),
+                setting.group() as u32,
+                NAXD_SPLIT_SMALL_AFFINE as u32,
+                affine_header(setting),
+            ])),
+            MetalBinding::Inline(words(&[
+                read.rank() as u32,
+                read.injects() as u32,
+                read.hidden() as u32,
+                (read.branches() as f32).to_bits(),
+            ])),
+        ]
+    }
+
+    /// A read's pipeline for `plane`, `at` 0 the `[down | inject]` launch and 1 the `up` one, refused by name where the
+    /// read does not run so.
+    fn short_read_at(
+        &self,
+        plane: GemvShape,
+        at: usize,
+    ) -> Result<(&MetalPipeline, tenta_execution_artifact::AffineResident), MetalError> {
+        match plane.format() {
+            BlockFormat::Affine(setting) => self
+                .short_read_pipelines(plane)
+                .and_then(|pipelines| Some((pipelines[at]?, setting))),
+            _ => None,
+        }
+        .ok_or_else(|| MetalError::InvalidShape {
+            kernel: "nax_short_read",
+            reason: format!("no 16-row tile reads {plane:?}"),
+        })
+    }
+
+    /// **A few decode rows' `[down | inject]` product with the mix's scalars in its epilogue** (`nax_short_read_down_t`):
+    /// over the normed stream's half copy, the `up` product's half operand `low` (`rank` a row) and the write scalars, the
+    /// words of [`Self::gemv_nax_decode`] then `stream_mix_scalars_f16`.
+    pub(crate) fn short_read_down<'a>(
+        &'a self,
+        read: crate::stream_shape::StreamReadShape,
+        plane: GemvShape,
+        weights: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        low: impl KernelOutput<'a>,
+        scalars: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (pipeline, setting) = self.short_read_at(plane, 0)?;
+        at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+        at_least("normed", normed.byte_len(), read.stream_bytes() / 2)?;
+        at_least("low", low.byte_len(), read.low_bytes() / 2)?;
+        at_least("scalars", scalars.byte_len(), read.scalar_bytes())?;
+        let [product, mix] = Self::short_read_words(read, plane, setting);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                normed.bind(),
+                low.bind(),
+                scalars.bind(),
+                product,
+                mix,
+            ],
+            [
+                (plane.rows() as usize).div_ceil(16),
+                read.rows().div_ceil(16),
+                1,
+            ],
+            [
+                fixed_threads(pipeline, NAXD_SPLIT_SMALL_AFFINE * SIMD_WIDTH)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **A few decode rows' `up` product with the block input in its epilogue** (`nax_short_read_up_t`): over the
+    /// activations `low` and the `f32` normed stream, the block input and its half copy, the words of
+    /// [`Self::gemv_nax_decode`] then `stream_mix_read_f16`.
+    pub(crate) fn short_read_up<'a>(
+        &'a self,
+        read: crate::stream_shape::StreamReadShape,
+        plane: GemvShape,
+        weights: impl KernelInput<'a>,
+        (low, normed): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (mixed, copy): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (pipeline, setting) = self.short_read_at(plane, 1)?;
+        at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+        at_least("low", low.byte_len(), read.low_bytes() / 2)?;
+        at_least("normed", normed.byte_len(), read.stream_bytes())?;
+        at_least("mixed", mixed.byte_len(), read.hidden_bytes())?;
+        at_least("copy", copy.byte_len(), read.hidden_bytes() / 2)?;
+        let [product, mix] = Self::short_read_words(read, plane, setting);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                low.bind(),
+                normed.bind(),
+                mixed.bind(),
+                copy.bind(),
+                product,
+                mix,
+            ],
+            [read.hidden() / 16, read.rows().div_ceil(16), 1],
+            [
+                fixed_threads(pipeline, NAXD_SPLIT_SMALL_AFFINE * SIMD_WIDTH)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
     /// **The decode tile of an affine step** (MLX 2-8 bit): the K groups of the prompt product's order for the same
     /// split (`product_split`: eight for a matrix of at most [`NAXD_SMALL_BYTES`], four above, and one, the tile of
     /// [`Self::gemv_nax_decode_affine_one`], for a matrix of [`AFFINE_ONE_ACCUMULATOR`]), a SIMD group a K
     /// group, each run of 32 k two 16 x 32 x 16 operations, so a row's bits are the prompt product's
-    /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
+    /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`). A launch of few tiles of the eight-way split runs
+    /// them over 16 weight rows ([`Self::affine_short_tile`]), the same bits.
     /// A width that is not whole 128-wide steps has no tile and takes the prompt product.
     #[allow(clippy::too_many_arguments)]
     fn gemv_nax_decode_affine<'a>(
@@ -3574,14 +3851,17 @@ impl KernelSet {
                 kernel: "gemv_nax_decode",
                 reason: format!("an affine width of {bits} bits has no decode tile"),
             })?;
+        let short = self.affine_short_tile(shape, tokens);
         let pipeline = match split {
             NAXD_SPLIT => mpp
                 .nax_decode_affine
                 .at("gemv_nax_decode", width, setting)?,
-            NAXD_SPLIT_SMALL_AFFINE => {
-                mpp.nax_decode_affine_s8
-                    .at("gemv_nax_decode", width, setting)?
-            }
+            NAXD_SPLIT_SMALL_AFFINE => match short {
+                Some(short) => short,
+                None => mpp
+                    .nax_decode_affine_s8
+                    .at("gemv_nax_decode", width, setting)?,
+            },
             other => {
                 return Err(MetalError::InvalidShape {
                     kernel: "gemv_nax_decode",
@@ -3623,7 +3903,7 @@ impl KernelSet {
                 ])),
             ],
             [
-                (shape.rows() as usize).div_ceil(32),
+                (shape.rows() as usize).div_ceil(if short.is_some() { 16 } else { 32 }),
                 (tokens as usize).div_ceil(16),
                 1,
             ],

@@ -1874,3 +1874,86 @@ fn selected_prompt_attention_walk_speed() {
         );
     }
 }
+
+/// **The attention over heads of 256 is the kernel of any width, word for word**: at position zero, inside a block, where a row walks one
+/// split and where it walks two, over every block with the mask unread and under random masks, gated and ungated. Mutation: let the wide walk take a
+/// position past the row's own, or its columns in another order, and this fails.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_attention_over_heads_of_256_is_the_any_width_kernels_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let stream_kernels = compile(&opened);
+    let (heads, kv_heads, width) = (16_usize, 2_usize, 256_usize);
+    let (kv_width, row_values) = (kv_heads * width, heads * width);
+    let mut numbers = Numbers(0x5eed_2256);
+    for (first, count, every) in [
+        (0_usize, 1_usize, true),
+        (3, 6, true),
+        (250, 6, true),
+        (1_021, 6, true),
+        (2_600, 6, false),
+    ] {
+        let pool_blocks = (first + count) / POOL + 1;
+        let table: Vec<u32> = (0..pool_blocks).rev().map(|block| block as u32).collect();
+        let cache: Vec<u8> = (0..pool_blocks * POOL * kv_width)
+            .flat_map(|_| half_of(((numbers.next() % 1025) as f32 - 512.0) / 256.0).to_le_bytes())
+            .collect();
+        let (keys, values) = (upload(device, &cache), upload(device, &cache[..]));
+        let table = upload(device, &word_bytes(&table));
+        let mask_stride = qsa::mask_words(qsa::attended_blocks(first + count - 1));
+        let mut mask = vec![0_u32; count * mask_stride];
+        for row in 0..count {
+            let attended = qsa::attended_blocks(first + row);
+            for block in 0..attended {
+                if block + 1 == attended || numbers.next() & 1 == 1 {
+                    mask[row * mask_stride + block / 32] |= 1 << (block % 32);
+                }
+            }
+        }
+        let mask = upload(device, &word_bytes(&mask));
+        let passed = StreamRows::new(&[run(first, count, 0, 0)]).expect("a pass");
+        let rows_buffer = upload(device, &passed.bytes());
+        let query = upload(device, &bytes(&numbers.values(count * row_values, 1.0)));
+        let gate = upload(device, &bytes(&numbers.values(count * row_values, 3.0)));
+        let mut shape =
+            MaskedAttentionShape::new(heads, kv_heads, width, mask_stride).expect("a shape");
+        if every {
+            shape = shape.every_block();
+        }
+        for gated in [false, true] {
+            let shape = if gated {
+                shape.gated(width).expect("a gated shape")
+            } else {
+                shape
+            };
+            let answers = [false, true].map(|any| {
+                crate::stream_kernels::ANY_WIDTH.with(|asked| asked.set(any));
+                let mut output = zeroed(device, count * row_values * 4);
+                masked_attention(
+                    device,
+                    &stream_kernels,
+                    (shape, &passed, &rows_buffer),
+                    (&query, [&keys, &values], &table, &mask),
+                    &mut output,
+                    gated.then(|| MetalView::new(&gate, 0, gate.byte_len()).expect("the gates")),
+                );
+                bits(&floats(&output, count * row_values))
+            });
+            crate::stream_kernels::ANY_WIDTH.with(|asked| asked.set(false));
+            assert_eq!(
+                answers[0], answers[1],
+                "{count} rows from {first}, gated {gated}"
+            );
+            assert!(
+                answers[0]
+                    .iter()
+                    .all(|word| f32::from_bits(*word).is_finite()),
+                "{count} rows from {first}: finite rows"
+            );
+        }
+    }
+}

@@ -625,6 +625,11 @@ impl MaskedAttentionShape {
         Ok(())
     }
 
+    /// Whether the heads are as wide as the kernels take ([`MASKED_MOST_WIDTH`]): `stream_masked_attention_w256_f16` runs them.
+    pub(crate) const fn widest(&self) -> bool {
+        self.width as usize == MASKED_MOST_WIDTH
+    }
+
     /// `MaskedAttentionParams`: the scale is the oracle's `1 / sqrt(width)`.
     pub(crate) fn words(&self, rows: &StreamRows) -> Vec<u8> {
         let scale = 1.0_f32 / (self.width as f32).sqrt();

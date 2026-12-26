@@ -730,6 +730,7 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
         return;
     }
     let tokens = 37_usize;
+    let mut short_launches = 0_usize;
     for (bits, group, rows, columns, expected_split) in [
         (2_u32, 32_usize, 70_usize, 512_usize, 8_usize),
         (3, 128, 40, 896, 8),
@@ -766,6 +767,14 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
         (4, 64, 2_048, 6_144, 8),
         (4, 64, 2, 2_048, 8),
         (4, 64, 64, 1_024, 8),
+        // matrices of few rows, which run in tiles of 16 weight rows (`affine_short_tile`): Qwen4-35B-A3B's stream
+        // `[down | inject]`, its index, its key and value and its gates, and a row count that ends no such tile
+        (8, 64, 260, 8_192, 8),
+        (8, 64, 640, 2_048, 8),
+        (8, 128, 512, 2_048, 8),
+        (8, 64, 32, 2_048, 8),
+        (6, 64, 650, 2_048, 8),
+        (4, 32, 1_023, 4_096, 8),
     ] {
         let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
         let bytes = affine_resident(bits, group, rows, columns);
@@ -779,6 +788,10 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
             split, expected_split,
             "{bits} bits group {group} {rows}x{columns}: the split of the matrix"
         );
+        short_launches += [1, 2, 3, 5, 16, tokens]
+            .iter()
+            .filter(|&&count| kernels.affine_short_tile(gemv, count as u32).is_some())
+            .count();
         // some activations negative zero and some products cancelling, so a sum of a zero sign is reached
         let input: Vec<f32> = (0..tokens * columns)
             .map(|i| {
@@ -858,6 +871,12 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
             "affine {bits} bits group {group} {rows}x{columns} split {split}: decode tile equals the prompt product"
         );
     }
+    eprintln!("{short_launches} of the launches' shapes ran in tiles of 16 weight rows");
+    assert_eq!(
+        short_launches > 0,
+        crate::kernels::short_tile_of(&device).expect("the probe runs"),
+        "a device that takes the 16-row tile runs it for a matrix of few rows"
+    );
 }
 
 /// **The two routes of a product agree on both sides of the row limit that chooses between them** (the choice is by

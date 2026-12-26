@@ -1924,6 +1924,35 @@ impl HybridEngine {
                     this.half_given.set(gives);
                     this.qdq_pending.set(false);
                     this.i8_ready.set(false);
+                    } else if let Some([down, up]) = (decode_half && copy.is_none())
+                        .then(|| this.short_read_planes(lone, read, rows, shape))
+                        .flatten()
+                    {
+                    // (several decode rows) the two products with the launches behind them as their epilogues, the same
+                    // words; the norm's half copy is the first one's operand
+                    let (down_weights, up_weights) = (
+                        this.weights(arena, read.down_inject)?,
+                        this.weights(arena, read.up)?,
+                    );
+                    let (half, low, scalars, normed, mixed) = (
+                        slot(HALF),
+                        slot(LOW),
+                        slot(SCALARS),
+                        slot(NORMED),
+                        slot(BLOCK_INPUT),
+                    );
+                    batch.encode(move |set| {
+                        let ([half], [low, scalars]) = set.slots([half], [low, scalars])?;
+                        kernels.short_read_down(shape, down, down_weights, half, low, scalars)
+                    })?;
+                    batch.encode(move |set| {
+                        let ([low, normed], [mixed, half]) =
+                            set.slots([low, normed], [mixed, half])?;
+                        kernels.short_read_up(shape, up, up_weights, (low, normed), (mixed, half))
+                    })?;
+                    this.half_ready.set(false);
+                    this.half_given.set(gives && next_reads_half);
+                    this.qdq_pending.set(false);
                     } else {
                     this.stream_product(
                         &mut batch,
@@ -3996,6 +4025,35 @@ impl HybridEngine {
                         )
                     })?;
                 }
+                // (several decode rows, a prompt that reads half) the combine, the write and the next read's norm in one launch
+                if !routed_fused
+                    && !bf16
+                    && norm_half
+                    && !fold_stream
+                    && !two_launch_reads
+                    && StreamKernels::combine_write_norm_serves(routed_shape, read_shape)
+                {
+                    let (stream, scalars, normed) = (slot(STREAM), scalars_at, slot(NORMED));
+                    batch.encode(move |set| {
+                        let (
+                            [outputs, slot_of, weights, shared, gates, scalars],
+                            [stream, normed, half],
+                        ) = set.slots(
+                            [outputs, slot_of, weights, shared, gates, scalars],
+                            [stream, normed, half_slot],
+                        )?;
+                        sk.combine_write_norm(
+                            (routed_shape, read_shape),
+                            (outputs, slot_of, weights),
+                            (shared, gates),
+                            (scalars, gain(next)?),
+                            stream,
+                            (normed, half),
+                        )
+                    })?;
+                    this.half_given.set(true);
+                    continue;
+                }
                 let y = slot(Y);
                 if !routed_fused {
                     batch.encode(move |set| {
@@ -4457,6 +4515,35 @@ impl HybridEngine {
             .kernels
             .mix_read_product_serves(shape, read)
             .then_some(shape))
+    }
+
+    /// **The planes of a read that several decode rows run in two launches**
+    /// ([`crate::kernels::KernelSet::short_read_serves`]), `[down | inject]`'s and `up`'s: where the norm before it gave
+    /// its half copy and [`Self::stream_product`] would run both as decode tiles; `None` elsewhere.
+    fn short_read_planes(
+        &self,
+        lone: bool,
+        read: StreamRead,
+        tokens: u32,
+        shape: StreamReadShape,
+    ) -> Option<[GemvShape; 2]> {
+        let planes = [
+            (read.down_inject, shape.rank() + shape.injects()),
+            (read.up, shape.branches() * shape.hidden()),
+        ]
+        .map(|(plane, rows)| {
+            let format = format_of(plane.kind).ok()?;
+            let columns = u32::try_from(plane.columns).ok()?;
+            (self.product_reads_half(lone, plane, rows, tokens)
+                && self.decode_tile_takes(format, columns, tokens)
+                && plane.tensor_scale.to_bits() == 1.0_f32.to_bits())
+            .then(|| GemvShape::new(format, u32::try_from(rows).ok()?, columns).ok())
+            .flatten()?
+            .with_group_shift(plane.group_shift)
+            .ok()
+        });
+        let planes = [planes[0]?, planes[1]?];
+        (self.half_given.get() && self.kernels.short_read_serves(shape, planes)).then_some(planes)
     }
 
     /// Whether the int8 product runs `plane` on this pass ([`Self::encode_i8_product`]'s rule).

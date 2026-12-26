@@ -5326,3 +5326,96 @@ fn qwen4_35b_a3b_chained_rounds_are_the_plain_steps() {
         );
     }
 }
+
+/// **The groups of launches between two barriers of a Qwen4-35B-A3B pass, by its rows** (`--diagnostics apple-segments`,
+/// diagnostic, never a gate): a lone decode step and a verify of two, four, six and eight rows, each kept whole, forty of each
+/// behind a warm-up; a group is its own command buffer, so the sum is not a served time. Run it alone.
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn diagnostic_qwen4_35b_a3b_groups_by_rows() {
+    passes_by_rows(true);
+}
+
+/// The same passes whole, each a served pass's command buffers: what the groups' sum is read against. Run it alone.
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn diagnostic_qwen4_35b_a3b_passes_by_rows() {
+    passes_by_rows(false);
+}
+
+fn passes_by_rows(segments: bool) {
+    if crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        segments,
+        ..crate::diagnostics::AppleDiagnostics::default()
+    })
+    .is_err()
+    {
+        return;
+    }
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut engine = verify_engine(device, &landed, &arena, 3, None);
+    engine.set_lone_decode_row(true);
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let seat = engine
+        .acquire(device)
+        .expect("acquired")
+        .expect("a free seat");
+    engine.reserve(device, seat, 3_000).expect("the promise");
+    write_prompt(device, &arena, &mut engine, &mut side, seat, &code[..500]);
+    let mut at = 500;
+    for rows in [1_usize, 2, 4, 6, 8] {
+        let mut spans = Vec::new();
+        for turn in 0..48 {
+            if turn == 8 {
+                crate::device::segments_report();
+                spans.clear();
+            }
+            let tokens = &code[at..at + rows];
+            let begun = std::time::Instant::now();
+            if rows == 1 {
+                plain_step(
+                    device,
+                    &arena,
+                    &mut engine,
+                    &mut side,
+                    (seat, at, tokens[0]),
+                );
+            } else {
+                let keys: Vec<_> = (0..rows).map(|n| key(seat, tokens[n], at + n)).collect();
+                let staged = side.stage_verify(&keys).expect("the side rows");
+                engine.stage_side_rows(staged).expect("staged");
+                engine
+                    .verify_batch(
+                        device,
+                        &arena,
+                        &[(seat, at, tokens)],
+                        &vec![Pick::Greedy; rows],
+                    )
+                    .expect("a verify pass");
+                engine
+                    .commit_verified(device, seat, rows)
+                    .expect("the commit");
+                side.commit_kept(seat as u32, rows);
+            }
+            spans.push(begun.elapsed().as_secs_f64() * 1e3);
+            at += rows;
+        }
+        eprintln!(
+            "GROUPS rows {rows}: wall median {:.3} ms, groups {segments}",
+            median(&spans)
+        );
+        crate::device::segments_report();
+    }
+}
