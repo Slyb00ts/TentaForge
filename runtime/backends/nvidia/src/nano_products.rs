@@ -18,6 +18,7 @@ use crate::emitter::kernels::nemochonk::int8::{
     self, Int8Codes, Int8Out, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form,
 };
 use crate::emitter::kernels::nemochonk::router::nano_router_rows;
+use crate::emitter::kernels::nemochonk::small::{SmallRows, nano_small_rows};
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
@@ -67,6 +68,8 @@ struct Product {
     /// The router's program over rows in FP16, where the plan lets a prompt's products read codes and the file's router is
     /// BF16.
     halves: Option<Arc<LoadedKernel>>,
+    /// The program of a small matrix whose rows a prompt under the coded plan reads in more bits than a code has.
+    small: Option<(SmallRows, Arc<LoadedKernel>)>,
 }
 
 /// Matrices that read one input and write one behind another.
@@ -634,6 +637,18 @@ impl NanoFeedForward {
         let mut projections = BTreeMap::new();
         let mut largest = BRANCH_END;
         let router = nano_router_rows(target).map_err(|e| EngineError(format!("{e:?}")))?;
+        let mut smalls = BTreeMap::new();
+        let small_program = |of: SmallRows, known: &mut BTreeMap<_, Arc<LoadedKernel>>| {
+            if let Some(program) = known.get(&of) {
+                return Ok(Arc::clone(program));
+            }
+            let kernel = nano_small_rows(target, of).map_err(|e| EngineError(format!("{e:?}")))?;
+            let program = modules
+                .load(card, &kernel.descriptor, &kernel.image)
+                .map_err(|e| EngineError(format!("Nano small rows {of:?}: {e}")))?;
+            known.insert(of, Arc::clone(&program));
+            Ok::<_, EngineError>(program)
+        };
         // `codes` is whether the plan lets the matrix read rows of codes in a prompt block, and in a decode row.
         let mut product = |name: String,
                            out: Int8Out,
@@ -712,8 +727,17 @@ impl NanoFeedForward {
                 .then(|| modules.load(card, &router.descriptor, &router.image))
                 .transpose()
                 .map_err(|e| EngineError(e.to_string()))?;
+            // A small matrix that a prompt never reads in codes: the rates of a GDP layer, and the index of a sparse one.
+            let small = (arenas.prompt().codes.is_some() && !codes[0] && !up)
+                .then(|| SmallRows::of([code, cols as u32, rows as u32]))
+                .flatten();
+            let small = match small {
+                Some(of) => Some((of, small_program(of, &mut smalls)?)),
+                None => None,
+            };
             Ok(Product {
                 halves,
+                small,
                 function,
                 grid,
                 rows: rows as u32,

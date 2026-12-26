@@ -18,6 +18,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 pub mod partial;
+pub mod units;
 
 /// Most positions that a row attends to.
 const PICKS: u32 = 2048;

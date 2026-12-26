@@ -42,8 +42,11 @@ use crate::emitter::kernels::nemochonk::int8::{
     int8_product, int8_rows, int8_rows_grid, int8_views,
 };
 use crate::emitter::kernels::nemochonk::join::NANO_JOINED;
-use crate::emitter::kernels::nemochonk::residual::{CODE_ROW, HALF_ROW, NANO_PACKET_BYTES};
+use crate::emitter::kernels::nemochonk::residual::{
+    CODE_ROW, HALF_ROW, NANO_PACKET_BYTES, ResidualRows,
+};
 use crate::emitter::kernels::nemochonk::router::{ROUTER_TOKENS, nano_router_rows_grid};
+use crate::emitter::kernels::nemochonk::small::{RATE_ROWS, SmallRows, nano_small_rows_grid};
 use crate::emitter::kernels::nemochonk::sparse as index;
 use crate::engine::EngineError;
 use crate::kernel::{LaunchConfig, Target};
@@ -134,6 +137,15 @@ impl PromptShape {
             slices
         };
         Self { slices, ..self }
+    }
+
+    /// How the residual streams of these blocks lie. A prompt whose products read codes rounds them too; decode rows and the
+    /// exact plan keep the host's.
+    pub(in crate::nano_arena) const fn streams(self) -> ResidualRows {
+        match self.codes {
+            Some(Int8Codes::Eight) => ResidualRows::Bf16,
+            Some(Int8Codes::Sixteen) | None => ResidualRows::F32,
+        }
     }
 
     /// Most rows of one pass.
@@ -261,9 +273,6 @@ const RATES_AT: usize = QKV_AT + MIXED + RATES + RESULT;
 const KEPT_AT: usize = RATES_AT + RATES;
 const ROUTED_AT: usize = KEPT_AT + ROW_BYTES;
 const CODES_AT: usize = ROUTED_AT + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
-/// Bytes of the streams of one token.
-const TOKEN_STREAMS: usize = 3 * ROW_BYTES;
-
 /// Bytes of the widest input of one token in `codes`, the merged row of the sparse attention.
 const fn code_bytes(codes: Int8Codes) -> usize {
     codes.row_bytes(4096)
@@ -304,7 +313,7 @@ pub(in crate::nano_arena) const fn work(shape: PromptShape) -> usize {
     } else {
         0
     };
-    shared_work(shape) + (shape.lone() + 1) * shape.rows * TOKEN_STREAMS + waits
+    shared_work(shape) + (shape.lone() + 1) * shape.rows * shape.streams().bytes() + waits
 }
 
 /// Bytes of the scores of every row of a pass of decode rows, where they lie in its scratch, and all of it with the words
@@ -325,9 +334,9 @@ const _: () = assert!(BESIDE_AT.is_multiple_of(16) && BESIDE_CODES_AT.is_multipl
 
 /// The granules either form's scratch is charged as.
 const _: () = assert!(
-    (work(PromptShape::CODED) as u64).div_ceil(CLASS_GRANULE) == 197
-        && (work(PromptShape::CODED.sliced(2)) as u64).div_ceil(CLASS_GRANULE) == 301
-        && (work(PromptShape::CODED.sliced(MOST_SLICES)) as u64).div_ceil(CLASS_GRANULE) == 404
+    (work(PromptShape::CODED) as u64).div_ceil(CLASS_GRANULE) == 179
+        && (work(PromptShape::CODED.sliced(2)) as u64).div_ceil(CLASS_GRANULE) == 247
+        && (work(PromptShape::CODED.sliced(MOST_SLICES)) as u64).div_ceil(CLASS_GRANULE) == 314
         && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 24
 );
 
@@ -691,7 +700,7 @@ impl Block {
 
     /// Where the streams of the slice lie.
     const fn streams_at(&self) -> usize {
-        shared_work(self.shape) + self.slice * self.shape.rows * TOKEN_STREAMS
+        shared_work(self.shape) + self.slice * self.shape.rows * self.shape.streams().bytes()
     }
 
     /// Where the `part`-th of [`WAITS`] lies for the slice `slice` of a pass. A pass of one block has none.
@@ -700,7 +709,7 @@ impl Block {
         if shape.slices < 2 || slice >= shape.slices {
             return None;
         }
-        let mut at = shared_work(shape) + (shape.lone() + 1) * shape.rows * TOKEN_STREAMS;
+        let mut at = shared_work(shape) + (shape.lone() + 1) * shape.rows * shape.streams().bytes();
         let mut before = 0;
         while before < part {
             at += shape.most() * WAITS[before];
@@ -921,6 +930,8 @@ impl<'a> Planes<'a> {
                 continue;
             }
             let place = |v: &DeviceView<'_>| (v.address(), v.len() as u64);
+            let small = matrix.small.as_ref();
+            let small = small.filter(|_| block.shape.codes == Some(Int8Codes::Eight));
             let mut job = Job {
                 members: vec![member],
                 program: &matrix.function,
@@ -950,6 +961,22 @@ impl<'a> Planes<'a> {
                 job.program = program;
                 job.words = vec![count];
                 job.reads = Reads::Halves;
+            } else if let (Some(from), Some((of, program))) = (&floats, small) {
+                if (*of, matrix.rows) == (SmallRows::Rates, RATE_ROWS[1]) {
+                    // the launch over the matrix before it has both
+                    let both = jobs.last_mut().filter(|both| {
+                        both.members == [member - 1] && both.words.first() == Some(&RATE_ROWS[0])
+                    });
+                    let both = both.ok_or_else(invalid)?;
+                    both.members.push(member);
+                    both.further
+                        .push((job.weights, job.output, [matrix.rows, 0]));
+                    continue;
+                }
+                let views = [&job.weights, from, &job.output].map(DeviceView::len);
+                job.launch =
+                    nano_small_rows_grid(*of, [matrix.rows, count], views).ok_or_else(invalid)?;
+                job.program = program;
             } else if let (Some(_), Some((turned, program))) = (&floats, turned) {
                 // The copy that a few rows read has the bits of the file's rows.
                 job.weights = turned.weights()?;
@@ -1639,13 +1666,21 @@ impl NanoFeedForward {
         Ok(update)
     }
 
+    /// How the residual streams of a pass lie.
+    pub(in crate::nano_arena) fn stream_rows(&self, pass: NanoTurn) -> ResidualRows {
+        match pass {
+            NanoTurn::Row => ResidualRows::F32,
+            _ => self.several[pass.place()].shape.streams(),
+        }
+    }
+
     /// The residual streams of a block, `[tokens, 3, hidden]`.
     pub(in crate::nano_arena) fn streams(
         &self,
         pass: NanoTurn,
     ) -> Result<DeviceView<'_>, EngineError> {
         let block = &self.several[pass.place()];
-        let bytes = pass.tokens() * TOKEN_STREAMS;
+        let bytes = pass.tokens() * block.shape.streams().bytes();
         Ok(block.scratch.view(block.streams_at(), bytes)?)
     }
 
@@ -1655,7 +1690,7 @@ impl NanoFeedForward {
         pass: NanoTurn,
     ) -> Result<DeviceBuffer, EngineError> {
         let block = &self.several[pass.place()];
-        let bytes = pass.tokens() * TOKEN_STREAMS;
+        let bytes = pass.tokens() * block.shape.streams().bytes();
         Ok(block.scratch.alias(block.streams_at(), bytes)?)
     }
 
@@ -1837,7 +1872,7 @@ mod tests {
     #[test]
     fn every_block_layout_ends_inside_the_scratch() {
         let shapes = [PromptShape::EXACT, PromptShape::CODED];
-        assert_eq!(shapes.map(work), [50_266_112, 411_860_992]);
+        assert_eq!(shapes.map(work), [50_266_112, 374_112_256]);
         assert_eq!(
             [GATED_AT, RATES_AT, KEPT_AT, ROUTED_AT, CODES_AT],
             [12_288, 141_696, 142_080, 154_368, 159_488]
@@ -1853,7 +1888,7 @@ mod tests {
             } else {
                 (1, 0)
             };
-            let end = shared_work(shape) + shape.rows * (places * TOKEN_STREAMS + waits);
+            let end = shared_work(shape) + shape.rows * (places * shape.streams().bytes() + waits);
             assert_eq!((work(shape), shape.lone() + 1), (end, places));
         }
         assert_eq!(PromptShape::EXACT.sliced(MOST_SLICES).slices, 1);
@@ -1953,7 +1988,7 @@ mod tests {
             let packet_end = packet + tokens * NANO_PACKET_BYTES;
             assert!(latents < expanded && packet_end <= BESIDE_CODES_AT);
             let at = shared_work(PromptShape::ROWS);
-            let streams = at..at + tokens * TOKEN_STREAMS;
+            let streams = at..at + tokens * PromptShape::ROWS.streams().bytes();
             let of = |at: usize, bytes: usize| tokens * at..tokens * (at + bytes);
             let codes = Block::coded_at(tokens)..shared_work(PromptShape::ROWS);
             let (input, gate) = (of(ROW_AT, ROW_BYTES), of(QKV_AT + MIXED + RATES, RESULT));

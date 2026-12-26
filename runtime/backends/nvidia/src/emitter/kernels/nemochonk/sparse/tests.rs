@@ -4,6 +4,7 @@
 // Example: cargo test -p tenta-backend-nvidia --features nvidia nemochonk::sparse
 // =============================================================================
 
+use super::units::{index_units, index_units_grid};
 use super::*;
 
 #[test]
@@ -16,6 +17,9 @@ fn every_program_builds_without_other_memory() {
             assert_eq!(bounds.max_local_bytes, 0);
             assert!(bounds.static_shared_bytes <= 1088);
         }
+        let bounds = index_units(target).unwrap().descriptor.bounds;
+        assert_eq!(bounds.max_local_bytes, 0);
+        assert_eq!(bounds.static_shared_bytes, 2 * 18_432 + 18_432);
         // The squares of the widest row, and what the lanes find in them.
         let bounds = index_mean_wide(target).unwrap().descriptor.bounds;
         assert_eq!(bounds.max_local_bytes, 0);
@@ -36,6 +40,8 @@ fn a_launch_covers_every_row_and_position() {
     }
     assert_eq!(cache_rows_grid(7).unwrap().grid, [5, 7, 1]);
     assert_eq!(index_scan_grid(9, 2049).unwrap().grid, [65, 2, 1]);
+    assert_eq!(index_units_grid(17, 1025).unwrap().grid, [2, 2, 1]);
+    assert!(index_units_grid(0, 1).is_none() && index_units_grid(1, 0).is_none());
     assert_eq!(index_pick_grid(3).unwrap().grid, [3, 1, 1]);
     assert!(index_norm_grids(0, 128).is_none() && index_norm_grids(1, 64).is_none());
     assert!(cache_rows_grid(0).is_none());
@@ -470,12 +476,24 @@ mod card {
         weighed.fold(0., |sum, (dot, w)| dot.max(0.).mul_add(w * scale, sum))
     }
 
+    /// The most that the units may be off: what the rounded queries and the sums lose of the products' sizes.
+    fn slack(keys: &[f32], queries: &[f32], weights: &[f32]) -> f32 {
+        let sizes = queries.chunks(128).map(|query| {
+            let sizes = keys.iter().zip(query).map(|(k, q)| (k * q).abs());
+            sizes.sum::<f32>()
+        });
+        let weighed = sizes.zip(weights).map(|(size, w)| size * w.abs());
+        weighed.sum::<f32>() * 512f32.sqrt().recip() / 1024.
+    }
+
+    /// The exact program has the bits of the warp's order. That of the units has the same ones for a row alone and in any
+    /// group, next to the exact ones.
     #[test]
     #[ignore = "opens card 0"]
     fn a_position_scores_the_same_alone_and_in_any_group() {
         let mut bench = Bench::open();
-        let scan = bench.load(index_scan);
-        let visible = 300_usize;
+        let programs = [bench.load(index_scan), bench.load(index_units)];
+        let visible = 1_300_usize;
         let codes: Vec<u8> = (0..128 * visible)
             .map(|_| {
                 let bits = bench.next();
@@ -490,45 +508,82 @@ mod card {
         for (rows, &block) in codes.chunks(16 * 128).zip(&table) {
             pool[block as usize * BLOCK..][..rows.len()].copy_from_slice(rows);
         }
-        let (index, pool) = (bench.buffer(&codes), bench.buffer(&pool));
+        let mut plane = codes.clone();
+        plane.resize(blocks * 16 * 128, 0x7f);
+        let (index, pool) = (bench.buffer(&plane), bench.buffer(&pool));
         let table = bench.buffer(&bytes(table));
         let cases = [(&index, 16 * 128, 0), (&pool, BLOCK, table.address())];
         let keys: Vec<f32> = codes
             .iter()
             .map(|&code| crate::emitter::kernels::kv_e4m3::e4m3_decode_bits(code).unwrap())
             .collect();
-        for (rows, (index, block, table)) in [1, 7, 8, 16, 29]
-            .into_iter()
-            .flat_map(|rows| cases.map(|case| (rows, case)))
-        {
-            let queries = bench.row(512 * rows);
-            let weights = bench.row(4 * rows);
-            let places = [&queries, &weights].map(|v| bench.floats(v));
-            let scores = bench.buffer(&vec![0xff; 4 * rows * visible + 64]);
+        const MOST: usize = 29;
+        let queries = bench.row(512 * MOST);
+        let weights = bench.row(4 * MOST);
+        let places = [&queries, &weights].map(|v| bench.floats(v));
+        // `rows` rows from the `first` on, over the first `seen` positions.
+        let run = |units: bool, [first, rows, seen]: [usize; 3], case| {
+            let (index, block, table): (&DeviceBuffer, usize, u64) = case;
+            let queries = places[0].view(2048 * first, 2048 * rows).unwrap();
+            let weights = places[1].view(16 * first, 16 * rows).unwrap();
+            let scores = bench.buffer(&vec![0xff; 4 * rows * seen + 64]);
             let args = [
                 Arg::Ptr(index),
-                Arg::Ptr(&places[0]),
-                Arg::Ptr(&places[1]),
+                Arg::View(&queries),
+                Arg::View(&weights),
                 Arg::Ptr(&scores),
                 Arg::U32(rows as u32),
-                Arg::U32(visible as u32),
-                Arg::U32(visible as u32),
+                Arg::U32(seen as u32),
+                Arg::U32(seen as u32),
                 Arg::U32(block as u32),
                 Arg::U64(table),
             ];
-            let grid = index_scan_grid(rows as u32, visible as u32).unwrap();
-            scan.launch(&grid, &args, None).unwrap();
-            let found = bench.words(&scores);
-            assert!(found[rows * visible..].iter().all(|&w| w == u32::MAX));
-            for (i, found) in found[..rows * visible].iter().enumerate() {
-                let (row, position) = (i / visible, i % visible);
-                let expected = score(
-                    &keys[128 * position..][..128],
-                    &queries[512 * row..][..512],
-                    &weights[4 * row..][..4],
+            let grid = if units {
+                index_units_grid(rows as u32, seen as u32)
+            } else {
+                index_scan_grid(rows as u32, seen as u32)
+            };
+            let program = &programs[usize::from(units)];
+            program.launch(&grid.unwrap(), &args, None).unwrap();
+            let mut found = bench.words(&scores);
+            assert!(found[rows * seen..].iter().all(|&w| w == u32::MAX));
+            found.truncate(rows * seen);
+            found
+        };
+        let alone: Vec<Vec<u32>> = (0..MOST)
+            .map(|row| run(true, [row, 1, visible], cases[0]))
+            .collect();
+        for (rows, seen, case) in [1, 7, 16, MOST]
+            .into_iter()
+            .flat_map(|rows| [1, 300, visible].map(|seen| (rows, seen)))
+            .flat_map(|(rows, seen)| cases.map(|case| (rows, seen, case)))
+        {
+            let [exact, units] = [false, true].map(|units| run(units, [0, rows, seen], case));
+            for (i, (exact, units)) in exact.iter().zip(units).enumerate() {
+                let (row, position) = (i / seen, i % seen);
+                let keys = &keys[128 * position..][..128];
+                let (queries, weights) = (&queries[512 * row..][..512], &weights[4 * row..][..4]);
+                let expected = score(keys, queries, weights);
+                assert_eq!(*exact, expected.to_bits(), "row {row}, position {position}");
+                assert_eq!(
+                    units, alone[row][position],
+                    "row {row}, position {position}"
                 );
-                assert_eq!(*found, expected.to_bits(), "row {row}, position {position}");
+                let off = (f32::from_bits(units) - expected).abs();
+                assert!(
+                    off <= slack(keys, queries, weights),
+                    "row {row}, position {position}: {off} off {expected}"
+                );
             }
         }
+        // A value of a query that FP16 cannot hold leaves no score that is a number.
+        places[0]
+            .view(4, 4)
+            .unwrap()
+            .write(&1e6_f32.to_le_bytes())
+            .unwrap();
+        let found = run(true, [0, 2, 300], cases[0]);
+        let numbers = found.iter().filter(|&&w| f32::from_bits(w).is_finite());
+        assert_eq!(numbers.count(), 300);
     }
 }

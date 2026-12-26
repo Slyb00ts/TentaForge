@@ -768,7 +768,7 @@ impl PassRoad<Pass> for StageCard {
         }
         let rows = rows_of(pass);
         let streams = self.session.streams(self.session.prompt_turn(rows))?;
-        let seam = self.shared.prompts.seam(self.index, number, STREAMS * rows);
+        let seam = self.shared.prompts.seam(self.index, number, streams.len());
         seam.take(&streams, &self.link)
     }
 
@@ -799,7 +799,8 @@ impl PassRoad<Pass> for StageCard {
             .iter()
             .flat_map(|run| std::iter::repeat_n(run.life.into(), run.rows.len()));
         self.send_faults(&end, lives)?;
-        let seam = shared.prompts.seam(self.index, number, STREAMS * rows);
+        let bytes = self.session.stream_bytes(self.session.prompt_turn(rows));
+        let seam = shared.prompts.seam(self.index, number, bytes);
         if self.is_last() {
             let turn = self.session.prompt_turn(rows);
             let left = pass.iter().scan(0, |end, run| {
@@ -983,18 +984,19 @@ impl NanoSpan {
         let memory = SeatMemory::new(&places, record, maps.unwrap_or_default());
         let cache = sessions[0].seats().cache();
         let cache = cache.map(|cache| cache.alias(0, cache.len())).transpose()?;
-        let lane = |rows: usize, slots: usize| {
-            let ends: Vec<_> = cards.iter().map(|card| (card, STREAMS * rows)).collect();
+        let lane = |bytes: usize, slots: usize| {
+            let ends: Vec<_> = cards.iter().map(|card| (card, bytes)).collect();
             SpanLane::new(&ends, slots)
         };
         let faults = cards
             .iter()
             .map(|card| Faults::new(card, (slices * block_rows).max(GROUP_ROWS)));
+        let streams = sessions[0].stream_bytes(NanoTurn::Block(block_rows));
         let picked = (ROUNDS + 1) * most_groups(cards.len());
         let picked = (0..picked).map(|_| last.create_event());
         let shared = Arc::new(Shared {
-            groups: lane(GROUP_ROWS, GROUP_SLOTS)?,
-            prompts: lane(block_rows, SPAN_HANDOFF_SLOTS)?,
+            groups: lane(STREAMS * GROUP_ROWS, GROUP_SLOTS)?,
+            prompts: lane(streams, SPAN_HANDOFF_SLOTS)?,
             known: Known {
                 seats: Mutex::new(vec![Seat::default(); places.seats]),
                 lost: Mutex::new([false; UNSURE_ROWS]),
@@ -2767,8 +2769,9 @@ mod tests {
         let streams = span.ask(move |session| {
             let streams = session.streams(session.prompt_turn(rows))?;
             let read = |&row: &usize| {
-                let mut bytes = vec![0; STREAMS];
-                streams.view(row * STREAMS, STREAMS)?.read(&mut bytes)?;
+                let own = streams.len() / rows;
+                let mut bytes = vec![0; own];
+                streams.view(row * own, own)?.read(&mut bytes)?;
                 Ok(bytes)
             };
             behind

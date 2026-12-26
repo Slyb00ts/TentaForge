@@ -18,6 +18,7 @@ pub mod residual;
 pub mod route;
 pub mod router;
 mod serial;
+pub mod small;
 pub mod sparse;
 
 /// One warp owns one complete state row. Each lane holds four contiguous keys.

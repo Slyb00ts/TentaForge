@@ -19,6 +19,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Width of one hidden row and of one routed latent row.
 pub(super) const HIDDEN: u32 = 3072;
+const WIDTH: usize = HIDDEN as usize;
 pub(crate) const EXPERT_WIDTH: usize = 768;
 const LATENT: u32 = EXPERT_WIDTH as u32;
 /// Bytes of one read record of [`nano_residual`]: three stream coefficients,
@@ -49,16 +50,45 @@ fn launch(tokens: usize, lanes: u32) -> Option<LaunchConfig> {
     })
 }
 
+/// How the residual streams of a token lie between two turns, `[3, 3072]`. A turn computes in FP32 either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidualRows {
+    /// As the host keeps them.
+    F32,
+    /// Rounded once a turn, before it reads its rows of them. A stage of a span that begins with these streams therefore reads the
+    /// rows that one card does.
+    Bf16,
+}
+
+impl ResidualRows {
+    const fn size(self) -> u32 {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+        }
+    }
+
+    /// Bytes of the streams of one token.
+    pub const fn bytes(self) -> usize {
+        (3 * HIDDEN * self.size()) as usize
+    }
+}
+
 /// Exact byte views for one residual turn, in binding order: the streams, the
 /// update, the second update, the write record, the read records, the first
 /// row and the second row. The update's bytes give the token count, and every
 /// view but the records has that many rows.
-pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<LaunchConfig> {
+pub fn nano_residual_grid(
+    lie: ResidualRows,
+    bytes: [usize; 7],
+    terms: u32,
+    reads: u32,
+) -> Option<LaunchConfig> {
     let tokens = bytes[1] / (4 * HIDDEN as usize);
     let shape = launch(tokens, 512)?;
     let rows = tokens * 4 * HIDDEN as usize;
     let needs = [
-        3 * rows,
+        tokens * lie.bytes(),
         rows,
         rows,
         NANO_WRITE_BYTES,
@@ -75,7 +105,8 @@ pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<L
     (turns && bytes == needs).then_some(shape)
 }
 
-/// [`nano_residual_grid`] of the turn that leaves its rows in codes: the same views, the second row in FP16, and behind them
+/// [`nano_residual_grid`] of the turn that leaves its rows in codes: the same views, the streams in BF16 and the second row in
+/// FP16, and behind them
 /// the codes of either row and a word a token.
 pub fn nano_coded_residual_grid(
     bytes: [usize; 10],
@@ -95,6 +126,7 @@ pub fn nano_coded_residual_grid(
         raised,
     ] = bytes;
     let grid = nano_residual_grid(
+        ResidualRows::Bf16,
         [streams, update, extra, write, read, row, row],
         terms,
         reads,
@@ -108,9 +140,9 @@ pub fn nano_coded_residual_grid(
 /// What the program of a turn leaves of the rows that it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnRows {
-    /// Both in FP32.
-    Whole,
-    /// What a prompt's products read: the first in codes, and in FP32 where the turn is asked to, the second in codes and in
+    /// Both in FP32, over streams that lie as said.
+    Whole(ResidualRows),
+    /// What a prompt's products read, over streams in BF16: the first in codes, and in FP32 where the turn is asked to, the second in codes and in
     /// FP16. The codes are those of `int8_rows` over the FP32 row, bit for bit. Bind the codes of the first row, those of the
     /// second and the words of the tokens behind the other views, and behind the counts whether to leave the first row in FP32.
     /// A token whose rows the host would refuse, or whose second row FP16 cannot hold, raises its word too.
@@ -137,10 +169,10 @@ pub enum TurnRows {
 /// Invalid PTX or unsupported target.
 pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, EmitError> {
     let coded = leaves == TurnRows::Coded;
-    let name = if coded {
-        "nano_residual_coded"
-    } else {
-        "nano_residual"
+    let (name, lie) = match leaves {
+        TurnRows::Whole(ResidualRows::F32) => ("nano_residual", ResidualRows::F32),
+        TurnRows::Whole(ResidualRows::Bf16) => ("nano_residual_bf16", ResidualRows::Bf16),
+        TurnRows::Coded => ("nano_residual_coded", ResidualRows::Bf16),
     };
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([512, 1, 1])?;
@@ -179,6 +211,10 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
     let [cells, next] = [(); 2].map(|()| [six(), six(), six()]);
     let [rows, norms] = [(); 2].map(|()| [six(), six()]);
     let squares = six();
+    // What a value in BF16 passes through.
+    let mut threes =
+        |class| -> [[Reg; 6]; 3] { std::array::from_fn(|_| std::array::from_fn(|_| k.reg(class))) };
+    let [narrow, halves] = [RegClass::B32, RegClass::B16].map(&mut threes);
     let weights: [[Reg; 3]; 2] =
         std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
     k.line(format!("mov.u32 {lane}, %tid.x;"));
@@ -193,7 +229,7 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
     // Bytes of a value of the second row.
     let size = if coded { 2 } else { 4 };
     for (p, rows, size) in [
-        (streams, 3, 4),
+        (streams, 3, lie.size()),
         (update, 1, 4),
         (extra, 1, 4),
         (row, 1, 4),
@@ -238,7 +274,14 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
         load(&mut k, "", delta[i], update, column);
         load(&mut k, &two, second[i], extra, column);
         for (s, stream) in cells.iter().enumerate() {
-            load(&mut k, &some, stream[i], streams, 12288 * s + column);
+            let at = lie.size() as usize * (WIDTH * s + 512 * i);
+            match lie {
+                ResidualRows::F32 => load(&mut k, &some, stream[i], streams, at),
+                ResidualRows::Bf16 => {
+                    let half = &narrow[s][i];
+                    k.line(format!("{some}ld.global.u16 {half}, [{streams}+{at}];"));
+                }
+            }
         }
     }
     for stream in &next {
@@ -247,6 +290,12 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
         }
     }
     k.line(format!("@{none} bra read_streams;"));
+    if lie == ResidualRows::Bf16 {
+        for (cell, half) in cells.iter().flatten().zip(narrow.iter().flatten()) {
+            k.line(format!("shl.b32 {half}, {half}, 16;"));
+            k.line(format!("mov.b32 {cell}, {half};"));
+        }
+    }
     k.line(format!("@{keeps} bra keep_streams;"));
     for (d, value) in delta.iter().zip(second) {
         k.line(format!("@{both} add.rn.f32 {d}, {d}, {value};"));
@@ -268,8 +317,20 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
             }
         }
     }
-    k.line(format!("@!{reading} bra store_streams;"));
     k.label("read_streams")?;
+    if lie == ResidualRows::Bf16 {
+        for (v, (cell, half)) in next
+            .iter()
+            .flatten()
+            .zip(narrow.iter().flatten().zip(halves.iter().flatten()))
+        {
+            k.line(format!("cvt.rn.bf16.f32 {half}, {v};"));
+            k.line(format!("cvt.u32.u16 {cell}, {half};"));
+            k.line(format!("shl.b32 {cell}, {cell}, 16;"));
+            k.line(format!("mov.b32 {v}, {cell};"));
+        }
+    }
+    k.line(format!("@!{reading} bra store_streams;"));
     for (r, (columns, weights)) in rows.iter().zip(weights).enumerate() {
         if r == 1 {
             k.line(format!("@{single} bra sum_rows;"));
@@ -318,10 +379,12 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
     k.label("store_streams")?;
     for (s, stream) in next.iter().enumerate() {
         for (i, v) in stream.iter().enumerate() {
-            k.line(format!(
-                "st.global.f32 [{streams}+{}], {v};",
-                12288 * s + 2048 * i
-            ));
+            let at = lie.size() as usize * (WIDTH * s + 512 * i);
+            let store = match lie {
+                ResidualRows::F32 => format!("st.global.f32 [{streams}+{at}], {v};"),
+                ResidualRows::Bf16 => format!("st.global.b16 [{streams}+{at}], {};", halves[s][i]),
+            };
+            k.line(store);
         }
     }
     k.line(format!("@!{reading} bra left_streams;"));
@@ -377,8 +440,13 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
         }
     }
     k.label("check_rows")?;
-    k.line(format!("mov.f32 {part}, 0f7fc00000;"));
-    k.line(format!("@!{good} st.global.f32 [{streams}], {part};"));
+    if lie == ResidualRows::Bf16 {
+        k.line(format!("mov.u32 {token}, 0x7fc0;"));
+        k.line(format!("@!{good} st.global.u16 [{streams}], {token};"));
+    } else {
+        k.line(format!("mov.f32 {part}, 0f7fc00000;"));
+        k.line(format!("@!{good} st.global.f32 [{streams}], {part};"));
+    }
     if let Some(codes) = &codes {
         k.line(format!("mov.u32 {token}, 1;"));
         k.line(format!(

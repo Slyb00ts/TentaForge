@@ -442,9 +442,14 @@ impl NanoSession {
         self.ops.weights.layers()
     }
 
-    /// The streams of a pass, which the next one overwrites. Those of row `i` start `i` times 36,864 bytes behind.
+    /// The streams of a pass, which the next one overwrites, row after row.
     pub(super) fn streams(&self, pass: NanoTurn) -> Result<DeviceBuffer, EngineError> {
         self.ops.pass_streams(pass)
+    }
+
+    /// The bytes of them.
+    pub(super) fn stream_bytes(&self, pass: NanoTurn) -> usize {
+        self.ops.stream_bytes(pass)
     }
 
     /// Whether every seat of a pass stands where it may take these rows next, without any effect.

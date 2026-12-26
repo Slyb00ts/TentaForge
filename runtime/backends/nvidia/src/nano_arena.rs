@@ -763,12 +763,12 @@ struct Reserve {
 /// The card bytes that a later stage of a span takes for the streams of the stage before: the slots of the prompt passes
 /// and those of the decode groups.
 const fn inbox_bytes(prompt: PromptShape) -> u64 {
-    let [passes, groups] = [(prompt.rows, SPAN_HANDOFF_SLOTS), (GROUP_ROWS, GROUP_SLOTS)];
-    slot_bytes(passes) + slot_bytes(groups)
+    slot_bytes(prompt.streams().bytes() * prompt.rows, SPAN_HANDOFF_SLOTS)
+        + slot_bytes(STREAMS * GROUP_ROWS, GROUP_SLOTS)
 }
 
-const fn slot_bytes((rows, slots): (usize, usize)) -> u64 {
-    slots as u64 * ((STREAMS * rows) as u64).next_multiple_of(CLASS_GRANULE)
+const fn slot_bytes(bytes: usize, slots: usize) -> u64 {
+    slots as u64 * (bytes as u64).next_multiple_of(CLASS_GRANULE)
 }
 
 impl NanoSeatPlan {

@@ -268,7 +268,7 @@ fn four(k: &mut KernelBuilder, at: Reg, bytes: u32) -> [Reg; 4] {
     words
 }
 
-fn regs<const N: usize>(k: &mut KernelBuilder, class: RegClass) -> [Reg; N] {
+pub(super) fn regs<const N: usize>(k: &mut KernelBuilder, class: RegClass) -> [Reg; N] {
     std::array::from_fn(|_| k.reg(class))
 }
 

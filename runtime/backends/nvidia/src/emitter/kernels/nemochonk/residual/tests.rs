@@ -10,13 +10,19 @@ use std::collections::HashMap;
 use tenta_schedule::nemochonk as schedule;
 
 const TARGETS: [Target; 3] = [Target::Sm86, Target::Sm89, Target::Sm121a];
-const WIDTH: usize = HIDDEN as usize;
 const ROW: usize = 4 * WIDTH;
 const LATENT_ROW: usize = 4 * LATENT as usize;
 
 fn residual_views(tokens: usize, reads: u32) -> [usize; 7] {
     let rows = tokens * ROW;
     [3 * rows, rows, rows, 48, reads as usize * 12304, rows, rows]
+}
+
+/// [`residual_views`] over streams that lie so.
+fn lying_views(lie: ResidualRows, tokens: usize, reads: u32) -> [usize; 7] {
+    let mut views = residual_views(tokens, reads);
+    views[0] = tokens * lie.bytes();
+    views
 }
 
 fn latent_views(tokens: usize) -> [usize; 4] {
@@ -27,8 +33,10 @@ fn latent_views(tokens: usize) -> [usize; 4] {
 fn residual_and_latent_views_are_exact() {
     for tokens in [1, 2, 63, MOST_TOKENS] {
         let grid = [tokens as u32, 1, 1];
-        for reads in 0..=2 {
-            let views = residual_views(tokens, reads);
+        for (reads, lie) in
+            (0..=2).flat_map(|n| [ResidualRows::F32, ResidualRows::Bf16].map(|lie| (n, lie)))
+        {
+            let views = lying_views(lie, tokens, reads);
             // No turn neither writes the streams nor reads them.
             let (turns, never) = if reads == 0 {
                 (1..=2, [0, NANO_KEEP])
@@ -36,22 +44,24 @@ fn residual_and_latent_views_are_exact() {
                 (0..=NANO_KEEP, [NANO_KEEP + 1, u32::MAX])
             };
             for terms in turns {
-                let shape = nano_residual_grid(views, terms, reads).unwrap();
+                let shape = nano_residual_grid(lie, views, terms, reads).unwrap();
                 assert_eq!([shape.grid, shape.block], [grid, [512, 1, 1]]);
                 for (i, &size) in views.iter().enumerate() {
                     let below = size.wrapping_sub(1);
                     for wrong in [0, below, size + 1, size + ROW, usize::MAX] {
                         let mut bad = views;
                         bad[i] = wrong;
-                        assert!(wrong == size || nano_residual_grid(bad, terms, reads).is_none());
+                        assert!(
+                            wrong == size || nano_residual_grid(lie, bad, terms, reads).is_none()
+                        );
                     }
                 }
             }
             for terms in never {
-                assert!(nano_residual_grid(views, terms, reads).is_none());
+                assert!(nano_residual_grid(lie, views, terms, reads).is_none());
             }
             for wrong in [0, 1, 2, 3, u32::MAX] {
-                assert!(wrong == reads || nano_residual_grid(views, 1, wrong).is_none());
+                assert!(wrong == reads || nano_residual_grid(lie, views, 1, wrong).is_none());
             }
         }
         let views = latent_views(tokens);
@@ -66,7 +76,7 @@ fn residual_and_latent_views_are_exact() {
         }
     }
     for tokens in [0, MOST_TOKENS + 1] {
-        assert!(nano_residual_grid(residual_views(tokens, 1), 1, 1).is_none());
+        assert!(nano_residual_grid(ResidualRows::F32, residual_views(tokens, 1), 1, 1).is_none());
         assert!(nano_latent_grid(latent_views(tokens)).is_none());
     }
 }
@@ -77,7 +87,11 @@ fn residual_and_latent_views_are_exact() {
 fn residual_and_latent_keep_the_host_operations() {
     for target in TARGETS {
         for (module, lanes, stores) in [
-            (nano_residual(target, TurnRows::Whole).unwrap(), 512, 31),
+            (
+                nano_residual(target, TurnRows::Whole(ResidualRows::F32)).unwrap(),
+                512,
+                31,
+            ),
             (nano_latent(target).unwrap(), 256, 3),
         ] {
             let text = module.image.text();
@@ -173,6 +187,9 @@ fn compute(op: &str, a: [u64; 3]) -> u64 {
         "max.NaN.f32" => bits(x.max(y)),
         "abs.f32" => bits(x.abs()),
         "fma.rn.f32" => bits(x.mul_add(y, f32::from_bits(a[2] as u32))),
+        "cvt.rn.bf16.f32" => u64::from(rounded(x)),
+        "cvt.u32.u16" => a[0] & 0xffff,
+        "shl.b32" => (p << q) & 0xffff_ffff,
         "cvt.rn.f16.f32" => u64::from(tenta_quant::f32_to_fp16(x)),
         "bfe.u32" => p >> q & ((1 << a[2]) - 1),
         "mad.lo.u32" => (p * q + a[2]) & 0xffff_ffff,
@@ -261,7 +278,7 @@ impl<'a> Lane<'a> {
                 // A narrow store takes the low bits of its register.
                 words.truncate(match op.rsplit('.').next() {
                     Some("b8") => 1,
-                    Some("b16") => 2,
+                    Some("b16" | "u16") => 2,
                     _ => words.len(),
                 });
                 memory.at(to, words.len() as u64).copy_from_slice(&words);
@@ -272,6 +289,11 @@ impl<'a> Lane<'a> {
                 if let (true, &[name]) = (op.ends_with(".u64"), to) {
                     let word = memory.at(from, 8).try_into().unwrap();
                     self.held.insert(name, u64::from_le_bytes(word));
+                    continue;
+                }
+                if let (true, &[name]) = (op.ends_with(".u16"), to) {
+                    let word = memory.at(from, 2).try_into().unwrap();
+                    self.held.insert(name, u64::from(u16::from_le_bytes(word)));
                     continue;
                 }
                 let words = memory.at(from, 4 * to.len() as u64).as_chunks::<4>().0;
@@ -416,11 +438,42 @@ fn assert_same(actual: &[f32], expected: &[f32], case: &str) {
     }
 }
 
+/// The BF16 bits next to a value, a tie's even.
+fn rounded(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7fff;
+    }
+    let bits = v.to_bits();
+    let up = (bits & 0xffff) + ((bits >> 16) & 1) > 0x8000;
+    ((bits >> 16) + u32::from(up)) as u16
+}
+
+/// Streams as they lie, and back.
+fn laid(lie: ResidualRows, streams: &[f32]) -> Vec<u8> {
+    match lie {
+        ResidualRows::F32 => bytes(streams),
+        ResidualRows::Bf16 => streams
+            .iter()
+            .flat_map(|v| rounded(*v).to_le_bytes())
+            .collect(),
+    }
+}
+
+/// What a turn leaves of streams, before it reads its rows of them.
+fn left(lie: ResidualRows, streams: &mut [f32]) {
+    if lie == ResidualRows::Bf16 {
+        for v in streams {
+            *v = f32::from_bits(u32::from(rounded(*v)) << 16);
+        }
+    }
+}
+
 /// One residual turn over one scratch buffer, as the operators leave it: the updates lie at `places`, the first
 /// rows go to the scratch start and the second ones behind every update. A block multiplies the places of one row by
 /// its token count. The streams give that count.
 struct Turn {
     memory: Memory,
+    lie: ResidualRows,
     args: [u64; 9],
     tokens: usize,
 }
@@ -429,10 +482,20 @@ const KEPT: usize = 96 * 1024;
 
 impl Turn {
     fn new(streams: &[f32], constants: [&[f32]; 2], places: [usize; 2], shape: [u32; 2]) -> Self {
+        Self::lying(ResidualRows::F32, streams, constants, places, shape)
+    }
+
+    fn lying(
+        lie: ResidualRows,
+        streams: &[f32],
+        constants: [&[f32]; 2],
+        places: [usize; 2],
+        shape: [u32; 2],
+    ) -> Self {
         let [write, read] = constants;
         let tokens = streams.len() / (3 * WIDTH);
         let mut memory = Memory::new((LINES_AT + 2 * LINES) as usize);
-        let streams = memory.add(bytes(streams));
+        let streams = memory.add(laid(lie, streams));
         let scratch = memory.add(vec![0xaa; tokens * (KEPT + ROW)]);
         let write = memory.add(bytes(write));
         let read = memory.add(bytes(read));
@@ -440,6 +503,7 @@ impl Turn {
         let [terms, reads] = shape.map(u64::from);
         Self {
             memory,
+            lie,
             tokens,
             args: [
                 streams,
@@ -457,10 +521,23 @@ impl Turn {
 
     fn run(&mut self, target: Target, backwards: bool) {
         let [terms, reads] = [self.args[7], self.args[8]].map(|n| n as u32);
-        let views = residual_views(self.tokens, reads);
-        let grid = nano_residual_grid(views, terms, reads).unwrap();
-        let kernel = nano_residual(target, TurnRows::Whole).unwrap();
+        let views = lying_views(self.lie, self.tokens, reads);
+        let grid = nano_residual_grid(self.lie, views, terms, reads).unwrap();
+        let kernel = nano_residual(target, TurnRows::Whole(self.lie)).unwrap();
         interpret(&kernel, &grid, &self.args, &mut self.memory, backwards);
+    }
+
+    /// The first `count` values of the streams.
+    fn streams(&mut self, count: usize) -> Vec<f32> {
+        let at = self.args[0];
+        if self.lie == ResidualRows::F32 {
+            return self.memory.row(at, count);
+        }
+        let value = |i: u64| {
+            let raw = self.memory.at(at + 2 * i, 2).try_into().unwrap();
+            f32::from_bits(u32::from(u16::from_le_bytes(raw)) << 16)
+        };
+        (0..count as u64).map(value).collect()
     }
 }
 
@@ -476,7 +553,7 @@ fn read_records(reads: &[(Vec<f32>, Vec<f32>)]) -> Vec<f32> {
 #[test]
 fn a_residual_turn_has_the_schedules_bits() {
     let mut noise = Noise(176);
-    for (case, (tokens, terms, reads, places, range)) in [
+    for (case, (lie, (tokens, terms, reads, places, range))) in [
         (1, 0, 1, [0; 2], 3.),
         (1, 0, 2, [20_480; 2], 3.),
         (1, 1, 1, [61_440; 2], 3.),
@@ -492,9 +569,11 @@ fn a_residual_turn_has_the_schedules_bits() {
         (2, 2, 2, [33_792, 49_152], 1e-39),
     ]
     .into_iter()
+    .flat_map(|case| [ResidualRows::F32, ResidualRows::Bf16].map(|lie| (lie, case)))
     .enumerate()
     {
-        let old = noise.row(tokens * 3 * WIDTH, range);
+        let mut old = noise.row(tokens * 3 * WIDTH, range);
+        left(lie, &mut old);
         let mix = noise.row(9, 0.75);
         let gain = noise.row(3, 0.75);
         let records: Vec<_> = (0..reads)
@@ -511,12 +590,13 @@ fn a_residual_turn_has_the_schedules_bits() {
         let mut expected = Vec::new();
         let mut rows = vec![Vec::new(); records.len()];
         for (old, update) in old.chunks(3 * WIDTH).zip(update.chunks(WIDTH)) {
-            let streams = if terms == 0 {
+            let mut streams = if terms == 0 {
                 [update.try_into().unwrap(); 3]
             } else {
                 let old = std::array::from_fn(|s| &old[s * WIDTH..][..WIDTH]);
                 schedule::write_streams(old, &mix, &gain, update).unwrap()
             };
+            left(lie, streams.as_flattened_mut());
             let now = streams.each_ref().map(|row| row.as_slice());
             for (rows, (c, gain)) in rows.iter_mut().zip(&records) {
                 rows.extend(schedule::read_streams(now, c, gain).unwrap());
@@ -526,13 +606,13 @@ fn a_residual_turn_has_the_schedules_bits() {
         let constants = [[mix, gain].concat(), read_records(&records)];
         for backwards in [false, true] {
             let constants = constants.each_ref().map(Vec::as_slice);
-            let mut turn = Turn::new(&old, constants, places, [terms, reads]);
+            let mut turn = Turn::lying(lie, &old, constants, places, [terms, reads]);
             for (at, update) in [turn.args[1], turn.args[2]].into_iter().zip(&updates) {
                 turn.memory.write(at, update);
             }
             turn.run(TARGETS[case % 3], backwards);
-            let [streams, _, _, _, _, first, second, ..] = turn.args;
-            let found = turn.memory.row(streams, expected.len());
+            let [_, _, _, _, _, first, second, ..] = turn.args;
+            let found = turn.streams(expected.len());
             assert_same(&found, &expected, &format!("streams {case}"));
             for (at, row) in [first, second].into_iter().zip(&rows) {
                 let found = turn.memory.row(at, row.len());
@@ -546,19 +626,19 @@ fn a_residual_turn_has_the_schedules_bits() {
                 continue;
             }
             // Two stages of a span share the turn: one writes the streams and the next reads them.
-            let mut stage = Turn::new(&old, [constants[0], &[]], places, [terms, 0]);
+            let mut stage = Turn::lying(lie, &old, [constants[0], &[]], places, [terms, 0]);
             for (at, update) in [stage.args[1], stage.args[2]].into_iter().zip(&updates) {
                 stage.memory.write(at, update);
             }
-            let left = stage.memory.row(stage.args[5], WIDTH);
+            let before = stage.memory.row(stage.args[5], WIDTH);
             stage.run(TARGETS[case % 3], backwards);
-            let handed = stage.memory.row(stage.args[0], expected.len());
+            let handed = stage.streams(expected.len());
             assert_same(&handed, &expected, &format!("handed streams {case}"));
             let after = stage.memory.row(stage.args[5], WIDTH);
-            assert_same(&after, &left, &format!("a turn without reads {case}"));
-            let mut stage = Turn::new(&handed, constants, places, [NANO_KEEP, reads]);
+            assert_same(&after, &before, &format!("a turn without reads {case}"));
+            let mut stage = Turn::lying(lie, &handed, constants, places, [NANO_KEEP, reads]);
             stage.run(TARGETS[case % 3], backwards);
-            let found = stage.memory.row(stage.args[0], expected.len());
+            let found = stage.streams(expected.len());
             assert_same(&found, &expected, &format!("kept streams {case}"));
             for (at, row) in [stage.args[5], stage.args[6]].into_iter().zip(&rows) {
                 let found = stage.memory.row(at, row.len());
@@ -568,7 +648,7 @@ fn a_residual_turn_has_the_schedules_bits() {
     }
 }
 
-/// A turn that leaves codes has the streams and the first row of the other one, codes of either row as `int8_rows` makes them
+/// A turn that leaves codes has the streams and the first row of the other one over streams in BF16, codes of either row as `int8_rows` makes them
 /// of its FP32 values, and the second row rounded to FP16. A value that no code or no FP16 stands for raises its token's word.
 #[test]
 fn a_coded_turn_has_the_codes_of_its_rows() {
@@ -598,7 +678,13 @@ fn a_coded_turn_has_the_codes_of_its_rows() {
         let places = [16_384; 2];
         let update = noise.row(tokens * WIDTH, range);
         let turn = || {
-            let mut turn = Turn::new(&old, [&write, &reads_of], places, [terms, reads]);
+            let mut turn = Turn::lying(
+                ResidualRows::Bf16,
+                &old,
+                [&write, &reads_of],
+                places,
+                [terms, reads],
+            );
             turn.memory.write(turn.args[1], &update);
             turn
         };
@@ -611,7 +697,7 @@ fn a_coded_turn_has_the_codes_of_its_rows() {
             let [halves, codes, kept_codes] =
                 [HALF_ROW, CODE_ROW, CODE_ROW].map(|bytes| own.memory.add(blank(bytes)));
             let raised = own.memory.add(vec![0; 4 * tokens]);
-            let views = residual_views(tokens, reads);
+            let views = lying_views(ResidualRows::Bf16, tokens, reads);
             let views = views[..6].to_vec();
             let behind = [HALF_ROW, CODE_ROW, CODE_ROW, 4].map(|bytes| tokens * bytes);
             let views: [usize; 10] = [views, behind.to_vec()].concat().try_into().unwrap();
@@ -633,7 +719,7 @@ fn a_coded_turn_has_the_codes_of_its_rows() {
             };
             let streams = [&mut plain, &mut own].map(|turn| {
                 let at = turn.args[0];
-                raw(&mut turn.memory, at, tokens * 3 * ROW)
+                raw(&mut turn.memory, at, tokens * ResidualRows::Bf16.bytes())
             });
             let refused = raw(&mut own.memory, raised, 4 * tokens);
             let refused: Vec<_> = refused
@@ -725,7 +811,12 @@ fn a_refused_row_stays_refused() {
         (512, f32::INFINITY),
         (WIDTH - 1, f32::NAN),
     ] {
-        for refused in [0, 1] {
+        for (refused, lie) in [
+            (0, ResidualRows::F32),
+            (1, ResidualRows::F32),
+            (0, ResidualRows::Bf16),
+            (1, ResidualRows::Bf16),
+        ] {
             // Only one of the two reads sees the value, and only through its own coefficients.
             let mut records = [good.clone(), good.clone()];
             records[1 - refused].0 = vec![0.; 3];
@@ -737,21 +828,25 @@ fn a_refused_row_stays_refused() {
             assert!(host(refused).is_none());
             assert_eq!(host(1 - refused).is_some(), finite);
             let constants = read_records(&records);
-            let mut turn = Turn::new(&[0.; 3 * WIDTH], [&write, &constants], [0; 2], [0, 2]);
-            let [streams, scratch] = [turn.args[0], turn.args[5]];
+            let none = [0.; 3 * WIDTH];
+            let mut turn = Turn::lying(lie, &none, [&write, &constants], [0; 2], [0, 2]);
+            let scratch = turn.args[5];
             turn.memory.write(scratch, &bad);
             turn.run(Target::Sm86, false);
-            assert!(turn.memory.row(streams, 1)[0].is_nan(), "{value} {at}");
+            let left = turn.streams(3 * WIDTH);
+            assert!(left[0].is_nan(), "{value} {at}");
 
-            let left = turn.memory.row(streams, 3 * WIDTH);
             let next = [good.clone(), good.clone()];
             let constants = read_records(&next);
-            let mut turn = Turn::new(&left, [&write, &constants], [0; 2], [1, 2]);
+            let mut turn = Turn::lying(lie, &left, [&write, &constants], [0; 2], [1, 2]);
             turn.memory.write(turn.args[5], &update);
             turn.run(Target::Sm86, false);
+            let streams = turn.streams(3 * WIDTH);
             for s in 0..3 {
-                let first = turn.memory.row(streams + (s * ROW) as u64, 1)[0];
-                assert!(first.is_nan(), "{value} {at}: stream {s} forgot it");
+                assert!(
+                    streams[s * WIDTH].is_nan(),
+                    "{value} {at}: stream {s} forgot it"
+                );
             }
             for row in [turn.args[5], turn.args[6]] {
                 assert!(!turn.memory.row(row, 1)[0].is_finite(), "{value} {at}");

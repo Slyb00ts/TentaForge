@@ -11,6 +11,7 @@ use crate::emitter::kernels::nemochonk::sparse::partial::units::{
 use crate::emitter::kernels::nemochonk::sparse::partial::whole::{
     TILE_PEAKS, TILE_SCORES, nano_row_grids, nano_row_scores, nano_row_sums,
 };
+use crate::emitter::kernels::nemochonk::sparse::units::{index_units, index_units_grid};
 use crate::emitter::kernels::nemochonk::sparse::{
     cache_rows, cache_rows_grid, fold, fold_grid, index_pick, index_pick_grid, index_scan,
     index_scan_grid,
@@ -398,8 +399,8 @@ struct Programs {
     few: [Arc<LoadedKernel>; 2],
     /// More rows, for the same bits: their scores, and their sums.
     rows: [Arc<LoadedKernel>; 2],
-    /// Any rows in the order of the units.
-    units: Option<Arc<LoadedKernel>>,
+    /// Any rows in the order of the units, and before that the index scores of those that pick.
+    units: Option<[Arc<LoadedKernel>; 2]>,
 }
 
 /// Rows of a staged pass that go through a layer together.
@@ -458,7 +459,11 @@ impl SeatAttention {
                 pick: load(index_pick)?,
                 few: [load(|target| nano_partial(target, false))?, load(fold)?],
                 rows: [load(nano_row_scores)?, load(nano_row_sums)?],
-                units: shape.units.then(|| load(nano_row_attend)).transpose()?,
+                units: if shape.units {
+                    Some([load(nano_row_attend)?, load(index_units)?])
+                } else {
+                    None
+                },
             },
             work,
             shape,
@@ -762,7 +767,12 @@ impl SeatAttention {
             let table = self.at.tables + scan.seat * self.at.table;
             let table = self.work.view(table, self.at.table)?.address();
             let [rows, visible] = [rows, scan.visible].map(|n| n as u32);
-            let grid = index_scan_grid(rows, visible).ok_or_else(invalid)?;
+            let (program, grid) = match (self.order, &self.programs.units) {
+                (RowOrder::Tiles, _) => (&self.programs.scan, index_scan_grid(rows, visible)),
+                (RowOrder::Units, Some([_, scores])) => (scores, index_units_grid(rows, visible)),
+                (RowOrder::Units, None) => return Err(invalid()),
+            };
+            let grid = grid.ok_or_else(invalid)?;
             let args = [
                 Arg::View(&cache.planes[2]),
                 Arg::View(&queries),
@@ -774,10 +784,7 @@ impl SeatAttention {
                 Arg::U32(cache.block as u32),
                 Arg::U64(table),
             ];
-            self.programs
-                .scan
-                .launch(&grid, &args, None)
-                .map_err(error)?;
+            program.launch(&grid, &args, None).map_err(error)?;
         }
         let rows = group.rows.len();
         let scores = self.work.view(behind, self.work.len() - behind)?;
@@ -797,7 +804,7 @@ impl SeatAttention {
         [queries, out]: [&DeviceView<'_>; 2],
         cache: &CachePlanes<'_>,
     ) -> Result<(), EngineError> {
-        let program = self.programs.units.as_ref().ok_or_else(invalid)?;
+        let [program, _] = self.programs.units.as_ref().ok_or_else(invalid)?;
         let lists = self.work.view(0, self.listed(group))?;
         let lanes = self.lanes(group)?;
         let faults = self.faults(group.rows.clone())?;
@@ -1260,7 +1267,11 @@ mod tests {
                 pairs.map(|(a, b)| square(*a, *b)).sum::<f64>()
             };
             let far = off(|a, b| f64::from(a - b).powi(2)) / off(|_, b| f64::from(b).powi(2));
-            assert!(far.sqrt() < 2e-3, "the orders differ by {}", far.sqrt());
+            // The index scores in FP16 too, so of positions that score nearly alike at the cut it may read another one.
+            // These keys are noise and all their positions weigh much alike, which makes one position a visible part.
+            let picks = runs.iter().any(|run| run.first + run.rows > 2048);
+            let bound = if picks { 3e-2 } else { 2e-3 };
+            assert!(far.sqrt() < bound, "the orders differ by {}", far.sqrt());
             let rows = runs
                 .iter()
                 .flat_map(|r| (0..r.rows).map(|i| run(r.seat, r.first + i, 1)));
