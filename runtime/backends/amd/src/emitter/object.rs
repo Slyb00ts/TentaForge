@@ -7683,7 +7683,7 @@ fn nano_int16_mxfp4_up_spec() -> ModuleSpec {
 }
 fn nano_int8_mxfp4_turned_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001d,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_int8_mxfp4_turned_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-int8-mxfp4-turned-v1", b"gfx1201-nanoi8ml")
     }

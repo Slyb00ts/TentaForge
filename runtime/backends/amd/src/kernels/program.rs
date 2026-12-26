@@ -1208,7 +1208,7 @@ pub enum Program {
     NanoInt16Q8Up,
     NanoInt16Mxfp4,
     NanoInt16Mxfp4Up,
-    /// `NanoInt8Mxfp4` over a matrix that lies by its columns (`tenta_execution_artifact::turn_mxfp4_tiles`): 64 matrix rows by up to 64 token rows a wave.
+    /// `NanoInt8Mxfp4` over a matrix that lies by its columns (`tenta_execution_artifact::turn_mxfp4_tiles`).
     NanoInt8Mxfp4Turned,
     /// `NanoInt16Mxfp4` over such a matrix, of which it reads the columns of the live neurons of up to four token rows.
     NanoInt16Mxfp4Live,
@@ -3431,6 +3431,7 @@ impl Program {
             Self::NanoInt8Q8
             | Self::NanoInt8Q8Up
             | Self::NanoInt8Mxfp4
+            | Self::NanoInt8Mxfp4Turned
             | Self::NanoInt8Mxfp4Up
             | Self::NanoInt8Q6kUp
             | Self::NanoInt8Q5kUp
@@ -3453,7 +3454,6 @@ impl Program {
             Self::NanoInt16Q8Up => 32,
             Self::NanoInt16Mxfp4 => 32,
             Self::NanoInt16Mxfp4Up => 32,
-            Self::NanoInt8Mxfp4Turned => 32,
             Self::NanoInt16Mxfp4Live => 32,
             Self::NanoInt16Q6k => 32,
             Self::NanoInt16Q6kUp => 32,
@@ -3883,9 +3883,11 @@ impl Program {
             Self::NanoExpertTiles => 0,
             Self::NanoWideTiles => 0,
             Self::NanoInt8Quantize => 0,
-            Self::NanoInt8Q8 | Self::NanoInt8Q8Up | Self::NanoInt8Mxfp4 | Self::NanoInt8Mxfp4Up => {
-                NANO_STAGED_SEGMENT
-            }
+            Self::NanoInt8Q8
+            | Self::NanoInt8Q8Up
+            | Self::NanoInt8Mxfp4
+            | Self::NanoInt8Mxfp4Turned
+            | Self::NanoInt8Mxfp4Up => NANO_STAGED_SEGMENT,
             Self::NanoInt8Q6kUp
             | Self::NanoInt8Q5kUp
             | Self::NanoInt8Q4kUp
@@ -3908,7 +3910,6 @@ impl Program {
             Self::NanoInt16Q8Up => 0,
             Self::NanoInt16Mxfp4 => 0,
             Self::NanoInt16Mxfp4Up => 0,
-            Self::NanoInt8Mxfp4Turned => 0,
             Self::NanoInt16Mxfp4Live => NANO_LIVE_SEGMENT,
             Self::NanoInt16Q6k => 0,
             Self::NanoInt16Q6kUp => 0,

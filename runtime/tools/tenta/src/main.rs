@@ -114,7 +114,7 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
   --cpu-participants <n>  the CPU backend's threads a request, 1 to 8 (default: the pool's own)
   --cpu-load <s>     the CPU pool's load signal: `system` (default, adapts to the machine's load)
                      or `ignore`
-  --prompt <n>       a synthetic prompt of n tokens, or a comma-separated list of token ids
+  --prompt <n>       a synthetic prompt of n tokens, or a comma-separated list of token ids, or @<file> that holds one
   --text <s>         a text prompt, one user turn tokenized by the admitted model's own tokenizer, in
                      place of --prompt. Given none of --framing, --chat-template and --reasoning, it
                      is framed as `serve`'s requests are: none-added, the file's own chat template
@@ -3542,6 +3542,14 @@ where
                     &mut parser.first_input_cause,
                 )?
                 .ok_or("--prompt needs a value")?;
+                let read = value.strip_prefix('@').map(std::fs::read_to_string);
+                let value = match read {
+                    Some(Ok(ids)) => ids.trim().to_owned(),
+                    Some(Err(error)) => {
+                        return Err(format!("--prompt cannot read its file: {error}"));
+                    }
+                    None => value.to_string(),
+                };
                 parser.prompt = Some(if value.contains(',') {
                     {
                         for id in value.split(',') {

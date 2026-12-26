@@ -21,18 +21,19 @@
 //! them. At [`COUNTS`] is a byte a block, how many eights of places the block has. A block with a scale that is no number has
 //! one at least.
 
-use super::nano_int8::{STEP_BYTES, WIDE_STEP_BYTES, dot_step};
+use super::nano_int8::{WIDE_STEP_BYTES, dot_step};
 use super::nano_int8_codes::NanoStored;
 use super::nano_product::ops;
+use super::nano_staged::{self, StoredLines};
 use crate::asm::Source;
 
 /// Blocks of a row, and the rows of a wave.
 const BLOCKS: usize = 128;
 const GROUP: usize = 64;
-const ROWS: usize = 768;
+pub(super) const ROWS: usize = 768;
 /// Bytes of a column, of a block of them, and of all: the scales begin there.
-const COLUMN: usize = ROWS / 2;
-const BLOCK: usize = 32 * COLUMN;
+pub(super) const COLUMN: usize = ROWS / 2;
+pub(super) const BLOCK: usize = 32 * COLUMN;
 pub const NANO_LIVE_SCALES: usize = BLOCKS * BLOCK;
 /// Bytes a record's list takes, whose last ones are the counts.
 pub const NANO_LIVE_LIST: usize = COUNTS + BLOCKS;
@@ -618,249 +619,15 @@ fn added(out: &mut Source, tokens: usize, factors: usize, dots: &dyn Fn(usize) -
     }
 }
 
-/// The registers of a prompt's program.
-mod prompt {
-    /// Behind the sums of four row tiles by four token tiles.
-    pub const DOTS: usize = 144;
-    pub const FACTORS: usize = 152;
-    /// Four words of each row tile.
-    pub const CODES: usize = 160;
-    pub const SCALES: usize = 176;
-    /// The ring's slots: sixteen columns twice, the scales of the rows, then of each token tile the codes and the scales.
-    pub const RING: usize = 180;
-    pub const SLOT: usize = 29;
-    pub const SLOTS: usize = 2;
-    pub const EXPONENTS: usize = 8;
-    pub const TOKENS: usize = 9;
-    pub const TILE: usize = 5;
-    pub const MOVED: usize = RING + SLOT * SLOTS;
-    pub const LOADS: usize = 25;
-    pub const TOKEN_TILES: usize = 4;
-    /// The scalars that say which token tiles there are, and where they lie.
-    pub const THERE: usize = 54;
-    pub const BASES: usize = 40;
-}
-
-/// **The product of a prompt's rows.** A record has up to 64, whose codes have a byte. Of so many rows of one text four
-/// neurons in five are live in one or another, so every column is read, in order: a block takes two matrix steps of sixteen
-/// columns a row tile, and there is no list.
-fn prompted() -> String {
-    use prompt::{
-        BASES, CODES, DOTS, EXPONENTS, FACTORS, LOADS, MOVED, RING, SCALES, SLOT, SLOTS, THERE,
-        TILE, TOKEN_TILES, TOKENS,
-    };
-    let mut out = Source::new(
-        "nano_int8_mxfp4_turned_gfx1201_v1.s",
-        "MXFP4 rows that lie by their columns by up to 64 Q8B32 token rows on the integer matrix unit, stored as FP32 rows.",
-    );
-    opened(&mut out, STEP_BYTES);
-    placed(&mut out, 0);
-    ops(
-        &mut out,
-        &format!(
-            "v_and_b32 v7, 7, v0
-v_lshlrev_b32 v{AT_FACTORS}, 3, v{AT_PLACES}
-v_add_nc_u32 v7, v{AT_FACTORS}, v7
-v_lshlrev_b32 v{AT_FACTORS}, 2, v7
-v_lshlrev_b32 v{AT_TOKENS}, 4, v0
-v_mul_u32_u24 v{AT_PLACES}, {}, v{AT_PLACES}
-v_add_nc_u32 v{AT_CODES}, v{AT_CODES}, v{AT_PLACES}
-s_mov_b32 s{BASES}, s6
-s_mov_b32 s{}, s7
-s_mov_b32 s{THERE}, -1",
-            8 * COLUMN,
-            BASES + 1
-        ),
-    );
-    out.comment("the token tiles: their addresses, and which of them the record has");
-    for tile in 1..TOKEN_TILES {
-        let to = BASES + 2 * tile;
-        ops(
-            &mut out,
-            &format!(
-                "s_add_u32 s{to}, s{}, s30
-s_addc_u32 s{}, s{}, 0
-s_cmp_gt_u32 s49, {}
-s_cselect_b32 s{}, -1, 0",
-                to - 2,
-                to + 1,
-                to - 1,
-                16 * tile,
-                THERE + tile
-            ),
-        );
-    }
-    for v in (0..32 * TOKEN_TILES).step_by(2) {
-        out.line(&format!(
-            "v_dual_mov_b32 v{}, 0 :: v_dual_mov_b32 v{}, 0",
-            SUMS + v,
-            SUMS + v + 1
-        ));
-    }
-    let sums = |rows: usize, tile: usize| SUMS + 8 * (rows * TOKEN_TILES + tile);
-    let codes = |rows: usize, step: usize| CODES + 4 * rows + 2 * step;
-    // The loads behind the last block have no lanes. They count all the same, so a wait means one slot everywhere.
-    let ask = |out: &mut Source, slot: usize| {
-        let ring = RING + SLOT * slot;
-        ops(
-            out,
-            &format!(
-                "s_add_u32 s20, s20, 1
-s_cmp_lt_u32 s20, {BLOCKS}
-s_cselect_b32 s37, -1, 0
-s_mul_i32 s36, s20, {ROWS}
-v_add_nc_u32 v{MOVED}, s36, v{AT_SCALES}
-s_mov_b32 exec_lo, s37
-global_load_dword v{}, v{MOVED}, s[4:5]
-s_mov_b32 exec_lo, -1
-s_mul_i32 s36, s20, {BLOCK}
-s_add_u32 s30, s4, s36
-s_addc_u32 s31, s5, 0
-s_mul_i32 s36, s20, {STEP_BYTES}
-v_add_nc_u32 v{MOVED}, s36, v{AT_TOKENS}
-v_add_nc_u32 v{}, s36, v{AT_FACTORS}
-s_mov_b32 exec_lo, s37",
-                ring + EXPONENTS,
-                MOVED + 1
-            ),
-        );
-        for step in 0..2 {
-            for j in 0..8 {
-                out.line(&format!(
-                    "global_load_d16_{}b16 v{}, v{AT_CODES}, s[30:31] offset:{}",
-                    ["", "hi_"][j % 2],
-                    ring + 4 * step + j / 2,
-                    COLUMN * (16 * step + j)
-                ));
-            }
-        }
-        for tile in 0..TOKEN_TILES {
-            let (to, base) = (ring + TOKENS + TILE * tile, BASES + 2 * tile);
-            ops(
-                out,
-                &format!(
-                    "s_and_b32 exec_lo, s37, s{}
-global_load_dwordx4 v[{to}:{}], v{MOVED}, s[{base}:{}] offset:64
-global_load_dword v{}, v{}, s[{base}:{}]",
-                    THERE + tile,
-                    to + 3,
-                    base + 1,
-                    to + 4,
-                    MOVED + 1,
-                    base + 1
-                ),
-            );
-        }
-        out.line("s_mov_b32 exec_lo, -1");
-    };
-    out.comment("s20 the block that was asked for last");
-    out.line("s_mov_b32 s20, -1");
-    for slot in 0..SLOTS {
-        ask(&mut out, slot);
-    }
-    out.label(".Lturn");
-    for slot in 0..SLOTS {
-        let ring = RING + SLOT * slot;
-        out.line(&format!("s_waitcnt vmcnt({})", LOADS * (SLOTS - 1)));
-        for step in 0..2 {
-            decoded(&mut out, ring + 4 * step, DOTS, &|rows| codes(rows, step));
-        }
-        scaled(&mut out, ring + EXPONENTS, SCALES);
-        for tile in 0..TOKEN_TILES {
-            if tile > 0 {
-                out.line(&format!("s_cmp_le_u32 s49, {}", 16 * tile));
-                out.line(&format!("s_cbranch_scc1 .Lask{slot}"));
-            }
-            let tokens = ring + TOKENS + TILE * tile;
-            for e in 0..8 {
-                out.line(&format!(
-                    "v_mov_b32_dpp v{}, v{} dpp8:[{}]",
-                    FACTORS + e,
-                    tokens + 4,
-                    vec![e.to_string(); 8].join(",")
-                ));
-            }
-            for rows in 0..4 {
-                for step in 0..2 {
-                    out.line(&dot_step(
-                        DOTS as u32,
-                        (tokens + 2 * step) as u32,
-                        codes(rows, step) as u32,
-                        if step == 0 { START } else { DOTS } as u32,
-                    ));
-                }
-                pairs(&mut out, 8, &|e| {
-                    format!("v_dual_subrev_f32 v{0}, s60, v{0}", DOTS + e)
-                });
-                pairs(&mut out, 8, &|e| {
-                    format!("v_dual_mul_f32 v{0}, v{1}, v{0}", DOTS + e, FACTORS + e)
-                });
-                pairs(&mut out, 8, &|e| {
-                    format!(
-                        "v_dual_fmac_f32 v{}, v{}, v{}",
-                        sums(rows, tile) + e,
-                        DOTS + e,
-                        SCALES + rows
-                    )
-                });
-            }
-        }
-        out.label(&format!(".Lask{slot}"));
-        ask(&mut out, slot);
-    }
-    out.line(&format!("s_cmp_lt_u32 s20, {}", BLOCKS + SLOTS - 1));
-    out.line("s_cbranch_scc1 .Lturn");
-    ops(
-        &mut out,
-        "s_waitcnt vmcnt(0)
-v_and_b32 v5, 15, v0
-v_lshlrev_b32 v5, 2, v5
-v_lshrrev_b32 v6, 4, v0
-v_lshlrev_b32 v6, 3, v6
-v_mul_u32_u24 v7, s17, v6
-v_add_nc_u32 v5, v5, v7",
-    );
-    out.comment("v5 the lane's place in its token's row, v6 the token");
-    for tile in 0..TOKEN_TILES {
-        if tile > 0 {
-            ops(
-                &mut out,
-                &format!(
-                    "s_cmp_le_u32 s49, {}
-s_cbranch_scc1 .Ldone
-v_add_nc_u32 v6, 9, v6
-s_mul_i32 s28, s17, 9
-v_add_nc_u32 v5, s28, v5",
-                    16 * tile
-                ),
-            );
-        }
-        for e in 0..8 {
-            if e > 0 {
-                out.line("v_add_nc_u32 v6, 1, v6");
-                out.line("v_add_nc_u32 v5, s17, v5");
-            }
-            out.line("v_cmpx_gt_u32 s49, v6");
-            for rows in 0..4 {
-                out.line(&format!(
-                    "global_store_dword v5, v{}, s[8:9] offset:{}",
-                    sums(rows, tile) + e,
-                    64 * rows
-                ));
-            }
-            out.line("s_mov_b32 exec_lo, -1");
-        }
-    }
-    out.label(".Ldone");
-    out.line("s_endpgm");
-    out.finish()
-}
-
 /// The source of the program of that name, and its file.
 pub fn source(name: &str) -> Option<(String, &'static str)> {
     match name {
         "nano-int16-mxfp4-live" => Some((stepped(), "nano_int16_mxfp4_live_gfx1201_v1.s")),
-        "nano-int8-mxfp4-turned" => Some((prompted(), "nano_int8_mxfp4_turned_gfx1201_v1.s")),
+        "nano-int8-mxfp4-turned" => {
+            let file = "nano_int8_mxfp4_turned_gfx1201_v1.s";
+            let form = (NanoStored::Mxfp4, StoredLines::Columns);
+            Some((nano_staged::product(file, form, false), file))
+        }
         _ => None,
     }
 }

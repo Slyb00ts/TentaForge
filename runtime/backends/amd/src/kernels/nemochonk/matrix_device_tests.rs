@@ -367,7 +367,7 @@ fn product(matrix: &StoredRow, token: &Codes, code: u32) -> f32 {
 }
 
 /// The definition of a result that takes a block after another, each with its own scale: the products of the other types,
-/// those of codes of two bytes, and an MXFP4 matrix that lies by its columns.
+/// and those of codes of two bytes.
 fn product_by_blocks(matrix: &StoredRow, token: &Codes) -> f32 {
     let mut sum = 0_f32;
     for (block, (w, d)) in matrix.scales.iter().zip(&token.scales).enumerate() {
@@ -872,7 +872,7 @@ fn turned_products_hold_the_definition() {
                 let line = lines.next().unwrap();
                 for (row, matrix) in of.iter().enumerate() {
                     let place = format!("{width:?}, matrix {index}, token {token}, row {row}");
-                    same(line[row], product_by_blocks(matrix, codes), &place);
+                    same(line[row], product(matrix, codes, 39), &place);
                 }
                 assert!(line[LATENT_WORDS..].iter().all(|v| v.to_bits() == u32::MAX));
             }

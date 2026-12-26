@@ -26,6 +26,10 @@
 //! No value reads another row or token, so a result's bits do
 //! not depend on the tile or the wave it was computed in.
 //!
+//! **By columns.** The experts' down matrices lie by their columns ([`super::nano_live`]), and a prompt reads all of them: of a
+//! record of 64 tokens nearly every neuron is live in one or another. A wave's two row tiles are the two digits of one byte of
+//! a column, so it loads eight bytes a lane and step where a row's codes are one load, and the rest is the same.
+//!
 //! **The sharing.** By itself a wave of 32 matrix rows would read every token code from the cache for itself. Here each of
 //! the four waves loads one of the token tiles of the next span and puts it into local memory, where the others read it.
 //! There are two spans in it: one is read while the next one is written, and a barrier lies between two spans. Radiance
@@ -34,6 +38,7 @@
 
 use super::nano_int8::{STEP_BYTES, store_rows, store_tiles, sums};
 use super::nano_int8_codes::{NanoStored, nibbles, shifted_books};
+use super::nano_live::{BLOCK, COLUMN, NANO_LIVE_SCALES, ROWS};
 use super::nano_product::ops;
 use crate::asm::Source;
 
@@ -91,6 +96,23 @@ const BOOKED: usize = 64;
 const fn loaded(set: usize, rows: usize, block: usize) -> usize {
     LOADED + 3 * (BLOCKS * (ROW_TILES * set + rows) + block)
 }
+/// Of a matrix by its columns there is one set: eight words a block, each with a byte of two columns, then the scales.
+const fn columns(block: usize) -> usize {
+    LOADED + 8 * block
+}
+const COLUMN_SCALES: usize = LOADED + 8 * BLOCKS;
+/// The scalar that says which bytes of two such words four columns are.
+const FOUR: &str = "s72";
+/// The loads that the counter of them holds.
+const MOST_LOADS: usize = 63;
+
+/// How a matrix lies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredLines {
+    Rows,
+    /// MXFP4 alone.
+    Columns,
+}
 
 const fn weights(set: usize, rows: usize, block: usize) -> usize {
     WEIGHTS + 4 * (BLOCKS * (ROW_TILES * set + rows) + block)
@@ -114,7 +136,7 @@ fn pairs(out: &mut Source, line: &dyn Fn(usize) -> String) {
 
 /// Asks for what the wave loads of a span: its token tile, and its rows' codes and scales into the set `set`. The span
 /// lies `ahead` spans behind the registers' places.
-fn ask(out: &mut Source, stored: NanoStored, set: usize, ahead: usize) {
+fn ask(out: &mut Source, (stored, lines): (NanoStored, StoredLines), set: usize, ahead: usize) {
     let bytes = stored.stored().0;
     for block in 0..BLOCKS {
         let v = OWN + 4 * block;
@@ -128,6 +150,26 @@ fn ask(out: &mut Source, stored: NanoStored, set: usize, ahead: usize) {
         "global_load_dword v{OWN_FACTOR}, v{AT_FACTOR}, s[32:33] offset:{}",
         ahead * BLOCKS * STEP_BYTES
     ));
+    if lines == StoredLines::Columns {
+        for block in 0..BLOCKS {
+            out.line(&format!(
+                "global_load_u16 v{}, v{AT_SCALES}, s[28:29] offset:{}",
+                COLUMN_SCALES + block,
+                (ahead * BLOCKS + block) * ROWS
+            ));
+        }
+        for (block, half, j) in
+            (0..BLOCKS).flat_map(|b| (0..2).flat_map(move |h| (0..8).map(move |j| (b, h, j))))
+        {
+            out.line(&format!(
+                "global_load_d16_{}u8 v{}, v{AT_CODES}, s[4:5] offset:{}",
+                ["", "hi_"][j % 2],
+                columns(block) + 4 * half + j / 2,
+                (ahead * BLOCKS + block) * BLOCK + (16 * half + j) * COLUMN
+            ));
+        }
+        return;
+    }
     for rows in 0..ROW_TILES {
         let base = 4 + 24 * rows;
         for block in 0..BLOCKS {
@@ -163,14 +205,21 @@ fn ask(out: &mut Source, stored: NanoStored, set: usize, ahead: usize) {
     }
 }
 
-/// Loads in flight behind the wave's token tile when a span was asked for.
-const BEHIND: usize = 2 * ROW_TILES * BLOCKS;
+/// Loads in flight behind the wave's token tile when a span was asked for. By columns they are more than the counter holds,
+/// and then the token tile has landed when the last of them was asked for.
+const fn behind(lines: StoredLines) -> usize {
+    match lines {
+        StoredLines::Rows => 2 * ROW_TILES * BLOCKS,
+        StoredLines::Columns => MOST_LOADS,
+    }
+}
+const _: () = assert!(17 * BLOCKS > MOST_LOADS);
 
 /// Puts the wave's token tile of the next span into the set `set` of local memory, and waits for the other waves. A tile's
 /// lane has the columns `8 h ..` and `16 + 8 h ..` of a block, as its row of an MXFP4 matrix does. Of a `Q8_0` row it has
 /// sixteen that lie together, and then they lie so in local memory.
-fn shared(out: &mut Source, stored: NanoStored, set: usize) {
-    out.line(&format!("s_wait_loadcnt {BEHIND}"));
+fn shared(out: &mut Source, (stored, lines): (NanoStored, StoredLines), set: usize) {
+    out.line(&format!("s_wait_loadcnt {}", behind(lines)));
     for block in 0..BLOCKS {
         if stored == NanoStored::Mxfp4 {
             let v = OWN + 4 * block;
@@ -228,10 +277,24 @@ fn ask_factors(out: &mut Source, set: usize, tile: usize) {
 /// MXFP4: the codes of the span at hand under one scale for each row, out of the set `set` of what was loaded. A lane's shift
 /// of a block goes into the books its codes are looked up in. What a block needs that is shifted the other way is put
 /// into `aside`, to stand behind the program: `s_cbranch_scc1` goes there.
-fn decoded(out: &mut Source, aside: &mut Vec<Source>, set: usize) {
+fn decoded(out: &mut Source, aside: &mut Vec<Source>, lines: StoredLines, set: usize) {
     let back = shifted_books().1;
+    let scale = |rows: usize, block: usize| match lines {
+        StoredLines::Rows => loaded(set, rows, block) + 2,
+        StoredLines::Columns => COLUMN_SCALES + BLOCKS * rows + block,
+    };
+    if lines == StoredLines::Columns {
+        for block in 0..BLOCKS {
+            let [first, second] = [0, 1].map(|rows| scale(rows, block));
+            out.line(&format!("v_lshrrev_b32 v{second}, 8, v{first}"));
+            out.line(&format!("v_and_b32 v{first}, 0xff, v{first}"));
+        }
+        for block in 0..BLOCKS {
+            columned(out, block);
+        }
+    }
     for rows in 0..ROW_TILES {
-        let (unit, e) = (UNITS + rows, |block| loaded(set, rows, block) + 2);
+        let (unit, e) = (UNITS + rows, |block| scale(rows, block));
         ops(
             out,
             &format!(
@@ -251,7 +314,7 @@ v_subrev_nc_u32 v{unit}, 3, v{unit}",
         out.line(&format!("v_ldexp_f32 v{unit}, 1.0, v{unit}"));
     }
     let e: Vec<usize> = (0..ROW_TILES)
-        .flat_map(|rows| (0..BLOCKS).map(move |block| loaded(set, rows, block) + 2))
+        .flat_map(|rows| (0..BLOCKS).map(move |block| scale(rows, block)))
         .collect();
     ops(
         out,
@@ -267,13 +330,13 @@ s_cmp_lg_u32 vcc_lo, 0",
     );
     for rows in 0..ROW_TILES {
         for block in 0..BLOCKS {
-            let (from, codes) = (loaded(set, rows, block), weights(0, rows, block));
+            let (shift, codes) = (scale(rows, block), weights(0, rows, block));
             for word in 0..4 {
                 out.line(&format!(
                     "v_lshl_add_u32 v{}, s{}, v{}, s{}",
                     BOOKS + word,
                     BOOKED + 2 * word,
-                    from + 2,
+                    shift,
                     BOOKED + 2 * word + 1
                 ));
             }
@@ -288,7 +351,7 @@ s_cmp_lg_u32 vcc_lo, 0",
                 fine.line(&format!(
                     "v_cmp_{test}_i32 vcc_lo, {}, v{}",
                     -1 - k as i32,
-                    from + 2
+                    shift
                 ));
                 for (word, value) in words.iter().enumerate() {
                     fine.line(&format!(
@@ -299,7 +362,9 @@ s_cmp_lg_u32 vcc_lo, 0",
             }
             fine.line(&format!("s_branch .Lback{name}"));
             aside.push(fine);
-            nibbles(out, from as u32, codes as u32, true);
+            if lines == StoredLines::Rows {
+                nibbles(out, loaded(set, rows, block) as u32, codes as u32, true);
+            }
             let [first, second] = [BOOKS, BOOKS + 2];
             for word in 0..4 {
                 out.line(&format!(
@@ -327,6 +392,30 @@ s_cmp_lg_u32 vcc_lo, 0",
                 ));
             }
         }
+    }
+}
+
+/// The digits of a block of columns, four columns a word, as a row's codes come out of [`nibbles`]: the lower ones are the
+/// first row tile's.
+fn columned(out: &mut Source, block: usize) {
+    let from = columns(block);
+    let words = |out: &mut Source, line: &dyn Fn(usize) -> String| {
+        (0..4).for_each(|word| out.line(&line(word)));
+    };
+    words(out, &|word| {
+        let [to, low] = [from + word, from + 2 * word];
+        format!("v_perm_b32 v{to}, v{}, v{low}, {FOUR}", low + 1)
+    });
+    for rows in 0..ROW_TILES {
+        if rows > 0 {
+            words(out, &|word| {
+                format!("v_lshrrev_b32 v{0}, 4, v{0}", from + word)
+            });
+        }
+        let to = weights(0, rows, block);
+        words(out, &|word| {
+            format!("v_and_b32 v{}, s61, v{}", to + word, from + word)
+        });
     }
 }
 
@@ -380,7 +469,11 @@ fn multiplied(out: &mut Source, stored: NanoStored, set: usize, tile: usize) {
 }
 
 /// The product. Its arguments and records are those of the other types' ([`super::nano_int8`]), and a group of rows has 128.
-pub(super) fn product(file: &str, stored: NanoStored, activated: bool) -> String {
+pub(super) fn product(
+    file: &str,
+    form @ (stored, lines): (NanoStored, StoredLines),
+    activated: bool,
+) -> String {
     let leaves = if activated {
         "activated and stored as token tiles"
     } else {
@@ -391,8 +484,12 @@ pub(super) fn product(file: &str, stored: NanoStored, activated: bool) -> String
     let mut out = Source::new(
         file,
         &format!(
-            "{} rows by token tiles of eight-bit codes on the integer matrix unit, 128 rows a workgroup, {leaves}.",
-            stored.name()
+            "{} rows{} by token tiles of eight-bit codes on the integer matrix unit, 128 rows a workgroup, {leaves}.",
+            stored.name(),
+            match lines {
+                StoredLines::Rows => "",
+                StoredLines::Columns => " that lie by their columns",
+            }
         ),
     );
     ops(
@@ -442,6 +539,27 @@ s_add_u32 s8, s8, s46
 s_addc_u32 s9, s9, s47"
         ),
     );
+    if lines == StoredLines::Columns {
+        out.comment("a byte of a column is two rows sixteen apart, so of a wave's rows it has one a lane and tile");
+        ops(
+            &mut out,
+            &format!(
+                "s_lshr_b32 s30, s27, 1
+s_and_b32 s31, s27, 1
+s_lshl_b32 s33, s30, 6
+s_lshl_b32 s28, s31, 1
+s_add_u32 s28, s28, s33
+s_add_u32 s28, s28, {NANO_LIVE_SCALES}
+s_add_u32 s28, s4, s28
+s_addc_u32 s29, s5, 0
+s_lshl_b32 s30, s30, 5
+s_add_u32 s30, s30, s31
+s_add_u32 s4, s4, s30
+s_addc_u32 s5, s5, 0
+s_mov_b32 {FOUR}, 0x06040200"
+            ),
+        );
+    }
     out.comment("s[32:33] the wave's token tile, the last one where the record has fewer");
     ops(
         &mut out,
@@ -464,8 +582,7 @@ s_addc_u32 s33, s33, s7"
         &format!(
             "v_and_b32 v{TO}, 15, v0
 v_lshrrev_b32 v{HALF}, 4, v0
-v_mul_u32_u24 v{AT_SCALES}, s16, v{TO}
-v_lshl_add_u32 v{AT_CODES}, v{HALF}, {}, v{AT_SCALES}
+{}
 v_lshlrev_b32 v{AT_TOKENS}, 4, v0
 v_lshlrev_b32 v{AT_FACTOR}, 2, v{TO}
 s_mul_i32 s30, s50, {TILE_BYTES}
@@ -475,7 +592,19 @@ v_lshl_add_u32 v{TO}, v{HALF}, {}, v{TO}
 v_add_nc_u32 v{TO}, s30, v{TO}
 v_lshlrev_b32 v{FACTORS_AT}, 5, v{HALF}
 v_lshlrev_b32 v{HALF}, 4, v0",
-            if one { 3 } else { 4 },
+            match lines {
+                StoredLines::Rows => format!(
+                    "v_mul_u32_u24 v{AT_SCALES}, s16, v{TO}
+v_lshl_add_u32 v{AT_CODES}, v{HALF}, {}, v{AT_SCALES}",
+                    if one { 3 } else { 4 }
+                ),
+                StoredLines::Columns => format!(
+                    "v_lshlrev_b32 v{AT_SCALES}, 2, v{TO}
+v_mul_u32_u24 v{AT_CODES}, {}, v{HALF}
+v_lshl_add_u32 v{AT_CODES}, v{TO}, 1, v{AT_CODES}",
+                    8 * COLUMN
+                ),
+            },
             if one { 8 } else { 3 }
         ),
     );
@@ -498,9 +627,12 @@ s_mov_b32 s62, 0x08080808",
             pairs(&mut out, &|at| format!("v_dual_mov_b32 v{}, 0", first + at));
         }
     }
-    ask(&mut out, stored, 0, 0);
-    shared(&mut out, stored, 0);
-    let bytes = stored.stored().0;
+    ask(&mut out, form, 0, 0);
+    shared(&mut out, form, 0);
+    let bytes = match lines {
+        StoredLines::Rows => stored.stored().0,
+        StoredLines::Columns => BLOCK,
+    };
     out.comment("s40 the turns of two spans, s44 the bytes of the columns walked, s43 those of a token tile");
     ops(
         &mut out,
@@ -511,6 +643,9 @@ s_mov_b32 s43, s31",
             (2 * BLOCKS).trailing_zeros()
         ),
     );
+    if lines == StoredLines::Columns {
+        out.line(&format!("s_mul_i32 s46, s15, {ROWS}"));
+    }
     out.label(".Lturn");
     for set in 0..2 {
         out.line("s_wait_loadcnt 0");
@@ -541,26 +676,38 @@ s_mov_b32 s43, s31",
             out.comment(
                 "what is ahead of the last turn is the row's start again, read and not used",
             );
-            for (bytes, row, registers) in [
-                (2 * BLOCKS * bytes, "s44", [AT_CODES, AT_SCALES]),
-                (2 * BLOCKS * STEP_BYTES, "s43", [AT_TOKENS, AT_FACTOR]),
-            ] {
+            let walked: &[(usize, &str, &[usize])] = &match lines {
+                StoredLines::Rows => vec![(bytes, "s44", &[AT_CODES, AT_SCALES][..])],
+                StoredLines::Columns => {
+                    vec![(bytes, "s44", &[AT_CODES][..]), (ROWS, "s46", &[AT_SCALES])]
+                }
+            };
+            for (bytes, row, registers) in
+                walked
+                    .iter()
+                    .chain([&(STEP_BYTES, "s43", &[AT_TOKENS, AT_FACTOR][..])])
+            {
+                let bytes = 2 * BLOCKS * bytes;
                 ops(
                     &mut out,
                     &format!(
                         "s_sub_u32 s42, {bytes}, {row}
 s_cmp_eq_u32 s40, 1
-s_cselect_b32 s42, s42, {bytes}
-v_add_nc_u32 v{0}, s42, v{0}
-v_add_nc_u32 v{1}, s42, v{1}",
-                        registers[0], registers[1]
+s_cselect_b32 s42, s42, {bytes}"
                     ),
                 );
+                for register in *registers {
+                    out.line(&format!("v_add_nc_u32 v{register}, s42, v{register}"));
+                }
             }
         }
-        ask(&mut out, stored, 1 - set, 1 - set);
-        if one {
-            decoded(&mut out, &mut aside, set);
+        // the one set of columns is free once its codes are decoded
+        if lines == StoredLines::Columns {
+            decoded(&mut out, &mut aside, lines, set);
+        }
+        ask(&mut out, form, 1 - set, 1 - set);
+        if one && lines == StoredLines::Rows {
+            decoded(&mut out, &mut aside, lines, set);
         }
         ask_codes(&mut out, set, 0);
         ask_factors(&mut out, set, 0);
@@ -612,7 +759,7 @@ v_add_nc_u32 v{1}, s42, v{1}",
         }
         out.label(&format!(".Lspan{set}"));
         out.line("s_wait_dscnt 0");
-        shared(&mut out, stored, 1 - set);
+        shared(&mut out, form, 1 - set);
     }
     ops(
         &mut out,

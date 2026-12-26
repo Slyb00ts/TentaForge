@@ -516,9 +516,6 @@ pub(super) fn recorded_products(
     })
 }
 
-/// Matrix rows of a wave of [`turned_products`].
-const TURNED_GROUP: usize = 64;
-
 /// Bytes of the lists of an up product over so many token tiles.
 pub(super) const fn list_bytes(tiles: usize) -> usize {
     tiles * NANO_LIVE_LIST
@@ -554,7 +551,11 @@ pub(super) fn turned_products(
     records: Records,
     lists: Option<u64>,
 ) -> io::Result<Dispatch> {
-    let groups = matrix.rows / TURNED_GROUP;
+    let (program, together) = match tiles.width {
+        CodeWidth::Int8 => (Program::NanoInt8Mxfp4Turned, 128),
+        CodeWidth::Int16 => (Program::NanoInt16Mxfp4Live, 64),
+    };
+    let groups = matrix.rows / together;
     let workgroups = records.count * groups;
     if !turns(&matrix)
         || lists.is_some() != (tiles.width == CodeWidth::Int16)
@@ -566,10 +567,7 @@ pub(super) fn turned_products(
         return Err(refused("a launch of no products by columns"));
     }
     Ok(Dispatch {
-        program: match tiles.width {
-            CodeWidth::Int8 => Program::NanoInt8Mxfp4Turned,
-            CodeWidth::Int16 => Program::NanoInt16Mxfp4Live,
-        },
+        program,
         barrier: true,
         workgroups: u32::try_from(workgroups).map_err(super::other)?,
         arguments: vec![

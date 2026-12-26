@@ -1633,7 +1633,7 @@ pub fn source(name: &str) -> Option<(String, &'static str)> {
         wide,
     };
     let source = if matches!(weights, NanoStored::Q8 | NanoStored::Mxfp4) && !wide {
-        nano_staged::product(&file, weights, activated)
+        nano_staged::product(&file, (weights, nano_staged::StoredLines::Rows), activated)
     } else {
         product(&file, shape)
     };
