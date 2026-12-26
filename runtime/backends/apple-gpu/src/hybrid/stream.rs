@@ -907,7 +907,8 @@ impl HybridEngine {
     /// pass's own kernels over the kept run alone, so the open block's ring slots and the history are those `kept` plain
     /// steps leave. `saves` is the slot of the first of the program's saved buffers (after the recurrent layers'),
     /// `rows_slot` the kept run's rows ([`Self::stream_replay_rows`]), `row_at` the seat's first row among the call's
-    /// saves. Nothing for another engine or no kept row.
+    /// saves. Nothing for another engine or no kept row. Its launches write a place each and read only the saves, so they
+    /// stand behind the first one's barrier.
     pub(super) fn stream_replay<'s>(
         &'s self,
         batch: &mut MetalBatch<'s>,
@@ -934,7 +935,7 @@ impl HybridEngine {
         for (ordinal, ring) in program.places.rings.iter().copied().enumerate() {
             let saved = saves + ordinal;
             let run_rows = rows.clone();
-            batch.encode(move |set| {
+            batch.encode_beside(ordinal > 0, move |set| {
                 let ([rows_buffer, projected], [ring]) = set.slots([rows_slot, saved], [ring])?;
                 sk.qsa_ring(
                     qsa,
@@ -960,7 +961,7 @@ impl HybridEngine {
             .ok_or_else(|| malformed("no n-gram history place".to_owned()))?;
         let saved = saves + program.places.rings.len();
         let width = size(f.hidden * f.branches)? * 4;
-        batch.encode(move |set| {
+        batch.encode_beside(!program.places.rings.is_empty(), move |set| {
             let ([rows_buffer, normed], [history]) = set.slots([rows_slot, saved], [history])?;
             sk.ngram_keep(
                 ngram,
@@ -1514,12 +1515,15 @@ impl HybridEngine {
             let (token_slot, stream_slot) = (slot(TOKENS), slot(STREAM));
             cut.encode_opening(&mut batch, kernels)?;
             // **a verify's checkpoint**: each checkpointing run's record (every recurrent place: the recurrent layers'
-            // states and windows, the rings, the n-gram history) copied before the pass writes it
+            // states and windows, the rings, the n-gram history) copied before the pass writes it. No copy reads or writes
+            // what another writes: they stand behind one barrier, and the embedding's rows are gathered beside them
+            let mut copied = false;
             for (run, info) in infos.iter().enumerate() {
                 if let Some(verify_at) = info.verify_at {
                     for (index, place) in this.recurrent.iter().enumerate() {
                         let (source_slot, target) = (place_slot(run, *place)?, verify_at + index);
-                        batch.encode(move |set| {
+                        let beside = std::mem::replace(&mut copied, true);
+                        batch.encode_beside(beside, move |set| {
                             let ([source], [destination]) = set.slots([source_slot], [target])?;
                             kernels.copy_f32((source.byte_len() / 4) as u32, source, destination)
                         })?;
@@ -1527,7 +1531,11 @@ impl HybridEngine {
                 }
             }
             // a verify's replay rows: each checkpointing run's rows of `source` (`row_bytes` a row) copied to its rows
-            // among the call's in `target`
+            // among the call's in `target`, behind the products that wrote them. The copies of one place of the program and
+            // the launch behind them (`saved`) write nothing another of them reads or writes, so one barrier holds them all. The
+            // launch behind the saves takes the flag at every place: one left standing would let the next place's saves read
+            // rows not written yet
+            let mut saved = false;
             macro_rules! save_rows {
                 ($source:expr, $target:expr, $row_bytes:expr) => {{
                     let (source_slot, target, row_bytes): (usize, usize, usize) =
@@ -1538,7 +1546,8 @@ impl HybridEngine {
                         };
                         let (at, length) = (info.offset * row_bytes, info.count * row_bytes);
                         let saved_at = save_at * row_bytes;
-                        batch.encode(move |set| {
+                        let beside = std::mem::replace(&mut saved, true);
+                        batch.encode_beside(beside, move |set| {
                             let ([source], [destination]) = set.slots([source_slot], [target])?;
                             kernels.copy_f32(
                                 (length / 4) as u32,
@@ -1587,7 +1596,8 @@ impl HybridEngine {
                     kernels.gather_rows_bf16(gather, embedding, tokens, output)
                 })?;
             } else if !cut.goes_on() {
-                batch.encode(move |set| {
+                // (no chained round verifies: the tokens beside a checkpoint's copies are the host's)
+                batch.encode_beside(copied, move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
                     kernels.gather_rows_f32(gather, embedding, tokens, output)
                 })?;
@@ -2192,7 +2202,8 @@ impl HybridEngine {
                         let rows_at = info.offset * STREAM_ROW_WORDS * 4;
                         let rows_length = info.count * STREAM_ROW_WORDS * 4;
                         let rows_slot = slot(RUN_ROWS);
-                        batch.encode(move |set| {
+                        let beside = std::mem::take(&mut saved);
+                        batch.encode_beside(beside, move |set| {
                             let ([rows_buffer, normed, gated, history], [stream]) = set.slots(
                                 [rows_slot, nnormed_slot, gated_slot, history_slot],
                                 [stream_slot],
@@ -2504,7 +2515,8 @@ impl HybridEngine {
                                 let states: Vec<usize> = (0..infos.len())
                                     .map(|run| place_slot(run, state_place))
                                     .collect::<AppleResult<_>>()?;
-                                batch.encode(move |set| {
+                                let beside = std::mem::take(&mut saved);
+                                batch.encode_beside(beside, move |set| {
                                     let ([input], [output], windows) =
                                         set.slots_and_places([mixed], [convolved], &windows)?;
                                     sk.prework_seats(
@@ -2546,7 +2558,7 @@ impl HybridEngine {
                             } else {
                                 // each run's own word: a run the fused launch took has its norms already
                                 let mut fused = vec![false; infos.len()];
-                                let mut first_dispatch = true;
+                                let mut first_dispatch = !std::mem::take(&mut saved);
                                 for (run, info) in infos.iter().enumerate() {
                                     let run_rows = narrow(info.count, "tokens")?;
                                     let conv_shape = ConvShape::new(
@@ -3006,7 +3018,8 @@ impl HybridEngine {
                             let parts = (0, attention.partial_bytes(n));
                             let run_rows = seat_rows.clone();
                             let prep_rings = rings.clone();
-                            batch.encode(move |set| {
+                            let beside = std::mem::take(&mut saved);
+                            batch.encode_beside(beside, move |set| {
                                 let (
                                     [rows_buffer, projected_buffer, turns],
                                     [queries, lane],
@@ -3182,7 +3195,8 @@ impl HybridEngine {
                                 };
                                 let run_rows = info.rows.clone();
                                 let rings_in_prep = info.rows.rings_in_prep();
-                                batch.encode_beside(beside, move |set| {
+                                let behind_saves = std::mem::take(&mut saved);
+                                batch.encode_beside(beside || behind_saves, move |set| {
                                     let (
                                         [rows_buffer, projected_buffer, turns],
                                         [queries, lane, ring],

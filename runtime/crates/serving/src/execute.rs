@@ -20198,7 +20198,8 @@ enum StepAt {
 /// the other's as new, so the want was said and the cache given a gap a flip). **One a model, whatever asks**: a step,
 /// a prompt chunk or a seating of the model joins the want that stands, the device is told once (the bytes of the first
 /// block shortfall, or no amount where it was records or unknown) and then at most every [`BUSY_WANT_AGAIN`] as the
-/// unknown want, and the model's own cache and idle seats are each given once. It stands while it is asked about again
+/// unknown want, and the model's own cache and idle seats are each given once to its steps (what the cache gives a
+/// seating is counted by its ticket, [`ExecutorFlowRuntime::seat_given_for`]). It stands while it is asked about again
 /// within [`BUSY_ASK_STANDS`], and no longer than [`BUSY_ASK_LONGEST`] in all, after which a shortfall still standing is
 /// a new want.
 #[derive(Clone, Copy, Debug)]
@@ -20208,7 +20209,7 @@ struct BusyAsk {
     last: std::time::Instant,
     /// When the device's other models were last told.
     said: std::time::Instant,
-    /// Whether this model's own cache, and its own idle seats, were given for it.
+    /// Whether this model's own cache was given for a step of it, and its own idle seats for anything.
     cache_given: bool,
     seats_given: bool,
 }
@@ -22911,6 +22912,9 @@ pub struct ExecutorFlowRuntime {
     busy_ask: std::cell::Cell<Option<BusyAsk>>,
     /// What the cache gave for the want that stands, by seat ([`CacheGive`]).
     cache_gives: std::cell::RefCell<std::collections::BTreeMap<u32, CacheGive>>,
+    /// **The ticket the cache last gave a seat's record for** ([`Self::room_for_a_shortfall`]): the ticket behind it is
+    /// short of a record of its own, and is given for at its first ask.
+    seat_given_for: std::cell::Cell<Option<u64>>,
     /// **What a seat refused for a pool was short of, read where the refusal happened** ([`Self::note_seat_short`]):
     /// the pool, when, and the reading; taken once by [`Self::give_room_for_a_seat`] within
     /// [`SEAT_SHORT_NOTED_FOR`].
@@ -23818,6 +23822,7 @@ impl ExecutorFlowRuntime {
             import_awaited: RefCell::new(std::collections::BTreeMap::new()),
             busy_ask: std::cell::Cell::new(None),
             cache_gives: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            seat_given_for: std::cell::Cell::new(None),
             seat_short_noted: std::cell::Cell::new(None),
             idle_demotion: Cell::new(crate::prefix_tiers::IdleDemotion {
                 to_ram: None,
@@ -33164,7 +33169,8 @@ impl ExecutorFlowRuntime {
     /// cached prefixes, and waited 6.9-8.1 s for its own model's first request to end): where several models share a
     /// device's budget (this runtime has a device room) and the pool is the state pages or the drafter ring, both bytes
     /// of `P`, the want is said to the device's other models and this model's own cached prefixes and idle seats are
-    /// offered ([`Self::room_for_a_shortfall`], each once a shortfall). Answers whether the seating is worth asking
+    /// offered ([`Self::room_for_a_shortfall`]: the cache at each ask, but never again for a ticket while a give is on
+    /// its way). Answers whether the seating is worth asking
     /// again at once: something of this model's was given (its cached prefixes, whether or not it shares its device;
     /// it has no idle seat when an acquire is sent), a move or a spill is on its way, or another model of the device holds an idle
     /// context to give (never only a live seat it could spill). `true` with nothing given for a full id range (a wait on a slot),
@@ -33286,7 +33292,8 @@ impl ExecutorFlowRuntime {
             });
         self.seat_short_said.set(short.map(|short| short.bytes));
         // then the model's own cached prefixes through the cache arm, and the other models of its device
-        let (_, gave) = self.room_for_a_shortfall(RequestSlotId::new(u32::MAX), short);
+        let (_, gave) =
+            self.room_for_a_shortfall(RequestSlotId::new(u32::MAX), Some(ticket), short);
         // and where the cache gave nothing, the drafts of the seats that run, at the next round boundary ([`crate::room_hold`])
         if !gave
             && let Some(short) = short
@@ -33702,10 +33709,11 @@ impl ExecutorFlowRuntime {
     }
 
     /// **The room road for what a step, a prompt chunk or a seating was short of**: what it answers, and whether
-    /// something of this model's own was given now.
+    /// something of this model's own was given now. A seating has no seat yet and names its `ticket`.
     fn room_for_a_shortfall(
         &self,
         slot: RequestSlotId,
+        ticket: Option<u64>,
         short: Option<BusyShort>,
     ) -> (crate::ports::BusyRoom, bool) {
         use crate::ports::BusyRoom;
@@ -33757,7 +33765,7 @@ impl ExecutorFlowRuntime {
         }
         // **this model's own cached prefixes**, for the blocks the bytes come to less what is already on its way,
         // through the cache arm that counts what a spill or a drop would really free: given only where they close the
-        // gap, as on the request road, and once a shortfall (a give that did not cure it is not repeated)
+        // gap, as on the request road, and once a shortfall of a step
         let gap = short
             .zip(block.filter(|block| *block > 0))
             .map(|(short, block)| {
@@ -33805,17 +33813,29 @@ impl ExecutorFlowRuntime {
             .executor
             .try_borrow()
             .map_or(0, |executor| executor.held_blocks_now(slot));
-        let spent = ask.cache_given
-            && (records || !self.cache_gives_again(slot, (held, left.unwrap_or(0)), coming));
+        // **a seating's want is its ticket's** (AMD's 32 clients of 2026-12-26: every seating shared one want, so the give
+        // that seated a request left the next one "nothing", and eleven requests behind each other were seated one a
+        // second; and a record that needs a whole piece took five gives a second apart): the next ticket is given for at
+        // its first ask, and the same ticket again as soon as nothing given is on its way. The queue asks for a seat after
+        // 10 ms, 20 ms and so on up to 500 ms, so a record no give cures does not empty the cache in one turn
+        let spent = match ticket {
+            Some(ticket) => coming > 0 && self.seat_given_for.get() == Some(ticket),
+            None => {
+                ask.cache_given
+                    && (records || !self.cache_gives_again(slot, (held, left.unwrap_or(0)), coming))
+            }
+        };
         if !gave
             && !lane
             && !record_coming
             && let Some(left) = left.filter(|left| *left > 0 && !spent)
             && self.give_cached_room_for_a_busy_step(left)
         {
-            ask.cache_given = true;
             gave = true;
-            if let Ok(mut gives) = self.cache_gives.try_borrow_mut() {
+            if ticket.is_some() {
+                self.seat_given_for.set(ticket);
+            } else if let Ok(mut gives) = self.cache_gives.try_borrow_mut() {
+                ask.cache_given = true;
                 let at = self.room_now();
                 gives.insert(slot.get(), CacheGive { at, held, left });
             }
@@ -34731,7 +34751,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         if moving && short.is_none() {
             return BusyRoom::MayCome;
         }
-        match self.room_for_a_shortfall(slot, short).0 {
+        match self.room_for_a_shortfall(slot, None, short).0 {
             BusyRoom::Nothing if moving => BusyRoom::MayCome,
             room => room,
         }

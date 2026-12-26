@@ -1234,32 +1234,77 @@ inline float expert_affine_fold(device const uchar *step, uint header, thread co
     return acc;
 }
 
-// The same step of one slot's row against two planes' codes (the gate's and the up's) at once: `xs` is one sum, the
-// value each plane's own fold would add.
+// Steps of a SIMD group whose input sums one call of `expert_row_sum` answers, a lane a sum.
+template <uint GROUP>
+constexpr constant uint EXPERT_SUMMED = 32 / (EXPERT_TOKENS * (128 / GROUP));
+
+// **One input sum a lane, in the order a fold adds it**: four lanes a slot, theirs the groups of its row's steps from
+// `first` on, `split` apart. All 32 output rows multiply the same sums, so each is added once.
+template <uint GROUP>
+inline float expert_row_sum(thread device const float *const *x, uint lane, uint count, uint first, uint split,
+                            uint steps) {
+    #pragma clang fp contract(off)
+    constexpr uint GROUPS = 128 / GROUP;
+    const uint of_slot = lane % (32 / EXPERT_TOKENS);
+    const uint t = lane / (32 / EXPERT_TOKENS);
+    const uint b = first + of_slot / GROUPS * split;
+    if (t >= count || b >= steps) {
+        return 0.0f;
+    }
+    device const float4 *own = (device const float4 *)(x[t] + b * 128 + of_slot % GROUPS * GROUP);
+    float xs = 0.0f;
+    _Pragma("unroll") for (uint i = 0; i < GROUP / 4; ++i) {
+        const float4 values = own[i];
+        _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
+            xs += values[j];
+        }
+    }
+    return xs;
+}
+
+// Eight values against the codes of chunk `stored`, onto `q`, value by value. Codes of four bits are converted four at a
+// time.
+template <uint BITS>
+inline float expert_affine_dot(thread const uint *w, uint stored, thread const float *x, float q) {
+    #pragma clang fp contract(off)
+    if (BITS == 4) {
+        const float4 even = float4(as_type<uchar4>(w[stored] & 0x0f0f0f0fu));
+        const float4 odd = float4(as_type<uchar4>((w[stored] >> 4) & 0x0f0f0f0fu));
+        _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
+            q = fma(x[2 * j], even[j], q);
+            q = fma(x[2 * j + 1], odd[j], q);
+        }
+        return q;
+    }
+    const ulong packed = expert_affine_chunk<BITS>(w, stored);
+    _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+        q = fma(x[j], float(expert_affine_code<BITS>(packed, j)), q);
+    }
+    return q;
+}
+
+// The same step of one slot's row against two planes' codes (the gate's and the up's) at once. Group `g`'s input sum lies
+// in lane `at + g` of `sums`.
 template <uint BITS, uint GROUP>
 inline void expert_affine_fold_pair(device const uchar *gate_step, thread const uint *wg,
                                     device const uchar *up_step, thread const uint *wu, uint header,
-                                    device const float4 *x, thread float &gate, thread float &up) {
+                                    device const float4 *x, float sums, uint at, thread float &gate,
+                                    thread float &up) {
     #pragma clang fp contract(off)
     constexpr uint GROUPS = 128 / GROUP;
     constexpr uint CHUNKS = GROUP / 8;
     _Pragma("unroll") for (uint g = 0; g < GROUPS; ++g) {
         float qg = 0.0f;
         float qu = 0.0f;
-        float xs = 0.0f;
+        const float xs = simd_shuffle(sums, at + g);
         _Pragma("unroll") for (uint k = 0; k < CHUNKS; ++k) {
             const uint c = g * CHUNKS + k;
             const uint stored = (c % 2) * 8 + c / 2;
-            const ulong pg = expert_affine_chunk<BITS>(wg, stored);
-            const ulong pu = expert_affine_chunk<BITS>(wu, stored);
             const float4 x0 = x[2 * c];
             const float4 x1 = x[2 * c + 1];
             const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-            _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
-                qg = fma(xv[j], float(expert_affine_code<BITS>(pg, j)), qg);
-                qu = fma(xv[j], float(expert_affine_code<BITS>(pu, j)), qu);
-                xs += xv[j];
-            }
+            qg = expert_affine_dot<BITS>(wg, stored, xv, qg);
+            qu = expert_affine_dot<BITS>(wu, stored, xv, qu);
         }
         const float2 gate_pair = affine_pair(gate_step, g, header);
         const float2 up_pair = affine_pair(up_step, g, header);
@@ -1308,7 +1353,12 @@ kernel void stream_expert_gate_up_affine_t(device const uchar *gate_planes [[buf
         g[t] = 0.0f;
         u[t] = 0.0f;
     }
-    for (uint b = simd_group; b < params.steps; b += split) {
+    float sums = 0.0f;
+    uint n = 0;
+    for (uint b = simd_group; b < params.steps; b += split, ++n) {
+        if (n % EXPERT_SUMMED<GROUP> == 0) {
+            sums = expert_row_sum<GROUP>(x, lane, count, b, split, params.steps);
+        }
         device const uchar *gs = gate + block_offset(row, b, params.steps, step_bytes, 5);
         device const uchar *us = up + block_offset(row, b, params.steps, step_bytes, 5);
         uint wg[WORDS + 2];
@@ -1318,6 +1368,8 @@ kernel void stream_expert_gate_up_affine_t(device const uchar *gate_planes [[buf
         _Pragma("unroll") for (uint t = 0; t < EXPERT_TOKENS; ++t) {
             if (t < count) {
                 expert_affine_fold_pair<BITS, GROUP>(gs, wg, us, wu, header, (device const float4 *)(x[t] + b * 128),
+                                                     sums, (t * EXPERT_SUMMED<GROUP> + n % EXPERT_SUMMED<GROUP>) *
+                                                               (128 / GROUP),
                                                      g[t], u[t]);
             }
         }

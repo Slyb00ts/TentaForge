@@ -262,6 +262,10 @@ fn malformed(reason: String) -> AppleRefusal {
 pub(crate) const FLUSH_MAX_ROWS: usize = 32;
 pub(crate) const FLUSH_LAYERS: usize = 8;
 
+/// **The recurrent layers a commit's replay runs side by side** (`HybridEngine::replay`): each has rows of its own in the
+/// replay's scratch, so three groups of a 30-layer model stand behind three barriers a stage and not thirty.
+const REPLAY_LANES: usize = 10;
+
 /// Prints one pass's stage times: the spans of its command buffers summed under the stage each
 /// ended (`stages[i]` names `spans[i]`), in the order the stages first appear, after the position each
 /// run's seat stood at when the pass began (`from`, the context its rows attend over beside their own).
@@ -3694,11 +3698,25 @@ impl HybridEngine {
             // The restored state, then the call's replay rows, then the scratch of the replayed rows (never read after).
             set.append(&mut own.checkpoint);
             set.append(&mut lent);
+            let layers: Vec<(&tenta_schedule::mixed::Layer, usize, usize)> = self
+                .plan
+                .layers
+                .iter()
+                .zip(&self.seats)
+                .filter_map(|(layer, kind)| match *kind {
+                    Seat::Recurrence { state, window } => Some((layer, state, window)),
+                    Seat::Attention { .. } => None,
+                })
+                .collect();
+            // each layer of a group has rows of its own in the two scratch buffers
+            let lanes = layers.len().min(REPLAY_LANES);
             let (convolved_slot, delta_slot) = (set.len(), set.len() + 1);
             let stream_rows_slot = set.len() + 2;
+            let (channel_row, gate_row) = (channels * 4, widths.value_heads * 4);
+            let (convolved_lane, delta_lane) = (kept * channel_row, kept * widths.inner() * 4);
             if kept > 0 {
-                set.push(device.allocate((kept * channels * 4).max(4))?);
-                set.push(device.allocate((kept * widths.inner() * 4).max(4))?);
+                set.push(device.allocate((lanes * convolved_lane).max(4))?);
+                set.push(device.allocate((lanes * delta_lane).max(4))?);
                 if let Some(rows) = self.stream_replay_rows(first, kept)? {
                     let mut buffer = device.allocate(rows.len().max(4))?;
                     buffer.as_bytes_mut()[..rows.len()].copy_from_slice(&rows);
@@ -3708,10 +3726,12 @@ impl HybridEngine {
             let this: &Self = self;
             let kernels = &this.kernels;
             let vectors = &this.vectors;
-            let mut batch = device.batch(&mut set)?;
+            // **the places are restored behind one barrier, and the layers replayed in groups**: no launch of a group reads
+            // or writes what another of it writes
+            let mut batch = device.batch_with(&mut set, true)?;
             for (index, place) in this.recurrent.iter().enumerate().take(places) {
                 let (place, source) = (*place, base + index);
-                batch.encode(move |set| {
+                batch.encode_beside(index > 0, move |set| {
                     let ([source], [destination]) = set.slots([source], [place])?;
                     kernels.copy_f32((source.byte_len() / 4) as u32, source, destination)
                 })?;
@@ -3739,59 +3759,69 @@ impl HybridEngine {
                     (state as f32).sqrt().recip(),
                 )?
                 .with_order(this.delta_order())?;
-                let mut ordinal = 0_usize;
-                for (layer, seat_kind) in this.plan.layers.iter().zip(&this.seats) {
-                    let Seat::Recurrence { state, window } = *seat_kind else {
-                        continue;
-                    };
-                    let saves = base + places + 3 * ordinal;
-                    ordinal += 1;
-                    let (conv_weight, ssm_a, dt_bias) = (layer.conv, layer.ssm_a, layer.dt_bias);
-                    let (channel_row, gate_row) = (channels * 4, widths.value_heads * 4);
-                    batch.encode(move |set| {
-                        let ([input], [history, output]) =
-                            set.slots([saves], [window, convolved_slot])?;
-                        let input =
-                            MetalView::new(input, row_at * channel_row, kept * channel_row)?;
-                        let weight = vector_view(
-                            vectors,
-                            conv_weight,
-                            widths.channels() * widths.conv_kernel,
-                        )?;
-                        match prework {
-                            Some(prework) => {
-                                kernels.gdn_prework_f32(prework, input, weight, history, output)
-                            }
-                            None => {
-                                kernels.causal_conv_silu_f32(conv, input, weight, history, output)
-                            }
-                        }
-                    })?;
-                    if prework.is_none() {
-                        batch.encode(move |set| {
-                            let ([], [values]) = set.slots([], [convolved_slot])?;
-                            kernels.l2_norm_f32(l2, values)
-                        })?;
-                    }
-                    batch.encode(move |set| {
-                        let ([input, alpha, beta], [state, output]) =
-                            set.slots([convolved_slot, saves + 1, saves + 2], [state, delta_slot])?;
-                        let alpha = MetalView::new(alpha, row_at * gate_row, kept * gate_row)?;
-                        let beta = MetalView::new(beta, row_at * gate_row, kept * gate_row)?;
-                        let dt_bias = vector_view(vectors, dt_bias, widths.value_heads)?;
-                        let decay = vector_view(vectors, ssm_a, widths.value_heads)?;
-                        kernels.gated_delta_f32(
-                            delta, input, alpha, beta, dt_bias, decay, state, output,
-                        )
-                    })?;
-                }
+                let saves_of = |ordinal: usize| base + places + 3 * ordinal;
                 // the Stream program's rings and history, from the saves past the recurrent layers'
                 this.stream_replay(
                     &mut batch,
-                    base + places + 3 * ordinal,
+                    saves_of(layers.len()),
                     stream_rows_slot,
                     (first, row_at, kept),
                 )?;
+                for (group, members) in layers.chunks(REPLAY_LANES).enumerate() {
+                    for (lane, (layer, _, window)) in members.iter().enumerate() {
+                        let saves = saves_of(group * REPLAY_LANES + lane);
+                        let (conv_weight, window) = (layer.conv, *window);
+                        batch.encode_beside(lane > 0, move |set| {
+                            let ([input], [history, output]) =
+                                set.slots([saves], [window, convolved_slot])?;
+                            let input =
+                                MetalView::new(input, row_at * channel_row, convolved_lane)?;
+                            let output =
+                                MetalViewMut::new(output, lane * convolved_lane, convolved_lane)?;
+                            let weight = vector_view(
+                                vectors,
+                                conv_weight,
+                                widths.channels() * widths.conv_kernel,
+                            )?;
+                            match prework {
+                                Some(prework) => {
+                                    kernels.gdn_prework_f32(prework, input, weight, history, output)
+                                }
+                                None => kernels
+                                    .causal_conv_silu_f32(conv, input, weight, history, output),
+                            }
+                        })?;
+                    }
+                    for lane in (0..members.len()).filter(|_| prework.is_none()) {
+                        batch.encode_beside(lane > 0, move |set| {
+                            let ([], [values]) = set.slots([], [convolved_slot])?;
+                            kernels.l2_norm_f32(
+                                l2,
+                                MetalViewMut::new(values, lane * convolved_lane, convolved_lane)?,
+                            )
+                        })?;
+                    }
+                    for (lane, (layer, state, _)) in members.iter().enumerate() {
+                        let saves = saves_of(group * REPLAY_LANES + lane);
+                        let (ssm_a, dt_bias, state) = (layer.ssm_a, layer.dt_bias, *state);
+                        batch.encode_beside(lane > 0, move |set| {
+                            let ([input, alpha, beta], [state, output]) = set.slots(
+                                [convolved_slot, saves + 1, saves + 2],
+                                [state, delta_slot],
+                            )?;
+                            let input =
+                                MetalView::new(input, lane * convolved_lane, convolved_lane)?;
+                            let output = MetalViewMut::new(output, lane * delta_lane, delta_lane)?;
+                            let alpha = MetalView::new(alpha, row_at * gate_row, kept * gate_row)?;
+                            let beta = MetalView::new(beta, row_at * gate_row, kept * gate_row)?;
+                            let dt_bias = vector_view(vectors, dt_bias, widths.value_heads)?;
+                            let decay = vector_view(vectors, ssm_a, widths.value_heads)?;
+                            kernels.gated_delta_f32(
+                                delta, input, alpha, beta, dt_bias, decay, state, output,
+                            )
+                        })?;
+                    }
+                }
             }
             batch.finish()?;
             // Hand the buffers back: scratch dropped, the checkpoint to its seat, the replay rows to their call.

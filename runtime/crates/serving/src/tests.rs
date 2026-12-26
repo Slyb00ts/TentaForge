@@ -29463,6 +29463,83 @@ fn the_cache_gives_again_what_a_step_is_short_of_and_no_more() {
     assert_eq!(ask(&world, 2), (BusyRoom::Nothing, 4), "an empty cache");
 }
 
+/// **Each request short of a seat's record is given for at once, however closely it follows another** (AMD's 32 clients on
+/// two R9700s, 2026-12-26: eleven requests behind each other were seated one a second, because the give that seated one left
+/// the next one's first ask "nothing"): three requests and five cached prefixes, all inside one second. The second request
+/// is given for at its first ask. A record one give does not cure is given for again at the next ask, but not while a
+/// give is on its way. A step of the model has its own give beside the seatings'.
+///
+/// **Mutation.** Count a seating's give in the steps' one want: the second request is answered "nothing". Repeat a give
+/// that is on its way: the second world spills a second prefix.
+#[test]
+fn every_request_short_of_a_seats_record_is_given_for_at_its_first_ask() {
+    use crate::ports::ExhaustedSeatPool as Pool;
+    let world_of = |spills: bool| {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(100_000);
+        steps.moves_async = spills;
+        steps.spills_prefixes = spills;
+        let mut world = if spills {
+            tiered_world(
+                steps,
+                crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+            )
+        } else {
+            ConcurrentWorld::over(steps).expect("a world")
+        };
+        for word in ["Raz ", "Dwa ", "Trzy ", "Cztery ", "Piec "] {
+            let content = word.repeat(120);
+            let turns = vec![PromptTurn::of("user", &content)];
+            run_one(
+                &mut world,
+                &ServingRequest::generation(credential(), MODEL, turns),
+            )
+            .expect("the request is answered");
+        }
+        world.runtime.hold_room_clock_for_test();
+        world.steps.borrow_mut().seat_short = Some(("state", 2 * 64));
+        world
+    };
+    let ask = |world: &ConcurrentWorld, ticket: u64| {
+        let again = world.runtime.give_room_for_a_seat(Pool::StatePages, ticket);
+        (
+            again,
+            world.runtime.seat_short_answered_by(),
+            cache_given(world).len(),
+        )
+    };
+    // room given back at once: every ask is a give
+    let mut world = world_of(false);
+    assert_eq!(ask(&world, 1), (true, "own-cache", 1), "the first request");
+    assert_eq!(ask(&world, 2), (true, "own-cache", 2), "the one behind it");
+    assert_eq!(ask(&world, 3), (true, "own-cache", 3), "and the third");
+    assert_eq!(
+        ask(&world, 3),
+        (true, "own-cache", 4),
+        "a record one give did not cure"
+    );
+    // a step's own give is not spent by the seatings'
+    world.steps.borrow_mut().seat_short = None;
+    world
+        .seat(&unrelated_generation())
+        .expect("a request is seated");
+    let slot = world.serving.in_flight_slots()[0].1;
+    world.steps.borrow_mut().busy_short_bytes = Some(2 * 64);
+    assert_eq!(
+        crate::ports::FlowRuntime::room_for_a_busy_step(&world.runtime, slot),
+        crate::ports::BusyRoom::MayCome
+    );
+    assert_eq!(cache_given(&world).len(), 5, "the step's own give");
+    // room that lands later: the same request waits for it, and the next one is given for
+    let world = world_of(true);
+    let (_, by, given) = ask(&world, 1);
+    assert_eq!((by, given), ("own-cache", 1), "the first request");
+    for _ in 0..20 {
+        assert_eq!(ask(&world, 1).2, given, "given again while a give moves");
+    }
+}
+
 /// **What a refused seat was short of is read where the refusal happened, once** (the shared refusal rule's
 /// assessment of 2026-11-19: a seat image's import answered exhausted released its seat before the record was read,
 /// and a backend's release may write a record of its own over it): the reading noted at the refusal is the one the
