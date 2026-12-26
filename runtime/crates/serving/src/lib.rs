@@ -198,6 +198,7 @@ pub mod replicas;
 pub mod request;
 pub mod sampling;
 pub mod server;
+pub mod server_log;
 pub mod side_rows;
 pub mod slots;
 pub mod speech_model;
@@ -256,6 +257,8 @@ pub mod plugin {
     };
     pub use tenta_device::plugin::api::{BackendCreateInfo, BindInfoRepr};
     pub use tenta_device::plugin::error::{PluginRefusal, PluginResult};
+    #[cfg(unix)]
+    pub use tenta_device::plugin::ffi::{end_by_signal, put_output_on, tell_stop_signals};
     pub use tenta_device::plugin::ffi::{end_process_at_once, restore_default_stop_signals};
     pub use tenta_device::plugin::groups::{CapabilityPredicate, FunctionGroup, GroupFunction};
     pub use tenta_device::plugin::hosting::{

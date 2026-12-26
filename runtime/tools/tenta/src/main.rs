@@ -23404,6 +23404,10 @@ fn main() -> ExitCode {
     // re-parse of a modified `argv` produces a genuine `Arguments`, which is how a critic walked
     // the version that read the command off a value handed in by the caller.
     declare_the_command(arguments.command);
+    // **A server's lines leave its serving threads**: they wait for no disk. Dropped behind the last line printed below.
+    let _printing = (arguments.command == Command::Serve)
+        .then(tenta_serving::server_log::begin)
+        .flatten();
     // Before anything reads `positions`, and only here: it is the one field whose default is a
     // fact about the model rather than about this binary.
     let completed = startup.resolve_original_window() && startup.dispatch_original(execute);

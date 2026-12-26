@@ -2548,6 +2548,88 @@ pub fn restore_default_stop_signals() {
 #[cfg(not(unix))]
 pub fn restore_default_stop_signals() {}
 
+/// **Puts `file` where the process's `output` is** (1 the standard output, 2 the error output): everything printed from here on, by this program or
+/// by a library in it, goes there.
+///
+/// # Errors
+///
+/// The system's own refusal, and any other number than the two.
+#[cfg(unix)]
+pub fn put_output_on(output: i32, file: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn dup2(from: std::ffi::c_int, to: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    if !(1..=2).contains(&output) {
+        return Err(std::io::Error::other(
+            "no output of a process has this number",
+        ));
+    }
+    // SAFETY: `dup2` takes two numbers: `file` is an open descriptor for as long as it is borrowed, and the two outputs are owned by nobody, so no
+    // owner's descriptor is closed under it.
+    if unsafe { dup2(file.as_raw_fd(), output) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Where [`tell_stop_signals`]' handler writes, below zero none.
+#[cfg(unix)]
+static STOP_SIGNALS_GO_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// **From here on the first `SIGINT` or `SIGTERM` is written to `stop`, as one byte of its number**, and ends nothing by itself: a thread that reads the
+/// other end does what an end needs and calls [`end_by_signal`]. A second signal of the kind ends the process at once, so an end that takes too long
+/// can always be cut short. `stop` stays open for as long as the process lives.
+#[cfg(unix)]
+pub fn tell_stop_signals(stop: std::os::fd::OwnedFd) {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::Ordering;
+
+    unsafe extern "C" {
+        fn signal(signal: c_int, handler: usize) -> usize;
+        fn write(file: c_int, bytes: *const c_void, count: usize) -> isize;
+    }
+
+    extern "C" fn told(number: c_int) {
+        let byte = number.to_le_bytes()[0];
+        // SAFETY: both calls may be made in a signal's handler. `signal` takes a number and `SIG_DFL` (0); `write` reads the one byte that lives on
+        // this frame, into a descriptor that is never closed.
+        unsafe {
+            signal(number, 0);
+            write(
+                STOP_SIGNALS_GO_TO.load(Ordering::Relaxed),
+                (&raw const byte).cast::<c_void>(),
+                1,
+            );
+        }
+    }
+
+    STOP_SIGNALS_GO_TO.store(stop.into_raw_fd(), Ordering::Relaxed);
+    let handler: extern "C" fn(c_int) = told;
+    for number in [2, 15] {
+        // SAFETY: `handler` is a function of the type `signal` calls, it lives as long as the program, and it makes only calls allowed in a handler.
+        unsafe { signal(number, handler as usize) };
+    }
+}
+
+/// **Ends the process as `number`'s default action would have**, so whoever started it reads the signal it sent.
+#[cfg(unix)]
+pub fn end_by_signal(number: i32) -> ! {
+    unsafe extern "C" {
+        fn signal(signal: std::ffi::c_int, handler: usize) -> usize;
+        fn raise(signal: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: both calls take numbers alone; 0 is `SIG_DFL`.
+    unsafe {
+        signal(number, 0);
+        raise(number);
+    }
+    // a number whose default action ends nothing
+    end_process_at_once(128 + number)
+}
+
 /// **Ends the process at once, with `status`, and runs nothing on the way out**: for a process one of whose threads is
 /// inside a plugin call that does not come back. The ordinary exit runs the handlers a vendor's driver registered, and
 /// they wait for the locks that thread holds. The kernel closes the devices, the files and the sockets, as it does

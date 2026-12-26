@@ -97,6 +97,7 @@ impl Standstill {
                         eprintln!("{line}");
                     }
                     if let Seen::Ends { .. } = seen {
+                        tenta_serving::server_log::flush();
                         tenta_serving::plugin::end_process_at_once(STUCK_CALL_STATUS);
                     }
                 }
