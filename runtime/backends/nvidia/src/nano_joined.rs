@@ -1,0 +1,255 @@
+// =============================================================================
+// File: nano_joined.rs
+// Description: The experts of a layer over the rows of several slices of one prompt pass, which read each bank together.
+// Example: experts.place_latents([first, rows], &codes)?; experts.join(layer, &routes, &weights)?;
+// =============================================================================
+
+//! The banks are most of what a prompt pass reads, and a pass of 2,048 rows reads nearly all of them. Rows that wait for
+//! each other here share that read. The jobs, their tiles and their order inside an expert are those of any block, so a
+//! row has the bits of a pass of its slice alone. What the slices bring and what they take away lies in places of their own,
+//! so the room here is anybody's between two layers.
+
+use super::{
+    CODED_ROW, INNER, NANO_PACKET_BYTES, NANO_PACKET_HEAD, NanoExperts, ROUTES, ROW_RESULT, gates,
+    work,
+};
+use crate::driver::{DeviceBuffer, DeviceView};
+use crate::emitter::kernels::nano_prefill::experts::side_by_side;
+use crate::emitter::kernels::nemochonk::int8::{INT8_TILE, INT8_TILE_TOKENS, int8_row_bytes};
+use crate::emitter::kernels::nemochonk::residual::EXPERT_WIDTH;
+use crate::engine::EngineError;
+use crate::kernel::LaunchConfig;
+use crate::nano_arena::products::{MOST_SLICES, PromptShape};
+use std::ops::Range;
+use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch};
+
+fn invalid() -> EngineError {
+    EngineError::from("invalid Nano expert join")
+}
+
+/// Where a joined pass has its parts in the work of its rank, from the front to the back: the heads of its reduction, the
+/// packets of its goes with the activations of one behind them, its coded latent rows, and the experts' lines.
+#[derive(Debug, PartialEq, Eq)]
+struct Places {
+    heads: Range<usize>,
+    room: Range<usize>,
+    latents: Range<usize>,
+    lines: Range<usize>,
+}
+
+impl Places {
+    fn of(work: usize, rows: usize) -> Option<Self> {
+        let lines = work.checked_sub(rows * ROW_RESULT)?;
+        let latents = lines.checked_sub(rows * CODED_ROW)?;
+        let heads = rows * NANO_PACKET_HEAD;
+        (rows > 0 && heads < latents).then_some(Self {
+            heads: 0..heads,
+            room: heads..latents,
+            latents: latents..lines,
+            lines: lines..work,
+        })
+    }
+}
+
+/// The widest pass has its lines, its latent rows and its packets, and still the activations of a third of its jobs.
+const _: () = {
+    let rows = PromptShape::CODED.rows * MOST_SLICES;
+    let tiles = rows * ROUTES / INT8_TILE_TOKENS + 512;
+    let fixed = rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + 2 * tiles * INT8_TILE;
+    let activations = rows * ROUTES / 3 * int8_row_bytes(INNER);
+    assert!(fixed + activations <= work(PromptShape::CODED.rows));
+};
+
+/// Jobs whose activations stand together: an up launch and the down launch behind it, each with the place of its
+/// descriptors.
+struct Go {
+    jobs: Range<usize>,
+    up: (usize, LaunchConfig),
+    down: (usize, LaunchConfig),
+}
+
+/// Cut jobs that stand side by side by expert into goes of at most `most`. A go ends where a tile does, so all of them
+/// have the tiles of one.
+fn goes(list: &[ExpertJob], most: usize) -> Option<Vec<Range<usize>>> {
+    let mut goes = Vec::new();
+    let mut own = 0..0;
+    for run in list.chunk_by(|a, b| a.local_expert == b.local_expert) {
+        for tile in run.chunks(INT8_TILE_TOKENS) {
+            if tile.len() > most {
+                return None;
+            }
+            if own.len() + tile.len() > most {
+                goes.push(own.clone());
+                own.start = own.end;
+            }
+            own.end += tile.len();
+        }
+    }
+    goes.extend((!own.is_empty()).then_some(own));
+    Some(goes)
+}
+
+impl NanoExperts {
+    /// Whether the slices of a pass may read the banks of the layer together: one card holds them whole and they read
+    /// coded rows.
+    pub(in super::super) fn joins(&self, layer: usize) -> bool {
+        self.cache.is_none() && self.ranks.len() == 1 && self.coded(layer)
+    }
+
+    fn places(&self, rows: usize) -> Result<Places, EngineError> {
+        let [rank] = self.ranks.as_slice() else {
+            return Err(invalid());
+        };
+        Places::of(rank.work.len(), rows).ok_or_else(invalid)
+    }
+
+    /// Bring the codes of a slice's latent rows, which are those of a pass of `rows` from its row `first` on.
+    pub(in super::super) fn place_latents(
+        &self,
+        [first, rows]: [usize; 2],
+        codes: &DeviceBuffer,
+    ) -> Result<(), EngineError> {
+        let at = self.places(rows)?.latents;
+        let place = at.start + first * CODED_ROW;
+        if self.failed || place + codes.len() > at.end {
+            return Err(invalid());
+        }
+        let place = self.ranks[0].work.view(place, codes.len())?;
+        Ok(place.write_peer(0, codes)?)
+    }
+
+    /// Queue every expert pair of a pass, whose latent rows [`Self::place_latents`] placed. [`Self::joined`] has their lines
+    /// until somebody else's pass needs the room.
+    pub(in super::super) fn join(
+        &mut self,
+        layer: usize,
+        routes: &[[usize; ROUTES]],
+        weights: &[[f32; ROUTES]],
+    ) -> Result<(), EngineError> {
+        if self.failed || !self.joins(layer) || weights.len() != routes.len() || !gates(weights) {
+            return Err(invalid());
+        }
+        let at = self.places(routes.len())?;
+        let mut jobs = expert_dispatch(routes, 1).map_err(super::super::error)?;
+        let [list] = jobs.as_mut_slice() else {
+            return Err(invalid());
+        };
+        side_by_side(list, |job| job.local_expert);
+        let mut sent = vec![0; at.heads.len()];
+        Self::scatter(&jobs, weights, &mut sent, |_, _| Err(invalid()))?;
+        let list = &jobs[0];
+        let work = &self.ranks[0].work;
+        let banks = self.ranks[0].layers.get(&layer).ok_or_else(invalid)?;
+        let [up, down] = banks;
+        let named: Vec<_> = list
+            .iter()
+            .map(|job| (job.local_expert, job.destination / ROUTES))
+            .collect();
+        let [_, activated] = up.lines();
+        let line = 4 * EXPERT_WIDTH;
+        // every go has its descriptors ahead of the activations, which they share
+        let filled = at.room.start + up.header(&named) + down.header(&named);
+        let most = at.latents.start.saturating_sub(filled) / activated;
+        let mut turns = Vec::new();
+        for jobs in goes(list, most).ok_or_else(invalid)? {
+            let own = &named[jobs.clone()];
+            let bytes = activated * own.len();
+            let mut address = |bank: &super::Bank, jobs: &[_], from: usize, sizes: [usize; 2]| {
+                let start = sent.len();
+                sent.resize(start + bank.header(jobs), 0);
+                let grid = bank.address(jobs, from - start, sizes, &mut sent[start..]);
+                grid.map(|grid| (start, grid)).ok_or_else(invalid)
+            };
+            let up = address(up, own, at.latents.start, [at.latents.len(), bytes])?;
+            let lines = own.iter().enumerate();
+            let lines: Vec<_> = lines.map(|(line, job)| (job.0, line)).collect();
+            let down = address(down, &lines, filled, [bytes, line * own.len()])?;
+            turns.push(Go { jobs, up, down });
+        }
+        self.failed = true;
+        let indexed = &self.arenas.buffers[0];
+        let result = (|| -> Result<(), EngineError> {
+            work.view(0, sent.len())?.write(&sent)?;
+            for go in &turns {
+                let activations = || work.view(filled, activated * go.jobs.len());
+                let read = work.view(go.up.0, at.latents.end - go.up.0)?;
+                up.launch(&go.up.1, indexed, [read, activations()?], None)?;
+                let read = work.view(go.down.0, filled + activations()?.len() - go.down.0)?;
+                let lines = at.lines.start + line * go.jobs.start;
+                let lines = work.view(lines, line * go.jobs.len())?;
+                down.launch(&go.down.1, indexed, [read, lines], None)?;
+            }
+            Ok(())
+        })();
+        self.settle(result)
+    }
+
+    /// The packet that the reduction of a slice reads, of `own` rows from the row `first` of a joined pass of `rows` on, and
+    /// the lines of the whole pass. The packet has no peers' rows: what lies behind its heads is never read.
+    pub(in super::super) fn joined(
+        &self,
+        [first, rows]: [usize; 2],
+        own: usize,
+    ) -> Result<[DeviceView<'_>; 2], EngineError> {
+        let at = self.places(rows)?;
+        if first + own > rows {
+            return Err(invalid());
+        }
+        let work = &self.ranks[0].work;
+        Ok([
+            work.view(first * NANO_PACKET_HEAD, own * NANO_PACKET_BYTES)?,
+            work.view(at.lines.start, at.lines.len())?,
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The goes have every job once and in order, none has more than fits, and together they have the tiles of one launch.
+    #[test]
+    fn goes_end_where_tiles_do() {
+        let picks = |rows: usize| -> Vec<[usize; ROUTES]> {
+            let route = |row: usize| std::array::from_fn(|i| (row * row / 7 + 37 * i) % 512);
+            (0..rows).map(route).collect()
+        };
+        for rows in [1, 300, 2049] {
+            let mut jobs = expert_dispatch(&picks(rows), 1).unwrap();
+            side_by_side(&mut jobs[0], |job| job.local_expert);
+            let tiles = |jobs: &[ExpertJob]| {
+                let runs = jobs.chunk_by(|a, b| a.local_expert == b.local_expert);
+                runs.map(|run| run.len().div_ceil(INT8_TILE_TOKENS))
+                    .sum::<usize>()
+            };
+            for most in [INT8_TILE_TOKENS, 1000, rows * ROUTES] {
+                let goes = goes(&jobs[0], most).unwrap();
+                assert!(goes.iter().all(|go| (1..=most).contains(&go.len())));
+                assert!(goes.iter().cloned().flatten().eq(0..rows * ROUTES));
+                let cut: usize = goes.iter().map(|go| tiles(&jobs[0][go.clone()])).sum();
+                assert_eq!(cut, tiles(&jobs[0]), "{rows} rows, {most} a go");
+            }
+        }
+        let alone = [0; 1].map(|_| ExpertJob {
+            local_expert: 3,
+            destination: 0,
+        });
+        assert!(goes(&alone, 0).is_none());
+    }
+
+    /// The parts of a joined pass of any slices follow each other to the last byte of the work, each at a multiple of 16.
+    #[test]
+    fn the_parts_of_a_joined_pass_fill_the_work() {
+        let bytes = work(PromptShape::CODED.rows);
+        for slices in 1..=MOST_SLICES {
+            for rows in [1, 1000, 2048].map(|last| (slices - 1) * 2048 + last) {
+                let at = Places::of(bytes, rows).unwrap();
+                let parts = [&at.heads, &at.room, &at.latents, &at.lines];
+                assert!(parts.iter().all(|part| part.start.is_multiple_of(16)));
+                assert!(parts.windows(2).all(|two| two[0].end == two[1].start));
+                assert_eq!([at.heads.start, at.lines.end], [0, bytes]);
+            }
+        }
+        assert!(Places::of(bytes, 0).is_none() && Places::of(bytes, 1 << 14).is_none());
+    }
+}

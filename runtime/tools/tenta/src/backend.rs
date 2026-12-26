@@ -3052,6 +3052,9 @@ pub(crate) fn compose_pass_rules(
         facts.cards,
     )
     .filter(|cut| cut.runs == 1 || prefill_call_rows > 0);
+    // (a run stands between segments only where the start had room to offer it a word)
+    let run_segment = run_segment(backend, facts.shape, facts.cards, compute_capability)
+        .filter(|(words, _)| words.contains(&facts.plan.offered_word));
     let rules = tenta_serving::concurrent::BackendRules {
         pass_rows,
         prefill_call_rows,
@@ -3065,7 +3068,11 @@ pub(crate) fn compose_pass_rules(
         // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
         chunk_run: facts.chunk_run
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
-        run_word: run_word(backend, facts.plan.offered_word, facts.shape),
+        run_word: match run_segment {
+            Some(_) => facts.plan.offered_word,
+            None => run_word(backend, facts.plan.offered_word, facts.shape),
+        },
+        run_segment: run_segment.map(|(_, segment)| segment),
         decode_gap: served_gap(backend, facts.shape),
         // (a call is offered the gap only where calls pack)
         prompt_cut: prompt_cut(backend).filter(|_| {
@@ -3824,6 +3831,56 @@ fn cut_share_percent(
         .iter()
         .find(|(word, listed, _)| target == Some((*word, *listed)));
     row.map_or(tenta_serving::concurrent::CUT_SHARE_PERCENT, |row| row.2)
+}
+
+/// The words that a run may be offered, widest first, and how long its segment is while nobody decodes.
+type RunRow = (&'static [usize], std::time::Duration);
+
+/// **The words of a lone prompt's run of NemoChonk Nano that stands between its segments, and how long a segment is while
+/// nobody decodes, by target** ([`tenta_serving::concurrent::BackendRules::run_segment`]), on one card. A pass reads nearly
+/// every expert whatever its rows, so the GB10 runs the blocks of a run side by side (`plugin::NANO_RUN_WORDS`, widest first;
+/// the start offers the widest whose scratch leaves the pool a whole window). A prompt
+/// that arrives behind the run waits for one segment, where it waited for a pass of 2,048 rows, about 0.6 s
+/// (ADR-0013 amendment of 2026-12-25 on a run held between its layers).
+const NANO_RUN_BY_TARGET: &[(&str, &str, RunRow)] = &[
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    (
+        "nvidia",
+        "sm121a",
+        (
+            &tenta_backend_nvidia::plugin::NANO_RUN_WORDS,
+            std::time::Duration::from_millis(250),
+        ),
+    ),
+];
+
+/// The row of [`NANO_RUN_BY_TARGET`] for this card; `None` for every other card, model and span, whose runs are written
+/// whole.
+fn run_segment(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<RunRow> {
+    let target = nano_card(backend, shape, cards, compute_capability)?;
+    let mut rows = NANO_RUN_BY_TARGET.iter();
+    rows.find(|(word, listed, _)| target == (*word, *listed))
+        .map(|row| row.2)
+}
+
+/// The words that a lone prompt's run of a model of `shape` may be offered on this machine's one card, widest first, where it
+/// may stand between segments ([`run_segment`]); none elsewhere.
+pub(crate) fn run_words(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> &'static [usize] {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() && shape.gdp != [0; 4] {
+        return run_segment(backend, shape, 1, nvidia_compute_capability())
+            .map_or(&[], |(words, _)| words);
+    }
+    let _ = (backend, shape);
+    &[]
 }
 
 /// **The one NVIDIA card that serves NemoChonk Nano**, as the tables by target name it; `None` for a span, another backend or
@@ -10593,6 +10650,31 @@ mod pass_rules_tests {
         assert_eq!(cut_share_percent(Backend::Amd, &nano, 1, None), 60);
     }
 
+    /// **A lone prompt of NemoChonk Nano runs its blocks side by side on one GB10, a segment at a time**, and nowhere else.
+    ///
+    /// **Mutation caught.** Reading the row for every NVIDIA target, for every model or for a span fails its line.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn one_gb10_runs_a_lone_nano_prompt_in_segments() {
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        let run = |shape, cards, capability| run_segment(Backend::Nvidia, shape, cards, capability);
+        let rows = &tenta_backend_nvidia::plugin::NANO_RUN_WORDS[..];
+        let segment = std::time::Duration::from_millis(250);
+        assert_eq!(run(&nano, 1, Some((12, 1))), Some((rows, segment)));
+        for (shape, cards, capability) in [
+            (&nano, 1, Some((8, 6))),
+            (&nano, 1, None),
+            (&nano, 2, Some((12, 1))),
+            (&qwen38_27b(), 1, Some((12, 1))),
+        ] {
+            assert_eq!(run(shape, cards, capability), None);
+        }
+        for backend in [Backend::Amd, Backend::Cpu] {
+            assert_eq!(run_segment(backend, &nano, 1, Some((12, 1))), None);
+            assert!(run_words(backend, &nano).is_empty());
+        }
+    }
+
     /// **The prompts of NemoChonk Nano leave a growing round its time on one GB10**, and nowhere else.
     ///
     /// **Mutation caught.** One answer for every model, for every NVIDIA target or for a span fails its line.
@@ -11257,6 +11339,7 @@ mod pass_rules_tests {
                 leaves_room_for_rows: false,
                 draft_break_even: None,
                 run_word: 0,
+                run_segment: None,
                 first_probe_after: None,
                 verify_run_rows: None,
                 draft_pass_a_token: false,

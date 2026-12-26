@@ -89,6 +89,9 @@ pub struct Behaviour {
     /// **A hostile run's answer** (ABI 72): the run is written as asked, then this count is written out and this status
     /// answered, whatever was written; what the host's count bounds are held against.
     pub chunk_run_lie: Option<(u64, Status)>,
+    /// **The segments a prompt chunk run carrying a cut budget takes** (ABI 93): every segment but the last answers the
+    /// ordinary `BUSY` recorded [`crate::plugin::repr::PROMPT_PASS_CUT`] with nothing written. Zero or one writes it whole.
+    pub chunk_run_segments: u32,
     /// `create` unwinds.
     pub panic_on_create: bool,
     /// `submit` unwinds.
@@ -412,6 +415,7 @@ impl Behaviour {
         Self {
             chunk_run_fault: None,
             chunk_run_lie: None,
+            chunk_run_segments: 0,
             panic_on_create: false,
             panic_on_submit: false,
             panic_in_callback: false,
@@ -822,6 +826,8 @@ struct FixtureState {
     /// Every `prefill_chunk_run` call that wrote a chunk (ABI 72), as `(slot, first_position, tokens, decides)` a chunk
     /// it wrote whole.
     chunk_run_log: Vec<Vec<(u32, u64, usize, bool)>>,
+    /// The run a cut budget stopped (ABI 93): its workspace, its chunks as the log names them, and the segments run.
+    held_chunk_run: Option<HeldChunkRun>,
     /// Every `step_greedy` and `prefill_greedy` call accepted (ABI 32), as its word and its flags.
     greedy_log: Vec<(GroupFunction, Vec<u8>)>,
     /// The cross region each seat holds (ABI 31): the digest of the window `encode_features` read.
@@ -1333,6 +1339,7 @@ impl FixtureState {
             commit_log: Vec::new(),
             prefill_log: Vec::new(),
             chunk_run_log: Vec::new(),
+            held_chunk_run: None,
             greedy_log: Vec::new(),
             cross: BTreeMap::new(),
             encode_log: Vec::new(),
@@ -10223,6 +10230,7 @@ fn fixture_prefill_moves(
     let mut state = self::state();
     let mut logged = Vec::with_capacity(chunks.len());
     for (chunk, tokens) in chunks.iter().zip(tokens_of) {
+        give_a_held_run_up(&mut state, seat, chunk.slot);
         let key = (
             seat.workspace.0.raw,
             seat.workspace.0.generation,
@@ -10248,6 +10256,67 @@ fn fixture_prefill_moves(
 #[must_use]
 pub fn chunk_runs() -> Vec<Vec<(u32, u64, usize, bool)>> {
     state().chunk_run_log.clone()
+}
+
+/// A run the fixture holds between two segments (ABI 93).
+#[derive(Debug)]
+struct HeldChunkRun {
+    workspace: (u64, u64),
+    chunks: Vec<(u32, u64, usize, bool)>,
+    segments: u32,
+}
+
+/// **Whether a run carrying a cut budget stops here** (ABI 93, [`Behaviour::chunk_run_segments`]): its next segment
+/// counted, the run held until its last. A run of other chunks, a run without a budget and a word naming the held seat
+/// ([`give_a_held_run_up`]) end what was held.
+fn a_run_stops(seat: &SeatContextRepr, chunks: &[crate::plugin::repr::PrefillChunkRepr]) -> bool {
+    let mut state = state();
+    let segments = state.behaviour.chunk_run_segments;
+    let named: Vec<(u32, u64, usize, bool)> = chunks
+        .iter()
+        .map(|chunk| {
+            (
+                chunk.slot,
+                chunk.first_position,
+                chunk.tokens.len,
+                chunk.deciding(),
+            )
+        })
+        .collect();
+    let workspace = (seat.workspace.0.raw, seat.workspace.0.generation);
+    let run = match state.held_chunk_run.take() {
+        Some(held) if held.workspace == workspace && held.chunks == named => held.segments + 1,
+        _ => 1,
+    };
+    if chunks.iter().all(|chunk| chunk.cut_ms() == 0) || run >= segments {
+        return false;
+    }
+    state.held_chunk_run = Some(HeldChunkRun {
+        workspace,
+        chunks: named,
+        segments: run,
+    });
+    state.last_refusal = Some((
+        crate::plugin::repr::RefusalReasonRepr::OTHER,
+        crate::plugin::repr::PROMPT_PASS_CUT.to_owned(),
+    ));
+    true
+}
+
+/// A word that names the seat of a held run gives the run up: its next segment is its first (ABI 93).
+fn give_a_held_run_up(state: &mut FixtureState, seat: &SeatContextRepr, slot: u32) {
+    let workspace = (seat.workspace.0.raw, seat.workspace.0.generation);
+    if state.held_chunk_run.as_ref().is_some_and(|held| {
+        held.workspace == workspace && held.chunks.iter().any(|chunk| chunk.0 == slot)
+    }) {
+        state.held_chunk_run = None;
+    }
+}
+
+/// The segments of the run the fixture holds (ABI 93), none where it holds none.
+#[must_use]
+pub fn held_chunk_run_segments() -> Option<u32> {
+    state().held_chunk_run.as_ref().map(|held| held.segments)
 }
 
 /// **ABI 72 `prefill_chunk_run`** (group 48): the run admitted whole ([`crate::plugin::repr::admit_prefill_chunk_run`]),
@@ -10293,6 +10362,12 @@ extern "C" fn prefill_chunk_run(
         let widths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
         if crate::plugin::repr::admit_prefill_chunk_run(&chunks, &widths, None).is_err() {
             return Status::INVALID;
+        }
+        if a_run_stops(&seat, &chunks) {
+            return match ffi::write_out_within_call(function, out, 0) {
+                Ok(()) => Status::BUSY,
+                Err(_) => Status::INVALID,
+            };
         }
         let fault = state().behaviour.chunk_run_fault;
         let mut written: Vec<(u32, u64, usize, bool)> = Vec::new();

@@ -609,6 +609,47 @@ type MixedCall = (
     Vec<crate::execute::MixedStep>,
 );
 
+/// **A prompt chunk run that the backend stopped** (ABI 93, [`BackendRules::run_segment`]): its seat and request, its first
+/// position and its chunks. `owed` says that another prompt's call went ahead of it since its last segment.
+#[derive(Clone, Copy, Debug)]
+struct HeldRun {
+    slot: RequestSlotId,
+    request: RequestId,
+    first: u64,
+    chunks: usize,
+    owed: bool,
+}
+
+/// What came of offering a prompt chunk run ([`ConcurrentServing::offer_run`]).
+enum RunStep {
+    /// The executor ran none of it.
+    Nothing,
+    /// The backend stopped it, and the turn of its request.
+    Stopped(Option<Turn>),
+    /// Its chunks are taken.
+    Taken(SliceStep),
+}
+
+/// **A seat's next prompt chunks**, at most `most`, each its prompt's own pinned chunk.
+fn run_chunks<R: FlowRuntime>(
+    seat: &Seat<R>,
+    most: usize,
+) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
+    let slot = seat.flight.slot();
+    let chunk = |pending: tenta_request_runtime::stub::PendingPrefill| {
+        let chunk = crate::execute::PrefillChunk {
+            slot,
+            first_position: pending.first_position,
+            tokens: pending.tokens,
+            decides: pending.decides,
+            prompt_end: pending.prompt_end,
+        };
+        (slot, chunk)
+    };
+    let run = seat.flight.pending_prefill_run(most);
+    run.into_iter().map(chunk).collect()
+}
+
 /// What a packed slice does after one of its calls.
 enum SliceStep {
     /// A seat of the call was refused and abandoned: the turn names it.
@@ -895,6 +936,11 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// the cut up on the word that moved the seat (a release, a park, a spill), or on the first segment of the next call
     /// it cuts, and runs that call from its first layer ([`Self::held_call`]).
     held_cut: Option<Vec<(RequestSlotId, RequestId, u64)>>,
+    /// **The run of a lone prompt that stands between two of its segments** (ABI 93). Other seats' words run in between: a
+    /// prompt that arrived behind the run goes ahead of it with one call, and then the run has a segment before the next
+    /// prompt has its call. Its own seat is held out of every other call, which would give up what it has run. The record
+    /// lapses as a held cut's does ([`Self::held_run_chunks`]).
+    held_run: Option<HeldRun>,
     /// **The request whose picture the tower stopped in** (ABI 91): its window goes before any other window, which would
     /// give up what it has run. A request that has left names no seat, so the record lapses by itself.
     stopped_window: Option<RequestId>,
@@ -1032,6 +1078,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             rounds_stepped: 0,
             gap_counts: (0, 0, 0),
             held_cut: None,
+            held_run: None,
             stopped_window: None,
             finished: Vec::new(),
             failures: Vec::new(),
@@ -3047,10 +3094,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // the slice packs them; every chunk is still its prompt's own. A seat whose next chunk
         // the flow cannot name takes the lone road, whose own chunk answers for it (the review's
         // M3): a seat is never left seated with its prompt unwritten.
+        // A run that stands between two of its segments is the packed road's, though no call names its seat.
         if runtime.prefills_rows()
-            && !self
-                .packed_call(None, self.rules.prefill_call_rows, false)
-                .is_empty()
+            && (self.held_run_chunks().is_some()
+                || !self
+                    .packed_call(None, self.rules.prefill_call_rows, false)
+                    .is_empty())
         {
             return self.prefill_turn_packed(runtime);
         }
@@ -3458,6 +3507,25 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     .held_call()
                     .unwrap_or_else(|| self.packed_call(carrying, rows, gap.is_some()));
             }
+            // **a segment of the run that stands** (ABI 93): where no other prompt that comes before it has a call to make,
+            // or one went ahead of it
+            if (call.is_empty() || self.a_run_is_owed() || self.a_run_comes_before(&call))
+                && self.held_call().is_none()
+                && let Some(run) = self.held_run_chunks()
+            {
+                match self.offer_run(runtime, slice, &run, &[], gap)? {
+                    // the run starts anew, or its first chunk runs on the packed road
+                    RunStep::Nothing => continue,
+                    RunStep::Stopped(turn) => return Ok((slice.last.or(turn), Some(None))),
+                    RunStep::Taken(step) => match step {
+                        SliceStep::Failed(turn) => return Ok((Some(turn), None)),
+                        SliceStep::Stop => break,
+                        SliceStep::Carry(next) => carrying = next,
+                        SliceStep::Pause(next) => return Ok((slice.last, Some(next))),
+                    },
+                }
+                continue;
+            }
             if call.is_empty() {
                 break;
             }
@@ -3510,47 +3578,20 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 self.chunk_run_of(runtime, &call, slice)
             };
             if run.len() > 1 {
-                let call_started = slice_now(runtime);
-                let offered = tenta_device::hot_trace::Span::start();
-                let chunks: Vec<crate::execute::PrefillChunk> =
-                    run.iter().map(|(_, chunk)| chunk.clone()).collect();
-                // A refused run is not a refused slice: the head's chunk then runs on the packed road below.
-                let ran = runtime.prepare_chunk_run(&chunks, &after).unwrap_or(0);
-                offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
-                if self.packed_call_lines {
-                    eprintln!(
-                        "tenta prompt_run end_unix_ms={} took_us={} chunks={} ran={} rows={} seats={}",
-                        unix_ms(),
-                        slice_now(runtime)
-                            .saturating_duration_since(call_started)
-                            .as_micros(),
-                        chunks.len(),
-                        ran,
-                        chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
-                        call_seats(&chunks),
-                    );
-                }
-                // never more than the run: an executor's count past it holds nothing more to take
-                if let Some(taken) = run
-                    .get(..ran.min(run.len()))
-                    .filter(|taken| !taken.is_empty())
-                {
-                    self.open_prefill_spans(taken, call_started);
-                    let claimed = self.claim_call(runtime, taken, &mut slice.written)?;
-                    match self.after_call(
-                        slice,
-                        taken,
-                        claimed,
-                        (call_started, slice_now(runtime)),
-                        gap,
-                    ) {
-                        SliceStep::Failed(turn) => return Ok((Some(turn), None)),
-                        SliceStep::Stop => break,
-                        SliceStep::Carry(_) | SliceStep::Pause(_) if end_after => break,
-                        SliceStep::Carry(next) => carrying = next,
-                        SliceStep::Pause(next) => return Ok((slice.last, Some(next))),
+                match self.offer_run(runtime, slice, &run, &after, gap)? {
+                    // A refused run is not a refused slice: the head's chunk then runs on the packed road below.
+                    RunStep::Nothing => {}
+                    RunStep::Stopped(turn) => return Ok((slice.last.or(turn), Some(None))),
+                    RunStep::Taken(step) => {
+                        match step {
+                            SliceStep::Failed(turn) => return Ok((Some(turn), None)),
+                            SliceStep::Stop => break,
+                            SliceStep::Carry(_) | SliceStep::Pause(_) if end_after => break,
+                            SliceStep::Carry(next) => carrying = next,
+                            SliceStep::Pause(next) => return Ok((slice.last, Some(next))),
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             // The call's price includes the offer: the device runs the chunks there, and each
@@ -3670,6 +3711,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             self.open_prefill_spans(&call, call_started);
             let mut claimed = self.claim_call(runtime, &call, &mut slice.written)?;
             claimed.segment = held;
+            self.a_prompt_went_ahead();
             match self.after_call(
                 slice,
                 &call,
@@ -3686,6 +3728,115 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         self.count_passed_over_slots(&slice.written);
         Ok((slice.last, None))
+    }
+
+    /// **Offers one seat's consecutive chunks as one word** (ABI 72, group 48) and has its flow take what ran, one commit a
+    /// chunk. On a backend that stops a run ([`BackendRules::run_segment`], ABI 93) the run gets one segment: what the gap
+    /// leaves beside decoders, that long with none waiting. A run that stopped stands ([`Self::held_run`]).
+    fn offer_run(
+        &mut self,
+        runtime: &R,
+        slice: &mut PromptSlice,
+        run: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        after: &[crate::execute::PrefillChunk],
+        gap: Option<GapClock>,
+    ) -> ServingResult<RunStep> {
+        let Some((slot, first)) = run
+            .first()
+            .map(|(slot, chunk)| (*slot, chunk.first_position))
+        else {
+            return Ok(RunStep::Nothing);
+        };
+        let stood = self.held_run.take().is_some_and(|held| {
+            (held.slot, held.first, held.chunks) == (slot, first, run.len())
+                && self.request_of(slot) == Some(held.request)
+        });
+        let call_started = slice_now(runtime);
+        let offered = tenta_device::hot_trace::Span::start();
+        let chunks: Vec<crate::execute::PrefillChunk> =
+            run.iter().map(|(_, chunk)| chunk.clone()).collect();
+        let budget = self.rules.run_segment.map(|segment| {
+            gap.map_or_else(
+                || u16::try_from(segment.as_millis()).unwrap_or(u16::MAX),
+                |gap| {
+                    let start = if stood {
+                        std::time::Duration::ZERO
+                    } else {
+                        self.cut_start_overrun
+                    };
+                    gap.after(self.gap_written)
+                        .prompt_budget(call_started, start)
+                },
+            )
+        });
+        let ran = match budget {
+            Some(budget) => runtime.prepare_cut_chunk_run(&chunks, after, budget),
+            None => runtime
+                .prepare_chunk_run(&chunks, after)
+                .map(crate::execute::PrefillCut::Held),
+        }
+        // A refused run is not a refused slice: its first chunk then runs on the packed road.
+        .unwrap_or(crate::execute::PrefillCut::Held(0));
+        offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
+        let took = slice_now(runtime).saturating_duration_since(call_started);
+        if budget.is_some() && gap.is_some() {
+            self.gap_written = self.gap_written.saturating_add(took);
+        }
+        if self.packed_call_lines {
+            eprintln!(
+                "tenta prompt_run end_unix_ms={} took_us={} chunks={} ran={} rows={} seats={}",
+                unix_ms(),
+                took.as_micros(),
+                chunks.len(),
+                match ran {
+                    crate::execute::PrefillCut::Held(ran) => ran.to_string(),
+                    crate::execute::PrefillCut::Cut => "cut".to_owned(),
+                },
+                chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
+                call_seats(&chunks),
+            );
+        }
+        let ran = match ran {
+            crate::execute::PrefillCut::Held(ran) => ran,
+            crate::execute::PrefillCut::Cut => {
+                self.open_prefill_spans(run, call_started);
+                self.gap_counts.2 = self.gap_counts.2.saturating_add(1);
+                let request = self.request_of(slot);
+                // a segment is a slice of its prompt: prompts that go ahead between two segments pass nobody over
+                let mut seats = self.seated.iter_mut();
+                if let Some(seat) = seats.find(|seat| seat.flight.slot() == slot) {
+                    seat.prefill_passed_over = 0;
+                }
+                self.held_run = request.map(|request| HeldRun {
+                    slot,
+                    request,
+                    first,
+                    chunks: run.len(),
+                    owed: false,
+                });
+                return Ok(RunStep::Stopped(
+                    request.map(|request| Turn::Prefilled { request, slot }),
+                ));
+            }
+        };
+        // never more than the run: an executor's count past it holds nothing more to take
+        let Some(taken) = run
+            .get(..ran.min(run.len()))
+            .filter(|taken| !taken.is_empty())
+        else {
+            return Ok(RunStep::Nothing);
+        };
+        self.open_prefill_spans(taken, call_started);
+        let mut claimed = self.claim_call(runtime, taken, &mut slice.written)?;
+        claimed.segment = stood;
+        let step = self.after_call(
+            slice,
+            taken,
+            claimed,
+            (call_started, slice_now(runtime)),
+            gap,
+        );
+        Ok(RunStep::Taken(step))
     }
 
     /// **The held cut's call, re-issued exactly** (ABI 80, ABI 82; [`Self::held_cut`]): each of its chunks its seat's
@@ -3766,7 +3917,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // head written ahead of it with no decoder waiting** ([`Self::leads_the_burst`]): the burst waits for the head's
         // prompt whatever crosses, and no decode step waits, so its prompt crosses as one run where it would cross as a
         // pass a chunk
-        let beside = self.others_beside(*slot)
+        let beside = self.others_wait_for_a_run_of(*slot)
             && !(self.leads_the_burst(&[*slot]).is_some() && !self.a_decoder_waits());
         let most = tenta_schedule::planner::plan_chunk_run(
             &self.rules,
@@ -3780,23 +3931,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return (Vec::new(), Vec::new());
         }
         // the run, and as many chunks after it: what the executor may read ahead while the run is on the device
-        let mut run: Vec<(RequestSlotId, crate::execute::PrefillChunk)> = seat
-            .flight
-            .pending_prefill_run(most.saturating_mul(2))
-            .into_iter()
-            .map(|pending| {
-                (
-                    *slot,
-                    crate::execute::PrefillChunk {
-                        slot: *slot,
-                        first_position: pending.first_position,
-                        tokens: pending.tokens,
-                        decides: pending.decides,
-                        prompt_end: pending.prompt_end,
-                    },
-                )
-            })
-            .collect();
+        let mut run = run_chunks(seat, most.saturating_mul(2));
         let mut after: std::collections::VecDeque<crate::execute::PrefillChunk> = run
             .split_off(most.min(run.len()))
             .into_iter()
@@ -3878,7 +4013,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // **a prompt chunk run is priced a chunk at a time** (ABI 72): its time shared by its chunks' tokens, so the next
         // run is cut by what one chunk costs, not by the run's whole time
         let run_tokens: usize = call.iter().map(|(_, chunk)| chunk.tokens.len()).sum();
-        if call.len() > 1
+        if claimed.segment {
+            // what a stopped call's last segment took is not what its chunks cost
+        } else if call.len() > 1
             && call
                 .iter()
                 .all(|(slot, _)| Some(slot) == call.first().map(|(head, _)| head))
@@ -3892,7 +4029,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     std::time::Duration::from_nanos(u64::try_from(share).unwrap_or(u64::MAX)),
                 );
             }
-        } else if !claimed.segment {
+        } else {
             slice.price.observe(claimed.tokens, took);
         }
         if let Some(row) = self
@@ -3961,7 +4098,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     tenta_schedule::planner::run_ends_the_slice(
                         &self.rules,
                         prompt_left(seat),
-                        self.others_beside(seat.flight.slot()),
+                        self.others_wait_for_a_run_of(seat.flight.slot()),
                         self.rules.pass_cost.as_ref(),
                         &slice.price,
                         slice.hold.left(now),
@@ -4134,6 +4271,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if pieces && self.held_call().is_some() {
             return Ok(None);
         }
+        // a run that a prompt went ahead of has its segment before the next piece does
+        if self.a_run_is_owed() {
+            return Ok(None);
+        }
         let started = slice_now(runtime);
         // **Promises first**: a riding row writes its seat's next position in the call itself.
         self.keep_promises(runtime, true)?;
@@ -4247,6 +4388,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         });
         let mut written = Vec::with_capacity(call.len());
         let claimed = self.claim_call(runtime, &call, &mut written)?;
+        self.a_prompt_went_ahead();
         // **the starvation guard counts chunks, not pieces**: counted by its pieces, a prompt that takes four rounds a
         // chunk is passed over for the others after three, and equal prompts are written in turns
         slice
@@ -4526,13 +4668,75 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     }
 
     /// **The seats the host holds out of every call**: those whose chunk the card's room holds (road B), until their
-    /// hold is released.
+    /// hold is released, and the seat of a run that stands between two of its segments ([`Self::held_run`]).
     fn held_seats(&self) -> Vec<RequestSlotId> {
+        let run = self.held_run_seat().map(|seat| seat.flight.slot());
         self.seated
             .iter()
             .filter(|seat| seat.room_wait.is_some())
             .map(|seat| seat.flight.slot())
+            .chain(run)
             .collect()
+    }
+
+    /// **The seat of the run that stands between two of its segments**, `None` where none does or its seat no longer
+    /// stands where the run began ([`Self::held_run`]).
+    fn held_run_seat(&self) -> Option<&Seat<R>> {
+        let held = self.held_run.as_ref()?;
+        self.seated.iter().find(|seat| {
+            seat.flight.slot() == held.slot
+                && seat.flight.request() == held.request
+                && seat.swapped_at.is_none()
+                && seat.room_wait.is_none()
+                && !seat.waits_busy()
+                && seat
+                    .flight
+                    .pending_prefill()
+                    .is_some_and(|pending| pending.first_position == held.first)
+        })
+    }
+
+    /// **The chunks of the run that stands between two of its segments**, as they were offered.
+    fn held_run_chunks(&self) -> Option<Vec<(RequestSlotId, crate::execute::PrefillChunk)>> {
+        let held = self.held_run.as_ref()?;
+        let chunks = run_chunks(self.held_run_seat()?, held.chunks);
+        (chunks.len() == held.chunks).then_some(chunks)
+    }
+
+    /// **Whether a run of `slot`'s chunks would hold others up**: any other seat or a queued request, for a run that is
+    /// written whole. A run that stops between two segments ([`BackendRules::run_segment`]) lets a prompt ahead after the
+    /// first of them, where its chunk alone is a pass that nothing stops: only a decoder keeps such a run from starting, and
+    /// another run that stands.
+    fn others_wait_for_a_run_of(&self, slot: RequestSlotId) -> bool {
+        if self.rules.run_segment.is_some() {
+            self.a_decoder_waits() || self.held_run_seat().is_some()
+        } else {
+            self.others_beside(slot)
+        }
+    }
+
+    /// **Whether the run that stands comes before `call`** in the order of the prompts ([`Self::prefill_order`]): a prompt
+    /// with more left than the run's, or as much and a later arrival, waits for it as it waits for any shorter prompt.
+    fn a_run_comes_before(&self, call: &[(RequestSlotId, crate::execute::PrefillChunk)]) -> bool {
+        let Some(run) = self.held_run_seat().map(|seat| seat.flight.slot()) else {
+            return false;
+        };
+        let order = self.prefill_order();
+        let seats = order.iter().filter_map(|index| self.seated.get(*index));
+        let mut slots = seats.map(|seat| seat.flight.slot());
+        slots.find(|slot| *slot == run || call.iter().any(|(of, _)| of == slot)) == Some(run)
+    }
+
+    /// **Whether a prompt's call went ahead of the run that stands** since its last segment, so the next is its own.
+    fn a_run_is_owed(&self) -> bool {
+        self.held_run.is_some_and(|held| held.owed) && self.held_run_seat().is_some()
+    }
+
+    /// **A prompt's call was taken beside the run that stands**: the run's segment comes next.
+    fn a_prompt_went_ahead(&mut self) {
+        if let Some(held) = &mut self.held_run {
+            held.owed = true;
+        }
     }
 
     /// **The chunks the planner took**: for each of them, the seat of `order` at its place, that seat's own next pinned

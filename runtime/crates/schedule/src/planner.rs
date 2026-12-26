@@ -1706,6 +1706,11 @@ pub struct BackendRules {
     /// waiting seat the cut pass takes ([`pack_cut_prompts`]) with the cut budget ([`packed_rows_while_decoders_wait`]);
     /// `None` elsewhere, where such a call runs whole and is capped at what the budget writes.
     pub packed_cut: Option<PackedCut>,
+    /// **How long a segment of a lone prompt's run is while nobody decodes** (ABI 93, ADR-0013 amendment of 2026-12-25 on a
+    /// run held between its layers), on a backend that stops a run and lets other seats' words run between two of its
+    /// segments: a prompt that arrives behind the run waits for one segment, and goes ahead of the next. `None` elsewhere,
+    /// where a run is written whole.
+    pub run_segment: Option<Duration>,
     /// **What a packed call that is cut gets of a round at the least**, in percent ([`GapShare`]): [`CUT_SHARE_PERCENT`],
     /// and what the owner chose for a target.
     pub cut_share_percent: u32,
@@ -1880,6 +1885,10 @@ pub fn plan_chunk_run(
         taken = index + 1;
         taken_tokens = tokens;
     }
+    // a run that stops for others leaves no lone chunk behind, which would go as a pass that nothing stops: two do
+    if rules.run_segment.is_some() && left.chunks == taken + 1 && taken > 2 {
+        return taken - 1;
+    }
     // the one chunk the run would leave behind rides it, within the word's bounds (a worded engine's one wide pass)
     if left.chunks == taken + 1
         && taken < CHUNK_RUN_MOST_CHUNKS
@@ -1938,6 +1947,7 @@ impl BackendRules {
         decode_gap: None,
         prompt_cut: None,
         packed_cut: None,
+        run_segment: None,
         cut_share_percent: CUT_SHARE_PERCENT,
         share_outlasts_hold: true,
         leaves_room_for_rows: false,

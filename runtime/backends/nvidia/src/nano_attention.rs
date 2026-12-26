@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano_attention.rs
 // Description: Nano's sparse attention over the seats of one card, whose cache rows lie in blocks of a shared pool.
-// Example: attention.stage(&runs, order, blocks, uploads)?; attention.store(&planes, &cache)?; attention.run(places, index, &cache)?;
+// Example: attention.stage(&[runs], order, blocks, uploads)?; attention.store(&planes, &cache)?; attention.run(places, index, &cache)?;
 // =============================================================================
 
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
@@ -322,8 +322,9 @@ pub(crate) struct AttentionShape {
     pub(crate) seats: usize,
     /// The most positions of a seat.
     pub(crate) window: usize,
-    /// The most rows of a pass.
+    /// The most rows of a slice of a pass, and the most slices.
     pub(crate) rows: usize,
+    pub(crate) slices: usize,
     /// The rows of a widest prefix whose answers fit together.
     pub(crate) lanes: usize,
     /// Whether the rows of a seat begin again from its first position behind the last one. Then a row sees every position,
@@ -337,6 +338,8 @@ pub(crate) struct AttentionShape {
 /// each seat, and the picks of a group at the start of the answers.
 #[derive(Clone, Copy)]
 struct Places {
+    /// Bytes from what one slice sends to what the next one does.
+    sent: usize,
     faults: usize,
     slices: usize,
     heads: usize,
@@ -353,17 +356,20 @@ impl Places {
             seats,
             window,
             rows,
+            slices,
             lanes,
             ..
         } = shape;
-        // What a pass sends lies packed at the start: its lanes, then their reach, then the cache rows.
-        let faults = ((LANE + REACH + PLACE) * rows).next_multiple_of(16);
-        let slices = (faults + FAULT * rows).next_multiple_of(16);
+        // What a slice sends lies packed at its place at the start: its lanes, then their reach, then the cache rows.
+        let sent = ((LANE + REACH + PLACE) * rows).next_multiple_of(16);
+        let faults = slices * sent;
+        let slices = (faults + FAULT * rows * slices).next_multiple_of(16);
         let heads = slices + SLICES * SIDE_BY_SIDE;
         let tables = heads + seats * LIST;
         let table = 4 * window.div_ceil(POSITIONS);
         let answers = (tables + seats * table).next_multiple_of(256);
         Self {
+            sent,
             faults,
             slices,
             heads,
@@ -396,6 +402,16 @@ struct Programs {
     units: Option<Arc<LoadedKernel>>,
 }
 
+/// Rows of a staged pass that go through a layer together.
+struct Slice {
+    /// Its first row in the pass.
+    first: usize,
+    rows: usize,
+    groups: Vec<Group>,
+    /// The runs of its rows that pick.
+    picking: Vec<Range<usize>>,
+}
+
 /// The attention of a card that holds every position of its seats. No row crosses to the host.
 pub(crate) struct SeatAttention {
     programs: Programs,
@@ -406,16 +422,23 @@ pub(crate) struct SeatAttention {
     tables: Vec<Vec<u32>>,
     /// Blocks that the card runs side by side at the least, one on each of its processors.
     side_by_side: usize,
-    /// The rows of the staged pass, how they attend, its groups, and the runs of its rows that pick.
-    rows: usize,
+    /// The slices of the staged pass, the one whose rows the next launches take, and how they attend.
+    staged: Vec<Slice>,
+    on: usize,
     order: RowOrder,
-    groups: Vec<Group>,
-    picking: Vec<Range<usize>>,
 }
 
 impl SeatAttention {
     pub(crate) fn bind(card: &Arc<Card>, shape: AttentionShape) -> Result<Self, EngineError> {
-        if [shape.seats, shape.window, shape.rows, shape.lanes].contains(&0) {
+        if [
+            shape.seats,
+            shape.window,
+            shape.rows,
+            shape.slices,
+            shape.lanes,
+        ]
+        .contains(&0)
+        {
             return Err(invalid());
         }
         let modules = ModuleMap::new();
@@ -442,10 +465,9 @@ impl SeatAttention {
             at,
             tables: vec![Vec::new(); shape.seats],
             side_by_side: card.info().multiprocessors as usize,
-            rows: 0,
+            staged: Vec::new(),
+            on: 0,
             order: RowOrder::Tiles,
-            groups: Vec::new(),
-            picking: Vec::new(),
         })
     }
 
@@ -499,18 +521,54 @@ impl SeatAttention {
             .map_or(0, |table| table.len() * POSITIONS)
     }
 
-    /// Lay out a pass over the seats' rows and send what every sparse layer of it reads. Every position up to the last row
-    /// of a run has its block, one of the first `blocks` of the pool. Call it before the pass queues anything.
+    /// Lay out a pass over the seats' rows, those of one slice behind those of another, and send what every sparse layer of
+    /// it reads. Every position up to the last row of a run has its block, one of the first `blocks` of the pool. Call it
+    /// before the pass queues anything. Its launches begin with the first slice.
     pub(crate) fn stage(
         &mut self,
-        runs: &[SeatRun],
+        slices: &[Vec<SeatRun>],
         order: RowOrder,
         blocks: usize,
         uploads: &mut Uploads,
     ) -> Result<(), EngineError> {
-        if order == RowOrder::Units && self.programs.units.is_none() {
+        let ready = order == RowOrder::Tiles || self.programs.units.is_some();
+        if !ready || !(1..=self.shape.slices).contains(&slices.len()) {
             return Err(invalid());
         }
+        let mut staged: Vec<Slice> = Vec::with_capacity(slices.len());
+        for (own, runs) in slices.iter().enumerate() {
+            let first = staged.last().map_or(0, |slice| slice.first + slice.rows);
+            staged.push(self.lay_out((own, first), (runs, order), blocks, uploads)?);
+        }
+        (self.staged, self.on, self.order) = (staged, 0, order);
+        Ok(())
+    }
+
+    /// Let the next launches take the rows of another slice of the staged pass, and answer which rows of the pass they are.
+    pub(crate) fn on_slice(&mut self, slice: usize) -> Result<Range<usize>, EngineError> {
+        let own = self.staged.get(slice).ok_or_else(invalid)?;
+        self.on = slice;
+        Ok(own.first..own.first + own.rows)
+    }
+
+    /// The slice whose rows the launches take.
+    fn own(&self) -> Result<&Slice, EngineError> {
+        self.staged.get(self.on).ok_or_else(invalid)
+    }
+
+    /// Where what the slice sent begins.
+    const fn sent(&self) -> usize {
+        self.on * self.at.sent
+    }
+
+    /// Lay out the `slice`-th slice of a pass, whose first row is the pass's `first`.
+    fn lay_out(
+        &self,
+        (slice, first): (usize, usize),
+        (runs, order): (&[SeatRun], RowOrder),
+        blocks: usize,
+        uploads: &mut Uploads,
+    ) -> Result<Slice, EngineError> {
         let mut rows = Vec::new();
         let mut cached = Vec::new();
         for run in runs {
@@ -572,44 +630,52 @@ impl SeatAttention {
             .copied()
             .collect();
         let sent = words(&[lanes.as_flattened(), reach.as_flattened(), &cached].concat());
-        uploads.put(&self.work.view(0, sent.len())?, &sent)?;
-        self.picking.clear();
+        let place = self.work.view(slice * self.at.sent, sent.len())?;
+        uploads.put(&place, &sent)?;
+        let mut picking: Vec<Range<usize>> = Vec::new();
         for (row, _) in seen.iter().enumerate().filter(|(_, n)| **n > PICKS) {
-            match self.picking.last_mut() {
+            match picking.last_mut() {
                 Some(range) if range.end == row => range.end += 1,
-                _ => self.picking.push(row..row + 1),
+                _ => picking.push(row..row + 1),
             }
         }
-        self.rows = rows.len();
-        self.order = order;
-        self.groups = groups;
-        Ok(())
+        Ok(Slice {
+            first,
+            rows: rows.len(),
+            groups,
+            picking,
+        })
     }
 
-    /// The rows of the staged pass.
+    /// The rows of the slice.
     pub(crate) fn rows(&self) -> usize {
-        self.rows
+        self.own().map_or(0, |own| own.rows)
     }
 
     /// The runs of rows whose index picks their positions.
     pub(crate) fn picking(&self) -> &[Range<usize>] {
-        &self.picking
+        self.own().map_or(&[], |own| &own.picking)
     }
 
-    /// A word for each of some rows of a pass, raised by a value of the row that no definition admits.
-    pub(crate) fn faults(&self, rows: Range<usize>) -> Result<DeviceView<'_>, EngineError> {
-        if rows.end > self.shape.rows {
+    /// Where the words of some rows of a pass lie.
+    fn words_of(&self, rows: Range<usize>) -> Result<[usize; 2], EngineError> {
+        if rows.end > self.shape.rows * self.shape.slices {
             return Err(invalid());
         }
-        let at = self.at.faults + FAULT * rows.start;
-        Ok(self.work.view(at, FAULT * rows.len())?)
+        Ok([self.at.faults + FAULT * rows.start, FAULT * rows.len()])
     }
 
-    /// [`Self::faults`] for an owner of its own. The attention outlives it.
+    /// A word for each of some rows of the slice, raised by a value of the row that no definition admits.
+    pub(crate) fn faults(&self, rows: Range<usize>) -> Result<DeviceView<'_>, EngineError> {
+        let first = self.own().map_or(0, |own| own.first);
+        let [at, bytes] = self.words_of(first + rows.start..first + rows.end)?;
+        Ok(self.work.view(at, bytes)?)
+    }
+
+    /// The words of some rows of the whole pass, for an owner of their own. The attention outlives it.
     pub(crate) fn fault_words(&self, rows: Range<usize>) -> Result<DeviceBuffer, EngineError> {
-        let own = self.faults(rows.clone())?.len();
-        let at = self.at.faults + FAULT * rows.start;
-        Ok(self.work.alias(at, own)?)
+        let [at, bytes] = self.words_of(rows)?;
+        Ok(self.work.alias(at, bytes)?)
     }
 
     /// Queue the cache rows of the staged pass, from the FP32 planes `[rows,256]`, `[rows,256]` and `[rows,128]`.
@@ -618,17 +684,18 @@ impl SeatAttention {
         planes: &DeviceView<'_>,
         cache: &CachePlanes<'_>,
     ) -> Result<(), EngineError> {
-        let grid = cache_rows_grid(self.rows as u32).ok_or_else(invalid)?;
-        if planes.len() != self.rows * 4 * WIDTHS.iter().sum::<usize>() {
+        let own = self.own()?.rows;
+        let grid = cache_rows_grid(own as u32).ok_or_else(invalid)?;
+        if planes.len() != own * 4 * WIDTHS.iter().sum::<usize>() {
             return Err(invalid());
         }
-        let places = (LANE + REACH) * self.rows;
-        let places = self.work.view(places, PLACE * self.rows)?;
-        let faults = self.faults(0..self.rows)?;
+        let places = self.sent() + (LANE + REACH) * own;
+        let places = self.work.view(places, PLACE * own)?;
+        let faults = self.faults(0..own)?;
         let [k, v, index] = &cache.planes;
         let [planes, k, v, index, places, faults] =
             [planes, k, v, index, &places, &faults].map(Arg::View);
-        let [rows, block] = [self.rows, cache.block].map(|n| Arg::U32(n as u32));
+        let [rows, block] = [own, cache.block].map(|n| Arg::U32(n as u32));
         let args = [planes, k, v, index, places, faults, rows, block];
         self.programs
             .store
@@ -646,10 +713,11 @@ impl SeatAttention {
         index: Option<[&DeviceView<'_>; 2]>,
         cache: &CachePlanes<'_>,
     ) -> Result<(), EngineError> {
-        if places.map(DeviceView::len) != [self.rows * QUERY; 2] {
+        let own = self.own()?;
+        if places.map(DeviceView::len) != [own.rows * QUERY; 2] {
             return Err(invalid());
         }
-        self.groups.iter().try_for_each(|group| {
+        own.groups.iter().try_for_each(|group| {
             if group.picks > 0 {
                 self.pick(group, index.ok_or_else(invalid)?, cache)?;
             }
@@ -672,9 +740,8 @@ impl SeatAttention {
 
     /// The lanes of a group.
     fn lanes(&self, group: &Group) -> Result<DeviceView<'_>, EngineError> {
-        Ok(self
-            .work
-            .view(LANE * group.rows.start, LANE * group.rows.len())?)
+        let at = self.sent() + LANE * group.rows.start;
+        Ok(self.work.view(at, LANE * group.rows.len())?)
     }
 
     /// Queue the lists of the rows of a group that see more than [`PICKS`] positions.
@@ -715,7 +782,7 @@ impl SeatAttention {
         let rows = group.rows.len();
         let scores = self.work.view(behind, self.work.len() - behind)?;
         let lists = self.work.view(0, behind)?;
-        let reach = LANE * self.rows + REACH * group.rows.start;
+        let reach = self.sent() + LANE * self.own()?.rows + REACH * group.rows.start;
         let reach = self.work.view(reach, REACH * rows)?;
         let (lanes, faults) = (self.lanes(group)?, self.faults(group.rows.clone())?);
         let args = [&scores, &lanes, &lists, &reach, &faults].map(Arg::View);
@@ -838,6 +905,7 @@ mod tests {
             seats,
             window,
             rows,
+            slices: 1,
             lanes: 16,
             ring: false,
             units: true,
@@ -1113,7 +1181,9 @@ mod tests {
         // The finished rows and the fault words of a pass over some of the inputs.
         let mut answer = |order: RowOrder, runs: &[SeatRun], from: usize| {
             uploads.begin().unwrap();
-            attention.stage(runs, order, BLOCKS, &mut uploads).unwrap();
+            attention
+                .stage(&[runs.to_vec()], order, BLOCKS, &mut uploads)
+                .unwrap();
             let rows = attention.rows();
             let place = |buffer: &'_ DeviceBuffer, width: usize| {
                 buffer.alias(from * width, rows * width).unwrap()
@@ -1141,7 +1211,7 @@ mod tests {
             let found = floats(out);
             // What the definition makes of the records of a row alone, at the positions that it read.
             let defined = (rows == 1 && order == RowOrder::Tiles).then(|| {
-                let group = &attention.groups[0];
+                let group = &attention.staged[0].groups[0];
                 let [selected, _, list, _] = group.lanes[0].map(|n| n as usize);
                 let read =
                     |at: usize, bytes: usize| floats(&attention.work.view(at, bytes).unwrap());

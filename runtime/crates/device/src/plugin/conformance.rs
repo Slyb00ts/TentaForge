@@ -423,11 +423,18 @@ pub enum ConformanceCheck {
     /// **Check 74 (ABI 92): a seat held is admitted as a seat word.** As check 68, for `hold_drafting`: a seat context naming
     /// no workspace is refused, never fencing; with a predicate undeclared the host refuses the word as undeclared.
     HoldDraftingIsAdmitted,
+    /// **Check 75 (ABI 93): a prompt chunk run held between two segments and the words beside it leave each other
+    /// alone.** The host's admission ([`chunk_run_cut_rules_hold`]) takes one cut budget on every chunk of a run and
+    /// refuses budgets that differ, a stopped run's answer counts no chunk, and the record is a step in flight. The judge
+    /// ([`a_held_run_is_left_alone`]) prefills another seat between every two segments of a run and holds the run's row
+    /// and the other seat's to the same words without a held run; the device crate's tests drive it on the conformance
+    /// fixture.
+    HeldChunkRunIsLeftAlone,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 75] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -556,6 +563,8 @@ impl ConformanceCheck {
         Self::TowerWindowCutAdmitted,
         // Check 74, appended in its turn (ABI 92).
         Self::HoldDraftingIsAdmitted,
+        // Check 75, appended in its turn (ABI 93).
+        Self::HeldChunkRunIsLeftAlone,
     ];
 
     #[must_use]
@@ -651,6 +660,7 @@ impl ConformanceCheck {
             Self::SpeechNoNumberAdmitted => "speech-no-number-admitted",
             Self::TowerWindowCutAdmitted => "tower-window-cut-admitted",
             Self::HoldDraftingIsAdmitted => "hold-drafting-is-admitted",
+            Self::HeldChunkRunIsLeftAlone => "held-chunk-run-is-left-alone",
         }
     }
 
@@ -1072,6 +1082,12 @@ impl ConformanceCheck {
                  the bridge carries it, and that nothing fences. The serving crate's tests hold when the host asks, and each \
                  backend that keeps such records holds the promise's figures with a seat held (ADR-0013 amendment of \
                  2026-12-26 on drafts that give way).",
+            ),
+            Self::HeldChunkRunIsLeftAlone => Some(
+                "that a backend's held run and the words beside it leave each other's bits alone. The suite loads no \
+                 model; what IS checked is the host's admission of the budget. The device crate's tests drive the judge on \
+                 the conformance fixture, and each backend that stops a run keeps a permanent card test of it (ADR-0013 \
+                 amendment of 2026-12-25 on a run held between its layers).",
             ),
             Self::LetGoDraftingIsAdmitted => Some(
                 "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
@@ -8590,6 +8606,105 @@ pub fn tower_window_cut_rules_hold() -> bool {
         && TOWER_PASS_CUT.starts_with("a step is in flight: ")
 }
 
+/// **The host's rules for a prompt chunk run's cut budget (check 75, ABI 93)**: one budget on every chunk of a run is
+/// admitted, budgets that differ are refused, a stopped run's answer counts no chunk, and the record of a run that
+/// stopped begins as every step in flight's does. Answers whether every one held.
+#[must_use]
+pub fn chunk_run_cut_rules_hold() -> bool {
+    use crate::plugin::repr::{
+        PROMPT_PASS_CUT, PrefillChunkInput, PrefillChunkRepr, admit_chunk_run_answer,
+        admit_prefill_chunk_run, prefill_chunk_flags,
+    };
+    let tokens = [7_u32; 4];
+    let run = |budgets: [u16; 3]| -> Vec<PrefillChunkRepr> {
+        (0_u64..)
+            .zip(budgets)
+            .map(|(at, cut_ms)| {
+                let decides = at == 2;
+                let mut chunk = PrefillChunkInput {
+                    slot: 0,
+                    decides,
+                    decode_row: false,
+                    first_position: at * 4,
+                    tokens: &tokens,
+                    prompt_end: 12,
+                }
+                .repr();
+                chunk.decides = prefill_chunk_flags(decides, false, cut_ms);
+                chunk
+            })
+            .collect()
+    };
+    [0, 1, 250, u16::MAX].into_iter().all(|budget| {
+        let run = run([budget; 3]);
+        admit_prefill_chunk_run(&run, &[4], Some(4)) == Ok(1)
+            && run.iter().all(|chunk| chunk.cut_ms() == budget)
+    }) && [[0, 9, 9], [9, 0, 9], [9, 9, 0], [9, 9, 8]]
+        .into_iter()
+        .all(|budgets| admit_prefill_chunk_run(&run(budgets), &[4], Some(4)).is_err())
+        && admit_chunk_run_answer(3, 0, false).is_some()
+        && PROMPT_PASS_CUT.starts_with("a step is in flight: ")
+}
+
+/// **Check 75 driven on a loaded model** (ABI 93): `run`, whose last chunk decides, is written with a cut budget, and
+/// `other`, a deciding chunk of another seat, whole between every two of its segments. Both rows are what the same words
+/// answer with nothing held, bit for bit, and every stopped segment counts no chunk. Answers the segments the run took,
+/// `Err` with what went wrong otherwise. `budget_ms` of zero writes the run whole.
+pub fn a_held_run_is_left_alone(
+    adapter: &mut dyn WorkerTransport,
+    executable: crate::plugin::repr::ExecutableHandle,
+    (seat, run): (
+        &SeatContextRepr,
+        &[crate::plugin::repr::PrefillChunkInput<'_>],
+    ),
+    (beside, other): (&SeatContextRepr, crate::plugin::repr::PrefillChunkInput<'_>),
+    (words, budget_ms): (usize, u16),
+) -> Result<u32, String> {
+    let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    let other_row = |adapter: &mut dyn WorkerTransport| -> Result<Vec<u32>, String> {
+        let mut row = vec![0.0_f32; words];
+        adapter
+            .prefill_rows(executable, beside, &[other], &mut [row.as_mut_slice()])
+            .map_err(|refusal| format!("the other seat's prompt: {refusal:?}"))?;
+        Ok(bits(&row))
+    };
+    let mut whole = vec![0.0_f32; words];
+    let mut completed = 0_u64;
+    adapter
+        .prefill_chunk_run(
+            executable,
+            seat,
+            run,
+            &mut [whole.as_mut_slice()],
+            &mut completed,
+        )
+        .map_err(|refusal| format!("the whole run: {refusal:?}"))?;
+    let alone = other_row(adapter)?;
+    for segment in 1..=1_024_u32 {
+        let mut row = vec![0.0_f32; words];
+        match adapter.prefill_chunk_run_cut(
+            executable,
+            seat,
+            run,
+            &mut [row.as_mut_slice()],
+            &mut completed,
+            budget_ms,
+        ) {
+            Ok(_) if bits(&row) == bits(&whole) => return Ok(segment),
+            Ok(_) => return Err(format!("the run's row differs after {segment} segments")),
+            Err(PluginRefusal::PluginRefused { status, .. })
+                if status == crate::plugin::status::Status::BUSY && completed == 0 => {}
+            Err(refusal) => return Err(format!("segment {segment}: {refusal:?} at {completed}")),
+        }
+        if other_row(adapter)? != alone {
+            return Err(format!(
+                "the other seat's row differs beside segment {segment}"
+            ));
+        }
+    }
+    Err("the run never ended".to_owned())
+}
+
 /// **Check 72 driven on a loaded speech model** (ABI 89): `slot` prefilled with its own prompt, then stepped once with
 /// noise that holds a NaN, answers [`crate::plugin::repr::SpeechStepAnswerRepr::NO_NUMBER`] and writes nothing, and its
 /// seat steps no more (its next row `INVALID`); the seat is released. A backend's noise is its input, so only a model
@@ -11045,6 +11160,16 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::HoldDraftingIsAdmitted,
         outcome: held_outcome,
+        not_applicable: None,
+    });
+    // **Check 75 (ABI 93)**: the host's admission of a run's cut budget, asked of runs it builds.
+    results.push(CheckResult {
+        check: ConformanceCheck::HeldChunkRunIsLeftAlone,
+        outcome: if chunk_run_cut_rules_hold() {
+            CheckOutcome::Held
+        } else {
+            CheckOutcome::Unrefused
+        },
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

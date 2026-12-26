@@ -549,9 +549,10 @@ pub(super) fn emit_serial_scale(
     Ok(())
 }
 
-/// Exact byte views for one routed reduction, in binding order: the packet,
+/// Byte views for one routed reduction, in binding order: the packet,
 /// the coordinator's expert rows, the norm gain and the latent rows, whose
-/// bytes give the token count.
+/// bytes give the token count. The expert rows may be those of more tokens,
+/// which the packet's places tell apart. The other views are exact.
 pub fn nano_latent_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
     let row = 4 * LATENT as usize;
     let tokens = bytes[3] / row;
@@ -562,7 +563,9 @@ pub fn nano_latent_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
         row,
         tokens * row,
     ];
-    (bytes == needs).then_some(shape)
+    let whole = bytes[1] >= needs[1] && bytes[1].is_multiple_of(10 * row);
+    let exact = [0, 2, 3].iter().all(|&view| bytes[view] == needs[view]);
+    (whole && exact).then_some(shape)
 }
 
 /// Weight each token's ten expert rows in gate order, normalize the sum and

@@ -4,7 +4,7 @@
 // Example: operators.open(&tokens, pass, &mut uploads)?;
 // =============================================================================
 
-use super::products::{EXPANDED_AT, NanoTurn, ROW_AT, SHORTCUT_AT};
+use super::products::{EXPANDED_AT, GateRoute, NanoTurn, ROW_AT, SHORTCUT_AT};
 use super::routed::Latents;
 use super::tables::{self, LaneTable, LaneTables};
 use super::{NanoArenas, NanoExperts, NanoFeedForward, branches, error};
@@ -630,6 +630,63 @@ impl NanoOperators {
         target.write(&packet)?;
         self.residual
             .reduce(id, [&target, &local, &latents], None)?;
+        let [at, expanded] = self.products.expand_rows(id, pass)?;
+        Ok(Update {
+            at,
+            extra: Some(expanded),
+        })
+    }
+
+    /// Whether the slices of a prompt pass read the experts of the layer together.
+    fn joins(&self, id: usize) -> bool {
+        self.experts.joins(id)
+    }
+
+    /// Queue what of a routed layer's feed-forward a slice of `rows` rows runs before the experts, and answer the picks of
+    /// its rows. Its router is queued, and [`Self::join_experts`] takes the picks of every slice of the pass.
+    fn begin_feed_forward(
+        &mut self,
+        id: usize,
+        rows: usize,
+    ) -> Result<Vec<GateRoute>, EngineError> {
+        let bias = self.gains[id].get("exp_probs_b.bias");
+        let bias = bias.ok_or("invalid Nano branch slice")?;
+        let pass = NanoTurn::Block(rows);
+        let (routes, _) = self.products.route_rows(id, pass, bias)?;
+        self.products.wait_for_experts(id, pass)?;
+        Ok(routes)
+    }
+
+    /// Queue the experts of every row of a pass, whose slices of so many rows [`Self::begin_feed_forward`] began, and the sums
+    /// that each row takes away. Nothing of the pass stays in the experts' room.
+    fn join_experts(
+        &mut self,
+        id: usize,
+        slices: &[usize],
+        routes: &[GateRoute],
+    ) -> Result<(), EngineError> {
+        let all = routes.len();
+        let own = |(slice, &rows): (usize, &usize)| {
+            let first = slices[..slice].iter().sum::<usize>();
+            (slice, first, rows)
+        };
+        for (slice, first, rows) in slices.iter().enumerate().map(own) {
+            let codes = self.products.waiting_latents(slice, rows)?;
+            self.experts.place_latents([first, all], &codes)?;
+        }
+        let (picks, weights): (Vec<_>, Vec<_>) = routes.iter().copied().unzip();
+        self.experts.join(id, &picks, &weights)?;
+        for (slice, first, rows) in slices.iter().enumerate().map(own) {
+            let sums = self.products.waiting_sums(slice, rows)?;
+            let [packet, lines] = self.experts.joined([first, all], rows)?;
+            self.residual.reduce(id, [&packet, &lines, &sums], None)?;
+        }
+        Ok(())
+    }
+
+    /// Queue the rest of the feed-forward of a slice of `rows` rows behind the experts of its pass.
+    fn end_feed_forward(&mut self, id: usize, rows: usize) -> Result<Update, EngineError> {
+        let pass = NanoTurn::Block(rows);
         let [at, expanded] = self.products.expand_rows(id, pass)?;
         Ok(Update {
             at,

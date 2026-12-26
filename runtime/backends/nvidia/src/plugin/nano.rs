@@ -38,7 +38,7 @@ use crate::nano_arena::{
     NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
     SpanToken, turns_downs,
 };
-use crate::nano_seats::{self, NanoSeatPlaces, granules};
+use crate::nano_seats::{self, HELD_COPIES, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
@@ -90,6 +90,20 @@ pub const fn nano_verify_rows(target: Option<(u32, u32)>) -> usize {
     1 + drafts_on(target)
 }
 
+/// **The words a lone prompt's run may be offered on one card, widest first** (`prompt-pass` `parameters[2]`): the rows that
+/// read a layer's experts together before the hold may stop the run. A block picks nearly every expert, so each block alone
+/// reads nearly all of the banks again. A wider word costs scratch, and the host offers the widest that leaves the pool a
+/// whole served window; a plan that names none runs its blocks one by one.
+pub const NANO_RUN_WORDS: [usize; 2] = [4 * NANO_BLOCK_ROWS, 2 * NANO_BLOCK_ROWS];
+
+/// The blocks of a run of the word that the answers to a plan offer, one where they offer none.
+fn offered_slices(answers: &[Role]) -> usize {
+    let pass = answers.iter().find(|entry| entry.role == role::PROMPT_PASS);
+    let offered = pass.map_or(0, |entry| entry.parameters[2]);
+    let word = NANO_RUN_WORDS.iter().find(|word| **word as u64 == offered);
+    word.map_or(1, |word| word / NANO_BLOCK_ROWS)
+}
+
 /// **The seats and the rows of a packed prompt call** over `stages` cards. A call that may stop walks a copy of each seat's
 /// record, so as many copies are kept. The host sends the next call once every stage is through with this one, so a stage
 /// has work only while the call has a pass for it. With 32 clients on three RTX 3090s the last one had its first token
@@ -105,10 +119,15 @@ pub const fn nano_prompt_call(stages: usize) -> (usize, usize) {
 }
 
 /// The copies of a seat's record on the cards of so many `stages`: a chunk of a call that may stop walks one, and the state
-/// that a prompt keeps on its way stands in another. Over several cards a call has seldom as many chunks beside decode rows.
+/// that a prompt keeps on its way stands in another. One card has both for a wide pass too, which stands while such a call
+/// runs. Over several cards a call has seldom as many chunks beside decode rows.
 const fn record_copies(stages: usize) -> usize {
     let (chunks, _) = nano_prompt_call(stages);
-    if stages > 1 { chunks } else { 2 * chunks }
+    if stages > 1 {
+        chunks
+    } else {
+        2 * chunks + HELD_COPIES
+    }
 }
 
 /// Whether a placement word names the model.
@@ -284,8 +303,12 @@ pub(crate) fn resolve_plan(plan: &[Role], target: Option<(u32, u32)>) -> Result<
                 role::POOL_ACCOUNTING => {
                     crate::plugin::precision::one_budget(std::slice::from_ref(entry))
                 }
-                // The host's chunk is a word of any length, cut inside the engine.
-                role::PROMPT_PASS => entry.encoding == Role::NATIVE,
+                // The host's chunk is a word of any length, cut inside the engine. A lone prompt's run is one of the listed.
+                role::PROMPT_PASS => {
+                    let offered = entry.parameters[2];
+                    entry.encoding == Role::NATIVE
+                        && (offered == 0 || NANO_RUN_WORDS.iter().any(|word| *word as u64 == offered))
+                }
                 // The recurrent state is binary32 already.
                 role::RECURRENT_STATE => entry.encoding == 0 && entry.parameters == [0; 4],
                 // the seats share one room for the rows that wait, whatever their number
@@ -355,6 +378,11 @@ fn seat_plan(
     let coded_turns = answers.iter().any(codes_a_turn);
     let target = compute_capability.and_then(|c| crate::engine::target_of_capability(c).ok());
     NanoSeatPlan {
+        slices: if ends.is_none() {
+            offered_slices(answers)
+        } else {
+            1
+        },
         ends: ends.map(<[usize]>::to_vec),
         places,
         coded_prompt: answers.iter().any(codes_a_prompt),
@@ -452,6 +480,18 @@ pub(crate) struct NanoHolding {
     /// Whether the prompt runs on INT8 activations and a decode row on 16-bit ones, which the sealed model's plan names.
     pub(crate) coded_prompt: bool,
     pub(crate) coded_turns: bool,
+    /// The rows of a lone prompt's run that the scratch is cut for ([`run_rows`]), which the sealed model's plan names too:
+    /// the host runs no wider one.
+    pub(crate) run_rows: u64,
+}
+
+/// The word of a run of `slices` blocks as a plan offers it, zero where a prompt runs its blocks one by one.
+const fn run_rows(slices: usize) -> u64 {
+    if slices > 1 {
+        (slices * NANO_BLOCK_ROWS) as u64
+    } else {
+        0
+    }
 }
 
 impl NanoHolding {
@@ -506,6 +546,7 @@ impl NanoHolding {
                 host: if stage == 0 { host } else { 0 },
                 coded_prompt: seat.coded_prompt,
                 coded_turns: seat.coded_turns,
+                run_rows: run_rows(seat.slices),
             });
         }
         Ok(answers)
@@ -814,11 +855,9 @@ impl CudaNanoLoad {
             copies: record_copies(cards.len()),
             grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
         };
-        let seat = seat_plan(
-            places,
-            (answers, Some(card.info().compute_capability)),
-            ends.as_deref(),
-        );
+        let info = card.info();
+        let capability = Some(info.compute_capability);
+        let seat = seat_plan(places, (answers, capability), ends.as_deref());
         let held = NanoHolding::of(manifest, &seat, (&free, host))?;
         for (stage, (held, room)) in held.iter().zip(&rooms).enumerate() {
             eprintln!(
@@ -1024,14 +1063,14 @@ impl CudaNanoEngine {
     #[cfg(test)]
     pub(crate) fn on_no_card() -> Self {
         Self {
-            span: NanoSpan::of_no_stage(NANO_BLOCK_ROWS),
+            span: NanoSpan::of_no_stage(NANO_BLOCK_ROWS, NANO_RUN_WORDS[0] / NANO_BLOCK_ROWS),
             grown: None,
             held: Vec::new(),
             limits: EngineLimits {
                 seats: 1,
                 pool_blocks: 0,
                 max_blocks: 0,
-                max_rows: 0,
+                max_rows: NANO_BLOCK_ROWS,
                 verify_lanes: 0,
                 state_pages: 0,
                 attention_accumulate: None,
@@ -1402,10 +1441,10 @@ impl StepEngine for CudaNanoEngine {
         self.run(&rows.iter().collect::<Vec<_>>(), false)
     }
 
-    /// The rows of a block where they pass the host's chunk. A row's bits do not depend on the block it runs in, so the
-    /// pieces of a run need no cut of their own.
+    /// The rows that read a layer's experts together where they pass the host's chunk, which is a block. A row's bits do not
+    /// depend on the pass it runs in, so the pieces of a run need no cut of their own.
     fn wide_pass_rows(&self) -> Option<usize> {
-        let rows = self.span.block_rows();
+        let rows = self.span.run_rows();
         (rows > self.limits.max_rows).then_some(rows)
     }
 

@@ -196,6 +196,7 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
         (role::ATTENTION_ACCUMULATE, 2, [0; 4]),
         (role::RECURRENT_STATE, PLAN_MXFP4, [0; 4]),
         (role::VERIFY_LANES, Role::NATIVE, [8, 1, 0, 0]),
+        (role::PROMPT_PASS, Role::NATIVE, [2_048, 0, 6_144, 0]),
         (role::KV_HOST_STORE, Role::NATIVE, [1 << 30, 0, 0, 0]),
         (role::MOVE_POOL, Role::NATIVE, [1 << 30, 0, 0, 0]),
         (role::KV_DISK_STORE, Role::NATIVE, [1 << 30, 0, 0, 0]),
@@ -213,6 +214,8 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     let computed = [
         (role::POOL_ACCOUNTING, [1, 0, 0, 0]),
         (role::PROMPT_PASS, [512, 0, 0, 0]),
+        (role::PROMPT_PASS, [2_048, 0, 4_096, 0]),
+        (role::PROMPT_PASS, [2_048, 0, 8_192, 0]),
         (role::RECURRENT_STATE, [0; 4]),
         (role::VERIFY_LANES, [0; 4]),
         (role::VERIFY_LANES, [8, 0, 0, 0]),
@@ -273,6 +276,44 @@ fn a_road_reads_codes_only_where_the_plan_asks_for_them() {
     let answers = resolve_plan(&plan_with(&[]), RTX_3090).unwrap();
     let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, RTX_3090), None);
     assert_eq!([seat.coded_prompt, seat.coded_turns], [false; 2]);
+}
+
+/// **A lone prompt's run has the blocks of the word its plan offers**, and one block where the plan offers none or spans cards.
+///
+/// **Mutation caught:** a run as wide as the widest word whatever the plan offers, whose scratch no price has room for; or a
+/// word that the sealed model does not name, so that the host runs the blocks one by one.
+#[test]
+fn a_run_is_as_wide_as_the_word_its_plan_offers() {
+    for (offered, own) in [(8_192, 4), (4_096, 2), (0, 1)] {
+        let pass = Role::request(
+            role::PROMPT_PASS,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [2_048, 0, offered, 0],
+        );
+        let answers = resolve_plan(&plan_with(&[pass]), Some((12, 1))).unwrap();
+        let slices = |ends| {
+            seat_plan(
+                NanoSeatPlaces::alone(BLOCK),
+                (&answers, Some((12, 1))),
+                ends,
+            )
+            .slices
+        };
+        assert_eq!([slices(None), slices(Some(&[20, 52][..]))], [own, 1]);
+        // the sealed model names the word it holds, which the host's rules read
+        assert_eq!(run_rows(slices(None)), offered);
+    }
+    let answers = resolve_plan(&plan_with(&[]), Some((12, 1))).unwrap();
+    assert_eq!(
+        seat_plan(
+            NanoSeatPlaces::alone(BLOCK),
+            (&answers, Some((12, 1))),
+            None
+        )
+        .slices,
+        1
+    );
 }
 
 /// Only the GB10 keeps copies turned by columns, for decode rows whose products are exact.

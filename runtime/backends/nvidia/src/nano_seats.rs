@@ -24,6 +24,10 @@ fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError(e.to_string())
 }
 
+/// The copies of a record that a wide pass which stands has beside those of any call: the one it walks, and the one that
+/// keeps a state.
+pub(crate) const HELD_COPIES: usize = 2;
+
 /// How many seats a target answers and what they may hold together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NanoSeatPlaces {

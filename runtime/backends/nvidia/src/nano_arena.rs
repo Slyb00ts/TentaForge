@@ -292,11 +292,13 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    /// Seal the weights, each part with its own. `coded` are the plan's choices of the prompt's and the decode's arithmetic.
+    /// Seal the weights, each part with its own. `coded` are the plan's choices of the prompt's and the decode's arithmetic, and
+    /// `slices` the most of a prompt pass.
     fn finish(
         self,
         coded: [bool; 2],
         turned_downs: bool,
+        slices: usize,
         parts: impl IntoIterator<Item = NanoPart>,
     ) -> Result<Vec<NanoArenas>, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
@@ -304,7 +306,7 @@ impl NanoArenaUpload {
             buffer.card().synchronize()?;
         }
         let layout = Arc::new(layout);
-        let prompt = PromptShape::of(experts.is_some(), coded[0]);
+        let prompt = PromptShape::of(experts.is_some(), coded[0]).sliced(slices);
         // A cached target is one part, which takes the only store.
         let (mut buffers, mut experts) = (buffers.into_iter(), experts);
         parts
@@ -587,6 +589,7 @@ mod tests {
             turned_downs: false,
             tries: false,
             ends: None,
+            slices: 1,
         }
     }
 
@@ -745,6 +748,9 @@ pub struct NanoSeatPlan {
     pub tries: bool,
     /// The layers that the stages of a span by layers end at, a card each. `None` runs every layer on one card.
     pub ends: Option<Vec<usize>>,
+    /// The most blocks of a lone prompt that read a layer's experts together, on one card. A span has none: its stages are
+    /// busy with the blocks one after the other.
+    pub slices: usize,
 }
 
 /// What one part takes of its cards beside the weights and of the host: the allowances before it, and after.
@@ -788,9 +794,15 @@ impl NanoSeatPlan {
         Ok(layout.arena_bytes().to_vec())
     }
 
+    /// The prompt passes of a target that is not cached.
+    fn prompt(&self) -> PromptShape {
+        let one = self.ends.as_ref().is_none_or(|ends| ends.len() == 1);
+        PromptShape::of(false, self.coded_prompt).sliced(if one { self.slices } else { 1 })
+    }
+
     /// The bytes that a later stage takes for the streams of the stage before.
-    pub(crate) const fn inbox_bytes(&self) -> u64 {
-        inbox_bytes(PromptShape::of(false, self.coded_prompt))
+    pub(crate) fn inbox_bytes(&self) -> u64 {
+        inbox_bytes(self.prompt())
     }
 
     /// Price the seats' work of every part over `device`, what the weights leave of each card. The parts share the host.
@@ -837,9 +849,10 @@ impl NanoSeatPlan {
     }
 
     /// Host bytes that the seat registers with a card.
-    pub(crate) const fn registered_bytes(&self) -> u64 {
-        let rows = PromptShape::of(false, self.coded_prompt).rows;
-        (handoff_bytes(rows) + operators::pinned_bytes(rows)) as u64
+    pub(crate) fn registered_bytes(&self) -> u64 {
+        let prompt = self.prompt();
+        let handoff = handoff_bytes(prompt.rows);
+        (handoff + operators::pinned_bytes(prompt.most())) as u64
     }
 
     /// Estimate per-rank device bytes and host vector and sparse workspace bytes for this target and seat.
@@ -854,7 +867,7 @@ impl NanoSeatPlan {
     ) -> Result<(Vec<u64>, u64), EngineError> {
         let layout = self.layout(manifest, limits).map_err(error)?;
         let after_weights = debit(layout.arena_bytes(), limits)?;
-        let prompt = PromptShape::of(false, self.coded_prompt);
+        let prompt = self.prompt();
         let parts = self.reserve(manifest, &layout, &after_weights, host, prompt)?;
         let free = parts.last().ok_or("a Nano target of no part")?.after.1;
         let after = parts.into_iter().flat_map(|part| part.after.0);
@@ -1044,7 +1057,7 @@ impl NanoTargetUpload {
             NanoArenaUpload::open_checked(context, address, metadata, cut, turns, |layout| {
                 let sizes = layout.arena_bytes();
                 let left = debit(sizes, limits)?;
-                let prompt = PromptShape::of(false, plan.coded_prompt);
+                let prompt = plan.prompt();
                 let parts = plan.reserve(manifest, layout, &left, host, prompt)?;
                 let mut buffers = Vec::with_capacity(cards.len());
                 for (card, &length) in cards.iter().zip(sizes) {
@@ -1113,7 +1126,9 @@ impl NanoTargetUpload {
         }
         let cuts: Vec<_> = self.parts.iter().map(|part| part.part.clone()).collect();
         let coded = [self.plan.coded_prompt, self.plan.coded_turns];
-        let weights = self.upload.finish(coded, self.plan.turned_downs, cuts)?;
+        let slices = self.plan.prompt().slices;
+        let turned = self.plan.turned_downs;
+        let weights = self.upload.finish(coded, turned, slices, cuts)?;
         let mut sessions = Vec::with_capacity(weights.len());
         for (weights, part) in weights.into_iter().zip(&self.parts) {
             let (device, host) = &part.before;

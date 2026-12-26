@@ -1,10 +1,10 @@
 // =============================================================================
 // File: nano_recurrence.rs
 // Description: The GDP layers of a Nano stage over the rows of any of its seats.
-// Example: ops.seat_runs(&[(record, 1)], &mut uploads)?; let update = ops.queue_recurrent(layer)?;
+// Example: ops.seat_runs(0, &[(record, 1)], &mut uploads)?; let update = ops.queue_recurrent(layer)?;
 // =============================================================================
 
-use super::super::products::NanoTurn;
+use super::super::products::{MOST_SLICES, NanoTurn};
 use super::super::side::SideRoad;
 use super::super::{NanoArenas, error};
 use super::branches;
@@ -45,13 +45,13 @@ const TOKEN: usize = MIXED + RATES + RESULT;
 
 /// One token's intermediates followed by the constants of every GDP layer.
 const GDP: usize = TOKEN + GDP_LAYERS * LAYER_GAINS;
-/// The runs of a pass, behind the residual streams.
+/// The runs of each slice of a pass, behind the residual streams.
 const RUNS_AT: usize = GDP + residual::WORK;
 const RUNS: usize = MOST_RUNS * RUN;
-/// Behind it the rows of those runs that follow a kept state.
-const RESTS_AT: usize = RUNS_AT + RUNS;
+/// A slice's runs, and behind them the rows of those runs that follow a kept state.
+const TABLES: usize = 2 * RUNS;
 /// The address of the inputs of a pass whose rows may be taken back.
-const ROOM_AT: usize = RESTS_AT + RUNS;
+const ROOM_AT: usize = RUNS_AT + MOST_SLICES * TABLES;
 /// The residual streams share the granule that the GDP work pays for.
 pub(super) const WORK: usize = ROOM_AT + 8;
 const _: () = assert!(GDP.is_multiple_of(16) && WORK as u64 <= CLASS_GRANULE);
@@ -60,6 +60,15 @@ const _: () = assert!(GDP.is_multiple_of(16) && WORK as u64 <= CLASS_GRANULE);
 struct Layer {
     filter: usize,
     gains: usize,
+}
+
+/// The runs of a slice.
+#[derive(Default)]
+struct RunTable {
+    /// Those that the tables on the card name: those of the slice, and what of them follows a kept state.
+    runs: [Vec<[u8; RUN]>; 2],
+    /// How many each table was last given, each of a seat.
+    given: [usize; 2],
 }
 
 pub(super) struct Recurrence {
@@ -80,10 +89,9 @@ pub(super) struct Recurrence {
     /// The state and the history of a prompt block whose planes lie in FP16.
     halves: Option<[Arc<LoadedKernel>; 2]>,
     work: DeviceBuffer,
-    /// The runs that the tables on the card name: those of the pass, and what of them follows a kept state.
-    runs: [Vec<[u8; RUN]>; 2],
-    /// Runs that each table was last given, each of a seat.
-    given: [usize; 2],
+    /// The table of each slice, and the one whose rows the next launches take.
+    tables: [RunTable; MOST_SLICES],
+    on: usize,
     /// Where a drafter is attached, what its tokens need until they are accepted.
     unsure: Option<unsure::Unsure>,
 }
@@ -186,8 +194,8 @@ impl Recurrence {
             gate_single,
             halves,
             work,
-            runs: [const { Vec::new() }; 2],
-            given: [0; 2],
+            tables: Default::default(),
+            on: 0,
             unsure: None,
         })
     }
@@ -255,11 +263,12 @@ impl Recurrence {
 }
 
 impl NanoOperators {
-    /// Name where the records of the next pass's seats lie and the consecutive rows that each has in it. The state behind
-    /// the first rows of a run in `cuts`, by its index and their number, is kept inside the pass. Call it before the pass
-    /// queues anything.
+    /// Name where the records of the next pass's seats lie and the consecutive rows that each has in a slice of it. The state
+    /// behind the first rows of a run in `cuts`, by its index and their number, is kept inside the pass. Call it for every
+    /// slice before the pass queues anything.
     pub(super) fn seat_runs(
         &mut self,
+        slice: usize,
         runs: &[(u64, usize)],
         cuts: &[(usize, usize)],
         uploads: &mut Uploads,
@@ -269,6 +278,7 @@ impl NanoOperators {
             (1..own).contains(&rows)
         };
         if !(1..=MOST_RUNS).contains(&runs.len())
+            || slice >= MOST_SLICES
             || !cuts.is_sorted_by(|a, b| a.0 < b.0)
             || !cuts.iter().all(cuts_a_run)
         {
@@ -290,16 +300,24 @@ impl NanoOperators {
             }
             first += rows as u32;
         }
-        for ((table, known), at) in tables.iter().zip(&mut r.runs).zip([RUNS_AT, RESTS_AT]) {
+        let own = &mut r.tables[slice];
+        let first_table = RUNS_AT + slice * TABLES;
+        let places = [first_table, first_table + RUNS];
+        for ((table, known), at) in tables.iter().zip(&mut own.runs).zip(places) {
             // the passes that keep nothing leave the second one as it is
-            if at == RESTS_AT && rests == 0 || table.as_slice() == known.as_slice() {
+            if at != first_table && rests == 0 || table.as_slice() == known.as_slice() {
                 continue;
             }
             uploads.put(&r.work.view(at, RUNS)?, table.as_flattened())?;
             table.as_slice().clone_into(known);
         }
-        r.given = [runs.len(), rests];
+        own.given = [runs.len(), rests];
         Ok(())
+    }
+
+    /// Let the next launches take the runs of a slice of the pass.
+    pub(super) fn on_runs(&mut self, slice: usize) {
+        self.recurrence.on = slice;
     }
 
     /// Queue one GDP layer of a decode row alone and leave its update unread. The input is the row at the scratch start. The
@@ -367,9 +385,9 @@ impl NanoOperators {
         // A graph serves every pass of its rows, each of which may be another seat's. A prompt knows its runs.
         let runs = match pass {
             NanoTurn::Rows(_) => tokens,
-            _ => r.given[0],
+            _ => r.tables[r.on].given[0],
         };
-        let runs = r.work.view(RUNS_AT, runs * RUN)?;
+        let runs = r.work.view(RUNS_AT + r.on * TABLES, runs * RUN)?;
         let w = self.weights.buffers[0].view(layer.filter, MIXED * 4)?;
         let scales = r.work.view(layer.gains, SCALES)?;
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
@@ -416,10 +434,11 @@ impl NanoOperators {
                 side.end()?;
             }
         }
-        if matches!(pass, NanoTurn::Block(_)) && r.given[1] > 0 {
+        if matches!(pass, NanoTurn::Block(_)) && r.tables[r.on].given[1] > 0 {
             // the rows behind the kept states go on from them, as those of another pass would
             keep()?;
-            let rests = r.work.view(RESTS_AT, r.given[1] * RUN)?;
+            let at = RUNS_AT + r.on * TABLES + RUNS;
+            let rests = r.work.view(at, r.tables[r.on].given[1] * RUN)?;
             r.queue_state(
                 b.halved,
                 [&b.qkv, &w, &rests, &b.rates, &result],

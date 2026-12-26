@@ -47,6 +47,13 @@ pub(super) struct Stops {
     ends: Vec<Event>,
 }
 
+impl Stops {
+    /// Whether a pass stands between two of its operators.
+    pub(super) const fn is_open(&self) -> bool {
+        self.stopped.is_some()
+    }
+}
+
 impl Default for Stops {
     fn default() -> Self {
         Self {
@@ -60,10 +67,11 @@ impl Default for Stops {
 }
 
 impl NanoSession {
-    /// Forget the pass that stands between two of its operators, where it has rows of the seat.
+    /// Forget the passes that stand between two of their operators and have rows of the seat.
     pub(super) fn leave_pass(&mut self, seat: usize) {
         let named = |pass: &mut Stopped| pass.runs.iter().any(|run| run[0] == seat);
         self.stops.stopped.take_if(named);
+        self.leave_slices(seat);
     }
 
     /// Whether a pass over `runs` that opens now ends its first operator within `left`.
@@ -251,7 +259,7 @@ impl NanoSession {
     }
 
     /// Wait for an operator's end, and answer what it took the card.
-    fn waited(&self, mark: usize) -> Result<Duration, EngineError> {
+    pub(super) fn waited(&self, mark: usize) -> Result<Duration, EngineError> {
         let ends = &self.stops.ends;
         ends[mark].synchronize()?;
         let took = ends[mark].elapsed_ms_since(&ends[mark - 1])?.max(0.);
@@ -259,7 +267,7 @@ impl NanoSession {
     }
 
     /// Mark where the card stands once it has run what is queued.
-    fn mark(&mut self, at: usize) -> Result<(), EngineError> {
+    pub(super) fn mark(&mut self, at: usize) -> Result<(), EngineError> {
         if at == self.stops.ends.len() {
             let end = self.card().create_event()?;
             self.stops.ends.push(end);

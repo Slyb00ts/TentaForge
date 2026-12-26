@@ -35,7 +35,9 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{CodedTurn, PromptShape, ROWS_WORK, RowCoding, work as block_work};
+pub(super) use block::{
+    CodedTurn, MOST_SLICES, PromptShape, ROWS_WORK, RowCoding, work as block_work,
+};
 #[path = "nano_handoff.rs"]
 mod handoff;
 use handoff::RouterHandoff;

@@ -292,6 +292,8 @@ pub enum StepWord<'a, 'b> {
         chunks: &'a [PrefillChunkInput<'a>],
         rows: &'a mut [&'b mut [f32]],
         completed: &'a mut u64,
+        /// The run's cut budget in milliseconds (ABI 93), zero for a run written whole.
+        cut_ms: u16,
     },
     Draft {
         executable: ExecutableHandle,
@@ -447,7 +449,16 @@ impl StepWord<'_, '_> {
                 chunks,
                 rows,
                 completed,
+                cut_ms: 0,
             } => adapter.prefill_chunk_run(executable, seat, chunks, rows, completed),
+            Self::PrefillChunkRun {
+                executable,
+                seat,
+                chunks,
+                rows,
+                completed,
+                cut_ms,
+            } => adapter.prefill_chunk_run_cut(executable, seat, chunks, rows, completed, cut_ms),
             Self::Draft {
                 executable,
                 seat,

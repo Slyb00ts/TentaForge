@@ -1771,6 +1771,23 @@ pub trait TrustedModelTransport {
         completed: &mut u64,
     ) -> PluginResult<u64>;
 
+    /// **[`Self::prefill_chunk_run`] carrying a cut budget of `cut_ms` milliseconds** (ABI 93, ADR-0013 amendment of
+    /// 2026-12-25 on a run held between its layers): the backend may stop the run after about that long, answering the
+    /// ordinary `BUSY` recorded [`crate::plugin::repr::PROMPT_PASS_CUT`] with `completed` zero and nothing committed, and
+    /// the same run goes on with it. The default sends no budget: the run is written whole, which the word permits.
+    fn prefill_chunk_run_cut(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        completed: &mut u64,
+        cut_ms: u16,
+    ) -> PluginResult<u64> {
+        let _ = cut_ms;
+        self.prefill_chunk_run(executable, seat, chunks, rows, completed)
+    }
+
     // ---- a speech encoder window and its cross region (ADR-0060, ABI 31 group 32) --------------
 
     /// **Runs the model's speech encoder on one feature window and keeps its product in the seat**,
@@ -10717,6 +10734,18 @@ impl TrustedModelTransport for InProcessAdapter {
         rows: &mut [&mut [f32]],
         completed: &mut u64,
     ) -> PluginResult<u64> {
+        self.prefill_chunk_run_cut(executable, seat, chunks, rows, completed, 0)
+    }
+
+    fn prefill_chunk_run_cut(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        completed: &mut u64,
+        cut_ms: u16,
+    ) -> PluginResult<u64> {
         *completed = 0;
         let crossing = self.prepare_step(crate::plugin::overlap::StepWord::PrefillChunkRun {
             executable,
@@ -10724,6 +10753,7 @@ impl TrustedModelTransport for InProcessAdapter {
             chunks,
             rows,
             completed: &mut *completed,
+            cut_ms,
         })?;
         let answer = self.settle_crossed(crossing.cross());
         self.settle_chunk_run_count(chunks.len(), completed, answer)
@@ -12017,6 +12047,7 @@ impl InProcessAdapter {
                 chunks,
                 rows,
                 completed,
+                cut_ms,
             } => {
                 self.admit_seat_call(seat, function, false)?;
                 self.refuse_live_slots(
@@ -12035,11 +12066,13 @@ impl InProcessAdapter {
                     .try_reserve_exact(chunks.len())
                     .map_err(|_| PluginRefusal::MalformedBuffer { function })?;
                 // Every pointer below borrows `chunks`, which outlives the call.
-                representations.extend(
-                    chunks
-                        .iter()
-                        .map(crate::plugin::repr::PrefillChunkInput::repr),
-                );
+                // (ABI 93) the run's cut budget, one figure on every chunk
+                representations.extend(chunks.iter().map(|chunk| {
+                    let mut repr = chunk.repr();
+                    repr.decides =
+                        crate::plugin::repr::prefill_chunk_flags(chunk.decides, false, cut_ms);
+                    repr
+                }));
                 let destinations = destinations_of(rows, function)?;
                 Ok(StepCrossing::prepared(
                     PreparedCall::PrefillChunkRun {

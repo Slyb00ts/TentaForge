@@ -57,11 +57,20 @@ const SPARSE_QUERY_LANES: usize = 16;
 const SPREAD: usize = 64;
 const THREADS: usize = 8;
 
+/// Most slices of a pass. The experts' room holds the lines and the coded latent rows of this many, and the activations of
+/// 3,900 of their rows at a time (`routed::work`).
+pub(in crate::nano_arena) const MOST_SLICES: usize = 4;
+/// The places of the streams of a prompt: those slices, and behind them a block's of its own, whose pass may run while the
+/// slices stand between two of their steps.
+const PLACES: usize = MOST_SLICES + 1;
+
 /// How a target cuts its prompts. The cut bounds memory and waits, and never a row's bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::nano_arena) struct PromptShape {
     /// Most rows of one block.
     pub(in crate::nano_arena) rows: usize,
+    /// Blocks of one pass whose rows read the experts together, each a slice of it.
+    pub(in crate::nano_arena) slices: usize,
     /// Rows of a block whose sparse attention shares its uploads and waits.
     pub(in crate::nano_arena) lanes: usize,
     /// The codes that its products read, where the plan asked for any.
@@ -73,6 +82,7 @@ impl PromptShape {
     /// A block reads every expert that one of its rows picked once, and 256 rows already pick most of the 512.
     pub(in crate::nano_arena) const EXACT: Self = Self {
         rows: 256,
+        slices: 1,
         lanes: SPARSE_QUERY_LANES,
         codes: None,
     };
@@ -87,6 +97,7 @@ impl PromptShape {
     /// leave the bytes that they share behind the experts of each. Their scratch has the room of the codes either way.
     pub(in crate::nano_arena) const ROWS: Self = Self {
         rows: MOST_RUNS,
+        slices: 1,
         lanes: SPARSE_QUERY_LANES,
         codes: Some(Int8Codes::Sixteen),
     };
@@ -109,6 +120,30 @@ impl PromptShape {
                 ..Self::EXACT
             },
         }
+    }
+
+    /// The same blocks, up to `slices` of them in a pass. Only a whole target whose prompt reads codes has more than one: its
+    /// experts' room is that of FP32 activations, and codes take a third of it.
+    pub(in crate::nano_arena) const fn sliced(self, slices: usize) -> Self {
+        let whole = self.rows == MOST_TOKENS && self.codes.is_some();
+        let slices = if !whole || slices == 0 {
+            1
+        } else if slices > MOST_SLICES {
+            MOST_SLICES
+        } else {
+            slices
+        };
+        Self { slices, ..self }
+    }
+
+    /// Most rows of one pass.
+    pub(in crate::nano_arena) const fn most(self) -> usize {
+        self.rows * self.slices
+    }
+
+    /// The place of a pass that is one block, behind those of the slices.
+    pub(in crate::nano_arena) const fn lone(self) -> usize {
+        if self.slices > 1 { self.slices } else { 0 }
     }
 
     /// Fewest rows of a block: one prompt row has a road of its own only where its arithmetic is a decode row's.
@@ -222,11 +257,12 @@ const GATED_AT: usize = ROW_BYTES;
 const _: () = assert!(GATED_AT + RESULT <= QKV_AT && RESULT <= ROW_BYTES);
 const RATES_AT: usize = QKV_AT + MIXED + RATES + RESULT;
 /// The router's rows of a routed layer, what the router answers for them while the attention operator runs, and then the
-/// streams.
+/// codes that the block's products read. The streams lie behind the widest block, at a place that no row count moves.
 const KEPT_AT: usize = RATES_AT + RATES;
 const ROUTED_AT: usize = KEPT_AT + ROW_BYTES;
-const STREAMS_AT: usize = ROUTED_AT + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
-const TOKEN: usize = STREAMS_AT + 3 * ROW_BYTES;
+const CODES_AT: usize = ROUTED_AT + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+/// Bytes of the streams of one token.
+const TOKEN_STREAMS: usize = 3 * ROW_BYTES;
 
 /// Bytes of the widest input of one token in `codes`, the merged row of the sparse attention.
 const fn code_bytes(codes: Int8Codes) -> usize {
@@ -243,13 +279,32 @@ const fn code_rows(codes: Int8Codes, rows: usize) -> usize {
     }
 }
 
-/// Scratch bytes of a block of `shape`.
-pub(in crate::nano_arena) const fn work(shape: PromptShape) -> usize {
+/// Scratch bytes of a block of `shape` before its streams, which the slices of a pass take in turns.
+const fn shared_work(shape: PromptShape) -> usize {
     let codes = match shape.codes {
         Some(codes) => code_rows(codes, shape.rows) * code_bytes(codes),
         None => 0,
     };
-    shape.rows * TOKEN + codes
+    shape.rows * CODES_AT + codes
+}
+
+/// What a row of a slice has in a place of its own while the other slices of its pass run: the update of the shared branch,
+/// the coded latent row that the experts read, and what the reduction leaves of their lines.
+const WAITS: [usize; 3] = [
+    ROW_BYTES,
+    Int8Codes::Eight.row_bytes(LATENT_ROW as usize),
+    4 * LATENT_ROW as usize,
+];
+
+/// Scratch bytes of a pass of `shape`: the block's, the streams of each place, and where a pass has several slices, what waits
+/// of each.
+pub(in crate::nano_arena) const fn work(shape: PromptShape) -> usize {
+    let waits = if shape.slices > 1 {
+        shape.most() * (WAITS[0] + WAITS[1] + WAITS[2])
+    } else {
+        0
+    };
+    shared_work(shape) + (shape.lone() + 1) * shape.rows * TOKEN_STREAMS + waits
 }
 
 /// Bytes of the scores of every row of a pass of decode rows, where they lie in its scratch, and all of it with the words
@@ -271,6 +326,8 @@ const _: () = assert!(BESIDE_AT.is_multiple_of(16) && BESIDE_CODES_AT.is_multipl
 /// The granules either form's scratch is charged as.
 const _: () = assert!(
     (work(PromptShape::CODED) as u64).div_ceil(CLASS_GRANULE) == 197
+        && (work(PromptShape::CODED.sliced(2)) as u64).div_ceil(CLASS_GRANULE) == 301
+        && (work(PromptShape::CODED.sliced(MOST_SLICES)) as u64).div_ceil(CLASS_GRANULE) == 404
         && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 24
 );
 
@@ -492,7 +549,9 @@ pub(super) struct Block {
     /// The blocks that the scratch was allocated for.
     shape: PromptShape,
     pub(super) coding: Option<RowCoding>,
-    staged: Option<(usize, Projection, usize)>,
+    /// The slice of the pass whose rows the block has.
+    slice: usize,
+    staged: [Option<(usize, Projection, usize)>; PLACES],
     /// The layer and the rows that the router has scored, and the bytes on their way to the host.
     scored: Option<(usize, usize, usize)>,
 }
@@ -537,7 +596,8 @@ impl Block {
             scratch,
             shape,
             coding,
-            staged: None,
+            slice: 0,
+            staged: [None; PLACES],
             scored: None,
         })
     }
@@ -626,7 +686,42 @@ impl Block {
     /// Where the codes of the input that the block's products read last lie. The place ends behind the widest
     /// block, so a tile that reads past the last token still reads scratch.
     const fn coded_at(tokens: usize) -> usize {
-        tokens * TOKEN
+        tokens * CODES_AT
+    }
+
+    /// Where the streams of the slice lie.
+    const fn streams_at(&self) -> usize {
+        shared_work(self.shape) + self.slice * self.shape.rows * TOKEN_STREAMS
+    }
+
+    /// Where the `part`-th of [`WAITS`] lies for the slice `slice` of a pass. A pass of one block has none.
+    const fn waits_at(&self, slice: usize, part: usize) -> Option<usize> {
+        let shape = self.shape;
+        if shape.slices < 2 || slice >= shape.slices {
+            return None;
+        }
+        let mut at = shared_work(shape) + (shape.lone() + 1) * shape.rows * TOKEN_STREAMS;
+        let mut before = 0;
+        while before < part {
+            at += shape.most() * WAITS[before];
+            before += 1;
+        }
+        Some(at + slice * shape.rows * WAITS[part])
+    }
+
+    /// Where the shared branch of a routed layer leaves its update: behind its activation, or in the slice's own place.
+    const fn shared_at(&self, tokens: usize) -> usize {
+        match self.waits_at(self.slice, 0) {
+            Some(own) => own,
+            // the second of [`routed_places`]
+            None => tokens * (ROW_BYTES + 4 * SHARED_ROWS as usize),
+        }
+    }
+
+    /// Where the reduced latent rows of a routed layer lie: behind that update, or in the slice's own place.
+    fn reduced_at(&self, tokens: usize) -> usize {
+        let [_, _, latent, ..] = routed_places(tokens);
+        self.waits_at(self.slice, 2).unwrap_or(latent)
     }
 }
 
@@ -979,7 +1074,82 @@ impl<'a> Planes<'a> {
     }
 }
 
+impl Block {
+    fn stage(&mut self, call: (usize, Projection, usize)) {
+        self.staged[self.slice] = Some(call);
+    }
+
+    fn unstage(&mut self) -> Option<(usize, Projection, usize)> {
+        self.staged[self.slice].take()
+    }
+}
+
 impl NanoFeedForward {
+    /// Turn the prompt's block to a slice of the pass, whose rows raise `raised`.
+    pub(in crate::nano_arena) fn on_slice(
+        &mut self,
+        slice: usize,
+        raised: DeviceBuffer,
+    ) -> Result<(), EngineError> {
+        let block = &mut self.several[BLOCK];
+        if slice > block.shape.lone() {
+            return Err("invalid Nano slice".into());
+        }
+        block.slice = slice;
+        self.raise_into(raised);
+        Ok(())
+    }
+
+    /// The place of a pass that is one block.
+    pub(in crate::nano_arena) const fn lone_place(&self) -> usize {
+        self.several[BLOCK].shape.lone()
+    }
+
+    /// Let the other slices of a pass run between [`Self::route_rows`] of this one and its [`Self::expand_rows`], for which its
+    /// stage, the shared branch's update and the codes of its latent rows wait in places of the slice's own.
+    pub(in crate::nano_arena) fn wait_for_experts(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
+        let block = &self.several[pass.place()];
+        let tokens = pass.tokens();
+        let routed = Some((layer, Projection::Router, tokens));
+        let own = block.waits_at(block.slice, 1);
+        let (Some(own), true) = (own, block.staged[block.slice] == routed) else {
+            return Err("no Nano slice that waits for its experts".into());
+        };
+        let (plane, coding) = self
+            .latents(tokens)?
+            .ok_or("Nano latent rows without codes")?;
+        let codes = block.scratch.view(own, tokens * WAITS[1])?;
+        coding.queue(LATENT_ROW as usize, &plane, &codes, None)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// The codes of the latent rows of a slice that waits, `rows` of them.
+    pub(in crate::nano_arena) fn waiting_latents(
+        &self,
+        slice: usize,
+        rows: usize,
+    ) -> Result<DeviceBuffer, EngineError> {
+        let block = &self.several[BLOCK];
+        let own = block.waits_at(slice, 1).ok_or("invalid Nano slice")?;
+        Ok(block.scratch.alias(own, rows * WAITS[1])?)
+    }
+
+    /// Where the reduction leaves the latent rows of a slice that waits, `rows` of them.
+    pub(in crate::nano_arena) fn waiting_sums(
+        &self,
+        slice: usize,
+        rows: usize,
+    ) -> Result<DeviceView<'_>, EngineError> {
+        let block = &self.several[BLOCK];
+        let own = block.waits_at(slice, 2).ok_or("invalid Nano slice")?;
+        Ok(block.scratch.view(own, rows * WAITS[2])?)
+    }
+
     /// Whether a pass of these rows may be queued. One decode row may be a pass too.
     pub(in crate::nano_arena) fn admits(&self, pass: NanoTurn) -> bool {
         let least = match pass {
@@ -1125,16 +1295,12 @@ impl NanoFeedForward {
             .get(&layer)
             .filter(|[up, _]| self.admits(pass) && up.list[0].rows == SHARED_ROWS)
             .ok_or("invalid Nano routed block")?;
-        let [mid, last, ..] = routed_places(tokens);
+        let mid = routed_places(tokens)[0];
         let input = self.input((layer, true), pass);
-        let [up, down] = pair(
-            [up, down],
-            &self.arenas.buffers[0],
-            &self.several[pass.place()],
-            input,
-            [mid, last],
-            tokens,
-        )?;
+        let block = &self.several[pass.place()];
+        let places = [mid, block.shared_at(tokens)];
+        let arena = &self.arenas.buffers[0];
+        let [up, down] = pair([up, down], arena, block, input, places, tokens)?;
         self.failed = true;
         up.submit()?;
         down.submit()?;
@@ -1153,7 +1319,7 @@ impl NanoFeedForward {
             expert_route(&scores, bias).ok_or_else(|| "invalid Nano route".into())
         })?;
         let latent = (!latent.is_empty()).then(|| values_of(latent));
-        self.several[pass.place()].staged = Some((layer, Projection::Router, tokens));
+        self.several[pass.place()].stage((layer, Projection::Router, tokens));
         Ok((routes, latent))
     }
 
@@ -1195,8 +1361,8 @@ impl NanoFeedForward {
             .get(&layer)
             .filter(|[up, _]| self.admits(pass) && up.list[0].rows == SHARED_ROWS)
             .ok_or("invalid Nano routed pass")?;
-        let [mid, last, ..] = routed_places(tokens);
         let block = &self.several[pass.place()];
+        let [mid, last] = [routed_places(tokens)[0], block.shared_at(tokens)];
         let [up, down] = pair(
             [up, down],
             &self.arenas.buffers[0],
@@ -1332,10 +1498,12 @@ impl NanoFeedForward {
         pass: NanoTurn,
     ) -> Result<[usize; 2], EngineError> {
         let tokens = pass.tokens();
-        if self.several[pass.place()].staged.take() != Some((layer, Projection::Router, tokens)) {
+        let block = &mut self.several[pass.place()];
+        if block.unstage() != Some((layer, Projection::Router, tokens)) {
             return Err("unstaged Nano shared block".into());
         }
-        let [_, shared, latent, expanded, _] = routed_places(tokens);
+        let (shared, latent) = (block.shared_at(tokens), block.reduced_at(tokens));
+        let [.., expanded, _] = routed_places(tokens);
         self.queue_expansion(layer, pass, (Input::Rows(latent), expanded), None)?;
         Ok([shared, expanded])
     }
@@ -1405,7 +1573,9 @@ impl NanoFeedForward {
             Some(side) => planes.submit_beside(side, |member| RATED.contains(&member))?,
             None => planes.submit()?,
         }
-        self.several[pass.place()].staged = Some((layer, Projection::Attention, tokens));
+        let place = pass.place();
+        self.several[place].staged[self.several[place].slice] =
+            Some((layer, Projection::Attention, tokens));
         Ok(views)
     }
 
@@ -1416,8 +1586,8 @@ impl NanoFeedForward {
         pass: NanoTurn,
     ) -> Result<usize, EngineError> {
         let tokens = pass.tokens();
-        if self.several[pass.place()].staged.take() != Some((layer, Projection::Attention, tokens))
-        {
+        let staged = self.several[pass.place()].unstage();
+        if staged != Some((layer, Projection::Attention, tokens)) {
             return Err("unstaged Nano GDP block".into());
         }
         let matrices = self
@@ -1474,11 +1644,9 @@ impl NanoFeedForward {
         &self,
         pass: NanoTurn,
     ) -> Result<DeviceView<'_>, EngineError> {
-        let tokens = pass.tokens();
-        let streams = tokens * STREAMS_AT..tokens * TOKEN;
-        Ok(self.several[pass.place()]
-            .scratch
-            .view(streams.start, streams.len())?)
+        let block = &self.several[pass.place()];
+        let bytes = pass.tokens() * TOKEN_STREAMS;
+        Ok(block.scratch.view(block.streams_at(), bytes)?)
     }
 
     /// [`Self::streams`] as a buffer, which must not outlive this one.
@@ -1486,9 +1654,9 @@ impl NanoFeedForward {
         &self,
         pass: NanoTurn,
     ) -> Result<DeviceBuffer, EngineError> {
-        let bytes = self.streams(pass)?.len();
-        let scratch = &self.several[pass.place()].scratch;
-        Ok(scratch.alias(pass.tokens() * STREAMS_AT, bytes)?)
+        let block = &self.several[pass.place()];
+        let bytes = pass.tokens() * TOKEN_STREAMS;
+        Ok(block.scratch.alias(block.streams_at(), bytes)?)
     }
 
     /// Copy some rows at the start of a block's scratch to that of a decode pass of as many rows, on the card.
@@ -1671,9 +1839,25 @@ mod tests {
         let shapes = [PromptShape::EXACT, PromptShape::CODED];
         assert_eq!(shapes.map(work), [50_266_112, 411_860_992]);
         assert_eq!(
-            [GATED_AT, RATES_AT, KEPT_AT, ROUTED_AT, STREAMS_AT, TOKEN],
-            [12_288, 141_696, 142_080, 154_368, 159_488, 196_352]
+            [GATED_AT, RATES_AT, KEPT_AT, ROUTED_AT, CODES_AT],
+            [12_288, 141_696, 142_080, 154_368, 159_488]
         );
+        // the streams of a slice and of a block of its own lie behind the block, and what waits of the slices behind them
+        for slices in 1..=MOST_SLICES {
+            let shape = PromptShape::CODED.sliced(slices);
+            assert_eq!((shape.slices, shape.most()), (slices, slices * shape.rows));
+            let codes = code_bytes(shape.codes.unwrap());
+            assert!(Block::coded_at(shape.rows) + shape.rows * codes <= shared_work(shape));
+            let (places, waits) = if slices > 1 {
+                (slices + 1, slices * WAITS.iter().sum::<usize>())
+            } else {
+                (1, 0)
+            };
+            let end = shared_work(shape) + shape.rows * (places * TOKEN_STREAMS + waits);
+            assert_eq!((work(shape), shape.lone() + 1), (end, places));
+        }
+        assert_eq!(PromptShape::EXACT.sliced(MOST_SLICES).slices, 1);
+        assert_eq!(PromptShape::ROWS.sliced(MOST_SLICES).slices, 1);
         for tokens in 1..=PromptShape::CODED.rows {
             assert_eq!(
                 routed_places(tokens),
@@ -1768,9 +1952,10 @@ mod tests {
             let [latents, expanded, packet] = beside_places(tokens);
             let packet_end = packet + tokens * NANO_PACKET_BYTES;
             assert!(latents < expanded && packet_end <= BESIDE_CODES_AT);
-            let streams = tokens * STREAMS_AT..tokens * TOKEN;
+            let at = shared_work(PromptShape::ROWS);
+            let streams = at..at + tokens * TOKEN_STREAMS;
             let of = |at: usize, bytes: usize| tokens * at..tokens * (at + bytes);
-            let codes = Block::coded_at(tokens)..SCORES_AT;
+            let codes = Block::coded_at(tokens)..shared_work(PromptShape::ROWS);
             let (input, gate) = (of(ROW_AT, ROW_BYTES), of(QKV_AT + MIXED + RATES, RESULT));
             let planes = of(QKV_AT, MIXED);
             roads.push(Beside {
@@ -1795,10 +1980,7 @@ mod tests {
             roads.push(Beside {
                 road: format!("the experts of {tokens} rows"),
                 reads: vec![place(kept_at(tokens), tokens * ROW_BYTES)],
-                writes: vec![
-                    tokens * ROUTED_AT..tokens * STREAMS_AT,
-                    BESIDE_AT..ROWS_WORK,
-                ],
+                writes: vec![tokens * ROUTED_AT..tokens * CODES_AT, BESIDE_AT..ROWS_WORK],
                 theirs: [
                     vec![streams.clone()],
                     vec![0..kept_at(tokens), streams, codes],

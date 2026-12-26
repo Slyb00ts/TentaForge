@@ -186,6 +186,7 @@ const SHAPE: AttentionShape = AttentionShape {
     seats: RINGS,
     window: PICKS,
     rows: HEAD_ROWS,
+    slices: 1,
     lanes: PromptShape::HEAD.lanes,
     ring: true,
     units: false,
@@ -321,7 +322,7 @@ impl NanoPredictionHead {
             })
             .collect();
         self.sparse.open(
-            &seats,
+            &[seats],
             RowOrder::Tiles,
             RINGS * RING_BLOCKS,
             &mut self.uploads,

@@ -6725,6 +6725,71 @@ fn plan_at_the_widest_word<T>(
     planned
 }
 
+/// **A plan at the widest word of a lone prompt's run whose pool still holds a whole served window**, and that word: the
+/// words of `runs` are asked widest first, `plan_at` answering a plan and whether its pool holds the window. Where none does,
+/// or a word leaves no room for a plan, the prompt runs its chunks one by one (word zero), so no start is refused and no
+/// request loses its room for the scratch of a run.
+///
+/// # Errors
+///
+/// `plan_at`'s refusal not for room, or its refusal at no word.
+fn plan_at_the_widest_run<T>(
+    runs: &[usize],
+    mut plan_at: impl FnMut(usize) -> io::Result<(T, bool)>,
+) -> io::Result<(T, usize)> {
+    for &word in runs {
+        match plan_at(word) {
+            Ok((planned, true)) => return Ok((planned, word)),
+            Ok((_, false)) => {}
+            Err(refusal) if is_a_room_refusal(&refusal) => {}
+            Err(refusal) => return Err(refusal),
+        }
+        memory_ceiling::clear_store_defaults();
+    }
+    plan_at(0).map(|(planned, _)| (planned, 0))
+}
+
+/// Whether a pool cut to a budget holds one request of a model's whole window of `positions` beside its seat's records; a
+/// pool that is no budget was cut to what was asked.
+fn pool_holds_a_window(
+    arguments: &Arguments,
+    host: &impl plugin_session::PlanReadings,
+    (declared, artifact): (&DeclaredModel, &impl plugin_session::PlanModel),
+    (seats, positions): (usize, usize),
+    pool: KvPoolSize,
+) -> io::Result<bool> {
+    let Some(budget) = budget_of(pool) else {
+        return Ok(true);
+    };
+    let (manifest, manifest_hash) = artifact.manifest();
+    let reports = host.placement_reports(
+        &[(
+            declared.name.as_str(),
+            artifact.shape(),
+            seats as u64,
+            positions as u64,
+            manifest,
+            manifest_hash,
+            artifact.metadata(),
+        )],
+        backend::declared_cache_encodings(arguments.backend)?,
+    )?;
+    let (blocks, _) = reports
+        .models
+        .first()
+        .ok_or_else(|| io::Error::other("a placement report for no model"))?;
+    let records = one_budget_seat_records(
+        true,
+        arguments.speculation,
+        arguments.backend,
+        &artifact.shape(),
+        reports.capabilities.allocation_granule,
+    )?;
+    let lanes = store_lanes(host, artifact)?;
+    let window = window_store_need(positions, blocks, lanes.as_ref());
+    Ok(budget >= window.saturating_add(records))
+}
+
 /// **The pool an encoder's `P` keeps before its prepared tiles** (the coordinator's ruling of 2026-11-22 on the review of
 /// 683d6fefd: the tiles are an optimisation and never cost the model its served window; the floor of one pass let them crowd
 /// a 4B Q8 reranker's window at ~`--vram 9GiB` from ~7K positions to a few hundred): its requests at once, each with a cache
@@ -15638,7 +15703,7 @@ fn execute_admitted_server(
             )
         });
         let chosen_word = std::cell::Cell::new(None);
-        let mut plan = || {
+        let plan_the_words = || {
             let (planned, window) = plan_at_the_widest_word(&words, |word| {
                 if let Some(word) = word {
                     precision::cut_the_prompt_word(word, 0);
@@ -15704,6 +15769,35 @@ fn execute_admitted_server(
                 "a ring pool's floor word is not among its words",
             ))
         };
+        // **and the widest run of a lone prompt** (`prompt-pass` `parameters[2]` again; NemoChonk Nano on one GB10): the
+        // engine's scratch is cut to it, so it is the widest whose pool still holds the whole window
+        let runs = if arguments.member.is_none() && arguments.devices.len() <= 1 {
+            backend::run_words(arguments.backend, &admitted[0].2.shape())
+        } else {
+            &[]
+        };
+        let chosen_run = std::cell::Cell::new(None);
+        let mut plan = || {
+            if runs.is_empty() {
+                return plan_the_words();
+            }
+            let (planned, word) = plan_at_the_widest_run(runs, |word| {
+                precision::cut_the_prompt_word(backend::prefill_chunk_tokens(), word);
+                let planned = plan_the_words()?;
+                // (a window cut for the word's scratch is no whole window)
+                let holds = planned_window.get() == declared_window
+                    && pool_holds_a_window(
+                        arguments,
+                        &host,
+                        (admitted[0].0, admitted[0].2.as_ref()),
+                        (seats, declared_window),
+                        planned.0,
+                    )?;
+                Ok((planned, holds))
+            })?;
+            chosen_run.set(Some(word));
+            Ok(planned)
+        };
         // **an unwritten drafter is left out before a start is refused**, as the one-shot road does (the review of
         // 9e7e0dd2d, its High: the serve road asked one plan, so a drafter the room admitted beside streamed weights
         // that the plan could not keep refused the start where, before, the drafter was left out and the model
@@ -15743,6 +15837,13 @@ fn execute_admitted_server(
                 chosen.word,
                 words.first().copied().unwrap_or(chosen.word),
                 chosen.holds_the_window
+            );
+        }
+        if let Some(word) = chosen_run.get() {
+            println!(
+                "tenta prompt_run model={} word={word} widest={} window={cut_window} rule=a-window-beside-it",
+                admitted[0].0.name,
+                runs.first().copied().unwrap_or(word)
             );
         }
         if cut_window != declared_window {
@@ -36792,6 +36893,39 @@ mod ",
         );
         // a refusal the probe answers is the start's
         assert!(widest_planned_window(8_192, 1_024, |_| Err(io::Error::other("unread"))).is_err());
+    }
+
+    /// **A small ceiling costs a lone prompt the width of its run and nobody a start** (the coordinator, 2026-12-26): the widest
+    /// run whose pool holds the window is taken, a narrower one or none where it does not, also where a word leaves no plan
+    /// at all. A refusal not for room ends the start at once.
+    ///
+    /// **Mutation.** The refusal of a word handed on, or a run taken whose pool holds no window: this fails.
+    #[test]
+    fn a_small_ceiling_narrows_a_lone_prompts_run_and_refuses_nothing() {
+        let room = || io::Error::new(io::ErrorKind::InvalidInput, "model `m` does not fit card 1");
+        // the scratch of a run of so many rows beside a pool of `left` that has to hold ten, and has to hold one to start
+        let start = |left: usize| {
+            let mut asked = Vec::new();
+            let planned = plan_at_the_widest_run(&[8_192, 4_096], |word| {
+                asked.push(word);
+                let pool = left.checked_sub(word / 1_024).filter(|pool| *pool > 0);
+                pool.map(|pool| (pool, pool >= 10)).ok_or_else(room)
+            });
+            (planned.ok(), asked)
+        };
+        assert_eq!(start(18), (Some((10, 8_192)), vec![8_192]));
+        assert_eq!(start(17), (Some((13, 4_096)), vec![8_192, 4_096]));
+        assert_eq!(start(13), (Some((13, 0)), vec![8_192, 4_096, 0]));
+        assert_eq!(start(1), (Some((1, 0)), vec![8_192, 4_096, 0]));
+        assert_eq!(start(0).0, None, "the start itself has no room");
+        let mut asked = 0;
+        let lost = plan_at_the_widest_run(&[8_192, 4_096], |_| -> io::Result<((), bool)> {
+            asked += 1;
+            Err(io::Error::other("the card is lost"))
+        });
+        assert!(lost.is_err());
+        assert_eq!(asked, 1);
+        memory_ceiling::clear_store_defaults();
     }
 
     /// **The host allowance's refusal is cured by a narrower prompt word as by a cut window** (the coordinator's order of

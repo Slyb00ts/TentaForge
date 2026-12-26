@@ -15086,6 +15086,46 @@ mod tests {
         assert!(together.engine.stopped.is_none());
     }
 
+    /// **A run of chunks stops under its budget as one call and goes on to the rows of the run written whole** (ABI 93): a
+    /// stop counts no chunk and moves no seat, and a run without a budget, or on an engine that packs no prompts, never
+    /// stops.
+    #[test]
+    fn a_chunk_run_stops_and_goes_on_to_the_whole_runs_row() {
+        let chunks = [
+            chunk_of(0, false, 0, 4, 1),
+            chunk_of(0, false, 4, 4, 5),
+            chunk_of(0, true, 8, 3, 9),
+        ];
+        let ask = |served: &mut ServedModel<FakeEngine>, cut_ms| {
+            let mut row = vec![0.0f32; VOCABULARY];
+            let (written, stopped) =
+                served.prefill_chunk_run_cut(&chunks, &mut [row.as_mut_slice()], cut_ms);
+            (row, written, stopped)
+        };
+        let mut whole = served(5, 20, 16);
+        let (row, written, stopped) = ask(&mut whole, 24);
+        assert_eq!(
+            (written, stopped),
+            (3, None),
+            "an engine that packs nothing"
+        );
+
+        let mut held = served(5, 20, 16);
+        held.engine.prompt_stops = Some(2);
+        for _ in 0..2 {
+            let (_, written, stopped) = ask(&mut held, 24);
+            let cut = NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT);
+            assert_eq!((written, stopped), (0, Some(cut)));
+            assert_eq!(held.seats().held(0), 0);
+        }
+        assert_eq!(ask(&mut held, 24), (row.clone(), 3, None));
+        assert_eq!(held.seats().held(0), 11);
+
+        let mut unasked = served(5, 20, 16);
+        unasked.engine.prompt_stops = Some(2);
+        assert_eq!(ask(&mut unasked, 0), (row, 3, None));
+    }
+
     /// **A packed prompt call names its image rows where they lie** to an engine that reads them there, beside the text of
     /// another seat. A stop leaves the seat as it stood and holds the tower's rows; the call that goes on names them again,
     /// and commits them once. A tower on another card is refused, and one that is attached switches no road of text off.

@@ -288,6 +288,7 @@ mod tests {
             ),
             tries: true,
             ends,
+            slices: 1,
         };
         let address = produced.content_address();
         let metadata = produced.metadata();

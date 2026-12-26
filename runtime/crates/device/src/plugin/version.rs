@@ -782,7 +782,14 @@ use std::fmt;
 /// hold that gave nothing (the seat drafts on) or a release without room (it stays held), both `OK`. `SpeculativeVerifyApi` grows 56 -> 64 and its wrapper
 /// 64 -> 72, so `PluginTables` grows 2512 -> 2520 and every group after 22 moves by 8; the bridge carries the word (opcode
 /// 144); conformance check 74 `hold-drafting-is-admitted` (74 checks); ABI 91 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 92;
+///
+/// Version 93 (ADR-0013 amendment of 2026-12-25 on a run held between its layers) lets a `prefill_chunk_run` carry the cut
+/// budget of `prefill_rows` (ABI 80), one figure on every chunk: a backend that stops the run answers the ordinary `BUSY`
+/// recorded `a step is in flight: a-prompt-pass-cut` with `completed` zero, its seat standing where the run began, and the
+/// same chunks go on with it, bit for bit; a word that does not name the run's seat runs between two segments and neither
+/// moves a bit of it nor has one of its own moved. No layout moves (`PluginTables` 2520 bytes) and no opcode is added (144);
+/// conformance check 75 `held-chunk-run-is-left-alone` (75 checks); ABI 92 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 93;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

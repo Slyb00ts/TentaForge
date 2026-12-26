@@ -876,6 +876,20 @@ pub trait FlowRuntime {
         Ok(0)
     }
 
+    /// **[`Self::prepare_chunk_run`] that the backend may stop after about `cut_ms` milliseconds** (ABI 93):
+    /// [`crate::execute::PrefillCut::Cut`] where it did, nothing held, and the same chunks offered again go on with the run,
+    /// whatever ran for other seats in between. The default writes the run whole.
+    fn prepare_cut_chunk_run(
+        &self,
+        chunks: &[crate::execute::PrefillChunk],
+        after: &[crate::execute::PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<crate::execute::PrefillCut> {
+        let _ = cut_ms;
+        self.prepare_chunk_run(chunks, after)
+            .map(crate::execute::PrefillCut::Held)
+    }
+
     /// **Whether the card holds `slot`'s positions through `through`** (ABI 72): a prompt chunk run is offered only
     /// where it does, so no block of the run is staged or spilled inside the word. The default holds.
     fn chunk_run_room(&self, _slot: RequestSlotId, _through: usize) -> bool {

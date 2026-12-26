@@ -19,6 +19,8 @@ mod head;
 mod recorded;
 #[path = "nano_stops.rs"]
 mod stops;
+#[path = "nano_wide.rs"]
+mod wide;
 use crate::engine::EngineError;
 use crate::nano_attention::{self, AnswerRoom, AttentionShape, POSITIONS, RowOrder, SeatRun};
 use crate::nano_seats::{NanoSeatPlaces, NanoSeats, SeatMaps, fixed_bytes};
@@ -31,6 +33,7 @@ use recorded::RowPart;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tenta_execution_artifact::ExecutionManifest;
+pub(super) use wide::slices;
 
 fn invalid() -> EngineError {
     EngineError::from("invalid Nano target step")
@@ -77,7 +80,8 @@ pub(super) struct StateKept {
     pub(super) copy: usize,
 }
 
-/// Bytes of a region of staged uploads: what a pass of the most rows names, and the blocks that its seats gained.
+/// Bytes of a region of staged uploads for each slice of a pass: what a pass of the most rows names, and the blocks that its
+/// seats gained.
 const REGION: usize = 256 << 10;
 
 /// What a pass leaves on its card until the next one is queued.
@@ -112,6 +116,7 @@ pub struct NanoSession {
     scored: usize,
     several: bool,
     stops: stops::Stops,
+    wide: wide::Wide,
     /// The model's prediction head, on the last stage alone and where a drafter is attached.
     head: Mutex<Option<Box<head::NanoPredictionHead>>>,
     /// The copies of the readouts that the next decode pass leaves for the head.
@@ -127,6 +132,7 @@ fn attention(places: &NanoSeatPlaces, prompt: PromptShape) -> AttentionShape {
         seats: places.seats,
         window: places.window * POSITIONS,
         rows: prompt.rows.max(PromptShape::ROWS.rows),
+        slices: prompt.slices,
         lanes: prompt.lanes,
         ring: false,
         units: prompt.codes.is_some(),
@@ -247,11 +253,12 @@ impl NanoSession {
                 seats,
                 maps,
                 sparse,
-                uploads: Uploads::new(&card, REGION)?,
+                uploads: Uploads::new(&card, REGION * prompt.slices)?,
                 rows: 0,
                 scored: 0,
                 several: false,
                 stops: stops::Stops::default(),
+                wide: wide::Wide::default(),
                 head: Mutex::new(None),
                 leaves: Vec::new(),
                 failed: false,
@@ -566,25 +573,51 @@ impl NanoSession {
         order: RowOrder,
         inside: &[StateKept],
     ) -> Result<(), EngineError> {
-        self.scored = 0;
-        self.uploads.begin()?;
-        self.sparse.faults(self.rows.max(1))?.fill(0)?;
-        self.rows = rows_of(runs);
         let seats = runs.iter().map(|run| SeatRun {
             seat: run.seat,
             first: self.standing[run.seat].position,
             rows: run.tokens.len(),
         });
-        let seats: Vec<_> = seats.collect();
+        let place = self.ops.products.lone_place();
+        let inside: Vec<_> = inside.iter().map(|kept| (0, *kept)).collect();
+        self.open_slices((&[seats.collect()], &inside), order, place)
+    }
+
+    /// [`Self::open`] for a pass whose rows go through a layer slice by slice, the first with its streams at `place`. Each kept
+    /// state names its slice.
+    fn open_slices(
+        &mut self,
+        (slices, inside): (&[Vec<SeatRun>], &[(usize, StateKept)]),
+        order: RowOrder,
+        place: usize,
+    ) -> Result<(), EngineError> {
+        self.scored = 0;
+        self.uploads.begin()?;
+        self.sparse.faults(self.rows.max(1))?.fill(0)?;
+        self.rows = slices.iter().flatten().map(|run| run.rows).sum();
         let blocks = self.seats.places().blocks;
-        self.sparse.open(&seats, order, blocks, &mut self.uploads)?;
+        self.sparse.open(slices, order, blocks, &mut self.uploads)?;
         self.put_leaves()?;
-        let records = seats
-            .iter()
-            .map(|run| Ok((self.seats.record(run.seat)?, run.rows)));
-        let records = records.collect::<Result<Vec<_>, EngineError>>()?;
-        let cuts: Vec<_> = inside.iter().map(|kept| (kept.run, kept.rows)).collect();
-        self.ops.seat_runs(&records, &cuts, &mut self.uploads)
+        for (slice, runs) in slices.iter().enumerate() {
+            let records = runs
+                .iter()
+                .map(|run| Ok((self.seats.record(run.seat)?, run.rows)));
+            let records = records.collect::<Result<Vec<_>, EngineError>>()?;
+            let own = inside.iter().filter(|(at, _)| *at == slice);
+            let cuts: Vec<_> = own.map(|(_, kept)| (kept.run, kept.rows)).collect();
+            self.ops
+                .seat_runs(slice, &records, &cuts, &mut self.uploads)?;
+        }
+        self.on_slice(0, place)
+    }
+
+    /// Let the next operators take the rows of a slice of the open pass, whose streams lie at `place` of the prompt's block.
+    fn on_slice(&mut self, slice: usize, place: usize) -> Result<(), EngineError> {
+        let rows = self.sparse.on_slice(slice)?;
+        let raised = self.sparse.faults_of(rows)?;
+        self.ops.products.on_slice(place, raised)?;
+        self.ops.on_runs(slice);
+        Ok(())
     }
 
     fn decode(

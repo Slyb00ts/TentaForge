@@ -3386,6 +3386,19 @@ pub trait ModelStepExecutor: fmt::Debug {
         Ok(0)
     }
 
+    /// **[`Self::prepare_chunk_run`] that the backend may stop after about `cut_ms` milliseconds** (ABI 93, ADR-0013
+    /// amendment of 2026-12-25 on a run held between its layers): [`PrefillCut::Cut`] where it did, nothing held and the
+    /// seat standing where the run began. The same chunks offered again go on with it. The default writes the run whole.
+    fn prepare_chunk_run_cut(
+        &mut self,
+        chunks: &[PrefillChunk],
+        after: &[PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<PrefillCut> {
+        let _ = cut_ms;
+        self.prepare_chunk_run(chunks, after).map(PrefillCut::Held)
+    }
+
     /// **Whether [`Self::prepare_chunk_run`] can run anything** (ABI 72): the backend declares group 48 beside group
     /// 31. The composition root rules a run in only where this holds. The default runs none.
     fn runs_chunk_runs(&self) -> bool {
@@ -14031,6 +14044,22 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.chunk_run_offered
     }
 
+    fn prepare_chunk_run_cut(
+        &mut self,
+        chunks: &[PrefillChunk],
+        after: &[PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<PrefillCut> {
+        self.prompt_cut = (cut_ms, false);
+        let ran = self.prepare_chunk_run(chunks, after);
+        let (_, cut) = std::mem::take(&mut self.prompt_cut);
+        Ok(if cut {
+            PrefillCut::Cut
+        } else {
+            PrefillCut::Held(ran?)
+        })
+    }
+
     fn prepare_chunk_run(
         &mut self,
         chunks: &[PrefillChunk],
@@ -14660,11 +14689,12 @@ impl AdapterModelStepExecutor {
         let span = hot_trace::Span::start();
         let answer = {
             let mut rows: Vec<&mut [f32]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-            self.resources.execution().prefill_chunk_run(
+            self.resources.execution().prefill_chunk_run_cut(
                 self.resources.executable(),
                 &seat,
                 &inputs,
                 &mut rows,
+                self.prompt_cut.0,
             )
         };
         span.stop(hot_trace::Point::AbiPrefillRows);
@@ -14693,6 +14723,14 @@ impl AdapterModelStepExecutor {
         if let Some(refusal) = stopped {
             for row in buffers {
                 self.prepared.give_back(row);
+            }
+            // (ABI 93) a run that the backend stopped between two layers committed nothing, and the same call goes on
+            if self.prompt_cut.0 > 0
+                && completed == 0
+                && self.refused_as(tenta_device::plugin::repr::PROMPT_PASS_CUT)
+            {
+                self.prompt_cut.1 = true;
+                return Ok(0);
             }
             let refused = self.plugin_step_refusal(SUBJECT, &refusal);
             if partial(&refusal) {
@@ -35687,6 +35725,21 @@ impl FlowRuntime for ExecutorFlowRuntime {
 
     /// A run's end on the card (ABI 72): the card holds every position through it, so no block of the run is staged
     /// or spilled inside the word.
+    fn prepare_cut_chunk_run(
+        &self,
+        chunks: &[PrefillChunk],
+        after: &[PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<PrefillCut> {
+        self.executor
+            .try_borrow_mut()
+            .map_err(|_| ServingRefusal::ExecutorRefused {
+                subject: "the executor",
+                reason: "was running a step when a prompt chunk run was prepared".to_owned(),
+            })?
+            .prepare_chunk_run_cut(chunks, after, cut_ms)
+    }
+
     fn chunk_run_room(&self, slot: RequestSlotId, through: usize) -> bool {
         self.executor
             .try_borrow()

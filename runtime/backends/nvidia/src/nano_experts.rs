@@ -48,6 +48,9 @@ use tenta_execution_artifact::ManifestTensorDescriptor;
 use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch, nano_turns};
 use tenta_tensor_parallel::partition::floor_partition;
 
+#[path = "nano_joined.rs"]
+mod joined;
+
 const INNER: usize = 4096;
 
 const HEADER: usize = 16;

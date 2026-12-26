@@ -12,6 +12,7 @@
 
 use super::{ConcurrentWorld, ScriptedSteps, credential};
 use crate::concurrent::Turn;
+use crate::error::ServingRefusal;
 use crate::fixture::MODEL;
 use crate::ports::PromptTurn;
 use crate::request::ServingRequest;
@@ -161,6 +162,212 @@ fn a_lone_prompt_is_one_run_and_writes_what_one_chunk_a_word_writes() {
     assert_eq!(run.prefilled, one_a_word.prefilled);
     assert_eq!(run.wrote, one_a_word.wrote);
     assert_eq!(run.answers, one_a_word.answers);
+}
+
+/// What a long prompt left that runs in four segments ([`a_run_in_segments`]).
+struct Segments {
+    /// The first position and the chunks of each run that ended.
+    ended: Vec<(u64, usize)>,
+    /// The prompt calls before each segment, and its budget.
+    offers: Vec<(usize, u16)>,
+    runs: usize,
+    /// The seats of each prompt call.
+    calls: Vec<Vec<u32>>,
+    /// How often the long prompt's seat was given back whole: at its seating, and at its end if it left.
+    given_back: usize,
+    answers: Vec<Vec<u32>>,
+}
+
+/// Serves a prompt of six chunks whose run stops between `segments` segments, and seats one of `late` words behind each of
+/// its first turns. With `leaves` the long prompt's request is cancelled once the first of them is seated.
+fn a_run_in_segments(segments: usize, late: &[usize], leaves: bool) -> Segments {
+    runs_in_segments(segments, 2_048, late, leaves)
+}
+
+/// [`a_run_in_segments`] with runs of at most `word` tokens.
+fn runs_in_segments(segments: usize, word: usize, late: &[usize], leaves: bool) -> Segments {
+    let rules = crate::concurrent::BackendRules {
+        chunk_run: true,
+        run_word: word,
+        run_segment: Some(Duration::from_millis(250)),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    };
+    runs_under(&rules, segments, late, leaves)
+}
+
+/// [`a_run_in_segments`] under `rules`, over an executor that stops a run wherever it is given a budget.
+fn runs_under(
+    rules: &crate::concurrent::BackendRules,
+    segments: usize,
+    late: &[usize],
+    leaves: bool,
+) -> Segments {
+    // a late prompt's answer ends with its first token: beside a seat that writes, no run starts
+    let scripts: Vec<Vec<u32>> = std::iter::once(vec![0, 1, 0, 1, super::SCRIPT_END_OF_SEQUENCE])
+        .chain((0..late.len().max(1)).map(|_| vec![super::SCRIPT_END_OF_SEQUENCE]))
+        .collect();
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .packing_prefill()
+        .stopping_runs(segments);
+    let clients = u32::try_from(late.len() + 1).expect("a few");
+    let mut world = ConcurrentWorld::wide(steps, false, clients).expect("a world");
+    world.serving.set_prefill_slice(Duration::from_secs(3600));
+    world.serving.set_rules(rules);
+    let long = world.seat(&prompt_of(120)).expect("the long prompt");
+    for words in late {
+        world.advance().expect("a turn");
+        world.seat(&prompt_of(*words)).expect("a late prompt");
+        if leaves {
+            let gone = ServingRefusal::ExecutorRefused {
+                subject: "a client",
+                reason: "left".to_owned(),
+            };
+            let left = world.serving.abandon(long, gone, &world.runtime);
+            assert!(matches!(left, Ok(true)), "{left:?}");
+        }
+    }
+    drain(&mut world);
+    let mut answers = world.serving.take_answers();
+    answers.sort_by_key(|answer| answer.request().get());
+    let steps = world.steps.borrow();
+    let seats = |call: &Vec<(u32, u64, usize, bool)>| call.iter().map(|chunk| chunk.0).collect();
+    let ended = |run: &Vec<(u32, u64, usize, bool)>| (run[0].1, run.len());
+    Segments {
+        ended: steps.chunk_run_calls.iter().map(ended).collect(),
+        offers: steps.run_offers.clone(),
+        runs: steps.chunk_run_calls.len(),
+        calls: steps.prefill_calls.iter().map(seats).collect(),
+        given_back: (steps.truncations.iter())
+            .filter(|cut| **cut == (0, 0))
+            .count(),
+        answers: answers
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect(),
+    }
+}
+
+/// **A prompt that arrives behind a run goes ahead of it between two of its segments** (ABI 93): one call of the late
+/// prompt, a segment of the run, the next late prompt's call. The run is one run to its end, its seat rides no other call,
+/// and every answer is that of the road with whole runs.
+///
+/// **Mutation.** The held run's seat left in the packed calls, the run given no segment behind a prompt that went ahead,
+/// or a late prompt left behind the run: this fails.
+#[test]
+fn a_late_prompt_goes_ahead_of_a_run_between_two_of_its_segments() {
+    let whole = a_run_in_segments(1, &[], false);
+    assert_eq!((whole.offers.as_slice(), whole.runs), (&[(0, 250)][..], 1));
+
+    let alone = a_run_in_segments(4, &[], false);
+    assert_eq!(alone.offers, [(0, 250); 4]);
+    assert_eq!((alone.runs, alone.answers), (1, whole.answers.clone()));
+
+    let late = a_run_in_segments(4, &[10, 10], false);
+    let before: Vec<usize> = late.offers.iter().map(|(calls, _)| *calls).collect();
+    assert_eq!(before, [0, 1, 2, 2]);
+    assert_eq!((late.runs, &late.calls), (1, &vec![vec![1], vec![2]]));
+    assert_eq!(late.answers.len(), 3);
+    assert_eq!(late.answers[0], whole.answers[0]);
+}
+
+/// **A long prompt goes from run to run beside prompts that wait** (ABI 93): one arrives behind every segment, and none
+/// ever waits for a chunk of the long prompt that nothing stops.
+///
+/// **Mutation.** A run kept from starting beside another seat: a chunk of the long prompt goes as a call of its own, and
+/// this fails.
+#[test]
+fn a_run_follows_a_run_beside_prompts_that_wait() {
+    let whole = a_run_in_segments(1, &[], false);
+    let late = runs_in_segments(2, 384, &[10, 10, 10], false);
+    assert_eq!(late.ended, [(0, 3), (384, 3)]);
+    assert!(late.calls.iter().flatten().all(|seat| *seat != 0));
+    assert_eq!(late.answers[0], whole.answers[0]);
+    // six chunks in runs of five: four and two, and none alone
+    let two = runs_in_segments(2, 640, &[10], false);
+    assert_eq!(two.ended, [(0, 4), (512, 2)]);
+}
+
+/// **Prompts that go ahead of a run pass nobody over** (ABI 93): the run had a segment behind each of them, so the guard
+/// against starvation never puts it first, and every one of them waits for one segment.
+///
+/// **Mutation.** The count of the run's seat kept over its segments: the fourth late prompt waits for the whole run, and
+/// this fails.
+#[test]
+fn a_run_with_a_segment_behind_each_late_prompt_is_not_starved() {
+    let late = a_run_in_segments(12, &[10; 9], false);
+    let before: Vec<usize> = late.offers.iter().map(|(calls, _)| *calls).collect();
+    assert_eq!(before, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9]);
+}
+
+/// **A long prompt ends in bounded time whatever arrives** (ABI 93): a prompt arrives behind every turn, and each of the
+/// long prompt's segments still waits for one call of them, each of its runs for as many as the guard against starvation
+/// lets pass. The stream outlasts the prompt.
+///
+/// **Mutation.** The run given no segment behind a prompt that went ahead: the prompt waits for the end of the stream, and
+/// this fails.
+#[test]
+fn a_long_prompt_ends_in_bounded_time_whatever_arrives() {
+    let whole = a_run_in_segments(1, &[], false);
+    for words in [1, 10] {
+        let late = runs_in_segments(4, 384, &[words; 31], false);
+        assert_eq!(late.ended, [(0, 3), (384, 3)], "{words}");
+        let ahead = late.offers.last().expect("a segment").0;
+        let most = late.offers.len() + late.runs * crate::concurrent::PREFILL_STARVATION_SLICES;
+        assert!(ahead <= most, "{words}: {ahead} calls, {:?}", late.offers);
+        assert!(ahead < 31, "{words}: the stream ended first");
+        assert_eq!(late.answers[0], whole.answers[0], "{words}");
+    }
+}
+
+/// **A backend that stops no run is served as it was** ([`BackendRules::run_segment`](crate::concurrent::BackendRules)
+/// `None`: AMD, the Apple GPU, two cards, and every NVIDIA card but the GB10): no run is given a budget, a lone prompt's is
+/// written whole, a late prompt's call comes behind it, and beside another seat no run starts at all.
+///
+/// **Mutation.** A run let start beside another seat under every rule, or a budget handed to one: this fails.
+#[test]
+fn a_backend_that_stops_no_run_is_served_as_it_was() {
+    let rules = crate::concurrent::BackendRules {
+        chunk_run: true,
+        run_word: 2_048,
+        ..crate::concurrent::BackendRules::UNBATCHED
+    };
+    assert_eq!(rules.run_segment, None);
+    let one_run = runs_under(&rules, 4, &[10, 10], false);
+    assert!(one_run.offers.is_empty(), "{:?}", one_run.offers);
+    assert_eq!(one_run.ended, [(0, 6)]);
+    assert_eq!(one_run.calls, [vec![1], vec![2]]);
+    let narrow = crate::concurrent::BackendRules {
+        run_word: 384,
+        ..rules
+    };
+    let two_runs = runs_under(&narrow, 4, &[10; 9], false);
+    assert!(two_runs.offers.is_empty(), "{:?}", two_runs.offers);
+    assert_eq!(two_runs.ended[0], (0, 3));
+}
+
+/// **A prompt with more left than the run's waits for it** (ABI 93), as the order of the prompts has it: the run's segments
+/// go on without a call between them.
+///
+/// **Mutation.** Every prompt let ahead of the run: the longer one's first chunk goes between two segments, and this fails.
+#[test]
+fn a_longer_prompt_waits_for_the_run_that_stands() {
+    let late = a_run_in_segments(4, &[300], false);
+    assert_eq!(late.offers[..4], [(0, 250); 4]);
+    assert_eq!(late.ended[0], (0, 6));
+}
+
+/// **A run whose request leaves is not offered again** (ABI 93): the late prompt goes on alone, and the seat of the run is
+/// given back whole, as one that wrote nothing.
+///
+/// **Mutation.** The record kept past its request: the next segment names a seat that holds nothing, and this fails.
+#[test]
+fn a_run_whose_request_leaves_lapses() {
+    let left = a_run_in_segments(4, &[10], true);
+    assert_eq!(left.offers, [(0, 250)]);
+    assert_eq!((left.runs, left.calls), (0, vec![vec![1]]));
+    let stays = a_run_in_segments(4, &[10], false);
+    assert_eq!(left.given_back, stays.given_back + 1);
 }
 
 /// **A prompt beside another seat stays one chunk a word** (ABI 72, the coordinator's rule: the decode gap never

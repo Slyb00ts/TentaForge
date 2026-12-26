@@ -22,16 +22,16 @@
 use super::super::STREAMS;
 use super::super::products::PromptShape;
 use super::passes::{Piece, packed};
-use super::session::{PassEnd, StateKept};
+use super::session::{PassEnd, StateKept, slices};
 use super::{MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
 use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
 use crate::engine::pages::PageTake;
 use crate::engine::{EngineError, target_of};
 use crate::nano_attention::{AnswerRoom, POSITIONS};
+use crate::nano_seats::{HELD_COPIES, SeatMemory, record_bytes};
 #[cfg(test)]
 use crate::nano_seats::{NanoSeatPlaces, SeatMaps};
-use crate::nano_seats::{SeatMemory, record_bytes};
 use crate::sampled_picker::SampledPicker;
 use crate::span_queue::{Idle, PassRoad, PassTimes, Passes, Queued, RoundTimes, StageQueues, deal};
 use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLane};
@@ -399,9 +399,12 @@ struct Run {
     keeps: Option<(usize, usize)>,
     /// The chunk is committed behind this run: the copy becomes the seat's record.
     adopts: bool,
+    /// The run is a pass of several slices.
+    wide: bool,
 }
 
-/// Prompt rows of one or several seats that cross the stages together.
+/// Prompt rows of one or several seats that cross the stages together. Where they are more than a block has, they are one
+/// run on a target of one stage, whose slices read the experts together ([`NanoSession::walk_slices`]).
 type Pass = Vec<Run>;
 
 fn rows_of(pass: &[Run]) -> usize {
@@ -625,6 +628,15 @@ impl Stage {
         }
         self.passes.give_up(passes);
     }
+
+    /// Take the passes of a call out that have not ended. One that had begun does not begin again when they come back.
+    fn set_aside(&mut self, passes: &Range<usize>) -> Vec<Pass> {
+        let (mut rest, begun) = self.passes.take(passes);
+        if let (Some(first), true) = (rest.first_mut(), begun) {
+            first.iter_mut().for_each(|run| run.walks = None);
+        }
+        rest
+    }
 }
 
 impl StageCard {
@@ -738,7 +750,10 @@ impl PassRoad<Pass> for StageCard {
 
     fn fits(&mut self, pass: &Pass, until: Instant) -> bool {
         let left = until.saturating_duration_since(Instant::now());
-        self.session.opens_within(&runs_of(pass), left)
+        match (&pass[..], &runs_of(pass)[..]) {
+            ([run], &[rows]) if run.wide => self.session.slices_open_within(rows, left),
+            (_, runs) => self.session.opens_within(runs, left),
+        }
     }
 
     fn begin(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {
@@ -747,6 +762,10 @@ impl PassRoad<Pass> for StageCard {
                 self.session.shadow(run.life.seat, copy)?;
             }
         }
+        if pass.iter().any(|run| run.wide) {
+            // the only stage takes its rows from nobody
+            return Ok(());
+        }
         let rows = rows_of(pass);
         let streams = self.session.streams(self.session.prompt_turn(rows))?;
         let seam = self.shared.prompts.seam(self.index, number, STREAMS * rows);
@@ -754,13 +773,22 @@ impl PassRoad<Pass> for StageCard {
     }
 
     fn go_on(&mut self, pass: &Pass, until: Option<Instant>) -> Result<bool, EngineError> {
+        let runs = runs_of(pass);
+        if let ([run], &[rows]) = (&pass[..], &runs[..])
+            && run.wide
+        {
+            let left = drafts::places(&run.left);
+            let scores = run.scores.is_some();
+            return self
+                .session
+                .walk_slices(rows, scores, (&left, run.keeps), until);
+        }
         let scored = (0..pass.len()).filter(|&run| pass[run].scores.is_some());
         let scored: Vec<_> = scored.collect();
         let kept =
             |(run, own): (usize, &Run)| own.keeps.map(|(rows, copy)| StateKept { run, rows, copy });
         let keeps: Vec<_> = pass.iter().enumerate().filter_map(kept).collect();
-        self.session
-            .walk_pass(&runs_of(pass), (&scored, &keeps), until)
+        self.session.walk_pass(&runs, (&scored, &keeps), until)
     }
 
     fn end(&mut self, number: usize, pass: &Pass) -> Result<(), EngineError> {
@@ -780,8 +808,11 @@ impl PassRoad<Pass> for StageCard {
                 let own = drafts::places(&run.left).into_iter();
                 Some(own.map(move |(row, to)| (first + row, to)))
             });
-            let left: Vec<_> = left.flatten().collect();
-            self.session.leave_readouts(turn, &left)?;
+            // the slices of a wide pass have left theirs
+            if !pass.iter().any(|run| run.wide) {
+                let left: Vec<_> = left.flatten().collect();
+                self.session.leave_readouts(turn, &left)?;
+            }
             if let Some(records) = &end.picks {
                 let places = pass.iter().filter_map(|run| run.scores);
                 for (row, place) in places.enumerate() {
@@ -856,6 +887,20 @@ struct Call {
     passes: Range<usize>,
     /// The call may be given up, so its passes walk the seats' records in copies.
     walks: bool,
+    /// Some of its passes are of several slices.
+    wide: bool,
+}
+
+impl Call {
+    fn names(&self, seat: usize) -> bool {
+        self.chunks.iter().any(|chunk| chunk.life.seat == seat)
+    }
+}
+
+/// A call whose passes stand while those of another run, with the passes that it has still to end.
+struct Held {
+    call: Call,
+    rest: Vec<Pass>,
 }
 
 /// The seats of a target over its stages. A target that is no span is one stage.
@@ -866,6 +911,8 @@ pub struct NanoSpan {
     cards: Vec<Arc<Card>>,
     /// The most rows of a prompt that run as one block on every stage.
     block_rows: usize,
+    /// The most blocks of a lone prompt that read the experts together, one on several stages.
+    slices: usize,
     window: usize,
     /// The room that the rows of a pass share on each stage.
     rooms: Vec<AnswerRoom>,
@@ -882,6 +929,8 @@ pub struct NanoSpan {
     /// The cache of the first stage.
     cache: Option<DeviceBuffer>,
     call: Option<Call>,
+    /// A call of wide passes that stands behind the open one.
+    held: Option<Held>,
     /// The calls whose rows wait for their answers.
     tries: verify::Tries,
     drafts: drafts::Drafts,
@@ -917,6 +966,11 @@ impl NanoSpan {
         let least = |of: fn(&NanoSession) -> usize| sessions.iter().map(of).min().unwrap_or(0);
         let block_rows = least(NanoSession::block_rows);
         let rooms = sessions.iter().map(NanoSession::room).collect();
+        let slices = if sessions.len() == 1 {
+            sessions[0].most_slices()
+        } else {
+            1
+        };
         let places = *sessions[0].seats().places();
         if places.grows && sessions.len() > 1 {
             return Err("the seats of a Nano span take their memory whole".into());
@@ -935,7 +989,7 @@ impl NanoSpan {
         };
         let faults = cards
             .iter()
-            .map(|card| Faults::new(card, block_rows.max(GROUP_ROWS)));
+            .map(|card| Faults::new(card, (slices * block_rows).max(GROUP_ROWS)));
         let picked = (ROUNDS + 1) * most_groups(cards.len());
         let picked = (0..picked).map(|_| last.create_event());
         let shared = Arc::new(Shared {
@@ -986,6 +1040,7 @@ impl NanoSpan {
             shared: Some(shared),
             cards,
             block_rows,
+            slices,
             window: places.window * POSITIONS,
             rooms,
             rounds: [None, None],
@@ -997,6 +1052,7 @@ impl NanoSpan {
             memory: Mutex::new(memory),
             cache,
             call: None,
+            held: None,
             tries: verify::Tries::default(),
             drafts: drafts::Drafts::default(),
             kept: Kept::default(),
@@ -1006,12 +1062,13 @@ impl NanoSpan {
 
     /// A span of no stage, which runs nothing: what the serving words ask before a card has work.
     #[cfg(test)]
-    pub(crate) fn of_no_stage(block_rows: usize) -> Self {
+    pub(crate) fn of_no_stage(block_rows: usize, slices: usize) -> Self {
         Self {
             queues: Arc::new(StageQueues::new(Vec::new(), Stage::idle, || {}).unwrap()),
             shared: None,
             cards: Vec::new(),
             block_rows,
+            slices,
             window: 0,
             rooms: vec![AnswerRoom::NONE],
             rounds: [None, None],
@@ -1027,6 +1084,7 @@ impl NanoSpan {
             )),
             cache: None,
             call: None,
+            held: None,
             tries: verify::Tries::default(),
             drafts: drafts::Drafts::default(),
             kept: Kept::default(),
@@ -1061,6 +1119,12 @@ impl NanoSpan {
     #[must_use]
     pub fn block_rows(&self) -> usize {
         self.block_rows
+    }
+
+    /// The most rows of a lone prompt that read a layer's experts together.
+    #[must_use]
+    pub fn run_rows(&self) -> usize {
+        self.slices * self.block_rows
     }
 
     /// The card of a stage.
@@ -1621,8 +1685,11 @@ impl NanoSpan {
     ///
     /// Without a `budget` it waits for them, or for the first stage where none are asked for. Under one it gives every stage
     /// a walk of that length behind the rounds that were submitted, waits for the first stage's, and answers `true` while the
-    /// stages are not through: nothing is committed then, and the same call goes on from there. Any other call gives it up.
-    /// More chunks than [`Self::copies`] run without a budget.
+    /// stages are not through: nothing is committed then, and the same call goes on from there. More chunks than
+    /// [`Self::copies`] run without a budget.
+    ///
+    /// Any other call gives it up, but for one that names no seat of a call of wide passes: that one stands until the other
+    /// is through, keeps what it has run, and does nothing when it is asked for before.
     ///
     /// # Errors
     /// Tokens or positions that the seats do not take next, before any work. A later failure ends the span.
@@ -1634,11 +1701,23 @@ impl NanoSpan {
     ) -> Result<bool, EngineError> {
         self.queues.standing()?;
         let asked = Instant::now();
-        let budget =
-            budget.filter(|budget| *budget < NOBODY_WAITS && chunks.len() <= self.copies());
-        if !self.goes_on(chunks, scored) {
-            self.give_up()?;
-            self.open_call(chunks, scored, budget.is_some())?;
+        let budget = budget.filter(|budget| *budget < NOBODY_WAITS);
+        let budget = budget.filter(|_| chunks.len() <= self.copies());
+        if !self.is_open(chunks, scored) {
+            if self.is_held(chunks, scored) {
+                if self.call.is_some() {
+                    return Ok(true);
+                }
+                self.take_up()?;
+            } else {
+                if self.stands_beside(chunks) {
+                    self.set_aside()?;
+                } else {
+                    self.give_up()?;
+                }
+                self.leave_held(|seat| chunks.iter().any(|chunk| chunk.seat == seat))?;
+                self.open_call(chunks, scored, budget.is_some())?;
+            }
         }
         if budget.is_none() {
             self.walk(None)?;
@@ -1676,7 +1755,12 @@ impl NanoSpan {
     /// The most chunks of a call that may stop.
     #[must_use]
     pub const fn copies(&self) -> usize {
-        self.copies.count()
+        // a wide pass that stands has its own
+        if self.slices > 1 {
+            self.copies.count().saturating_sub(HELD_COPIES)
+        } else {
+            self.copies.count()
+        }
     }
 
     /// The greedy picks of the kept rows of the last prompt call.
@@ -1691,7 +1775,9 @@ impl NanoSpan {
     /// Whether a prompt call that is not committed names the seat.
     #[must_use]
     pub fn reads(&self, seat: usize) -> bool {
-        let mut chunks = self.call.iter().flat_map(|call| &call.chunks);
+        let held = self.held.as_ref().map(|held| &held.call);
+        let calls = self.call.iter().chain(held);
+        let mut chunks = calls.flat_map(|call| &call.chunks);
         chunks.any(|chunk| chunk.life.seat == seat)
     }
 
@@ -1700,16 +1786,83 @@ impl NanoSpan {
     /// # Errors
     /// The failure of a stage.
     pub fn leave_prompt(&mut self, seat: usize) -> Result<(), EngineError> {
-        if self.reads(seat) {
+        if self.call.as_ref().is_some_and(|call| call.names(seat)) {
             self.give_up()?;
         }
+        self.leave_held(|own| own == seat)
+    }
+
+    /// Whether the call is one that stopped, which the next [`Self::prompt`] goes on with.
+    #[must_use]
+    pub fn goes_on(&self, chunks: &[SeatRows<'_>], scored: &[usize]) -> bool {
+        self.is_open(chunks, scored) || self.is_held(chunks, scored)
+    }
+
+    fn is_open(&self, chunks: &[SeatRows<'_>], scored: &[usize]) -> bool {
+        let call = self.call.as_ref();
+        call.is_some_and(|call| self.is_same(call, chunks, scored))
+    }
+
+    fn is_held(&self, chunks: &[SeatRows<'_>], scored: &[usize]) -> bool {
+        let held = self.held.as_ref();
+        held.is_some_and(|held| self.is_same(&held.call, chunks, scored))
+    }
+
+    /// Whether the open call is one of wide passes that may stand while a call over `chunks` runs.
+    fn stands_beside(&self, chunks: &[SeatRows<'_>]) -> bool {
+        let stands = |call: &Call| {
+            call.wide && call.walks && !chunks.iter().any(|chunk| call.names(chunk.seat))
+        };
+        self.held.is_none() && self.call.as_ref().is_some_and(stands)
+    }
+
+    /// Let the open call stand behind the next one.
+    fn set_aside(&mut self) -> Result<(), EngineError> {
+        let call = self.call.take().ok_or_else(invalid)?;
+        let passes = call.passes.clone();
+        let mut rest = self.queues.ask(move |stage| Ok(stage.set_aside(&passes)))?;
+        let rest = rest.pop().ok_or_else(invalid)?;
+        self.held = Some(Held { call, rest });
         Ok(())
     }
 
-    /// Whether the call is the one that stopped, which the next [`Self::prompt`] goes on with.
-    #[must_use]
-    pub fn goes_on(&self, chunks: &[SeatRows<'_>], scored: &[usize]) -> bool {
-        let Some(call) = &self.call else { return false };
+    /// Open the held call again, with the passes that it has still to end under new numbers.
+    fn take_up(&mut self) -> Result<(), EngineError> {
+        let Held { mut call, rest } = self.held.take().ok_or_else(invalid)?;
+        let first = self.passes;
+        self.passes += rest.len();
+        let opens = rest.iter().flatten().any(|run| run.walks.is_some());
+        for chunk in &mut call.chunks {
+            // the pass that began before stands behind every number that is left
+            let begins = if opens { first } else { 0 };
+            chunk.passes = [begins, self.passes.saturating_sub(1)];
+            chunk.copies.ends_in(chunk.passes[1]);
+        }
+        call.passes = first..self.passes;
+        self.call = Some(call);
+        self.queues.push_all(move |stage| {
+            stage.passes.add(rest.iter().cloned());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Forget the held call where it names such a seat, which stands again where it stood before it.
+    fn leave_held(&mut self, seat: impl Fn(usize) -> bool) -> Result<(), EngineError> {
+        let named = |held: &mut Held| held.call.chunks.iter().any(|own| seat(own.life.seat));
+        let Some(held) = self.held.take_if(named) else {
+            return Ok(());
+        };
+        let seats: Vec<_> = held.call.chunks.iter().map(|own| own.life.seat).collect();
+        self.queues.push_all(move |stage| {
+            let session = &mut stage.card.session;
+            seats.iter().for_each(|&seat| session.give_shadow(seat));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn is_same(&self, call: &Call, chunks: &[SeatRows<'_>], scored: &[usize]) -> bool {
         let same = |(index, (own, chunk)): (usize, (&Chunk, &SeatRows<'_>))| {
             (own.life.seat, own.start) == (chunk.seat, self.position(chunk.seat))
                 && own.scores == scored.contains(&index)
@@ -1782,7 +1935,9 @@ impl NanoSpan {
                 copies: pages::ChunkCopies::default(),
             });
         }
-        self.copies.hand_out(&mut open, walks);
+        let held = self.held.iter().flat_map(|held| &held.call.chunks);
+        let held = held.flat_map(|chunk| chunk.copies.all()).collect();
+        self.copies.hand_out(&mut open, walks, held);
         for chunk in &mut open {
             let rows = chunk.tokens.len();
             chunk.left = self.drafts.left(chunk.life.seat, rows);
@@ -1798,9 +1953,28 @@ impl NanoSpan {
         } else {
             pass_rows(rows, self.queues.len(), self.block_rows)
         };
+        // the rows of a lone chunk read the experts of several blocks at once, where no other pass has their places
+        let wide = match &spans[..] {
+            [rows] if self.slices > 1 && self.held.is_none() => {
+                slices(rows.clone(), self.block_rows)
+            }
+            _ => Vec::new(),
+        };
+        let several = wide.len() > 1;
+        let pieces = if several {
+            let start = spans[0].start;
+            let pass = |cuts: &[Range<usize>]| {
+                let rows = cuts[0].start - start..cuts[cuts.len() - 1].end - start;
+                (vec![Piece { chunk: 0, rows }], cuts.len() > 1)
+            };
+            wide.chunks(self.slices).map(pass).collect()
+        } else {
+            let blocks = packed(&spans, width).into_iter();
+            blocks.map(|pass| (pass, false)).collect::<Vec<_>>()
+        };
         let first = self.passes;
         let mut passes: Vec<Pass> = Vec::new();
-        for pieces in packed(&spans, width) {
+        for (pieces, wide) in pieces {
             let number = first + passes.len();
             let run = |piece: Piece| {
                 let chunk = &mut open[piece.chunk];
@@ -1824,6 +1998,7 @@ impl NanoSpan {
                     rows: piece.rows,
                     scores: place.filter(|_| ends).map(Shared::prompt_place),
                     adopts: false,
+                    wide,
                 }
             };
             passes.push(pieces.into_iter().map(run).collect());
@@ -1833,6 +2008,7 @@ impl NanoSpan {
             chunks: open,
             passes: first..self.passes,
             walks,
+            wide: several,
         });
         self.queues.push_all(move |stage| {
             stage.passes.add(passes.iter().cloned());
@@ -1911,15 +2087,22 @@ mod tests {
     }
 
     const SEATS: usize = 4;
-    /// The blocks of a seat.
-    const WINDOW: usize = 192;
+    /// The blocks of a seat, for the longest of [`LONG`] and the rows behind it.
+    const WINDOW: usize = 656;
     /// The prompts of the seats, chunk by chunk, and the decode rows behind them.
     const PROMPTS: [&[usize]; SEATS] = [&[39], &[700], &[1], &[1700, 900]];
     const ROWS: usize = 6;
 
-    /// The first layers of the target on the cards of the stages that end at `ends`, each target from one reading. A machine
-    /// with fewer cards runs the spans that it has cards for.
+    /// [`sliced_targets`] whose prompts run a block at a time.
     fn targets(ends: &[&[usize]]) -> Vec<NanoSpan> {
+        let ends: Vec<_> = ends.iter().map(|&ends| (ends, 1)).collect();
+        sliced_targets(&ends)
+    }
+
+    /// The first layers of the target on the cards of the stages that end at the first of each pair, whose prompt passes have
+    /// up to the second's slices, each target from one reading. A machine with fewer cards runs the spans that it has cards
+    /// for.
+    fn sliced_targets(ends: &[(&[usize], usize)]) -> Vec<NanoSpan> {
         use crate::nano_arena::tests::retained_target;
         use crate::nano_arena::{NanoSeatPlan, NanoTargetUpload};
         use tenta_execution_artifact as artifact;
@@ -1947,12 +2130,12 @@ mod tests {
         };
         let driver = crate::driver::Driver::load().unwrap();
         let present = driver.device_count().unwrap() as usize;
-        let ends = ends.iter().filter(|ends| ends.len() <= present);
-        let most = ends.clone().map(|ends| ends.len()).max().unwrap();
+        let ends = ends.iter().filter(|(ends, _)| ends.len() <= present);
+        let most = ends.clone().map(|(ends, _)| ends.len()).max().unwrap();
         eprintln!("spans of up to {most} stages on {present} cards");
         let cards: Vec<_> = (0..most).map(|n| driver.open(n as u32).unwrap()).collect();
         let mut uploads: Vec<_> = ends
-            .map(|ends| {
+            .map(|&(ends, slices)| {
                 let cards = &cards[..ends.len()];
                 let free: Vec<_> = cards.iter().map(|c| c.free_memory().unwrap()).collect();
                 let plan = NanoSeatPlan {
@@ -1961,11 +2144,12 @@ mod tests {
                     turned_downs: false,
                     tries: true,
                     ends: Some(ends.to_vec()),
+                    slices,
                     places: NanoSeatPlaces {
                         seats: SEATS,
                         window: WINDOW,
                         blocks: SEATS * WINDOW,
-                        copies: 2 * SEATS,
+                        copies: 2 * SEATS + HELD_COPIES,
                         grows: false,
                     },
                 };
@@ -2213,6 +2397,218 @@ mod tests {
             }
         }
         assert!(1700 / pass_rows(1700, 2, targets[0].block_rows()) > 1);
+    }
+
+    /// The chunks of prompts that pass a block. They end before, at and behind the ends of blocks, on both sides of the start of
+    /// the selection, and with one row behind the last block.
+    const LONG: [&[usize]; SEATS] = [&[8300, 2100], &[2047, 3], &[6145], &[1000, 9000, 40]];
+
+    /// The seats one after the other, each with decode rows between its chunks. With `counts` the passes that each chunk took.
+    fn long(span: &mut NanoSpan, mut counts: Option<&mut Vec<usize>>) -> Vec<Vec<u8>> {
+        start(span);
+        for (seat, chunks) in LONG.iter().enumerate() {
+            for &rows in *chunks {
+                let tokens = &tokens(span, seat, rows);
+                let before = span.passes;
+                let chunk = SeatRows { seat, tokens };
+                assert!(!span.prompt(&[chunk], &[0], None).unwrap());
+                if let Some(counts) = &mut counts {
+                    counts.push(span.passes - before);
+                }
+                span.step(&[row(span, seat)]).unwrap();
+            }
+        }
+        ends(span, 0..SEATS)
+    }
+
+    /// A pass whose slices read the experts together leaves the bits of its blocks alone, the state and the cache of every
+    /// layer among them, for prompts that end anywhere in a block, and behind it a seat that lost its numbers on the way is
+    /// lost alone.
+    #[test]
+    #[ignore = "opens card 0 and reads the retained Nano Q3 target"]
+    fn a_wide_pass_leaves_the_bits_of_its_blocks() {
+        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4)]);
+        let blocks = long(&mut targets[0], None);
+        assert!((1..blocks.len()).all(|n| !blocks[..n].contains(&blocks[n])));
+        // the passes of each chunk of [`LONG`] in slices of a block
+        let passes = [[3, 1, 1, 1, 2, 1, 3, 1], [2, 1, 1, 1, 1, 1, 2, 1]];
+        for (span, passes) in targets[1..].iter_mut().zip(passes) {
+            let mut counts = Vec::new();
+            assert!(long(span, Some(&mut counts)) == blocks, "{passes:?}");
+            assert_eq!(counts, passes);
+            let healthy = shared(span, None, None);
+            start(span);
+            span.settle().unwrap();
+            let spoil = |stage: &mut Stage| stage.card.session.seats().spoil(3);
+            let job = span.queues.push(0, spoil).unwrap();
+            span.queues.wait(&[job]).unwrap();
+            let own = &tokens(span, 3, 5000);
+            let chunk = SeatRows {
+                seat: 3,
+                tokens: own,
+            };
+            assert!(!span.prompt(&[chunk], &[0], None).unwrap());
+            span.settle().unwrap();
+            assert!(span.is_sick(span.life(3).unwrap()).unwrap());
+            assert!(shared(span, None, None) == healthy);
+        }
+    }
+
+    /// What runs beside the long prompt of the last seat while it stands: prompt calls of others, and the first seat's rows.
+    const BESIDE: [&[(usize, usize)]; 3] = [&[(1, 700), (2, 1300)], &[(1, 3000)], &[(2, 40)]];
+
+    /// A prompt of 9,000 rows in calls of `budget`, and between them a row of the first seat and the calls of [`BESIDE`], each
+    /// under the budget too. Without one everything runs one after the other.
+    fn beside(span: &mut NanoSpan, budget: Option<Duration>) -> Vec<Vec<u8>> {
+        start(span);
+        let first = &tokens(span, 0, 39);
+        let first = SeatRows {
+            seat: 0,
+            tokens: first,
+        };
+        assert!(!span.prompt(&[first], &[], None).unwrap());
+        let (long, mut rows) = (SEATS - 1, 0);
+        let mut decode = |span: &mut NanoSpan| {
+            if rows < 60 {
+                span.step(&[row(span, 0)]).unwrap();
+                rows += 1;
+            }
+        };
+        let whole = |span: &NanoSpan, seat: usize, rows: usize| (seat, tokens(span, seat, rows));
+        let named = |own: &[(usize, Vec<RowToken>)], call: &mut dyn FnMut(&[SeatRows<'_>])| {
+            let chunk = |(seat, tokens): &(usize, Vec<RowToken>)| (*seat, tokens.clone());
+            let own: Vec<_> = own.iter().map(chunk).collect();
+            let chunks = own.iter().map(|(seat, tokens)| SeatRows {
+                seat: *seat,
+                tokens,
+            });
+            call(&chunks.collect::<Vec<_>>());
+        };
+        let own = [whole(span, long, 9000)];
+        if budget.is_some() {
+            // a prompt that leaves while it stands behind another leaves no trace, and neither does that other
+            let wrong = [(long, vec![RowToken::Id(7); 9000])];
+            let other = [(2, vec![RowToken::Id(9); 900])];
+            for call in [&wrong, &other] {
+                named(call, &mut |chunks| {
+                    assert!(span.prompt(chunks, &[0], budget).unwrap());
+                });
+            }
+            assert!(span.held.is_some() && span.reads(long) && span.reads(2));
+            span.leave_prompt(long).unwrap();
+            assert!(span.held.is_none() && span.reads(2));
+            span.leave_prompt(2).unwrap();
+        }
+        let mut calls = BESIDE.iter();
+        let (mut stood, mut crossed) = (0, 0);
+        let mut others = |span: &mut NanoSpan, stands: bool| {
+            let Some(call) = calls.next() else { return };
+            let call: Vec<_> = call.iter().map(|&(seat, n)| whole(span, seat, n)).collect();
+            loop {
+                let mut stops = false;
+                named(&call, &mut |chunks| {
+                    stops = span.prompt(chunks, &[0], budget).unwrap();
+                });
+                if !stops {
+                    break;
+                }
+                crossed += 1;
+                decode(span);
+                if stands {
+                    // the long prompt waits, and what it has run stays
+                    named(&own, &mut |chunks| {
+                        assert!(span.goes_on(chunks, &[0]));
+                        assert!(span.prompt(chunks, &[0], budget).unwrap());
+                    });
+                }
+            }
+        };
+        loop {
+            let mut stops = false;
+            named(&own, &mut |chunks| {
+                stops = span.prompt(chunks, &[0], budget).unwrap();
+            });
+            if !stops {
+                break;
+            }
+            stood += 1;
+            if stood % 3 == 2 {
+                others(span, true);
+            }
+        }
+        for _ in BESIDE {
+            others(span, false);
+        }
+        eprintln!("{budget:?} a walk: stood {stood} times, others {crossed}");
+        assert!(budget.is_none() || stood > 6 && crossed > 6);
+        while rows < 60 {
+            span.step(&[row(span, 0)]).unwrap();
+            rows += 1;
+        }
+        ends(span, 0..SEATS)
+    }
+
+    /// A wide pass that stops behind every step leaves the bits of one that never does, whatever runs meanwhile: rows of
+    /// another seat, and prompts of others that stop too, share calls and pass a block. Those have the bits that they have alone.
+    #[test]
+    #[ignore = "opens card 0 and reads the retained Nano Q3 target"]
+    fn a_wide_pass_stands_while_others_run() {
+        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4)]);
+        let blocks = beside(&mut targets[0], None);
+        assert!((1..blocks.len()).all(|n| !blocks[..n].contains(&blocks[n])));
+        for span in &mut targets[1..] {
+            for ms in [None, Some(0), Some(4)] {
+                let left = beside(span, ms.map(Duration::from_millis));
+                assert!(left == blocks, "{} slices, {ms:?} ms", span.slices);
+            }
+        }
+    }
+
+    /// **The state that a wide pass keeps on its way is that of a prompt which ends there**: inside a slice, at a slice's end
+    /// and behind its first rows, in one walk and stopped behind every step beside another seat's rows. The prompt leaves what
+    /// it does where nothing is kept.
+    #[test]
+    #[ignore = "opens card 0 and reads the retained Nano Q3 target"]
+    fn a_wide_pass_keeps_the_state_of_a_row_that_it_passes() {
+        const ROWS: usize = 7000;
+        let run = |span: &mut NanoSpan, rows: usize, kept: Option<usize>, budget| {
+            start(span);
+            span.keeps_at(0, kept);
+            let own = &tokens(span, 0, rows);
+            let chunk = [SeatRows {
+                seat: 0,
+                tokens: own,
+            }];
+            let mut stood = 0;
+            while span.prompt(&chunk, &[0], budget).unwrap() {
+                stood += 1;
+                span.step(&[row(span, 1)]).unwrap();
+            }
+            assert_eq!(stood > 0, budget.is_some() && rows == ROWS);
+        };
+        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4)]);
+        let places = [96, 2016, 2048, 2080, 4096, 6144, 6976];
+        let span = &mut targets[0];
+        let ended = places.map(|at| {
+            run(span, at, None, None);
+            state(span, &span.page(0).unwrap())
+        });
+        run(span, ROWS, None, None);
+        let whole = leaves(span, &[0], vec![Vec::new()]);
+        for span in &mut targets[1..] {
+            for (&at, ended) in places.iter().zip(&ended) {
+                for budget in [None, Some(Duration::ZERO)] {
+                    run(span, ROWS, Some(at), budget);
+                    let case = format!("{at} rows, {budget:?}, {} slices", span.slices);
+                    assert!(span.has_kept(0, at), "{case}");
+                    assert!(
+                        state(span, &span.kept_page(0, at).unwrap()) == *ended,
+                        "{case}"
+                    );
+                    assert!(leaves(span, &[0], vec![Vec::new()]) == whole, "{case}");
+                }
+            }
+        }
     }
 
     /// The rows that each seat has in a call of all seats, each behind fifty rows of its own.

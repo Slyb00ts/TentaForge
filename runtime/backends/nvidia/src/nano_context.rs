@@ -54,15 +54,20 @@ impl SparseContext {
         self.attention.place_seat(seat, blocks, uploads)
     }
 
-    /// Lay out the next pass, whose seats have their blocks among the first `blocks` of the pool.
+    /// Lay out the next pass, slice by slice, whose seats have their blocks among the first `blocks` of the pool.
     pub(super) fn open(
         &mut self,
-        runs: &[SeatRun],
+        slices: &[Vec<SeatRun>],
         order: RowOrder,
         blocks: usize,
         uploads: &mut Uploads,
     ) -> Result<(), EngineError> {
-        self.attention.stage(runs, order, blocks, uploads)
+        self.attention.stage(slices, order, blocks, uploads)
+    }
+
+    /// Go on with the rows of another slice of the pass, and answer which of the pass they are.
+    pub(super) fn on_slice(&mut self, slice: usize) -> Result<Range<usize>, EngineError> {
+        self.attention.on_slice(slice)
     }
 
     /// The room that the rows of a pass share.
@@ -77,7 +82,12 @@ impl SparseContext {
 
     /// The words of the first rows of a pass, each raised by a value that is no number.
     pub(super) fn faults(&self, rows: usize) -> Result<DeviceBuffer, EngineError> {
-        self.attention.fault_words(0..rows)
+        self.faults_of(0..rows)
+    }
+
+    /// The words of some rows of a pass.
+    pub(super) fn faults_of(&self, rows: Range<usize>) -> Result<DeviceBuffer, EngineError> {
+        self.attention.fault_words(rows)
     }
 
     /// Queue the products of a sparse layer over decode rows that no position moves. [`Self::attend`] goes on from them.

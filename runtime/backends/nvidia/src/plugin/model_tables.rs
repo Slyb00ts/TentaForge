@@ -2839,6 +2839,10 @@ extern "C" fn prefill_chunk_run(
         if tenta_device::plugin::repr::admit_prefill_chunk_run(&chunks, &widths, None).is_err() {
             return Status::INVALID;
         }
+        // the run's cut budget (ABI 93), one figure on every chunk
+        let cut_ms = chunks
+            .first()
+            .map_or(0, tenta_device::plugin::repr::PrefillChunkRepr::cut_ms);
         let mut planned = Vec::with_capacity(chunks.len());
         for chunk in &chunks {
             let Ok(tokens) = core_ffi::read_slice(function, chunk.tokens) else {
@@ -2866,7 +2870,7 @@ extern "C" fn prefill_chunk_run(
                         state.admit_binding(executable, &seat)?;
                         Ok((state.served(&dev, &seat, function)?, ()))
                     },
-                    |served, ()| Ok(served.prefill_chunk_run(&planned, words)),
+                    |served, ()| Ok(served.prefill_chunk_run_cut(&planned, words, cut_ms)),
                 )
             })();
             match answered {

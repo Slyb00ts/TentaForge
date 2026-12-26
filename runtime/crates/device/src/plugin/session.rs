@@ -3065,6 +3065,22 @@ impl ExecutionFront {
         chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
         rows: &mut [&mut [f32]],
     ) -> PluginResult<ChunkRunAnswer> {
+        self.prefill_chunk_run_cut(executable, seat, chunks, rows, 0)
+    }
+
+    /// **[`Self::prefill_chunk_run`] carrying a cut budget of `cut_ms` milliseconds** (ABI 93, ADR-0013 amendment of
+    /// 2026-12-25 on a run held between its layers): the backend may stop the run after about that long, answering the
+    /// ordinary `BUSY` recorded [`crate::plugin::repr::PROMPT_PASS_CUT`] with no chunk counted and its seat standing where
+    /// the run began. The same run, made again, goes on where it stopped, every row bit for bit the whole run's; a word
+    /// that does not name its seat may cross in between. Zero is [`Self::prefill_chunk_run`].
+    pub fn prefill_chunk_run_cut(
+        &self,
+        executable: &ExecutableFront,
+        seat: &crate::plugin::repr::SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        cut_ms: u16,
+    ) -> PluginResult<ChunkRunAnswer> {
         same_session(
             &self.session,
             &executable.session,
@@ -3080,6 +3096,7 @@ impl ExecutionFront {
                     chunks,
                     rows,
                     completed: &mut completed,
+                    cut_ms,
                 });
         match answer {
             Ok(written) => Ok(ChunkRunAnswer {

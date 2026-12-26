@@ -27,6 +27,7 @@ pub enum ModuleRefusal {
     /// The image is not the one the descriptor was built for.
     ImageMismatch,
     LocalMemory {
+        kernel: String,
         reported: u32,
         max: u32,
     },
@@ -291,6 +292,7 @@ impl ModuleMap {
         let bounds = descriptor.bounds;
         if attributes.local_bytes > bounds.max_local_bytes {
             return Err(ModuleRefusal::LocalMemory {
+                kernel: descriptor.name.clone(),
                 reported: attributes.local_bytes,
                 max: bounds.max_local_bytes,
             });

@@ -3611,11 +3611,14 @@ const _: () = assert!(
 /// `prefill_rows` naming exactly the same chunks goes on with the pass from there. Every row of a pass so cut, and every seat's cache, is bit for bit the
 /// uncut pass's: the cut only lets other words (another seat's decode step) run between two of its
 /// layers. A backend may ignore the budget and run the pass whole. Every chunk of a call carries the
-/// same budget, never on a chunk marked a decode row; `prefill_chunk_run` carries none. **A call of
+/// same budget, never on a chunk marked a decode row. **A call of
 /// several prompt chunks may be cut too** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed
 /// call's cut): its one pass of every chunk stops at a layer's end with nothing committed for any
 /// of its seats, and only the same chunks in the same order go on with it; any other word naming
-/// one of its seats gives the cut up.
+/// one of its seats gives the cut up. **A `prefill_chunk_run` may be cut as well** (ABI 93, ADR-0013
+/// amendment of 2026-12-25 on a run held between its layers): its answer counts no chunk, its seat
+/// stands where the run began, the same chunks go on with it, and any word that does not name its
+/// seat runs between two of its segments and moves no bit of it.
 ///
 /// **`prompt_end` is where the chunk's prompt ends** (ABI 48): the absolute position one past the
 /// prompt's last token, so `first_position + len` for the deciding chunk and at least that for
@@ -3824,7 +3827,8 @@ pub fn admit_prefill_rows(
 
 /// **What both sides of the boundary hold a `prefill_chunk_run` call to before it crosses** (ABI 72, group 48): one to
 /// [`BATCHED_PREFILL_MAX_CHUNKS`] chunks, each admitted ([`PrefillChunkRepr::admit`]), all of **one slot**, each
-/// beginning where the one before it ends, all of one `prompt_end`, none but the last deciding, none marked a decode row,
+/// beginning where the one before it ends, all of one `prompt_end` and one cut budget (ABI 93), none but the last deciding,
+/// none marked a decode row,
 /// at most [`BATCHED_PREFILL_MAX_TOKENS`] tokens in all, and one destination, `vocabulary` wide when given, exactly when
 /// the last chunk decides. Answers the number of rows the run owes (zero or one). Every refusal is `MalformedBuffer`
 /// naming the word, before any work.
@@ -3851,7 +3855,7 @@ pub fn admit_prefill_chunk_run(
             || chunk.first_position != next
             || chunk.prompt_end != first.prompt_end
             || chunk.decode_row()
-            || chunk.cut_ms() != 0
+            || chunk.cut_ms() != first.cut_ms()
             || (chunk.deciding() && !is_last)
         {
             return Err(malformed());

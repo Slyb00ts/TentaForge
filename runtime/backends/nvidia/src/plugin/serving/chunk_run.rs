@@ -161,6 +161,48 @@ impl<E: StepEngine> ServedModel<E> {
         self.chunk_by_chunk(chunks, rows)
     }
 
+    /// **[`Self::prefill_chunk_run`] under the run's cut budget** (ABI 93), `cut_ms` milliseconds, zero for none. An engine
+    /// that takes a call's prompt rows together ([`StepEngine::packs_prompts`]) has the chunks as the one chunk they join
+    /// to, which may stop as a call of `prefill_rows` may ([`Self::prefill_rows_cut`]): nothing committed, no chunk counted,
+    /// and the same run goes on. The other engines, and a pool whose passes make their own room, write the run whole.
+    pub(crate) fn prefill_chunk_run_cut(
+        &mut self,
+        chunks: &[PrefillChunkIn],
+        rows: &mut [&mut [f32]],
+        cut_ms: u16,
+    ) -> RunWritten {
+        let total = chunks.iter().map(|chunk| chunk.tokens.len()).sum();
+        let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else {
+            return self.prefill_chunk_run(chunks, rows);
+        };
+        if cut_ms == 0 || self.seats.card_spills() || !self.engine.packs_prompts(total, true) {
+            return self.prefill_chunk_run(chunks, rows);
+        }
+        let joined = PrefillChunkIn {
+            slot: first.slot,
+            decides: last.decides,
+            decode_row: false,
+            first: first.first,
+            tokens: chunks
+                .iter()
+                .flat_map(|chunk| chunk.tokens.iter().copied())
+                .collect(),
+            prompt_end: last.prompt_end,
+        };
+        let starts: Result<Vec<u32>, _> = chunks
+            .iter()
+            .map(|chunk| u32::try_from(chunk.first))
+            .collect();
+        let answered = starts
+            .map_err(|_| NvidiaRefusal::TooLarge)
+            .and_then(|starts| self.admit_group_origin(starts))
+            .and_then(|()| self.prefill_rows_cut(&[joined], rows, cut_ms));
+        match answered {
+            Ok(_) => (chunks.len() as u64, None),
+            Err(refusal) => (0, Some(refusal)),
+        }
+    }
+
     /// **One prompt chunk past the floor's rows as one wide pass** (the call and the chunk admitted): its pieces the floor's
     /// passes, bit for bit ([`Self::joined_run`]), over the scratch the pool lends ([`Self::lent_pass_rows`]). Answers the
     /// chunk's deciding row (empty where it decides nothing); `None`, nothing written, where no scratch is lent: the chunk
@@ -637,25 +679,27 @@ mod tests {
         assert_eq!(passes, vec![0..16, 16..20]);
     }
 
-    /// **A run of NemoChonk Nano reaches its engine in whole blocks**, through the enum that every served word crosses: its
-    /// eight chunks of 1,024 rows are four passes, taken in one call. The engine stands on no card, and only its own words
-    /// refuse a run whose first pass asks for its scores.
+    /// **A run of NemoChonk Nano reaches its engine as the rows that read the experts together**, through the enum that every
+    /// served word crosses: four chunks of a block each, what the host sends by default, are one pass. The engine stands on no
+    /// card, and only its own words refuse a run whose first pass asks for its scores.
     ///
-    /// **Mutation caught:** an arm that leaves the engine out of one of the four words, after which every chunk runs alone
-    /// and answers the same bits, or out of the question for its room, after which a pass refuses in the middle of its work.
+    /// **Mutation caught:** an arm that leaves the engine out of one of the four words, or a widest pass of one block, after
+    /// which every chunk runs alone and answers the same bits, or out of the question for its room, after which a pass
+    /// refuses in the middle of its work.
     #[test]
-    fn a_run_of_nano_reaches_its_engine_in_whole_blocks() {
+    fn a_run_of_nano_reaches_its_engine_as_one_pass() {
         use crate::plugin::nano::CudaNanoEngine;
         use crate::plugin::span::NvidiaResidentEngine;
         let mut engine = NvidiaResidentEngine::Nano(Box::new(CudaNanoEngine::on_no_card()));
         let widest = StepEngine::wide_pass_rows(&engine).unwrap();
-        assert_eq!(widest, crate::plugin::NANO_BLOCK_ROWS);
+        assert_eq!(widest, crate::plugin::NANO_RUN_WORDS[0]);
         assert!(StepEngine::runs_wide_runs(&engine));
         // the question of a word's admission, which an arm left out would answer with a yes: no card has no room
         assert!(!StepEngine::has_room_for(&engine, 0, 1));
-        let chunks: Vec<_> = (0..8).map(|i| chunk(1024 * i, 1024)).collect();
-        let pieces = pieces_of(&chunks, 1024);
-        assert_eq!(passes_of(&pieces, widest), vec![0..2, 2..4, 4..6, 6..8]);
+        let block = crate::plugin::NANO_BLOCK_ROWS;
+        let chunks: Vec<_> = (0..8).map(|i| chunk((block * i) as u64, block)).collect();
+        let pieces = pieces_of(&chunks, block);
+        assert_eq!(passes_of(&pieces, widest), vec![0..4, 4..8]);
         let pass = |headless| crate::plugin::WidePass {
             rows: &[],
             pieces: &[],

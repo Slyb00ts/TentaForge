@@ -387,6 +387,18 @@ impl<P> Passes<P> {
         self.waiting.get_mut(index)?.as_mut()
     }
 
+    /// Take those of `passes` that have not ended out of the list, and whether the first of them had begun. Their numbers are
+    /// left out as those of passes that were given up.
+    pub(crate) fn take(&mut self, passes: &Range<usize>) -> (Vec<P>, bool) {
+        let begun = self.begun && passes.contains(&self.first);
+        let first = self.first;
+        let own = self.waiting.iter_mut().enumerate();
+        let own = own.filter(|(index, _)| passes.contains(&(first + index)));
+        let taken = own.filter_map(|(_, pass)| pass.take()).collect();
+        self.begun &= !begun;
+        (taken, begun)
+    }
+
     /// Give up those of `passes` that have not ended.
     pub(crate) fn give_up(&mut self, passes: &Range<usize>) {
         for (index, pass) in self.waiting.iter_mut().enumerate() {

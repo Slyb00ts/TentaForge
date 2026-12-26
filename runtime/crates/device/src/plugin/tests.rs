@@ -3382,7 +3382,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(92),
+        supported: AbiVersion(93),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3578,7 +3578,9 @@ fn abi33_refuses_other_versions() {
         // ABI 92 appends a word to group 22's table (`PluginTables` 2512 -> 2520 bytes)
         ("v91, 2512 bytes", with(91, 2512), mismatch(91)),
         ("v91, 2520 bytes", with(91, 2520), mismatch(91)),
-        ("v92, 2512 bytes", with(92, 2512), size_mismatch(2512)),
+        ("v92, 2512 bytes", with(92, 2512), mismatch(92)),
+        ("v92, 2520 bytes", with(92, 2520), mismatch(92)),
+        ("v93, 2512 bytes", with(93, 2512), size_mismatch(2512)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3614,7 +3616,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(92, 2520).admit(), Ok(()));
+    assert_eq!(with(93, 2520).admit(), Ok(()));
 }
 
 #[test]
@@ -5029,8 +5031,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 92);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(92));
+    assert_eq!(PLUGIN_ABI_VERSION, 93);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(93));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -20085,6 +20087,71 @@ fn a_prompt_chunk_run_answers_what_one_chunk_a_word_answers() {
         fixture::prefill_batches().into_iter().flatten().collect();
     assert_eq!(one_a_word, fixture::chunk_runs()[0]);
     assert!(!adapter.terminally_fenced());
+}
+
+/// **A run held between its segments and the words beside it leave each other's bits alone** (ABI 93, check 75's judge
+/// on the fixture): three segments with another seat's prompt between every two, one where no budget is sent or the
+/// backend stops nothing; a word naming the held seat gives the run up, and the same run begins anew.
+///
+/// **Mutation.** The host dropping the budget, the fixture holding a run past a word of its own seat, or a stopped
+/// segment counting a chunk: this fails.
+#[test]
+fn a_held_prompt_chunk_run_is_left_alone() {
+    let _lock = fixture::behaviour_lock();
+    for (segments, budget_ms, ran) in [(3, 250, 3), (3, 0, 1), (0, 250, 1)] {
+        fixture::configure(Behaviour {
+            chunk_run_segments: segments,
+            ..Behaviour::conforming()
+        });
+        let mut adapter = fresh_adapter(1);
+        let (model, workspace, context, device) = seal_a_fixture_model(&mut adapter);
+        let (seat, _) = seat_and_prefix(model, workspace, &context, 0, 5, 16);
+        let (beside, _) = seat_and_prefix(model, workspace, &context, 1, 5, 16);
+        let executable = bound_step_executable(&mut adapter, device, &context, &seat);
+        for seat in [&seat, &beside] {
+            assert_eq!(
+                adapter.reserve_seat(seat, 32).map(|answer| answer.granted),
+                Ok(1)
+            );
+        }
+        let tokens: Vec<u32> = (1..=10).collect();
+        let chunks = chunk_run_prompt(&tokens);
+        let other = super::repr::PrefillChunkInput {
+            slot: 1,
+            decides: true,
+            decode_row: false,
+            first_position: 0,
+            tokens: &tokens[..6],
+            prompt_end: 6,
+        };
+        let judged = super::conformance::a_held_run_is_left_alone(
+            &mut adapter,
+            executable,
+            (&seat, &chunks),
+            (&beside, other),
+            (FIXTURE_ROW_WORDS, budget_ms),
+        );
+        assert_eq!(judged, Ok(ran), "{segments} segments, {budget_ms} ms");
+        assert_eq!(fixture::held_chunk_run_segments(), None);
+
+        let mut row = vec![0.0_f32; FIXTURE_ROW_WORDS];
+        let mut completed = 0_u64;
+        let _ = adapter.prefill_chunk_run_cut(
+            executable,
+            &seat,
+            &chunks,
+            &mut [row.as_mut_slice()],
+            &mut completed,
+            budget_ms,
+        );
+        assert_eq!(fixture::held_chunk_run_segments(), (ran > 1).then_some(1));
+        assert_eq!(
+            adapter.prefill_rows(executable, &seat, &chunks[..1], &mut []),
+            Ok(0)
+        );
+        assert_eq!(fixture::held_chunk_run_segments(), None);
+        assert!(!adapter.terminally_fenced());
+    }
 }
 
 /// **A run stopped by a chunk answers the chunks written before it** (ABI 72): an ordinary refusal at the second chunk

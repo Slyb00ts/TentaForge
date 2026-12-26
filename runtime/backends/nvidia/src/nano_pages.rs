@@ -125,6 +125,19 @@ pub(super) struct ChunkCopies {
 }
 
 impl ChunkCopies {
+    /// The copies that no other call may have while this one stands.
+    pub(super) fn all(&self) -> impl Iterator<Item = usize> + use<> {
+        let keeps = self.keeps.map(|(copy, _, _)| copy);
+        self.walks.into_iter().chain(keeps)
+    }
+
+    /// The passes that are left have other numbers, `last` the last of them.
+    pub(super) fn ends_in(&mut self, last: usize) {
+        if let Some((_, _, pass)) = &mut self.keeps {
+            *pass = last;
+        }
+    }
+
     /// The rows before the kept state and its copy, where the state lies behind one of `rows`, which are pass `number`'s.
     pub(super) fn keeps_in(
         &mut self,
@@ -182,9 +195,8 @@ impl Copies {
     }
 
     /// Give the chunks of a call that opens what they need: all of them a copy to walk, if the call `walks`, and then those
-    /// that pass the place of their prompt's state one for it, as long as there is any.
-    pub(super) fn hand_out(&mut self, chunks: &mut [Chunk], walks: bool) {
-        let mut taken = Vec::new();
+    /// that pass the place of their prompt's state one for it, as long as there is any. None of them is one of `taken`.
+    pub(super) fn hand_out(&mut self, chunks: &mut [Chunk], walks: bool, mut taken: Vec<usize>) {
         if walks {
             for chunk in chunks.iter_mut() {
                 chunk.copies.walks = self.take(&mut taken);
@@ -487,7 +499,7 @@ mod tests {
     /// Open a call whose rows all run in pass `number`, and commit it.
     fn run(copies: &mut Copies, chunks: &[(usize, usize, usize)], walks: bool, number: usize) {
         let mut chunks = call(chunks);
-        copies.hand_out(&mut chunks, walks);
+        copies.hand_out(&mut chunks, walks, Vec::new());
         let mut held = Vec::new();
         for chunk in &mut chunks {
             assert_eq!(chunk.copies.walks.is_some(), walks);
@@ -546,12 +558,26 @@ mod tests {
         let mut copies = Copies::new(2, 1);
         copies.ask(0, Some(96));
         let mut chunks = call(&[(0, 32, 128)]);
-        copies.hand_out(&mut chunks, false);
+        copies.hand_out(&mut chunks, false, Vec::new());
         let own = &mut chunks[0].copies;
         let passes = [0..63, 63..64, 64..128].into_iter().zip(5..);
         let kept: Vec<_> = passes.map(|(rows, n)| own.keeps_in(&rows, n)).collect();
         assert_eq!(kept, [None, Some((1, 0)), None]);
         copies.commit(&chunks[0]);
         assert!(copies.kept(0, 96).is_some_and(|(_, behind)| behind == 7));
+    }
+
+    /// What a call that is held has stays its own, and a call that finds no other copy goes without.
+    #[test]
+    fn a_held_calls_copies_are_in_no_other_hand() {
+        let mut copies = Copies::new(3, 2);
+        (0..2).for_each(|seat| copies.ask(seat, Some(64)));
+        let mut chunks = call(&[(0, 0, 70)]);
+        copies.hand_out(&mut chunks, true, vec![0, 2]);
+        let own = &chunks[0].copies;
+        assert_eq!((own.walks, own.keeps), (Some(1), None));
+        copies.hand_out(&mut chunks, false, vec![0, 2]);
+        let own = &chunks[0].copies;
+        assert_eq!((own.walks.is_some(), own.keeps), (true, Some((1, 64, 0))));
     }
 }

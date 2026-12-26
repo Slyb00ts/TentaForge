@@ -2418,7 +2418,7 @@ impl Models {
                 prompt_pass: crate::plugin::precision::PromptPassAnswer {
                     pass: policy.prefill_chunk_tokens,
                     reuse_grid: 0,
-                    offered: 0,
+                    offered: held.run_rows,
                 },
                 nano: Some(held),
             },

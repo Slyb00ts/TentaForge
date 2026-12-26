@@ -3336,6 +3336,11 @@ struct ScriptedSteps {
     chunk_run_stop: Option<usize>,
     /// Chunks a run's answer counts past what it held (a hostile executor's count, ABI 72).
     chunk_run_overcount: usize,
+    /// **The segments that a run under a budget takes** (ABI 93; zero or one: it is written whole), the run held between two
+    /// of them and the segments it had, and for every segment the prompt calls made before it and its budget.
+    run_segments: usize,
+    held_run: Option<(Vec<(u32, u64)>, usize)>,
+    run_offers: Vec<(usize, u16)>,
     /// **Its prompt passes cut by their layers** (ABI 80, [`Self::cutting_passes`]): the segments a pass of one chunk
     /// takes under a budget (zero: never cut), whether a packed call's pass is cut too (ABI 82,
     /// [`Self::cutting_packed_passes`]), the cut it holds (each chunk's `(slot, first position)` in call order, and the
@@ -3743,6 +3748,9 @@ impl ScriptedSteps {
             chunk_run_calls: Vec::new(),
             chunk_run_stop: None,
             chunk_run_overcount: 0,
+            run_segments: 0,
+            held_run: None,
+            run_offers: Vec::new(),
             cut_segments: 0,
             cuts_packed: false,
             held_cut: None,
@@ -3849,6 +3857,13 @@ impl ScriptedSteps {
         self.runs_chunks = true;
         self.chunk_run_stop = stop;
         self
+    }
+
+    /// Stops a run under a budget between `segments` segments (ABI 93), over a runner of runs. Calls that name another seat
+    /// leave it standing, as NVIDIA's engine of NemoChonk Nano does.
+    fn stopping_runs(mut self, segments: usize) -> Self {
+        self.run_segments = segments;
+        self.running_chunks(None)
     }
 
     /// Refuses the own prefill step of `slot`, whatever it is handed.
@@ -7064,6 +7079,29 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.prefill_prepared
             .extend(chunks.iter().take(written).cloned());
         Ok(written + self.chunk_run_overcount)
+    }
+
+    fn prepare_chunk_run_cut(
+        &mut self,
+        chunks: &[crate::execute::PrefillChunk],
+        after: &[crate::execute::PrefillChunk],
+        cut_ms: u16,
+    ) -> crate::error::ServingResult<crate::execute::PrefillCut> {
+        let key: Vec<(u32, u64)> = chunks
+            .iter()
+            .map(|chunk| (chunk.slot.get(), chunk.first_position))
+            .collect();
+        let ran = match self.held_run.take() {
+            Some((held, ran)) if held == key => ran + 1,
+            _ => 1,
+        };
+        self.run_offers.push((self.prefill_calls.len(), cut_ms));
+        if cut_ms > 0 && ran < self.run_segments {
+            self.held_run = Some((key, ran));
+            return Ok(crate::execute::PrefillCut::Cut);
+        }
+        self.prepare_chunk_run(chunks, after)
+            .map(crate::execute::PrefillCut::Held)
     }
 
     fn prepare_mixed_prefill_batch(
