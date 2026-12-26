@@ -1545,17 +1545,19 @@ impl NvidiaSeatPool {
             let (table, lanes) = self.table_and_lanes();
             return lanes.share_lanes(table, seat, positions).map_err(refused);
         }
-        // **A prefix holding a block of the host store is not published here** (the table shares store slots since
-        // AMD's 2026-11-17 slice; this backend's exports and attaches read card blocks): refused by name, as the table
-        // refused it before, with nothing changed
-        for block in 0..blocks {
-            if let Some(entry) = self.map().mapped(seat, block).map_err(refused)?
-                && self.map().is_store(entry)
-            {
-                return Err(refused(CapacityRefusal::StreamedBlock {
-                    region: seat,
-                    block,
-                }));
+        // **A prefix holding a block of the host store is published where the pool spills a prefix's blocks with its seat's**
+        // (`ServedModel::add_store`: the handles are renamed after every move); elsewhere a handle names card blocks alone,
+        // and such a prefix is refused by name with nothing changed
+        if !self.map().spills_frozen_blocks() {
+            for block in 0..blocks {
+                if let Some(entry) = self.map().mapped(seat, block).map_err(refused)?
+                    && self.map().is_store(entry)
+                {
+                    return Err(refused(CapacityRefusal::StreamedBlock {
+                        region: seat,
+                        block,
+                    }));
+                }
             }
         }
         self.map_mut().share(seat, blocks).map_err(refused)
@@ -2334,6 +2336,37 @@ pub(crate) mod tests {
         pool.narrow_keep_tail(20);
         pool.reserve(1, BLOCK).expect("a second promise");
         assert_eq!(pool.spill_keep(), 9, "never past the store's");
+    }
+
+    /// **A prefix holding store blocks is shared where the pool spills a prefix's blocks, and refused by name elsewhere.**
+    /// Seat 0 writes five blocks over a card of four with a store of four: its oldest two lie in the store. A pool that
+    /// spills no prefix refuses the share with nothing frozen; with the spill of prefixes on, the handle names the two
+    /// store slots before the card blocks, and an empty seat attaches them as they stand.
+    ///
+    /// **Mutation.** Keep the refusal whatever the table's rule is: a new chat on a full card loses its snapshot.
+    #[test]
+    fn a_prefix_with_stored_blocks_is_shared_where_prefixes_spill() {
+        let rule = SpillRule {
+            keep: 2,
+            quantum: 2,
+        };
+        let mut pool = NvidiaSeatPool::new(2, 8 * BLOCK, 4, 1).expect("a pool");
+        pool.add_store(4, rule).expect("a store");
+        assert_eq!(pool.reserve(0, 5 * BLOCK).expect("asked"), None);
+        pool.map_spilling(0, 4 * BLOCK, 0).expect("the card");
+        let spilled = pool.map_spilling(0, 5 * BLOCK, 4).expect("a spilled step");
+        assert_eq!(spilled.moves.len(), 2);
+        pool.set_held(0, 5 * BLOCK);
+        let blocks = pool.blocks_of(0, 4).expect("seat 0");
+        assert!(blocks[..2].iter().all(|block| *block >= 4), "{blocks:?}");
+        assert_eq!(pool.share(0, 4), Err(NvidiaRefusal::TooLarge));
+        assert_eq!(pool.shared().table.frozen_positions(0), Ok(0));
+
+        pool.table_mut().spill_frozen_blocks();
+        assert_eq!(pool.share(0, 4).expect("the prefix"), blocks);
+        pool.adopt(1, 4 * BLOCK, &blocks).expect("attached");
+        assert_eq!(pool.blocks_of(1, 4).expect("seat 1"), blocks);
+        assert_eq!(pool.held(1), 4 * BLOCK);
     }
 
     #[test]

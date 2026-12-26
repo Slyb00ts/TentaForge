@@ -543,6 +543,7 @@ impl Driver {
             graph_account: std::sync::OnceLock::new(),
             ordinary_account: std::sync::OnceLock::new(),
             process_memory: std::sync::OnceLock::new(),
+            free_figure: super::free_figure::FreeFigure::default(),
             streams: std::sync::Mutex::new(Vec::new()),
             capture: std::sync::Mutex::new(None),
             capture_ended: std::sync::Condvar::new(),
@@ -560,12 +561,6 @@ impl Driver {
 /// refuses, so the caller falls back to the card's total.
 #[must_use]
 pub fn nvml_free_memory(pci_domain: u32, pci_bus: u32, pci_device: u32) -> Option<u64> {
-    #[repr(C)]
-    struct NvmlMemory {
-        total: u64,
-        free: u64,
-        used: u64,
-    }
     type Init = unsafe extern "C" fn() -> c_int;
     type ByPci = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
     type Info = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int;
@@ -603,11 +598,7 @@ pub fn nvml_free_memory(pci_domain: u32, pci_bus: u32, pci_device: u32) -> Optio
                 return None;
             }
             let mut handle: *mut c_void = std::ptr::null_mut();
-            let mut memory = NvmlMemory {
-                total: 0,
-                free: 0,
-                used: 0,
-            };
+            let mut memory = NvmlMemory::default();
             let ok = by_pci(bus_id.as_ptr(), &mut handle) == 0 && info(handle, &mut memory) == 0;
             shutdown();
             ok.then_some(memory.free)
@@ -705,13 +696,23 @@ pub fn nvml_topology_levels(cards: &[(u32, u32, u32)]) -> Option<Vec<Vec<u32>>> 
 /// `usedGpuMemory` of this process's entry: what `nvidia-smi` prints a process). The library is loaded and
 /// initialised once and the device's handle kept, so a reading is one call; dropped, it shuts NVML down and unloads
 /// it. A reading of the driver, never a gate on its version (ADR-0030).
-pub(crate) struct ProcessMemoryReader {
+pub(crate) struct NvmlReader {
     /// The listing's buffer, kept between readings (a reading is asked before each of the host's capacity reads).
     entries: std::sync::Mutex<Vec<NvmlProcess>>,
     library: *mut c_void,
     processes: unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcess) -> c_int,
+    memory: unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int,
     shutdown: unsafe extern "C" fn() -> c_int,
     device: *mut c_void,
+}
+
+/// `nvmlMemory_t`: a card's bytes.
+#[repr(C)]
+#[derive(Default)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
 }
 
 /// One entry of NVML's list of a card's compute processes: `nvmlProcessInfo_v2_t`, which `nvml.h` also names
@@ -741,10 +742,10 @@ impl NvmlProcess {
 
 // SAFETY: NVML's entry points are thread-safe once initialised, and the reader holds only the library's handle, two
 // of its functions and the device's handle, none of which is tied to a thread.
-unsafe impl Send for ProcessMemoryReader {}
-unsafe impl Sync for ProcessMemoryReader {}
+unsafe impl Send for NvmlReader {}
+unsafe impl Sync for NvmlReader {}
 
-impl ProcessMemoryReader {
+impl NvmlReader {
     /// Opens NVML for the card at this PCI address; `None` when NVML is absent, refuses to initialise or does not
     /// know the card.
     #[must_use]
@@ -752,6 +753,7 @@ impl ProcessMemoryReader {
         type Init = unsafe extern "C" fn() -> c_int;
         type ByPci = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
         type Processes = unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcess) -> c_int;
+        type Memory = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int;
         type Shutdown = unsafe extern "C" fn() -> c_int;
         let bus_id =
             CString::new(format!("{pci_domain:08X}:{pci_bus:02X}:{pci_device:02X}.0")).ok()?;
@@ -772,7 +774,7 @@ impl ProcessMemoryReader {
             };
             // SAFETY: each address is the NVML export of that name, whose C signature is the type given (`_v3` and
             // `_v2` take the same entry layout).
-            let (init, by_pci, processes, shutdown) = unsafe {
+            let (init, by_pci, processes, memory, shutdown) = unsafe {
                 (
                     std::mem::transmute::<*mut c_void, Init>(resolve(c"nvmlInit_v2")?),
                     std::mem::transmute::<*mut c_void, ByPci>(resolve(
@@ -782,6 +784,9 @@ impl ProcessMemoryReader {
                         resolve(c"nvmlDeviceGetComputeRunningProcesses_v3")
                             .or_else(|| resolve(c"nvmlDeviceGetComputeRunningProcesses_v2"))?,
                     ),
+                    std::mem::transmute::<*mut c_void, Memory>(resolve(
+                        c"nvmlDeviceGetMemoryInfo",
+                    )?),
                     std::mem::transmute::<*mut c_void, Shutdown>(resolve(c"nvmlShutdown")?),
                 )
             };
@@ -799,6 +804,7 @@ impl ProcessMemoryReader {
                     entries: std::sync::Mutex::new(vec![NvmlProcess::EMPTY; 64]),
                     library,
                     processes,
+                    memory,
                     shutdown,
                     device,
                 })
@@ -809,6 +815,15 @@ impl ProcessMemoryReader {
             unsafe { dlclose(library) };
         }
         opened
+    }
+
+    /// **The card's free bytes as NVML counts them now** (on Linux `cuMemGetInfo`'s figure to the byte, driver 580 on an
+    /// RTX 3090), with no lock of a CUDA context; `None` where NVML does not state it (a card that shares the host's
+    /// memory).
+    fn free(&self) -> Option<u64> {
+        let mut memory = NvmlMemory::default();
+        // SAFETY: the device handle is NVML's for this reader's life; the out structure is a valid local.
+        (unsafe { (self.memory)(self.device, &mut memory) } == 0).then_some(memory.free)
     }
 
     /// **NVML's listing of this process on the card, now** ([`ProcessListing`]): one call into NVML, about 16 µs on
@@ -865,7 +880,7 @@ fn own_entry(listed: &[NvmlProcess], own: u32) -> ProcessListing {
     }
 }
 
-impl Drop for ProcessMemoryReader {
+impl Drop for NvmlReader {
     fn drop(&mut self) {
         // SAFETY: NVML was initialised by `open`; nothing resolved from the module is used after the unload.
         unsafe {
@@ -875,12 +890,12 @@ impl Drop for ProcessMemoryReader {
     }
 }
 
-/// **The card memory this process holds, from NVML**, read once ([`ProcessMemoryReader`], opened and dropped): the
+/// **The card memory this process holds, from NVML**, read once ([`NvmlReader`], opened and dropped): the
 /// reading of a card whose free memory is not the process's (an integrated card's moves with the host's page cache).
 /// `None` when NVML is absent, refuses, or lists no entry of this process ([`ProcessListing::NoEntry`]).
 #[must_use]
 pub fn nvml_process_used_memory(pci_domain: u32, pci_bus: u32, pci_device: u32) -> Option<u64> {
-    match ProcessMemoryReader::open(pci_domain, pci_bus, pci_device)?.read() {
+    match NvmlReader::open(pci_domain, pci_bus, pci_device)?.read() {
         ProcessListing::Entry(held) => Some(held),
         ProcessListing::NoEntry | ProcessListing::Failed => None,
     }
@@ -1041,7 +1056,9 @@ pub struct Card {
     ordinary_account: std::sync::OnceLock<Option<tenta_cache::device_ledger::Account>>,
     /// **The driver's count of this process's memory on the card, kept open** ([`Self::process_memory`]): opened at
     /// its first reading, `None` inside where NVML is absent.
-    process_memory: std::sync::OnceLock<Option<ProcessMemoryReader>>,
+    process_memory: std::sync::OnceLock<Option<NvmlReader>>,
+    /// **The card's free memory as the serving threads read it** ([`Self::free_memory`]).
+    free_figure: super::free_figure::FreeFigure,
     /// **Every stream of the card that is alive, with its kind** ([`Card::create_stream`] adds one, its drop takes it
     /// out after waiting for it): what [`Card::synchronize`] waits, less the non-blocking ones. Held locked across
     /// those waits, so no stream is destroyed while it is waited for.
@@ -1076,8 +1093,7 @@ pub struct Card {
 /// consequence**: the figure is what the card had before this process's backend took anything, for the process's
 /// life; a card reopened much later still reads from it, and so does the card of a backend destroyed and created
 /// again in one process (it is never reset). Other processes' later use is not in it: the one place that sees it is
-/// a map's room pre-check ([`Card::free_memory`], read live, and lenient: the larger of the driver's free memory
-/// and the host's available memory).
+/// a map's room pre-check ([`Card::free_memory`]: the host's available memory, read live).
 static FIRST_FREE: std::sync::Mutex<Vec<FirstFree>> = std::sync::Mutex::new(Vec::new());
 
 /// A card's PCI address: its domain, bus and device.
@@ -1469,29 +1485,69 @@ impl Card {
         Ok(map.0)
     }
 
-    /// **The card's free memory now**, as the driver counts it (`cuMemGetInfo`), and on a card that shares the host's memory
-    /// at least the host's available memory, never past the card's total: what an allocation or a graph's instantiation can
-    /// still take. Under WDDM it does not see what other applications hold.
+    /// **The card's free memory**: what an allocation or a map can still take, with no question to the driver behind the
+    /// first one ([`super::free_figure`]: the last reading, moved by this process's own allocations and maps, and read anew
+    /// by a thread of its own). A road that must know asks ([`Self::measured_free_memory`]). **On a card that shares the
+    /// host's memory** (the GB10) it is the host's available memory, read now and never past the card's total: the driver's
+    /// figure leaves out the page cache the kernel gives back at an allocation (57 GB of model files read the 27B's window
+    /// maps down to 2.7 GB "free"), so a map the memory holds was refused as a full pool.
+    ///
+    /// # Errors
+    /// A driver refusal of the first question.
+    pub fn free_memory(&self) -> Result<u64, DriverError> {
+        if let Some(available) = self.shared_memory_free() {
+            return Ok(available);
+        }
+        let (domain, bus, device) = (
+            self.info.pci_domain,
+            self.info.pci_bus,
+            self.info.pci_device,
+        );
+        self.free_figure.answer(
+            // under WDDM NVML counts what the driver's figure leaves out (other applications), so it is no reader for it
+            move || {
+                if cfg!(windows) {
+                    return None;
+                }
+                let reader = NvmlReader::open(domain, bus, device)?;
+                Some(move || reader.free())
+            },
+            || self.driver_free_memory(),
+        )
+    }
+
+    /// **The card's free memory asked of the driver now** (on a card that shares the host's memory, the host's available
+    /// memory): for a load, a measurement and a map the driver refused, never for a serving round, since the driver may hold
+    /// the question for seconds. Under WDDM it does not see what other applications hold.
     ///
     /// # Errors
     /// A driver refusal.
-    pub fn free_memory(&self) -> Result<u64, DriverError> {
+    pub fn measured_free_memory(&self) -> Result<u64, DriverError> {
+        match self.shared_memory_free() {
+            Some(available) => Ok(available),
+            None => self.free_figure.measured(|| self.driver_free_memory()),
+        }
+    }
+
+    /// The host's available memory where the card shares it, never past the card's total; `None` on a discrete card and
+    /// where the host's figure cannot be read.
+    fn shared_memory_free(&self) -> Option<u64> {
+        self.info
+            .integrated
+            .then(host_available_memory)
+            .flatten()
+            .map(|available| available.min(self.info.total_memory))
+    }
+
+    /// `cuMemGetInfo`'s free bytes.
+    fn driver_free_memory(&self) -> Result<u64, DriverError> {
         self.bind()?;
         let (mut free, mut total) = (0usize, 0usize);
         // SAFETY: valid out-pointers; the card's context is current.
         self.driver.check("cuMemGetInfo", unsafe {
             (self.driver.entries.mem_get_info)(&mut free, &mut total)
         })?;
-        // **On a card that shares the host's memory the host's available memory is free too** (the GB10): the driver's
-        // figure leaves out the page cache the kernel gives back at an allocation (57 GB of model files read the 27B's
-        // window maps down to 2.7 GB "free"), so a map the memory holds was refused as a full pool; never past the card's
-        // total, and a discrete card keeps the driver's figure
-        if !self.info.integrated {
-            return Ok(free as u64);
-        }
-        Ok(host_available_memory().map_or(free as u64, |available| {
-            available.max(free as u64).min(self.info.total_memory)
-        }))
+        Ok(free as u64)
     }
 
     /// **The card memory this process holds now, as the driver counts it** (NVML's entry of this process, the reader
@@ -1501,9 +1557,9 @@ impl Card {
     #[must_use]
     pub fn process_memory(&self) -> Option<u64> {
         let info = &self.info;
-        let reader = self.process_memory.get_or_init(|| {
-            ProcessMemoryReader::open(info.pci_domain, info.pci_bus, info.pci_device)
-        });
+        let reader = self
+            .process_memory
+            .get_or_init(|| NvmlReader::open(info.pci_domain, info.pci_bus, info.pci_device));
         match reader.as_ref()?.read() {
             ProcessListing::Entry(held) => Some(held),
             ProcessListing::NoEntry | ProcessListing::Failed => None,
@@ -1566,15 +1622,16 @@ impl Card {
 
     /// **The free memory every report of the card states** (group 18's placement report and, under one byte budget,
     /// the seat capacity report's `card_free`): [`Self::report_free`] on a card that shares the host's memory, the
-    /// driver's free memory on a discrete card. **One definition for the reports; the live figure
-    /// ([`Self::free_memory`]) is for a map's room pre-check alone**, which must see what other processes took.
+    /// driver's free memory on a discrete card, asked now ([`Self::measured_free_memory`]): a report closes over what the
+    /// driver took for itself. **One definition for the reports**; a map's room pre-check reads [`Self::free_memory`]. The
+    /// host's reports ask it at the start alone (`card_free_reported`), never in a round.
     ///
     /// # Errors
     /// The driver's refusal of the free-memory query.
     pub fn reported_free(&self) -> Result<u64, DriverError> {
         match self.report_free() {
             Some(free) => Ok(free),
-            None => self.free_memory(),
+            None => self.measured_free_memory(),
         }
     }
 
@@ -1588,7 +1645,7 @@ impl Card {
         if self.info.integrated {
             return Some(self.process_memory().unwrap_or(0));
         }
-        self.free_memory().ok()
+        self.measured_free_memory().ok()
     }
 
     /// **What the card took since [`Self::audit_before`] read `before`**: a discrete card's free memory's fall; on a
@@ -1600,7 +1657,7 @@ impl Card {
                 .unwrap_or(before)
                 .saturating_sub(before);
         }
-        before.saturating_sub(self.free_memory().unwrap_or(before))
+        before.saturating_sub(self.measured_free_memory().unwrap_or(before))
     }
 
     #[track_caller]
@@ -1617,6 +1674,7 @@ impl Card {
         self.driver.check("cuMemAlloc", unsafe {
             (self.driver.entries.mem_alloc)(&mut pointer, bytes)
         })?;
+        self.free_figure.took(bytes);
         if let Some(before) = audited {
             let fall = self.audit_fall(before);
             super::audit::alloc(pointer, bytes as u64, fall, std::panic::Location::caller());
@@ -2121,8 +2179,8 @@ impl GrowableBuffer {
                         self.unmap_run(start);
                     }
                     if let (Some(account), Some(grant)) = (&self.account, grant) {
-                        // the driver refused what the budget granted: the budget falls to what the card can give
-                        let free = self.card.free_memory().unwrap_or(0);
+                        // the driver refused what the budget granted: the budget falls to what the card can give, asked now
+                        let free = self.card.measured_free_memory().unwrap_or(0);
                         let _ = account.refused(grant, free);
                     }
                     return Err(error);
@@ -2151,7 +2209,7 @@ impl GrowableBuffer {
                     self.unmap_run(start);
                 }
                 if let (Some(account), Some(grant)) = (&self.account, grant) {
-                    let free = self.card.free_memory().unwrap_or(0);
+                    let free = self.card.measured_free_memory().unwrap_or(0);
                     let _ = account.refused(grant, free);
                 }
                 return Err(error);
@@ -2184,6 +2242,7 @@ impl GrowableBuffer {
         self.card.driver.check("cuMemCreate", unsafe {
             (entries.vmm_create)(&mut handle, bytes, prop, 0)
         })?;
+        self.card.free_figure.took(bytes);
         // SAFETY: `at..at + bytes` lies in this reservation, unmapped; `handle` is a live allocation of `bytes`.
         let mapped = self.card.driver.check("cuMemMap", unsafe {
             (entries.vmm_map)(at, bytes, 0, handle, 0)
@@ -2191,6 +2250,7 @@ impl GrowableBuffer {
         if let Err(error) = mapped {
             // SAFETY: `handle` was created above and is released once.
             unsafe { (entries.vmm_release)(handle) };
+            self.card.free_figure.gave(bytes);
             return Err(error);
         }
         if crate::diagnostics::memory_audit_on() {
@@ -2282,6 +2342,7 @@ impl GrowableBuffer {
             (self.card.driver.entries.vmm_unmap)(at, bytes);
             (self.card.driver.entries.vmm_release)(handle);
         }
+        self.card.free_figure.gave(bytes);
         for slot in &mut self.mapped[start..start + count] {
             *slot = None;
         }
@@ -2337,6 +2398,7 @@ impl Drop for DeviceBuffer {
             }
             // SAFETY: the pointer came from `cuMemAlloc` on this card and is freed once.
             unsafe { (self.card.driver.entries.mem_free)(self.pointer) };
+            self.card.free_figure.gave(self.bytes);
         }
     }
 }

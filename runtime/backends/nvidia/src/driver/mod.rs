@@ -6,6 +6,7 @@
 pub mod arena;
 pub mod audit;
 pub mod ffi;
+mod free_figure;
 pub mod modules;
 
 pub use arena::{Arena, ArenaFull};

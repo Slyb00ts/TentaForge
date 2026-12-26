@@ -878,7 +878,7 @@ fn audit_stages<'a>(when: &str, cards: impl IntoIterator<Item = &'a Arc<Card>>) 
     for (stage, card) in cards.into_iter().enumerate() {
         eprintln!(
             "tenta-backend-nvidia memory_audit nano stage={stage} free={} when={when}",
-            card.free_memory().unwrap_or(0)
+            card.measured_free_memory().unwrap_or(0)
         );
     }
 }

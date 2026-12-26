@@ -537,7 +537,7 @@ pub(crate) fn replacement_room(
     card: &Card,
     ledger: Option<&Arc<tenta_cache::device_ledger::Account>>,
 ) -> R<u64> {
-    let free = card.free_memory().map_err(fail)?;
+    let free = card.measured_free_memory().map_err(fail)?;
     Ok(ledger.map_or(free, |account| free.min(account.free())))
 }
 

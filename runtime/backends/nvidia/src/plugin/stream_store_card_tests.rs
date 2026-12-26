@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 /// The served window: a prompt past the indexer's budget (2,048 positions) and its decode steps.
 const POSITIONS: u64 = 8_192;
 /// The host store of the plan (role 19): about 3,100 slots of the 10 QSA layers' keys, values and indexer lanes.
-const HOST_STORE: u64 = 1 << 30;
+pub(super) const HOST_STORE: u64 = 1 << 30;
 /// One `prefill_rows` word a chunk of the floor's 128 rows.
 const CHUNK: usize = 128;
 /// The spill word's ask: every block past the seat's keep tail.
@@ -36,7 +36,7 @@ fn bits(row: &[f32]) -> Vec<u32> {
 
 /// **`text[..prompt]` written on `slot`**, one `prefill_rows` word a chunk of [`CHUNK`] rows (`prompt` a multiple of it),
 /// its side rows staged as the host stages them.
-fn prompt_on(
+pub(super) fn prompt_on(
     model: &mut Served,
     side: &mut NgramSideRows,
     slot: u32,
@@ -51,7 +51,7 @@ fn prompt_on(
 
 /// **`slot`'s oldest blocks spilled into the host store on the host's word** (ABI 56, the shared room road): every
 /// block past its keep tail; the blocks moved, each now a store id of the seat's table row.
-fn spill(model: &mut Served, slot: u32) -> NvidiaResult<u64> {
+pub(super) fn spill(model: &mut Served, slot: u32) -> NvidiaResult<u64> {
     let moved = model.spill_seat(slot, EVERY_BLOCK)?;
     let engine = model.stream_engine();
     let (pool, max_blocks) = (engine.limits.pool_blocks as u32, engine.limits.max_blocks);

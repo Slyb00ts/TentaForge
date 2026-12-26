@@ -161,7 +161,7 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.tower_attachment = true;
     // ABI 49 group 43 (ADR-0013 amendment of 2026-11-14 on seat images): a seat's context (its blocks, the recurrent state
     // at its end) read out in windows straight from the card and written back into a seat standing at the range's start,
-    // for the dense and the hybrid engine of one card; every other engine answers a miss.
+    // for the dense, the hybrid and the stream engine of one card; every other engine answers a miss.
     capabilities.seat_image = true;
     // ABI 53 group 38 `pin_seat`: a pinned seat's blocks spill into the host store only when no unpinned seat's can
     capabilities.seat_pin = true;
@@ -172,8 +172,8 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     // job on the card's copy queue (`SeatPool::start_prefix_spill`)
     capabilities.prefix_spill = true;
     // ABI 54 group 44 (ADR-0069 step 3): prefix and seat images moved between the card and registered host regions by
-    // the card's transfer stream, over the shared book (`tenta_pool_runtime::transfer`); one card a model, dense and
-    // hybrid engines (a tensor group, a tower, an encoder or a speech model answers by name)
+    // the card's transfer stream, over the shared book (`tenta_pool_runtime::transfer`); one card a model, dense,
+    // hybrid and stream engines (a tensor group, a tower, an encoder or a speech model answers by name)
     capabilities.prefix_transfer_async = true;
     // ABI 66 group 46: a load's own disk directory, set before its first write (`Models::set_disk_directory`); the
     // key/value disk tier below a host store makes its unnamed file there (plan role 21, ADR-0069's amendment of

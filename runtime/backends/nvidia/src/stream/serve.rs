@@ -81,6 +81,19 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
+    /// The card ranges of page `page`, `(address, bytes)` a part in the snapshot's order.
+    fn page_spots(&self, page: u32) -> Vec<(u64, u64)> {
+        self.page_parts()
+            .into_iter()
+            .map(|(buffer, bytes)| {
+                (
+                    buffer.address() + u64::from(page) * bytes as u64,
+                    bytes as u64,
+                )
+            })
+            .collect()
+    }
+
     /// What allocates page-locked host pages of `bytes` on this engine's card, from any thread.
     pub(super) fn page_maker(&self, bytes: u64) -> Result<PinnedPageMaker, EngineError> {
         let bytes =
@@ -644,17 +657,92 @@ impl StepEngine for NvidiaStreamEngine {
         None
     }
 
-    fn kv_image_bytes(&self, _blocks: usize) -> u64 {
-        0
+    /// **Every QSA layer's keys of the blocks, then its values, then every layer's indexer lane of them**: a block's lane is
+    /// written with its keys and read at every step past it, so an image without it would answer other tokens.
+    fn kv_image_bytes(&self, blocks: usize) -> u64 {
+        let layer = self.shape.kv_block_bytes() + self.shape.index_lane_bytes();
+        blocks as u64 * self.shape.engine.attention_layers() as u64 * layer
     }
 
+    /// One layer's keys and values of a block; the lanes past the layers are the resolve's own arenas
+    /// ([`crate::engine::transfer::kv_pieces`]).
+    fn kv_block_bytes(&self) -> (u64, u64) {
+        (self.shape.kv_half_bytes(), self.shape.kv_half_bytes())
+    }
+
+    fn cached_layers(&self) -> usize {
+        self.shape.engine.attention_layers()
+    }
+
+    /// The image's bytes read straight from the card's arenas, on one card under the one budget: a stage or a rank holds
+    /// a part of every block and moves no image.
     fn export_blocks(
         &self,
-        _blocks: &[u32],
-        _start: usize,
-        _window: &mut [u8],
+        blocks: &[u32],
+        start: usize,
+        window: &mut [u8],
     ) -> Result<(), EngineError> {
-        Err(stream_refuses("a key/value export"))
+        if !self.is_one_budget() {
+            return Err(stream_refuses(
+                "a key/value export of a stage or a rank (it holds a part of every block)",
+            ));
+        }
+        let limit = start
+            .checked_add(window.len())
+            .filter(|limit| *limit as u64 <= StepEngine::kv_image_bytes(self, blocks.len()))
+            .ok_or_else(|| EngineError("a window past the key/value image".into()))?;
+        if let Some(block) = blocks
+            .iter()
+            .find(|block| **block as usize >= self.limits.pool_blocks)
+        {
+            return Err(EngineError(format!(
+                "pool block {block} is outside the card's {} blocks",
+                self.limits.pool_blocks
+            )));
+        }
+        use crate::engine::pool_device::PoolEngine as _;
+        let mut at = 0;
+        for (arena, buffer) in self.arena_buffers().into_iter().enumerate() {
+            let one = self.arena_block_size(arena);
+            for (first, count) in tenta_pool_runtime::transfer::block_runs(blocks) {
+                let bytes = count * one;
+                let (from, to) = (at.max(start), (at + bytes).min(limit));
+                if from < to {
+                    buffer
+                        .view(first as usize * one + (from - at), to - from)
+                        .and_then(|view| view.read(&mut window[from - start..to - start]))
+                        .map_err(fail)?;
+                }
+                at += bytes;
+            }
+        }
+        Ok(())
+    }
+
+    /// The card's transfer jobs lent for one word, on one card under the one budget.
+    fn card_transfer(&mut self) -> Option<crate::engine::transfer::CardLender<'_>> {
+        if !self.is_one_budget() {
+            return None;
+        }
+        let resolve = crate::engine::pool_device::resolve_of(&*self);
+        Some(crate::engine::transfer::CardLender {
+            transfer: &mut self.transfer,
+            card: &self._card,
+            compute: &self.stream,
+            resolve,
+        })
+    }
+
+    /// The card ranges of the seat's page in the snapshot's order ([`NvidiaStreamEngine::page_parts`]).
+    fn state_page_spots(&self, slot: usize) -> Option<Vec<(u64, u64)>> {
+        self.page_held(slot).map(|page| self.page_spots(page))
+    }
+
+    /// The ranges of the page the seat takes for an image; a prompt pass cut that walks the seat is given up, as
+    /// [`Self::restore_slot`] gives it up.
+    fn take_state_page_spots(&self, slot: usize) -> Result<Vec<(u64, u64)>, EngineError> {
+        self.drop_cut_naming([slot]);
+        self.page_for(slot).map(|page| self.page_spots(page))
     }
 
     fn spill_blocks(&mut self, _moves: &[(u32, u32)]) -> Result<(), EngineError> {

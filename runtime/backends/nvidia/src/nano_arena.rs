@@ -996,7 +996,7 @@ impl NanoCachedPlan {
 /// Refuse a charge that the card or the host cannot hold now. Page-locked
 /// memory is never reclaimed, so an unknown host figure is a refusal too.
 fn physical_room(card: &Card, (device, host): (u64, u64)) -> Result<(), EngineError> {
-    let free = card.free_memory()?;
+    let free = card.measured_free_memory()?;
     let available = host_available_memory().ok_or("unknown host memory for Nano experts")?;
     if free < device || available < host {
         return Err(EngineError(format!(

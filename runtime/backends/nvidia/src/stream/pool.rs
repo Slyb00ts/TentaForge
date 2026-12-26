@@ -1070,7 +1070,7 @@ pub(crate) struct LaneStore {
 
 /// **The stream engine as the shared pool manager's device's engine** (ADR-0069): its arenas are every QSA layer's keys
 /// and values, then every QSA layer's indexer lane (a block of [`super::StreamEngineShape::index_lane_bytes`]); no scratch
-/// block (no graph pads a row), no image moves, and where the seal granted one its host store
+/// block (no graph pads a row), and where the seal granted one its host store
 /// ([`NvidiaStreamEngine::enable_store`]) through the shared helpers the dense engine's store answers by.
 impl PoolEngine for NvidiaStreamEngine {
     fn pool_maps(&self) -> &[GrowableBuffer] {

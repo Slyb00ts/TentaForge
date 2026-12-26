@@ -116,8 +116,9 @@ pub(crate) trait LentBankStream {
 }
 
 /// **The pieces of the key/value part of `blocks`** over `resolve`, the order of the image's part: every cached layer's
-/// keys (arena `2l`) of the blocks, then its values (arena `2l + 1`), `(key, value)` bytes a block; a run of no byte is no
-/// piece, and no block is no piece.
+/// keys (arena `2l`) of the blocks, then its values (arena `2l + 1`), `(key, value)` bytes a block, and past every layer the
+/// blocks' bytes in each arena behind them (the `Stream` engine's indexer lanes); a run of no byte is no piece, and no block
+/// is no piece.
 ///
 /// # Errors
 /// A block the resolve does not place, or figures past this host's addresses.
@@ -142,13 +143,23 @@ pub(crate) fn kv_pieces(
     let bytes = |figure: u64| {
         usize::try_from(figure).map_err(|_| io::Error::other("a block past this host's addresses"))
     };
-    let (mut pieces, _) = tenta_pool_runtime::transfer::image_pieces(
+    let runs = tenta_pool_runtime::transfer::block_runs(blocks);
+    let (mut pieces, mut at) = tenta_pool_runtime::transfer::image_pieces(
         resolve,
         &arenas,
-        &tenta_pool_runtime::transfer::block_runs(blocks),
+        &runs,
         (bytes(key)?, bytes(value)?),
     )
     .map_err(io::Error::other)?;
+    for arena in arenas.len() * 2..resolve.pools.len() {
+        let one = bytes(resolve.block_of(arena))?;
+        let arena = u32::try_from(arena)
+            .map(tenta_pool_runtime::ArenaId)
+            .map_err(io::Error::other)?;
+        at =
+            tenta_pool_runtime::transfer::arena_pieces(resolve, arena, &runs, one, at, &mut pieces)
+                .map_err(io::Error::other)?;
+    }
     pieces.retain(|piece| piece.bytes != 0);
     Ok(pieces)
 }
@@ -1031,6 +1042,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **An arena past the layers follows every key and value, at its own bytes a block** (the `Stream` engine's indexer
+    /// lanes): two layers of 24-byte blocks and two lanes of 6 over blocks in three runs. The pieces cover the image without
+    /// a gap, and each names the block's own bytes in its arena; a resolve of equal arenas answers what it did.
+    #[test]
+    fn the_lanes_past_the_layers_follow_the_keys_and_values() {
+        const LAYERS: usize = 2;
+        const LANE_BYTES: u64 = 6;
+        let (_, mut resolve) = host_pools(2 * LAYERS + 2, 10);
+        let blocks = [7_u32, 2, 3, 0];
+        resolve.arena_block_bytes = [BLOCK_BYTES; 2 * LAYERS]
+            .into_iter()
+            .chain([LANE_BYTES; 2])
+            .collect();
+        let pieces =
+            kv_pieces(&resolve, LAYERS, (BLOCK_BYTES, BLOCK_BYTES), &blocks).expect("pieces");
+        let mut expected = Vec::new();
+        for arena in 0..2 * LAYERS + 2 {
+            let one = resolve.block_of(arena);
+            for block in blocks {
+                let first = resolve.pools[arena] + u64::from(block) * one;
+                expected.extend(first..first + one);
+            }
+        }
+        let mut addresses = Vec::new();
+        for piece in &pieces {
+            assert_eq!(piece.image, addresses.len(), "no gap and no overlap");
+            let first = resolve.resolve(piece.place).expect("a card place").0;
+            addresses.extend(first..first + piece.bytes as u64);
+        }
+        assert_eq!(addresses, expected);
     }
 
     /// **No block is no piece, and no piece is of no byte**: a stream over no block refuses to begin, the word's miss.

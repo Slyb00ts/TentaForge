@@ -735,7 +735,7 @@ impl DecodeGraphSet<CapturedGraph> {
     ) -> R<bool> {
         let nodes = template.nodes() as u64;
         let estimate = self.estimate(nodes);
-        let free = card.free_memory()?;
+        let free = card.measured_free_memory()?;
         if !graph_fits(free, estimate, self.margin) {
             self.decline(m, nodes, free, estimate);
             return Ok(false);
@@ -747,7 +747,7 @@ impl DecodeGraphSet<CapturedGraph> {
             .flatten();
         match template.instantiate() {
             Ok(graph) => {
-                let after = card.free_memory()?;
+                let after = card.measured_free_memory()?;
                 if crate::diagnostics::memory_audit_on() {
                     let fall = audited.map_or_else(
                         || free.saturating_sub(after),
@@ -762,7 +762,7 @@ impl DecodeGraphSet<CapturedGraph> {
                 Ok(true)
             }
             Err(error) if error.is_out_of_memory() => {
-                self.decline(m, nodes, card.free_memory().unwrap_or(0), estimate);
+                self.decline(m, nodes, card.measured_free_memory().unwrap_or(0), estimate);
                 Ok(false)
             }
             Err(error) => Err(error.into()),

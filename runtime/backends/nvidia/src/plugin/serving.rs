@@ -2971,13 +2971,14 @@ impl<E: StepEngine> ServedModel<E> {
         self.seats.add_store(slots, rule)?;
         if self.engine.spills_on_its_device() {
             self.seats.spill_on_the_card();
-            // **a pool of lanes on one whole card spills and fills a published prefix's blocks with its seat's** (AMD's
-            // rule for the engine that serves Gemma 4), the handles renamed after the moves (`Self::rename_spilled_blocks`):
-            // its seats' handles already name store slots, and a long prompt's decode fills them back. A pool of one lane
-            // keeps them on the card, as AMD's dense engine does: its handles name card blocks alone (`share`), and a
-            // spilled prefix there is demoted from the store under the next request's decode (Bielik 7B's 9.4K decode
-            // 5 % slower)
-            if self.seats.lanes() > 1 {
+            // **a pool on one whole card spills and fills a published prefix's blocks with its seat's** (AMD's rule for its
+            // mixed engine), the handles renamed after the moves (`Self::rename_spilled_blocks`), where it is a pool of
+            // lanes or its seats fold a state: a new chat's first blocks lie in the store when the card is full, and a
+            // recurrent model's prefix refused for them is lost for every later turn (its state is written once, as the
+            // chunk lands). A pool of one lane whose seats rewind keeps them on the card, as AMD's dense engine does: its
+            // handles name card blocks alone (`NvidiaSeatPool::share`), and a spilled prefix there is demoted from the
+            // store under the next request's decode (Bielik 7B's 9.4K decode 5 % slower)
+            if self.seats.lanes() > 1 || self.engine.snapshot_page_bytes() != 0 {
                 self.seats.table_mut().spill_frozen_blocks();
             }
         }
@@ -9908,10 +9909,12 @@ mod tests {
 
     /// **A step the card and its store cannot hold is refused before the pass with the shared sentence** (ADR-0069 N1, AMD's
     /// ruling: one step-road shortfall sentence, `pool_room_short ... bytes_short=`, `BUSY` with the memory code): seat 0
-    /// holds the card's 8 blocks, published as a prefix (frozen, no spill moves them), and `P` backs no more; seat 1's first
-    /// block is refused `PoolShort` naming the extent's bytes that would back it, with nothing mapped or run for it, never a
-    /// `busy-after-effect`. **Mutation caught:** the room left to the pass (the refusal comes out of the step as
-    /// `busy-after-effect=busy`), or the old blocks' sentence.
+    /// holds the card's 8 blocks, published as a prefix that seat 2 attached (two seats map them, so no spill moves them), and
+    /// `P` backs no more; seat 1's first block is refused `PoolShort` naming the extent's bytes that would back it, with
+    /// nothing mapped or run for it, never a `busy-after-effect`. Once seat 2 is gone, seat 0 alone maps the prefix, its
+    /// oldest blocks spill and the same step runs. **Mutation caught:** the room left to the pass (the refusal comes out of
+    /// the step as `busy-after-effect=busy`), the old blocks' sentence, or a published prefix of a seat that folds a state
+    /// kept on the card (the step stays refused).
     #[test]
     fn a_step_the_card_and_its_store_cannot_hold_is_refused_before_the_pass() {
         let ledger = tenta_cache::device_ledger::DeviceLedger::new();
@@ -9920,14 +9923,14 @@ mod tests {
             keep: 2,
             quantum: 1,
         };
-        let mut served =
-            served_with_store_on_one_budget(&ledger, (2, 8, 8), 8 * block + block, (4, rule));
+        let mut served = served_with_store_on_one_budget(&ledger, (3, 8, 8), 11 * block, (4, rule));
         let row = served.row_bytes();
         assert_eq!(served.reserve_seat(0, 8 * 16).expect("asked").granted, 1);
         served
             .execute_payload(true, &payload(0, 0, &tokens(128)), row)
             .expect("seat 0's prompt");
-        served.seats.share(0, 8).expect("a prefix");
+        let prefix = served.seats.share(0, 8).expect("a prefix");
+        served.seats.adopt(2, 128, &prefix).expect("attached");
         let refused = served.execute_payload(true, &payload(1, 0, &tokens(16)), row);
         // a shortfall is named in the budget's whole extents (4 blocks)
         let expected = format!(
@@ -9951,6 +9954,15 @@ mod tests {
             (0, 0)
         );
         assert_eq!(served.seats().store_extent(), 0, "nothing spilled");
+
+        served.seats.release(2).expect("seat 2 gone");
+        // (its promise prices the streaming ring that the step which spills makes)
+        assert_eq!(served.reserve_seat(1, 16).expect("asked").granted, 1);
+        served
+            .execute_payload(true, &payload(1, 0, &tokens(16)), row)
+            .expect("seat 0's oldest blocks spill");
+        assert_eq!(served.seats().held(1), 16);
+        assert!(served.seats().store_extent() > 0, "the prefix spilled");
     }
 
     /// **A new live seat is promised only while every live seat's keep tail fits what the card can give** (the shared

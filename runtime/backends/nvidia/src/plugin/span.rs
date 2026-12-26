@@ -3080,6 +3080,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::kv_block_bytes(&**engine),
             Self::Dense(engine) => StepEngine::kv_block_bytes(&**engine),
+            Self::Stream(engine) => StepEngine::kv_block_bytes(&**engine),
             // the encoders, the speech decoder and the tower export no blocks; a group exports none of its pieces
             _ => (0, 0),
         }
@@ -3089,6 +3090,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::cached_layers(&**engine),
             Self::Dense(engine) => StepEngine::cached_layers(&**engine),
+            Self::Stream(engine) => StepEngine::cached_layers(&**engine),
             _ => 0,
         }
     }
@@ -4385,11 +4387,12 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    /// The hybrid or the dense engine's card transfer on one card; none for every other engine.
+    /// The hybrid, the dense or the stream engine's card transfer on one card; none for every other engine.
     fn card_transfer(&mut self) -> Option<crate::engine::transfer::CardLender<'_>> {
         match self {
             Self::Card(engine) => StepEngine::card_transfer(&mut **engine),
             Self::Dense(engine) => StepEngine::card_transfer(&mut **engine),
+            Self::Stream(engine) => StepEngine::card_transfer(&mut **engine),
             _ => None,
         }
     }
@@ -4397,6 +4400,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn state_page_spots(&self, slot: usize) -> Option<Vec<(u64, u64)>> {
         match self {
             Self::Card(engine) => StepEngine::state_page_spots(&**engine, slot),
+            Self::Stream(engine) => StepEngine::state_page_spots(&**engine, slot),
             _ => None,
         }
     }
@@ -4404,6 +4408,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn take_state_page_spots(&self, slot: usize) -> Result<Vec<(u64, u64)>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::take_state_page_spots(&**engine, slot),
+            Self::Stream(engine) => StepEngine::take_state_page_spots(&**engine, slot),
             _ => Err(EngineError("this engine keeps no state pages".into())),
         }
     }

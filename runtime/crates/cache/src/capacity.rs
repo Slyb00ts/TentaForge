@@ -5039,6 +5039,13 @@ impl BlockTable {
         self.spill_frozen = true;
     }
 
+    /// **Whether a spill may move a published prefix's blocks** ([`Self::spill_frozen_blocks`]): the backend then renames its
+    /// handles' lists, so a handle may name store slots.
+    #[must_use]
+    pub const fn spills_frozen_blocks(&self) -> bool {
+        self.spill_frozen
+    }
+
     /// **The blocks spills and fills moved since the last call**, `(old, new)` in the order they moved, taken: the
     /// prefix handles naming `old` name `new` now (a spill's `(card, store)`, a fill's `(store, card)`, a block moved
     /// twice between two calls named once from where the handles last read it).

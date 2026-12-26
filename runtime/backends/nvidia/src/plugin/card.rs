@@ -55,7 +55,7 @@ impl CardFacts {
     /// The facts of the opened `card`, its free memory read now.
     pub(crate) fn of_card(card: &crate::driver::Card) -> Self {
         Self {
-            free_now: card.free_memory().ok(),
+            free_now: card.measured_free_memory().ok(),
             report_free: card.report_free(),
             ..Self::of(card.info())
         }

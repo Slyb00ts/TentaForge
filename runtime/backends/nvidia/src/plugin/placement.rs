@@ -2430,7 +2430,7 @@ fn stream_working_parts(
         parts.host_held = parts
             .host_held
             .saturating_add(host_held_bytes(&engine, Some(store)));
-        let registered = crate::stream::pinned_pieces(&stream, &limits)
+        let registered = crate::stream::pinned_pieces(&stream, &limits, true)
             .into_iter()
             .chain(host_held_pieces(&engine, Some(store), true))
             .collect();

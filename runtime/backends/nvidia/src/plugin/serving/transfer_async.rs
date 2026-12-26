@@ -36,11 +36,11 @@ use tenta_device::plugin::repr::{
 };
 use tenta_pool_runtime::transfer::{
     Began, Book, BookLimits, BookRefusal, CardPart, CopyDirection, HeaderIo, HostSpan, ImageLayout,
-    ImagePiece, ImportChain, MoveKind, PrefixHeld, SeatImageRange, SeatTaken, Sharing, block_runs,
-    clip_pieces, image_pieces, part_spans, read_regions, seat_image_end, seat_image_header,
-    span_copies, write_header_window, write_regions,
+    ImagePiece, ImportChain, MoveKind, PrefixHeld, SeatImageRange, SeatTaken, Sharing, clip_pieces,
+    part_spans, read_regions, seat_image_end, seat_image_header, span_copies, write_header_window,
+    write_regions,
 };
-use tenta_pool_runtime::{ArenaId, DeviceAddr, HostRegionId, HostRegions, Loc, Resolve};
+use tenta_pool_runtime::{DeviceAddr, HostRegionId, HostRegions, Loc, Resolve};
 
 /// The positions in one pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -189,30 +189,18 @@ pub(crate) struct NvidiaSeatPart {
     section: u64,
 }
 
-/// **The pieces of a card part**: the key/value bytes of `blocks` over the engine's resolve (cached layer `l`'s keys
-/// in arena `2l`, its values in `2l + 1`), then each state range `(slot, bytes)` named in `SNAPSHOT_PAGES`.
+/// **The pieces of a card part**: the key/value bytes of `blocks` over the engine's resolve
+/// ([`crate::engine::transfer::kv_pieces`]), then each state range `(slot, bytes)` named in `SNAPSHOT_PAGES`.
 fn part_pieces(
     resolve: &NvidiaResolve,
     layers: usize,
-    (key, value): (u64, u64),
+    kv: (u64, u64),
     blocks: &[u32],
     state: &[(u32, u64)],
 ) -> NvidiaResult<Vec<ImagePiece>> {
-    let arenas: Vec<(ArenaId, ArenaId)> = (0..layers)
-        .map(|layer| {
-            let at = u32::try_from(2 * layer).unwrap_or(u32::MAX);
-            (ArenaId(at), ArenaId(at.saturating_add(1)))
-        })
-        .collect();
-    let (key, value) = (
-        usize::try_from(key).map_err(|_| NvidiaRefusal::TooLarge)?,
-        usize::try_from(value).map_err(|_| NvidiaRefusal::TooLarge)?,
-    );
-    let (mut pieces, mut at) = if blocks.is_empty() {
-        (Vec::new(), 0)
-    } else {
-        image_pieces(resolve, &arenas, &block_runs(blocks), (key, value)).map_err(codec_refusal)?
-    };
+    let mut pieces = crate::engine::transfer::kv_pieces(resolve, layers, kv, blocks)
+        .map_err(|_| NvidiaRefusal::InvalidCall("an image's pieces that do not match its spans"))?;
+    let mut at = pieces.last().map_or(0, |piece| piece.image + piece.bytes);
     for (slot, bytes) in state {
         let bytes = usize::try_from(*bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
         pieces.push(ImagePiece {
@@ -1260,3 +1248,5 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::RegionWords for ServedModel<E>
 
 #[cfg(test)]
 mod card_tests;
+#[cfg(test)]
+mod stream_card_tests;

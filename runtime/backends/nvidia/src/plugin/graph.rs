@@ -3791,7 +3791,11 @@ pub(crate) fn begin(
         dev.card.info().total_memory,
     )?;
     // a load past what the card has free now waits for room: the ordinary `BUSY`, before a byte of it is allocated
-    if dev.card.free_memory().is_ok_and(|free| demand > free) {
+    if dev
+        .card
+        .measured_free_memory()
+        .is_ok_and(|free| demand > free)
+    {
         return Err(NvidiaGraphError::Busy(
             "the card has not this load's room free now",
         ));

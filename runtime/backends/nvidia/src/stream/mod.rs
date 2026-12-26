@@ -71,6 +71,7 @@ use tenta_execution_artifact::{
     StreamMixerTensors, StreamPair, StreamResidualTensors, StreamTensor, StreamTensors,
 };
 use tenta_ngram::{NgramHash, RowEncoding};
+use tenta_pool_runtime::transfer::{STREAM_BANK_BYTES, STREAM_BANKS};
 
 type R<T> = Result<T, EngineError>;
 
@@ -1138,7 +1139,7 @@ pub(crate) fn working_parts(
             * u64::from(e.hidden)
             / 32
             * Q8_BLOCK_BYTES as u64,
-        host_held: pinned_pieces(shape, limits).iter().sum(),
+        host_held: pinned_pieces(shape, limits, one_budget).iter().sum(),
         ..tenta_pool_runtime::WorkingParts::default()
     }
 }
@@ -1187,19 +1188,26 @@ pub(crate) fn stage_working_parts(
             * u64::from(e.hidden)
             / 32
             * Q8_BLOCK_BYTES as u64,
-        host_held: pinned_pieces(shape, limits).iter().sum(),
+        host_held: pinned_pieces(shape, limits, false).iter().sum(),
         ..tenta_pool_runtime::WorkingParts::default()
     }
 }
 
 /// **The page-locked buffers of an engine of `shape` over `limits`**, one entry a registration: a chained round's staging,
-/// pick slots and turn pages ([`chain`]), the page that a pass's embedded rows leave the host from ([`embed`]) and the
-/// rotary table.
+/// pick slots and turn pages ([`chain`]), the page that a pass's embedded rows leave the host from ([`embed`]), the
+/// rotary table and, on an engine that `moves_images` (one card under the one budget), the card transfer's staging banks.
 #[must_use]
-pub(crate) fn pinned_pieces(shape: &StreamEngineShape, limits: &EngineLimits) -> Vec<u64> {
+pub(crate) fn pinned_pieces(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+    moves_images: bool,
+) -> Vec<u64> {
     let mut pieces = chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape));
     pieces.extend(embed::page_bytes(shape, limits).map(|bytes| bytes as u64));
     pieces.push(rotary_table_bytes(shape, limits));
+    if moves_images {
+        pieces.extend([STREAM_BANK_BYTES as u64; STREAM_BANKS]);
+    }
     pieces
 }
 
@@ -2026,7 +2034,8 @@ impl NvidiaStreamEngine {
             t,
             limits.logit_rows().min(STREAM_MAX_ROWS),
         )?;
-        let transfer = crate::engine::transfer::TransferJobs::new(card, false)
+        // one card's engine under the one budget moves images (groups 30, 43 and 44); a stage and a rank move none
+        let transfer = crate::engine::transfer::TransferJobs::new(card, one_budget)
             .map_err(|refusal| EngineError(format!("the card's transfer side: {refusal:?}")))?;
         let page_bytes = shape.page_bytes(state_format);
         let embedded = embed::EmbeddedRows::new(card, &shape, &limits)?;

@@ -166,42 +166,60 @@ pub fn image_pieces<R: Resolve + ?Sized>(
             (*values, value_block, key_block * blocks),
         ];
         for (arena, block_bytes, stream) in streams {
-            let mut index = 0;
-            for (first, count) in runs {
-                let mut image = layer * layer_bytes + stream + index * block_bytes;
-                let run_bytes = count * block_bytes;
-                let run = u32::try_from(*count).map_err(|_| CodecError::Unresolved)?;
-                let mut resolved = 0_usize;
-                for (_, length) in resolve.pieces(arena, *first, run) {
-                    let length = usize::try_from(length).map_err(|_| CodecError::Unresolved)?;
-                    if length == 0 {
-                        return Err(CodecError::Unresolved);
-                    }
-                    // the block this piece starts in, and its offset there
-                    let block = u32::try_from(resolved / block_bytes)
-                        .ok()
-                        .and_then(|past| first.checked_add(past))
-                        .ok_or(CodecError::Unresolved)?;
-                    pieces.push(ImagePiece {
-                        image,
-                        place: Loc::Block {
-                            arena,
-                            block,
-                            offset: (resolved % block_bytes) as u64,
-                        },
-                        bytes: length,
-                    });
-                    image += length;
-                    resolved += length;
-                }
-                if resolved != run_bytes {
-                    return Err(CodecError::Unresolved);
-                }
-                index += count;
-            }
+            let at = layer * layer_bytes + stream;
+            arena_pieces(resolve, arena, runs, block_bytes, at, &mut pieces)?;
         }
     }
     Ok((pieces, bytes))
+}
+
+/// **The pieces of one arena's blocks of `runs`**, `block_bytes` each, laid from `at` on in image order behind `pieces`;
+/// answers the byte behind the last.
+///
+/// # Errors
+/// [`CodecError::Unresolved`] for a run whose pieces are not its bytes, [`CodecError::ImageTooLarge`].
+pub fn arena_pieces<R: Resolve + ?Sized>(
+    resolve: &R,
+    arena: ArenaId,
+    runs: &[(u32, usize)],
+    block_bytes: usize,
+    at: usize,
+    pieces: &mut Vec<ImagePiece>,
+) -> Result<usize, CodecError> {
+    let mut image = at;
+    for (first, count) in runs {
+        let run_bytes = count
+            .checked_mul(block_bytes)
+            .ok_or(CodecError::ImageTooLarge)?;
+        let run = u32::try_from(*count).map_err(|_| CodecError::Unresolved)?;
+        let mut resolved = 0_usize;
+        for (_, length) in resolve.pieces(arena, *first, run) {
+            let length = usize::try_from(length).map_err(|_| CodecError::Unresolved)?;
+            if length == 0 {
+                return Err(CodecError::Unresolved);
+            }
+            // the block this piece starts in, and its offset there
+            let block = u32::try_from(resolved / block_bytes)
+                .ok()
+                .and_then(|past| first.checked_add(past))
+                .ok_or(CodecError::Unresolved)?;
+            pieces.push(ImagePiece {
+                image,
+                place: Loc::Block {
+                    arena,
+                    block,
+                    offset: (resolved % block_bytes) as u64,
+                },
+                bytes: length,
+            });
+            image += length;
+            resolved += length;
+        }
+        if resolved != run_bytes {
+            return Err(CodecError::Unresolved);
+        }
+    }
+    Ok(image)
 }
 
 /// **Whether `pieces` lie in `[0, bytes)` in image order without an overlap**, each holding a byte.

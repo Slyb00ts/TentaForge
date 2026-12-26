@@ -1765,7 +1765,7 @@ impl Engine {
         let (row, layers) = (ring_plane_bytes(shape), shape.layers);
         let mut pool = Vec::with_capacity(count);
         'rings: for _ in 0..count {
-            let free = self.card.free_memory().map_err(fail)?;
+            let free = self.card.measured_free_memory().map_err(fail)?;
             if free < (2 * layers * row) as u64 + DFLASH_RING_RESERVE_BYTES {
                 break;
             }

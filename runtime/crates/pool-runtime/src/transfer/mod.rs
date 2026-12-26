@@ -42,9 +42,9 @@ pub use book::{
     read_regions, registered_bytes_most, write_header_window, write_regions,
 };
 pub use codec::{
-    CodecError, CopyDirection, HostSpan, ImagePiece, block_runs, card_ranges, clip_pieces,
-    copy_cut, device_window_part, image_pieces, kv_image_bytes, part_spans, piece_ranges,
-    pieces_cover, pieces_ordered, span_copies, window_cut,
+    CodecError, CopyDirection, HostSpan, ImagePiece, arena_pieces, block_runs, card_ranges,
+    clip_pieces, copy_cut, device_window_part, image_pieces, kv_image_bytes, part_spans,
+    piece_ranges, pieces_cover, pieces_ordered, span_copies, window_cut,
 };
 pub use cursor::{ImportWindows, copy_window, write_window};
 pub use image::{

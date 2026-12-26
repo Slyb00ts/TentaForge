@@ -6,7 +6,7 @@
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 cargo test -p tenta-backend-nvidia --features nvidia --lib -- --ignored card_tests
 // =============================================================================
 
-use super::super::ServedModel;
+use super::super::{ServedModel, StepEngine};
 use crate::engine::{Engine, EngineLimits};
 use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::{
@@ -36,12 +36,12 @@ struct Page([u8; PAGE]);
 /// **A registered region holding `bytes` from one page in**: zeroed host pages, never freed, handed over as the host's
 /// region rule asks (no reference of the test's reaches them past the registration); the test reads and writes them
 /// through the registration's own host slice, which refuses a range a copy in flight names.
-struct Region {
+pub(super) struct Region {
     id: u64,
 }
 
 impl Region {
-    fn register(served: &mut ServedModel<Engine>, bytes: usize) -> Self {
+    pub(super) fn register<E: StepEngine>(served: &mut ServedModel<E>, bytes: usize) -> Self {
         let pages = (bytes + 2 * PAGE).div_ceil(PAGE);
         let leaked: &'static mut [Page] =
             Box::leak(vec![Page([0; PAGE]); pages].into_boxed_slice());
@@ -57,7 +57,7 @@ impl Region {
     }
 
     /// The segment of `length` bytes at `at` past the region's first page.
-    fn segment(&self, at: usize, length: usize) -> TransferSegmentRepr {
+    pub(super) fn segment(&self, at: usize, length: usize) -> TransferSegmentRepr {
         TransferSegmentRepr {
             region: self.id,
             offset: (PAGE + at) as u64,
@@ -66,14 +66,15 @@ impl Region {
     }
 
     /// The registration's bytes `[PAGE + at, PAGE + at + length)` handed to `body`.
-    fn with_bytes<R>(
+    fn with_bytes<E: StepEngine, R>(
         &self,
-        served: &mut ServedModel<Engine>,
+        served: &mut ServedModel<E>,
         (at, length): (usize, usize),
         body: impl FnOnce(&mut [u8]) -> R,
     ) -> R {
         let from = (PAGE + at) as u64;
-        let mut lender = served.engine.card_transfer();
+        let mut lender =
+            StepEngine::card_transfer(&mut served.engine).expect("an engine that moves images");
         let bytes = lender
             .regions()
             .host_slice(HostRegionId(self.id), from..from + length as u64)
@@ -82,17 +83,27 @@ impl Region {
     }
 
     /// The `length` bytes at `at` past the first page.
-    fn read(&self, served: &mut ServedModel<Engine>, at: usize, length: usize) -> Vec<u8> {
+    pub(super) fn read<E: StepEngine>(
+        &self,
+        served: &mut ServedModel<E>,
+        at: usize,
+        length: usize,
+    ) -> Vec<u8> {
         self.with_bytes(served, (at, length), |bytes| bytes.to_vec())
     }
 
-    fn write(&self, served: &mut ServedModel<Engine>, at: usize, source: &[u8]) {
+    pub(super) fn write<E: StepEngine>(
+        &self,
+        served: &mut ServedModel<E>,
+        at: usize,
+        source: &[u8],
+    ) {
         self.with_bytes(served, (at, source.len()), |bytes| {
             bytes.copy_from_slice(source);
         });
     }
 
-    fn unregister(self, served: &mut ServedModel<Engine>) {
+    pub(super) fn unregister<E: StepEngine>(self, served: &mut ServedModel<E>) {
         served
             .unregister_region(self.id)
             .expect("the region given back");
@@ -142,7 +153,7 @@ fn served_model(
     (card, served)
 }
 
-fn share_of(slot: u32, handle: u64, positions: u64) -> PrefixShareRepr {
+pub(super) fn share_of(slot: u32, handle: u64, positions: u64) -> PrefixShareRepr {
     PrefixShareRepr {
         struct_size: std::mem::size_of::<PrefixShareRepr>(),
         security: SecurityEnvelope {
@@ -161,7 +172,11 @@ fn share_of(slot: u32, handle: u64, positions: u64) -> PrefixShareRepr {
     }
 }
 
-fn transfer_of(share: PrefixShareRepr, offset: u64, image_bytes: u64) -> PrefixTransferRepr {
+pub(super) fn transfer_of(
+    share: PrefixShareRepr,
+    offset: u64,
+    image_bytes: u64,
+) -> PrefixTransferRepr {
     PrefixTransferRepr {
         struct_size: std::mem::size_of::<PrefixTransferRepr>(),
         share,
@@ -171,7 +186,13 @@ fn transfer_of(share: PrefixShareRepr, offset: u64, image_bytes: u64) -> PrefixT
 }
 
 /// A seat image word over `slot`'s whole context of `len` positions.
-fn seat_image(slot: u32, len: u64, offset: u64, image_bytes: u64, flags: u32) -> SeatImageRepr {
+pub(super) fn seat_image(
+    slot: u32,
+    len: u64,
+    offset: u64,
+    image_bytes: u64,
+    flags: u32,
+) -> SeatImageRepr {
     SeatImageRepr {
         struct_size: std::mem::size_of::<SeatImageRepr>(),
         seat: SeatContextRepr {
@@ -215,7 +236,7 @@ fn prompt(len: u32) -> Vec<u32> {
 
 /// **Polls `ticket` until it is no longer pending** (at most two minutes) and asserts it is done, every poll's bytes
 /// within the move's `bytes`.
-fn wait_done(served: &mut ServedModel<Engine>, ticket: u64, bytes: u64) {
+fn wait_done<E: StepEngine>(served: &mut ServedModel<E>, ticket: u64, bytes: u64) {
     let started = Instant::now();
     loop {
         let (state, refusal) = served.poll_transfer(ticket).expect("a poll");
@@ -234,7 +255,11 @@ fn wait_done(served: &mut ServedModel<Engine>, ticket: u64, bytes: u64) {
 }
 
 /// `ticket` waited out and collected, its answer landed.
-fn collect_landed(served: &mut ServedModel<Engine>, ticket: u64, bytes: u64) -> TransferAnswerRepr {
+pub(super) fn collect_landed<E: StepEngine>(
+    served: &mut ServedModel<E>,
+    ticket: u64,
+    bytes: u64,
+) -> TransferAnswerRepr {
     wait_done(served, ticket, bytes);
     let (answer, refusal) = served.collect_transfer(ticket).expect("a collect");
     assert_eq!(answer.landed, 1, "{answer:?}: {refusal:?}");
@@ -242,8 +267,8 @@ fn collect_landed(served: &mut ServedModel<Engine>, ticket: u64, bytes: u64) -> 
 }
 
 /// **Seat `slot`'s whole image (`len` positions) read by group 43's windows** after its query.
-fn seat_image_synchronously(
-    served: &mut ServedModel<Engine>,
+pub(super) fn seat_image_synchronously<E: StepEngine>(
+    served: &mut ServedModel<E>,
     slot: u32,
     len: u64,
     flags: u32,
@@ -268,8 +293,8 @@ fn seat_image_synchronously(
 
 /// **Seat `slot`'s whole image of `size` bytes exported through group 44 under `ticket`** into a registered region;
 /// answers the region's bytes once the move is collected.
-fn seat_image_asynchronously(
-    served: &mut ServedModel<Engine>,
+pub(super) fn seat_image_asynchronously<E: StepEngine>(
+    served: &mut ServedModel<E>,
     (slot, len, flags): (u32, u64, u32),
     size: u64,
     ticket: u64,
