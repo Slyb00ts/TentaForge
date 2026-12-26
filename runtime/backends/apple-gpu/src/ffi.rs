@@ -1580,6 +1580,8 @@ mod metal {
                     self.earlier.len()
                 ));
             };
+            #[cfg(test)]
+            waits::add(0);
             let _pool = Pool::push();
             // SAFETY: waiting takes no arguments and answers nothing; the state queries answer `NSUInteger` and `id`.
             unsafe {
@@ -1605,6 +1607,8 @@ mod metal {
             let Some(last) = self.earlier.last() else {
                 return Ok(());
             };
+            #[cfg(test)]
+            waits::add(0);
             let _pool = Pool::push();
             // SAFETY: waiting takes no arguments and answers nothing; the state queries answer `NSUInteger` and `id`.
             unsafe {
@@ -1666,6 +1670,8 @@ mod metal {
                 return;
             }
             self.open = false;
+            #[cfg(test)]
+            waits::add(1);
             // SAFETY: ending, committing and waiting take no arguments and answer nothing; a
             // queue runs its command buffers in order, so the last one's completion is every one's,
             // and each is waited on all the same.
@@ -1720,6 +1726,8 @@ mod metal {
                 return None;
             }
             self.waited = true;
+            #[cfg(test)]
+            waits::add(self.commands.len());
             let _pool = Pool::push();
             for command in &self.commands {
                 // SAFETY: waiting takes no arguments and answers nothing; waiting on a finished buffer returns at once.
@@ -1787,6 +1795,26 @@ mod metal {
         /// The device never outlives the handle: a handle dropped unfinished is waited on.
         fn drop(&mut self) {
             self.wait();
+        }
+    }
+
+    /// **What a test's thread waited for**: the command buffers it committed and the times it stood still for them.
+    #[cfg(test)]
+    pub(crate) mod waits {
+        use std::cell::Cell;
+
+        thread_local! {
+            static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        /// One wait, for `buffers` command buffers nobody waited for before.
+        pub(super) fn add(buffers: usize) {
+            TAKEN.with(|own| own.set((own.get().0 + buffers, own.get().1 + 1)));
+        }
+
+        /// The command buffers and the waits since the last call.
+        pub(crate) fn taken() -> (usize, usize) {
+            TAKEN.with(|own| own.replace((0, 0)))
         }
     }
 

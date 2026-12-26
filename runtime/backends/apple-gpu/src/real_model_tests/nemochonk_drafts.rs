@@ -320,6 +320,17 @@ pub(super) fn with_its_own_head() {
         let [own] = own;
         own.ids[..ANSWERS].to_vec()
     });
+    // a request that ended leaves its seat warm, its drafting record with it: the texts below are told alone beside one, as a server's
+    // second request is
+    //
+    // **Mutation:** make a draft behind a verify only where one seat holds a record: none of them is
+    let mut idle = [Telling::begin(&mut stepping, 0, &prompts[0])];
+    while !idle[0].told() {
+        round(&mut stepping, &mut idle);
+    }
+    let holds = with_nano(&mut stepping, |engine| engine.holds_drafting(0));
+    report.holds(holds, || "the idle seat holds no record".to_owned());
+
     // alone a seat's drafts are made behind its verifies; with those dropped each runs when it is asked for, behind the commit of
     // the rows the target took and no other. Both are the same drafts: one made behind a verify reads no row it refused, and
     // where the rows are drawn it knows the draws the target kept and none to come. The last text's ring is full on its way
@@ -340,10 +351,17 @@ pub(super) fn with_its_own_head() {
         }
         let before = with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind));
         let (started, mut drafts) = (Instant::now(), 0.);
+        let mut waited = Vec::new();
         while !own[0].told() {
+            let _ = crate::ffi::waits::taken();
             drafts += round(&mut stepping, &mut own) * 1e3;
+            waited.push(crate::ffi::waits::taken());
             with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind));
         }
+        // the first round's draft has no verify before it; in every other round the host stands still for the device once
+        report.holds(!behind || waited[1..].iter().all(|own| own.1 == 1), || {
+            format!("rounds of more than one wait, (command buffers, waits) each: {waited:?}")
+        });
         let took = started.elapsed().as_secs_f64() * 1e3;
         let [own] = own;
         let asked = own.proposed.iter().map(Vec::len).sum::<usize>() as f64 / own.rounds as f64;

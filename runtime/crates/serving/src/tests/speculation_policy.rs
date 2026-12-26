@@ -373,8 +373,15 @@ fn thirty_two_clients_asked_again_stay_within_the_rounds_calls() {
 }
 
 /// What one marked-or-not scripted run answered: the committed tokens by slot, every verify pass, what speculation and
-/// the round gate counted, and how many picks the executor handed out.
-type MarkedRun = (Run, Option<crate::execute::SpeculationCounts>, u64, u64);
+/// the round gate counted, how many picks the executor handed out, how many of them it had swept into a verify pass, and how
+/// many plain steps it answered with a whole row.
+type MarkedRun = (
+    Run,
+    Option<crate::execute::SpeculationCounts>,
+    u64,
+    u64,
+    u64,
+);
 
 /// [`scripted`] over an executor that answers a marked seat with its pick or not (`picking`), returning the
 /// speculation tally as well.
@@ -433,7 +440,8 @@ fn scripted_marked(
     let counts = world.runtime.speculation_counts();
     let picks = world.steps.borrow().picks_delivered;
     let swept = world.steps.borrow().swept_marked;
-    ((answers, passes), counts, picks, swept)
+    let decoded = world.steps.borrow().decoded.len() as u64;
+    ((answers, passes), counts, picks, swept, decoded - picks)
 }
 
 /// **A marked seat's plain steps and its prompt-lookup verify rounds commit the unmarked road's tokens and count the
@@ -441,10 +449,12 @@ fn scripted_marked(
 /// position and cut off by the end of the sequence (a seat that ends with a draft pending) run at one seat and at
 /// several, with the executor answering a marked seat with the pick of its row or not. The committed tokens, every verify
 /// pass, the verify steps, the drafted, accepted and row counts and the round gate's plain and verify rounds, which are
-/// what the gate prices from, are equal with the mark on and off; and the marked runs really took the pick road.
+/// what the gate prices from, are equal with the mark on and off; and the marked runs really took the pick road, in every
+/// plain step, the one right behind a verify too.
 ///
 /// **Mutation.** Hand a seat a pick of the wrong token (the highest index of a tie), or mark a seat during its walk:
-/// a request commits another token or a verify pass differs.
+/// a request commits another token or a verify pass differs. Leave a seat unmarked while the places of its last verify's rows
+/// stand, though each was read: the step behind that verify is answered with a row.
 #[test]
 fn a_marked_seat_commits_the_unmarked_tokens_and_leaves_the_speculation_tally_alone() {
     // (scripts, where each seat drafts wrong, row price and round price): cheap rounds draft everywhere, dear ones make the
@@ -483,6 +493,7 @@ fn a_marked_seat_commits_the_unmarked_tokens_and_leaves_the_speculation_tally_al
         let plain = scripted_marked(&scripts, &wrong, prices, false);
         let marked = scripted_marked(&scripts, &wrong, prices, true);
         assert_eq!(plain.2, 0, "the unmarked run took the pick road");
+        assert_eq!(marked.4, 0, "plain steps of marked seats read a row");
         assert_eq!(
             marked.0,
             plain.0,
@@ -515,6 +526,19 @@ fn a_marked_seat_commits_the_unmarked_tokens_and_leaves_the_speculation_tally_al
         swept,
         "no marked seat was swept into a verify pass as a run of one beside a drafted run, so the sweep path was never taken"
     );
+}
+
+/// **A step may be answered with the device's pick once every row of the verify before it was read**, and no sooner: a row that
+/// is left is the next step's own answer.
+///
+/// **Mutation.** Ask whether the places are gone, and no step behind a verify is; answer yes always, and a seat in its walk is.
+#[test]
+fn a_verify_is_read_once_no_row_of_it_is_left() {
+    let read = crate::execute::verified_rows_read_for_test;
+    assert!(read(&[]), "no verify");
+    assert!(read(&[false, false, false]), "places of rows taken");
+    assert!(!read(&[false, false, true]), "the last row is left");
+    assert!(!read(&[true]), "a row nobody took");
 }
 
 /// What a verify-pick run left behind: the answers and passes, the speculation counts, the slots of the runs answered with

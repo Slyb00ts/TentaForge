@@ -18581,6 +18581,11 @@ struct VerifiedRows {
 }
 
 impl VerifiedRows {
+    /// Whether every row of the verify was taken: the places stay until the next step forgets them.
+    fn is_read(&self) -> bool {
+        self.rows.iter().all(Option::is_none)
+    }
+
     /// The row computed for exactly this position and continuation, taken out, or `None`.
     fn take(&mut self, position: u64, continuation: &[u32]) -> Option<DecodedRow> {
         let base = usize::try_from(self.base).ok()?;
@@ -18593,6 +18598,19 @@ impl VerifiedRows {
         }
         self.rows.get_mut(offset)?.take()
     }
+}
+
+/// Whether a verify whose rows stand as `left` (a place each, `true` where nobody has read it) has been read.
+#[cfg(test)]
+pub(crate) fn verified_rows_read_for_test(left: &[bool]) -> bool {
+    let rows = left
+        .iter()
+        .map(|own| own.then(|| DecodedRow::Row(Vec::new())));
+    VerifiedRows {
+        rows: rows.collect(),
+        ..VerifiedRows::default()
+    }
+    .is_read()
 }
 
 /// **What one publication from a seat names**: the seat, the tokens it publishes (a whole number of
@@ -21288,8 +21306,8 @@ impl FlowBackend for ExecutorBackend {
     fn pending_draft(&self, position: u64, continuation: &[u32]) -> Vec<u32> {
         let draft = self.draft_of(position, continuation, true);
         // **Whether the next step may be answered with the device's pick** (ADR-0063): the program selects only the
-        // peak, and the seat is not mid-walk (no verified rows pending) and has nothing drafted for it, so its step is a
-        // plain one and nothing after it reads its row. Said where the gather has just asked what the seat would draft,
+        // peak, and the seat is not mid-walk (no verified row is left to read) and has nothing drafted for it, so its step is
+        // a plain one and nothing after it reads its row. Said where the gather has just asked what the seat would draft,
         // after the draft is made (a drafter's proposal borrows the executor), so no draft is asked for twice.
         if self.argmax
             && let Ok(mut executor) = self.executor.try_borrow_mut()
@@ -21298,7 +21316,7 @@ impl FlowBackend for ExecutorBackend {
                 && self
                     .speculation
                     .as_ref()
-                    .is_none_or(|speculation| speculation.verified.rows.is_empty());
+                    .is_none_or(|speculation| speculation.verified.is_read());
             executor.select_row_argmax(self.slot, plain);
         }
         draft

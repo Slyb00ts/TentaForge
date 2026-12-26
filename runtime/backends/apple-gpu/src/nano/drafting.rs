@@ -10,9 +10,10 @@
 //! device chooses each token and lays the next row of it, so the host waits once. The draft ends where the head is unsure, and may
 //! be empty.
 //!
-//! **A seat that drafts alone has its next draft made behind its verify, in the same call**
+//! **A seat alone in its pass has its next draft made behind its verify, in the same call**
 //! ([`super::on_device::AheadDraft`]), or behind its plain step where the last draft was empty: the device knows its own picks
-//! first. When the seat asks, that draft answers, if it is the one asked for; otherwise one runs.
+//! first. When the seat asks, that draft answers, if it is the one asked for; otherwise one runs. A seat with such a draft asks for
+//! nobody beside it: a request that ended leaves its seat warm, record and all, and a pass for that one would be a call of its own.
 //!
 //! What a seat keeps on the device is one record of the pool's: the head's rows ([`RING_BYTES`]) and the room a verify's rows
 //! wait in. It is taken with the promise a request begins with, or with its first draft where no seat had drafted before, and goes
@@ -410,7 +411,10 @@ impl NanoEngine {
             (!own.waiting.room.is_empty() && own.can_draft(held)).then_some(held)
         });
         let able = able.collect::<Vec<_>>();
-        asks.extend(drafted_beside(&mut self.seats, seat, &able, STEP_ROWS));
+        // a draft made behind the seat's verify answers without a pass, so none runs for the others either
+        if self.seats[seat].drafting.behind.is_none() {
+            asks.extend(drafted_beside(&mut self.seats, seat, &able, STEP_ROWS));
+        }
         let begun = HeadDraft::begin(&mut self.seats, asks);
         let (mut draft, parts) = begun.ok_or(AppleRefusal::OutOfRange)?;
         match self.pass(device, arena, &parts) {

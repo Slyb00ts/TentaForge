@@ -1460,9 +1460,9 @@ impl NanoEngine {
         };
         let kind = self.kind();
         let drafts = self.head.is_some();
-        // a seat that drafts alone has its next draft in the call of its verify; several share the passes of one
-        let holding = self.seats.iter().filter(|own| !own.waiting.room.is_empty());
-        let mut head = self.head.as_mut().filter(|_| holding.count() == 1);
+        // a seat alone in its pass has its next draft in the call of its verify, whatever records idle seats hold; several share
+        // the passes of one
+        let mut head = self.head.as_mut();
         let mut ahead = None;
         let mut seats = self.seats.iter_mut().map(Some).collect::<Vec<_>>();
         let mut walked = self.walked.iter_mut();
