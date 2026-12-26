@@ -9620,17 +9620,17 @@ pub(crate) mod drafter_sizing_tests {
                 + CAPTURE;
             // the passes' buffers at their widest (the backend's lists, held to the engine by its card tests), both sets
             // kept from pass to pass: the follow of a whole prompt pass with the rows it captured (58,343,424 B at this
-            // test's 256-row pass) and the draft pass of the pool's rings (10,518,528 B at one ring, 83,345,408 B at
-            // eight, each with the never-proposed list's page), the capture less the target's placeholder page its scratch already holds; the 384 MiB allowance
+            // test's 256-row pass) and the draft pass of the pool's rings (10,534,912 B at one ring, 83,410,944 B at
+            // eight, the logits in three buffers, each with the never-proposed list's page), the capture less the target's placeholder page its scratch already holds; the 384 MiB allowance
             // they replaced was 402,653,184 B
             let working =
                 apple_dspine::dflash_working_bytes(&shape, seats as usize, prefill_chunk_tokens());
             assert_eq!(
                 working,
                 match seats {
-                    1 => 68_845_568,
-                    3 => 89_669_632,
-                    _ => 141_672_448,
+                    1 => 68_861_952,
+                    3 => 89_686_016,
+                    _ => 141_737_984,
                 },
                 "{seats} seats"
             );
