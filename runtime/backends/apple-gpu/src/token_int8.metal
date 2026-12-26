@@ -83,12 +83,18 @@ static inline float2 ti8_header_terms(uint4 head) {
 struct TokenInt8QuantizeParams {
     uint tokens;
     uint columns;
+    // not zero: the split codes of `token_int8_q4k_native` are written behind the pass's codes
+    uint split;
 };
 
 constant uint TI8_QUANTIZE_THREADS = 256;
 
 // **A token's row quantised** (`quantize_token_int8`): one threadgroup of 256 a token. The row's largest magnitude is
 // taken first (a NaN kept), then each SIMD group codes whole runs, a lane eight values, and sums a run's codes exactly.
+//
+// **The split codes** (`params.split`): two rows a token of `max(c, 0)` and `max(-c, 0)`, each chunk of 64 in the order
+// of a `Q4_K` block's nibbles (byte `j` holds codes `j` and `j + 32`), so the units multiply the file's own bytes. A lane
+// and the one 32 codes on hold sixteen neighbours of that order between them: one writes the first row, one the second.
 kernel void token_int8_quantize(device const float *input [[buffer(0)]],
                                 device char *codes [[buffer(1)]],
                                 device int *run_sums [[buffer(2)]],
@@ -130,6 +136,21 @@ kernel void token_int8_quantize(device const float *input [[buffer(0)]],
         device char4 *out = (device char4 *)(codes + ulong(token) * columns + at);
         out[0] = char4(c0);
         out[1] = char4(c1);
+        if (params.split != 0) {
+            const char4 near0 = char4(simd_shuffle_xor(c0, ushort(4)));
+            const char4 near1 = char4(simd_shuffle_xor(c1, ushort(4)));
+            const bool second = (lane & 4u) != 0;
+            const char4 low0 = second ? near0 : char4(c0), high0 = second ? char4(c0) : near0;
+            const char4 low1 = second ? near1 : char4(c1), high1 = second ? char4(c1) : near1;
+            char4 four[4] = {char4(low0.x, high0.x, low0.y, high0.y), char4(low0.z, high0.z, low0.w, high0.w),
+                             char4(low1.x, high1.x, low1.y, high1.y), char4(low1.z, high1.z, low1.w, high1.w)};
+            device uchar4 *signs = (device uchar4 *)(codes + ulong(params.tokens) * columns +
+                                                     (2 * ulong(token) + (second ? 1 : 0)) * columns + b * TI8_RUN +
+                                                     64 * (lane / 8) + 16 * (lane % 4));
+            _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
+                signs[i] = uchar4(max(second ? -four[i] : four[i], char4(0)));
+            }
+        }
         const int total = simd_sum(c0.x + c0.y + c0.z + c0.w + c1.x + c1.y + c1.z + c1.w);
         if (lane == 0) {
             run_sums[ulong(token) * runs + b] = total;
@@ -413,3 +434,110 @@ TI8_GEMM("token_int8_q4k_gemm_32_16", 32, 16, true)
 TI8_GEMM("token_int8_q4k_gemm_32_32", 32, 32, true)
 TI8_GEMM("token_int8_q4k_gemm_64_64", 64, 64, false)
 TI8_GEMM("token_int8_q4k_gemm_128_64", 128, 64, false)
+
+// **The few-token product over the file's own nibbles** (two to eight tokens, sixteen weight rows a tile): the matrix
+// units read a block's 128 code bytes as 256 `uint4` where they lie, so nothing is unpacked or staged, and a token is two
+// rows of `uint8`, its codes above zero and those below with their sign turned (the quantiser's split codes). A run's dot
+// is the difference of two exact `int32` sums, so it is the definition's in any order. `S` SIMD groups take a tile's runs
+// in turn, and behind each turn every thread runs the chain of its own answers over the turn's runs in K order: no bit
+// follows `S`. (The units' 4-bit operand is Apple's, `MPPTensorOpsMatMul2d.h`; it takes no `int8` by `uint4`, hence the
+// two rows.)
+constant uint TI8_NATIVE_TOKENS = 8;
+constant uint TI8_NATIVE_ROWS = 16;
+
+template <uint S>
+kernel void token_int8_q4k_native(device const uchar *weights [[buffer(0)]],
+                                  device const uchar *act [[buffer(1)]],
+                                  device const int *run_sums [[buffer(2)]],
+                                  device const float *scales [[buffer(3)]],
+                                  device float *output [[buffer(4)]],
+                                  constant TokenInt8ProductParams &params [[buffer(5)]],
+                                  uint tile [[threadgroup_position_in_grid]],
+                                  uint side [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint thread_index [[thread_index_in_threadgroup]]) {
+    constexpr uint BM = 2 * TI8_NATIVE_TOKENS;
+    constexpr uint BN = TI8_NATIVE_ROWS;
+    constexpr uint CAP = BM * BN / 32;
+    constexpr uint THREADS = 32 * S;
+    constexpr uint OWN = TI8_NATIVE_TOKENS * BN / THREADS;
+    static_assert(OWN * THREADS == TI8_NATIVE_TOKENS * BN, "every thread runs as many chains");
+    // two turns of each: the writers of a turn never touch what the turn before is still read from
+    threadgroup int dots[2][S][BM * BN];
+    threadgroup float2 run_terms[2][S][BN];
+
+    const uint first_row = tile * BN;
+    const uint runs = params.columns / TI8_RUN;
+    const uint nibbles = runs * 2 * TI8_BLOCK_BYTES;
+    constexpr auto descriptor =
+        matmul2d_descriptor(BM, BN, TI8_RUN, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<descriptor, execution_simdgroup> op;
+    tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> split_codes(
+        (device uint8_t *)act + ulong(params.tokens) * params.columns,
+        dextents<int32_t, 2>(int32_t(params.columns), int32_t(2 * params.tokens)),
+        array<int32_t, 2>{1, int32_t(params.columns)});
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> plane(
+        (device uchar *)weights, dextents<int32_t, 2>(int32_t(nibbles), int32_t(params.rows)),
+        array<int32_t, 2>{1, int32_t(nibbles)});
+    auto a0 = split_codes.slice(0, 0);
+    auto w0 = plane.slice(0, 0);
+    auto sums = op.template get_destination_cooperative_tensor<decltype(a0), decltype(w0), int32_t>();
+    ushort answer_of[CAP];
+    _Pragma("unroll") for (uint e = 0; e < CAP; ++e) {
+        const auto index = sums.get_multidimensional_index(e);
+        answer_of[e] = ushort(index[1] * BN + index[0]);
+    }
+    float acc[OWN];
+    _Pragma("unroll") for (uint i = 0; i < OWN; ++i) {
+        acc[i] = 0.0f;
+    }
+    for (uint turn = 0; turn < runs; turn += S) {
+        const uint now = (turn / S) & 1;
+        // a side past the last run reads the last one and is left out of the chain
+        const uint b = min(turn + side, runs - 1);
+        auto a = split_codes.slice(int32_t(b * TI8_RUN), 0);
+        auto w = plane.slice(int32_t(b * 2 * TI8_BLOCK_BYTES + 32), int32_t(first_row));
+        op.run(a, w, sums);
+        _Pragma("unroll") for (uint e = 0; e < CAP; ++e) {
+            dots[now][side][answer_of[e]] = sums[e];
+        }
+        if (lane < BN) {
+            const uint row = min(first_row + lane, params.rows - 1);
+            device const uchar *block = weights + (ulong(row) * runs + b) * TI8_BLOCK_BYTES;
+            run_terms[now][side][lane] = ti8_header_terms(uint4(*(device const packed_uint4 *)block));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("unroll") for (uint i = 0; i < OWN; ++i) {
+            const uint answer = thread_index + i * THREADS;
+            const uint row = answer % BN;
+            const uint token = answer / BN;
+            const ulong sums_at = ulong(min(token, params.tokens - 1)) * runs + turn;
+            _Pragma("unroll") for (uint g = 0; g < S; ++g) {
+                if (turn + g < runs) {
+                    const float2 terms = run_terms[now][g][row];
+                    const int dot_run = dots[now][g][2 * token * BN + row] - dots[now][g][(2 * token + 1) * BN + row];
+                    acc[i] = fma(terms.x, float(dot_run), acc[i]);
+                    acc[i] = fma(terms.y, float(run_sums[sums_at + g]), acc[i]);
+                }
+            }
+        }
+    }
+    _Pragma("unroll") for (uint i = 0; i < OWN; ++i) {
+        const uint answer = thread_index + i * THREADS;
+        const uint row = first_row + answer % BN;
+        const uint token = answer / BN;
+        if (token < params.tokens && row < params.rows) {
+            output[ulong(token) * params.rows + row] = acc[i] * scales[token];
+        }
+    }
+}
+
+#define TI8_NATIVE(name, s)                                                                                 \
+    template [[host_name(name)]] kernel void token_int8_q4k_native<s>(                                      \
+        device const uchar *weights [[buffer(0)]], device const uchar *act [[buffer(1)]],                   \
+        device const int *run_sums [[buffer(2)]], device const float *scales [[buffer(3)]],                 \
+        device float *output [[buffer(4)]], constant TokenInt8ProductParams &params [[buffer(5)]],          \
+        uint tile [[threadgroup_position_in_grid]], uint side [[simdgroup_index_in_threadgroup]],           \
+        uint lane [[thread_index_in_simdgroup]], uint thread_index [[thread_index_in_threadgroup]]);
+TI8_NATIVE("token_int8_q4k_native_2", 2)
+TI8_NATIVE("token_int8_q4k_native_4", 4)

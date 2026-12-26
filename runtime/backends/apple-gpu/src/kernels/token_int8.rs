@@ -14,12 +14,15 @@
 //! **Which kernel.** One token runs the vector product (`token_int8_q4k_vec_t<TB>_l<lanes>`, a weight row's lanes
 //! reading its blocks where they lie and summing each run's dot exactly in `f32`); more run the matrix units
 //! (`token_int8_q4k_gemm_<BM>_<BN>`, each run's 256 codes staged as int8 and multiplied into `int32` in one call), a
-//! tile by the count and the plane ([`TokenInt8Kernel::of`]). No choice moves a bit.
+//! tile by the count and the plane ([`TokenInt8Kernel::of`]). Two to eight tokens run them over the file's own nibbles
+//! (`token_int8_q4k_native_<S>`), against codes the quantiser splits by their sign for such a pass
+//! ([`crate::placement::token_int8_code_bytes`]). No choice moves a bit.
 
 use super::{
     KernelInput, KernelOutput, KernelSet, MetalBinding, MetalDispatch, MetalError, MetalPipeline,
     at_least, fixed_threads, words,
 };
+use crate::placement::{TOKEN_INT8_NATIVE_TOKENS, token_int8_code_bytes};
 use crate::shape::Q4kRunsShape;
 
 /// The Metal source of the token-int8 kernels, compiled after [`super::MPP_SOURCE`] (its MPP headers, `nan_max` and
@@ -36,6 +39,12 @@ const VECTOR_ROW_LANES: [u32; 2] = [8, 32];
 /// tiles of 16 and 32 tokens read the next run's codes while a run's product runs; the 64-row prompt tiles do not.
 const MATRIX_TILES: [(u32, u32); 5] = [(16, 16), (32, 16), (32, 32), (64, 64), (128, 64)];
 
+/// The weight rows of a native tile (`TI8_NATIVE_ROWS` of the source).
+const NATIVE_ROWS: usize = 16;
+
+/// The SIMD groups a native tile deals a row's runs to (`token_int8_q4k_native_<S>`).
+const NATIVE_GROUPS: [u32; 2] = [2, 4];
+
 /// A plane of at most this many rows is narrow: its products have too few rows to fill the device a row a lane group.
 const NARROW_ROWS: u32 = 1024;
 
@@ -45,6 +54,9 @@ const SHORT_ROWS: u32 = 4096;
 
 /// A plane of at least this many rows is a head: its few-token products take the 32-token tile.
 const HEAD_ROWS: u32 = 100_000;
+
+/// A row of at most this many columns has too few runs for four SIMD groups of a native tile: it takes two.
+const FEW_COLUMNS: u32 = 4096;
 
 /// `TI8_VEC_SIMD_GROUPS` of the source: the SIMD groups of a vector product's threadgroup.
 const VECTOR_SIMD_GROUPS: usize = 2;
@@ -59,6 +71,8 @@ pub(super) struct TokenInt8Pipelines {
     vector: Vec<MetalPipeline>,
     /// `token_int8_q4k_gemm_<BM>_<BN>`, by [`MATRIX_TILES`].
     gemm: Vec<MetalPipeline>,
+    /// `token_int8_q4k_native_<S>`, by [`NATIVE_GROUPS`].
+    native: Vec<MetalPipeline>,
 }
 
 impl TokenInt8Pipelines {
@@ -80,6 +94,10 @@ impl TokenInt8Pipelines {
                 .iter()
                 .map(|(tokens, rows)| pipeline(&format!("token_int8_q4k_gemm_{tokens}_{rows}")))
                 .collect::<Result<_, _>>()?,
+            native: NATIVE_GROUPS
+                .iter()
+                .map(|groups| pipeline(&format!("token_int8_q4k_native_{groups}")))
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -92,24 +110,25 @@ pub enum TokenInt8Kernel {
     Vector { tokens: u32, lanes: u32 },
     /// `token_int8_q4k_gemm_<tokens>_<rows>`, a tile of [`MATRIX_TILES`].
     Matrix { tokens: u32, rows: u32 },
+    /// `token_int8_q4k_native_<groups>`: a pass of [`TOKEN_INT8_NATIVE_TOKENS`] over the file's own nibbles, a row's runs dealt to
+    /// `groups` SIMD groups, one of [`NATIVE_GROUPS`].
+    Native { groups: u32 },
 }
 
 impl TokenInt8Kernel {
     /// **The kernel [`KernelSet::token_int8_product`] runs for `tokens` of `shape`**, a function of the shape and the
     /// count alone; every choice gives the same bits. Chosen from `token_int8_tests::token_int8_kernel_grid` on the M5
-    /// Max over Muse Glimmer's shapes (2026-12-19, the vector product's codes made halves by their bits; diagnostic,
-    /// sustained, the least of three grids, ms):
-    /// - one token: the vector product, 8 lanes a row on a short plane (q 6,656 -> 4,096: 0.0307 against 0.0352 at
-    ///   32), 32 lanes elsewhere (k 6,656 -> 256 0.0065 against 0.0144, ffn 0.1355 against 0.1387, down 0.1400 against
-    ///   0.1445, the head 1.277 against 1.293, o a tie at 0.0326; the best matrix tile 0.040 to 1.46);
-    /// - a narrow plane: the vector product, 32 lanes, up to 8 tokens (0.034 at 8 against 0.042), then the 32 x 16 tile
-    ///   to 16 tokens and the 32 x 32 tile past them (512 tokens 0.053 against 0.070 on 128 x 64);
-    /// - two tokens, and three on a short plane: the vector product, 8 lanes (two: q 0.035, o 0.038, ffn 0.157, down
-    ///   0.192, the head 1.34 against 0.043 to 1.59 on the best tile; three: q 0.049 against 0.059, o and down a tie);
-    /// - up to 16 tokens: the 16 x 16 tile (o 0.047, ffn 0.197, down 0.289 at 8 against 0.109 to 0.620 on the vector
-    ///   product), the head the 32 x 16 tile (1.94 against 2.24 on 16 x 16);
-    /// - up to 32 the 32 x 32 tile, up to 64 the 64 x 64 tile (the head 32 x 32: 2.56 against 2.99), and the 128 x 64
-    ///   tile past 64 (ffn 512 tokens 1.48, down 1.57; the 64 x 64 tile 1.53, 1.64).
+    /// Max over Muse Glimmer's shapes (2026-12-26, one grid, diagnostic, sustained, ms):
+    /// - one token: the vector product, 8 lanes a row on a short plane (q 6,656 -> 4,096: 0.033 against 0.035 at 32),
+    ///   32 lanes elsewhere (k 6,656 -> 256 0.007 against 0.015, the head 1.305 against 1.346, the rest ties);
+    /// - a narrow plane: the vector product, 32 lanes, to 3 tokens (0.015 against 0.022), the native tile to 8 (0.021
+    ///   against 0.034), the 32 x 16 tile to 16 and the 32 x 32 tile past them;
+    /// - two tokens: the vector product, 8 lanes (q 0.035 against 0.039 on the native tile, ffn 0.162 against 0.171, the
+    ///   head 1.35 against 1.50), but on a plane that reduces the native tile (down 0.186 against 0.196);
+    /// - 3 to 8 tokens: the native tile (at 8 against the best other: q 0.039 and 0.062, o 0.043 and 0.049, ffn 0.177 and
+    ///   0.212, down 0.196 and 0.300, the head 1.57 and 1.68), over two SIMD groups where a row is short, else four;
+    /// - to 16 tokens the 16 x 16 tile, the head the 32 x 16 tile; to 32 the 32 x 32 tile; to 64 the 64 x 64 tile (the
+    ///   head 32 x 32: 2.71 against 3.01), and past 64 the 128 x 64 tile.
     #[must_use]
     pub fn of(shape: Q4kRunsShape, tokens: u32) -> Self {
         let rows = shape.rows();
@@ -124,20 +143,23 @@ impl TokenInt8Kernel {
         let narrow = rows <= NARROW_ROWS;
         let short = !narrow && rows <= SHORT_ROWS;
         let head = rows >= HEAD_ROWS;
+        let native = |groups: u32| Self::Native { groups };
         if tokens <= 1 {
             vector(if short { 8 } else { 32 })
         } else if narrow {
             match tokens {
-                0..=8 => vector(32),
+                0..=3 => vector(32),
+                4..=8 => native(4),
                 9..=16 => matrix(32, 16),
                 _ => matrix(32, 32),
             }
-        } else if tokens == 2 || (tokens == 3 && short) {
+        } else if tokens == 2 && shape.columns() < 2 * rows {
             vector(8)
         } else {
             match tokens {
-                0..=16 if head => matrix(32, 16),
-                0..=16 => matrix(16, 16),
+                0..=8 => native(if shape.columns() <= FEW_COLUMNS { 2 } else { 4 }),
+                9..=16 if head => matrix(32, 16),
+                9..=16 => matrix(16, 16),
                 17..=32 => matrix(32, 32),
                 33..=64 if head => matrix(32, 32),
                 33..=64 => matrix(64, 64),
@@ -166,7 +188,7 @@ impl KernelSet {
     }
 
     /// **Quantises `tokens` rows of `columns` floats** (`token_int8_quantize`, `tenta_quant::quantize_token_int8`): each
-    /// token's int8 codes in element order, the exact code sum of each run of 256 (`i32`, `tokens × columns / 256`) and
+    /// token's int8 codes in element order (behind them, for a pass of [`TOKEN_INT8_NATIVE_TOKENS`], the split codes), the exact code sum of each run of 256 (`i32`, `tokens × columns / 256`) and
     /// its scale (`f32`, one a token). Refused for no tokens or a width that is not whole runs.
     pub fn token_int8_quantize<'a>(
         &'a self,
@@ -191,7 +213,8 @@ impl KernelSet {
             .checked_mul(columns as usize)
             .ok_or_else(|| refuse(KERNEL, format!("{tokens} x {columns} overflows")))?;
         at_least("input", input.byte_len(), count * 4)?;
-        at_least("codes", codes.byte_len(), count)?;
+        let code_bytes = token_int8_code_bytes(tokens as usize, columns as usize);
+        at_least("codes", codes.byte_len(), code_bytes)?;
         at_least("run_sums", run_sums.byte_len(), count / 256 * 4)?;
         at_least("scales", scales.byte_len(), tokens as usize * 4)?;
         Ok(MetalDispatch::checked(
@@ -201,7 +224,7 @@ impl KernelSet {
                 codes.bind(),
                 run_sums.bind(),
                 scales.bind(),
-                MetalBinding::Inline(words(&[tokens, columns])),
+                MetalBinding::Inline(words(&[tokens, columns, u32::from(code_bytes > count)])),
             ],
             [tokens as usize, 1, 1],
             [fixed_threads(&pipelines.quantize, QUANTIZE_THREADS)?, 1, 1],
@@ -256,7 +279,14 @@ impl KernelSet {
             .checked_mul(columns)
             .ok_or_else(|| refuse(KERNEL, format!("{tokens} x {columns} overflows")))?;
         at_least("weights", weights.byte_len(), shape.weight_bytes())?;
-        at_least("codes", codes.byte_len(), count)?;
+        at_least(
+            "codes",
+            codes.byte_len(),
+            match kernel {
+                TokenInt8Kernel::Native { .. } => token_int8_code_bytes(tokens as usize, columns),
+                _ => count,
+            },
+        )?;
         at_least("run_sums", run_sums.byte_len(), count / 256 * 4)?;
         at_least("scales", scales.byte_len(), tokens as usize * 4)?;
         at_least("output", output.byte_len(), tokens as usize * rows * 4)?;
@@ -307,6 +337,23 @@ impl KernelSet {
                         1,
                     ],
                     tile as usize / 16 * 32,
+                )
+            }
+            TokenInt8Kernel::Native { groups } => {
+                let at = NATIVE_GROUPS
+                    .iter()
+                    .position(|g| *g == groups)
+                    .filter(|_| TOKEN_INT8_NATIVE_TOKENS.contains(&tokens))
+                    .ok_or_else(|| {
+                        refuse(
+                            KERNEL,
+                            format!("no native tile of {groups} SIMD groups for {tokens} tokens"),
+                        )
+                    })?;
+                (
+                    &pipelines.native[at],
+                    [rows.div_ceil(NATIVE_ROWS), 1, 1],
+                    groups as usize * 32,
                 )
             }
         };

@@ -31,6 +31,7 @@ use tenta_quant::{
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
 use crate::kernels::{KernelSet, TokenInt8Kernel};
+use crate::placement::token_int8_code_bytes;
 use crate::shape::Q4kRunsShape;
 
 macro_rules! open {
@@ -229,7 +230,7 @@ fn quantize(opened: (&MetalDevice, &KernelSet), x: &[f32], columns: usize) -> Qu
     let (device, kernels) = opened;
     let tokens = x.len() / columns;
     let input = filled(device, &floats_bytes(x));
-    let mut codes = filled(device, &vec![0x5a; tokens * columns]);
+    let mut codes = filled(device, &vec![0x5a; token_int8_code_bytes(tokens, columns)]);
     let mut sums = filled(device, &vec![0x5a; tokens * columns / 256 * 4]);
     let mut scales = filled(device, &vec![0x5a; tokens * 4]);
     device
@@ -382,6 +383,55 @@ fn the_quantiser_answers_the_definition() {
     }
 }
 
+/// **A pass of two to eight tokens keeps its codes a second time, split by their sign, in the order of a block's
+/// nibbles**: behind the codes, for each token a row of `max(c, 0)` and one of `max(-c, 0)`, byte `2 j` of a chunk of 64
+/// the code `j` and byte `2 j + 1` the code `j + 32`. A pass of one token or nine keeps none and touches nothing there.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_short_pass_keeps_its_codes_split_in_the_order_of_a_block() {
+    let opened = open!();
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0009);
+    for columns in [256_usize, 4096, 6656, 19_968] {
+        let mut rows = edge_rows(&mut numbers, columns);
+        let random = activations(&mut numbers, 5, columns);
+        rows.extend(random.chunks(columns).map(<[f32]>::to_vec));
+        for (tokens, split) in [
+            (1_usize, false),
+            (2, true),
+            (5, true),
+            (8, true),
+            (9, false),
+        ] {
+            let taken = &rows[rows.len() - tokens..];
+            let got = quantize((&opened.device, &opened.kernels), &taken.concat(), columns);
+            let bytes = got.codes.as_bytes();
+            assert_eq!(
+                token_int8_code_bytes(tokens, columns),
+                tokens * columns * if split { 3 } else { 1 }
+            );
+            if !split {
+                continue;
+            }
+            for (token, row) in taken.iter().enumerate() {
+                let (codes, _, _) = quantize_token_int8(row);
+                for below in [0_usize, 1] {
+                    let first = (tokens + 2 * token + below) * columns;
+                    let differs = (0..columns).find(|&at| {
+                        let (chunk, place) = (at / 64 * 64, at % 64);
+                        let code = i32::from(codes[chunk + place / 2 + place % 2 * 32]);
+                        let want = if below == 1 { -code } else { code }.max(0);
+                        i32::from(bytes[first + at]) != want
+                    });
+                    assert_eq!(
+                        differs, None,
+                        "{columns} columns, token {token} of {tokens}, row {below}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// **Every product kernel answers `q4_k_runs_int8_product` bit for bit**: the vector product at each of its token
 /// tiles at both of its row widths and every tile of the matrix units, on random one-run planes of 1, 7, 64 and 100 rows over 256 to
 /// 2,048 columns, the edge rows among the tokens.
@@ -415,6 +465,42 @@ fn the_product_answers_the_definition_on_every_kernel() {
         for &kernel in &kernels {
             let got = product(pair, Some(kernel), shape, &weights, &input, tokens);
             assert_product(&got, &want, &format!("{rows}x{columns} on {kernel:?}"));
+        }
+        // the native tiles take a pass of two to eight tokens: every token of `x`, in passes of each such length
+        for groups in [2_u32, 4] {
+            let kernel = TokenInt8Kernel::Native { groups };
+            for pass in 2..=8_usize {
+                for first in (0..tokens - 1).step_by(pass) {
+                    let count = pass.min(tokens - first);
+                    if count < 2 {
+                        continue;
+                    }
+                    let of = first * columns..(first + count) * columns;
+                    let input = quantize(pair, &x[of], columns);
+                    let got = product(pair, Some(kernel), shape, &weights, &input, count);
+                    assert_product(
+                        &got,
+                        &want[first * rows..(first + count) * rows],
+                        &format!("{rows}x{columns}, {count} tokens from {first} on {kernel:?}"),
+                    );
+                }
+            }
+            for refused in [1_u32, 9] {
+                let mut output = filled(&opened.device, &vec![0; tokens * rows * 4]);
+                assert!(
+                    opened
+                        .kernels
+                        .token_int8_product_on(
+                            kernel,
+                            shape,
+                            refused,
+                            (&weights, &input.codes, &input.sums, &input.scales),
+                            &mut output,
+                        )
+                        .is_err(),
+                    "{refused} tokens"
+                );
+            }
         }
     }
 }
@@ -846,7 +932,11 @@ fn token_int8_kernel_grid() {
         let mut outputs: Vec<MetalBuffer> = (0..copies)
             .map(|_| filled(device, &vec![0; 512 * rows * 4]))
             .collect();
-        let mut time = |kernel: TokenInt8Kernel, tokens: u32| {
+        eprintln!(
+            "{name} {columns} -> {rows} ({:.1} MB): ms",
+            bytes as f64 / 1e6
+        );
+        let time = |outputs: &mut [MetalBuffer], kernel: TokenInt8Kernel, tokens: u32| {
             best_seconds(6, || {
                 let batch: Vec<_> = planes
                     .iter()
@@ -866,10 +956,32 @@ fn token_int8_kernel_grid() {
                 per_dispatch(device, &batch)
             }) * 1e3
         };
-        eprintln!(
-            "{name} {columns} -> {rows} ({:.1} MB): ms",
-            bytes as f64 / 1e6
-        );
+        for tokens in 2..=8_u32 {
+            let input = quantize((device, kernels), &x[..tokens as usize * columns], columns);
+            let mut line = format!("  {tokens:>3} tokens:");
+            for groups in [2_u32, 4] {
+                let ms = best_seconds(6, || {
+                    let batch: Vec<_> = planes
+                        .iter()
+                        .zip(outputs.iter_mut())
+                        .map(|(plane, output)| {
+                            kernels
+                                .token_int8_product_on(
+                                    TokenInt8Kernel::Native { groups },
+                                    shape,
+                                    tokens,
+                                    (plane, &input.codes, &input.sums, &input.scales),
+                                    output,
+                                )
+                                .expect("int8")
+                        })
+                        .collect();
+                    per_dispatch(device, &batch)
+                }) * 1e3;
+                line += &format!(" native{groups} {ms:.4} |");
+            }
+            eprintln!("{line}");
+        }
         for tokens in [1_u32, 2, 3, 4, 8] {
             let tile = [1_u32, 2, 4, 8]
                 .into_iter()
@@ -878,6 +990,7 @@ fn token_int8_kernel_grid() {
             let mut line = format!("  {tokens:>3} tokens:");
             for lanes in [8_u32, 32] {
                 let ms = time(
+                    &mut outputs,
                     TokenInt8Kernel::Vector {
                         tokens: tile,
                         lanes,
@@ -888,6 +1001,7 @@ fn token_int8_kernel_grid() {
             }
             for (bm, bn) in [(16_u32, 16_u32), (32, 16), (32, 32)] {
                 let ms = time(
+                    &mut outputs,
                     TokenInt8Kernel::Matrix {
                         tokens: bm,
                         rows: bn,
@@ -905,6 +1019,7 @@ fn token_int8_kernel_grid() {
             let mut line = format!("  {tokens:>3} tokens:");
             for (bm, bn) in [(32_u32, 32_u32), (64, 64), (128, 64)] {
                 let ms = time(
+                    &mut outputs,
                     TokenInt8Kernel::Matrix {
                         tokens: bm,
                         rows: bn,

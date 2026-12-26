@@ -458,12 +458,30 @@ pub(crate) fn program_block_of(
     )
 }
 
+/// The passes `token_int8_q4k_native_<S>` runs (`TI8_NATIVE_TOKENS` of the source), in tokens.
+pub(crate) const TOKEN_INT8_NATIVE_TOKENS: std::ops::RangeInclusive<u32> = 2..=8;
+
+/// **The bytes of a per-token INT8 pass's codes**: `tokens` rows of `columns`, and behind them the two rows a token of the
+/// split codes where the pass is one of [`TOKEN_INT8_NATIVE_TOKENS`].
+pub(crate) const fn token_int8_code_bytes(tokens: usize, columns: usize) -> usize {
+    let split = tokens >= *TOKEN_INT8_NATIVE_TOKENS.start() as usize
+        && tokens <= *TOKEN_INT8_NATIVE_TOKENS.end() as usize;
+    tokens * columns * if split { 3 } else { 1 }
+}
+
 /// **The scratch Muse Glimmer's per-token INT8 road reads in a pass of `count` rows over inputs of `widest` columns**,
 /// in the W8A8 roles' order: the codes, the scales and the run sums (what the pass's pricing keeps before a load admits
 /// any plane, and what the engine's pass cuts).
 pub(crate) const fn token_int8_scratch(widest: usize, count: usize) -> [usize; 3] {
+    // a pass of fewer rows may keep split codes behind its own (`token_int8_code_bytes`): eight rows of three widths
+    let few = if count < 8 { count } else { 8 };
     let codes = count * widest;
-    [codes, count * 4, codes / 256 * 4]
+    let split = token_int8_code_bytes(few, widest);
+    [
+        if codes > split { codes } else { split },
+        count * 4,
+        codes / 256 * 4,
+    ]
 }
 
 /// **Whether a layered shape's loads price Muse Glimmer's per-token INT8 scratch** (its serving default, kept from pass
