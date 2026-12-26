@@ -2820,6 +2820,10 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// promise keeps the drafter's short, so it halves to one its draft and verify passes run beside a context; a request's
     /// promise is its prompt's, never the window first.
     warm_up_seat: Option<usize>,
+    /// The card's free memory as last read for a placement report ([`Self::card_free_reported`]).
+    card_free_read: std::cell::Cell<Option<u64>>,
+    /// The requests this workspace took in, the host's warm-up counted as the first ([`Self::card_free_reported`]).
+    seatings: u64,
     /// **The seat whose fresh promise `promise_room` is making**: every `reserve_backed` of it weighs it as a new live
     /// seat (`SeatPool::store_promise_drafts`), the one after its rings are priced too, where the seat already counts as
     /// admitted.
@@ -2911,6 +2915,8 @@ impl<E: StepEngine> ServedModel<E> {
             staging_prompts: std::collections::BTreeSet::new(),
             prompt_cut: None,
             warm_up_seat: None,
+            card_free_read: std::cell::Cell::new(None),
+            seatings: 0,
             fresh_promise: None,
         })
     }
@@ -4249,6 +4255,9 @@ impl<E: StepEngine> ServedModel<E> {
             (shortfall, _) => shortfall,
         };
         let rings_short = rings_short.map(|(bytes, _)| bytes);
+        if before == 0 && positions > 0 && shortfall.is_none() {
+            self.seatings += 1;
+        }
         let (granted, wanted, available) = match shortfall {
             None => (1, 0, 0),
             Some((wanted, available)) => (0, wanted as u64, available as u64),
@@ -5107,11 +5116,11 @@ impl<E: StepEngine> ServedModel<E> {
         }
         let mut report = self.seats.placement_report(policy, pool_blocks);
         // **Under one byte budget the report reads the card now and names what the pool has mapped** (the memory plan's S3,
-        // its backend half): `card_free` a fresh read of the card's free memory, `cache_bytes` the pool's mapped bytes (its
+        // its backend half): `card_free` the card's free memory ([`Self::card_free_reported`]), `cache_bytes` the pool's mapped bytes (its
         // granules, the scratch blocks included) and the recurrent pages and drafter ring records mapped, which the host's
         // warm-up reads before and after
         if self.budget.is_some()
-            && let Some(free) = self.engine.card_free_now()
+            && let Some(free) = self.card_free_reported()
         {
             report.card_free_present = 1;
             report.card_free = free;
@@ -5140,6 +5149,20 @@ impl<E: StepEngine> ServedModel<E> {
                 .saturating_add(self.engine.one_budget_state_mapped());
         }
         Ok((capacity, report))
+    }
+
+    /// **The card's free memory a placement report states**: read from the driver at the host's readings before and after its
+    /// warm-up, the first request a workspace takes in, and the last reading from the second request on. The host asks for
+    /// the figures behind every step and at every seating, and the driver answers this question only under a lock that it
+    /// holds for as long as it gives another process's memory back: with the question in every round a server stood still
+    /// for seconds while one on another card ended, and with the question between two requests the next one waited for it.
+    /// No decision reads the figure.
+    fn card_free_reported(&self) -> Option<u64> {
+        if (self.seatings < 2 && self.seats.admitted() == 0) || self.card_free_read.get().is_none()
+        {
+            self.card_free_read.set(self.engine.card_free_now());
+        }
+        self.card_free_read.get()
     }
 
     /// **The seven prefix words** — `park_prefix`, `unpark_prefix`, `drop_parked_prefix`,
@@ -6955,6 +6978,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        /// How often the card was asked for its free memory (each answer one byte less than the one before).
+        free_asked: std::cell::Cell<u64>,
         /// The card's record of the models with a step in flight, shared by the fake engines of one "card".
         card_steps: Option<std::sync::Arc<crate::driver::CardSteps>>,
         tables: Vec<Vec<u32>>,
@@ -7581,6 +7606,11 @@ mod tests {
     }
 
     impl StepEngine for FakeEngine {
+        fn card_free_now(&self) -> Option<u64> {
+            self.free_asked.set(self.free_asked.get() + 1);
+            Some(1_000_000 - self.free_asked.get())
+        }
+
         fn state_draft(&self, seat: usize, drafts: bool) {
             let mut undrafted = self.undrafted.borrow_mut();
             if drafts {
@@ -9315,6 +9345,55 @@ mod tests {
             served.seats().block_limit(),
             10,
             "backed to the pool's bound"
+        );
+    }
+
+    /// **A server that serves does not ask the driver for the card's free memory**: a report reads it before and after the
+    /// first request a workspace takes in (the host's warm-up), and states the last reading while a seat is promised and
+    /// from the second request on, between two requests too. **Mutations caught:** the driver asked in every report (a round
+    /// then waits for the driver's lock, seconds while another process's registered memory is given back), or whenever
+    /// nothing runs (the next request then waits for it).
+    #[test]
+    fn a_report_beside_a_promised_seat_asks_the_driver_nothing() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let mut served = served_on_one_budget(&ledger, (10, 8), 64 * block, 0);
+        let policy = WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind: WorkspacePolicyRepr::POOL_POSITIONS,
+            pool_reserved: 0,
+            pool_value: 1024,
+            weights_on_card_kind: 0,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats: 2,
+            seats_reserved: 0,
+            selected_context: 128,
+            prefill_chunk_tokens: 16,
+        };
+        let free = |served: &ServedModel<FakeEngine>| {
+            let (_, report) = served.seat_capacity(0, &policy).expect("figures");
+            assert_eq!(report.card_free_present, 1);
+            (report.card_free, served.engine.free_asked.get())
+        };
+        let (first, asked) = free(&served);
+        assert_eq!(free(&served), (first - 1, asked + 1), "idle: read anew");
+        assert_eq!(served.reserve_seat(0, 16).expect("asked").granted, 1);
+        for _ in 0..3 {
+            assert_eq!(free(&served), (first - 1, asked + 1), "the last reading");
+        }
+        served.release_seat(0).expect("released");
+        assert_eq!(
+            free(&served),
+            (first - 2, asked + 2),
+            "behind the warm-up: read anew"
+        );
+        assert_eq!(served.reserve_seat(0, 16).expect("asked").granted, 1);
+        served.release_seat(0).expect("released");
+        assert_eq!(
+            free(&served),
+            (first - 2, asked + 2),
+            "between two requests: the last reading"
         );
     }
 
