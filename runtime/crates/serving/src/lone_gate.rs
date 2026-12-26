@@ -560,6 +560,11 @@ impl LoneGate {
             .map(u64::from)
     }
 
+    /// **Whether a short seat its acceptance holds has no probe left** ([`Self::acceptance_wait`]).
+    pub(crate) fn acceptance_probes_spent(&self) -> bool {
+        self.last_proposed.is_some() && self.acceptance_wait(self.long).is_none()
+    }
+
     /// **The plain steps a request judged plain waits for its next probe**: [`LONE_REPROBE_PLAIN`] for each early probe,
     /// then a long request's late waits ([`LONE_LATE_WAITS`]); `None` past them.
     fn time_wait(&self) -> Option<u32> {

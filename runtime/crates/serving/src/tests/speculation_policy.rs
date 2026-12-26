@@ -1353,3 +1353,154 @@ fn a_lone_seat_held_by_its_acceptance_stays_chained_between_probes() {
         "the held seat left the chain {resumed} times in 160 tokens: {told:?}"
     );
 }
+
+/// A script of `length` tokens in which no three tokens in a row come twice, so whatever a two-token match copies is wrong
+/// from its first token.
+fn never_repeating(length: usize) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut tokens = vec![0_u32, 0];
+    while tokens.len() < length {
+        let last = [tokens[tokens.len() - 2], tokens[tokens.len() - 1]];
+        let next = (0..SCRIPT_END_OF_SEQUENCE)
+            .rev()
+            .find(|&token| seen.insert([last[0], last[1], token]))
+            .expect("a token that did not follow these two");
+        tokens.push(next);
+    }
+    tokens.push(SCRIPT_END_OF_SEQUENCE);
+    tokens
+}
+
+/// A script that repeats every twenty tokens, no eight of them twice within a period.
+fn repeating(length: usize) -> Vec<u32> {
+    let period = [
+        4_u32, 2, 5, 2, 5, 5, 5, 4, 0, 3, 1, 5, 0, 1, 0, 2, 3, 1, 3, 4,
+    ];
+    let mut tokens: Vec<u32> = period.iter().copied().cycle().take(length).collect();
+    tokens.push(SCRIPT_END_OF_SEQUENCE);
+    tokens
+}
+
+/// Two seats of these scripts over a drafter whose every draft is wrong at its first token, a verify priced at 2.1 plain
+/// steps, so that a lone request's drafter spends its last probe within the first tokens.
+fn lost_drafter(scripts: [Vec<u32>; 2]) -> ScriptedSteps {
+    ScriptedSteps::new(Vec::new())
+        .holding(scripts.to_vec())
+        .verifying()
+        .drafting_per_seat(vec![0; 2])
+        .pricing_rows(ROW_COST)
+        .pricing_rounds(1.1)
+        .cutting_rounds(1)
+}
+
+/// Runs a world to its end: the texts by seat, and what its speculation counted.
+fn run_out(world: &mut ConcurrentWorld) -> (Vec<Vec<u32>>, crate::execute::SpeculationCounts) {
+    let mut texts = Vec::new();
+    loop {
+        let turn = world.advance().expect("a round");
+        for answer in world.serving.take_answers() {
+            texts.push((answer.slot().get(), answer.committed_tokens().to_vec()));
+        }
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let failures: Vec<_> = world.serving.take_failures();
+    assert!(failures.is_empty(), "{failures:?}");
+    texts.sort();
+    let counts = world.runtime.speculation_counts().unwrap_or_default();
+    (texts.into_iter().map(|(_, text)| text).collect(), counts)
+}
+
+fn a_request() -> ServingRequest {
+    ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")])
+}
+
+/// **A lone request whose drafter's drafts lost keeps its prompt lookup, judged by its own counts** (ADR-0062 amendment of
+/// 2026-12-25): every draft of the drafter is wrong at its first token, and a verify costs 2.1 plain steps, so its last
+/// probe is spent within the first tokens. Where seats rewind, the device is told once that the drafter is done, and what
+/// the text repeats is copied from there on; where they cannot, the request steps plain to its end as before. A text that
+/// repeats nothing is let go within [`crate::execute::LOOKUP_ALONE_QUIET`] tokens of the turn. No text changes.
+///
+/// **Mutations caught.** No turn to lookup, or one where seats cannot rewind; lookup judged by the drafter's lost counts (it
+/// never drafts); no end of a lookup that keeps nothing (its probes go on to the end of the text).
+#[test]
+fn a_lone_request_whose_drafter_lost_keeps_its_prompt_lookup() {
+    let run = |script: Vec<u32>, rewinding: bool, speculating: bool| {
+        let mut steps = lost_drafter([script.clone(), script]);
+        if !rewinding {
+            steps = steps.not_rewinding();
+        }
+        let mut world = speculating_world(steps, 2, 160, speculating);
+        world.seat(&a_request()).expect("a request is seated");
+        let (texts, counts) = run_out(&mut world);
+        let gone = world.steps.borrow().let_go_told.len();
+        (texts, gone, counts)
+    };
+    let (plain, ..) = run(repeating(160), true, false);
+    let (texts, gone, counts) = run(repeating(160), true, true);
+    assert_eq!(texts, plain);
+    assert_eq!((gone, counts.gate_let_go), (1, 0), "{counts:?}");
+    assert!(counts.lookup_accepted > 80, "{counts:?}");
+    let (texts, gone, counts) = run(repeating(160), false, true);
+    assert_eq!(texts, plain);
+    assert_eq!((gone, counts.lookup_accepted), (0, 0), "{counts:?}");
+    let (plain, ..) = run(never_repeating(160), true, false);
+    let (texts, gone, counts) = run(never_repeating(160), true, true);
+    assert_eq!(texts, plain);
+    assert_eq!(
+        (gone, counts.lookup_accepted, counts.gate_let_go),
+        (1, 0, 1),
+        "{counts:?}"
+    );
+}
+
+/// **The tokens a turned request writes beside another are no quiet of its lookup** (the review of 2026-12-25): it turned
+/// alone, wrote more than [`crate::execute::LOOKUP_ALONE_QUIET`] tokens that repeat nothing beside a second request, and
+/// alone again it still copies what its text repeats.
+///
+/// **Mutation caught.** The mark left where the request turned: it is let go for good at its first position alone.
+#[test]
+fn a_request_that_turned_to_lookup_keeps_it_past_a_neighbour() {
+    let mut own = never_repeating(64);
+    own.pop();
+    own.extend(own.clone());
+    own.extend(own.clone());
+    let mut world = speculating_world(
+        lost_drafter([own.clone(), never_repeating(60)]),
+        2,
+        160,
+        true,
+    );
+    world.seat(&a_request()).expect("the first request");
+    while world.steps.borrow().let_go_told.is_empty() {
+        assert_ne!(
+            world.advance().expect("a round"),
+            Turn::Idle,
+            "it never turned"
+        );
+    }
+    world.seat(&a_request()).expect("its neighbour");
+    let (texts, counts) = run_out(&mut world);
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[0], own[..160]);
+    assert_eq!(counts.gate_let_go, 0, "{counts:?}");
+    assert!(counts.lookup_accepted > 20, "{counts:?}");
+}
+
+/// **A lookup that loses by time is stopped though its rounds are cold** (the review of 2026-12-25): every copy is kept
+/// whole, and a verify round takes the time of forty plain steps, more than any copy gives. The gate holds the request after
+/// its first rounds, probes twice and lets it go.
+///
+/// **Mutation caught.** Cold rounds left out of the time gate, as a drafter's are: the request copies at a loss to its end.
+#[test]
+fn a_lookup_that_loses_by_time_is_let_go_though_its_rounds_are_cold() {
+    let script = repeating(400);
+    let steps = lost_drafter([script.clone(), script.clone()]).timing_lone_rounds(0.01, 0.4);
+    let mut world = speculating_world(steps, 2, 400, true);
+    world.seat(&a_request()).expect("a request is seated");
+    let (texts, counts) = run_out(&mut world);
+    assert_eq!(texts[0], script[..400]);
+    assert_eq!(counts.gate_let_go, 1, "{counts:?}");
+    assert!((1..=8).contains(&counts.lookup_steps), "{counts:?}");
+}

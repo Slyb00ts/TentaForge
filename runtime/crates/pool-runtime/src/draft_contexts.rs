@@ -1330,9 +1330,11 @@ impl DraftContexts {
     /// **The device's draft pass is told where each seat's context and window begin** ([`Self::table_base`],
     /// [`Self::window_base`]), rounded up to a multiple of `step` positions (one, or the block a program walks by), and
     /// reads nothing before them: a seat then drafts as soon as its ring holds a row past that. A context started behind a
-    /// cached prefix or in a warm seat begins with an empty ring, and until 2026-12-25 it was silent for the next
+    /// cached prefix ([`Self::start_at`]) begins with an empty ring, and until 2026-12-25 it was silent for the next
     /// [`DRAFT_RADIUS`] rows, more than the next turns of a chat write: Gemma 4 and Muse Glimmer drafted nothing after a
-    /// chat's first turn (`evidence/TF-P02-104/a-request-starts-its-drafter-20261225.md`).
+    /// chat's first turn (`evidence/TF-P02-104/a-request-starts-its-drafter-20261225.md`). **It starts nothing by itself**: a
+    /// warm seat that goes on without an attach, cut below its context's base or let go in its last request, has no context
+    /// to go on from and drafts nothing in that request.
     pub fn reads_from_base(&mut self, step: usize) {
         self.base_step = step;
     }

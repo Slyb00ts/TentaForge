@@ -6969,6 +6969,8 @@ mod tests {
         forgotten: Vec<usize>,
         /// Where the fake drafter was told to start a seat's context: `(seat, position)`.
         drafter_starts: Vec<(usize, usize)>,
+        /// Seats whose request drafts nothing (`drafter_leave_out`): the fake drafter starts no context for them.
+        left_out: std::collections::BTreeSet<usize>,
         /// Seats promised undrafted (`state_draft`).
         undrafted: RefCell<std::collections::BTreeSet<usize>>,
         /// A speech model: the seats that hold a cross region, which a step needs (ABI 31 group 32).
@@ -8026,7 +8028,18 @@ mod tests {
         }
 
         fn dflash_start_at(&mut self, slot: usize, position: usize) {
-            self.drafter_starts.push((slot, position));
+            if !self.left_out.contains(&slot) {
+                self.drafter_starts.push((slot, position));
+            }
+        }
+
+        fn drafter_leave_out(&mut self, seat: usize, out: bool) -> bool {
+            if out {
+                self.left_out.insert(seat);
+            } else {
+                self.left_out.remove(&seat);
+            }
+            false
         }
 
         fn dflash_expect(
@@ -16813,6 +16826,31 @@ mod tests {
 
         let mut recurrent = served_with_prompt(256);
         assert_eq!(recurrent.publish_prefix(&share_of(0, 7, 256, 5)), Ok(1));
+        assert_eq!(recurrent.attach_prefix(&share_of(1, 7, 256, 5)), Ok(256));
+        assert_eq!(recurrent.engine.drafter_starts, [(1, 256)], "a page");
+    }
+
+    /// **A seat its last request left out of drafting drafts again behind the prefix its next one attaches**: the attach
+    /// comes before that request's first promise, which used to be the only place that took the seat back in, so a chat's
+    /// turn behind a cached prefix drafted nothing to its end (the review of 2026-12-25). A handle of blocks alone and one
+    /// that carries the state's page. **Mutation caught:** the seat not taken back in at the attach.
+    #[test]
+    fn a_seat_left_out_of_drafting_starts_its_context_at_its_next_attach() {
+        let mut dense = served_with_prompt(512);
+        dense.engine.rewinds = true;
+        dense.seats.set_rewinds(true);
+        assert_eq!(dense.publish_prefix(&share_of(0, 7, 512, 5)), Ok(1));
+        dense.engine.drafter_leave_out(1, true);
+        assert_eq!(dense.attach_prefix(&share_of(1, 7, 512, 5)), Ok(512));
+        assert_eq!(
+            dense.engine.drafter_starts,
+            [(1, 512)],
+            "a handle of blocks"
+        );
+
+        let mut recurrent = served_with_prompt(256);
+        assert_eq!(recurrent.publish_prefix(&share_of(0, 7, 256, 5)), Ok(1));
+        recurrent.engine.drafter_leave_out(1, true);
         assert_eq!(recurrent.attach_prefix(&share_of(1, 7, 256, 5)), Ok(256));
         assert_eq!(recurrent.engine.drafter_starts, [(1, 256)], "a page");
     }

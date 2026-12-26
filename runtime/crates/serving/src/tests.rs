@@ -2868,6 +2868,10 @@ struct ScriptedSteps {
     /// cursor is precisely the defect the slot argument exists to make impossible.
     answered: Vec<usize>,
     decoded: Vec<(u32, u64)>,
+    /// **What a lone request's plain step and verify round take**, in seconds ([`Self::timing_lone_rounds`]), and the
+    /// rounds run so far: a verify by the tokens its commit kept, a plain step as `None`.
+    lone_seconds: Option<(f64, f64)>,
+    lone_ran: Vec<Option<u64>>,
     /// Every set of steps a driver offered as one batch, in the order it offered them.
     ///
     /// Recorded rather than acted on: this fixture has no batched dispatch and answers zero. What a
@@ -3525,6 +3529,8 @@ impl ScriptedSteps {
             tower_walk: None,
             answered: vec![0],
             decoded: Vec::new(),
+            lone_seconds: None,
+            lone_ran: Vec::new(),
             offered: Vec::new(),
             next_call: tenta_schedule::planner::NextCall::Decode,
             next_calls_stated: Vec::new(),
@@ -4353,6 +4359,12 @@ impl ScriptedSteps {
         self
     }
 
+    /// Measures every round of a lone request: a plain step at `plain` seconds, a verify at `verify`, each of them cold.
+    const fn timing_lone_rounds(mut self, plain: f64, verify: f64) -> Self {
+        self.lone_seconds = Some((plain, verify));
+        self
+    }
+
     /// States where the drafter's drafts stop paying (`BackendRules::draft_break_even`).
     const fn breaking_even(mut self, points: &'static [(usize, f64)]) -> Self {
         self.break_even = Some(crate::concurrent::DraftBreakEven { points });
@@ -4657,7 +4669,43 @@ impl ScriptedSteps {
 }
 
 impl crate::execute::ModelStepExecutor for ScriptedSteps {
+    fn last_lone_round(
+        &self,
+    ) -> (
+        Option<crate::execute::VerifyRoundSample>,
+        Option<crate::execute::LonePlainSample>,
+    ) {
+        let (Some((plain, verify)), Some(last)) = (self.lone_seconds, self.lone_ran.last()) else {
+            return (None, None);
+        };
+        let dispatch = self.lone_ran.len() as u64;
+        match last {
+            Some(committed) => (
+                Some(crate::execute::VerifyRoundSample {
+                    dispatch,
+                    seats: 1,
+                    committed: *committed,
+                    seconds: verify,
+                    warm: false,
+                }),
+                None,
+            ),
+            None => (
+                None,
+                Some(crate::execute::LonePlainSample {
+                    dispatch,
+                    seconds: plain,
+                    chained: false,
+                    fed: false,
+                }),
+            ),
+        }
+    }
+
     fn dispatches(&self) -> u64 {
+        if self.lone_seconds.is_some() {
+            return self.lone_ran.len() as u64;
+        }
         if self.counts_passes {
             let decodes = match self.round_time {
                 Some(_) => self.decode_passes,
@@ -5185,6 +5233,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             self.region(seat).truncate(keep);
         }
         self.commits.push((slot.get(), kept));
+        self.lone_ran.push(Some(kept));
         if self.folds {
             let stands = self.stands.entry(slot.get()).or_default();
             *stands = stands.saturating_add(kept);
@@ -6978,6 +7027,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             let (_, mut rows) = self.verify_stash.swap_remove(index);
             crate::execute::ModelStepExecutor::commit_verified(self, slot, 1)?;
             self.decoded.push((token, position));
+            self.lone_ran.push(None);
             return rows.pop().ok_or(ServingRefusal::ExecutorRefused {
                 subject: "a step",
                 reason: "a stashed run held no row".to_owned(),
@@ -7001,6 +7051,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.order.push((slot.get(), StepKind::Decode));
         self.order_times.push(self.virtual_elapsed());
         self.decoded.push((token, position));
+        self.lone_ran.push(None);
         self.wrote.push((slot.get(), position, token));
         self.hold(
             slot.get() as usize,

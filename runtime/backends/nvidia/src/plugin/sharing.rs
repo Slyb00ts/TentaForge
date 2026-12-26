@@ -820,6 +820,10 @@ impl PrefixShares {
             return Ok(0);
         }
         let rows = seats.adopt(seat, positions, part)?;
+        // **the attach opens a new request, before its first promise takes the seat back in** (`ServedModel::reserve_backed`):
+        // a seat its last request left out of drafting would start no context here and draft nothing in this one (the review
+        // of 2026-12-25)
+        engine.drafter_leave_out(seat, false);
         let started = std::time::Instant::now();
         let restored = crate::plugin::serving::write_lane_rows(engine, &rows, ringed)
             .map_err(|(_, error)| error)

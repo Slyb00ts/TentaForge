@@ -395,6 +395,8 @@ struct CostFit {
     /// seconds over the rows (TF-P02-021, eight clients).
     rows_squared: f64,
     rows_seconds: f64,
+    /// The last slope the passes showed ([`Self::slope`]), for a lone seat's rounds of one width ([`Self::row_seconds`]).
+    last_slope: Option<f64>,
 }
 
 impl CostFit {
@@ -406,6 +408,7 @@ impl CostFit {
         self.seconds = self.seconds * Self::DECAY + seconds;
         self.rows_squared = self.rows_squared * Self::DECAY + (rows * rows) as f64;
         self.rows_seconds = self.rows_seconds * Self::DECAY + rows as f64 * seconds;
+        self.last_slope = self.slope().or(self.last_slope);
     }
 
     /// **What one more row adds to a pass, in seconds**: the slope of the decayed least-squares
@@ -454,6 +457,28 @@ impl CostFit {
         (self.weight > 0.0).then(|| (self.rows / self.weight, self.seconds / self.weight))
     }
 
+    /// **What one more row adds to a verify pass of `seats` seats, in seconds**: the slope of the passes, and while they are
+    /// all as wide, `premium` (their seconds over a plain step's) spread over the `extra` rows they carried beyond one a seat.
+    ///
+    /// **A lone seat's rounds of one width leave their premium to the round** (ADR-0062 amendment of 2026-12-25), but for the
+    /// last slope that was measured, at most half of it. Most of it is the round's: a round of one draft on the M5 Max costs
+    /// 23 ms against a plain step's 9.8, and a draft more 1.7. Charged to the draft, that was 1.2 plain steps a token, at
+    /// which no length pays: each request was held at its start, its probes were of one draft and measured the same again,
+    /// and two answers that drafting tells at 182 and 191 tokens a second ran at 103. So a probe is a long draft here, and
+    /// its width shows the slope.
+    fn row_seconds(&self, premium: f64, extra: f64, seats: usize) -> f64 {
+        self.slope()
+            .unwrap_or_else(|| {
+                let spread = premium / extra;
+                if seats > 1 {
+                    spread
+                } else {
+                    self.last_slope.unwrap_or(0.0).min(spread / 2.0)
+                }
+            })
+            .max(0.0)
+    }
+
     /// **What one extra row of a verify pass over `seats` seats costs, as a fraction of the plain
     /// step of those seats**.
     ///
@@ -463,19 +488,20 @@ impl CostFit {
     /// paid for by all of their accepted tokens (TF-P02-021, eight clients: charging it to each
     /// request's own rows made eight DFlash clients draft a third less than paid). Before that,
     /// the verify passes' mean time over the plain step's, spread over the rows they carried
-    /// beyond one a seat, which charges the fixed part to the rows.
+    /// beyond one a seat, which charges the fixed part to the rows (a lone seat's aside, [`Self::row_seconds`]).
     fn fixed_cost(plain: &Self, verify: &Self, seats: usize) -> f64 {
-        let (Some((_, plain_seconds)), Some((rows, verify_seconds)), Some(slope)) =
-            (plain.mean(), verify.mean(), verify.slope())
+        let (Some((_, plain_seconds)), Some((rows, verify_seconds))) =
+            (plain.mean(), verify.mean())
         else {
             return 0.0;
         };
         let extra = rows - seats as f64;
-        if plain_seconds <= 0.0 || extra <= 0.0 {
+        if plain_seconds <= 0.0 || extra <= 0.0 || (seats > 1 && verify.slope().is_none()) {
             return 0.0;
         }
         // The round's whole premium over a plain dispatch, less the part the rows account for.
-        (((verify_seconds - plain_seconds) - slope.max(0.0) * extra) / plain_seconds).max(0.0)
+        let premium = verify_seconds - plain_seconds;
+        ((premium - verify.row_seconds(premium, extra, seats) * extra) / plain_seconds).max(0.0)
     }
 
     /// **What one more drafted token costs a verify pass over `seats` seats, and what the round costs beside its drafted
@@ -517,13 +543,7 @@ impl CostFit {
         if plain_seconds <= 0.0 || extra <= 0.0 {
             return None;
         }
-        Some(
-            verify
-                .slope()
-                .unwrap_or((verify_seconds - plain_seconds) / extra)
-                .max(0.0)
-                / plain_seconds,
-        )
+        Some(verify.row_seconds(verify_seconds - plain_seconds, extra, seats) / plain_seconds)
     }
 }
 
@@ -586,6 +606,17 @@ const GATE_ENTRY_STALE_ROUNDS: u64 = 64;
 #[must_use]
 fn verify_entry_stale(now: u64, stamp: u64, limit: u64) -> bool {
     now.saturating_sub(stamp) > limit
+}
+
+/// **Records a verify round of a request alone, `last` the dispatch behind the one before it**: what was recorded more than
+/// [`GATE_ENTRY_STALE_ROUNDS`] dispatches ago weighs one round together. A request held plain measures no verify round, so
+/// the next one began at the price of another's slow stretch: on one RTX 3090, 28 to 33 ms a round of Qwen4-35B-A3B beside a
+/// build on the host, where its own first round took 20 to 24.
+fn record_lone_verify(fit: &mut CostFit, (now, last): (u64, u64), rows: usize, seconds: f64) {
+    if verify_entry_stale(now, last, GATE_ENTRY_STALE_ROUNDS) {
+        fit.shrink_to(1.0);
+    }
+    fit.record(rows, seconds);
 }
 
 /// **The spread of widths, in rows squared, before the round gate reads a verify round's slope**
@@ -4133,6 +4164,8 @@ pub struct AdapterModelStepExecutor {
     /// The dispatch each entry of `verify_round_costs` was last recorded at: an entry older than
     /// [`GATE_ENTRY_STALE_ROUNDS`] dispatches prices nothing.
     verify_round_stamp: std::collections::BTreeMap<(usize, usize), u64>,
+    /// The dispatch behind the last verify round of a request alone ([`record_lone_verify`]).
+    lone_verified: u64,
     last_seats: usize,
     /// Plain dispatches over more than one seat since the last verify pass:
     /// [`ModelStepExecutor::round_probe_due`].
@@ -4688,6 +4721,7 @@ impl AdapterModelStepExecutor {
             verify_costs: std::collections::BTreeMap::new(),
             verify_round_costs: std::collections::BTreeMap::new(),
             verify_round_stamp: std::collections::BTreeMap::new(),
+            lone_verified: 0,
             last_seats: 1,
             plain_rounds_since_verify: 0,
             round: None,
@@ -8396,7 +8430,12 @@ impl AdapterModelStepExecutor {
             } else if was_verify && was_seats > 1 {
                 self.verify_rounds_since_plain = self.verify_rounds_since_plain.saturating_add(1);
             }
-            fit.record(was_rows, seconds);
+            if was_verify && was_seats == 1 && !self.draft_pass_a_token {
+                let last = std::mem::replace(&mut self.lone_verified, self.dispatches);
+                record_lone_verify(fit, (self.dispatches, last), was_rows, seconds);
+            } else {
+                fit.record(was_rows, seconds);
+            }
             if was_verify && self.draft_pass_a_token && was_rows > was_seats {
                 self.draft_passes.record(was_rows - was_seats, was_drafted);
             }
@@ -16571,9 +16610,11 @@ impl SpeculationTally {
     /// chained greedy step on a model whose seats cannot rewind. `true` where it was let go now.
     fn let_go_alone(&self, slot: RequestSlotId) -> bool {
         // (no seat under the trial floor is let go: [`Self::under_trial_floor`])
-        if self.under_trial_floor(slot) {
-            return false;
-        }
+        !self.under_trial_floor(slot) && self.let_go_for_good(slot)
+    }
+
+    /// [`Self::let_go_alone`] whatever its trials: `true` where `slot` was let go now.
+    fn let_go_for_good(&self, slot: RequestSlotId) -> bool {
         let (Ok(mut gone), Ok(mut drafting)) = (
             self.seats_let_go.try_borrow_mut(),
             self.drafting_seats.try_borrow_mut(),
@@ -17581,6 +17622,10 @@ pub fn probe_budget_rounds(plain: f64, verify: f64) -> usize {
 /// are rarely accepted off a drafter whose pass costs more than the tokens it saves (Metal, eight
 /// clients on prose).
 ///
+/// **A request alone is held plain only where its best length would not pay with a quarter more tokens kept**
+/// ([`LONE_KEPT_WEIGHT`]), its counts read beside its opening record ([`LONE_OPENING_RECORD`], the caller's): what its
+/// drafts lose by time the lone gate stops.
+///
 /// A request alone in its round (`live` one) with `waiting` prompts still being written counts each
 /// as one more seat that takes one token either way, `(1 + Σ aⁱ + waiting) / (1 + fixed + k × …)`
 /// against `1 + waiting`: the round gate's rule (TF-P02-104, 2026-11-14) where the gate has no price
@@ -17621,14 +17666,20 @@ pub fn adaptive_draft_length(
     // `1 + waiting`. Beside other requests the round gate decides with the same term.
     let waiting = if live <= 1 { waiting as f64 } else { 0.0 };
     let row_cost = row_cost.max(0.0);
-    let length = best_draft_length(
-        limit,
-        acceptance_rate(acceptance),
-        row_cost * live.max(1) as f64,
-        // (below zero only where the rows of a verify were measured: [`CostFit::pass_a_token_costs`])
-        fixed.max(-row_cost),
-        (1.0 + waiting, waiting),
-    );
+    let rate = acceptance_rate(acceptance);
+    let row = row_cost * live.max(1) as f64;
+    // (below zero only where the rows of a verify were measured: [`CostFit::pass_a_token_costs`])
+    let fixed = fixed.max(-row_cost);
+    let length = if live <= 1 {
+        // (the best draft first, then whether to draft at all, [`LONE_KEPT_WEIGHT`])
+        let best = best_draft_length(limit, rate, row, fixed, (0.0, waiting));
+        let kept: f64 = (1..=best).map(|drafts| rate.powi(drafts as i32)).sum();
+        let pays = 1.0 + waiting + LONE_KEPT_WEIGHT * kept
+            > (1.0 + waiting) * (1.0 + fixed + best as f64 * row);
+        if pays { best } else { 0 }
+    } else {
+        best_draft_length(limit, rate, row, fixed, (1.0 + waiting, waiting))
+    };
     if gate_trace() {
         eprintln!(
             "tenta draft_length own limit={limit} acceptance={:.3} row_cost={row_cost:.4} fixed={fixed:.4} live={live} waiting={waiting} probe={probe} chosen={length}",
@@ -17696,8 +17747,25 @@ const DEEP_DRAFT_MARGIN: f64 = 0.05;
 /// 125 (`evidence/TF-P02-142/nano-head-depth-20261225.md`).
 const HOLD_MARGIN: f64 = 0.1;
 
+/// **What a kept token of a lone request's drafts weighs in the question whether it drafts at all, where the drafter writes
+/// its whole block at one price** ([`adaptive_draft_length`]): it is held where even a quarter more of them would not pay. A
+/// lone verify round of Qwen4-35B-A3B on one RTX 3090 costs two to two and a half plain steps whether it carries two drafts or
+/// seven, so the length that pays is the longest and the hold is all there is to choose. Read off some ten rounds, an answer
+/// that keeps 0.70 of its drafts fell under the break-even by chance, spent its two probes and stood plain to its end. Traced
+/// requests replayed at the prices of one RTX 3090 and one M5 Max say 1.25: 1.5 tells 0.5 to 1 % more in all, and takes an
+/// answer that keeps 0.63 of its drafts more than 2 % below speculation off
+/// (`evidence/TF-P02-140/a-lone-hold-needs-evidence-20261225.md`). On the kept tokens alone, so a request whose drafts are
+/// all lost is held at any price, and prompts that wait beside it weigh what they did. What drafts lose by time the lone
+/// gate stops (`crate::lone_gate`).
+const LONE_KEPT_WEIGHT: f64 = 1.25;
+
+/// **The positions a request whose drafter lost keeps to prompt lookup without a token kept** ([`ExecutorBackend`]'s
+/// `turns_to_lookup`): its plain steps ride no chain meanwhile, 3 % a step on Gemma 4 31B on one GB10, a token in all.
+const LOOKUP_ALONE_QUIET: u64 = 32;
+
 /// **What a lone request's record opens with, in tokens kept and drafts that missed**: about what the head keeps of prose. It
-/// fades as the record's own counts do. Without it one draft that missed at the start holds a request plain.
+/// fades as the record's own counts do. Without it one draft that missed at the start holds a request plain: a chat's turn on
+/// Qwen4-35B-A3B kept one of its first three drafted tokens, read 0.5 from two trials and drafted no more of its 256 tokens.
 const LONE_OPENING_RECORD: (f64, f64) = (3.0, 2.0);
 
 /// A lone request's acceptance counts with what is left (`opening`, one at the start) of [`LONE_OPENING_RECORD`].
@@ -18421,6 +18489,13 @@ struct Speculation {
     /// context, or a drafter given back after its pass failed, refuses every later draft too, so
     /// the request takes prompt lookup from then on without asking again.
     drafter_refused: std::cell::Cell<bool>,
+    /// **Prompt lookup drafts alone for this request, its drafter's drafts having lost** ([`Self::turns_to_lookup`]): the
+    /// position from which lookup has kept nothing, [`LOOKUP_ALONE_QUIET`] of them ending it.
+    lookup_alone: std::cell::Cell<Option<u64>>,
+    /// What lookup's drafts kept and missed since then, and what is left of the opening record beside them: its verdict is
+    /// read on its own counts, never on the drafter's.
+    lookup_acceptance: Option<(f64, f64)>,
+    lookup_opening: f64,
     /// **The position at which a prompt-lookup match replaced the drafter's block**, so `verify`
     /// counts that step's outcome as lookup's (TF-P02-095).
     lookup_chosen: std::cell::Cell<Option<u64>>,
@@ -19546,6 +19621,9 @@ impl ExecutorBackend {
             drafted: std::cell::RefCell::new(None),
             beside: std::cell::RefCell::new(None),
             drafter_refused: std::cell::Cell::new(false),
+            lookup_alone: std::cell::Cell::new(None),
+            lookup_acceptance: None,
+            lookup_opening: 1.0,
             lookup_chosen: std::cell::Cell::new(None),
             asked: std::cell::Cell::new(None),
             drafter_answered: std::cell::Cell::new(true),
@@ -19737,7 +19815,17 @@ impl ExecutorBackend {
                         }
                         None => adaptive_draft_length(
                             limit,
-                            speculation.acceptance,
+                            // (a lone request's counts beside its opening record, whatever drafts for it)
+                            match (seats.0 <= 1, speculation.lookup_alone.get()) {
+                                (true, Some(_)) => lone_acceptance(
+                                    speculation.lookup_acceptance,
+                                    speculation.lookup_opening,
+                                ),
+                                (true, None) => {
+                                    lone_acceptance(speculation.acceptance, speculation.opening)
+                                }
+                                (false, _) => speculation.acceptance,
+                            },
                             row_cost,
                             fixed_cost,
                             seats,
@@ -19845,6 +19933,11 @@ impl ExecutorBackend {
             };
             // (the seat's phase, opening or steady, is read by the gate's next round: [`GATE_OPENING_TOKENS`])
             speculation.tally.note_position(self.slot, position);
+            let alone = speculation.tally.live.get() == 1;
+            // (what lookup kept nothing of beside others is no quiet of its own, [`LOOKUP_ALONE_QUIET`])
+            if !alone && speculation.lookup_alone.get().is_some() {
+                speculation.lookup_alone.set(Some(position));
+            }
             // **the round steps plain for this seat** (its verify round was short of records): no draft, so no
             // verify of its own; no sample of its yield either, the shortage is the device's
             if speculation.tally.steps_plain(
@@ -19864,7 +19957,6 @@ impl ExecutorBackend {
             if speculation.tally.cut_held(self.slot) {
                 break 'draft Vec::new();
             }
-            let alone = speculation.tally.live.get() == 1;
             // **a seat whose plain steps rode the chain alone drafts again beside others** ([`Self::lone_chain`])
             if !alone {
                 speculation.tally.lone_acceptance_held.set(false);
@@ -19880,6 +19972,7 @@ impl ExecutorBackend {
                     .lone
                     .try_borrow()
                     .is_ok_and(|lone| lone.settled_plain())
+                && !self.turns_to_lookup(speculation, position)
                 && let Ok(mut executor) = self.executor.try_borrow_mut()
             {
                 if speculation.tally.let_go_alone(self.slot) {
@@ -19889,6 +19982,20 @@ impl ExecutorBackend {
                     if gate_trace() {
                         eprintln!("tenta lone_gate let_go slot={:?}", self.slot);
                     }
+                }
+                break 'draft Vec::new();
+            }
+            // **nor a request whose drafter lost and whose prompt lookup keeps nothing either** ([`LOOKUP_ALONE_QUIET`])
+            if alone
+                && speculation
+                    .lookup_alone
+                    .get()
+                    .is_some_and(|since| position >= since + LOOKUP_ALONE_QUIET)
+                && let Ok(mut executor) = self.executor.try_borrow_mut()
+            {
+                if speculation.tally.let_go_for_good(self.slot) {
+                    executor.stop_drafting(self.slot);
+                    speculation.tally.lone_chained.set(None);
                 }
                 break 'draft Vec::new();
             }
@@ -19902,6 +20009,7 @@ impl ExecutorBackend {
                 && self.lone_plain(
                     &speculation.tally,
                     self.prompt_tokens.saturating_add(position),
+                    speculation.lookup_alone.get().is_some(),
                 )
             {
                 if speculation
@@ -19987,6 +20095,12 @@ impl ExecutorBackend {
                 if alone
                     && speculation.tally.lone_acceptance_held.get()
                     && speculation.tally.prompts_waiting.get() == 0
+                    && !(speculation
+                        .tally
+                        .lone
+                        .try_borrow()
+                        .is_ok_and(|lone| lone.acceptance_probes_spent())
+                        && self.turns_to_lookup(speculation, position))
                 {
                     self.lone_chain(&speculation.tally);
                 }
@@ -20266,6 +20380,50 @@ impl ExecutorBackend {
             .map_or(0.0, |executor| executor.verify_fixed_cost(seats))
     }
 
+    /// **A lone request whose drafter's drafts lost keeps its prompt lookup** (2026-12-25): its last probe spent, the device lets
+    /// the drafter's context go, as at a let-go, and the request drafts what its own text repeats, judged afresh by the same
+    /// gate on lookup's own rounds. A lookup costs no pass and drafts only where it finds a match, so it pays where the
+    /// drafter does not: Gemma 4 12B on one RTX 3090 told a notice at 122 tokens a second with lookup alone and at 79 where
+    /// its drafter was asked first and held (`evidence/TF-P02-140/a-lone-hold-needs-evidence-20261225.md`). Once a request, and
+    /// only where seats rewind: a recurrent model's plain steps ride the chain only as those of a request that drafts nothing
+    /// (Qwen4-35B-A3B on one RTX 3090: 8.2 ms against 9.7), more than its lookups gave back. Answers whether it turned here.
+    fn turns_to_lookup(&self, speculation: &Speculation, position: u64) -> bool {
+        if !speculation.drafting
+            || speculation.lookup_alone.get().is_some()
+            || speculation.tally.pass_a_token.get()
+        {
+            return false;
+        }
+        let Ok(mut lone) = speculation.tally.lone.try_borrow_mut() else {
+            return false;
+        };
+        {
+            let Ok(mut executor) = self.executor.try_borrow_mut() else {
+                return false;
+            };
+            if !executor.seats_rewind() {
+                return false;
+            }
+            executor.let_go_drafting(self.slot);
+        }
+        lone.reset();
+        drop(lone);
+        speculation.drafter_refused.set(true);
+        speculation.drafter_answered.set(false);
+        if let Ok(mut answering) = speculation.tally.drafter_answering.try_borrow_mut() {
+            answering.remove(&self.slot);
+        }
+        speculation.lookup_alone.set(Some(position));
+        speculation.tally.lone_acceptance_held.set(false);
+        if gate_trace() {
+            eprintln!(
+                "tenta lone_gate lookup_alone slot={:?} position={position}",
+                self.slot
+            );
+        }
+        true
+    }
+
     /// **A lone seat its gate holds plain past this step rides the chain** (2026-12-11): its executor is told it drafts no
     /// more ([`ModelStepExecutor::stop_drafting`]), so on a model whose seats cannot rewind its plain steps chain as those
     /// of a request that never drafted do, and the gate's measure of a plain step reads the step the request would take
@@ -20300,8 +20458,10 @@ impl ExecutorBackend {
     }
 
     /// **Whether this request, alone and `length` positions long, steps plain** (`crate::lone_gate`): the executor's last
-    /// lone round read first, then the gate asked once for the length.
-    fn lone_plain(&self, tally: &SpeculationTally, length: u64) -> bool {
+    /// lone round read first, then the gate asked once for the length. `lookup`: prompt lookup drafts alone for it
+    /// ([`Self::turns_to_lookup`]), so a cold round counts as well: no drafter's pass is missing from its seconds, and a
+    /// lookup between plain steps is never warm (the review of this gate, 2026-12-25).
+    fn lone_plain(&self, tally: &SpeculationTally, length: u64, lookup: bool) -> bool {
         let rewinds = self
             .executor
             .try_borrow()
@@ -20321,7 +20481,7 @@ impl ExecutorBackend {
                     (Some(verify), _) => Some(crate::lone_gate::LoneRoundSample {
                         dispatch: verify.dispatch,
                         verify: true,
-                        warm: verify.warm,
+                        warm: verify.warm || lookup,
                         committed: verify.committed,
                         seconds: verify.seconds,
                         chained: false,
@@ -20382,7 +20542,7 @@ impl ExecutorBackend {
             let judged = lone.judge_in_hand(crate::lone_gate::LoneRoundSample {
                 dispatch: hand.dispatch,
                 verify: true,
-                warm: hand.warm,
+                warm: hand.warm || lookup,
                 committed: hand.committed,
                 seconds: hand.seconds,
                 chained: false,
@@ -21431,6 +21591,20 @@ impl FlowBackend for ExecutorBackend {
                 } else {
                     (None, Some(accepted.len()))
                 };
+                if by_lookup && speculation.lookup_alone.get().is_some() {
+                    let (kept, missed) = speculation.lookup_acceptance.unwrap_or((0.0, 0.0));
+                    speculation.lookup_acceptance = Some((
+                        kept * SPECULATION_ACCEPTANCE_DECAY + accepted.len() as f64,
+                        missed * SPECULATION_ACCEPTANCE_DECAY
+                            + f64::from(u8::from(accepted.len() < proposed.len())),
+                    ));
+                    speculation.lookup_opening *= SPECULATION_ACCEPTANCE_DECAY;
+                    if !accepted.is_empty() {
+                        speculation
+                            .lookup_alone
+                            .set(Some(position + accepted.len() as u64 + 1));
+                    }
+                }
                 speculation.lookup_record = speculation.lookup_record.after(lookup);
                 speculation.drafter_record = speculation.drafter_record.after(drafter);
             }
@@ -35454,6 +35628,60 @@ mod adaptive_draft_tests {
         );
     }
 
+    /// **A lone verify round behind a long plain stretch outweighs what was measured before it**, and one round behind
+    /// another adds to it as ever.
+    ///
+    /// **Mutations caught:** the old rounds kept at their weight; the price aged at every round.
+    #[test]
+    fn a_lone_verify_price_from_another_request_weighs_one_round() {
+        let mut fit = super::CostFit::default();
+        for round in 0..20 {
+            super::record_lone_verify(&mut fit, (round + 1, round), 8, 0.030);
+        }
+        let mean = |fit: &super::CostFit| fit.mean().expect("a price").1;
+        let mut near = fit;
+        super::record_lone_verify(&mut near, (21, 20), 5, 0.020);
+        assert!(mean(&near) > 0.028, "{}", mean(&near));
+        super::record_lone_verify(&mut fit, (300, 20), 5, 0.020);
+        assert!(mean(&fit) < 0.025, "{}", mean(&fit));
+    }
+
+    /// **A lone request whose first draft loses its second token goes on drafting, one that keeps losing is held** (2026-12-25):
+    /// the prices as Qwen4-35B-A3B served them on one RTX 3090, a verify round of four rows at 2.3 plain steps. Kept one of two
+    /// trials, it drafts on; three rounds later, none kept, it steps plain; and an answer that keeps 0.62 is not held where the
+    /// price alone says 0.98 of a plain step. Beside other requests nothing changes.
+    ///
+    /// **Mutations caught:** no opening record (held at two trials), no margin (held at 0.98), a record that never fades (the
+    /// losing request drafts to its end), the margin given to a request beside others.
+    #[test]
+    fn a_lone_request_is_held_on_evidence_and_not_on_its_first_draft() {
+        let (row, fixed) = (Some(0.1122), 1.0053);
+        let length = |counts: (f64, f64), rounds: i32, seats: usize| {
+            let opening = super::SPECULATION_ACCEPTANCE_DECAY.powi(rounds);
+            let counts = if seats == 1 {
+                super::lone_acceptance(Some(counts), opening)
+            } else {
+                Some(counts)
+            };
+            adaptive_draft_length(15, counts, row, fixed, (seats, 0), false)
+        };
+        assert!(length((1.0, 1.0), 1, 1) > 0, "one trial lost of two");
+        let mut lost = (1.0, 1.0);
+        let mut held = None;
+        for round in 2..=8 {
+            lost = (lost.0 * 0.9, lost.1 * 0.9 + 1.0);
+            if held.is_none() && length(lost, round, 1) == 0 {
+                held = Some(round);
+            }
+        }
+        assert!(matches!(held, Some(2..=4)), "{held:?}");
+        assert!(
+            length((12.4, 7.6), 40, 1) > 0,
+            "a hair under the break-even"
+        );
+        assert_eq!(length((12.4, 7.6), 40, 2), 0, "beside another request");
+    }
+
     /// **The verify width sweep refuses a width outside an anchor and a DSpine block's proposals**,
     /// storing nothing (only refusals are asked here: the width is process-wide).
     ///
@@ -36690,6 +36918,9 @@ mod adaptive_draft_tests {
             drafted: Default::default(),
             beside: Default::default(),
             drafter_refused: Default::default(),
+            lookup_alone: Default::default(),
+            lookup_acceptance: None,
+            lookup_opening: 1.0,
             lookup_chosen: Default::default(),
             asked: Default::default(),
             shape: Default::default(),
@@ -37045,11 +37276,62 @@ mod adaptive_draft_tests {
         assert!((cost - 0.0005 / 0.014).abs() < 1e-6, "{cost}");
     }
 
+    /// **A lone seat's rounds of one width price the round and not its drafts** (ADR-0062 amendment of 2026-12-25): the M5
+    /// Max's rounds of Qwen4-35B-A3B, 23 ms with one draft and 1.7 ms a draft more against a plain step of 9.8. A server that
+    /// has verified one draft at a time probes a held request with its whole draft and drafts an answer that is kept; one round of another
+    /// width shows the slope, which stands behind it while the widths are one again, at most at half the premium. Beside
+    /// other seats rounds of one width are priced by their rows, as before.
+    ///
+    /// **Mutations caught.** The premium charged to a lone seat's drafts (no length pays, and its probe is one draft); the
+    /// last slope forgotten, or kept past half the premium.
+    #[test]
+    fn a_lone_seats_rounds_of_one_width_price_the_round() {
+        let round = |rows: usize| 0.0230 + 0.0017 * (rows - 2) as f64;
+        let (mut plain, mut verify) = (CostFit::default(), CostFit::default());
+        plain.record(1, 0.0098);
+        let prices = |verify: &CostFit| {
+            (
+                CostFit::row_cost(&plain, verify, 1).expect("both were measured"),
+                CostFit::fixed_cost(&plain, verify, 1),
+            )
+        };
+        for _ in 0..6 {
+            verify.record(2, round(2));
+        }
+        let premium = (0.0230 - 0.0098) / 0.0098;
+        let (row, fixed) = prices(&verify);
+        assert!(
+            row == 0.0 && (fixed - premium).abs() < 1e-9,
+            "{row} {fixed}"
+        );
+        assert_eq!(super::lone_probe_length(15, Some(row), fixed, (1, 0)), 15);
+        let kept = Some((9.0, 1.0));
+        assert_eq!(
+            adaptive_draft_length(15, kept, Some(row), fixed, (1, 0), false),
+            15
+        );
+        verify.record(8, round(8));
+        for _ in 0..40 {
+            verify.record(2, round(2));
+        }
+        assert_eq!(verify.slope(), None);
+        let (row, fixed) = prices(&verify);
+        assert!((row - 0.0017 / 0.0098).abs() < 1e-6, "{row}");
+        assert!((row + fixed - premium).abs() < 1e-2, "{row} {fixed}");
+        verify.last_slope = Some(0.1);
+        assert!((prices(&verify).0 - premium / 2.0).abs() < 1e-2);
+        let mut beside = CostFit::default();
+        beside.record(4, 0.0230);
+        let extra = CostFit::row_cost(&plain, &beside, 2).expect("both were measured");
+        assert!((extra - premium / 2.0).abs() < 1e-9, "{extra}");
+        assert_eq!(CostFit::fixed_cost(&plain, &beside, 2), 0.0);
+    }
+
     /// **One probe whose drafts are all accepted turns a request drafting again once its last evidence is old**, and does not
     /// right behind it.
     #[test]
     fn a_probe_behind_a_long_plain_run_outweighs_the_rounds_before_it() {
-        let old = (8.0, 10.0);
+        let old = (6.0, 12.0);
         let turned = |unmeasured: u64| {
             let kept = super::acceptance_kept(unmeasured);
             let counts = Some((old.0 * kept + 2.0, old.1 * kept));
@@ -37096,12 +37378,12 @@ mod adaptive_draft_tests {
             let priced = 0.014 * (1.0 + fixed + row * drafts as f64);
             assert!((priced - round(drafts)).abs() < 1e-6, "{drafts} {priced}");
         }
-        // tool calls draft all three, reasoning two, prose none
+        // tool calls draft all three, reasoning two, a text that keeps a fifth of them none
         let chosen = |accepted: f64| {
             let counts = Some((accepted * 10.0, (1.0 - accepted) * 10.0));
             adaptive_draft_length(3, counts, Some(row), fixed, (1, 0), false)
         };
-        assert_eq!([0.92, 0.62, 0.4].map(chosen), [3, 2, 0]);
+        assert_eq!([0.92, 0.62, 0.2].map(chosen), [3, 2, 0]);
         // a verify round no dearer than a plain step prices nothing beside it
         let mut level = CostFit::default();
         level.record(3, 0.013);

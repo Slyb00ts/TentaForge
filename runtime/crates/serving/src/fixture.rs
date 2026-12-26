@@ -1162,13 +1162,13 @@ pub fn configuration_declaring(
 
     // The capability verifier: what the device declares it can do. The hard limits: what we will not
     // do on any device. Both bound `MaxTokens`, so `override_cannot_break_hard_limit` can cross each
-    // of them on its own.
+    // of them on its own; a model configured past them has them raised to its own ceiling.
     let verifier = CapabilityVerifier::new()
-        .admits(ConfigKey::MaxTokens, 64)
+        .admits(ConfigKey::MaxTokens, ceiling.max(64))
         .admits(ConfigKey::ContextWindowTokens, 4096)
         .admits(ConfigKey::PrefillChunkTokens, 256);
     let limits = HardSecurityLimits::new()
-        .at_most(ConfigKey::MaxTokens, 32)
+        .at_most(ConfigKey::MaxTokens, ceiling.max(32))
         .at_most(ConfigKey::TemperatureMilli, 1000)
         .at_most(ConfigKey::TopPMilli, 1000)
         .at_most(ConfigKey::TopK, crate::wire::TOP_K_MOST)

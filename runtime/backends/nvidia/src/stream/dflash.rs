@@ -47,15 +47,6 @@ pub(crate) const fn drafter_rows(max_rows: usize) -> usize {
     }
 }
 
-/// **The step this engine's draft pass rounds a context's first position up to** (`DraftContexts::reads_from_base`; the dense
-/// program's is one): zero, so a request that begins behind a cached prefix drafts with the shared drafter only once it has
-/// written a whole window, as before 2026-12-25. With one, Qwen4-35B-A3B on one RTX 3090 drafts from the first rows of a chat's
-/// second turn, 172 to 271 against 117 to 150 tokens a second, but a request whose first draft loses its second token is held
-/// undrafted by its own acceptance, two trials, and first turns lost up to a quarter
-/// (`evidence/TF-P02-104/a-request-starts-its-drafter-20261225.md`). The row is one when the gate reads such an opening beside
-/// what the requests before it accepted.
-const CONTEXT_BASE_STEP: usize = 0;
-
 /// **The bytes of the head's activations of a draft pass's proposal rows** (`Q8_0` codes and their `f32` scales),
 /// `[codes, scales]`: what the stream program adds to the drafter's own allocations.
 const fn head_activation_bytes(shape_model_dim: usize, block: usize) -> [usize; 2] {
@@ -180,7 +171,6 @@ impl NvidiaStreamEngine {
                 (self.limits.seats, rows, window),
                 (0, 1),
             )?;
-            drafter.contexts_mut().reads_from_base(CONTEXT_BASE_STEP);
             drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
             let [codes, scales] = head_activation_bytes(shape.model_dim, shape.block_size);
             let staging = RowStaging::new(
