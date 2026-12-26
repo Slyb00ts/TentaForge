@@ -1119,30 +1119,29 @@ impl Bench<'_> {
         };
         let planes = HeadPlanes::stepped(&home.heads, UNIT_ROWS);
         let scored = scored && !desk.rows.is_empty();
+        let seats = self.seats(rank);
+        // The projections of a lone seat's rows run in the parts its delta rule takes, the ones of two stages ahead beside
+        // it: the rule leaves the matrix units idle, and a part's rows stay in the cache until the convolution has read them.
         let mut stage = Vec::with_capacity(5);
         if scored {
             stage.push(self.scored(desk)?);
         }
-        let places = home.projections(&planes);
-        for (which, (runs, to)) in home.inputs.iter().zip(places).enumerate() {
-            // The card that has a row projects its strengths for both.
-            if which != 3 {
-                stage.extend(
-                    desk.parts
-                        .over(runs, self.cards[rank].tiles, self.rows, to)?,
-                );
-            }
-        }
+        stage.extend(self.projected(desk, &home, &planes, SeatRows::projected_in(&seats, 0))?);
         desk.script.stage(stage);
         if scored {
             desk.script
                 .post(self.signal(id, BlockEvent::Scored(rank)))?;
         }
-        let seats = self.seats(rank);
-        desk.script.stage(home.mixing(&seats, &planes)?);
+        let mut stage = home.mixing(&seats, &planes)?;
+        stage.extend(self.projected(desk, &home, &planes, SeatRows::projected_in(&seats, 1))?);
+        desk.script.stage(stage);
         desk.script.wait(self.signal(id, BlockEvent::Stored))?;
         let normed = close(past(home.planes, planes.normed.first), planes.normed.stride);
-        for stage in home.stepping(&seats, &planes, normed)? {
+        let beside = |stage| {
+            let rows = SeatRows::projected_in(&seats, stage + 2);
+            self.projected(desk, &home, &planes, rows)
+        };
+        for stage in home.stepping(&seats, &planes, normed, beside)? {
             desk.script.stage(stage);
         }
         // The codes of a row's heads take less of the way to the other card than their words.
@@ -1166,6 +1165,28 @@ impl Bench<'_> {
         }
         desk.script.stage(stage);
         desk.script.post(self.signal(id, BlockEvent::Headed(rank)))
+    }
+
+    /// The products of a card's heads over some of the rows. The card that has a row projects its strengths for both.
+    fn projected(
+        &self,
+        desk: &mut Desk,
+        home: &RecurrentHome,
+        planes: &HeadPlanes,
+        rows: Range<usize>,
+    ) -> io::Result<Vec<Dispatch>> {
+        let mut products = Vec::with_capacity(4);
+        if rows.is_empty() {
+            return Ok(products);
+        }
+        let places = home.projections(planes);
+        for (which, (runs, to)) in home.inputs.iter().zip(places).enumerate() {
+            if which != 3 {
+                let tiles = self.cards[desk.rank].tiles;
+                products.extend(desk.parts.over_part(runs, tiles, rows.clone(), to)?);
+            }
+        }
+        Ok(products)
     }
 
     /// The rows the attention reads and the ones the experts start from, then the products of both. Each card makes the queries,

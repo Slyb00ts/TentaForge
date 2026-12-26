@@ -365,17 +365,30 @@ impl ProductParts {
         rows: usize,
         to: Lines,
     ) -> io::Result<Option<Dispatch>> {
+        self.over_part(runs, tiles, 0..rows, to)
+    }
+    /// The rows `rows` of [`Self::over`], which start with a token tile.
+    pub(super) fn over_part(
+        &mut self,
+        runs: &[ProductMatrix],
+        tiles: u64,
+        rows: Range<usize>,
+        to: Lines,
+    ) -> io::Result<Option<Dispatch>> {
         let Some(first) = runs.first() else {
             return Err(refused("a product of no matrix"));
         };
-        let mut column = 0;
+        if !rows.start.is_multiple_of(TILE_ROWS) {
+            return Err(refused("a product that starts inside a token tile"));
+        }
+        let mut column = rows.start * to.stride;
         let parts = runs.iter().map(|&matrix| {
             let output = past(to.first, column);
             column += matrix.rows;
             ProductPart {
                 matrix,
-                tile: 0,
-                rows,
+                tile: rows.start / TILE_ROWS,
+                rows: rows.len(),
                 output,
             }
         });

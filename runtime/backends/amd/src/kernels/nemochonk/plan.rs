@@ -75,6 +75,8 @@ const DELTA_VALUES: usize = 8;
 /// rows of a part lie in the one of two places its neighbours do not use, so they never leave the card's cache, and the
 /// convolution of a part runs beside the delta rule of the part before it.
 pub(super) const PART_ROWS: usize = 512;
+/// Rows of which a cut between two launches of the projections takes a whole number: the most of one record of a product.
+const PRODUCT_ROWS: usize = 128;
 /// Bands of all heads in q, k, v, beta and gate, and the words of a head in each band.
 pub(super) const HEAD_BANDS: [(usize, usize); 5] = [
     (1, KEY_WORDS),
@@ -236,6 +238,36 @@ impl SeatRows {
     /// those behind it is one without, in which the matrices are copied.
     fn stages(&self) -> usize {
         self.parts() + usize::from(self.parts() > self.parts_kept())
+    }
+
+    /// The rows the delta rule takes in a stage, if there is a part.
+    pub(super) fn rows_in(&self, stage: usize) -> Option<Range<usize>> {
+        let part = self.part_in(stage)?;
+        let before = self.parts_kept();
+        let kept = self.kept.map_or(self.rows.len(), |kept| kept.rows);
+        let (first, end) = if part < before {
+            (part * PART_ROWS, kept)
+        } else {
+            (kept + (part - before) * PART_ROWS, self.rows.len())
+        };
+        let end = end.min(first + PART_ROWS);
+        Some(self.rows.start + first..self.rows.start + end)
+    }
+
+    /// The rows of a block whose projections are due in front of the convolution that runs a stage ahead of the delta rule of
+    /// `stage`. A lone seat's are cut as its walk is, at a whole number of the products' records. Rows of several seats, whose
+    /// walks run beside each other, are due at once.
+    pub(super) fn projected_in(seats: &[Self], stage: usize) -> Range<usize> {
+        let rows = seats.last().map_or(0, |seat| seat.rows.end);
+        match seats {
+            [seat] => {
+                let own = seat.rows_in(stage).unwrap_or(rows..rows);
+                let cut = |row: usize| row.next_multiple_of(PRODUCT_ROWS).min(rows);
+                cut(own.start)..cut(own.end)
+            }
+            _ if stage == 0 => 0..rows,
+            _ => rows..rows,
+        }
     }
 
     /// The part the delta rule takes in a stage, if there is one. The stage before convolves it.
@@ -989,7 +1021,7 @@ impl RecurrentHome {
         }];
         Ok(RecurrentStages {
             mixed: vec![self.mixing(&seat, &planes)?],
-            stepped: self.stepping(&seat, &planes, to)?,
+            stepped: self.stepping(&seat, &planes, to, |_| Ok(Vec::new()))?,
         })
     }
     /// Where the rows of q, k, v, beta and gate go in the card's planes.
@@ -1080,12 +1112,13 @@ impl RecurrentHome {
     /// The strengths, the delta rule with a packet a seat and part, and its gate with the norm, whose rows go to `to`. Beside a
     /// part of the delta rule runs the convolution of the next. Each stage reads what the ones before it wrote, and all up
     /// to the delta rule the rows' exponents. `seats` name all rows. Where a state is kept, no stage copies what one of its
-    /// packets writes.
+    /// packets writes. `beside` gives what else may run in a stage of the walk.
     pub(super) fn stepping(
         &self,
         seats: &[SeatRows],
         planes: &HeadPlanes,
         to: Lines,
+        mut beside: impl FnMut(usize) -> io::Result<Vec<Dispatch>>,
     ) -> io::Result<Vec<Vec<Dispatch>>> {
         let rows = seats.last().map_or(0, |seat| seat.rows.end);
         let beta = Lines {
@@ -1100,6 +1133,7 @@ impl RecurrentHome {
             let mut packets = self.walked(seats, planes, stage, Self::delta)?;
             packets.extend(self.walked(seats, planes, stage + 1, Self::mixed)?);
             packets.extend(self.copied(seats, planes, stage)?);
+            packets.extend(beside(stage)?);
             stages.push(packets);
         }
         let mut last = vec![self.answered(rows, planes, to)?];

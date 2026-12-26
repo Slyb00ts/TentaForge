@@ -772,7 +772,7 @@ impl Recurrence {
         let mut stages = vec![self.home.mixing(&self.seats, &self.planes).unwrap()];
         stages.extend(
             self.home
-                .stepping(&self.seats, &self.planes, self.normed())
+                .stepping(&self.seats, &self.planes, self.normed(), |_| Ok(Vec::new()))
                 .unwrap(),
         );
         stages

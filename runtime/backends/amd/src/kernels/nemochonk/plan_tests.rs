@@ -2217,7 +2217,10 @@ fn walks_in_parts(asked: [(usize, Option<usize>); 3]) {
         stride: planes.normed.stride,
     };
     let mut stages = vec![home.mixing(&seats, &planes).unwrap()];
-    stages.extend(home.stepping(&seats, &planes, to).unwrap());
+    stages.extend(
+        home.stepping(&seats, &planes, to, |_| Ok(Vec::new()))
+            .unwrap(),
+    );
     let word = |packet: &Dispatch, at: usize| {
         let found = packet.arguments.iter().find(|(own, _)| *own == at);
         found.expect("an argument").1
