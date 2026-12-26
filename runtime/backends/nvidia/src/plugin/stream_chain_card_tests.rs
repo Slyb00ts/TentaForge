@@ -1,10 +1,11 @@
 // =============================================================================
 // File: stream_chain_card_tests.rs
-// Description: The permanent card tests of the Stream engine's chained greedy rounds (group 41, ABI 79): two seats'
-//              decode rounds chained given their tokens, then enqueued behind the round on the card with their side
-//              rows staged behind it; 32, 16, 9 and 8 seats' rounds, the counts past the recorded graphs refused behind
-//              the round on the card and answered given their tokens, every word under a time bound. Each pick is held
-//              bit for bit to the plain decode step's greedy pick of the same rows. Hardware, run by hand.
+// Description: The permanent card tests of the Stream engine's chained rounds (group 41, ABI 70 and 79): two seats' decode
+//              rounds chained given their tokens, then enqueued behind the round on the card with their side rows staged
+//              behind it; 32, 16, 9 and 8 seats' rounds, the counts past the recorded graphs refused behind the round on
+//              the card and answered given their tokens, every word under a time bound. The rounds are greedy, mixed and
+//              drawn in turn, and each pick is held bit for bit to the definition's pick of the plain decode step's row.
+//              Hardware, run by hand.
 // Example: cargo test -p tenta-backend-nvidia --lib --features nvidia stream_chain_card_tests -- --ignored --nocapture
 // =============================================================================
 
@@ -19,8 +20,9 @@ use crate::plugin::error::NvidiaRefusal;
 use crate::stream::SLICED_DECODE_ROWS;
 use tenta_device::plugin::repr::{
     BatchedStepRepr, CHAINED_TOKEN_GIVEN, CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr,
-    GreedyPickRepr, SideRowKey,
+    GreedyPickRepr, SampledPickRepr, SamplingParamsRepr, SideRowKey,
 };
+use tenta_pool_runtime::ChainedWord;
 use tenta_pool_runtime::side_rows::NgramSideRows;
 
 /// The served window and the seats of the two-seat chain: two reference seats, two chained seats.
@@ -46,20 +48,57 @@ const COUNT_PROMPT: usize = 128;
 /// driver returns to no caller, so no assertion could name it).
 const WORD_BOUND: Duration = Duration::from_secs(30);
 
-/// A pick as its comparable words: the token, the candidates, the value's bits.
-fn words(pick: &GreedyPickRepr) -> (u32, u32, u32) {
-    (pick.token, pick.candidates, pick.value)
+/// A pick of either kind as its comparable words: the token, the candidates, the value's bits or the draws.
+type Words = (u32, u32, u32);
+
+/// **How row `row` of round `round` is picked**: greedy (`None`) or drawn under its own parameters. The rounds go greedy, every
+/// second row drawn, every row drawn, and every row drawn under a soft-cap, in turn; the rows differ in temperature,
+/// nucleus, top-k bound and seed.
+fn draw_of(round: usize, row: usize) -> Option<SamplingParamsRepr> {
+    let drawn = match round % 4 {
+        0 => false,
+        1 => row % 2 == 1,
+        _ => true,
+    };
+    drawn.then(|| SamplingParamsRepr {
+        temperature: [0.7, 1.0, 1.3][row % 3],
+        top_p: [0.95, 0.8][row % 2],
+        top_k: [0, 40, 5][row % 3],
+        soft_cap: if round % 4 == 3 { 30.0 } else { 0.0 },
+        seed: 0x9E37_79B9 + row as u64,
+        position: round as u64,
+    })
+}
+
+/// The draws of `rows` rows of round `round`, and the word the host asks such a round by.
+fn draws_of(round: usize, rows: usize) -> (ChainedWord, Vec<Option<SamplingParamsRepr>>) {
+    let draws: Vec<_> = (0..rows).map(|row| draw_of(round, row)).collect();
+    if draws.iter().any(Option::is_some) {
+        (ChainedWord::Picks, draws)
+    } else {
+        (ChainedWord::Greedy, Vec::new())
+    }
+}
+
+/// The definition's pick of a row.
+fn picked(row: &[f32], draw: Option<SamplingParamsRepr>) -> Words {
+    match draw {
+        None => {
+            let pick = GreedyPickRepr::of_row(row);
+            (pick.token, pick.candidates, pick.value)
+        }
+        Some(params) => {
+            let pick = SampledPickRepr::of_row(row, &params);
+            (pick.token, pick.candidates, pick.draws)
+        }
+    }
 }
 
 /// The rounds of `answered` with a pick that differs from `reference`'s.
-fn differing_rounds(
-    reference: &[Vec<GreedyPickRepr>],
-    answered: &[Vec<GreedyPickRepr>],
-) -> Vec<usize> {
+fn differing_rounds(reference: &[Vec<Words>], answered: &[Vec<Words>]) -> Vec<usize> {
     assert_eq!(reference.len(), answered.len(), "every round answered");
-    let words_of = |round: &[GreedyPickRepr]| round.iter().map(words).collect::<Vec<_>>();
     (0..reference.len())
-        .filter(|&round| words_of(&reference[round]) != words_of(&answered[round]))
+        .filter(|&round| reference[round] != answered[round])
         .collect()
 }
 
@@ -77,18 +116,19 @@ fn keys_at(slots: &[u32], tokens: &[u32], position: usize) -> Vec<SideRowKey> {
 }
 
 /// The tokens of `picks`.
-fn tokens_of(picks: &[GreedyPickRepr]) -> Vec<u32> {
-    picks.iter().map(|pick| pick.token).collect()
+fn tokens_of(picks: &[Words]) -> Vec<u32> {
+    picks.iter().map(|&(token, _, _)| token).collect()
 }
 
-/// **The plain road**: one decode step of `slots` at `position`, given `tokens`, its rows' greedy picks.
+/// **The plain road**: one decode step of `slots` at `position`, given `tokens`, its rows picked by the definition as round
+/// `round` picks them.
 fn plain_round(
     model: &mut Served,
     side: &mut NgramSideRows,
     vocabulary: usize,
     (slots, tokens): (&[u32], &[u32]),
-    position: usize,
-) -> Result<Vec<GreedyPickRepr>, NvidiaRefusal> {
+    (round, position): (usize, usize),
+) -> Result<Vec<Words>, NvidiaRefusal> {
     let steps: Vec<BatchedStepRepr> = slots
         .iter()
         .zip(tokens)
@@ -111,7 +151,10 @@ fn plain_round(
     }
     assert!(presence.iter().all(|&row| row == 1), "every row answered");
     side.commit(staged.histories);
-    Ok(rows.iter().map(|row| GreedyPickRepr::of_row(row)).collect())
+    Ok((0..)
+        .zip(&rows)
+        .map(|(at, row)| picked(row, draw_of(round, at)))
+        .collect())
 }
 
 /// Chained steps of `slots` at `position`: given `tokens`, or each reading the previous pick.
@@ -134,21 +177,24 @@ fn chained(slots: &[u32], tokens: Option<&[u32]>, position: usize) -> Vec<Chaine
         .collect()
 }
 
-/// **A chained round of `slots` given `tokens`** under `ticket`: its side rows staged, then enqueued.
+/// **Round `round` chained over `slots` given `tokens`** under `ticket`: its side rows staged, then enqueued.
 fn enqueue_given(
     model: &mut Served,
     side: &mut NgramSideRows,
     ticket: u64,
     (slots, tokens): (&[u32], &[u32]),
-    position: usize,
+    (round, position): (usize, usize),
 ) -> Result<(), NvidiaRefusal> {
     let staged = side
         .stage(&keys_at(slots, tokens, position))
         .expect("the round's side rows");
     model.stage_side_rows(0, staged.rows)?;
+    let (word, draws) = draws_of(round, slots.len());
     model.enqueue_chained(
         (EXECUTABLE, ticket),
+        word,
         &chained(slots, Some(tokens), position),
+        &draws,
     )?;
     side.commit(staged.histories);
     Ok(())
@@ -159,7 +205,7 @@ fn stage_behind(
     model: &mut Served,
     side: &mut NgramSideRows,
     ticket: u64,
-    (slots, picks): (&[u32], &[GreedyPickRepr]),
+    (slots, picks): (&[u32], &[Words]),
     position: usize,
 ) -> Result<(), NvidiaRefusal> {
     let staged = side
@@ -170,15 +216,30 @@ fn stage_behind(
     Ok(())
 }
 
-/// **Collects ticket `ticket`'s `rows` picks.**
+/// **Collects ticket `ticket`'s `rows` picks**, round `round`'s, in the rows' order: the greedy rows' records and the drawn
+/// rows' come back in two destinations.
 fn collect(
     model: &mut Served,
     ticket: u64,
-    rows: usize,
-) -> Result<Vec<GreedyPickRepr>, NvidiaRefusal> {
-    let mut answers = vec![GreedyPickRepr::default(); rows];
-    model.collect_chained((EXECUTABLE, ticket), &mut answers)?;
-    Ok(answers)
+    (round, rows): (usize, usize),
+) -> Result<Vec<Words>, NvidiaRefusal> {
+    let (word, draws) = draws_of(round, rows);
+    let drawn = draws.iter().flatten().count();
+    let mut answers = vec![GreedyPickRepr::default(); rows - drawn];
+    let mut records = vec![SampledPickRepr::default(); drawn];
+    model.collect_chained((EXECUTABLE, ticket), word, &mut answers, &mut records)?;
+    let (mut answers, mut records) = (answers.iter(), records.iter());
+    Ok((0..rows)
+        .map(|row| {
+            if draw_of(round, row).is_some() {
+                let pick = records.next().expect("a drawn row's record");
+                (pick.token, pick.candidates, pick.draws)
+            } else {
+                let pick = answers.next().expect("a greedy row's record");
+                (pick.token, pick.candidates, pick.value)
+            }
+        })
+        .collect())
 }
 
 /// The decode rows of `slots` at `position`.
@@ -193,16 +254,16 @@ fn step_rows(slots: &[u32], position: usize) -> Vec<StepRow> {
         .collect()
 }
 
-/// **Chained greedy rounds answer the plain step's picks bit for bit** (group 41 on the Stream engine, ABI 79).
+/// **Chained rounds answer the plain step's picks bit for bit** (group 41 on the Stream engine, ABI 70 and 79).
 ///
 /// Qwen4-35B-A3B is loaded as the host loads it, no drafter. Seats 0 and 2 write one prompt of 256 tokens, seats 1 and 3
 /// another, one `prefill_rows` word a 128-row chunk. The reference: seats 0 and 1 decode 48 rounds as one plain decode
-/// word each, each next token the round's greedy pick of its row. Seats 2 and 3 then decode the same 48 rounds chained:
+/// word each, each next token the round's pick of its row, greedy or drawn ([`draw_of`]) by the definition. Seats 2 and 3 then decode the same 48 rounds chained:
 /// 12 rounds given their tokens (each staged and enqueued once the round before is collected, the side-reading chain's
 /// road), then 36 rounds enqueued behind the round on the card, their tokens read from its picks and their side rows
 /// staged behind them once it is collected (ABI 79's road).
 ///
-/// **Held bit for bit:** every chained round's two picks (token, candidates, value) against the plain round's.
+/// **Held bit for bit:** every chained round's two picks (token, candidates, value or draws) against the plain round's.
 #[test]
 #[ignore = "a GPU process: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
 fn a_stream_chained_round_answers_the_plain_steps_picks() {
@@ -232,7 +293,7 @@ fn a_stream_chained_round_answers_the_plain_steps_picks() {
                 let mut reference = Vec::with_capacity(rounds);
                 let mut next = first.to_vec();
                 for round in 0..rounds {
-                    let picks = plain_round(model, &mut side, vocabulary, (&[0, 1], &next), PROMPT + round)?;
+                    let picks = plain_round(model, &mut side, vocabulary, (&[0, 1], &next), (round, PROMPT + round))?;
                     next = tokens_of(&picks);
                     reference.push(picks);
                 }
@@ -247,23 +308,29 @@ fn a_stream_chained_round_answers_the_plain_steps_picks() {
                 let mut ticket = 0_u64;
                 for round in 0..GIVEN_ROUNDS {
                     ticket += 1;
-                    enqueue_given(model, &mut side, ticket, (&seats, &next), PROMPT + round)?;
-                    let picks = collect(model, ticket, seats.len())?;
+                    enqueue_given(model, &mut side, ticket, (&seats, &next), (round, PROMPT + round))?;
+                    let picks = collect(model, ticket, (round, seats.len()))?;
                     next = tokens_of(&picks);
                     answered.push(picks);
                 }
                 // the chain behind: the round after enqueued before this one is collected, its side rows staged behind
                 ticket += 1;
-                enqueue_given(model, &mut side, ticket, (&seats, &next), PROMPT + GIVEN_ROUNDS)?;
+                enqueue_given(model, &mut side, ticket, (&seats, &next), (GIVEN_ROUNDS, PROMPT + GIVEN_ROUNDS))?;
                 let mut live = ticket;
                 for round in GIVEN_ROUNDS..rounds {
                     let after = PROMPT + round + 1;
                     let behind = round + 1 < rounds;
                     if behind {
                         ticket += 1;
-                        model.enqueue_chained((EXECUTABLE, ticket), &chained(&seats, None, after))?;
+                        let (word, draws) = draws_of(round + 1, seats.len());
+                        model.enqueue_chained(
+                            (EXECUTABLE, ticket),
+                            word,
+                            &chained(&seats, None, after),
+                            &draws,
+                        )?;
                     }
-                    let picks = collect(model, live, seats.len())?;
+                    let picks = collect(model, live, (round, seats.len()))?;
                     if behind {
                         stage_behind(model, &mut side, ticket, (&seats, &picks), after)?;
                         live = ticket;
@@ -387,13 +454,13 @@ fn a_round_past_the_recorded_graphs_is_never_queued_behind_a_host_word() {
                 for (phase, &rows) in COUNTS.iter().enumerate() {
                     next.truncate(rows);
                     for round in 0..COUNT_ROUNDS {
-                        let position = COUNT_PROMPT + phase * COUNT_ROUNDS + round;
+                        let of_all = phase * COUNT_ROUNDS + round;
                         let picks = plain_round(
                             model,
                             &mut side,
                             vocabulary,
                             (&plain[..rows], &next),
-                            position,
+                            (of_all, COUNT_PROMPT + of_all),
                         )?;
                         clock.answered();
                         next = tokens_of(&picks);
@@ -408,17 +475,21 @@ fn a_round_past_the_recorded_graphs_is_never_queued_behind_a_host_word() {
                     let slots = &chain[..rows];
                     let start = COUNT_PROMPT + phase * COUNT_ROUNDS;
                     ticket += 1;
-                    enqueue_given(model, &mut side, ticket, (slots, &next), start)?;
+                    let of_all = |round: usize| phase * COUNT_ROUNDS + round;
+                    enqueue_given(model, &mut side, ticket, (slots, &next), (of_all(0), start))?;
                     let (mut live, mut taken, mut longest) = (ticket, 0_usize, Duration::ZERO);
                     for round in 0..COUNT_ROUNDS {
                         let after = start + round + 1;
                         let mut behind = None;
                         if round + 1 < COUNT_ROUNDS {
                             ticket += 1;
+                            let (word, draws) = draws_of(of_all(round + 1), rows);
                             let asked = Instant::now();
                             let answer = model.enqueue_chained(
                                 (EXECUTABLE, ticket),
+                                word,
                                 &chained(slots, None, after),
+                                &draws,
                             );
                             longest = longest.max(asked.elapsed());
                             match answer {
@@ -434,7 +505,7 @@ fn a_round_past_the_recorded_graphs_is_never_queued_behind_a_host_word() {
                                     };
                                     let refused = model
                                         .stream_engine()
-                                        .chain_submit(&step_rows(slots, after), Some(&plan), 1)
+                                        .chain_submit(&step_rows(slots, after), Some(&plan), &[], 1)
                                         .err()
                                         .expect("a round that is not one graph is refused");
                                     assert!(
@@ -446,13 +517,19 @@ fn a_round_past_the_recorded_graphs_is_never_queued_behind_a_host_word() {
                                 Err(refusal) => return Err(refusal),
                             }
                         }
-                        let picks = collect(model, live, rows)?;
+                        let picks = collect(model, live, (of_all(round), rows))?;
                         clock.answered();
                         next = tokens_of(&picks);
                         if let Some(ticket) = behind {
                             stage_behind(model, &mut side, ticket, (slots, &picks), after)?;
                         } else if round + 1 < COUNT_ROUNDS {
-                            enqueue_given(model, &mut side, ticket, (slots, &next), after)?;
+                            enqueue_given(
+                                model,
+                                &mut side,
+                                ticket,
+                                (slots, &next),
+                                (of_all(round + 1), after),
+                            )?;
                         }
                         live = ticket;
                         answered.push(picks);

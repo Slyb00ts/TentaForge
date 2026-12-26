@@ -6,7 +6,7 @@
 //              `BUSY` with no effect for every case that would make the host wait for the card, seat positions that
 //              move at collect, and a row behind a source pick that is no token answering the no-token record. The
 //              rounds' book is the shared runtime's `ChainedRounds` (ADR-0069 step 5); the pick slots are NVIDIA's.
-// Example: served.enqueue_chained((executable, 7), &steps)?; served.collect_chained((executable, 7), &mut picks)?;
+// Example: served.enqueue_chained(key, ChainedWord::Greedy, &steps, &[])?; served.collect_chained(key, ChainedWord::Greedy, &mut picks, &mut [])?;
 // =============================================================================
 
 //! **What is in flight, and what owns what.** The engine owns the passes on the card (launches, the token copy, the
@@ -30,15 +30,20 @@ use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::seats::RoomRun;
 use std::io;
 use std::time::Duration;
-use tenta_device::plugin::repr::{CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr};
-use tenta_pool_runtime::RunKind;
+use tenta_device::plugin::repr::{
+    CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr, SampledPickRepr,
+    SamplingParamsRepr,
+};
 use tenta_pool_runtime::tickets::{ChainedAsk, ChainedPick, ChainedRounds, StepPoll, TicketKey};
+use tenta_pool_runtime::{ChainedWord, RunKind};
 
 /// **What the card holds of a chained round**: its pass, the pick slot its pick kernel writes, and when its enqueue
 /// began (the occupancy where the card answers no device time).
 pub(crate) struct ChainedPass {
     flight: CardStepFlight,
     pick_slot: usize,
+    /// The rows whose pick is drawn (ABI 70), ascending.
+    drawn: Vec<u32>,
     started: Instant,
 }
 
@@ -83,7 +88,7 @@ impl ChainedBook {
     pub(crate) fn hold_a_failed_round(&mut self, key: TicketKey) {
         self.rounds.start(
             key,
-            tenta_pool_runtime::ChainedWord::Greedy,
+            ChainedWord::Greedy,
             Vec::new(),
             Err(NvidiaRefusal::InvalidCall("a round the test held")),
         );
@@ -97,17 +102,27 @@ impl ChainedBook {
     }
 }
 
-/// A pass's records, as the shared book reads them.
-fn picks(records: Vec<[u32; 4]>) -> Vec<ChainedPick> {
+/// A pass's records as the shared book reads them, the rows of `drawn` sampled ones.
+fn picks(records: Vec<[u32; 4]>, drawn: &[u32]) -> Vec<ChainedPick> {
     records
         .into_iter()
-        .map(|[token, candidates, value, reserved]| {
-            ChainedPick::Greedy(GreedyPickRepr {
-                token,
-                candidates,
-                value,
-                reserved,
-            })
+        .zip(0_u32..)
+        .map(|([token, candidates, third, reserved], row)| {
+            if drawn.contains(&row) {
+                ChainedPick::Sampled(SampledPickRepr {
+                    token,
+                    candidates,
+                    draws: third,
+                    reserved,
+                })
+            } else {
+                ChainedPick::Greedy(GreedyPickRepr {
+                    token,
+                    candidates,
+                    value: third,
+                    reserved,
+                })
+            }
         })
         .collect()
 }
@@ -119,10 +134,10 @@ fn settle_round<E: StepEngine>(
     pass: &ChainedPass,
 ) -> io::Result<(Vec<ChainedPick>, Duration)> {
     let records = engine
-        .collect_greedy(&pass.flight, pass.pick_slot)
+        .collect_picks(&pass.flight, pass.pick_slot)
         .map_err(into_io)?;
     Ok((
-        picks(records),
+        picks(records, &pass.drawn),
         device_time(pass.flight.device_nanos().unwrap_or(0)),
     ))
 }
@@ -168,8 +183,18 @@ impl<E: StepEngine> ServedModel<E> {
     pub(crate) fn enqueue_chained(
         &mut self,
         key: TicketKey,
+        word: ChainedWord,
         steps: &[ChainedStepRepr],
+        draws: &[Option<SamplingParamsRepr>],
     ) -> NvidiaResult<()> {
+        let draws: Vec<(u32, SamplingParamsRepr)> = (0_u32..)
+            .zip(draws)
+            .filter_map(|(row, params)| params.map(|params| (row, params)))
+            .collect();
+        // told before any wait: the host asks this model for no drawn round again
+        if !draws.is_empty() && !self.engine.draws_chained() {
+            return Err(NvidiaRefusal::ChainedPicksAbsent);
+        }
         // a model that never chains is told so in its own words: only a live step is a wait the contract names
         // (every engine that chains defers a step but the Stream engine, whose plain passes stay synchronous)
         if !self.images_run_as_text() || !self.engine.chain_supported() {
@@ -209,13 +234,13 @@ impl<E: StepEngine> ServedModel<E> {
         // the book's rules first (by seat against the live rounds), then the seat's and the window's own
         let asks: Vec<ChainedAsk> = steps
             .iter()
-            .map(|step| ChainedAsk {
+            .zip(0_u32..)
+            .map(|(step, row)| ChainedAsk {
                 slot: step.slot,
                 token: step.token,
                 position: step.position,
                 previous: step.token_source == CHAINED_TOKEN_PREVIOUS_PICK,
-                // the card answers no chained sampled pick (`chained-sampled` undeclared)
-                sampled: false,
+                sampled: draws.iter().any(|(drawn, _)| *drawn == row),
             })
             .collect();
         // the staged seat's step reads the tier layer by layer and is waited: it is never chained (decision 8)
@@ -347,7 +372,7 @@ impl<E: StepEngine> ServedModel<E> {
                 }));
             served
                 .engine
-                .submit_greedy(&rows, plan, pick_slot)
+                .submit_picks(&rows, plan, &draws, pick_slot)
                 .map(|flight| (flight, marks))
                 .map_err(engine_failed("engine-step"))
         });
@@ -361,11 +386,12 @@ impl<E: StepEngine> ServedModel<E> {
         self.seats.chain_submitted(marks, seats.iter().copied());
         self.chained.rounds.start(
             key,
-            tenta_pool_runtime::ChainedWord::Greedy,
+            word,
             planned,
             submitted.map(|flight| ChainedPass {
                 flight,
                 pick_slot,
+                drawn: draws.iter().map(|(row, _)| *row).collect(),
                 started,
             }),
         );
@@ -427,7 +453,8 @@ impl<E: StepEngine> ServedModel<E> {
         )
     }
 
-    /// **`collect_step_greedy`**: waits for the oldest ticket, writes one pick a step and moves its seats. A row that read a
+    /// **`collect_step_greedy` and `collect_step_picks`**: waits for the oldest ticket of `word`, writes one pick a step into
+    /// the records of its kind and moves its seats. A row that read a
     /// pick that was no token answers the no-token record, and every other row its own pick: the answer is `OK`.
     ///
     /// # Errors
@@ -436,7 +463,9 @@ impl<E: StepEngine> ServedModel<E> {
     pub(crate) fn collect_chained(
         &mut self,
         key: TicketKey,
+        word: ChainedWord,
         answers: &mut [GreedyPickRepr],
+        drawn: &mut [SampledPickRepr],
     ) -> NvidiaResult<u64> {
         let seats = self.chained.rounds.seats_of(key);
         // **a round none of whose steps takes a side row** (ABI 79, the review of `9edf74d9b`: every source pick no
@@ -452,18 +481,18 @@ impl<E: StepEngine> ServedModel<E> {
         let engine = &self.engine;
         let collected = self.chained.rounds.collect(
             key,
-            tenta_pool_runtime::ChainedWord::Greedy,
+            word,
             answers,
-            &mut [],
+            drawn,
             |pass| {
                 let records = engine
-                    .collect_greedy(&pass.flight, pass.pick_slot)
+                    .collect_picks(&pass.flight, pass.pick_slot)
                     .map_err(into_io)?;
                 let elapsed = pass
                     .flight
                     .device_nanos()
                     .map_or_else(|| pass.started.elapsed(), device_time);
-                Ok((picks(records), elapsed))
+                Ok((picks(records, &pass.drawn), elapsed))
             },
             |error| engine_failed("engine-pick")(from_io(error)),
         );
@@ -472,13 +501,20 @@ impl<E: StepEngine> ServedModel<E> {
             Ok(collected) => {
                 let steps = collected.steps.len();
                 let share = collected.elapsed.as_nanos() / steps as u128;
-                for (step, pick) in collected.steps.iter().zip(answers.iter()) {
+                let (mut answers, mut drawn) = (answers.iter(), drawn.iter());
+                for step in &collected.steps {
+                    let chosen = if step.sampled {
+                        let token = drawn.next().map(|pick| pick.token);
+                        token.filter(|&token| token != SampledPickRepr::NONE_TOKEN)
+                    } else {
+                        answers.next().and_then(GreedyPickRepr::chosen)
+                    };
                     let reach = usize::try_from(step.reach).unwrap_or(usize::MAX);
                     self.seats.set_held(step.seat, reach);
                     self.seats.set_occupancy(step.seat, share);
-                    // a row's greedy pick names its seat's next draft, past it (a pick that is no token, or has no
+                    // a row's pick names its seat's next draft, past it (a pick that is no token, or has no
                     // candidate above negative infinity, names none)
-                    if let Some(token) = pick.chosen()
+                    if let Some(token) = chosen
                         && (token as usize) < self.vocabulary
                     {
                         self.engine

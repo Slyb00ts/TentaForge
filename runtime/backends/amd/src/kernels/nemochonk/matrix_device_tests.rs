@@ -10,7 +10,10 @@ use super::matrix::{
     SPAN_COLUMNS, SourceRows, TILE_ROWS, TokenTiles, column, lane_table, list_bytes, listing,
     matrix_products, part_records, quantized, recorded_products, turned_products,
 };
-use super::plan::{Product, ProductMatrix, TileStorage, copied_quads, lone_product};
+use super::plan::{
+    Lines, Product, ProductMatrix, Sheet, TILE_LIMIT, TILE_RECORD, TileStorage, copied_quads,
+    half_rows, lone_product, over_rows,
+};
 use super::plan_tests::Noise;
 use super::{LATENT_WORDS, PAIR_WORDS};
 use crate::discovery::Device;
@@ -1252,5 +1255,140 @@ fn product_rates() {
                 quantizing * 1e3
             );
         }
+    }
+}
+
+/// A router in BF16: a score lies within a bound of the host's sum of the same rounded operands, and a row has the bits it
+/// has alone at any place of a block of any size. No bit of the stored matrix is lost where its values are BF16.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
+fn a_router_in_bf16_is_near_the_host_and_its_own() {
+    const ROUTES: usize = 512;
+    let mut runner = runner();
+    let mut noise = Noise(0xb16);
+    let half = |value: f32| f32::from_bits((value.to_bits() + 0x8000) & 0xffff_0000);
+    for (code, columns, rows) in [(0, 64, 37), (30, 64, 16), (0, 3072, 130), (30, 3072, 19)] {
+        let stride = columns + 32;
+        let weights = noise.row(ROUTES * columns, 0.25);
+        let weights = weights.into_iter().map(half).collect::<Vec<_>>();
+        let stored = |value: &f32| match code {
+            0 => value.to_le_bytes().to_vec(),
+            _ => value.to_le_bytes()[2..].to_vec(),
+        };
+        let bytes = weights.iter().flat_map(stored).collect::<Vec<_>>();
+        let mut matrix = runner.allocate_device((bytes.len() + 256) as u64).unwrap();
+        matrix.write(0, &bytes).unwrap();
+        let some = noise.row(rows * stride, 3.);
+        let mut tokens = runner
+            .allocate_device((rows * stride * 4 + 256) as u64)
+            .unwrap();
+        tokens.write_f32(0, &some).unwrap();
+        let shape = ProductMatrix {
+            rank: 0,
+            rows: ROUTES,
+            columns,
+            weights: matrix.va(),
+            map: 0,
+            storage: storage(code),
+            skipped: 0,
+        };
+        let mut scored = |first: usize, rows: usize| {
+            let out = runner.allocate_device((rows * ROUTES * 4) as u64).unwrap();
+            let from = Lines {
+                first: tokens.va() + (first * stride * 4) as u64,
+                stride,
+            };
+            let to = Lines {
+                first: out.va(),
+                stride: ROUTES,
+            };
+            let packet = half_rows(shape, rows, from, to).unwrap().unwrap();
+            runner.submit(&[packet]).unwrap();
+            floats(&read(&mut runner, &out, rows * ROUTES * 4))
+        };
+        let all = scored(0, rows);
+        for row in 0..rows {
+            let token = &some[row * stride..][..columns];
+            for route in 0..ROUTES {
+                let (mut sum, mut size) = (0_f64, 0_f64);
+                for (a, b) in token.iter().zip(&weights[route * columns..]) {
+                    let part = f64::from(half(*a)) * f64::from(*b);
+                    (sum, size) = (sum + part, size + part.abs());
+                }
+                let card = f64::from(all[row * ROUTES + route]);
+                assert!(
+                    (card - sum).abs() <= size * 2e-6,
+                    "type {code}, route {route} of row {row}: {card}, the host has {sum}"
+                );
+            }
+        }
+        for (first, count) in [(0, 1), (rows - 1, 1), (7, 5), (3, rows - 3)] {
+            let own = scored(first, count);
+            let same = own.iter().zip(&all[first * ROUTES..]);
+            assert!(
+                same.into_iter().all(|(a, b)| a.to_bits() == b.to_bits()),
+                "type {code}: rows {first} to {} have other bits than in the block of {rows}",
+                first + count
+            );
+        }
+    }
+}
+
+/// The time of a router over the rows of a card's half of a block, in FP32 and in BF16.
+#[test]
+#[ignore = "a rate: opens /dev/kfd, the R9700, under the card's lock"]
+fn router_rates() {
+    const ROUTES: usize = 512;
+    let mut runner = runner();
+    let mut noise = Noise(0xb17);
+    let columns = 3072;
+    let mut matrix = runner
+        .allocate_device((ROUTES * columns * 4) as u64)
+        .unwrap();
+    matrix
+        .write_f32(0, &noise.row(ROUTES * columns, 0.25))
+        .unwrap();
+    let mut tokens = runner.allocate_device((2048 * columns * 4) as u64).unwrap();
+    tokens.write_f32(0, &noise.row(2048 * columns, 3.)).unwrap();
+    let out = runner.allocate_device((2048 * ROUTES * 4) as u64).unwrap();
+    let mut table = runner
+        .allocate_device((TILE_LIMIT * TILE_RECORD * 4) as u64)
+        .unwrap();
+    for (code, rows) in [0, 30]
+        .into_iter()
+        .flat_map(|code| [512, 1024, 2048].map(|rows| (code, rows)))
+    {
+        let shape = ProductMatrix {
+            rank: 0,
+            rows: ROUTES,
+            columns,
+            weights: matrix.va(),
+            map: 0,
+            storage: storage(code),
+            skipped: 0,
+        };
+        let from = Lines {
+            first: tokens.va(),
+            stride: columns,
+        };
+        let to = Lines {
+            first: out.va(),
+            stride: ROUTES,
+        };
+        let mut sheet = Sheet::at(table.va());
+        let whole = over_rows(&mut sheet, &[shape], rows, from, to, false)
+            .unwrap()
+            .unwrap();
+        table.write(0, &sheet.bytes()).unwrap();
+        let half = half_rows(shape, rows, from, to).unwrap().unwrap();
+        let times = [whole, half].map(|packet| {
+            let packet = [packet];
+            let times = (0..12).map(|_| runner.submit(&packet).unwrap());
+            times.min().unwrap().as_secs_f64() * 1e6
+        });
+        println!(
+            "router of type {code} over {rows} rows: {:.0} us in FP32, {:.0} us in BF16",
+            times[0], times[1]
+        );
     }
 }

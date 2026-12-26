@@ -193,16 +193,21 @@ impl StepEngine for NvidiaStreamEngine {
         self.chain_drains(rows)
     }
 
-    fn submit_greedy(
+    fn draws_chained(&self) -> bool {
+        true
+    }
+
+    fn submit_picks(
         &mut self,
         rows: &[StepRow],
         chain: Option<crate::engine::ChainPlan>,
+        draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         slot: usize,
     ) -> Result<crate::engine::CardStepFlight, EngineError> {
-        self.chain_submit(rows, chain.as_ref(), slot)
+        self.chain_submit(rows, chain.as_ref(), draws, slot)
     }
 
-    fn collect_greedy(
+    fn collect_picks(
         &self,
         flight: &crate::engine::CardStepFlight,
         slot: usize,

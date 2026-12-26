@@ -335,6 +335,7 @@ mod mxfp4_w4a8_r32_t16;
 mod mxfp4_w4a8_r64_t16;
 mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
+mod nano_bf16_product;
 mod nano_book_product;
 mod nano_coarse_codes;
 mod nano_coarse_list;
@@ -1004,6 +1005,7 @@ pub enum Instruction {
     NanoSparseNormProgram,
     NanoSparseTurnProgram,
     NanoSparseScoresProgram,
+    NanoBf16ProductProgram,
     NanoSparseSeekProgram,
     NanoSparseMatchProgram,
     NanoSparseSelectProgram,
@@ -9922,6 +9924,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_sparse_scores::program());
                 return Ok(());
             }
+            Instruction::NanoBf16ProductProgram => {
+                output.extend_from_slice(&nano_bf16_product::program());
+                return Ok(());
+            }
             Instruction::NanoSparseSeekProgram => {
                 output.extend_from_slice(&nano_sparse_seek::program());
                 return Ok(());
@@ -12474,6 +12480,9 @@ impl Emitter {
     pub fn emit_nano_sparse_scores(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_scores(self)
     }
+    pub fn emit_nano_bf16_product(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_bf16_product(self)
+    }
     pub fn emit_nano_sparse_seek(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_seek(self)
     }
@@ -14658,6 +14667,9 @@ fn nano_sparse_turn_program() -> [Instruction; 1] {
 }
 fn nano_sparse_scores_program() -> [Instruction; 1] {
     [Instruction::NanoSparseScoresProgram]
+}
+fn nano_bf16_product_program() -> [Instruction; 1] {
+    [Instruction::NanoBf16ProductProgram]
 }
 fn nano_sparse_seek_program() -> [Instruction; 1] {
     [Instruction::NanoSparseSeekProgram]

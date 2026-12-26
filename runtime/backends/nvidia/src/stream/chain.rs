@@ -1,10 +1,11 @@
 // =============================================================================
 // File: stream/chain.rs
-// Description: Group 41's chained greedy decode on NVIDIA's `Stream` engine: a decode round queued behind the round on
-//              the card, its row words uploaded through pinned staging in the stream's order, its greedy picks copied
-//              into a pinned slot behind an event; a round whose tokens are the previous round's picks (ABI 79) waits on
-//              a mapped host word before its first launch, and the stage word lands its embedding and n-gram rows.
-// Example: let flight = engine.chain_submit(&rows, Some(plan), slot)?; let picks = engine.chain_collect(&flight, slot)?;
+// Description: Group 41's chained decode on NVIDIA's `Stream` engine: a decode round queued behind the round on the card,
+//              its row words uploaded through pinned staging in the stream's order, its picks (greedy, or drawn under a
+//              row's own parameters, ABI 70) copied into a pinned slot behind an event; a round whose tokens are the
+//              previous round's picks (ABI 79) waits on a mapped host word before its first launch, and the stage word
+//              lands its embedding and n-gram rows.
+// Example: let flight = engine.chain_submit(&rows, Some(plan), &[], slot)?; let picks = engine.chain_collect(&flight, slot)?;
 // =============================================================================
 
 //! **A chained round** (ABI 44 group 41, ADR-0013 amendments of 2026-12-09 and 2026-12-10). A plain pass writes its
@@ -15,6 +16,11 @@
 //!
 //! **A round given its tokens** (the side-reading chain of the amendment of 2026-12-09) is the plain decode pass's rows,
 //! embedding, n-gram rows and table, so its picks are bit for bit the plain step's greedy picks.
+//!
+//! **A drawn row** (ABI 70) is picked by the plain step's own sampled kernel over the same head rows, launched behind the
+//! greedy one: its parameter records go up through the staging with the row words, before a round behind begins to wait,
+//! and its record is copied over the row's greedy one, so a slot holds one record a row whatever its kind. A drawn pick
+//! feeds the round behind exactly as a greedy one does: the host collects it, looks its n-gram rows up and stages them.
 //!
 //! **A round behind one in flight** (ABI 79, `side-rows-behind`) reads its tokens from the round before, which this
 //! engine embeds on the host: the token-dependent words (the stream's embedded rows and the n-gram rows) are the only
@@ -28,17 +34,19 @@
 //! thread that queues them is the one that stores the word, a stream's queue holds fewer launches than one pass makes, and
 //! a launch that finds it full waits inside the driver for the card, which waits for the word. So a round goes behind only
 //! where its count's graph stands at its reach ([`NvidiaStreamEngine::chains_behind`]); any other round is given its
-//! tokens. Behind the wait stand the two copies of its page, the graph, the pick, the picks' copy and the closing event;
-//! the drafter's append, a launch or more a drafter layer, is queued once the word is stored.
+//! tokens. Behind the wait stand the two copies of its page, the graph, the picks (the greedy launch; for a drawn round its
+//! soft-cap pass, its own launch and a copy a run of drawn rows), the copy of the picks and the closing event; the drafter's
+//! append, a launch or more a drafter layer, is queued once the word is stored.
 
 use std::sync::PoisonError;
 
-use tenta_device::plugin::repr::{SideRowKey, StepSideRows};
+use tenta_device::plugin::repr::{SamplingParamsRepr, SideRowKey, StepSideRows};
 
 use crate::driver::{Arg, Card, PinnedBuffer};
 use crate::emitter::kernels::greedy_pick;
 use crate::engine::{CardStepFlight, ChainPlan, EngineError, StepRow, fail};
 use crate::row_staging::RowStaging;
+use crate::sampled_picker::{DrawnRows, draw_params_bytes, record_words};
 
 use super::graph::DecodeRoad;
 use super::step::RoutedStreamPass;
@@ -101,8 +109,11 @@ pub(crate) fn chain_pinned_pieces(
     let rows = limits.max_rows.min(super::STREAM_MAX_ROWS);
     let token_words = token_words_bytes(shape, rows, side_row_bytes);
     // a decode round's every row word: the token-dependent ones, the ids, positions and lengths, a seat's page, start and
-    // count, and the table at every block
-    let region = token_words + rows * (12 + 12 + 4 * limits.max_blocks) + STAGING_SLACK;
+    // count, and the table at every block, with every row's draw
+    let region = token_words
+        + rows * (12 + 12 + 4 * limits.max_blocks)
+        + draw_params_bytes(rows)
+        + STAGING_SLACK;
     let pick = rows * PICK_BYTES;
     vec![
         region as u64,
@@ -187,7 +198,7 @@ impl NvidiaStreamEngine {
         self.chain.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// **Whether this engine chains greedy decode rounds**: no verify run is pending. A drafter's appends follow a chained
+    /// **Whether this engine chains decode rounds**: no verify run is pending. A drafter's appends follow a chained
     /// round on the stream as they follow a plain pass, queued with no host write ([`super::super::dense_dflash`]'s
     /// dropped items set on the card), and a seat that drafts refuses a chained step by the shared rule
     /// (`DraftContexts::chain_refusal`).
@@ -210,9 +221,10 @@ impl NvidiaStreamEngine {
         self.road_of(rows) == DecodeRoad::Record
     }
 
-    /// **Queues a greedy decode round of `rows` (one row a seat) and returns without waiting**: its row words uploaded in
-    /// the stream's order, its decode pass and greedy pick queued behind the round before it, the picks copied into pick
-    /// slot `slot`, an event behind it all. With `chain` every row reads its token from the previous round's pick (ABI 79):
+    /// **Queues a decode round of `rows` (one row a seat) and returns without waiting**: its row words uploaded in the
+    /// stream's order, its decode pass and picks queued behind the round before it, the picks copied into pick slot `slot`,
+    /// an event behind it all. `draws` names the rows drawn under their own parameters, ascending; every other row's pick
+    /// is the greedy one. With `chain` every row reads its token from the previous round's pick (ABI 79):
     /// the pass waits for [`Self::chain_stage_behind`]. A chain that names a source for some rows and not others is
     /// refused (a side-reading round is given all its tokens or none).
     ///
@@ -222,13 +234,13 @@ impl NvidiaStreamEngine {
         &mut self,
         rows: &[StepRow],
         chain: Option<&ChainPlan>,
+        draws: &[(u32, SamplingParamsRepr)],
         slot: usize,
     ) -> R<CardStepFlight> {
         if !self.chains() {
-            return Err(EngineError(
-                "this engine cannot chain greedy decode rounds".into(),
-            ));
+            return Err(EngineError("this engine cannot chain decode rounds".into()));
         }
+        let draw = self.sampler.draw_of_round(draws, rows.len())?;
         let behind = match chain {
             None => false,
             Some(plan)
@@ -290,6 +302,13 @@ impl NvidiaStreamEngine {
                 head: true,
             };
             let shape = self.put_pass(rows, 1, None, how, false)?;
+            if let Some(draw) = &draw {
+                self.chain_memory().put(
+                    &self.sampler.params_of(draw)?,
+                    draw.params(),
+                    &self.stream,
+                )?;
+            }
             // the staging's fence before the turn, so it never waits for the stage word
             self.chain_memory()
                 .staging
@@ -300,7 +319,7 @@ impl NvidiaStreamEngine {
                 turned = true;
             }
             self.launch_decode(&shape)?;
-            self.queue_picks(shape.m as usize, slot)?;
+            self.queue_picks(shape.m as usize, draw.as_ref(), slot)?;
             self.last_per_seat = 1;
             self.last_seats = shape.m as usize;
             // the drafter appends the round's rows behind it, through its own staging, its seats' steps noted chained; a
@@ -388,23 +407,28 @@ impl NvidiaStreamEngine {
         }
     }
 
-    /// **The greedy pick of the round's `m` rows**, its records copied into pick slot `slot`'s pinned buffer.
-    fn queue_picks(&self, m: usize, slot: usize) -> R<()> {
+    /// **The picks of the round's `m` rows**, copied into pick slot `slot`'s pinned buffer: every row's greedy one, then
+    /// `draw`'s over its rows, whose launch comes second because its soft-cap pass caps a drawn row in place.
+    fn queue_picks(&self, m: usize, draw: Option<&DrawnRows>, slot: usize) -> R<()> {
+        let (b, vocabulary) = (&self.buffers, self.shape.engine.vocabulary);
         let c = greedy_pick::launch_config(m as u32).ok_or("greedy pick launch")?;
         self.kernels.greedy.launch(
             c.grid,
             c.block,
             0,
             &[
-                Arg::Ptr(&self.buffers.logits),
-                Arg::Ptr(&self.buffers.picked),
-                Arg::U32(self.shape.engine.vocabulary),
+                Arg::Ptr(&b.logits),
+                Arg::Ptr(&b.picked),
+                Arg::U32(vocabulary),
             ],
             Some(&self.stream),
         )?;
+        if let Some(draw) = draw {
+            self.sampler
+                .queue_over(&self.stream, (&b.logits, vocabulary), draw, &b.picked)?;
+        }
         let side = self.chain_memory();
-        self.buffers
-            .picked
+        b.picked
             .view(0, m * PICK_BYTES)
             .and_then(|view| view.read_async(&side.picks[slot & 1], 0, &self.stream))
             .map_err(fail)
@@ -538,17 +562,8 @@ impl NvidiaStreamEngine {
             ));
         }
         let side = self.chain_memory();
-        let out = &side.picks[slot & 1].as_slice()[..PICK_BYTES * flight.rows()];
-        Ok(out
-            .as_chunks::<PICK_BYTES>()
-            .0
-            .iter()
-            .map(|record| {
-                let word = |at: usize| {
-                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
-                };
-                [word(0), word(4), word(8), word(12)]
-            })
-            .collect())
+        Ok(record_words(
+            &side.picks[slot & 1].as_slice()[..PICK_BYTES * flight.rows()],
+        ))
     }
 }

@@ -2595,7 +2595,9 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// **Zeroes page `page`** in every arena of a page.
+    /// **Zeroes page `page`** in every arena of a page: the fills queued on the engine's stream and waited for once (each
+    /// alone on the legacy stream is a round trip to the card, 71 of them a page: 2 to 20 ms a seat, one after another
+    /// where a wave of requests cuts the idle seats it takes).
     ///
     /// # Errors
     /// A driver refusal.
@@ -2603,10 +2605,10 @@ impl NvidiaStreamEngine {
         for (buffer, bytes) in self.page_parts() {
             buffer
                 .view(page * bytes, bytes)
-                .and_then(|view| view.fill(0))
+                .and_then(|view| view.fill_async(0, &self.stream))
                 .map_err(fail)?;
         }
-        Ok(())
+        self.stream.synchronize().map_err(fail)
     }
 
     /// **Gives seat `slot`'s page back** to the page table: zeroed when it is next taken.

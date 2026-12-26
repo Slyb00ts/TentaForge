@@ -31,7 +31,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 367] = [
+pub const COMPARED_ELSEWHERE: [&str; 368] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // `kernels::nemochonk::device_tests::a_lone_row_holds_the_definition` holds both to the host's definition.
@@ -115,6 +115,7 @@ pub const COMPARED_ELSEWHERE: [&str; 367] = [
     "NanoSparseNorm",
     "NanoSparseTurn",
     "NanoSparseScores",
+    "NanoBf16Product",
     "NanoSparseSeek",
     "NanoSparseMatch",
     "NanoSparseSelect",
@@ -1264,6 +1265,8 @@ pub struct DispatchRunner {
     /// before it retired (released at system scope), then a barrier-AND that holds the queue until
     /// the host lowers the turn's done signal (acquired at system scope). In dispatch order.
     turns: Vec<HostTurn>,
+    /// Dispatches of the next submission that lower a signal themselves ([`Self::lower_with`]).
+    lowering: Vec<(usize, u64)>,
     /// Diagnostic (`--diagnostics gpu-stamps`, TF-P02-095 S16): the device stamps of this runner's passes.
     stamps: Option<super::stamp::Stamps>,
     /// **A plan enqueued with the completion signal that nothing has waited for yet**
@@ -1760,6 +1763,7 @@ impl DispatchRunner {
             gate: None,
             handoff: None,
             turns: Vec::new(),
+            lowering: Vec::new(),
             stamps,
             pending: None,
             finished_pending: None,
@@ -1864,6 +1868,7 @@ impl DispatchRunner {
         self.gate = None;
         self.handoff = None;
         self.turns.clear();
+        self.lowering.clear();
     }
 
     /// **Hands the queue to the host after dispatch `after` of the next submission** (ADR-0068 §6.1,
@@ -1895,6 +1900,27 @@ impl DispatchRunner {
             posted,
             done,
         });
+        Ok(())
+    }
+
+    /// **Dispatch `index` of the next submission lowers `signal` itself**, once it has completed and its writes are where
+    /// the host and the other cards see them. The queue does not turn on it: what runs beside the dispatch and behind it
+    /// goes on, so a card has work while its answer is on the way. The last dispatch carries the submission's own signal.
+    ///
+    /// # Errors
+    ///
+    /// A signal address that is not eight-byte aligned, or a dispatch not behind the last one that was named.
+    pub fn lower_with(&mut self, index: usize, signal: u64) -> io::Result<()> {
+        if signal == 0
+            || !signal.is_multiple_of(8)
+            || self.lowering.last().is_some_and(|&(last, _)| last >= index)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a dispatch lowers one aligned signal, and the dispatches are named in their order",
+            ));
+        }
+        self.lowering.push((index, signal));
         Ok(())
     }
 
@@ -2231,16 +2257,18 @@ impl DispatchRunner {
         // **a segment's turns to the host** ([`Self::turn_to_host_after`], ABI 79 on a tensor group): taken by this
         // segment, every turn before its last dispatch
         let turns = std::mem::take(&mut self.turns);
+        let lowering = std::mem::take(&mut self.lowering);
         if plan.is_empty() || plan.len() > MAX_DISPATCHES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "an enqueued plan carries at least one dispatch and at most the arena holds",
             ));
         }
-        if turns
-            .last()
-            .is_some_and(|turn| turn.after + 1 >= plan.len())
-        {
+        let last = [
+            turns.last().map(|turn| turn.after),
+            lowering.last().map(|named| named.0),
+        ];
+        if last.iter().flatten().any(|last| last + 1 >= plan.len()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a turn to the host after a segment's last dispatch",
@@ -2317,6 +2345,11 @@ impl DispatchRunner {
                 self.publish_stamp(0)?;
             }
             let mut packet = orders[index].on(packet);
+            if let Some(&(_, signal)) = lowering.iter().find(|named| named.0 == index) {
+                packet = packet.lowering(signal).map_err(|error| {
+                    io::Error::other(format!("invalid dispatch packet: {error:?}"))
+                })?;
+            }
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
             if stamping {
@@ -2456,7 +2489,7 @@ impl DispatchRunner {
     /// same bits; a tensor group's handoff then runs launched over the same flags, so the ranks agree whatever each
     /// folds).
     fn fold_phases(&mut self, plan: &[Dispatch]) -> io::Result<Option<Vec<Dispatch>>> {
-        let Some(grid) = self.persistent_grid() else {
+        let Some(grid) = self.persistent_grid().filter(|_| self.lowering.is_empty()) else {
             return Ok(None);
         };
         // a run ends at a dispatch a host turn follows, so no turn falls inside a persistent dispatch
@@ -2826,10 +2859,12 @@ impl DispatchRunner {
             .and_then(|handoff| handoff.written_by(plan));
         let gated = self.gate.take();
         let turns = std::mem::take(&mut self.turns);
-        if turns
-            .last()
-            .is_some_and(|turn| turn.after + 1 >= plan.len())
-        {
+        let lowering = std::mem::take(&mut self.lowering);
+        let last = [
+            turns.last().map(|turn| turn.after),
+            lowering.last().map(|named| named.0),
+        ];
+        if last.iter().flatten().any(|last| last + 1 >= plan.len()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a turn to the host after a plan's last dispatch",
@@ -2875,6 +2910,11 @@ impl DispatchRunner {
                 self.publish_stamp(0)?;
             }
             let mut packet = orders[index].on(packet);
+            if let Some(&(_, signal)) = lowering.iter().find(|named| named.0 == index) {
+                packet = packet.lowering(signal).map_err(|error| {
+                    io::Error::other(format!("invalid dispatch packet: {error:?}"))
+                })?;
+            }
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
             if stamping {

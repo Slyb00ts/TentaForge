@@ -2,7 +2,7 @@
 // File: nano_drafts.rs
 // Description: The model's prediction head beside a Nano target: the readouts that the target's rows leave for it on the last
 //              card, the rings of the seats that draft, and its passes behind the rounds of the last stage.
-// Example: span.leave(seat, span.readouts(1)); span.submit(&rows, 0)?; let picks = span.run_head(&[(seat, 0, &rows)], true)?;
+// Example: span.leave(seat, span.readouts(1)); span.submit(&rows, &[], 0)?; let picks = span.run_head(&[(seat, 0, &rows)], true)?;
 // =============================================================================
 
 //! A readout stays on the last card, and the host names it by its place. The place is another row's once nobody names it. The

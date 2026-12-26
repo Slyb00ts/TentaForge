@@ -8,7 +8,7 @@ use super::NANO;
 use super::block_device_tests::{SMALL_FILE, UNIT_FILE};
 use super::decode_device_tests::{coded, own};
 use super::round::{StepAnswer, StepAsk, StepToken};
-use super::step::MOST_STEP_SEATS;
+use super::step::MOST_STEP_ROWS;
 use super::target::{NemochonkTarget, StepAsked};
 use std::time::Instant;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
@@ -163,6 +163,116 @@ fn a_queued_step_over_two_bit_types_is_the_step_alone() {
     queued_steps(SMALL_FILE);
 }
 
+/// Three steps of the first `count` seats behind prompts of their own lengths, a few of them past the choice, the last one from the picks
+/// of the one before: alone, or in one round and the last one queued. The answers, and what a few of the seats hold then.
+fn wide(
+    target: &mut NemochonkTarget,
+    count: usize,
+    alone: bool,
+) -> (Vec<Pick>, Vec<Vec<[u8; 32]>>) {
+    let far = |seat: usize| if seat % 13 == 5 { 2000 } else { 0 };
+    for seat in 0..count {
+        target.reset(seat).unwrap();
+        let ids = own(seat, 20 + 3 * seat + far(seat));
+        target.prompt_block(seat, &ids, false).unwrap();
+    }
+    // at most 32 rows go to the host whole, others each time
+    let asks = |seat: usize, step: usize| {
+        if seat % 4 == step {
+            StepAsk::Row
+        } else {
+            ask(seat, step)
+        }
+    };
+    let row = |seat: usize, step: usize, token: StepToken| StepAsked {
+        seat,
+        token,
+        ask: asks(seat, step),
+        left: None,
+    };
+    let told = |answers: &[StepAnswer]| {
+        let told = answers.iter().map(|answer| match answer {
+            StepAnswer::Row(row) => greedy(&GreedyPickRepr::of_row(row)),
+            _ => picked(answer).unwrap(),
+        });
+        told.collect::<Vec<_>>()
+    };
+    let mut all = Vec::new();
+    let mut next = (0..count as u32)
+        .map(|seat| 900 + 53 * seat)
+        .collect::<Vec<_>>();
+    let step = |target: &mut NemochonkTarget, at: usize, next: &[u32]| {
+        let rows = next.iter().enumerate();
+        let rows = rows.map(|(seat, &token)| row(seat, at, StepToken::Given(token)));
+        let rows = rows.collect::<Vec<_>>();
+        let rows = rows.chunks(if alone { 1 } else { count });
+        let answers = rows.flat_map(|rows| told(&target.step(rows).unwrap()));
+        answers.collect::<Vec<_>>()
+    };
+    let mut keep = |picks: Vec<Pick>, next: &mut Vec<u32>| {
+        *next = picks.iter().map(|pick| pick.1).collect();
+        all.extend(picks);
+    };
+    let picks = step(target, 0, &next);
+    keep(picks, &mut next);
+    if alone {
+        for at in [1, 2] {
+            let picks = step(target, at, &next);
+            keep(picks, &mut next);
+        }
+    } else {
+        // a vocabulary row leaves no pick on the card, so its seat goes on from the host's
+        let first = next.iter().enumerate();
+        let first = first.map(|(seat, &token)| row(seat, 1, StepToken::Given(token)));
+        target.start(&first.collect::<Vec<_>>()).unwrap();
+        let second = (0..count).filter(|seat| seat % 4 != 1);
+        let second = second.map(|seat| row(seat, 2, StepToken::Picked(seat)));
+        target.start(&second.collect::<Vec<_>>()).unwrap();
+        let picks = told(&target.finish().unwrap().0);
+        keep(picks, &mut next);
+        let queued = told(&target.finish().unwrap().0);
+        let rest = (0..count).filter(|seat| seat % 4 == 1);
+        let rest = rest.map(|seat| row(seat, 2, StepToken::Given(next[seat])));
+        let rest = told(&target.step(&rest.collect::<Vec<_>>()).unwrap());
+        let [mut queued, mut rest] = [queued, rest].map(Vec::into_iter);
+        let picks = (0..count).map(|seat| {
+            let own = if seat % 4 == 1 {
+                &mut rest
+            } else {
+                &mut queued
+            };
+            own.next().unwrap()
+        });
+        keep(picks.collect(), &mut next);
+    }
+    let seats = [0, 5, 31, 32, count - 1];
+    let states = seats.map(|seat| target.state_digests(seat).unwrap());
+    (all, states.to_vec())
+}
+
+/// A round of more seats than the host has vocabulary rows for is one round, and gives each seat what it gets alone.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_seat_among_more_than_32_is_the_seat_alone() {
+    let mut target = coded(UNIT_FILE, MOST_STEP_ROWS, 3072);
+    let (alone, _) = wide(&mut target, MOST_STEP_ROWS, true);
+    for count in [33, 40, 64, 97, MOST_STEP_ROWS] {
+        let (picks, states) = wide(&mut target, count, false);
+        for (step, picks) in picks.chunks(count).enumerate() {
+            let alone = &alone[step * MOST_STEP_ROWS..][..count];
+            assert_eq!(picks, alone, "{count} seats, step {step}");
+        }
+        assert_eq!(states, wide(&mut target, count, true).1, "{count} seats");
+        eprintln!("{count} seats in one round: the bits of each alone");
+    }
+    // more vocabulary rows than there is room for go round after round
+    let rows = |step: u32| {
+        let rows = (0..40).map(|seat| (seat, 70 + step + seat as u32));
+        rows.collect::<Vec<_>>()
+    };
+    assert!(target.decode(&rows(0)).unwrap().iter().all(Option::is_some));
+}
+
 /// The vocabulary rows of a round stand until the host has read them, also where the round behind it has ended before that.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
@@ -204,13 +314,13 @@ fn a_rounds_vocabulary_rows_outlast_the_next_round() {
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_pace_of_queued_steps() {
     const TURNS: usize = 60;
-    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 4096);
-    for seat in 0..MOST_STEP_SEATS {
+    let mut target = coded(UNIT_FILE, MOST_STEP_ROWS, 4096);
+    for seat in 0..MOST_STEP_ROWS {
         target
             .prompt_block(seat, &own(seat, 1000 + seat), false)
             .unwrap();
     }
-    for count in [1, 2, 4, 8, 16, 32] {
+    for count in [1, 2, 4, 8, 16, 32, 33, 36, 40, 48, 64, 96, 128] {
         let rows = |token: &dyn Fn(usize) -> StepToken| {
             let rows = (0..count).map(|seat| StepAsked {
                 seat,

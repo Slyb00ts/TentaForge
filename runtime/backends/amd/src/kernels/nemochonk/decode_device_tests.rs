@@ -8,7 +8,7 @@ use super::NANO;
 use super::block_device_tests::{SMALL_FILE, UNIT_FILE, apart};
 use super::device_tests::{ANSWERS, SEAT, digest, loaded, loaded_over, story};
 use super::matrix::CodeWidth;
-use super::step::MOST_STEP_SEATS;
+use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::target::NemochonkTarget;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -214,8 +214,8 @@ fn steps_and_prompt_blocks_choose_the_same_positions() {
 pub(super) fn coded(file: &str, seats: usize, positions: usize) -> NemochonkTarget {
     let (target, _) = loaded_over(file, usize::MAX, true, (seats, positions));
     assert_eq!(
-        target.most_seats(),
-        MOST_STEP_SEATS,
+        target.most_seats(std::iter::empty()),
+        MOST_STEP_ROWS,
         "the cards have no room for coded steps"
     );
     target
@@ -246,7 +246,7 @@ fn steps_are_near_wide_blocks(file: &str) {
             let distance = apart(&block, &row);
             eprintln!("coded steps: position {}: {distance:.2e} nats", start + i);
             assert!(
-                start > 14 || distance.abs() < 1e-5,
+                start > 14 || distance.abs() < 1e-4,
                 "position {}: {distance}",
                 start + i
             );

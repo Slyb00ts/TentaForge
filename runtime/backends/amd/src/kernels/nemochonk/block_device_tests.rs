@@ -112,7 +112,7 @@ fn a_block_on_the_units_does_not_depend_on_its_cut() {
 fn a_block_that_chooses_does_not_depend_on_its_cut() {
     let [short, long] = exact_rows(UNIT_FILE, 6000, [2049, 5003]);
     let mut target = on_units(UNIT_FILE, 6000);
-    let cuts = [(1024, &[2048][..]), (300, &[1])];
+    let cuts = [(1024, &[2048][..]), (2048, &[]), (300, &[1])];
     cut_alike(&mut target, (2049, &short), &cuts);
     cut_alike(
         &mut target,
@@ -120,6 +120,7 @@ fn a_block_that_chooses_does_not_depend_on_its_cut() {
         &[
             (100, &[]),
             (1024, &[]),
+            (2048, &[]),
             (UNIT_ROWS, &[2047, 2050, 5002]),
             (777, &[3000]),
         ],
@@ -158,8 +159,8 @@ fn a_block_of_two_bit_types_does_not_depend_on_its_cut() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_diagnostic_rate_of_the_units() {
-    let mut target = on_units(UNIT_FILE, 8192 + 256);
-    for length in [39, 256, 1024, 2048, 4096, 8192] {
+    let mut target = on_units(UNIT_FILE, 28_672 + 256);
+    for length in [39, 256, 1024, 2048, 4096, 8192, 28_672] {
         let ids = story(length);
         let mut taken = Vec::new();
         for round in 0..9 {
@@ -179,24 +180,39 @@ fn the_diagnostic_rate_of_the_units() {
     }
 }
 
-/// The cards' own time of every stage of a block of 2,048 rows, and of every wait in it (`--diagnostics gpu-stamps` and
-/// `gpu-timeline`; a diagnostic, never a gate).
-#[test]
-#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
-fn the_stages_of_a_block() {
+/// The cards' own time of every stage of a block, and of every wait in it, behind `behind` tokens of the same prompt
+/// (`--diagnostics gpu-stamps` and `gpu-timeline`; a diagnostic, never a gate).
+fn stages_behind(behind: usize) {
     crate::diagnostics::gpu_stamps();
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
-    let mut target = on_units(UNIT_FILE, 8192);
-    let ids = story(UNIT_ROWS);
-    for round in 0..8 {
-        if round == 6 {
-            // What was stamped so far goes, and the two rounds behind it are printed in order.
+    let mut target = on_units(UNIT_FILE, behind + 2 * UNIT_ROWS);
+    let ids = story(behind + UNIT_ROWS);
+    let (before, block) = ids.split_at(behind);
+    let warm = if behind == 0 { 6 } else { 1 };
+    for round in 0..warm + 2 {
+        target.reset(0).unwrap();
+        if !before.is_empty() {
+            target.prompt_block(0, before, false).unwrap();
+        }
+        if round >= warm {
+            // What was stamped so far goes, and the rounds behind it are printed in order.
             crate::kernels::restart_gpu_stamps();
         }
-        target.reset(0).unwrap();
-        target.prompt_block(0, &ids, true).unwrap().unwrap();
+        target.prompt_block(0, block, true).unwrap().unwrap();
     }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_stages_of_a_block() {
+    stages_behind(0);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_stages_of_a_late_block() {
+    stages_behind(24_576);
 }
 
 /// Blocks over codes of two bytes: every cut has the same bits, and the last row lies near the exact products'.

@@ -218,8 +218,8 @@ pub(crate) struct SnapshotPages<P: PageBuffer = MemoryBuffer> {
 
 /// A page that holds nothing any more, or nothing yet, and what a former copy left in it.
 #[derive(Debug)]
-struct SparePage<P> {
-    buffer: P,
+pub(crate) struct SparePage<P> {
+    pub(crate) buffer: P,
     /// The layout's bytes of the last copy into it, zero for a page fresh from the system, which is zero.
     bytes: usize,
     /// The drafter positions that copy carried.
@@ -300,8 +300,26 @@ impl<P: PageBuffer> SnapshotPages<P> {
         Ok(())
     }
 
+    /// **Allocates spare pages of `bytes` until there are `count`**, or until the system has no more. A later
+    /// [`Self::stage`] asks again then.
+    pub(crate) fn fill(
+        &mut self,
+        count: usize,
+        bytes: usize,
+        mut allocate: impl FnMut(usize) -> io::Result<P>,
+    ) {
+        while self.spare.len() < count {
+            let Ok(buffer) = allocate(bytes) else { return };
+            self.spare.push(SparePage {
+                buffer,
+                bytes: 0,
+                ring: 0,
+            });
+        }
+    }
+
     /// A staged spare page of at least `bytes`, taken out, or `None`.
-    fn take_spare(&mut self, bytes: usize) -> Option<SparePage<P>> {
+    pub(crate) fn take_spare(&mut self, bytes: usize) -> Option<SparePage<P>> {
         let index = self
             .spare
             .iter()
@@ -311,7 +329,7 @@ impl<P: PageBuffer> SnapshotPages<P> {
 
     /// **A page that holds nothing any more goes back as a spare**, with what the last copy into it, of
     /// `bytes` and `ring` drafter positions, left there.
-    fn give_back(&mut self, buffer: P, bytes: usize, ring: usize) {
+    pub(crate) fn give_back(&mut self, buffer: P, bytes: usize, ring: usize) {
         self.spare.push(SparePage {
             buffer,
             bytes,
@@ -326,7 +344,14 @@ impl<P: PageBuffer> SnapshotPages<P> {
 
     /// **Holds `buffer` under `handle` in the lowest slot no held page has** (a handle held already
     /// keeps its slot; `admit_snapshot` refuses a handle that holds a page, so none is replaced).
-    fn hold(&mut self, handle: u64, buffer: P, positions: usize, ring: usize, bytes: usize) {
+    pub(crate) fn hold(
+        &mut self,
+        handle: u64,
+        buffer: P,
+        positions: usize,
+        ring: usize,
+        bytes: usize,
+    ) {
         let slot = match self.held.get(&handle) {
             Some(page) => page.slot,
             None => {
@@ -348,7 +373,7 @@ impl<P: PageBuffer> SnapshotPages<P> {
     }
 
     /// Where `handle`'s page is.
-    fn va_of(&self, handle: u64) -> Option<u64> {
+    pub(crate) fn va_of(&self, handle: u64) -> Option<u64> {
         self.held.get(&handle).map(|page| page.buffer.page_va())
     }
 
@@ -2385,6 +2410,17 @@ mod tests {
         store
             .stage(100, |_| Err(io::Error::other("not asked")))
             .unwrap();
+        // a fill counts what is there, and ends where the system has no more
+        let mut left = 2;
+        store.fill(9, 100, |size| {
+            left -= 1;
+            (left >= 0)
+                .then(|| page(size))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+        });
+        assert_eq!((store.spare_count(), left), (3, -1));
+        store.fill(3, 100, |_| Err(io::Error::other("not asked")));
+        store.trim(1);
         let taken = store.take_spare(100).unwrap();
         assert_eq!(taken.stale_positions(100), 0, "a fresh page holds nothing");
         store.hold(7, taken.buffer, 2048, 64, 100);

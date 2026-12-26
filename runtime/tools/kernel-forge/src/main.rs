@@ -595,6 +595,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::nano_sparse::scores(),
             "nano_sparse_scores_gfx1201_v1.s",
         ),
+        "nano-bf16-product" => (
+            kernels::nano_bf16_product::write(),
+            "nano_bf16_product_gfx1201_v1.s",
+        ),
         "nano-sparse-seek" => (
             kernels::nano_sparse::seek(),
             "nano_sparse_seek_gfx1201_v1.s",
@@ -1953,6 +1957,7 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-sparse-norm", "nano_sparse_norm"),
     ("nano-sparse-turn", "nano_sparse_turn"),
     ("nano-sparse-scores", "nano_sparse_scores"),
+    ("nano-bf16-product", "nano_bf16_product"),
     ("nano-sparse-seek", "nano_sparse_seek"),
     ("nano-sparse-match", "nano_sparse_match"),
     ("nano-sparse-select", "nano_sparse_select"),
@@ -4454,6 +4459,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::nano_staged::NANO_LARGEST_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "NANO_LARGEST_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_bf16_product::NANO_BF16_ROWS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_BF16_ROWS",
         },
         HostConstant {
             generated: kernels::nano_live::NANO_LIVE_SEGMENT as u64,

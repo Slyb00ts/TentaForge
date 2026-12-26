@@ -1180,7 +1180,7 @@ struct DenseRank {
     rank: usize,
     replicated_key_heads: bool,
     /// **The page-locked copies of the exchange's stop record behind a step left on the card**, one a pick slot
-    /// ([`DenseEngine::submit_greedy`], [`DenseEngine::step_submit`]): the record is read there once the step has
+    /// ([`DenseEngine::submit_picks`], [`DenseEngine::step_submit`]): the record is read there once the step has
     /// completed, since a read of the flag block would wait for the steps queued behind it.
     records: [crate::driver::PinnedBuffer; 2],
     /// **The norms that run their rows' all-reduce themselves** (a pair's, [`crate::engine::Exchange::fused_prelude`]),
@@ -1318,9 +1318,11 @@ pub struct DenseEngine {
     row_staging: std::sync::Mutex<crate::row_staging::RowStaging>,
     /// The slot of `buffers.picked` and of `pick_staging` the next pick kernel writes and the next read takes.
     pick_slot: usize,
-    /// The token sources of the chained step being queued (set only for the length of [`Self::submit_greedy`]).
+    /// The drawn rows of the chained step being queued (ABI 70; set only for the length of [`Self::submit_picks`]).
+    draw: Option<crate::sampled_picker::DrawnRows>,
+    /// The token sources of the chained step being queued (set only for the length of [`Self::submit_picks`]).
     chain: Option<crate::engine::ChainPlan>,
-    /// **Whether the pass being queued is a chained one** ([`Self::submit_greedy`]): Gemma 4's drafter counts a seat's
+    /// **Whether the pass being queued is a chained one** ([`Self::submit_picks`]): Gemma 4's drafter counts a seat's
     /// chained steps.
     chained_pass: bool,
     /// The page-locked host buffers the pick records are copied into, one for each pick slot.
@@ -2070,6 +2072,7 @@ impl DenseEngine {
             ),
             pick_slot: 0,
             chain: None,
+            draw: None,
             chained_pass: false,
             pick_staging: [
                 card.alloc_pinned(16 * rows).map_err(fail)?,
@@ -3035,6 +3038,15 @@ impl DenseEngine {
             ],
             Some(&self.stream),
         )?;
+        if let Some(draw) = &self.draw {
+            let logits = (&self.buffers.logits, self.program.vocabulary());
+            self.buffers.sampler.queue_over(
+                &self.stream,
+                logits,
+                draw,
+                &self.buffers.picked[slot],
+            )?;
+        }
         self.buffers.picked[slot]
             .view(0, 16 * rows)
             .and_then(|view| view.read_async(&self.pick_staging[slot], 0, &self.stream))
@@ -3204,6 +3216,12 @@ impl DenseEngine {
         put(&b.runs, &words(&mut run_words(rows).into_iter()))?;
         if let Some(plan) = &self.chain {
             put(&b.chain_src, &words(&mut plan.sources.iter().copied()))?;
+        }
+        if let Some(draw) = &self.draw {
+            let place = b.sampler.params_of(draw)?;
+            staging
+                .put(&place, draw.params(), &self.stream)
+                .map_err(fail)?;
         }
         if !ring(0) {
             runs.upload(&table, &b.table, &mut staging, &self.stream)
@@ -3871,17 +3889,19 @@ impl DenseEngine {
         Ok(())
     }
 
-    /// **Starts a greedy decode step (one row a seat) and returns without waiting** (ABI 44 group 41): the rows written,
-    /// `chain` (when there is one) copying the tokens of the rows that read the previous ticket's picks, the launches, the pick
-    /// kernel into pick slot `slot` and the copy of its records into that slot's pinned staging, and an event behind all
-    /// of it. [`Self::collect_greedy`] answers the records.
+    /// **Starts a decode step (one row a seat) and returns without waiting** (group 41): the rows written, `chain` (when
+    /// there is one) copying the tokens of the rows that read the previous ticket's picks, the launches, the greedy pick of
+    /// every row into pick slot `slot`, the drawn picks of the rows `draws` names, each under its own parameters, over
+    /// theirs (ABI 70), and the copy of the slot's records into its pinned staging, and an event behind all
+    /// of it. [`Self::collect_picks`] answers the records.
     ///
     /// # Errors
-    /// What [`Self::step`] refuses, a chain that names a row the rows do not have, or a driver refusal.
-    pub fn submit_greedy(
+    /// What [`Self::step`] refuses, a chain or a draw that names a row the rows do not have, or a driver refusal.
+    pub fn submit_picks(
         &mut self,
         rows: &[StepRow],
         chain: Option<(usize, Vec<u32>)>,
+        draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         slot: usize,
     ) -> R<crate::engine::CardStepFlight> {
         let chain = chain.map(|(previous_slot, sources)| crate::engine::ChainPlan {
@@ -3894,27 +3914,31 @@ impl DenseEngine {
         {
             return Err(EngineError("a chain source a row".into()));
         }
+        let draw = self.buffers.sampler.draw_of_round(draws, rows.len())?;
         let start = self.card.create_event().map_err(fail)?;
         start.record(Some(&self.stream)).map_err(fail)?;
         self.select_pick_slot(slot);
         self.chain = chain;
+        self.draw = draw;
         self.chained_pass = true;
-        let queued = self.queue_with(rows, 1, false);
+        let queued = self
+            .queue_with(rows, 1, false)
+            .and_then(|()| self.queue_picks(rows.len()));
         self.chain = None;
+        self.draw = None;
         self.chained_pass = false;
         queued?;
-        self.queue_picks(rows.len())?;
         self.queue_record(slot)?;
         let event = self.card.create_event().map_err(fail)?;
         event.record(Some(&self.stream)).map_err(fail)?;
         Ok(crate::engine::CardStepFlight::new(start, event, rows.len()))
     }
 
-    /// **Waits for the step of [`Self::submit_greedy`] and answers its pick records** from pick slot `slot`'s staging.
+    /// **Waits for the step of [`Self::submit_picks`] and answers its pick records** from pick slot `slot`'s staging.
     ///
     /// # Errors
     /// A driver refusal.
-    pub fn collect_greedy(
+    pub fn collect_picks(
         &self,
         flight: &crate::engine::CardStepFlight,
         slot: usize,

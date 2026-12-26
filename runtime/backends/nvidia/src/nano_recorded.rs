@@ -1277,7 +1277,7 @@ mod tests {
             }
             if round % 7 == 6 {
                 let rows: Vec<_> = live.iter().map(|&seat| row(seat, &texts[seat])).collect();
-                let first = engine.submit_greedy(&rows, None, 0).unwrap();
+                let first = engine.submit_picks(&rows, None, &[], 0).unwrap();
                 let mut next = rows.clone();
                 next.iter_mut().for_each(|own| own.position += 1);
                 // the last seat of the second round has a token of the host's own
@@ -1290,9 +1290,9 @@ mod tests {
                     previous_slot: 0,
                     sources,
                 };
-                let second = engine.submit_greedy(&next, Some(plan), 1).unwrap();
+                let second = engine.submit_picks(&next, Some(plan), &[], 1).unwrap();
                 for (slot, flight) in [first, second].iter().enumerate() {
-                    let picks = engine.collect_greedy(flight, slot).unwrap();
+                    let picks = engine.collect_picks(flight, slot).unwrap();
                     for (&seat, pick) in live.iter().zip(picks) {
                         texts[seat].push(pick[0]);
                     }
@@ -1512,6 +1512,104 @@ mod tests {
                  repeat"
             );
             assert!(alike > 0, "behind a request, let go: {let_go}");
+        }
+    }
+
+    /// **A round that draws its picks on the card draws what a round alone draws.** Every seat runs twice: a round at a time,
+    /// its picks from the kept scores, and with a round always queued behind the one that runs, which reads that one's picks.
+    /// The rounds go greedy, every second seat drawn, every seat drawn and every seat drawn under a soft-cap, in turn.
+    fn chained_draws_are_the_draws_alone(file: &str, coded: bool) {
+        use crate::engine::{ChainPlan, MixedRun, StepRow};
+        use crate::plugin::nano::CudaNanoEngine;
+        use crate::plugin::serving::StepEngine;
+        use tenta_device::plugin::repr::SamplingParamsRepr;
+        const SEATS: usize = 6;
+        const TURNS: usize = 32;
+        let Some(span) = session(file, Opens::Spanned, [2 * SEATS, 1024], coded) else {
+            return;
+        };
+        let mut engine = CudaNanoEngine::of_span(span, 2 * SEATS);
+        let count = |seat: usize| 39 + 31 * (seat % SEATS);
+        let mut first = [0; 2 * SEATS];
+        for (seat, first) in first.iter_mut().enumerate() {
+            let token = |i: usize| (1000 + (i + 977 * (seat % SEATS)) * 7919 % 90_000) as u32;
+            let tokens: Vec<u32> = (0..count(seat)).map(token).collect();
+            let run = MixedRun {
+                slot: seat as u32,
+                first: 0,
+                tokens: &tokens,
+                decode: false,
+            };
+            while engine.step_prompts(&[run], &[0], None).unwrap() {}
+            *first = engine.greedy_picks(1).unwrap().unwrap()[0][0];
+        }
+        let draws = |turn: usize| -> Vec<(u32, SamplingParamsRepr)> {
+            let drawn = |row: &usize| turn % 4 > 1 || turn % 4 == 1 && row % 2 == 1;
+            let params = |row: usize| SamplingParamsRepr {
+                temperature: [0.7, 1.0, 1.3][row % 3],
+                top_p: [0.95, 0.8][row % 2],
+                top_k: [0, 40, 5][row % 3],
+                soft_cap: if turn % 4 == 3 { 30.0 } else { 0.0 },
+                seed: 0x9E37_79B9 + row as u64,
+                position: turn as u64,
+            };
+            let rows = (0..SEATS).filter(drawn);
+            rows.map(|row| (row as u32, params(row))).collect()
+        };
+        let rows = |from: usize, turn: usize, tokens: &[u32]| -> Vec<StepRow> {
+            let row = |(row, &token): (usize, &u32)| StepRow {
+                slot: (from + row) as u32,
+                token,
+                position: (count(row) + turn) as u32,
+            };
+            tokens.iter().enumerate().map(row).collect()
+        };
+        let mut alone: Vec<Vec<[u32; 4]>> = Vec::new();
+        let mut tokens = first[..SEATS].to_vec();
+        for turn in 0..TURNS {
+            engine.step(&rows(0, turn, &tokens), 1).unwrap();
+            let mut picks = engine.greedy_picks(SEATS).unwrap().unwrap();
+            let draws = draws(turn);
+            if !draws.is_empty() {
+                let drawn = engine.sampled_picks(&draws).unwrap().unwrap();
+                for ((row, _), pick) in draws.iter().zip(drawn) {
+                    picks[*row as usize] = pick;
+                }
+            }
+            tokens = picks.iter().map(|pick| pick[0]).collect();
+            alone.push(picks);
+        }
+        let mut flight = engine.submit_picks(&rows(SEATS, 0, &first[SEATS..]), None, &draws(0), 0);
+        for (turn, alone) in alone.iter().enumerate() {
+            let behind = (turn + 1 < TURNS).then(|| {
+                let plan = ChainPlan {
+                    previous_slot: turn % 2,
+                    sources: (0..SEATS as u32).collect(),
+                };
+                let rows = rows(SEATS, turn + 1, &[0; SEATS]);
+                engine.submit_picks(&rows, Some(plan), &draws(turn + 1), (turn + 1) % 2)
+            });
+            let picks = engine.collect_picks(&flight.unwrap(), turn % 2).unwrap();
+            assert_eq!(&picks, alone, "coded {coded} turn {turn}");
+            let Some(behind) = behind else { break };
+            flight = behind;
+        }
+        println!("coded {coded}: {TURNS} rounds of {SEATS} seats draw the same alone and chained");
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (50 GB)"]
+    fn chained_draws_are_the_draws_alone_in_q3() {
+        for coded in [true, false] {
+            chained_draws_are_the_draws_alone("UD-Q3_K_XL", coded);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (27 GB)"]
+    fn chained_draws_are_the_draws_alone_in_iq2() {
+        for coded in [true, false] {
+            chained_draws_are_the_draws_alone("UD-IQ2_XXS", coded);
         }
     }
 

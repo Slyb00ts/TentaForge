@@ -189,6 +189,10 @@ pub(crate) enum NvidiaRefusal {
     /// (one plain step, or two chained rounds), or a chained enqueue that would make the host wait for the card: retryable
     /// `BUSY`, nothing moved.
     StepInFlight(&'static str),
+    /// ABI 70: `enqueue_step_picks` with a sampled step on a model whose engine draws no chained sampled pick: `BUSY`, nothing
+    /// moved, the record the contract's whole sentence ([`tenta_device::plugin::repr::CHAINED_PICKS_ABSENT`]), so the host
+    /// asks this model no more.
+    ChainedPicksAbsent,
     /// **A seat a compaction renamed and could not write to the engine** (its row and the table name different blocks):
     /// every word naming it is refused `INVALID` until it is released, which gives its blocks back.
     SeatPoisoned,
@@ -324,6 +328,7 @@ impl NvidiaRefusal {
             | Self::StagedRequestHolds
             | Self::SeatInUse(_)
             | Self::StepInFlight(_)
+            | Self::ChainedPicksAbsent
             | Self::SeatIdsExhausted
             | Self::PoolShort { .. } => RefusalClass::Busy,
             Self::TicketCancelled(_) => RefusalClass::Cancelled,
@@ -533,6 +538,9 @@ impl fmt::Display for NvidiaRefusal {
                 "the verify word waits: seat {seat} is promised undrafted and verifies no run"
             ),
             Self::StepInFlight(why) => write!(formatter, "a step is in flight: {why}"),
+            Self::ChainedPicksAbsent => {
+                formatter.write_str(tenta_device::plugin::repr::CHAINED_PICKS_ABSENT)
+            }
             Self::SeatIdsExhausted => formatter.write_str("seat-ids: every id of the range is acquired"),
             Self::SeatPoisoned => formatter.write_str(
                 "seat-poisoned: a compaction moved its blocks and its row could not be written; release it",

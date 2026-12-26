@@ -1,15 +1,15 @@
 // =============================================================================
 // File: drafts.rs
-// Description: The room of NemoChonk Nano's own prediction head on the last card of a target: the output matrix it picks its tokens by, the rings of the seats, the readouts the target's rows leave for it, and the drafts of several seats in one submission.
-// Example: target.attach_head(&head, image)?; let left = target.readouts(1, 0); let tokens = target.draft(&[HeadRun { seat, taken, rows, wants: 3 }])?;
+// Description: The room of NemoChonk Nano's own prediction head on the last card of a target: the output matrix it picks its tokens by, the rings of the seats, the readouts the target's rows leave for it, and the drafts of several seats together.
+// Example: target.attach_head(&head, image)?; let left = target.readouts(1, 0); let tokens = target.draft(&[HeadRun { seat, taken, rows, wants: 3, ends: true }])?;
 // =============================================================================
 
 //! **The whole head runs on the last card**, so a draft waits for nobody. That card has the head's image, a copy of the first
 //! card's rows of the output matrix and the matrix's coarse copy ([`super::coarse`]). Only the embeddings of its tokens are
 //! read from the first card.
 //!
-//! **A draft is one submission**: a pass for every token, each of which reads the tokens and the rows the one before it left on
-//! the card. The host reads all of them at the end.
+//! **A draft is a submission a token.** A pass reads the tokens and the rows the one before it left on the card. The host reads
+//! only the picks, and sends the next pass for the seats that go on.
 //!
 //! **A readout** is the target's normed hidden row of a position. It lies in host memory, where either card writes it and the
 //! last one reads it. Rows of one pass of a seat have places behind each other, and a place is another's once nobody names it.
@@ -37,6 +37,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tenta_device::plugin::repr::GreedyPickRepr;
 use tenta_execution_artifact::NanoMtpHead;
+use tenta_pool_runtime::head_chance::DraftChance;
+use tenta_pool_runtime::head_drafts::{HeadTokens, SEAT_READOUTS};
 use tenta_quant::coarse_rows;
 
 /// The most tokens of a draft, and the most rows and drafts of one call.
@@ -44,8 +46,6 @@ pub(crate) const DRAFTS: usize = TURNS;
 pub(crate) const HEAD_ROWS: usize = MOST_READ;
 pub(crate) const HEAD_SEATS: usize = MOST_ANSWERED;
 
-/// How many readouts a seat has places for: those of the rows the head has not read, and of the rounds under way.
-const SEAT_READOUTS: usize = tenta_pool_runtime::head_drafts::READ_ROWS + 8;
 /// The places the rows of prompts leave to those of rounds.
 pub(crate) const SPARE_READOUTS: usize = 256;
 const READOUT_BYTES: usize = STREAM_WORDS * 4;
@@ -211,6 +211,8 @@ pub(crate) struct HeadRun<'a> {
     pub(crate) rows: Vec<HeadInput<'a>>,
     /// The tokens it wants behind the last of them.
     pub(crate) wants: usize,
+    /// The draft ends where the head is unsure ([`DraftChance`]), and not only at that length.
+    pub(crate) ends: bool,
 }
 
 /// A row of one pass.
@@ -224,17 +226,11 @@ struct PassRow {
     before: u64,
 }
 
-/// The rows of the passes of a draft, and how many of each pass answer: the first ones. `order` are the runs by falling
-/// number of wanted tokens, so a run has the same row in every pass that answers it.
-fn passes(
-    runs: &[HeadRun<'_>],
-    order: &[usize],
-    planes: &HeadPlanes,
-) -> Vec<(Vec<PassRow>, usize)> {
-    let most = order.first().map_or(0, |&run| runs[run].wants);
-    let wanting = |turn: usize| order.iter().filter(|&&run| runs[run].wants > turn).count();
-    // A pass answers one row at least, also where nobody asks.
-    let answered = wanting(0).max(1);
+/// The rows of a draft's first pass, and how many of them answer: the first ones. `order` are the runs by falling number of
+/// wanted tokens. A pass answers one row at least, also where nobody asks.
+fn first_pass(runs: &[HeadRun<'_>], order: &[usize], planes: &HeadPlanes) -> (Vec<PassRow>, usize) {
+    let wanting = order.iter().filter(|&&run| runs[run].wants > 0).count();
+    let answered = wanting.max(1);
     let row = |run: usize, at: usize| {
         let HeadRun {
             seat,
@@ -257,20 +253,23 @@ fn passes(
         let read = runs[run].rows.len() - usize::from(at < answered);
         (0..read).map(move |at| row(run, at))
     });
-    let mut all = vec![(last.chain(others).collect::<Vec<_>>(), answered)];
-    for turn in 1..most {
-        let rows = order[..wanting(turn)].iter().enumerate();
-        let rows = rows.map(|(at, &run)| PassRow {
-            seat: runs[run].seat,
-            place: runs[run].taken + runs[run].rows.len() + turn - 1,
-            token: Err(at),
-            before: planes.answer(at),
-        });
-        let rows = rows.collect::<Vec<_>>();
-        let answered = rows.len();
-        all.push((rows, answered));
-    }
-    all
+    (last.chain(others).collect(), answered)
+}
+
+/// The rows of pass `turn` of a draft behind its first: `on` are the runs that go on, each with its row in the pass before.
+fn next_pass(
+    runs: &[HeadRun<'_>],
+    on: &[(usize, usize)],
+    turn: usize,
+    planes: &HeadPlanes,
+) -> Vec<PassRow> {
+    let row = |&(run, at): &(usize, usize)| PassRow {
+        seat: runs[run].seat,
+        place: runs[run].taken + runs[run].rows.len() + turn - 1,
+        token: Err(at),
+        before: planes.answer(at),
+    };
+    on.iter().map(row).collect()
 }
 
 /// The places a pass counts with where its rows see up to `seen`: its packets are the same up to there.
@@ -603,44 +602,61 @@ impl HeadRoom {
         Ok(order)
     }
 
-    /// The tokens behind the last row of each run, for runs that [`Self::ordered`] took.
+    /// The tokens behind the last row of each run, for runs that [`Self::ordered`] took. The host reads the picks of a pass
+    /// before the next one goes out, so a seat whose draft has ended costs no further row.
     fn draft(
         &mut self,
         (card, lane): (&mut PairCard, usize),
         embedding: &EmbeddingRows,
         runs: &[HeadRun<'_>],
         order: &[usize],
-    ) -> io::Result<Vec<Vec<u32>>> {
-        let mut plan = Vec::new();
-        for (turn, (rows, answered)) in passes(runs, order, &self.planes).iter().enumerate() {
-            let seen = rows[..*answered].iter().map(|row| row.place + 1).max();
+    ) -> io::Result<Vec<HeadTokens>> {
+        let mut answers = vec![HeadTokens::to_the_length(Vec::new(), 0); runs.len()];
+        let mut chances = vec![DraftChance::default(); runs.len()];
+        let (mut rows, mut answered) = first_pass(runs, order, &self.planes);
+        let mut asking = order.to_vec();
+        asking.retain(|&run| runs[run].wants > 0);
+        for turn in 0..TURNS {
+            let seen = rows[..answered].iter().map(|row| row.place + 1).max();
             let form = HeadForm {
                 turn,
                 rows: rows.len(),
-                answered: *answered,
+                answered,
                 seen: counted(seen.unwrap_or(1)),
             };
-            self.ready(turn, rows)?;
+            self.ready(turn, &rows)?;
             self.landed.write(faults(turn), &vec![0; rows.len() * 4])?;
-            plan.extend_from_slice(self.scripted(form, embedding)?);
-        }
-        let ticket = card.runner.submit_chained(&plan, lane)?;
-        finished(&mut card.runner, &ticket, &plan, Some(lane))?;
-        let mut answers = vec![Vec::new(); runs.len()];
-        for (row, &run) in order.iter().enumerate() {
-            for turn in 0..runs[run].wants {
-                let token = self
-                    .landed
-                    .read_u32_volatile(page(turn) + PICK_RECORDS_OFFSET + row * 16)?;
+            let plan = self.scripted(form, embedding)?;
+            let ticket = card.runner.submit_chained(plan, lane)?;
+            finished(&mut card.runner, &ticket, plan, Some(lane))?;
+            let mut on = Vec::with_capacity(asking.len());
+            for (row, &run) in asking.iter().enumerate() {
+                let picked = page(turn) + PICK_RECORDS_OFFSET + row * 16;
+                let token = self.landed.read_u32_volatile(picked)?;
                 let fault = self.landed.read_u32_volatile(faults(turn) + row * 4)?;
+                let answer = &mut answers[run];
                 if fault != 0 || token == GreedyPickRepr::NONE_TOKEN {
-                    break;
+                    answer.no_number = true;
+                    continue;
                 }
                 if token as usize >= NANO.vocabulary {
                     return Err(refused("the head picks a token outside the vocabulary"));
                 }
-                answers[run].push(token);
+                let share = f32::from_bits(self.landed.read_u32_volatile(picked + 12)?);
+                let step = runs[run].ends.then(|| chances[run].takes(share));
+                if step.is_none_or(|step| step.verified) {
+                    answer.tokens.push(token);
+                }
+                if turn + 1 < runs[run].wants && step.is_none_or(|step| step.goes_on) {
+                    on.push((run, row));
+                }
             }
+            if on.is_empty() {
+                break;
+            }
+            rows = next_pass(runs, &on, turn + 1, &self.planes);
+            answered = rows.len();
+            asking = on.into_iter().map(|(run, _)| run).collect();
         }
         Ok(answers)
     }
@@ -698,13 +714,14 @@ impl NemochonkTarget {
         self.head.as_ref()?.places(rows, spare)
     }
 
-    /// The tokens the head proposes behind the last row of each run, in the order of `runs`: fewer than it wants where a row
-    /// holds a value that is no number. The rows are read into the rings of their seats, also of a run that wants none.
+    /// The tokens the head proposes behind the last row of each run, in the order of `runs`: fewer than it wants where the head is
+    /// unsure, or where a row holds a value that is no number. The rows are read into the rings of their seats, also of a run
+    /// that wants none.
     ///
     /// # Errors
     ///
     /// No head, or runs it does not take: refused with no effect. A card's failure ends the target.
-    pub(crate) fn draft(&mut self, runs: &[HeadRun<'_>]) -> io::Result<Vec<Vec<u32>>> {
+    pub(crate) fn draft(&mut self, runs: &[HeadRun<'_>]) -> io::Result<Vec<HeadTokens>> {
         if self.failed {
             return Err(refused("the target failed and has to be loaded again"));
         }
@@ -774,9 +791,9 @@ mod tests {
         );
     }
 
-    /// The answered rows stand in front by falling number of tokens, and a pass goes on from the same rows of the one before.
+    /// The answered rows stand in front by falling number of tokens, and a pass goes on from the rows of the seats that are left.
     #[test]
-    fn a_draft_keeps_the_row_of_a_seat_in_every_pass() {
+    fn a_draft_goes_on_from_the_rows_of_the_seats_that_are_left() {
         let planes = HeadPlanes::at(Room::default());
         let run = |seat: usize, rows: usize, wants: usize| HeadRun {
             seat,
@@ -785,16 +802,15 @@ mod tests {
                 .map(|at| ((100 * seat + at) as u32, None))
                 .collect(),
             wants,
+            ends: true,
+        };
+        let told = |rows: &[PassRow]| {
+            let rows = rows.iter().map(|row| (row.seat, row.place, row.token));
+            rows.collect::<Vec<_>>()
         };
         let runs = [run(1, 3, 1), run(2, 1, 0), run(3, 2, 3)];
-        let order = [2, 0, 1];
-        let all = passes(&runs, &order, &planes);
-        let shape = all.iter().map(|(rows, answered)| {
-            let rows = rows.iter().map(|row| (row.seat, row.place, row.token));
-            (rows.collect::<Vec<_>>(), *answered)
-        });
-        let shape = shape.collect::<Vec<_>>();
-        let first = vec![
+        let (first, answered) = first_pass(&runs, &[2, 0, 1], &planes);
+        let known = vec![
             (3, 31, Ok(301)),
             (1, 12, Ok(102)),
             (3, 30, Ok(300)),
@@ -802,12 +818,15 @@ mod tests {
             (1, 11, Ok(101)),
             (2, 20, Ok(200)),
         ];
-        assert_eq!(shape[0], (first, 2));
-        assert_eq!(shape[1], (vec![(3, 32, Err(0))], 1));
-        assert_eq!(shape[2], (vec![(3, 33, Err(0))], 1));
-        assert_eq!(shape.len(), 3);
+        assert_eq!((told(&first), answered), (known, 2));
+        // The seat of the first row has ended, so that of the second one goes on from there in the first place.
+        let second = next_pass(&runs, &[(0, 1)], 1, &planes);
+        assert_eq!(told(&second), [(1, 13, Err(1))]);
+        assert_eq!(second[0].before, planes.answer(1));
+        let third = next_pass(&runs, &[(2, 0)], 2, &planes);
+        assert_eq!(told(&third), [(3, 33, Err(0))]);
         // Rows that are read alone still end in a pass that answers one.
-        let alone = passes(&[run(4, 2, 0)], &[0], &planes);
-        assert_eq!((alone.len(), alone[0].0.len(), alone[0].1), (1, 2, 1));
+        let (alone, answered) = first_pass(&[run(4, 2, 0)], &[0], &planes);
+        assert_eq!((alone.len(), answered), (2, 1));
     }
 }

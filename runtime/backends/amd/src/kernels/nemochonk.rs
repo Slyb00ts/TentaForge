@@ -52,6 +52,7 @@ mod decode;
 pub(crate) mod drafts;
 mod head;
 mod host;
+mod landings;
 mod lead;
 mod loan;
 mod matrix;
@@ -89,6 +90,8 @@ pub(crate) mod host_tests;
 mod matrix_device_tests;
 #[cfg(test)]
 mod plan_tests;
+#[cfg(test)]
+mod prefix_device_tests;
 #[cfg(test)]
 mod prompt_device_tests;
 #[cfg(test)]

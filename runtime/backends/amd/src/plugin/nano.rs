@@ -13,7 +13,8 @@
 //! the plan requires, prompts of several seats in one call that may stop behind a layer, steps of several seats, and one
 //! step queued behind another with the picks made on the card. Everything else is refused by name: another count or kind
 //! of cards, a span by layers, a member of a group across processes, emulated ranks, weights or cache outside the cards,
-//! and a plan that requires arithmetic this engine does not have. A seat is not rewound, copied, parked or given images.
+//! and a plan that requires arithmetic this engine does not have. A seat is not rewound or parked. A
+//! prefix handle may hold what one has read ([`snapshots`]).
 //! Where the plan names verify lanes and the steps read codes, seats run several tokens at once and keep as many as the host
 //! says, and the model's own prediction head may stand beside the target ([`drafting`]).
 //!
@@ -45,6 +46,8 @@ use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, lo
 use crate::plugin::image_rows::ImageFeed;
 use crate::submit::{DeviceMemory, NativeContext};
 use drafting::Drafting;
+use snapshots::HandlePages;
+pub(crate) use snapshots::SNAPSHOT_GRID;
 use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
@@ -465,6 +468,8 @@ struct Held {
     bytes: Vec<NemochonkHolding>,
     /// The first card's memory and the least budget, where the window was cut to it.
     fitted: Option<(DeviceMemory, u64)>,
+    /// The rows of a prompt chunk the plan names.
+    chunk: usize,
 }
 
 /// A load whose memory is taken and whose weights are still arriving. Dropping it gives everything back.
@@ -495,7 +500,8 @@ impl NanoLoad {
             .collect::<Vec<_>>();
         admit_cards(&named)?;
         admit_policy(policy)?;
-        let (_, answers) = resolve_plan(plan).map_err(AmdPluginRefusal::PrecisionRefused)?;
+        let (precision, answers) =
+            resolve_plan(plan).map_err(AmdPluginRefusal::PrecisionRefused)?;
         let manifest = context.manifest.ok_or_else(|| {
             AmdPluginRefusal::ModelManifest("a NemoChonk load without its manifest".to_owned())
         })?;
@@ -549,6 +555,7 @@ impl NanoLoad {
                 cards,
                 bytes,
                 fitted,
+                chunk: precision.pass,
             },
         })
     }
@@ -587,6 +594,8 @@ impl NanoLoad {
             image: None,
             drafting: Drafting::default(),
             chained: VecDeque::new(),
+            pages: HandlePages::of(PAIR_CARDS),
+            keeps: false,
             held,
         })
     }
@@ -628,6 +637,10 @@ pub struct NanoResidentPair {
     drafting: Drafting,
     /// Which rows of each step under way ask for a sampled pick.
     chained: VecDeque<Vec<bool>>,
+    /// The seats' records that prefix handles hold.
+    pages: HandlePages,
+    /// Whether the host may ask for the state inside a prompt's last pass.
+    keeps: bool,
     held: Held,
 }
 
@@ -641,6 +654,12 @@ pub(crate) struct NanoChunk<'a> {
     pub(crate) last: bool,
     /// Where the prompt it belongs to ends, if the host said so.
     pub(crate) prompt_end: Option<usize>,
+}
+
+/// The position inside a prompt whose state a snapshot takes, from the prompt's end.
+fn kept_in(prompt_end: usize) -> Option<usize> {
+    let kept = tenta_schedule::nemochonk::kept_snapshot(prompt_end as u64);
+    kept.map(|kept| kept as usize)
 }
 
 /// The next token of a seat and its position.
@@ -690,10 +709,10 @@ impl NanoResidentPair {
         self.target.chains()
     }
 
-    /// The words of a lone prompt that run as one block, and the most rows of one: a block on the matrix units reads each
-    /// picked expert once, and 256 rows already pick most of them. The exact products have no wider block.
+    /// The chunks of a lone prompt that run as one block, and the most rows of one: a block on the matrix units reads each
+    /// picked expert once, and few rows already pick most of them. The exact products have no wider block.
     pub(crate) fn joined_prompt_words(&self) -> Option<(usize, usize)> {
-        let (word, most) = (CHUNK_TOKENS, self.target.most_rows());
+        let (word, most) = (self.held.chunk, self.target.most_rows());
         (most > word).then_some((word, most))
     }
 
@@ -792,6 +811,7 @@ impl NanoResidentPair {
             tokens: chunk.tokens,
             last: chunk.last,
             left,
+            kept: chunk.prompt_end.filter(|_| self.keeps).and_then(kept_in),
         });
         let runs = runs.collect::<Vec<_>>();
         let rows = self.target.prompt(&runs, left).map_err(|error| {
@@ -1198,6 +1218,7 @@ fn lost(error: &io::Error) -> AmdPluginRefusal {
 
 mod drafting;
 pub(crate) mod placement;
+mod snapshots;
 
 #[cfg(test)]
 pub(super) mod tests;

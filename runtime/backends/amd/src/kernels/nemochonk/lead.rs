@@ -1,7 +1,7 @@
 // =============================================================================
 // File: lead.rs
 // Description: The buffers of the prompt blocks that stay on a pair of cards, and the host's part of a block while both cards run it.
-// Example: units.begin(&mut cards, &team, bound, &seats, (&runs, &[]), (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, &mut seats, (left, true))? {} let hidden = units.ended()?;
+// Example: units.begin(&mut cards, &team, bound, &seats, (&runs, &[]), (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, (left, true))? {} let hidden = units.ended()?;
 // =============================================================================
 
 //! The host submits a card's block once and then follows the cards through the layers: it reads what each says is there by
@@ -17,7 +17,7 @@
 
 use super::block::{
     BLOCK_RUNS, Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, HostPlanes, OwnPlanes,
-    POSITION_WORDS, PromptPlanes, RoutedTable, RowMatrices, UNIT_ROWS, WIDE_ROWS, shares,
+    PromptPlanes, RoutedTable, RowMatrices, UNIT_ROWS, WIDE_ROWS, shares,
 };
 use super::drafts::LeftRows;
 use super::host::{self, Team};
@@ -121,13 +121,16 @@ pub(super) struct BlockRun {
     /// The position of the first one.
     pub(super) first: usize,
     pub(super) rows: usize,
+    /// The rows behind which the seat's state goes to the record that is kept of it.
+    pub(super) kept: Option<usize>,
 }
 
-/// What the scripts of a block follow from: the rows of its runs, whether positions are chosen for them, and the codes its
-/// products read.
+/// What the scripts of a block follow from: the rows of its runs and where it keeps their states, whether positions are chosen
+/// for them, and the codes its products read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BlockKind {
     runs: Vec<usize>,
+    kept: Vec<Option<usize>>,
     chooses: bool,
     width: CodeWidth,
 }
@@ -196,7 +199,7 @@ impl Default for Clock {
 
 impl Clock {
     /// The classes of rows, and of the positions these see. Past the last depth a row reads a choice of its positions.
-    const SIZES: usize = 8;
+    const SIZES: usize = 16;
     const DEPTHS: usize = 9;
     /// What a layer takes that has not run yet: more than any does.
     const UNKNOWN: Duration = Duration::from_millis(15);
@@ -309,6 +312,7 @@ impl Units {
         for (rows, width) in [(WIDE_ROWS, CodeWidth::Int16), (UNIT_ROWS, CodeWidth::Int8)] {
             let kind = BlockKind {
                 runs: vec![rows],
+                kept: vec![None],
                 chooses,
                 width,
             };
@@ -323,6 +327,7 @@ impl Units {
         }
         let BlockKind {
             ref runs,
+            ref kept,
             chooses,
             width,
         } = *kind;
@@ -341,6 +346,7 @@ impl Units {
             host: (HostPlanes::of().0, self.room.host.buffer.va()),
             signals: self.room.signals.va(),
             runs,
+            kept,
             rows,
             width,
         };
@@ -414,6 +420,7 @@ impl Units {
         }
         let kind = BlockKind {
             runs: runs.iter().map(|run| run.rows).collect(),
+            kept: runs.iter().map(|run| run.kept).collect(),
             chooses: { runs.iter() }.any(|run| run.first + run.rows > NANO_CHOSEN_POSITIONS),
             width,
         };
@@ -425,8 +432,14 @@ impl Units {
                 [record, list, 0, 0]
             });
             let entries = entries.flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+            let planes = self.room.planes[rank];
+            self.room.write(rank, planes.entries, &entries)?;
+            let entry = |(run, place): (usize, usize)| {
+                seats.row_entry(rank, runs[run].seat, place, planes.scrap)
+            };
+            let entries = walk.places().map(entry).collect::<io::Result<Vec<_>>>()?;
             self.room
-                .write(rank, self.room.planes[rank].entries, &entries)?;
+                .write(rank, planes.row_entries, entries.as_flattened())?;
         }
         let seen = { walk.places() }
             .map(|(_, place)| place + 1)
@@ -435,8 +448,13 @@ impl Units {
         let (_, scripts) =
             { self.scripts.as_mut() }.ok_or_else(|| refused("a block without its scripts"))?;
         let shares = shares(seen.len(), width);
-        for ((script, own), share) in scripts.iter_mut().zip(&self.room.own).zip(shares) {
+        let cards = scripts.iter_mut().zip(&self.room.own).zip(shares);
+        for (rank, ((script, own), share)) in cards.enumerate() {
             script.set(|row| seen[row])?;
+            script.keep(|run, kept| match kept {
+                true => seats.kept(rank, runs[run].seat),
+                false => Some(seats.entry(rank, runs[run].seat)[0]),
+            })?;
             let copies = left.iter().filter_map(|&(first, left)| {
                 let rows = first.max(share.start)..(first + left.rows()).min(share.end);
                 (!rows.is_empty()).then(|| {
@@ -462,7 +480,6 @@ impl Units {
         cards: &mut [PairCard],
         team: &Team,
         (layers, _): BoundLayers<'_>,
-        seats: &mut SeatRoom,
         (left, answers): (Option<Duration>, bool),
     ) -> io::Result<bool> {
         let began = Instant::now();
@@ -487,13 +504,7 @@ impl Units {
         });
         if outcome.is_ok() {
             let part = (&layers[part.clone()], part.start);
-            outcome = self.follow(
-                team,
-                part,
-                (&mut *cards, &mut *seats),
-                (&mut walk, kind.width),
-                &mut middles,
-            );
+            outcome = self.follow(team, part, cards, (&mut walk, kind.width), &mut middles);
             match &outcome {
                 Ok(()) => {}
                 // A card stands still, so nobody else lowers what it owes the other one.
@@ -595,7 +606,12 @@ impl Units {
         .ok_or_else(|| refused("a block's embeddings did not reach their card"))?;
         let fault = HostPlanes::of().0.fault;
         self.room.host.buffer.write(fault, &vec![0; rows * 4])?;
-        self.room.signals.raise()
+        self.room.signals.raise()?;
+        let scripts = self.scripts.iter().flat_map(|(_, scripts)| scripts);
+        for (signal, count) in scripts.flat_map(Script::lowered_often) {
+            self.room.signals.raise_to(signal, count)?;
+        }
+        Ok(())
     }
 
     /// The host's part of the layers from `first` on, in order. It notes when each has landed.
@@ -603,7 +619,7 @@ impl Units {
         &mut self,
         team: &Team,
         (layers, first): (&[TargetLayer], usize),
-        (cards, seats): (&mut [PairCard], &mut SeatRoom),
+        cards: &mut [PairCard],
         (walk, width): (&mut Walk, CodeWidth),
         middles: &mut Vec<Instant>,
     ) -> io::Result<()> {
@@ -646,34 +662,8 @@ impl Units {
                         card.write_scratch(to, &words)?;
                     }
                 }
-                TokenMixer::Sparse(layer) => {
-                    let read = |i: usize| {
-                        let words = rows * POSITION_WORDS[i];
-                        self.room.host.buffer.read_f32(planes.positions[i], words)
-                    };
-                    let (keys, values, index) = (read(0)?, read(1)?, read(2)?);
-                    let [key, value, code] = POSITION_WORDS;
-                    let stored = host::abreast(team, rows, |row| {
-                        layer.norm.stored_row(
-                            &keys[row * key..][..key],
-                            &values[row * value..][..value],
-                            &index[row * code..][..code],
-                        )
-                    })
-                    .ok_or_else(|| refused("a cache row that was not made"))?;
-                    let mut stored = stored.into_iter();
-                    for (run, dead) in walk.runs.iter().zip(&mut walk.dead) {
-                        // All of them, behind one that is missing too: the next ones are another seat's.
-                        let rows = stored.by_ref().take(run.rows).collect::<Vec<_>>();
-                        match rows.into_iter().collect::<Option<Vec<_>>>() {
-                            Some(rows) => {
-                                seats.store(layer.ordinal, (run.seat, run.first), &rows)?
-                            }
-                            // Nobody reads the positions of a seat that ends here.
-                            None => *dead = true,
-                        }
-                    }
-                }
+                // The cards store its positions themselves.
+                TokenMixer::Sparse(_) => {}
             }
             self.lower(id, BlockEvent::Stored)?;
             if let Forward::Routed(layer) = &layer.forward {

@@ -37,7 +37,7 @@ use proposals::Proposals;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tenta_execution_artifact::ManifestTensorDescriptor;
-use tenta_pool_runtime::head_drafts::READ_ROWS;
+use tenta_pool_runtime::head_drafts::SEAT_READOUTS;
 
 #[path = "nano_proposals.rs"]
 mod proposals;
@@ -48,9 +48,9 @@ const _: () = assert!(STREAMS == 3 * ROW);
 pub const HEAD_ROWS: usize = PromptShape::ROWS.rows;
 /// The seats that draft at once, each with a ring.
 pub(in crate::nano_arena) const RINGS: usize = 32;
-/// The readouts that wait on the card for the head, of all seats together: of each the last rows of its prompt, and the few
-/// that a pass on the cards still writes.
-pub(in crate::nano_arena) const READOUTS: usize = RINGS * (READ_ROWS + 8);
+/// The readouts that wait on the card for the head, of all seats together: the last rows of prompts, and the few that a pass on
+/// the cards still writes.
+pub(in crate::nano_arena) const READOUTS: usize = RINGS * SEAT_READOUTS;
 /// The blocks of a ring: a row reads no more positions than one holds, so none of them is picked by the index.
 const RING_BLOCKS: usize = PICKS / POSITIONS;
 const RING_BYTES: usize = RINGS * RING_BLOCKS * LAYER_BLOCK;

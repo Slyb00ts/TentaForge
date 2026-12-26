@@ -316,6 +316,7 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
         let seat = SeatRows {
             rows: 0..rows,
             entry: place.va(),
+            kept: None,
         };
         let mut plan = home.mixing(&[seat], &planes).unwrap();
         plan.push(packet(Program::ConvCausal, channels / 128, conv));
@@ -535,6 +536,7 @@ impl Recurrence {
                 SeatRows {
                     rows: end - rows..end,
                     entry: entries.va() + 64 * at as u64,
+                    kept: None,
                 }
             });
         let seats = seats.collect();

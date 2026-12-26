@@ -9,12 +9,12 @@
 //! the card waits for the other card and for the host by signals. A signal stands at one until what it speaks of is
 //! there, and whoever wrote that lowers it.
 
-use super::plan::{HIDDEN_WORDS, HeadPlanes};
+use super::plan::{HIDDEN_WORDS, HeadPlanes, RecordPoint};
 use super::refused;
 use super::rows::READ_BEHIND;
 use super::sparse::{Choice, Sought};
 use crate::kernels::group::{SIGNAL_KIND_USER, SIGNAL_STRIDE};
-use crate::kernels::program::Dispatch;
+use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, SubmittedPlan};
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -78,9 +78,13 @@ pub(super) struct Script {
     pub(super) gate: Option<u64>,
     /// Behind a packet: the signal it lowers, and the one the next packet waits for. Zero is none.
     pub(super) turns: Vec<(usize, u64, u64)>,
+    /// The packets that lower a signal themselves.
+    lowering: Vec<(usize, u64)>,
     /// The packets that score positions, the rows each scores them for, and what it is asked with. Their workgroups follow
     /// how many positions the last of those rows sees.
     scored: Vec<(usize, Range<usize>, Sought)>,
+    /// The packets that name places in records, by argument.
+    placed: Vec<(usize, usize, RecordPoint)>,
     /// How many packets there are up to the end of each layer.
     ends: Vec<usize>,
     /// How many there are without those of [`Self::ask`].
@@ -92,6 +96,7 @@ pub(super) struct ScriptPart<'a> {
     pub(super) plan: &'a [Dispatch],
     gate: Option<u64>,
     turns: Vec<(usize, u64, u64)>,
+    lowering: Vec<(usize, u64)>,
 }
 
 impl Script {
@@ -151,6 +156,10 @@ impl Script {
             turns: turns
                 .filter(|&(_, post, wait)| (post, wait) != (0, 0))
                 .collect(),
+            lowering: { self.lowering.iter() }
+                .filter(|(packet, _)| packets.contains(packet))
+                .map(|&(packet, signal)| (packet - start, signal))
+                .collect(),
             plan: &self.plan[packets],
         }
     }
@@ -167,8 +176,26 @@ impl Script {
     pub(super) fn stage(&mut self, stage: impl IntoIterator<Item = Dispatch>) {
         for (i, mut packet) in stage.into_iter().enumerate() {
             packet.barrier = i == 0;
+            // The words of other programs may have the bit a place is known by.
+            if packet.program == Program::CopyFlat {
+                let words = packet.arguments.iter().enumerate();
+                let places =
+                    words.filter_map(|(at, (_, word))| Some((at, RecordPoint::of(*word)?)));
+                let own = self.plan.len();
+                self.placed
+                    .extend(places.map(|(at, place)| (own, at, place)));
+            }
             self.plan.push(packet);
         }
+    }
+    /// Names the records of the runs, as their addresses: the one a run's programs step, or the one that is kept of it.
+    pub(super) fn keep(&mut self, record: impl Fn(usize, bool) -> Option<u64>) -> io::Result<()> {
+        for &(packet, at, place) in &self.placed {
+            let record = record(place.run, place.kept);
+            let record = record.ok_or_else(|| refused("a kept state without its record"))?;
+            self.plan[packet].arguments[at].1 = record + place.offset as u64;
+        }
+        Ok(())
     }
     /// Puts what one submission asks behind the script's own packets, in the place of what the last one asked.
     pub(super) fn ask(&mut self, stages: impl IntoIterator<Item = Vec<Dispatch>>) {
@@ -195,7 +222,9 @@ impl Script {
         let bytes = self.plan.capacity() * size_of::<Dispatch>()
             + arguments.sum::<usize>() * size_of::<(usize, u64)>()
             + self.turns.capacity() * size_of::<(usize, u64, u64)>()
+            + self.lowering.capacity() * size_of::<(usize, u64)>()
             + self.scored.capacity() * size_of::<(usize, Range<usize>, Sought)>()
+            + self.placed.capacity() * size_of::<(usize, usize, RecordPoint)>()
             + self.ends.capacity() * size_of::<usize>();
         bytes as u64
     }
@@ -205,6 +234,26 @@ impl Script {
         let after = after.ok_or_else(|| refused("a card that has nothing to tell yet"))?;
         self.turns.push((after, signal, 0));
         Ok(())
+    }
+    /// Packets that may run beside each other, as [`Self::stage`]. Each of `outward` lowers `signal` by itself once what it
+    /// wrote is where the other card reads it, and nothing beside or behind it waits for that. So the signal stands at their
+    /// number first ([`Self::lowered_often`]).
+    pub(super) fn stage_lowering(
+        &mut self,
+        outward: Vec<Dispatch>,
+        beside: impl IntoIterator<Item = Dispatch>,
+        signal: u64,
+    ) {
+        let packets = self.plan.len()..self.plan.len() + outward.len();
+        self.lowering.extend(packets.map(|packet| (packet, signal)));
+        self.stage(outward.into_iter().chain(beside));
+    }
+    /// The signals that several packets lower, and how many do.
+    pub(super) fn lowered_often(&self) -> Vec<(u64, u64)> {
+        let runs = self.lowering.chunk_by(|one, next| one.1 == next.1);
+        runs.map(|run| (run[0].1, run.len() as u64))
+            .filter(|run| run.1 > 1)
+            .collect()
     }
     /// Holds the packets behind this one until a signal is lowered.
     pub(super) fn wait(&mut self, signal: u64) -> io::Result<()> {
@@ -236,6 +285,10 @@ pub(super) fn submitted(
     let submitted = turns
         .copied()
         .try_for_each(|(after, posted, done)| runner.turn_to_host_after(after, posted, done))
+        .and_then(|()| {
+            let mut lowering = part.lowering.iter();
+            lowering.try_for_each(|&(packet, signal)| runner.lower_with(packet, signal))
+        })
         .and_then(|()| match lane {
             Some(lane) => runner.submit_chained(part.plan, lane),
             None => runner.submit_deferred(part.plan),
@@ -370,6 +423,13 @@ impl Signals {
                 .buffer
                 .write_u64_volatile(slot * SIGNAL_STRIDE + 8, 1)?;
         }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+    /// Raises the signal at an address to the number of packets that lower it, while no card looks at it.
+    pub(super) fn raise_to(&mut self, signal: u64, count: u64) -> io::Result<()> {
+        let at = self.joint.offset(signal)? + 8;
+        self.joint.buffer.write_u64_volatile(at, count)?;
         fence(Ordering::SeqCst);
         Ok(())
     }

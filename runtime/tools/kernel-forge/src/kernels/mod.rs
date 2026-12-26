@@ -62,6 +62,7 @@ pub mod moe;
 pub mod muse_glimmer;
 pub mod mx_quantize;
 pub mod mxfp4_w4a8;
+pub mod nano_bf16_product;
 pub mod nano_book_product;
 pub mod nano_coarse;
 pub mod nano_expert_tiles;

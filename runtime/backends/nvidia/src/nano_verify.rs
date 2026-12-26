@@ -201,6 +201,7 @@ impl NanoSpan {
                 rows: own,
                 tried: Some(at),
                 left,
+                draws: Vec::new(),
                 place,
                 round: 0,
                 group: index,
@@ -235,6 +236,7 @@ impl NanoSpan {
             group_of,
             numbers,
             last: last.ok_or_else(invalid)?,
+            drawn: Vec::new(),
             collected: AtomicBool::new(false),
         });
         self.collect(0)

@@ -4446,9 +4446,9 @@ mod tests {
     /// 8 lanes): 128 allocations (126), 3,750,076,416 B (3,750,072,320), the eight seats' state and window pages now
     /// the pass scratch's (3,193,446,400, 1,922,569,216 before) and the runtime overhead the code's. **Whisper base on
     /// the 3090** (8 x 4,096, 8 lanes): the dense engine's buffers and the encoder's, two allocations, 643,907,584 B
-    /// (643,903,488), every byte the pass scratch's (none attributed before). Host figures: each of
-    /// the two row staging regions in whole host pages, 2,816 B more a region than the rows it holds. A
-    /// vision tower has a list of its own (`a_vision_tower_is_priced_by_its_own_block`).
+    /// (643,903,488), every byte the pass scratch's (none attributed before). Host figures: each of the two row
+    /// staging regions in whole host pages, the parameters of 128 drawn picks (ABI 70) in it. A vision tower has a
+    /// list of its own (`a_vision_tower_is_priced_by_its_own_block`).
     /// **Mutation.** Price an allocation past the page, drop the image rows, the seats' pages, a part or the runtime
     /// overhead from its list: a figure here moves.
     #[test]
@@ -4477,7 +4477,7 @@ mod tests {
                     None,
                     (8, 6),
                 ),
-                (31, 5_832_720_384, 5_738_340_352, 94_380_032, 0, 261_644_804),
+                (31, 5_832_720_384, 5_738_340_352, 94_380_032, 0, 261_652_996),
             ),
             (
                 at(PoolMode::Seats, &qwen38(), (8, 4_096, 256), Some(8), (8, 9)),
@@ -4487,7 +4487,7 @@ mod tests {
                     3_193_446_400,
                     137_199_616,
                     419_430_400,
-                    261_914_656,
+                    261_922_848,
                 ),
             ),
             (

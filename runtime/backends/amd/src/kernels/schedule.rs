@@ -5899,7 +5899,7 @@ pub(crate) fn credit_parked_on(context: &crate::submit::NativeContext) -> u64 {
 }
 mod record_layout;
 pub(crate) mod seat_image;
-mod snapshot;
+pub(crate) mod snapshot;
 mod spill_jobs;
 mod state_pages;
 mod state_records;
@@ -6803,6 +6803,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseNorm
         | Program::NanoSparseTurn
         | Program::NanoSparseScores
+        | Program::NanoBf16Product
         | Program::NanoSparseSeek
         | Program::NanoSparseMatch
         | Program::NanoSparseSelect

@@ -575,7 +575,7 @@ impl TensorGroup<DenseEngine> {
     ) -> R<CardStepFlight> {
         let rows: Arc<[StepRow]> = rows.into();
         let flights = self.dense_pass(|group| {
-            group.together(move |rank| rank.submit_greedy(&rows, chain.clone(), slot))
+            group.together(move |rank| rank.submit_picks(&rows, chain.clone(), &[], slot))
         })?;
         CardStepFlight::joined(flights)
             .ok_or_else(|| EngineError("a tensor group of no rank".into()))

@@ -550,9 +550,7 @@ impl NanoResidentPair {
         };
         match self.head_tokens(&parts) {
             Ok(answers) => {
-                let answers = answers.into_iter().zip(&parts);
-                let answers = answers.map(|(own, part)| HeadTokens::to_the_length(own, part.wants));
-                draft.told(&mut self.drafting.seats, answers.collect());
+                draft.told(&mut self.drafting.seats, answers);
                 Ok(draft.end(&mut self.drafting.seats))
             }
             Err(refusal) => {
@@ -563,7 +561,7 @@ impl NanoResidentPair {
     }
 
     /// The tokens behind the last row of each part, as many as it wants.
-    fn head_tokens(&mut self, parts: &[HeadPart<Readout>]) -> AmdPluginResult<Vec<Vec<u32>>> {
+    fn head_tokens(&mut self, parts: &[HeadPart<Readout>]) -> AmdPluginResult<Vec<HeadTokens>> {
         let runs = parts.iter().map(|part| HeadRun {
             seat: part.seat,
             taken: self.drafting.seats[part.seat].written(),
@@ -573,6 +571,7 @@ impl NanoResidentPair {
                 .map(|row| (row.token, row.before.as_ref()))
                 .collect(),
             wants: part.wants,
+            ends: true,
         });
         let drafted = self.target.draft(&runs.collect::<Vec<_>>());
         drafted.map_err(|error| {

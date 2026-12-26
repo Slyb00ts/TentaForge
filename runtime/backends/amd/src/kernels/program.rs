@@ -86,6 +86,8 @@ pub const NANO_STEP_EMBED_THREADS: u16 = 256;
 pub const NANO_STAGED_THREADS: u16 = 128;
 pub const NANO_STAGED_SEGMENT: u32 = 16_896;
 pub const NANO_LARGEST_SEGMENT: u32 = 2_048;
+/// Matrix rows of a wave of `NanoBf16Product`.
+pub const NANO_BF16_ROWS: usize = 128;
 /// Of the products that read live columns: the local memory of a wave, where the places of a record's neurons lie, the bytes
 /// of a record's list, and those of a matrix's codes, behind which its scales lie.
 pub const NANO_LIVE_SEGMENT: u32 = 4_096;
@@ -223,7 +225,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 245 * 65_536; // Includes the Nano programs and the 48-token products, 435 slots.
+pub const CODE_BYTES: u64 = 246 * 65_536; // Includes the Nano programs and the 48-token products, 436 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1267,6 +1269,8 @@ pub enum Program {
     NanoSparseTurn,
     /// The index scores of 128 positions for two rows a wave, as sorted words.
     NanoSparseScores,
+    /// F32 or BF16 matrix rows by FP32 token rows on the BF16 matrix unit: [`NANO_BF16_ROWS`] of them by sixteen a wave.
+    NanoBf16Product,
     /// The index's queries as E4M3 codes, a row a workgroup, and the scores over them on the matrix unit: 512 positions of
     /// 32 rows a wave.
     NanoSparseSeek,
@@ -1296,7 +1300,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 435;
+    pub const COUNT: usize = 436;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1721,6 +1725,7 @@ impl Program {
         Self::NanoSparseNorm,
         Self::NanoSparseTurn,
         Self::NanoSparseScores,
+        Self::NanoBf16Product,
         Self::NanoSparseSeek,
         Self::NanoSparseMatch,
         Self::NanoSparseSelect,
@@ -1983,6 +1988,7 @@ impl Program {
             Self::NanoSparseNorm => "emit_nano_sparse_norm",
             Self::NanoSparseTurn => "emit_nano_sparse_turn",
             Self::NanoSparseScores => "emit_nano_sparse_scores",
+            Self::NanoBf16Product => "emit_nano_bf16_product",
             Self::NanoSparseSeek => "emit_nano_sparse_seek",
             Self::NanoSparseMatch => "emit_nano_sparse_match",
             Self::NanoSparseSelect => "emit_nano_sparse_select",
@@ -2472,6 +2478,7 @@ impl Program {
             Self::NanoSparseNorm => emitter.emit_nano_sparse_norm(),
             Self::NanoSparseTurn => emitter.emit_nano_sparse_turn(),
             Self::NanoSparseScores => emitter.emit_nano_sparse_scores(),
+            Self::NanoBf16Product => emitter.emit_nano_bf16_product(),
             Self::NanoSparseSeek => emitter.emit_nano_sparse_seek(),
             Self::NanoSparseMatch => emitter.emit_nano_sparse_match(),
             Self::NanoSparseSelect => emitter.emit_nano_sparse_select(),
@@ -2971,6 +2978,7 @@ impl Program {
             Self::NanoSparseNorm => Some("nano_sparse_norm_gfx1201_v1.s"),
             Self::NanoSparseTurn => Some("nano_sparse_turn_gfx1201_v1.s"),
             Self::NanoSparseScores => Some("nano_sparse_scores_gfx1201_v1.s"),
+            Self::NanoBf16Product => Some("nano_bf16_product_gfx1201_v1.s"),
             Self::NanoSparseSeek => Some("nano_sparse_seek_gfx1201_v1.s"),
             Self::NanoSparseMatch => Some("nano_sparse_match_gfx1201_v1.s"),
             Self::NanoSparseSelect => Some("nano_sparse_select_gfx1201_v1.s"),
@@ -3471,6 +3479,7 @@ impl Program {
             Self::NanoSparseNorm => 32,
             Self::NanoSparseTurn => 32,
             Self::NanoSparseScores => 32,
+            Self::NanoBf16Product => 32,
             Self::NanoSparseSeek => 32,
             Self::NanoSparseMatch => 32,
             Self::NanoSparseSelect => NANO_SPARSE_SELECT_THREADS,
@@ -3923,6 +3932,7 @@ impl Program {
             Self::NanoSparseNorm => 0,
             Self::NanoSparseTurn => 0,
             Self::NanoSparseScores => 0,
+            Self::NanoBf16Product => 0,
             Self::NanoSparseSeek => 0,
             Self::NanoSparseMatch => 0,
             Self::NanoSparseSelect => NANO_SPARSE_SELECT_GROUP_SEGMENT,

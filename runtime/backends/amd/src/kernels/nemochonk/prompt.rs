@@ -38,6 +38,8 @@ pub(crate) struct SeatPrompt<'a> {
     pub(crate) last: bool,
     /// Where the normed hidden rows of the last tokens go that the prediction head reads.
     pub(crate) left: Option<LeftRows>,
+    /// A position of the seat inside these tokens or behind the last one whose state is kept for a handle, if there is room.
+    pub(crate) kept: Option<usize>,
 }
 
 /// A row of the vocabulary for each run or row that asked for one and met no value that is no number.
@@ -94,6 +96,7 @@ struct Asked {
     tokens: Vec<u32>,
     last: bool,
     left: Option<LeftRows>,
+    kept: Option<usize>,
     /// The last hidden row, once its block has ended, or the vocabulary row of the last token that was stepped.
     hidden: Option<Vec<f32>>,
     row: Option<Vec<f32>>,
@@ -146,8 +149,16 @@ impl PromptCall {
 /// each other as far as they fit.
 fn blocks_of(runs: &[Asked], most: usize) -> io::Result<Vec<Vec<(usize, BlockRun)>>> {
     let part = |of: usize, first: usize, rows: usize| {
-        let seat = runs[of].seat;
-        (of, BlockRun { seat, first, rows })
+        let Asked { seat, kept, .. } = runs[of];
+        let kept = kept.and_then(|kept| kept.checked_sub(first));
+        let kept = kept.filter(|kept| (1..=rows).contains(kept));
+        let run = BlockRun {
+            seat,
+            first,
+            rows,
+            kept,
+        };
+        (of, run)
     };
     if let [run] = runs {
         let cuts = prompt_cuts(run.first..run.first + run.tokens.len(), most);
@@ -266,6 +277,9 @@ impl NemochonkTarget {
     fn drop_stopped(&mut self) {
         for run in self.stopped.take().into_iter().flat_map(|pass| pass.runs) {
             self.seats.lapse(run.seat);
+            if run.kept.is_some() {
+                self.seats.forget_kept(run.seat);
+            }
         }
         if let Some(units) = &mut self.units {
             units.lapse();
@@ -301,11 +315,21 @@ impl NemochonkTarget {
             tokens: run.tokens.to_vec(),
             last: run.last,
             left: run.left,
+            kept: None,
             hidden: None,
             row: None,
             dead: self.ended(run.seat),
         });
-        let asked = asked.collect::<Vec<_>>();
+        let mut asked = asked.collect::<Vec<_>>();
+        if self.units.is_some() {
+            for (own, run) in asked.iter_mut().zip(runs) {
+                let within = own.first + 1..=own.first + own.tokens.len();
+                let kept = run.kept.filter(|kept| !own.dead && within.contains(kept));
+                if kept.is_some() && self.seats.keep_next(own.seat)? {
+                    own.kept = kept;
+                }
+            }
+        }
         let mut copies = Vec::new();
         for run in asked.iter().filter(|run| !run.dead) {
             if run.first == 0 {
@@ -314,7 +338,12 @@ impl NemochonkTarget {
                 match self.seats.walk(run.seat) {
                     Ok(copy) => copies.push(copy),
                     Err(error) => {
-                        asked.iter().for_each(|run| self.seats.lapse(run.seat));
+                        for run in &asked {
+                            self.seats.lapse(run.seat);
+                            if run.kept.is_some() {
+                                self.seats.forget_kept(run.seat);
+                            }
+                        }
                         return Err(error);
                     }
                 }
@@ -390,7 +419,7 @@ impl NemochonkTarget {
                 let left = end.map(|end| end.saturating_duration_since(Instant::now()));
                 let cards = self.grid.cards_mut();
                 let behind = answers && *next + 1 == blocks.len();
-                if !units.go_on(cards, &team, bound, &mut self.seats, (left, behind))? {
+                if !units.go_on(cards, &team, bound, (left, behind))? {
                     return Ok(false);
                 }
                 for ((of, part), hidden) in parts.iter().zip(units.ended()?) {
@@ -471,6 +500,9 @@ impl NemochonkTarget {
             let row = read.or(run.row.filter(|_| run.last && !run.dead));
             self.seats.adopt(run.seat);
             let ended = run.dead || (asked && row.is_none());
+            if run.kept.is_some() {
+                self.seats.kept_whole(run.seat, run.kept.filter(|_| !ended));
+            }
             self.moved(run.seat, run.first + run.tokens.len(), ended);
             answers.push(row);
         }
@@ -503,6 +535,7 @@ impl NemochonkTarget {
             tokens,
             last,
             left: None,
+            kept: None,
         };
         let rows = self.prompt_of(&[run], None, most)?;
         Ok(rows.and_then(|mut rows| rows.pop().flatten()))
@@ -553,6 +586,7 @@ fn a_call_packs_its_runs_into_blocks_and_cuts_a_lone_one_at_their_multiples() {
         tokens: vec![0; rows],
         last: true,
         left: None,
+        kept: None,
         hidden: None,
         row: None,
         dead: false,

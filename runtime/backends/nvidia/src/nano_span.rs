@@ -2,7 +2,7 @@
 // File: nano_span.rs
 // Description: The Nano seats over the stages of a span by layers, a card each. A decode round runs as groups on different
 //              stages, the next round queued behind it, and a prompt's passes overlap across the stages between them.
-// Example: span.submit(&rows, 0)?; span.submit(&behind, 1)?; let records = span.collect(0)?;
+// Example: span.submit(&rows, &[], 0)?; span.submit(&behind, &draws, 1)?; let records = span.collect(0)?;
 // =============================================================================
 
 //! **One queue a stage** ([`crate::span_queue`]). The driver's thread cuts a decode round into groups and gives each to
@@ -80,26 +80,39 @@ const SCORES: usize = 4 * MODEL.vocabulary;
 
 /// What a span holds on its first card beside the session: the records that the next round reads.
 const FED_BYTES: usize = ROUNDS * ROUND_ROWS * RECORD;
-/// And on its last: the kept scores, and what the draws from them need.
+/// And on its last: the kept scores, and what the draws from them need, as much again for the draws inside the rounds.
 const KEPT_BYTES: usize = (ROUND_ROWS + PROMPT_ROWS) * SCORES;
 const DRAW_BYTES: usize = ROUND_ROWS * (PARAMS_BYTES + SAMPLED_RECORD_BYTES);
 /// The page-locked bytes of the records: the rounds' and the prompts'.
 const RECORD_BYTES: usize = ((ROUNDS + 1) * ROUND_ROWS + PROMPT_ROWS) * RECORD;
+/// And of the parameters that the rounds' rows are drawn under.
+const DRAWN_BYTES: usize = ROUNDS * ROUND_ROWS * PARAMS_BYTES;
 
 /// The allocations of a span on the card of its first part, of its last, or of both.
 pub(in crate::nano_arena) fn beside(first: bool, last: bool) -> impl Iterator<Item = u64> {
-    let bytes = [(first, FED_BYTES), (last, KEPT_BYTES), (last, DRAW_BYTES)];
+    let bytes = [
+        (first, FED_BYTES),
+        (last, KEPT_BYTES),
+        (last, DRAW_BYTES),
+        (last, DRAW_BYTES),
+    ];
     let held = bytes.into_iter().filter(|(held, _)| *held);
     held.map(|(_, bytes)| bytes as u64)
 }
 
 /// The page-locked bytes that a stage of prompt passes up to `rows` rows registers.
 pub(in crate::nano_arena) const fn pinned_bytes(rows: usize) -> usize {
-    FAULT_SLOTS * 4 * if rows > GROUP_ROWS { rows } else { GROUP_ROWS } + RECORD_BYTES
+    FAULT_SLOTS * 4 * if rows > GROUP_ROWS { rows } else { GROUP_ROWS } + RECORD_BYTES + DRAWN_BYTES
 }
 
 fn invalid() -> EngineError {
     EngineError::from("invalid Nano target step")
+}
+
+/// The words of a draw from a row without a number.
+fn drawn_nothing() -> [u32; 4] {
+    let none = SampledPickRepr::of_row(&[f32::NAN], &SamplingParamsRepr::default());
+    [none.token, none.candidates, none.draws, none.reserved]
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -300,6 +313,8 @@ struct Group {
     rows: Vec<(Owner, RowToken)>,
     /// Where the inputs of the rows wait for their answers, if these may be taken back.
     tried: Option<usize>,
+    /// The rows whose picks are drawn, each under its own parameters, in ascending order.
+    draws: Vec<(u32, SamplingParamsRepr)>,
     /// The rows whose readouts stay for the prediction head.
     left: drafts::LeftReadouts,
     /// The place of the first row among the round's.
@@ -432,7 +447,45 @@ struct StageCard {
     rounds: Option<RoundEnds>,
     /// The parts of pages that wait for a prompt pass.
     due: Vec<pages::DuePart>,
+    /// On the last stage.
+    drawing: Option<Drawing>,
     shared: Arc<Shared>,
+}
+
+/// **What draws picks inside a round on the last card** (ABI 70). It has a picker of its own: the one of the kept scores may
+/// draw for a prompt while a round runs.
+struct Drawing {
+    sampler: SampledPicker,
+    /// The parameters of the rows of each round, at the places of their records. A round's stand until it is collected.
+    params: PinnedBuffer,
+}
+
+impl Drawing {
+    fn new(card: &Arc<Card>) -> Result<Self, EngineError> {
+        Ok(Self {
+            sampler: SampledPicker::new(card, target_of(card)?, ROUND_ROWS)?,
+            params: card.alloc_pinned(DRAWN_BYTES)?,
+        })
+    }
+
+    /// Queue the draws of a group over the `scores` of its pass, their records over those of its greedy picks.
+    fn queue(
+        &mut self,
+        group: &Group,
+        [scores, records]: [&DeviceBuffer; 2],
+        link: &Stream,
+    ) -> Result<(), EngineError> {
+        let rows = group.rows.len();
+        let Some(draw) = self.sampler.draw_of_round(&group.draws, rows)? else {
+            return Ok(());
+        };
+        let at = (group.round * ROUND_ROWS + group.place) * PARAMS_BYTES;
+        self.params.copy_in(at, draw.params())?;
+        let params = self.sampler.params_of(&draw)?;
+        params.write_async(&self.params, at, link)?;
+        let scores = (scores, MODEL.vocabulary as u32);
+        self.sampler.queue_over(link, scores, &draw, records)
+    }
 }
 
 impl Stage {
@@ -635,6 +688,11 @@ impl StageCard {
         }
         // the first layers of a target have no head, so they answer nothing
         if let Some(records) = &end.picks {
+            if !group.draws.is_empty() {
+                let scores = end.scores.as_ref().ok_or("a Nano pass without scores")?;
+                let drawing = self.drawing.as_mut().ok_or_else(invalid)?;
+                drawing.queue(group, [scores, records], &self.link)?;
+            }
             let (at, bytes) = (Shared::record(group.round, group.place), count * RECORD);
             let read = records.view(0, bytes)?;
             read.read_async(&shared.records, at, &self.link)?;
@@ -756,6 +814,8 @@ struct Round {
     /// The group of each row, and the number of each group among all of the span.
     group_of: Vec<usize>,
     numbers: Vec<usize>,
+    /// The rows whose picks are drawn.
+    drawn: Vec<usize>,
     last: [Queued; 1],
     /// The driver has its picks. The round behind it may still read them on the first card.
     collected: AtomicBool,
@@ -898,8 +958,9 @@ impl NanoSpan {
             .map(|(index, session)| {
                 let link = session.card().create_stream(StreamKind::blocking())?;
                 let shared = Arc::clone(&shared);
-                let is_last = index > 0 && index + 1 == shared.faults.len();
-                let rounds = is_last.then(|| RoundEnds::new(session.card()));
+                let is_last = index + 1 == shared.faults.len();
+                let rounds = (index > 0 && is_last).then(|| RoundEnds::new(session.card()));
+                let drawing = is_last.then(|| Drawing::new(session.card()));
                 let card = StageCard {
                     index,
                     session,
@@ -907,6 +968,7 @@ impl NanoSpan {
                     times: Vec::new(),
                     rounds: rounds.transpose()?,
                     due: Vec::new(),
+                    drawing: drawing.transpose()?,
                     shared,
                 };
                 Ok(Stage::new(card))
@@ -1232,7 +1294,7 @@ impl NanoSpan {
                     }
                 };
                 let rows: Vec<_> = (0..rows).map(row).collect();
-                self.queue_round(&rows, 0, (false, false, true))?;
+                self.queue_round(&rows, &[], 0, (false, false, true))?;
                 self.collect(0)?;
             }
             for seat in 0..seats {
@@ -1300,9 +1362,13 @@ impl NanoSpan {
     fn queue_round(
         &mut self,
         rows: &[SpanRow],
+        draws: &[(u32, SamplingParamsRepr)],
         round: usize,
         (chained, keep, timed): (bool, bool, bool),
     ) -> Result<(), EngineError> {
+        if draws.iter().any(|(row, _)| *row as usize >= rows.len()) {
+            return Err(invalid());
+        }
         let lives = self.admit(rows, round)?;
         let shared = Arc::clone(self.shared()?);
         self.end_prompts(&rows.iter().map(|row| row.seat).collect::<Vec<_>>())?;
@@ -1331,6 +1397,7 @@ impl NanoSpan {
             let mut group = Group {
                 rows: Vec::with_capacity(members.len()),
                 tried: None,
+                draws: Vec::new(),
                 left: Vec::new(),
                 place,
                 round,
@@ -1359,6 +1426,9 @@ impl NanoSpan {
                     }
                     (SpanToken::Picked(_), None) => return Err(invalid()),
                 };
+                let draw = draws.iter().find(|(own, _)| *own as usize == row);
+                let draw = draw.map(|(_, params)| (group.rows.len() as u32, *params));
+                group.draws.extend(draw);
                 let left = self.drafts.left(rows[row].seat, 1).pop();
                 let left = left.map(|(_, readout)| (group.rows.len(), readout));
                 group.left.extend(left);
@@ -1384,18 +1454,25 @@ impl NanoSpan {
             places,
             group_of,
             numbers,
+            drawn: draws.iter().map(|(row, _)| *row as usize).collect(),
             last: last.ok_or_else(invalid)?,
             collected: AtomicBool::new(false),
         });
         Ok(())
     }
 
-    /// Queue a round, a row a seat, behind the round of the other slot. It returns before a card is done.
+    /// Queue a round, a row a seat, behind the round of the other slot. It returns before a card is done. `draws` names the
+    /// rows whose picks are drawn, each under its own parameters. The other picks are greedy.
     ///
     /// # Errors
-    /// Rows that their seats do not take next, before any work. A later failure ends the span.
-    pub fn submit(&mut self, rows: &[SpanRow], round: usize) -> Result<(), EngineError> {
-        self.queue_round(rows, round, (true, false, false))
+    /// Rows that their seats do not take next or a draw of no row, before any work. A later failure ends the span.
+    pub fn submit(
+        &mut self,
+        rows: &[SpanRow],
+        draws: &[(u32, SamplingParamsRepr)],
+        round: usize,
+    ) -> Result<(), EngineError> {
+        self.queue_round(rows, draws, round, (true, false, false))
     }
 
     /// Whether every card is done with a round.
@@ -1430,8 +1507,8 @@ impl NanoSpan {
         Ok(true)
     }
 
-    /// Wait for a round and answer its greedy picks, as the words of `GreedyPickRepr`. A row whose seat met a value that
-    /// is not finite answers no token.
+    /// Wait for a round and answer its picks, as the words of `GreedyPickRepr`, those of a drawn row as the words of
+    /// `SampledPickRepr`. A row whose seat met a value that is not finite answers no token.
     ///
     /// # Errors
     /// No such round, or the failure of a stage.
@@ -1444,7 +1521,13 @@ impl NanoSpan {
         for group in 0..rows.numbers.len() {
             shared.picked(round, group).synchronize()?;
         }
-        let records = self.records(&rows.rows, |row| Shared::record(round, rows.places[row]))?;
+        let mut records =
+            self.records(&rows.rows, |row| Shared::record(round, rows.places[row]))?;
+        for &row in &rows.drawn {
+            if self.is_lost(rows.rows[row])? {
+                records[row] = drawn_nothing();
+            }
+        }
         rows.collected.store(true, Ordering::Relaxed);
         Ok(records)
     }
@@ -1477,7 +1560,7 @@ impl NanoSpan {
     /// # Errors
     /// As [`Self::submit`] and [`Self::collect`].
     pub fn step(&mut self, rows: &[SpanRow]) -> Result<Vec<[u32; 4]>, EngineError> {
-        self.queue_round(rows, 0, (false, true, false))?;
+        self.queue_round(rows, &[], 0, (false, true, false))?;
         if let Some(round) = &self.rounds[0] {
             self.kept = Kept {
                 rows: round.rows.clone(),
@@ -1505,8 +1588,7 @@ impl NanoSpan {
         let mut records = sampler.pick(&held(stream), &self.shared()?.kept, width, &placed)?;
         for (record, &(row, _)) in records.iter_mut().zip(picks) {
             if self.is_lost(self.kept.rows[row as usize])? {
-                let none = SampledPickRepr::of_row(&[f32::NAN], &SamplingParamsRepr::default());
-                *record = [none.token, none.candidates, none.draws, none.reserved];
+                *record = drawn_nothing();
             }
         }
         Ok(records)
@@ -2024,7 +2106,7 @@ mod tests {
                 let (stages, cut) = (span.queues.len(), self.submitted % CUTS.len());
                 span.times = PassTimes::of(&[1, 2, 3], &vec![CUTS[cut].to_vec(); stages]);
                 *held(&span.shared().unwrap().rounds) = RoundTimes::default();
-                span.submit(&rows, round).unwrap();
+                span.submit(&rows, &[], round).unwrap();
                 let groups = span.rounds[round].as_ref().unwrap().numbers.len();
                 assert_eq!(groups, if stages > 1 { cut + 1 } else { 1 });
                 pick(span, round, &seats);
@@ -2197,7 +2279,7 @@ mod tests {
                     SpanRow { token, ..given }
                 })
                 .collect();
-            span.submit(&rows, round).unwrap();
+            span.submit(&rows, &[], round).unwrap();
             pick(span, round, &order);
         }
         order = (0..SEATS).collect();

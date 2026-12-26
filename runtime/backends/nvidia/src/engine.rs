@@ -2429,7 +2429,9 @@ pub struct Engine {
     row_staging: std::sync::Mutex<crate::row_staging::RowStaging>,
     /// The slot of `buffers.picked` and of `pick_staging` the next pick kernel writes and the next read takes.
     pick_slot: usize,
-    /// The token sources of the chained step being queued (set only for the length of [`Self::submit_greedy`]).
+    /// The drawn rows of the chained step being queued (ABI 70; set only for the length of [`Self::submit_picks`]).
+    draw: Option<crate::sampled_picker::DrawnRows>,
+    /// The token sources of the chained step being queued (set only for the length of [`Self::submit_picks`]).
     chain: Option<ChainPlan>,
     /// The side stream a decode graph's recording forks independent launches onto (see [`lane`]), and whether the
     /// recording running now does ([`Self::record_decode_graph`] sets it for the length of the capture).
@@ -4324,6 +4326,7 @@ impl Engine {
             ),
             pick_slot: 0,
             chain: None,
+            draw: None,
             lane: if lane_wanted {
                 Some(SideLane::new(card)?)
             } else {
@@ -4945,7 +4948,8 @@ impl Engine {
         self.page_for(slot).map(drop)
     }
 
-    /// Zeroes page `page` of every delta layer's window and state arena.
+    /// Zeroes page `page` of every delta layer's window and state arena: the fills queued on the engine's stream and waited for
+    /// once.
     fn zero_page(&self, page: usize) -> R<()> {
         let channels = channels(&self.shape) as usize;
         let window = self.shape.taps as usize * channels * 4;
@@ -4959,15 +4963,15 @@ impl Engine {
             {
                 w.view(page * window, window)
                     .map_err(fail)?
-                    .fill(0)
+                    .fill_async(0, &self.stream)
                     .map_err(fail)?;
                 s.view(page * state, state)
                     .map_err(fail)?
-                    .fill(0)
+                    .fill_async(0, &self.stream)
                     .map_err(fail)?;
             }
         }
-        Ok(())
+        self.stream.synchronize().map_err(fail)
     }
 
     /// **Maps the recurrent pages up to and including `page`** (one-budget mode; nothing in any other): every window and
@@ -6413,6 +6417,11 @@ impl Engine {
             ],
             Some(&self.stream),
         )?;
+        if let Some(draw) = &self.draw {
+            let logits = (&self.buffers.logits, self.head_rows);
+            self.sampler
+                .queue_over(&self.stream, logits, draw, &self.buffers.picked[slot])?;
+        }
         self.buffers.picked[slot]
             .view(0, 16 * rows)
             .and_then(|view| view.read_async(&self.pick_staging[slot], 0, &self.stream))
@@ -6631,6 +6640,12 @@ impl Engine {
                 .put(&view, &sources.collect::<Vec<u8>>(), &self.stream)
                 .map_err(fail)?;
         }
+        if let Some(draw) = &self.draw {
+            let place = self.sampler.params_of(draw)?;
+            staging
+                .put(&place, draw.params(), &self.stream)
+                .map_err(fail)?;
+        }
         staging.seal(&self.stream).map_err(fail)?;
         drop(staging);
         drop(last);
@@ -6669,18 +6684,20 @@ impl Engine {
         Ok(())
     }
 
-    /// **Starts a greedy decode step (one row a seat) and returns without waiting** (ABI 44 group 41): the rows written,
-    /// `chain` (when there is one) copying the tokens of the rows that read the previous ticket's picks, the launches, the pick
-    /// kernel into pick slot `slot` and the copy of its records into that slot's pinned staging, and an event behind all of
-    /// it. [`Self::collect_greedy`] answers the records.
+    /// **Starts a decode step (one row a seat) and returns without waiting** (group 41): the rows written, `chain` (when
+    /// there is one) copying the tokens of the rows that read the previous ticket's picks, the launches, the greedy pick of
+    /// every row into pick slot `slot`, the drawn picks of the rows `draws` names, each under its own parameters, over
+    /// theirs (ABI 70), and the copy of the slot's records into its pinned staging, and an event behind all of
+    /// it. [`Self::collect_picks`] answers the records.
     ///
     /// # Errors
-    /// An engine that cannot leave a step on the card, a chain that does not name a source a row, what [`Self::step`]
-    /// refuses, or a driver refusal.
-    pub fn submit_greedy(
+    /// An engine that cannot leave a step on the card, a chain that does not name a source a row, a draw of no row, what
+    /// [`Self::step`] refuses, or a driver refusal.
+    pub fn submit_picks(
         &mut self,
         rows: &[StepRow],
         chain: Option<(usize, Vec<u32>)>,
+        draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         slot: usize,
     ) -> R<CardStepFlight> {
         let chain = chain.map(|(previous_slot, sources)| ChainPlan {
@@ -6688,9 +6705,7 @@ impl Engine {
             sources,
         });
         if !self.chain_supported() {
-            return Err(EngineError(
-                "this engine cannot chain greedy decode steps".into(),
-            ));
+            return Err(EngineError("this engine cannot chain decode steps".into()));
         }
         if chain
             .as_ref()
@@ -6698,23 +6713,26 @@ impl Engine {
         {
             return Err(EngineError("a chain source a row".into()));
         }
+        let draw = self.sampler.draw_of_round(draws, rows.len())?;
         let start = self.card.create_event().map_err(fail)?;
         start.record(Some(&self.stream)).map_err(fail)?;
         self.select_pick_slot(slot);
         self.chain = chain;
+        self.draw = draw;
         let queued = self.queue_step(rows, 1, rows.len());
         self.chain = None;
+        self.draw = None;
         queued?;
         let event = self.card.create_event().map_err(fail)?;
         event.record(Some(&self.stream)).map_err(fail)?;
         Ok(CardStepFlight::new(start, event, rows.len()))
     }
 
-    /// **Waits for the step of [`Self::submit_greedy`] and answers its pick records** from pick slot `slot`'s staging.
+    /// **Waits for the step of [`Self::submit_picks`] and answers its pick records** from pick slot `slot`'s staging.
     ///
     /// # Errors
     /// A driver refusal.
-    pub fn collect_greedy(&self, flight: &CardStepFlight, slot: usize) -> R<Vec<[u32; 4]>> {
+    pub fn collect_picks(&self, flight: &CardStepFlight, slot: usize) -> R<Vec<[u32; 4]>> {
         flight.wait().map_err(fail)?;
         let out = &self.pick_staging[slot & 1].as_slice()[..16 * flight.rows()];
         let (records, _) = out.as_chunks::<16>();

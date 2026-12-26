@@ -12,8 +12,9 @@ use super::seats::ENTRY_BYTES;
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::StepNorm;
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS, refused};
-use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
+use crate::kernels::program::{Dispatch, MAX_DISPATCHES, NANO_BF16_ROWS, Program};
 use crate::kernels::qwen::{ElementwiseOp, elementwise_arguments};
+use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
 use tenta_schedule::routed::RoutedOrder;
@@ -161,25 +162,89 @@ impl RowPlane {
 pub(super) struct SeatRows {
     pub(super) rows: Range<usize>,
     pub(super) entry: u64,
+    /// Where the walk leaves a copy of the seat's state.
+    pub(super) kept: Option<KeptState>,
+}
+
+/// A copy of a seat's state in the middle of a block. A part of the walk ends there.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KeptState {
+    /// The rows of the seat that are in it.
+    pub(super) rows: usize,
+    /// The number of the seat's run in the block, by which the block names both records when it begins ([`RecordPoint`]).
+    pub(super) run: usize,
+}
+
+/// A place in a record that a packet names before the record is known. An address of a card has none of the upper bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RecordPoint {
+    pub(super) run: usize,
+    /// Whether it is the kept record, or else the one the seat's programs step.
+    pub(super) kept: bool,
+    pub(super) offset: usize,
+}
+
+impl RecordPoint {
+    const MARK: u64 = 1 << 63;
+
+    fn word(self) -> u64 {
+        Self::MARK | (self.run as u64) << 48 | u64::from(self.kept) << 47 | self.offset as u64
+    }
+
+    pub(super) fn of(word: u64) -> Option<Self> {
+        (word & Self::MARK != 0).then_some(Self {
+            run: (word >> 48 & 0x7fff) as usize,
+            kept: word >> 47 & 1 != 0,
+            offset: (word & ((1 << 47) - 1)) as usize,
+        })
+    }
 }
 
 impl SeatRows {
-    /// How many times [`PART_ROWS`] the seat's rows are walked.
-    fn parts(&self) -> usize {
-        self.rows.len().div_ceil(PART_ROWS)
+    /// The parts of up to [`PART_ROWS`] rows in front of the kept state, or all without one.
+    fn parts_kept(&self) -> usize {
+        let kept = self.kept.map_or(self.rows.len(), |kept| kept.rows);
+        kept.div_ceil(PART_ROWS)
     }
 
-    /// The rows of a part of them, and the planes from there on.
+    /// How many times [`PART_ROWS`] the seat's rows are walked.
+    fn parts(&self) -> usize {
+        let behind = self.kept.map_or(0, |kept| self.rows.len() - kept.rows);
+        self.parts_kept() + behind.div_ceil(PART_ROWS)
+    }
+
+    /// The rows of a part of them, and the planes from there on. Two parts behind each other have other convolved rows.
     fn part(&self, part: usize, planes: &HeadPlanes) -> Option<(usize, HeadPlanes)> {
-        let first = self.rows.start + part * PART_ROWS;
+        let before = self.parts_kept();
+        let kept = self.kept.map_or(self.rows.len(), |kept| kept.rows);
+        let (first, end, convolved) = if part < before {
+            (part * PART_ROWS, kept, part % 2 * PART_ROWS)
+        } else {
+            let first = kept + (part - before) * PART_ROWS;
+            (first, self.rows.len(), first)
+        };
         (part < self.parts()).then(|| {
-            let convolved = self.rows.start + part % 2 * PART_ROWS;
             let planes = HeadPlanes {
-                convolved: planes.convolved.from(convolved),
-                ..planes.from(first)
+                convolved: planes.convolved.from(self.rows.start + convolved),
+                ..planes.from(self.rows.start + first)
             };
-            (PART_ROWS.min(self.rows.end - first), planes)
+            (PART_ROWS.min(end - first), planes)
         })
+    }
+
+    /// The stages of the walk, in each of which the delta rule takes a part. Between the parts in front of a kept state and
+    /// those behind it is one without, in which the matrices are copied.
+    fn stages(&self) -> usize {
+        self.parts() + usize::from(self.parts() > self.parts_kept())
+    }
+
+    /// The part the delta rule takes in a stage, if there is one. The stage before convolves it.
+    fn part_in(&self, stage: usize) -> Option<usize> {
+        match stage.cmp(&self.parts_kept()) {
+            Ordering::Less => Some(stage),
+            Ordering::Equal => None,
+            Ordering::Greater => Some(stage - 1).filter(|part| *part < self.parts()),
+        }
     }
 }
 
@@ -681,6 +746,48 @@ pub(super) fn over_rows(
     products(sheet, &list, activated)
 }
 
+/// Token rows of a wave of `NanoBf16Product`.
+const HALF_TOKENS: usize = 16;
+
+/// [`over_rows`] in BF16 on the matrix unit, for a router over the rows of a prompt. None where the matrix has another type
+/// or shape than the program takes.
+pub(super) fn half_rows(
+    matrix: ProductMatrix,
+    rows: usize,
+    from: Lines,
+    to: Lines,
+) -> io::Result<Option<Dispatch>> {
+    let kind = matrix.storage.code;
+    if !matches!(kind, 0 | 30)
+        || matrix.skipped != 0
+        || !matrix.rows.is_multiple_of(NANO_BF16_ROWS)
+        || !matrix.columns.is_multiple_of(2 * HALF_TOKENS)
+        || rows == 0
+    {
+        return Ok(None);
+    }
+    let runs = matrix.rows / NANO_BF16_ROWS;
+    let pair = |low: usize, high: usize| -> io::Result<u64> {
+        let word = |of: usize| u32::try_from(of).map(u64::from).map_err(super::other);
+        Ok(word(low)? | word(high)? << 32)
+    };
+    packet(
+        Program::NanoBf16Product,
+        rows.div_ceil(HALF_TOKENS) * runs,
+        vec![
+            (0x00, matrix.weights),
+            (0x08, from.first),
+            (0x10, to.first),
+            (0x18, pair(matrix.columns, kind as usize)?),
+            (0x20, pair(rows, matrix.rows)?),
+            (0x28, pair(from.stride * 4, to.stride * 4)?),
+            // The program divides by the waves of a token tile with one multiplication, and leaves out a division by one.
+            (0x30, runs as u64 | tile_magic(runs) << 32),
+        ],
+    )
+    .map(Some)
+}
+
 /// Card addresses of one card's block buffers. The results are the ones in card memory.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BlockBuffers {
@@ -878,6 +985,7 @@ impl RecurrentHome {
         let seat = [SeatRows {
             rows: 0..rows,
             entry: buffers.entry(),
+            kept: None,
         }];
         Ok(RecurrentStages {
             mixed: vec![self.mixing(&seat, &planes)?],
@@ -910,16 +1018,16 @@ impl RecurrentHome {
         self.walked(seats, planes, 0, Self::mixed)
     }
 
-    /// A packet of every seat that has rows in this part.
+    /// A packet of every seat whose rows the delta rule takes in this stage of the walk.
     fn walked(
         &self,
         seats: &[SeatRows],
         planes: &HeadPlanes,
-        part: usize,
+        stage: usize,
         packet: impl Fn(&Self, usize, &HeadPlanes, u64) -> io::Result<Dispatch>,
     ) -> io::Result<Vec<Dispatch>> {
         let own = |seat: &SeatRows| {
-            let (rows, planes) = seat.part(part, planes)?;
+            let (rows, planes) = seat.part(seat.part_in(stage)?, planes)?;
             Some(packet(self, rows, &planes, seat.entry))
         };
         seats.iter().filter_map(own).collect()
@@ -945,9 +1053,34 @@ impl RecurrentHome {
         )
     }
 
+    /// The copies of this layer's part of the records that run in a stage of the walk: the past rows beside the last delta rule
+    /// in front of the kept state, for their convolution has run and the next one has not, and the matrices in the stage
+    /// behind it.
+    fn copied(
+        &self,
+        seats: &[SeatRows],
+        planes: &HeadPlanes,
+        stage: usize,
+    ) -> io::Result<Vec<Dispatch>> {
+        let past = (NANO_TAPS - 1) * planes.projected.stride * 4;
+        let matrices = self.heads.len() * KEY_WORDS * HEAD_WORDS * 4;
+        let own = |seat: &SeatRows| {
+            let run = seat.kept?.run;
+            let (offset, bytes) = match stage {
+                _ if stage + 1 == seat.parts_kept() => (self.history, past),
+                _ if stage == seat.parts_kept() => (self.state, matrices),
+                _ => return None,
+            };
+            let place = |kept| RecordPoint { run, kept, offset }.word();
+            Some(copied_quads(place(true), place(false), bytes.div_ceil(16)))
+        };
+        seats.iter().filter_map(own).collect()
+    }
+
     /// The strengths, the delta rule with a packet a seat and part, and its gate with the norm, whose rows go to `to`. Beside a
     /// part of the delta rule runs the convolution of the next. Each stage reads what the ones before it wrote, and all up
-    /// to the delta rule the rows' exponents. `seats` name all rows.
+    /// to the delta rule the rows' exponents. `seats` name all rows. Where a state is kept, no stage copies what one of its
+    /// packets writes.
     pub(super) fn stepping(
         &self,
         seats: &[SeatRows],
@@ -961,13 +1094,17 @@ impl RecurrentHome {
         };
         let ones = past(self.planes, planes.ones);
         let mut stages = vec![vec![self.strengths(rows, planes, beta, ones)?]];
-        for part in 0..seats.iter().map(SeatRows::parts).max().unwrap_or(0) {
+        let walk = seats.iter().map(SeatRows::stages).max().unwrap_or(0);
+        for stage in 0..walk {
             // the delta rule goes first, for the older of two waves on a unit has the right of way
-            let mut stage = self.walked(seats, planes, part, Self::delta)?;
-            stage.extend(self.walked(seats, planes, part + 1, Self::mixed)?);
-            stages.push(stage);
+            let mut packets = self.walked(seats, planes, stage, Self::delta)?;
+            packets.extend(self.walked(seats, planes, stage + 1, Self::mixed)?);
+            packets.extend(self.copied(seats, planes, stage)?);
+            stages.push(packets);
         }
-        stages.push(vec![self.answered(rows, planes, to)?]);
+        let mut last = vec![self.answered(rows, planes, to)?];
+        last.extend(self.copied(seats, planes, walk)?);
+        stages.push(last);
         Ok(stages)
     }
 

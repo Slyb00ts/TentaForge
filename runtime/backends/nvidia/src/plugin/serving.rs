@@ -642,25 +642,33 @@ pub(crate) trait StepEngine {
     fn chain_would_drain(&self, _rows: &[StepRow]) -> bool {
         true
     }
-    /// **Starts a greedy decode step (one row a seat) and returns without waiting** (ABI 44 group 41): the rows
-    /// written, `chain` (when there is one) copying the tokens of the rows that read the previous ticket's picks, the
-    /// pick kernel into pick slot `slot`.
+    /// **Whether a chained round of this engine draws its steps' sampled picks on the card** (ABI 70): a model whose engine
+    /// does not is asked for its drawn rounds unchained.
+    fn draws_chained(&self) -> bool {
+        false
+    }
+    /// **Starts a decode step (one row a seat) and returns without waiting** (group 41): the rows written, `chain` (when
+    /// there is one) copying the tokens of the rows that read the previous ticket's picks, then the picks into pick slot
+    /// `slot`: `draws` names the rows whose pick is drawn, `(row, its parameters)` in ascending rows, every other row's is
+    /// the greedy one. Only an engine that answers [`Self::draws_chained`] is handed a draw.
     ///
     /// # Errors
     /// An engine that cannot chain, what [`Self::step`] refuses, or a driver refusal.
-    fn submit_greedy(
+    fn submit_picks(
         &mut self,
         _rows: &[StepRow],
         _chain: Option<crate::engine::ChainPlan>,
+        _draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         _slot: usize,
     ) -> Result<crate::engine::CardStepFlight, EngineError> {
         Err(EngineError("this engine cannot chain steps".into()))
     }
-    /// Waits for the step of [`Self::submit_greedy`] and answers its pick records from pick slot `slot`.
+    /// Waits for the step of [`Self::submit_picks`] and answers its pick records from pick slot `slot`, one a row: the four
+    /// words of the greedy record, or of the sampled one where the row was drawn.
     ///
     /// # Errors
     /// A step that failed on the card or a driver refusal.
-    fn collect_greedy(
+    fn collect_picks(
         &self,
         _flight: &crate::engine::CardStepFlight,
         _slot: usize,
@@ -1935,26 +1943,32 @@ impl StepEngine for Engine {
         Self::chain_would_drain(self, rows)
     }
 
-    fn submit_greedy(
+    fn draws_chained(&self) -> bool {
+        true
+    }
+
+    fn submit_picks(
         &mut self,
         rows: &[StepRow],
         chain: Option<crate::engine::ChainPlan>,
+        draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         slot: usize,
     ) -> Result<crate::engine::CardStepFlight, EngineError> {
-        Self::submit_greedy(
+        Self::submit_picks(
             self,
             rows,
             chain.map(|plan| (plan.previous_slot, plan.sources)),
+            draws,
             slot,
         )
     }
 
-    fn collect_greedy(
+    fn collect_picks(
         &self,
         flight: &crate::engine::CardStepFlight,
         slot: usize,
     ) -> Result<Vec<[u32; 4]>, EngineError> {
-        Self::collect_greedy(self, flight, slot)
+        Self::collect_picks(self, flight, slot)
     }
 
     fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
@@ -11009,7 +11023,12 @@ mod tests {
                 "{target:?}: chained {chained:?}"
             );
             cell.with_unsettled(|served| {
-                let _ = served.collect_chained((1, 9), &mut []);
+                let _ = served.collect_chained(
+                    (1, 9),
+                    tenta_pool_runtime::ChainedWord::Greedy,
+                    &mut [],
+                    &mut [],
+                );
                 Ok(())
             })
             .expect("the chained collect");

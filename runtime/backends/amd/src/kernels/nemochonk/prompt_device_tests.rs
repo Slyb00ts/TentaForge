@@ -14,10 +14,10 @@ use super::target::NemochonkTarget;
 use std::time::{Duration, Instant};
 
 /// What a prompt call leaves of a seat: its answer, its state and the row of the step behind it.
-type Left = (Option<String>, Vec<[u8; 32]>, String);
+pub(super) type Left = (Option<String>, Vec<[u8; 32]>, String);
 
 /// The tokens a seat holds before the call, and those it takes in it.
-type Part = (usize, usize);
+pub(super) type Part = (usize, usize);
 
 /// Runs one call of `parts`, a seat each from the first on, and answers what it leaves of each. `left` is the time of each
 /// part of the call; between two of them the last [`MOST_STEP_SEATS`] seats take a step, which leaves nothing of the scratch.
@@ -26,24 +26,45 @@ fn called(
     parts: &[(usize, Part)],
     left: Option<Duration>,
 ) -> (Vec<Left>, usize) {
-    let own = |seat: usize, (first, rows): Part| own(seat, first + rows);
     for &(seat, (first, rows)) in parts {
         target.reset(seat).unwrap();
         if first > 0 {
-            let ids = own(seat, (first, rows));
+            let ids = own(seat, first + rows);
             target.prompt_block(seat, &ids[..first], false).unwrap();
         }
     }
+    goes_on(target, parts, left)
+}
+
+/// [`called`] over seats that hold their first tokens already.
+pub(super) fn goes_on(
+    target: &mut NemochonkTarget,
+    parts: &[(usize, Part)],
+    left: Option<Duration>,
+) -> (Vec<Left>, usize) {
+    goes_on_keeping(target, parts, &vec![None; parts.len()], left)
+}
+
+/// [`goes_on`] with the state of each seat kept at a position inside the call, where one is named.
+pub(super) fn goes_on_keeping(
+    target: &mut NemochonkTarget,
+    parts: &[(usize, Part)],
+    kept: &[Option<usize>],
+    left: Option<Duration>,
+) -> (Vec<Left>, usize) {
+    let own = |seat: usize, (first, rows): Part| own(seat, first + rows);
     let ids = parts.iter().map(|&(seat, part)| own(seat, part));
     let ids = ids.collect::<Vec<_>>();
     let runs = parts
         .iter()
         .zip(&ids)
-        .map(|(&(seat, (first, _)), ids)| SeatPrompt {
+        .zip(kept)
+        .map(|((&(seat, (first, _)), ids), &kept)| SeatPrompt {
             seat,
             tokens: &ids[first..],
             last: seat % 3 != 1,
             left: None,
+            kept,
         });
     let runs = runs.collect::<Vec<_>>();
     let beside = target.shape().0 - MOST_STEP_SEATS..target.shape().0;
@@ -132,6 +153,7 @@ fn a_dropped_call_moves_no_seat() {
         tokens: &ids[seat][first..],
         last: true,
         left: None,
+        kept: None,
     };
     let held = |seat: usize| 40 + seat;
     let fill = |target: &mut NemochonkTarget| {
@@ -207,6 +229,7 @@ fn a_prompt_with_no_number_ends_alone() {
         tokens: &ids[20 + seat..],
         last: true,
         left: None,
+        kept: None,
     });
     let runs = runs.collect::<Vec<_>>();
     fill(&mut target);
@@ -261,6 +284,7 @@ fn the_pace_of_stopped_prompts() {
                 tokens: &ids[rows..rows + rows / seats],
                 last: true,
                 left: None,
+                kept: None,
             });
             let runs = runs.collect::<Vec<_>>();
             let mut took = Vec::new();

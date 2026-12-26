@@ -139,6 +139,84 @@
         v_min_u32 v4, v7, v4
         v_permlanex16_b32 v7, v4, s40, s41
         v_min_u32 v4, v7, v4
+        // v13 the sum of the scores' exponentials below the best one, each lane's own first
+        v_mov_b32 v13, 0
+        s_mov_b32 s15, 0x3fb8aa3b
+        v_sub_f32 v16, v16, v6
+        v_sub_f32 v17, v17, v6
+        v_sub_f32 v18, v18, v6
+        v_sub_f32 v19, v19, v6
+        v_sub_f32 v20, v20, v6
+        v_sub_f32 v21, v21, v6
+        v_sub_f32 v22, v22, v6
+        v_sub_f32 v23, v23, v6
+        v_sub_f32 v24, v24, v6
+        v_sub_f32 v25, v25, v6
+        v_sub_f32 v26, v26, v6
+        v_sub_f32 v27, v27, v6
+        v_sub_f32 v28, v28, v6
+        v_sub_f32 v29, v29, v6
+        v_sub_f32 v30, v30, v6
+        v_sub_f32 v31, v31, v6
+        v_mul_f32 v16, s15, v16
+        v_mul_f32 v17, s15, v17
+        v_mul_f32 v18, s15, v18
+        v_mul_f32 v19, s15, v19
+        v_mul_f32 v20, s15, v20
+        v_mul_f32 v21, s15, v21
+        v_mul_f32 v22, s15, v22
+        v_mul_f32 v23, s15, v23
+        v_mul_f32 v24, s15, v24
+        v_mul_f32 v25, s15, v25
+        v_mul_f32 v26, s15, v26
+        v_mul_f32 v27, s15, v27
+        v_mul_f32 v28, s15, v28
+        v_mul_f32 v29, s15, v29
+        v_mul_f32 v30, s15, v30
+        v_mul_f32 v31, s15, v31
+        v_exp_f32 v16, v16
+        v_exp_f32 v17, v17
+        v_exp_f32 v18, v18
+        v_exp_f32 v19, v19
+        v_exp_f32 v20, v20
+        v_exp_f32 v21, v21
+        v_exp_f32 v22, v22
+        v_exp_f32 v23, v23
+        v_exp_f32 v24, v24
+        v_exp_f32 v25, v25
+        v_exp_f32 v26, v26
+        v_exp_f32 v27, v27
+        v_exp_f32 v28, v28
+        v_exp_f32 v29, v29
+        v_exp_f32 v30, v30
+        v_exp_f32 v31, v31
+        v_add_f32 v13, v16, v13
+        v_add_f32 v13, v17, v13
+        v_add_f32 v13, v18, v13
+        v_add_f32 v13, v19, v13
+        v_add_f32 v13, v20, v13
+        v_add_f32 v13, v21, v13
+        v_add_f32 v13, v22, v13
+        v_add_f32 v13, v23, v13
+        v_add_f32 v13, v24, v13
+        v_add_f32 v13, v25, v13
+        v_add_f32 v13, v26, v13
+        v_add_f32 v13, v27, v13
+        v_add_f32 v13, v28, v13
+        v_add_f32 v13, v29, v13
+        v_add_f32 v13, v30, v13
+        v_add_f32 v13, v31, v13
+        v_mov_b32_dpp v7, v13 row_xmask:1 row_mask:0xf bank_mask:0xf
+        v_add_f32 v13, v7, v13
+        v_mov_b32_dpp v7, v13 row_xmask:2 row_mask:0xf bank_mask:0xf
+        v_add_f32 v13, v7, v13
+        v_mov_b32_dpp v7, v13 row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_add_f32 v13, v7, v13
+        v_mov_b32_dpp v7, v13 row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_add_f32 v13, v7, v13
+        v_permlanex16_b32 v7, v13, s40, s41
+        v_add_f32 v13, v7, v13
+        v_rcp_f32 v13, v13
         v_mov_b32 v8, -1
         v_mov_b32 v9, 0
         v_mov_b32 v10, v6
@@ -151,6 +229,7 @@
         v_lshlrev_b32 v4, 2, v4
         global_load_dword v8, v4, s[6:7]
         v_mov_b32 v9, 1
+        v_mov_b32 v11, v13
         s_wait_loadcnt 0x0
 nothing:
         s_mov_b32 exec_lo, 1

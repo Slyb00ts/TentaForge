@@ -1,11 +1,12 @@
 // =============================================================================
 // File: chained_greedy.rs
-// Description: A chained greedy decode (ABI 44 group 41) answers the picks of the unchained road, bit for bit: eight
+// Description: A chained decode (group 41, greedy and, ABI 70, drawn) answers the picks of the unchained road, bit for bit: eight
 //              seats decode 200 rounds, once with the host reading each round's picks before it queues the next, and
 //              once with round r + 1 queued behind round r before round r is collected (its tokens read from round r's
 //              picks on the card, resolved by seat, the pick slots alternating). A seat sits out stretches of rounds and
 //              the rows come in the other order half the time, so the source of a row is never its position in the call.
 //              The next unchained step of every seat after the chain answers the same picks as after the unchained run.
+//              Both engines run it greedy and again with rounds that go greedy, mixed and drawn in turn.
 //              Dense engine (Bielik 7B) and hybrid engine (Qwen 3.8 27B Q4_K_M), eight layers each; the dense engine's
 //              tensor group on a pair (Bielik 7B whole, both wires), each rank picking on its own card.
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia
@@ -25,6 +26,7 @@ use tenta_backend_nvidia::engine::{
 };
 use tenta_backend_nvidia::loader::GgufFile;
 use tenta_backend_nvidia::tp::{ExchangeWire, TensorGroup};
+use tenta_device::plugin::repr::SamplingParamsRepr;
 
 fn bielik_file() -> &'static str {
     tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf")
@@ -50,6 +52,8 @@ const PROMPT: usize = 2;
 const CHAINED_POSITIONS: usize = 256;
 
 type Pick = [u32; 4];
+/// The rows of a round whose pick is drawn, each with its parameters.
+type Draws = [(u32, SamplingParamsRepr)];
 /// Every round's pick of each seat that took part (`None` for a seat that sat the round out).
 type Rounds = Vec<Vec<Option<Pick>>>;
 
@@ -57,11 +61,12 @@ trait ChainSubject {
     fn set_table(&mut self, slot: usize, row: &[u32]);
     fn reset(&mut self, slot: usize);
     fn prompt(&mut self, rows: &[StepRow], width: usize);
-    fn unchained(&mut self, rows: &[StepRow]) -> Vec<Pick>;
+    fn unchained(&mut self, rows: &[StepRow], draws: &Draws) -> Vec<Pick>;
     fn submit(
         &mut self,
         rows: &[StepRow],
         chain: Option<(usize, Vec<u32>)>,
+        draws: &Draws,
         slot: usize,
     ) -> CardStepFlight;
     fn collect(&self, flight: &CardStepFlight, slot: usize) -> Vec<Pick>;
@@ -75,20 +80,25 @@ impl ChainSubject for DenseEngine {
     fn prompt(&mut self, rows: &[StepRow], width: usize) {
         self.step(rows, width).unwrap();
     }
-    fn unchained(&mut self, rows: &[StepRow]) -> Vec<Pick> {
+    fn unchained(&mut self, rows: &[StepRow], draws: &Draws) -> Vec<Pick> {
         self.select_pick_slot(0);
-        self.step_picks(rows).unwrap()
+        let mut picks = self.step_picks(rows).unwrap();
+        for ((row, _), drawn) in draws.iter().zip(self.sampled_picks(draws).unwrap()) {
+            picks[*row as usize] = drawn;
+        }
+        picks
     }
     fn submit(
         &mut self,
         rows: &[StepRow],
         chain: Option<(usize, Vec<u32>)>,
+        draws: &Draws,
         slot: usize,
     ) -> CardStepFlight {
-        self.submit_greedy(rows, chain, slot).unwrap()
+        self.submit_picks(rows, chain, draws, slot).unwrap()
     }
     fn collect(&self, flight: &CardStepFlight, slot: usize) -> Vec<Pick> {
-        self.collect_greedy(flight, slot).unwrap()
+        self.collect_picks(flight, slot).unwrap()
     }
 }
 
@@ -102,15 +112,18 @@ impl ChainSubject for TensorGroup<DenseEngine> {
     fn prompt(&mut self, rows: &[StepRow], width: usize) {
         self.step(rows, width).unwrap();
     }
-    fn unchained(&mut self, rows: &[StepRow]) -> Vec<Pick> {
+    fn unchained(&mut self, rows: &[StepRow], draws: &Draws) -> Vec<Pick> {
+        assert!(draws.is_empty(), "a group chains greedy rounds");
         self.step_picks(rows).unwrap()
     }
     fn submit(
         &mut self,
         rows: &[StepRow],
         chain: Option<(usize, Vec<u32>)>,
+        draws: &Draws,
         slot: usize,
     ) -> CardStepFlight {
+        assert!(draws.is_empty(), "a group chains greedy rounds");
         self.submit_greedy(rows, chain, slot).unwrap()
     }
     fn collect(&self, flight: &CardStepFlight, slot: usize) -> Vec<Pick> {
@@ -128,20 +141,25 @@ impl ChainSubject for Engine {
     fn prompt(&mut self, rows: &[StepRow], width: usize) {
         self.step(rows, width).unwrap();
     }
-    fn unchained(&mut self, rows: &[StepRow]) -> Vec<Pick> {
+    fn unchained(&mut self, rows: &[StepRow], draws: &Draws) -> Vec<Pick> {
         self.select_pick_slot(0);
-        self.step_picks(rows).unwrap()
+        let mut picks = self.step_picks(rows).unwrap();
+        for ((row, _), drawn) in draws.iter().zip(self.sampled_picks(draws).unwrap()) {
+            picks[*row as usize] = drawn;
+        }
+        picks
     }
     fn submit(
         &mut self,
         rows: &[StepRow],
         chain: Option<(usize, Vec<u32>)>,
+        draws: &Draws,
         slot: usize,
     ) -> CardStepFlight {
-        self.submit_greedy(rows, chain, slot).unwrap()
+        self.submit_picks(rows, chain, draws, slot).unwrap()
     }
     fn collect(&self, flight: &CardStepFlight, slot: usize) -> Vec<Pick> {
-        self.collect_greedy(flight, slot).unwrap()
+        self.collect_picks(flight, slot).unwrap()
     }
 }
 
@@ -204,10 +222,39 @@ fn prepare<S: ChainSubject>(subject: &mut S, vocabulary: u64) -> (Vec<u32>, Vec<
     (first, vec![PROMPT; CHAINED_SEATS])
 }
 
+/// **The rows of round `r` that are drawn**, `seats` its seats in the rows' order: none where `drawn` is off, else the rounds
+/// go greedy, every second seat drawn, every seat drawn and every seat drawn under a soft-cap, in turn; a seat has its own
+/// temperature, nucleus, top-k bound and seed.
+fn draws_of(drawn: bool, r: usize, seats: &[usize]) -> Vec<(u32, SamplingParamsRepr)> {
+    (0_u32..)
+        .zip(seats)
+        .filter(|&(_, &seat)| {
+            drawn
+                && match r % 4 {
+                    0 => false,
+                    1 => seat % 2 == 1,
+                    _ => true,
+                }
+        })
+        .map(|(row, &seat)| {
+            let params = SamplingParamsRepr {
+                temperature: [0.7, 1.0, 1.3][seat % 3],
+                top_p: [0.95, 0.8][seat % 2],
+                top_k: [0, 40, 5][seat % 3],
+                soft_cap: if r % 4 == 3 { 30.0 } else { 0.0 },
+                seed: 0x9E37_79B9 + seat as u64,
+                position: r as u64,
+            };
+            (row, params)
+        })
+        .collect()
+}
+
 /// The unchained road: every round's picks by seat, and the tokens each seat was given each round.
 fn unchained_run<S: ChainSubject>(
     subject: &mut S,
     vocabulary: u64,
+    drawn: bool,
 ) -> (Rounds, Vec<Vec<u32>>, Vec<Pick>) {
     let (mut token, mut position) = prepare(subject, vocabulary);
     let mut picks = Vec::new();
@@ -218,7 +265,7 @@ fn unchained_run<S: ChainSubject>(
             .iter()
             .map(|&s| row(s, token[s], position[s]))
             .collect();
-        let answered = subject.unchained(&rows);
+        let answered = subject.unchained(&rows, &draws_of(drawn, r, &seats));
         let mut by_seat = vec![None; CHAINED_SEATS];
         given.push(token.clone());
         for (&s, pick) in seats.iter().zip(&answered) {
@@ -231,12 +278,17 @@ fn unchained_run<S: ChainSubject>(
     let rows: Vec<StepRow> = (0..CHAINED_SEATS)
         .map(|s| row(s, token[s], position[s]))
         .collect();
-    let after = subject.unchained(&rows);
+    let after = subject.unchained(&rows, &[]);
     (picks, given, after)
 }
 
-fn chained_matches_unchained<S: ChainSubject>(subject: &mut S, vocabulary: u64, label: &str) {
-    let (want, given, want_after) = unchained_run(subject, vocabulary);
+fn chained_matches_unchained<S: ChainSubject>(
+    subject: &mut S,
+    vocabulary: u64,
+    drawn: bool,
+    label: &str,
+) {
+    let (want, given, want_after) = unchained_run(subject, vocabulary, drawn);
     let (mut token, mut position) = prepare(subject, vocabulary);
     let mut flights: VecDeque<(CardStepFlight, usize, Vec<usize>)> = VecDeque::new();
     let mut got: Rounds = Vec::new();
@@ -274,7 +326,7 @@ fn chained_matches_unchained<S: ChainSubject>(subject: &mut S, vocabulary: u64, 
             position[s] += 1;
         }
         let plan = previous.as_ref().map(|_| ((r + 1) & 1, sources));
-        let flight = subject.submit(&rows, plan, r & 1);
+        let flight = subject.submit(&rows, plan, &draws_of(drawn, r, &seats), r & 1);
         flights.push_back((flight, r & 1, seats.clone()));
         previous = Some(seats);
         // two rounds are in flight: the older one is collected behind the newer one's enqueue
@@ -296,7 +348,7 @@ fn chained_matches_unchained<S: ChainSubject>(subject: &mut S, vocabulary: u64, 
     let rows: Vec<StepRow> = (0..CHAINED_SEATS)
         .map(|s| row(s, token[s], position[s]))
         .collect();
-    let after = subject.unchained(&rows);
+    let after = subject.unchained(&rows, &[]);
     assert_eq!(
         after, want_after,
         "{label}: the next unchained step of every seat"
@@ -315,7 +367,8 @@ fn dense_chained_picks_are_the_unchained_picks() {
     };
     let card = Driver::load().unwrap().open(0).expect("open card 0");
     let mut engine = DenseEngine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
-    chained_matches_unchained(&mut engine, 32_000, "dense");
+    chained_matches_unchained(&mut engine, 32_000, false, "dense");
+    chained_matches_unchained(&mut engine, 32_000, true, "dense, drawn");
 }
 
 /// **A dense tensor group's chained picks are its unchained picks** (ABI 44 group 41 on a pair, AMD's design): Bielik 7B
@@ -342,7 +395,12 @@ fn dense_group_chained_picks_are_the_unchained_picks() {
             Some(wire),
         )
         .unwrap();
-        chained_matches_unchained(&mut group, 32_000, &format!("dense pair {}", wire.name()));
+        chained_matches_unchained(
+            &mut group,
+            32_000,
+            false,
+            &format!("dense pair {}", wire.name()),
+        );
     }
 }
 
@@ -355,7 +413,8 @@ fn hybrid_chained_picks_are_the_unchained_picks() {
     };
     let card = Driver::load().unwrap().open(0).expect("open card 0");
     let mut engine = Engine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
-    chained_matches_unchained(&mut engine, 240_000, "hybrid");
+    chained_matches_unchained(&mut engine, 240_000, false, "hybrid");
+    chained_matches_unchained(&mut engine, 240_000, true, "hybrid, drawn");
 }
 
 /// A llama model of random Q4_K weights (two layers) whose embedding row of token [`NAN_TOKEN`] is NaN (its blocks' scale
@@ -505,12 +564,12 @@ fn no_token_row_round(seats: usize) {
     // the chained road
     let given = prepare(&mut engine);
     let rows1: Vec<StepRow> = (0..seats).map(|s| row(s, given[s], 2)).collect();
-    let first = engine.submit_greedy(&rows1, None, 0).unwrap();
+    let first = engine.submit_picks(&rows1, None, &[], 0).unwrap();
     let plan = (0, (0..seats as u32).collect::<Vec<u32>>());
     let rows2: Vec<StepRow> = (0..seats).map(|s| row(s, 0, 3)).collect();
-    let second = engine.submit_greedy(&rows2, Some(plan), 1).unwrap();
-    let got1 = engine.collect_greedy(&first, 0).unwrap();
-    let got2 = engine.collect_greedy(&second, 1).unwrap();
+    let second = engine.submit_picks(&rows2, Some(plan), &[], 1).unwrap();
+    let got1 = engine.collect_picks(&first, 0).unwrap();
+    let got2 = engine.collect_picks(&second, 1).unwrap();
     assert_eq!(got1, want1, "{seats} seats: round one");
     for s in (0..seats).filter(|s| *s != nan_seat) {
         assert_eq!(

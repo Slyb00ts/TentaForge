@@ -25,10 +25,13 @@ use crate::head_chance::DraftChance;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-/// **The rows of a seat the head has read before its first draft**, at most: its prompt's last ones. More of them cost the prompt
-/// more readouts and the first draft more passes, and the head's drafts gain nothing they show
-/// (`evidence/TF-P02-142/apple-matrix-units-20261223.md`).
-pub const READ_ROWS: usize = 256;
+/// **The rows of a seat the head has read before its first draft**, at most: its prompt's last ones, as many as its ring holds.
+/// Over twelve prompts of 1K to 29K tokens the target keeps 2.01 tokens a round of two drafts, where a head that had read 256
+/// rows had 1.88 (`evidence/TF-P02-142/amd-head-reads-2048-rows-20261225.md`).
+pub const READ_ROWS: usize = 2048;
+/// The readout places a backend sets aside for each seat, which all seats share: few of them wait for the head at once, and a
+/// prompt that finds fewer free leaves the readouts of its last rows alone.
+pub const SEAT_READOUTS: usize = 256 + 8;
 /// How many drafts made for a seat beside others it may leave before none is made any more.
 const QUIET_DRAFTS: u32 = 4;
 

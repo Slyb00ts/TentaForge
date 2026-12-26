@@ -126,6 +126,17 @@ impl KernelDispatchPacket {
         self
     }
 
+    /// **The packet lowers `signal` itself** once it has completed and what it wrote has left the card's caches,
+    /// whatever still runs beside it.
+    pub const fn lowering(mut self, signal: u64) -> Result<Self, AqlContractError> {
+        if signal == 0 || !signal.is_multiple_of(8) || self.completion_signal != 0 {
+            return Err(AqlContractError::MissingCompletionSignal);
+        }
+        self.header = (self.header & !HEADER_RELEASE_MASK) | ((FenceScope::System as u16) << 11);
+        self.completion_signal = signal;
+        Ok(self)
+    }
+
     pub fn unpublished_bytes(self) -> [u8; 64] {
         let mut bytes = [0; 64];
         bytes[4..6].copy_from_slice(&self.workgroup_size_x.to_le_bytes());

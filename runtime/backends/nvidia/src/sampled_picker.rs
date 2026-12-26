@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
+use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, Function, LoadedModule, Stream};
 use crate::emitter::kernels::sampled_pick::{
     PARAMS_BYTES, SAMPLED_RECORD_BYTES, launch_config, params_record, sampled_pick_f32,
     sampled_soft_cap_f32, soft_cap_launch_config,
@@ -111,8 +111,7 @@ impl SampledPicker {
     /// that carries a soft-cap (ABI 71) caps its row in place, so the row holds the capped values afterwards.
     ///
     /// # Errors
-    /// More rows than the picker holds, a row named twice in a launch where a record carries a soft-cap (the soft-cap
-    /// pass caps each record's row in place), or a driver refusal.
+    /// What [`Self::admitted`] refuses, or a driver refusal.
     pub(crate) fn pick(
         &self,
         stream: &Stream,
@@ -120,6 +119,29 @@ impl SampledPicker {
         width: u32,
         picks: &[(u32, SamplingParamsRepr)],
     ) -> R<Vec<[u32; 4]>> {
+        let draw = self.admitted(picks)?;
+        if draw.rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.params_of(&draw)?.write(&draw.params).map_err(fail)?;
+        self.queue(stream, logits, width, &draw)?;
+        stream.synchronize().map_err(fail)?;
+        let mut bytes = vec![0u8; SAMPLED_RECORD_BYTES * draw.rows.len()];
+        self.records
+            .view(0, bytes.len())
+            .map_err(fail)?
+            .read(&mut bytes)
+            .map_err(fail)?;
+        Ok(record_words(&bytes))
+    }
+
+    /// **The launch that draws `picks`**, admitted before anything is written: its parameter records, for a caller that
+    /// writes them to [`Self::params_of`] itself, in its stream's order, before [`Self::queue`].
+    ///
+    /// # Errors
+    /// More rows than the picker holds, or a row named twice in a launch where a record carries a soft-cap (the soft-cap
+    /// pass caps each record's row in place).
+    fn admitted(&self, picks: &[(u32, SamplingParamsRepr)]) -> R<DrawnRows> {
         if picks.len() > self.capacity {
             return Err(EngineError(format!(
                 "{} sampled rows are outside the {} the picker holds",
@@ -140,21 +162,83 @@ impl SampledPicker {
                 ));
             }
         }
-        let Some(launch) = launch_config(picks.len() as u32) else {
-            return Ok(Vec::new());
+        Ok(DrawnRows {
+            rows: picks.iter().map(|(row, _)| *row).collect(),
+            params: picks
+                .iter()
+                .flat_map(|(row, params)| params_record(params, *row))
+                .collect(),
+            capped,
+        })
+    }
+
+    /// **The drawn rows of a chained round of `rows` rows** (ABI 70), `None` for a greedy one: [`Self::admitted`]'s, held to
+    /// the round.
+    ///
+    /// # Errors
+    /// A draw of no row of the round, or what [`Self::admitted`] refuses.
+    pub(crate) fn draw_of_round(
+        &self,
+        draws: &[(u32, SamplingParamsRepr)],
+        rows: usize,
+    ) -> R<Option<DrawnRows>> {
+        if draws.iter().any(|(row, _)| *row as usize >= rows) {
+            return Err(EngineError("a draw of no row of its round".into()));
+        }
+        let draw = self.admitted(draws)?;
+        Ok((!draw.rows.is_empty()).then_some(draw))
+    }
+
+    /// Where `draw`'s parameter records lie on the card.
+    ///
+    /// # Errors
+    /// Records past the picker's room.
+    pub(crate) fn params_of(&self, draw: &DrawnRows) -> R<DeviceView<'_>> {
+        self.params.view(0, draw.params.len()).map_err(fail)
+    }
+
+    /// **Queues `draw` behind a round's greedy picks** (ABI 70): its launch, then its records copied over the greedy ones of
+    /// its rows in `picked` (a record a logits row, both kinds sixteen bytes with the token first), a copy a run of
+    /// neighbouring rows. So a round's picks lie in one buffer whatever their kinds: the round behind reads its tokens there
+    /// and the host collects it whole.
+    ///
+    /// # Errors
+    /// A row past `picked`, or a driver refusal.
+    pub(crate) fn queue_over(
+        &self,
+        stream: &Stream,
+        (logits, width): (&DeviceBuffer, u32),
+        draw: &DrawnRows,
+        picked: &DeviceBuffer,
+    ) -> R<()> {
+        self.queue(stream, logits, width, draw)?;
+        let mut first = 0;
+        for run in draw.rows.chunk_by(|before, after| before + 1 == *after) {
+            let bytes = SAMPLED_RECORD_BYTES * run.len();
+            let place = picked
+                .view(SAMPLED_RECORD_BYTES * run[0] as usize, bytes)
+                .map_err(fail)?;
+            self.records
+                .view(SAMPLED_RECORD_BYTES * first, bytes)
+                .and_then(|records| records.copy_to_async(&place, stream))
+                .map_err(fail)?;
+            first += run.len();
+        }
+        Ok(())
+    }
+
+    /// **Queues `draw` on `stream`** over `logits` (rows of `width`), its parameter records written before it in the
+    /// stream's order: the soft-cap pass where a record carries a cap, then the pick. Nothing is waited for.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn queue(&self, stream: &Stream, logits: &DeviceBuffer, width: u32, draw: &DrawnRows) -> R<()> {
+        let rows = draw.rows.len() as u32;
+        let Some(launch) = launch_config(rows) else {
+            return Ok(());
         };
-        let records: Vec<u8> = picks
-            .iter()
-            .flat_map(|(row, params)| params_record(params, *row))
-            .collect();
-        self.params
-            .view(0, records.len())
-            .map_err(fail)?
-            .write(&records)
-            .map_err(fail)?;
-        if capped {
-            let cap_launch =
-                soft_cap_launch_config(picks.len() as u32, width).ok_or("soft-cap launch")?;
+        if draw.capped {
+            let cap_launch = soft_cap_launch_config(rows, width).ok_or("soft-cap launch")?;
             self.soft_cap.launch(
                 cap_launch.grid,
                 cap_launch.block,
@@ -175,23 +259,42 @@ impl SampledPicker {
             ],
             Some(stream),
         )?;
-        stream.synchronize().map_err(fail)?;
-        let mut bytes = vec![0u8; SAMPLED_RECORD_BYTES * picks.len()];
-        self.records
-            .view(0, bytes.len())
-            .map_err(fail)?
-            .read(&mut bytes)
-            .map_err(fail)?;
-        Ok(bytes
-            .as_chunks::<SAMPLED_RECORD_BYTES>()
-            .0
-            .iter()
-            .map(|record| {
-                let word = |at: usize| {
-                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
-                };
-                [word(0), word(4), word(8), word(12)]
-            })
-            .collect())
+        Ok(())
     }
+}
+
+/// **One launch of the sampled pick**, admitted ([`SampledPicker::admitted`]): the rows it draws, their parameter records
+/// and whether one carries a soft-cap.
+pub(crate) struct DrawnRows {
+    rows: Vec<u32>,
+    params: Vec<u8>,
+    capped: bool,
+}
+
+impl DrawnRows {
+    /// The parameter records' bytes, as [`SampledPicker::params_of`] takes them.
+    pub(crate) fn params(&self) -> &[u8] {
+        &self.params
+    }
+}
+
+/// The bytes the parameter records of `rows` drawn rows take in a staging region.
+#[must_use]
+pub(crate) const fn draw_params_bytes(rows: usize) -> usize {
+    PARAMS_BYTES * rows
+}
+
+/// The four words of each pick record of `bytes` (a greedy record is as wide as a sampled one).
+pub(crate) fn record_words(bytes: &[u8]) -> Vec<[u32; 4]> {
+    bytes
+        .as_chunks::<SAMPLED_RECORD_BYTES>()
+        .0
+        .iter()
+        .map(|record| {
+            let word = |at: usize| {
+                u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+            };
+            [word(0), word(4), word(8), word(12)]
+        })
+        .collect()
 }

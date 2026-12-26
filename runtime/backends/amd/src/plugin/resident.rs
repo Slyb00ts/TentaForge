@@ -4120,8 +4120,8 @@ impl LoadedModel {
             every_card_shares: self.cards().all(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => false,
+                | ResidentEngine::PostNorm(_) => false,
+                ResidentEngine::Nano(_) => true,
                 ResidentEngine::Mixed(engine) => engine.shares_blocks(),
                 ResidentEngine::Dense(_) => false,
             }),
@@ -4129,15 +4129,16 @@ impl LoadedModel {
     }
 
     /// **Every card's mixed engine as a [`SnapshotCard`]**, in rank order, or `None` when a card's
-    /// engine is not one (a dense card in a recurrent model, which no load builds).
+    /// engine is not one (a dense card in a recurrent model, which no load builds). NemoChonk Nano's pair is one: its
+    /// two cards move together.
     fn snapshot_cards(&mut self) -> Option<Vec<&mut dyn SnapshotCard>> {
         std::iter::once(&mut self.engine)
             .chain(self.stages.iter_mut())
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => None,
+                | ResidentEngine::PostNorm(_) => None,
+                ResidentEngine::Nano(pair) => Some(pair.as_mut() as &mut dyn SnapshotCard),
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn SnapshotCard),
                 ResidentEngine::Dense(_) => None,
             })
@@ -4188,8 +4189,10 @@ impl LoadedModel {
                 .saturating_sub(self.snapshots_held())
         });
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
-            if let ResidentEngine::Mixed(engine) = engine {
-                engine.trim_spare_pages(keep);
+            match engine {
+                ResidentEngine::Mixed(engine) => engine.trim_spare_pages(keep),
+                ResidentEngine::Nano(pair) => pair.trim_spare_pages(keep),
+                _ => {}
             }
         }
     }
@@ -4416,6 +4419,9 @@ impl LoadedModel {
             match engine {
                 ResidentEngine::Mixed(engine) if !self.shape.rewinds() => {
                     total = total.checked_add(engine.snapshot_page_bytes().ok()?)?;
+                }
+                ResidentEngine::Nano(pair) => {
+                    total = total.checked_add(pair.snapshot_page_bytes())?;
                 }
                 _ => return None,
             }
@@ -4747,11 +4753,15 @@ impl LoadedModel {
             .get(&share.handle)
             .map(|held| held.blocks.clone())
             .unwrap_or_default();
-        if self.sharing() == Some(Sharing::Snapshots)
-            && let ResidentEngine::Mixed(engine) = &self.engine
-        {
-            let (handle, seat) = engine.prefix_holding(&blocks, seat);
-            return Ok((handle as u64, seat as u64));
+        if self.sharing() == Some(Sharing::Snapshots) {
+            let held = match &self.engine {
+                ResidentEngine::Mixed(engine) => Some(engine.prefix_holding(&blocks, seat)),
+                ResidentEngine::Nano(pair) => Some(pair.prefix_holding(&blocks, seat)),
+                _ => None,
+            };
+            if let Some((handle, seat)) = held {
+                return Ok((handle as u64, seat as u64));
+            }
         }
         if let Some(engine) = self.block_engine() {
             let (handle, seat) = engine.prefix_holding(&blocks, seat);
@@ -5615,6 +5625,12 @@ impl LoadedModel {
         admit_snapshot_budget(self.snapshots_held())?;
         self.snapshot_budget = bytes;
         self.trim_snapshot_spares();
+        let pages = self.snapshot_store()?.pages;
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            pair.keep_in_pass(bytes > 0)
+                .map_err(|error| device_refusal(&error))?;
+            pair.fill_spare_pages(usize::try_from(pages).unwrap_or(0));
+        }
         Ok(())
     }
 
@@ -5624,13 +5640,18 @@ impl LoadedModel {
     pub fn snapshot_store(&self) -> AmdPluginResult<tenta_device::plugin::repr::SnapshotStoreRepr> {
         use tenta_device::plugin::repr::SnapshotStoreRepr;
         let page = self.snapshot_page_bytes();
-        let grid = match &self.engine {
+        let (grid, flags) = match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_)
-            | ResidentEngine::Nano(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
-            ResidentEngine::Mixed(engine) => engine.snapshot_grid(),
-            ResidentEngine::Dense(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
+            | ResidentEngine::Dense(_) => (crate::kernels::chunk::KV_BLOCK_POSITIONS, 0),
+            ResidentEngine::Mixed(engine) => (engine.snapshot_grid(), 0),
+            // the exact products keep nothing inside a block that the host leads: such a handle is a miss there
+            ResidentEngine::Nano(_) => {
+                let flags = SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT
+                    | SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS;
+                (super::nano::SNAPSHOT_GRID, flags)
+            }
         };
         Ok(SnapshotStoreRepr {
             struct_size: std::mem::size_of::<SnapshotStoreRepr>(),
@@ -5639,7 +5660,7 @@ impl LoadedModel {
             held: self.snapshots_held() as u64,
             grid_positions: (grid.max(1)) as u64,
             residence: SnapshotStoreRepr::RESIDENCE_HOST,
-            flags: 0,
+            flags,
         })
     }
 
@@ -7916,8 +7937,8 @@ impl LoadedModel {
     /// [`Self::prefill_chunk_run`]'s chunks, whole words and the chunk after them joined, up to the widest word, where
     /// every card runs them as one wave: Gemma 4's pairs on the dense engine, and on the mixed engine's routed stream
     /// (Qwen4-35B-A3B on one card or every rank of an in-process group) up to eight 256-row words a pass
-    /// (`ScheduleEngine::joined_prompt_words`), and four of them on NemoChonk Nano's matrix units, where a row's bits do
-    /// not depend on its block (`a_block_on_the_units_does_not_depend_on_its_cut`).
+    /// (`ScheduleEngine::joined_prompt_words`), and a pair of 2,048 rows on NemoChonk Nano's matrix units, where a row's bits
+    /// do not depend on its block (`a_block_on_the_units_does_not_depend_on_its_cut`).
     fn prefill_chunk_run_joined(
         &mut self,
         chunks: &[SeatPrefillChunk],

@@ -905,8 +905,9 @@ v_fmac_f32 v{score}, v{free}, v{sum}",
 }
 
 /// **The best of a readout's candidates.** Arguments: `0x00` the scores of [`rows`], `0x08` the lists of [`list`], `0x10` a
-/// record of 16 bytes a readout, `0x18` a word a readout. A wave is a readout. The record is that of a greedy pick: the
-/// token, whether any score is above negative infinity, and that score's bits. The word is the token again.
+/// record of 16 bytes a readout, `0x18` a word a readout. A wave is a readout. The record is that of a greedy pick, the token,
+/// whether any score is above negative infinity, and that score's bits, and in its last word the token's share of the softmax
+/// over the candidates (`tenta_quant::coarse_rows::share`), zero without a token. The word is the token again.
 pub fn pick() -> String {
     let mut out = Source::new(
         "nano_coarse_pick_gfx1201_v1.s",
@@ -971,9 +972,34 @@ v_mov_b32 v7, -1
 v_cndmask_b32 v4, v7, v4, vcc_lo",
     );
     folded(&mut out, "v_min_u32", 4, 7);
+    out.comment(
+        "v13 the sum of the scores' exponentials below the best one, each lane's own first",
+    );
     ops(
         &mut out,
-        "v_mov_b32 v8, -1
+        "v_mov_b32 v13, 0
+s_mov_b32 s15, 0x3fb8aa3b",
+    );
+    const { assert!(QUADS == AT_ONCE, "a lane holds all its scores") };
+    // A turn of its own for each kind, so that no sum reads an exponential right behind the unit that makes it.
+    let scores = FROM..FROM + 4 * QUADS;
+    for own in scores.clone() {
+        out.line(&format!("v_sub_f32 v{own}, v{own}, v6"));
+    }
+    for own in scores.clone() {
+        out.line(&format!("v_mul_f32 v{own}, s15, v{own}"));
+    }
+    for own in scores.clone() {
+        out.line(&format!("v_exp_f32 v{own}, v{own}"));
+    }
+    for own in scores {
+        out.line(&format!("v_add_f32 v13, v{own}, v13"));
+    }
+    folded(&mut out, "v_add_f32", 13, 7);
+    ops(
+        &mut out,
+        "v_rcp_f32 v13, v13
+v_mov_b32 v8, -1
 v_mov_b32 v9, 0
 v_mov_b32 v10, v6
 v_mov_b32 v11, 0
@@ -985,6 +1011,7 @@ s_cbranch_execz nothing
 v_lshlrev_b32 v4, 2, v4
 global_load_dword v8, v4, s[6:7]
 v_mov_b32 v9, 1
+v_mov_b32 v11, v13
 s_waitcnt vmcnt(0)",
     );
     out.label("nothing");

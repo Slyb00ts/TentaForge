@@ -164,7 +164,7 @@ impl Rig {
     }
 }
 
-/// Over every storage a readout has the candidates of the definition, the scores of its stored rows and the best of them,
+/// Over every storage a readout has the candidates of the definition, the scores of its stored rows, the best of them and its share,
 /// alone and beside others, and from every part of the matrix.
 #[test]
 #[ignore = "runs on a card"]
@@ -222,7 +222,13 @@ fn a_pick_is_its_definitions() {
                 (record.token, record.value),
                 (candidates[place], most.to_bits())
             );
-            assert_eq!((record.candidates, record.reserved), (1, 0));
+            assert_eq!(record.candidates, 1);
+            let share = f64::from(f32::from_bits(record.reserved));
+            let known = coarse_rows::share(scores);
+            assert!(
+                (share / known - 1.).abs() < coarse_rows::SHARE_BOUND,
+                "type {code}, readout {row}: a share of {share}, {known} by its definition"
+            );
             println!(
                 "type {code}, readout {row}: {far:.1e} off, token {} for {}",
                 record.token, best.1
@@ -251,8 +257,8 @@ fn a_pick_is_its_definitions() {
         assert!(zeros[0].0.iter().copied().eq(first));
         let none = rig.picked(&[vec![f32::NAN; STREAM_WORDS]]);
         assert_eq!(
-            (none[0].2.token, none[0].2.candidates),
-            (GreedyPickRepr::NONE_TOKEN, 0)
+            (none[0].2.token, none[0].2.candidates, none[0].2.reserved),
+            (GreedyPickRepr::NONE_TOKEN, 0, 0)
         );
     }
 }

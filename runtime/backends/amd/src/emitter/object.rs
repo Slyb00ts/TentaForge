@@ -194,18 +194,18 @@ use super::{
     mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program, mxfp4_gemm_f16_t48_program,
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
-    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_book_product_program,
-    nano_coarse_codes_program, nano_coarse_list_program, nano_coarse_pick_program,
-    nano_coarse_ranks_program, nano_coarse_rows_program, nano_delta_program,
-    nano_expert_tiles_program, nano_grid_product_program, nano_head_dots_program,
-    nano_head_join_program, nano_head_store_program, nano_head_sums_program,
-    nano_int8_iq1s_program, nano_int8_iq2s_program, nano_int8_iq2xs_program,
-    nano_int8_iq2xs_up_program, nano_int8_iq2xxs_program, nano_int8_iq2xxs_up_program,
-    nano_int8_iq3s_program, nano_int8_iq3xxs_program, nano_int8_iq4xs_program,
-    nano_int8_iq4xs_up_program, nano_int8_mxfp4_program, nano_int8_mxfp4_turned_program,
-    nano_int8_mxfp4_up_program, nano_int8_q4k_program, nano_int8_q4k_up_program,
-    nano_int8_q5k_program, nano_int8_q5k_up_program, nano_int8_q6k_program,
-    nano_int8_q6k_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
+    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_bf16_product_program,
+    nano_book_product_program, nano_coarse_codes_program, nano_coarse_list_program,
+    nano_coarse_pick_program, nano_coarse_ranks_program, nano_coarse_rows_program,
+    nano_delta_program, nano_expert_tiles_program, nano_grid_product_program,
+    nano_head_dots_program, nano_head_join_program, nano_head_store_program,
+    nano_head_sums_program, nano_int8_iq1s_program, nano_int8_iq2s_program,
+    nano_int8_iq2xs_program, nano_int8_iq2xs_up_program, nano_int8_iq2xxs_program,
+    nano_int8_iq2xxs_up_program, nano_int8_iq3s_program, nano_int8_iq3xxs_program,
+    nano_int8_iq4xs_program, nano_int8_iq4xs_up_program, nano_int8_mxfp4_program,
+    nano_int8_mxfp4_turned_program, nano_int8_mxfp4_up_program, nano_int8_q4k_program,
+    nano_int8_q4k_up_program, nano_int8_q5k_program, nano_int8_q5k_up_program,
+    nano_int8_q6k_program, nano_int8_q6k_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
     nano_int8_quantize_program, nano_int16_iq1s_program, nano_int16_iq2s_program,
     nano_int16_iq2xs_program, nano_int16_iq2xs_up_program, nano_int16_iq2xxs_program,
     nano_int16_iq2xxs_up_program, nano_int16_iq3s_program, nano_int16_iq3xxs_program,
@@ -2937,6 +2937,9 @@ pub(super) fn build_nano_sparse_scores(emitter: Emitter) -> Result<NativeModule,
 }
 pub(super) fn build_nano_sparse_seek(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_seek_spec())
+}
+pub(super) fn build_nano_bf16_product(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_bf16_product_spec())
 }
 pub(super) fn build_nano_sparse_match(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_match_spec())
@@ -7978,6 +7981,13 @@ fn nano_sparse_seek_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-sparse-seek-v1", b"gfx1201-nanospsk")
     }
 }
+fn nano_bf16_product_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001b,
+        program: nano_bf16_product_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-bf16-product-v1", b"gfx1201-nanobf16")
+    }
+}
 fn nano_sparse_match_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001e,
@@ -9921,6 +9931,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-sparse-norm-v1" => Ok(nano_sparse_norm_spec()),
         "gfx1201-nano-sparse-turn-v1" => Ok(nano_sparse_turn_spec()),
         "gfx1201-nano-sparse-scores-v1" => Ok(nano_sparse_scores_spec()),
+        "gfx1201-nano-bf16-product-v1" => Ok(nano_bf16_product_spec()),
         "gfx1201-nano-sparse-seek-v1" => Ok(nano_sparse_seek_spec()),
         "gfx1201-nano-sparse-match-v1" => Ok(nano_sparse_match_spec()),
         "gfx1201-nano-sparse-select-v1" => Ok(nano_sparse_select_spec()),

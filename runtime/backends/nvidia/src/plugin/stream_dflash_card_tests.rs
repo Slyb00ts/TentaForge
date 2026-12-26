@@ -103,12 +103,22 @@ fn chained_step(
         reserved: 0,
     };
     model
-        .enqueue_chained((1, ticket), &[step])
+        .enqueue_chained(
+            (1, ticket),
+            tenta_pool_runtime::ChainedWord::Greedy,
+            &[step],
+            &[],
+        )
         .expect("a chained round");
     side.commit(staged.histories);
     let mut answers = [GreedyPickRepr::default()];
     model
-        .collect_chained((1, ticket), &mut answers)
+        .collect_chained(
+            (1, ticket),
+            tenta_pool_runtime::ChainedWord::Greedy,
+            &mut answers,
+            &mut [],
+        )
         .expect("its pick");
 }
 

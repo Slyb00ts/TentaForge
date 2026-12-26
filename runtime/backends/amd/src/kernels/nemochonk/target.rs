@@ -23,11 +23,11 @@ use super::round::{
     NextToken, Rounds, SeatRun, StepAnswer, StepAsk, StepRoom, StepSources, StepToken, WHOLE_ROWS,
 };
 use super::script::{Joint, LedPlaces, finished};
-use super::seats::{CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
+use super::seats::{BLOCK_POSITIONS, CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
 };
-use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS, embeds};
+use super::step::{MOST_STEP_ROWS, embeds};
 use super::tables::CardTables;
 use super::unsure::{RUN_ROWS, dealt};
 use super::{
@@ -1192,7 +1192,7 @@ fn retained_rows_stay_inside_the_plan_after_a_short_cut() {
 
 /// The cards, in rank order. No launch is in flight between two calls.
 pub(super) struct PairCards {
-    cards: Vec<PairCard>,
+    pub(super) cards: Vec<PairCard>,
 }
 
 impl PairCards {
@@ -1859,6 +1859,8 @@ struct Held {
     position: usize,
     /// Whether one of them left a value that is no number. Then nothing more is run for it.
     ended: bool,
+    /// Whether some of them were a picture's rows.
+    pictured: bool,
 }
 
 /// A loaded target with its seats.
@@ -1899,7 +1901,7 @@ pub(crate) struct NemochonkTarget {
     pub(super) failed: bool,
 }
 
-/// The most rows of a round of a verify that asks for so many vocabulary rows: the host has room for those of
+/// The most rows of a round of a step or a verify that asks for so many vocabulary rows: the host has room for those of
 /// [`WHOLE_ROWS`].
 const fn round_rows(whole: usize) -> usize {
     if whole > WHOLE_ROWS {
@@ -1948,9 +1950,10 @@ impl NemochonkTarget {
         self.units.as_ref().map_or(BLOCK_ROWS, |_| UNIT_ROWS)
     }
 
-    /// The most seats one step takes. More of them go one step after another.
-    pub(crate) fn most_seats(&self) -> usize {
-        self.steps.most(self.coded).min(MOST_STEP_SEATS)
+    /// The most seats one round of these takes. More of them go one round after another.
+    pub(super) fn most_seats(&self, asks: impl Iterator<Item = StepAsk>) -> usize {
+        let whole = asks.filter(|ask| matches!(ask, StepAsk::Row));
+        self.steps.most(self.coded).min(round_rows(whole.count()))
     }
 
     /// Consumes the next token of each of several different seats, usually the one picked from its last row, and answers what
@@ -1967,13 +1970,14 @@ impl NemochonkTarget {
             return Err(refused("a step beside one that is under way"));
         }
         self.admit_step(rows)?;
-        if rows.len() <= self.most_seats() {
+        let most = self.most_seats(rows.iter().map(|row| row.ask));
+        if rows.len() <= most {
             self.launch(rows)?;
             return self.finish().map(|(answers, _)| answers);
         }
         // Admitted as one step, so only a lost target ends it between two rounds.
         let mut answers = Vec::with_capacity(rows.len());
-        for rows in rows.chunks(self.most_seats()) {
+        for rows in rows.chunks(most) {
             self.launch(rows)?;
             answers.extend(self.finish()?.0);
         }
@@ -2010,6 +2014,7 @@ impl NemochonkTarget {
     pub(super) fn settle(&mut self) {
         // Behind rows that did not all reach their records only a load helps.
         self.failed |= self.steps.settle(&mut self.grid.cards).is_err();
+        self.failed |= self.seats.end_landings().is_err();
     }
 
     /// Reserves the room for rows that may be taken back.
@@ -2136,7 +2141,9 @@ impl NemochonkTarget {
             let mut asked = Vec::with_capacity(MOST_STEP_ROWS);
             for &run in round {
                 let seat = runs[run][0].seat;
-                let Held { position, ended } = self.held[seat];
+                let Held {
+                    position, ended, ..
+                } = self.held[seat];
                 let first = (!ended).then_some(at + steps.len());
                 self.tried[seat] = Some(Tried {
                     first,
@@ -2319,7 +2326,9 @@ impl NemochonkTarget {
         let mut steps = Vec::with_capacity(rows.len());
         let mut under = Vec::with_capacity(rows.len());
         for row in rows {
-            let Held { position, ended } = self.held[row.seat];
+            let Held {
+                position, ended, ..
+            } = self.held[row.seat];
             // A seat that ended has nothing to run, nor has one whose pick was none.
             let token = match row.token {
                 StepToken::Given(_) => Some(row.token),
@@ -2339,7 +2348,8 @@ impl NemochonkTarget {
                 left: row.left.map(|left| left.row(0)),
             }));
         }
-        if steps.len() > self.most_seats() || !(self.under.is_empty() || self.takes_another()) {
+        let most = self.most_seats(steps.iter().map(|row| row.ask));
+        if steps.len() > most || !(self.under.is_empty() || self.takes_another()) {
             return Err(refused("a step of too many rows, or one too many"));
         }
         rows.iter().for_each(|row| self.lapse(row.seat));
@@ -2457,9 +2467,13 @@ impl NemochonkTarget {
         });
     }
 
-    /// Drops every placed row. A call that stopped begins its next block with the ones placed for the call that goes on.
+    /// Drops every placed row, and says of a seat that has read one that it holds a picture. A call that stopped begins its
+    /// next block with the ones placed for the call that goes on.
     pub(crate) fn clear_rows(&mut self) {
-        self.placed.clear();
+        for rows in self.placed.drain(..) {
+            let held = &mut self.held[rows.seat];
+            held.pictured |= held.position > rows.first;
+        }
     }
 
     /// The rows a block starts from: the embeddings of its tokens, and the placed rows over them. `parts` are the seats and
@@ -2590,6 +2604,7 @@ impl NemochonkTarget {
         self.settle();
         self.lapse(seat);
         self.tried[seat] = None;
+        self.seats.forget_kept(seat);
         let cleared = self.seats.clear(seat);
         match cleared {
             Ok(_) => self.held[seat] = Held::default(),
@@ -2609,6 +2624,125 @@ impl NemochonkTarget {
         self.seats.promise(seat, 0, 0)?;
         self.seats.retire(seat);
         Ok(held)
+    }
+
+    // ---- what a prefix handle holds --------------------------------------------------------------
+
+    /// Refuses a seat that neither stands at `positions`, whole blocks of them, nor has its state there kept, or that cannot give
+    /// one: a call of it has stopped, a verify waits, or a value was no number. Nor does a seat that holds a picture give one:
+    /// a handle is found again by its tokens, and they say nothing of a picture's rows. It changes nothing.
+    pub(crate) fn admit_shared(&self, seat: usize, positions: usize) -> io::Result<()> {
+        self.known(seat)?;
+        let stopped = self.stopped.as_ref().and_then(|call| call.end_of(seat));
+        let held = self.held[seat];
+        let stands = held.position == positions || self.seats.is_kept(seat, positions);
+        let stands = stands && positions > 0 && !held.ended && !held.pictured;
+        if self.failed
+            || !stands
+            || !positions.is_multiple_of(BLOCK_POSITIONS)
+            || self.waits(seat)
+            || stopped.is_some()
+        {
+            return Err(refused(&format!(
+                "seat {seat} at {} cannot be kept at {positions}",
+                held.position
+            )));
+        }
+        Ok(())
+    }
+
+    /// Holds the blocks of a seat's first `positions` positions for a handle. The seat goes on where it is.
+    pub(crate) fn share_prefix(&mut self, seat: usize, positions: usize) -> io::Result<Vec<u32>> {
+        self.settle();
+        self.admit_shared(seat, positions)?;
+        self.seats.share(seat, positions)
+    }
+
+    /// Opens the queues on which kept states leave.
+    pub(crate) fn open_landings(&mut self) -> io::Result<()> {
+        self.seats.open_landings()
+    }
+
+    /// Waits until no state is on its way to a handle's pages. They may go only then.
+    pub(crate) fn land(&mut self) -> io::Result<()> {
+        let landed = self.seats.land();
+        self.failed |= landed.is_err();
+        landed
+    }
+
+    /// Copies the record of a seat at `positions` to `pages`, an address a card in the order of their ranks: the one that was
+    /// kept, or else the seat's own, which then stands there. The one that was kept goes with it, and the copy goes on behind
+    /// the answer until [`Self::land`].
+    pub(crate) fn save_record(
+        &mut self,
+        seat: usize,
+        positions: usize,
+        pages: &[u64],
+    ) -> io::Result<()> {
+        self.settle();
+        self.admit_shared(seat, positions)?;
+        if self.seats.is_kept(seat, positions) {
+            let left = self.seats.leave(seat, pages);
+            self.failed |= left.is_err();
+            return left;
+        }
+        let places = self.seats.record_places(seat, false)?;
+        let places = places.into_iter().zip(pages);
+        let copies = places.map(|(own, &page)| own.map(|(record, bytes)| (page, record, bytes)));
+        self.grid.copy(&[copies.collect()])
+    }
+
+    /// Begins a seat that stores nothing with a handle's blocks. [`Self::load_record`] has to follow.
+    pub(crate) fn adopt_prefix(&mut self, seat: usize, blocks: &[u32]) -> io::Result<()> {
+        self.known(seat)?;
+        self.settle();
+        if self.failed || self.held[seat].position > 0 {
+            return Err(refused("a prefix for a seat that has positions of its own"));
+        }
+        self.lapse(seat);
+        self.tried[seat] = None;
+        self.seats.begin_with(seat, blocks)
+    }
+
+    /// Copies `pages` over the record of a seat that has begun with a handle's blocks. It then stands at `positions`.
+    pub(crate) fn load_record(
+        &mut self,
+        seat: usize,
+        positions: usize,
+        pages: &[u64],
+    ) -> io::Result<()> {
+        self.known(seat)?;
+        if positions > self.held_blocks(seat) * BLOCK_POSITIONS {
+            return Err(refused(
+                "a record of more positions than its seat has blocks",
+            ));
+        }
+        self.land()?;
+        let places = self.seats.record_places(seat, false)?;
+        let places = places.into_iter().zip(pages);
+        let copies = places.map(|(own, &page)| own.map(|(record, bytes)| (record, page, bytes)));
+        self.grid.copy(&[copies.collect()])?;
+        self.held[seat] = Held {
+            position: positions,
+            ..Held::default()
+        };
+        Ok(())
+    }
+
+    /// Gives a handle's blocks back. The answer is how many nobody holds any more.
+    pub(crate) fn drop_prefix(&mut self, blocks: &[u32]) -> io::Result<usize> {
+        self.settle();
+        self.seats.unshare(blocks)
+    }
+
+    /// How many of a handle's blocks and of a seat's have no other holder.
+    pub(crate) fn held_alone(&self, blocks: &[u32], seat: usize) -> [usize; 2] {
+        [blocks, self.seats.blocks_of(seat)].map(|blocks| self.seats.held_alone(blocks))
+    }
+
+    /// The bytes of a seat's record on each card.
+    pub(crate) fn record_bytes(&self) -> Vec<usize> {
+        self.seats.record_bytes()
     }
 
     fn known(&self, seat: usize) -> io::Result<()> {
@@ -2647,7 +2781,8 @@ impl NemochonkTarget {
 
     /// Notes what a seat holds behind a prompt call.
     pub(super) fn moved(&mut self, seat: usize, position: usize, ended: bool) {
-        self.held[seat] = Held { position, ended };
+        let held = &mut self.held[seat];
+        (held.position, held.ended) = (position, ended);
     }
 
     /// Whether a seat met a value that is no number. Its rows are none until it is emptied.

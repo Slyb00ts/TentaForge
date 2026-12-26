@@ -152,6 +152,10 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     // the previous one, the second reading its tokens from the first's picks on the card (`max_in_flight` 2, per seat 2); a
     // model whose engine cannot leave a step on the card answers every enqueue `BUSY`.
     capabilities.chained_greedy = true;
+    // ABI 70: `enqueue_step_picks` draws a chained round's sampled picks on the card (`sampled_pick_f32` behind the round's
+    // head) on every engine of one card and over NemoChonk Nano's stages; any other span and a group answer the record that
+    // latches a model's drawn rounds off.
+    capabilities.chained_sampled = true;
     // ABI 38 group 36 (ADR-0065, ADR-0013 amendment of 2026-11-01 on tower attachment): `attach_tower` pairs a vision tower
     // (profile kind 10) with a Qwen 3.5-family text model on one card or a tensor group, seat for seat.
     capabilities.tower_attachment = true;

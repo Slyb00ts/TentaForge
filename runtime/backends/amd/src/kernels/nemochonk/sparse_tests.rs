@@ -4,11 +4,14 @@
 // Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::sparse_tests
 // =============================================================================
 
+use super::block::{SCORE_BYTES, UNIT_ROWS, chosen_at_once};
 use super::host::{Attended, QueryNorm, fold_row, turned_row};
 use super::plan_tests::{Noise, same};
+use super::price::index_room;
 use super::sparse::{
-    HEADS, INDEX_WORDS, LedPlanes, ListedAttention, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS,
-    NANO_INDEX_HEADS, NANO_SUM_RUN, listed_at,
+    Choice, HEADS, INDEX_WORDS, LIST_BYTES, LedPlanes, Listed, ListedAttention,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, NANO_MATCHED_ROWS, NANO_SUM_RUN,
+    SCORED_POSITIONS, SeatsSeen, Sought, listed_at, scored_words,
 };
 use super::{BLOCK_ROWS, QUERY_WORDS, STREAM_WORDS, WINDOW};
 use std::f32::consts::LOG2_E;
@@ -441,4 +444,58 @@ fn the_planes_of_a_led_attention_do_not_touch() {
         .map(ListedAttention::parts),
         [1, 1, 2, 8, NANO_CHOSEN_POSITIONS / NANO_SUM_RUN]
     );
+}
+
+/// Room for the scores is taken once, by the window a seat is served with. No pass of it may ask for more, wherever it
+/// starts: a pass is any run of rows up to a block, and what it scores is told by the positions its last row sees.
+#[test]
+fn no_start_of_a_pass_outgrows_the_scores() {
+    let listed = Listed {
+        lists: 0,
+        stride: LIST_BYTES,
+        counts: 0,
+    };
+    let sought = Sought::Codes {
+        codes: 0,
+        factors: 0,
+    };
+    let odd = [NANO_CHOSEN_POSITIONS + 1, 49_152, 100_000, WINDOW - 1];
+    for window in (12..=20).map(|log| 1 << log).chain(odd) {
+        let stride = index_room(window);
+        let most = chosen_at_once(stride);
+        assert!(most >= NANO_MATCHED_ROWS && most * scored_words(stride) * 4 <= SCORE_BYTES);
+        for width in [1024, 2048, UNIT_ROWS] {
+            // the longest choice of such a pass, and the shorter one behind it
+            for rows in [width.min(most), (width - 1) % most + 1, 1] {
+                let choice = Choice {
+                    index: 0,
+                    entries: 0,
+                    seen: SeatsSeen::OneSeat,
+                    sought,
+                    scores: 0,
+                    stride,
+                    visible: 0,
+                    lists: [listed; 2],
+                    fault: 0,
+                    rows,
+                };
+                let bands = rows.div_ceil(NANO_MATCHED_ROWS);
+                for seen in 1..=window {
+                    let groups = sought.groups(rows, seen);
+                    let runs = groups / bands;
+                    assert!(groups == runs * bands && runs * SCORED_POSITIONS >= seen);
+                    assert!(runs * SCORED_POSITIONS <= stride, "{window} {rows} {seen}");
+                    if seen % SCORED_POSITIONS <= 1 {
+                        let (scores, _) = choice.packets(seen).unwrap();
+                        assert_eq!([scores.len(), scores[0].workgroups as usize], [1, groups]);
+                    }
+                }
+                assert!(choice.packets(stride + 1).is_err());
+            }
+        }
+    }
+    // the exact chain sizes its choice by the pass itself
+    for seen in NANO_CHOSEN_POSITIONS + 1..=WINDOW {
+        assert!((1..=BLOCK_ROWS).contains(&LedPlanes::chosen_at_once(seen)));
+    }
 }

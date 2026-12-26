@@ -17,7 +17,11 @@
 //! ([`tenta_pool_runtime::PoolRecords`]). [`SHADOWS`] records are always backed beside the seats' own: a prompt that may
 //! stop inside its layers walks on a copy, and the copy becomes the seat's record once the last layer has run. One more
 //! holds zeros, which a card copies over the record of a seat that starts.
+//!
+//! **A state inside a pass** goes to a record of its own ([`KEPT_RECORDS`] of them) and from there to the host pages of a prefix
+//! handle, on the card's copy queue while the next pass runs ([`super::landings`]).
 
+use super::landings::Landings;
 use super::sparse::{HEADS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, SCORED_POSITIONS};
 use super::{NANO, PAIR_CARDS, other, refused};
 use crate::kernels::qwen::DispatchRunner;
@@ -53,6 +57,9 @@ pub(crate) const SHADOWS: usize = 4;
 pub(super) const LOAN_SPARE: u64 = 64 << 20;
 /// The records that are backed whoever holds a seat: the copies, and the one of zeros.
 pub(super) const STANDING_RECORDS: usize = SHADOWS + 1;
+/// The prompts of which a state inside their last pass is kept at a time. Such a record has memory from the first time it is
+/// needed until somebody else needs the memory.
+pub(super) const KEPT_RECORDS: usize = 8;
 const _: () =
     assert!(NANO.query_heads == HEADS && BLOCK_POSITIONS == PAIR_CARDS * GRID_BLOCK_POSITIONS);
 
@@ -205,16 +212,42 @@ enum Piece {
     Record(usize),
 }
 
+/// What a record for a state inside a pass holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kept {
+    /// Nothing anybody asks for.
+    #[default]
+    Free,
+    /// The state of a seat that a call under way writes.
+    Written { seat: usize },
+    /// The state of a seat at a position in front of where it stands.
+    Whole { seat: usize, positions: usize },
+    /// What a handle's pages get. Nobody asks for it here any more, but it is read until the landing is over.
+    Leaving { landing: u64 },
+}
+
+impl Kept {
+    fn seat(self) -> Option<usize> {
+        match self {
+            Self::Free | Self::Leaving { .. } => None,
+            Self::Written { seat } | Self::Whole { seat, .. } => Some(seat),
+        }
+    }
+}
+
 /// The seats of a target on all of its cards.
 pub(super) struct SeatRoom {
+    /// In front of the records, which it reads.
+    landings: Landings,
     shape: SeatRoomShape,
     cards: Vec<SeatCard>,
     table: BlockTable,
     /// The pieces of the blocks that have memory: the first ones.
     backed: usize,
     records: PoolRecords,
-    /// The number of the record of zeros.
+    /// The number of the record of zeros. The kept ones lie behind it.
     zeros: usize,
+    kept: [Kept; KEPT_RECORDS],
     /// The blocks of each seat, as the cards' lists name them, and the positions it is promised.
     rows: Vec<Vec<u32>>,
     promised: Vec<usize>,
@@ -234,7 +267,7 @@ impl SeatRoom {
         if shape.seats == 0 || shape.blocks == 0 || !(1..=PAIR_CARDS).contains(&runners.len()) {
             return Err(refused("no seats, or seats on no card"));
         }
-        let slots = shape.seats + STANDING_RECORDS;
+        let slots = shape.seats + STANDING_RECORDS + KEPT_RECORDS;
         let mut cards = Vec::with_capacity(runners.len());
         for (rank, runner) in runners.iter().enumerate() {
             let context = runner.context();
@@ -268,12 +301,14 @@ impl SeatRoom {
         let zeros = shape.seats + SHADOWS;
         let caps = RecordCaps::counted(shape.seats, SHADOWS, 0, 0);
         let mut room = Self {
+            landings: Landings::default(),
             shape,
             cards,
             table,
             backed: 0,
             records: PoolRecords::new(shape.seats, caps, RecordRule::default()),
             zeros,
+            kept: Default::default(),
             rows: vec![Vec::new(); shape.seats],
             promised: vec![0; shape.seats],
             most: 0,
@@ -376,10 +411,31 @@ impl SeatRoom {
         self.backed - self.table.held_extent().div_ceil(EXTENT_BLOCKS)
     }
 
+    /// The kept records with memory that no call writes. A state one holds goes with it, and its prompt then has no handle.
+    fn idle_kept(&self) -> impl Iterator<Item = usize> {
+        let idle = self.kept.iter().enumerate();
+        let idle = idle.filter(|(_, kept)| !matches!(kept, Kept::Written { .. }));
+        idle.map(|(at, _)| at)
+            .filter(|at| backed(&self.cards, self.zeros + 1 + at))
+    }
+
+    /// How many records could go back.
+    fn idle_pieces(&self) -> usize {
+        self.idle_records().len() + self.idle_kept().count()
+    }
+
     /// Gives an idle record back, if there is one.
     fn give_record(&mut self) -> io::Result<bool> {
-        let Some(&slot) = self.idle_records().last() else {
-            return Ok(false);
+        let own = self.idle_records().last().copied();
+        let kept = self.idle_kept().last();
+        let slot = match (own, kept) {
+            (Some(slot), _) => slot,
+            (None, Some(at)) => {
+                self.land()?;
+                self.kept[at] = Kept::Free;
+                self.zeros + 1 + at
+            }
+            (None, None) => return Ok(false),
         };
         self.take_away(Piece::Record(slot), self.cards.len())?;
         Ok(true)
@@ -433,7 +489,7 @@ impl SeatRoom {
 
     /// Whether the seats leave that much, with all that lies idle given back.
     pub(super) fn leaves(&self, bytes: &[u64]) -> bool {
-        let pieces = [self.idle_records().len(), self.idle_extents()].map(|count| count as u64);
+        let pieces = [self.idle_pieces(), self.idle_extents()].map(|count| count as u64);
         !self.lacks(bytes, |card| {
             pieces[0] * card.record_charge() + pieces[1] * card.blocks.slot_charge()
         })
@@ -474,7 +530,7 @@ impl SeatRoom {
 
     /// The blocks a seat could take now.
     pub(super) fn free(&self) -> usize {
-        let records = self.idle_records().len() as u64;
+        let records = self.idle_pieces() as u64;
         let more = self.pieces(
             |card| card.blocks.slot_charge(),
             |card| records * card.record_charge(),
@@ -491,9 +547,9 @@ impl SeatRoom {
 
     /// The records [`Self::acquire`] could back now, and the bytes of one over all cards.
     pub(super) fn record_supply(&self) -> (usize, u64) {
-        let extents = self.idle_extents() as u64;
+        let [extents, kept] = [self.idle_extents(), self.idle_kept().count()].map(|own| own as u64);
         let more = self.pieces(SeatCard::record_charge, |card| {
-            extents * card.blocks.slot_charge()
+            extents * card.blocks.slot_charge() + kept * card.record_charge()
         });
         let bytes = self.cards.iter().map(SeatCard::record_charge).sum();
         (self.idle_records().len().saturating_add(more), bytes)
@@ -517,7 +573,7 @@ impl SeatRoom {
         };
         let slot = slot as usize;
         while idle.is_none() && !self.place(Piece::Record(slot))? {
-            if !self.give_extent()? {
+            if !self.give_extent()? && !self.give_record()? {
                 self.records.give(RecordKind::State, seat);
                 return Ok(false);
             }
@@ -528,6 +584,7 @@ impl SeatRoom {
     /// Takes a seat's record back. The seat holds no block.
     pub(super) fn retire(&mut self, seat: usize) {
         self.lapse(seat);
+        self.forget_kept(seat);
         self.records.give(RecordKind::State, seat);
     }
 
@@ -590,11 +647,12 @@ impl SeatRoom {
         Ok(None)
     }
 
-    /// Takes back the blocks of a seat behind its first `positions` positions. The answer is how many.
+    /// Takes back the blocks of a seat behind its first `positions` positions. The answer is how many are free now: one that a
+    /// handle or another seat holds too leaves the seat and stays taken.
     fn keep(&mut self, seat: usize, positions: usize) -> io::Result<usize> {
         let given = self.table.truncate(seat, positions).map_err(other)?;
-        if given > 0 {
-            let kept = self.rows[seat].len() - given;
+        let kept = positions.div_ceil(BLOCK_POSITIONS);
+        if kept < self.rows[seat].len() {
             self.rows[seat].truncate(kept);
             self.list(seat, kept)?;
         }
@@ -620,15 +678,193 @@ impl SeatRoom {
     }
 
     /// Empties a seat for another prompt: its positions go, and so do its blocks but for those it is promised. The answer is
-    /// how many went.
+    /// how many went. A block that a prefix handle holds is never written again, so a seat with such blocks gives all of
+    /// its own back and has the promise in others, as far as there are any: a pass takes what is missing, or is refused.
     pub(super) fn clear(&mut self, seat: usize) -> io::Result<usize> {
         self.lapse(seat);
-        self.keep(seat, self.promised[seat])
+        let promised = self.promised[seat];
+        if self.table.frozen_positions(seat).map_err(other)? == 0 {
+            return self.keep(seat, promised);
+        }
+        let given = self.keep(seat, 0)?;
+        self.reserve(seat, promised)?;
+        Ok(given.saturating_sub(self.held(seat)))
     }
 
     /// The blocks a seat has.
     pub(super) fn held(&self, seat: usize) -> usize {
         self.rows[seat].len()
+    }
+
+    // ---- what a prefix handle holds --------------------------------------------------------------
+
+    /// Holds the blocks of a seat's first `positions` positions for a handle. They are numbered alike on every card.
+    pub(super) fn share(&mut self, seat: usize, positions: usize) -> io::Result<Vec<u32>> {
+        let shared = self.table.share(seat, positions / BLOCK_POSITIONS);
+        shared.map_err(other)
+    }
+
+    /// Gives a handle's blocks back. The answer is how many nobody holds any more.
+    pub(super) fn unshare(&mut self, blocks: &[u32]) -> io::Result<usize> {
+        self.table.unshare(blocks).map_err(other)
+    }
+
+    /// Begins a seat that stores nothing with a handle's blocks, and has the rest of its promise behind them.
+    pub(super) fn begin_with(&mut self, seat: usize, blocks: &[u32]) -> io::Result<()> {
+        self.keep(seat, 0)?;
+        self.table.adopt(seat, blocks).map_err(other)?;
+        self.rows[seat] = blocks.to_vec();
+        self.list(seat, 0)?;
+        // the blocks the seat gave are more than it lacks
+        self.reserve(seat, self.promised[seat]).map(|_| ())
+    }
+
+    /// How many of `blocks` have one holder.
+    pub(super) fn held_alone(&self, blocks: &[u32]) -> usize {
+        let alone = |block: &&u32| self.table.holders(**block) == 1;
+        blocks.iter().filter(alone).count()
+    }
+
+    /// The blocks of a seat, as the cards' lists name them.
+    pub(super) fn blocks_of(&self, seat: usize) -> &[u32] {
+        &self.rows[seat]
+    }
+
+    /// Has a record ready for a state of the seat inside the next call, in place of one that was kept of it: one with memory, or
+    /// one more, or one that is still read, or else one whose state nobody has asked for since. The answer is false where the
+    /// call has them all, or where there is no memory for the first. No step may be under way.
+    pub(super) fn keep_next(&mut self, seat: usize) -> io::Result<bool> {
+        self.forget_kept(seat);
+        self.end_landings()?;
+        let free = |room: &Self| room.idle_kept().find(|&at| room.kept[at] == Kept::Free);
+        let mut at = free(self);
+        if at.is_none() {
+            let bare = self.kept.iter().position(|kept| *kept == Kept::Free);
+            if let Some(bare) = bare
+                && self.back_kept(bare)?
+            {
+                at = Some(bare);
+            }
+        }
+        if at.is_none() {
+            self.land()?;
+            at = free(self);
+        }
+        let Some(at) = at.or_else(|| self.idle_kept().next()) else {
+            return Ok(false);
+        };
+        self.kept[at] = Kept::Written { seat };
+        Ok(true)
+    }
+
+    /// Gives memory to the record `at` for a state that is kept. A server that has warmed its pool has all of it in blocks, so
+    /// those that lie idle go for the record, and the idle records of seats, but only where they are enough.
+    fn back_kept(&mut self, at: usize) -> io::Result<bool> {
+        let short = |room: &Self, [extents, records]: [usize; 2]| {
+            room.cards.iter().any(|card| {
+                let idle = extents as u64 * card.blocks.slot_charge()
+                    + records as u64 * card.record_charge();
+                let budget = card.budget.as_ref();
+                budget.is_some_and(|budget| budget.available() + idle < card.record_charge())
+            })
+        };
+        if short(self, [self.idle_extents(), self.idle_records().len()]) {
+            return Ok(false);
+        }
+        while short(self, [0; 2]) && (self.give_extent()? || self.give_record()?) {}
+        self.place(Piece::Record(self.zeros + 1 + at))
+    }
+
+    /// The call has ended that wrote the state of the seat at `positions`, or none for a seat that ended in it.
+    pub(super) fn kept_whole(&mut self, seat: usize, positions: Option<usize>) {
+        if let Some(at) = self.kept_of(seat) {
+            self.kept[at] = match positions {
+                Some(positions) => Kept::Whole { seat, positions },
+                None => Kept::Free,
+            };
+        }
+    }
+
+    /// Nobody asks any more for what was kept of a seat.
+    pub(super) fn forget_kept(&mut self, seat: usize) {
+        self.kept_whole(seat, None);
+    }
+
+    fn kept_of(&self, seat: usize) -> Option<usize> {
+        self.kept.iter().position(|kept| kept.seat() == Some(seat))
+    }
+
+    /// Whether a state of the seat at `positions` is kept.
+    pub(super) fn is_kept(&self, seat: usize, positions: usize) -> bool {
+        self.kept.contains(&Kept::Whole { seat, positions })
+    }
+
+    /// Opens the queues on which kept states leave.
+    pub(super) fn open_landings(&mut self) -> io::Result<()> {
+        let heads = self.cards.iter().filter(|card| card.records.is_some());
+        self.landings.open(heads.map(|card| &card.context))
+    }
+
+    /// Begins to copy what is kept of a seat to `pages`, an address a card. Nobody may read them or give them away before
+    /// [`Self::land`].
+    pub(super) fn leave(&mut self, seat: usize, pages: &[u64]) -> io::Result<()> {
+        self.open_landings()?;
+        let at = self.kept_of(seat);
+        let at = at.ok_or_else(|| refused("a state that was not kept"))?;
+        let places = self.record_places(seat, true)?.into_iter().zip(pages);
+        let copies = places.filter_map(|(own, &page)| own.map(|(at, bytes)| (page, at, bytes)));
+        let landing = self.landings.begin(&copies.collect::<Vec<_>>())?;
+        self.kept[at] = Kept::Leaving { landing };
+        Ok(())
+    }
+
+    /// Frees the records whose landing is over.
+    pub(super) fn end_landings(&mut self) -> io::Result<()> {
+        for kept in &mut self.kept {
+            if let Kept::Leaving { landing } = *kept
+                && self.landings.is_over(landing)?
+            {
+                *kept = Kept::Free;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until every state that left is in its pages.
+    pub(super) fn land(&mut self) -> io::Result<()> {
+        self.landings.settle()?;
+        self.end_landings()
+    }
+
+    /// The address on a card of the record that is kept of a seat.
+    pub(super) fn kept(&self, rank: usize, seat: usize) -> Option<u64> {
+        let records = self.cards[rank].records.as_ref()?;
+        Some(records.slot_va(self.zeros + 1 + self.kept_of(seat)?))
+    }
+
+    /// A seat's record on each card that has one, or the one that is kept of it: its address and its bytes.
+    pub(super) fn record_places(
+        &self,
+        seat: usize,
+        kept: bool,
+    ) -> io::Result<Vec<Option<(u64, usize)>>> {
+        let own = if kept {
+            self.kept_of(seat).map(|at| self.zeros + 1 + at)
+        } else {
+            let own = self.records.slot(RecordKind::State, seat);
+            own.map(|slot| slot as usize)
+        };
+        let own = own.ok_or_else(|| refused("a seat without its record"))?;
+        let cards = self.cards.iter().map(|card| {
+            let records = card.records.as_ref()?;
+            Some((records.slot_va(own), card.record.bytes))
+        });
+        Ok(cards.collect())
+    }
+
+    /// The bytes of a record on each card.
+    pub(super) fn record_bytes(&self) -> Vec<usize> {
+        self.cards.iter().map(|card| card.record.bytes).collect()
     }
 
     // ---- the records -----------------------------------------------------------------------------

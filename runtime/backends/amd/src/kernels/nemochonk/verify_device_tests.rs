@@ -306,6 +306,7 @@ fn waiting_rows_and_prompts_keep_apart() {
         tokens: &ids[seat][HELD..],
         last: true,
         left: None,
+        kept: None,
     };
     let last = |target: &mut NemochonkTarget, seat: usize| {
         let row = target.prompt(&[run(seat)], None).unwrap().unwrap();
@@ -371,6 +372,8 @@ fn waiting_rows_and_prompts_keep_apart() {
         "a prompt beside waiting rows"
     );
     target.keep(&[(0, 2)]).unwrap();
+    // The cards still take the rows into the record, which the host reads past their queues.
+    target.settle();
     assert_eq!(state(&target, 0), stepped);
     assert_eq!(last(&mut target, 0), known[0], "a prompt behind kept rows");
 }

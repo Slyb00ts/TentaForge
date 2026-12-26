@@ -213,10 +213,10 @@ impl RowStaging {
 }
 
 /// **The bytes of one pinned region**: room for the row arrays of a decode step of the most rows one call carries
-/// (tokens, positions, lengths, slots, and a block-table row each) and the same again for its padding rows, at
-/// most [`REGION_CAP`]; a larger upload goes synchronously. A pool of `lanes` lanes (Gemma 4's ring lanes, ADR-0069
-/// amendment of 2026-12-05) uploads a table row a lane and, past one lane, an origin a lane for each row, each lane's
-/// arrays its own uploads; one lane is the region it was.
+/// (tokens, positions, lengths, slots, and a block-table row each) and the same again for its padding rows, with a drawn
+/// pick's parameters a row (ABI 70), at most [`REGION_CAP`]; a larger upload goes synchronously. A pool of `lanes` lanes
+/// (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05) uploads a table row a lane and, past one lane, an origin a
+/// lane for each row, each lane's arrays its own uploads.
 pub(crate) fn region_bytes(max_rows: usize, max_blocks: usize, lanes: usize) -> usize {
     let rows = max_rows.min(crate::engine::PASS_LOGIT_ROWS);
     let lanes = lanes.max(1);
@@ -227,6 +227,7 @@ pub(crate) fn region_bytes(max_rows: usize, max_blocks: usize, lanes: usize) -> 
     rows.saturating_mul(2)
         .saturating_mul(per_row)
         .saturating_add((ALIGN * 16).saturating_mul(lanes))
+        .saturating_add(crate::sampled_picker::draw_params_bytes(rows))
         .min(REGION_CAP)
 }
 
@@ -451,19 +452,20 @@ mod tests {
     use super::*;
 
     /// **A region holds a table row a lane and, past one lane, an origin a lane**, for every pass row and its padding row:
-    /// one lane is the region it was (16 bytes of row arrays and a table row a pass row), three lanes add two table rows
-    /// and three origins a row and a slack a lane, and a region past [`REGION_CAP`] is the cap. **Mutation.** Price one
-    /// table row for several lanes, an origin for one lane, or no cap: this fails.
+    /// one lane takes 16 bytes of row arrays and a table row a pass row, three lanes add two table rows and three origins a
+    /// row and a slack a lane, every pass row brings the 40 bytes of a drawn pick's parameters, and a region past
+    /// [`REGION_CAP`] is the cap. **Mutation.** Price one table row for several lanes, an origin for one lane, no
+    /// parameters, or no cap: this fails.
     #[test]
     fn a_region_holds_a_table_row_and_an_origin_a_lane() {
         let (rows, blocks) = (64, 129);
         assert_eq!(
             region_bytes(rows, blocks, 1),
-            2 * rows * (16 + 4 * blocks) + ALIGN * 16
+            2 * rows * (16 + 4 * blocks) + ALIGN * 16 + 40 * rows
         );
         assert_eq!(
             region_bytes(rows, blocks, 3),
-            2 * rows * (16 + 3 * 4 * blocks + 3 * 4) + 3 * ALIGN * 16
+            2 * rows * (16 + 3 * 4 * blocks + 3 * 4) + 3 * ALIGN * 16 + 40 * rows
         );
         assert_eq!(region_bytes(512, 2049, 21), REGION_CAP);
     }

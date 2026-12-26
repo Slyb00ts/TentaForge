@@ -3082,13 +3082,14 @@ pub(crate) mod tests {
         // token is sought by coarse codes, 2026-12-25)
         // (128 KiB more since a step of 33 to 48 rows has its own products of `Q4_0`, `Q4_K`, `Q5_K` and `Q6_K`, four
         // programs, 2026-12-25)
+        // (64 KiB more since Nano's prompt router reads halves on the matrix unit, one program, 2026-12-25)
         assert_eq!(
             (card.bytes, card.allocations),
-            (1_855_860_736 + 3_735_552, 49)
+            (1_855_860_736 + 3_801_088, 49)
         );
         assert_eq!(
             (rank.bytes, rank.allocations),
-            (1_868_525_568 + 3_735_552, 53)
+            (1_868_525_568 + 3_801_088, 53)
         );
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
@@ -4340,11 +4341,12 @@ pub(crate) mod tests {
         // token is sought by coarse codes, 2026-12-25)
         // (128 KiB more since a step of 33 to 48 rows has its own products of `Q4_0`, `Q4_K`, `Q5_K` and `Q6_K`, four
         // programs, 2026-12-25)
+        // (64 KiB more since Nano's prompt router reads halves on the matrix unit, one program, 2026-12-25)
         // (167,383,040 bytes and one allocation more since a prompt pass of this shape stops at a layer's end: two passes'
         // residual rows of 5,242,880 bytes, the pass's own and its drafter's, and a copy of the seat's record of
         // 156,893,184, 2026-12-25)
         let cut = 167_383_040;
-        assert_eq!(qwen.bytes, 964_308_992 + 3_735_552 + cut);
+        assert_eq!(qwen.bytes, 964_308_992 + 3_801_088 + cut);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4366,7 +4368,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(one.bytes, 650_514_432 + 3_735_552 + cut);
+        assert_eq!(one.bytes, 650_514_432 + 3_801_088 + cut);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4425,7 +4427,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(bielik.bytes, 127_287_296 + 3_735_552);
+        assert_eq!(bielik.bytes, 127_287_296 + 3_801_088);
         assert_eq!(bielik.allocations, 24);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4569,7 +4571,8 @@ pub(crate) mod tests {
         // token is sought by coarse codes, 2026-12-25)
         // (128 KiB more since a step of 33 to 48 rows has its own products of `Q4_0`, `Q4_K`, `Q5_K` and `Q6_K`, four
         // programs, 2026-12-25)
-        assert_eq!(one_chunk, 57_565_184 + 3_735_552);
+        // (64 KiB more since Nano's prompt router reads halves on the matrix unit, one program, 2026-12-25)
+        assert_eq!(one_chunk, 57_565_184 + 3_801_088);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4638,7 +4641,7 @@ pub(crate) mod tests {
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (30,765,056 bytes and one allocation less since the queue's context-save area is host memory, 2026-12-24)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 562_356_224 + 3_735_552);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 562_356_224 + 3_801_088);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

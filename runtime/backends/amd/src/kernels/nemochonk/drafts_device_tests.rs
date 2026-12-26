@@ -10,12 +10,12 @@ use super::drafts::{DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, Readout, Readouts, S
 use super::head_device_tests::published;
 use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
-use super::step::MOST_STEP_SEATS;
+use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::target::{NemochonkTarget, StepAsked};
 use super::unsure::UNSURE_ROWS;
 use crate::memory::MemoryBuffer;
 use std::time::{Duration, Instant};
-use tenta_pool_runtime::head_drafts::READ_ROWS;
+use tenta_pool_runtime::head_drafts::{HeadTokens, READ_ROWS};
 
 fn with_head(seats: usize, positions: usize) -> (NemochonkTarget, MemoryBuffer) {
     let mut target = coded(UNIT_FILE, seats, positions);
@@ -43,7 +43,6 @@ fn picks(answers: Vec<StepAnswer>) -> Vec<u32> {
 
 /// What a test keeps of a seat for the head.
 struct Drafting {
-    prompt: Vec<u32>,
     taken: usize,
     /// The rows the head has not read.
     owed: Vec<(u32, Option<Readout>)>,
@@ -62,8 +61,10 @@ fn prompted(
     let places = prompts.iter().enumerate().map(|(seat, ids)| {
         target.reset(seat).unwrap();
         reads.then(|| {
+            // As a served prompt: the head goes on from one readout where too few places are free.
             target
                 .readouts(ids.len().min(READ_ROWS), SPARE_READOUTS)
+                .or_else(|| target.readouts(1, 0))
                 .unwrap()
         })
     });
@@ -74,6 +75,7 @@ fn prompted(
         tokens,
         last: true,
         left: places.as_ref().map(Readouts::left),
+        kept: None,
     });
     let rows = target
         .prompt(&runs.collect::<Vec<_>>(), None)
@@ -120,7 +122,6 @@ fn drafting(target: &mut NemochonkTarget, prompts: &[Vec<u32>]) -> Vec<Drafting>
             .into_iter()
             .chain(ids[from + 1..].iter().copied().zip(before));
         Drafting {
-            prompt: ids.clone(),
             taken: 0,
             owed: owed.collect(),
             last: readouts.last().unwrap().clone(),
@@ -143,15 +144,17 @@ fn drafting(target: &mut NemochonkTarget, prompts: &[Vec<u32>]) -> Vec<Drafting>
                     .map(|(token, before)| (*token, before.as_ref()))
                     .collect(),
                 wants: 0,
+                ends: true,
             };
-            assert_eq!(target.draft(&[run]).unwrap(), [Vec::<u32>::new()]);
+            let read = HeadTokens::to_the_length(Vec::new(), 0);
+            assert_eq!(target.draft(&[run]).unwrap(), [read]);
             own.taken += rows.len();
         }
     }
     seats
 }
 
-fn run_of(seat: usize, own: &Drafting, wants: usize) -> HeadRun<'_> {
+fn run_of(seat: usize, own: &Drafting, wants: usize, ends: bool) -> HeadRun<'_> {
     let rows = own
         .owed
         .iter()
@@ -161,28 +164,31 @@ fn run_of(seat: usize, own: &Drafting, wants: usize) -> HeadRun<'_> {
         taken: own.taken,
         rows: rows.chain([(own.next, Some(&own.last))]).collect(),
         wants,
+        ends,
     }
 }
 
-/// How the rounds of [`drafted`] went.
+/// How the rounds of [`drafted`] went: all of them, and the times and the tokens of those that every seat was in.
 #[derive(Default)]
 struct Pace {
     rounds: usize,
+    full: usize,
+    tokens: usize,
     draft: Duration,
-    verify: Duration,
     whole: Duration,
 }
 
-/// `count` tokens of every seat, of which `wants` says how many each round drafts.
+/// `count` tokens of every seat, of which `wants` says how many each round drafts, and `ends` whether an unsure head drafts
+/// fewer.
 fn drafted(
     target: &mut NemochonkTarget,
     prompts: &[Vec<u32>],
     count: usize,
+    ends: bool,
     wants: impl Fn(usize, usize) -> usize,
 ) -> (Vec<Vec<u32>>, Pace) {
     let mut seats = drafting(target, prompts);
     let mut pace = Pace::default();
-    let clock = Instant::now();
     while seats.iter().any(|own| own.text.len() < count) {
         let going = seats
             .iter()
@@ -190,28 +196,32 @@ fn drafted(
             .filter(|(_, own)| own.text.len() < count);
         let going = going.map(|(seat, _)| seat).collect::<Vec<_>>();
         let began = Instant::now();
-        let mut drafts = vec![Vec::new(); going.len()];
-        for (going, drafts) in going.chunks(HEAD_SEATS).zip(drafts.chunks_mut(HEAD_SEATS)) {
+        let mut told = vec![None; going.len()];
+        for (going, all) in going.chunks(HEAD_SEATS).zip(told.chunks_mut(HEAD_SEATS)) {
             let runs = going
                 .iter()
-                .map(|&seat| run_of(seat, &seats[seat], wants(seat, pace.rounds)));
+                .map(|&seat| run_of(seat, &seats[seat], wants(seat, pace.rounds), ends));
             let runs = runs.filter(|run| run.wants > 0).collect::<Vec<_>>();
             if runs.is_empty() {
                 continue;
             }
-            let told = target.draft(&runs).unwrap();
-            for (run, told) in runs.iter().zip(told) {
-                assert_eq!(told.len(), run.wants);
-                drafts[going.iter().position(|&seat| seat == run.seat).unwrap()] = told;
+            for (run, own) in runs.iter().zip(target.draft(&runs).unwrap()) {
+                assert!(!own.no_number && own.tokens.len() <= run.wants);
+                assert!(ends || own.tokens.len() == run.wants);
+                let at = going.iter().position(|&seat| seat == run.seat).unwrap();
+                all[at] = Some(own.tokens);
             }
         }
-        for (&seat, drafts) in going.iter().zip(&drafts) {
+        for (&seat, told) in going.iter().zip(&told) {
             // The head has read the owed rows and the next token's. What it read behind them is written over.
-            if !drafts.is_empty() {
+            if told.is_some() {
                 seats[seat].taken += seats[seat].owed.len() + 1;
             }
         }
-        pace.draft += began.elapsed();
+        let read = told.iter().map(Option::is_some).collect::<Vec<_>>();
+        let drafts = told.into_iter().map(Option::unwrap_or_default);
+        let drafts = drafts.collect::<Vec<_>>();
+        let draft = began.elapsed();
         let mut asked = Vec::new();
         let mut left = Vec::new();
         for (&seat, drafts) in going.iter().zip(&drafts) {
@@ -244,7 +254,7 @@ fn drafted(
         }
         let mut answers = answers.into_iter();
         let mut kept = Vec::new();
-        for ((&seat, drafts), left) in going.iter().zip(&drafts).zip(left) {
+        for (((&seat, drafts), left), read) in going.iter().zip(&drafts).zip(left).zip(read) {
             let picks = answers.by_ref().take(left.len()).collect::<Vec<_>>();
             let held = drafts
                 .iter()
@@ -253,10 +263,10 @@ fn drafted(
                 .count();
             kept.push((seat, 1 + held));
             let own = &mut seats[seat];
-            if drafts.is_empty() {
-                own.owed.push((own.next, Some(own.last.clone())));
-            } else {
+            if read {
                 own.owed.clear();
+            } else {
+                own.owed.push((own.next, Some(own.last.clone())));
             }
             own.owed
                 .extend((0..held).map(|at| (drafts[at], Some(left[at].clone()))));
@@ -265,11 +275,14 @@ fn drafted(
             own.text.extend(&picks[..=held]);
         }
         target.keep(&kept).unwrap();
-        pace.verify += began.elapsed();
         pace.rounds += 1;
+        if kept.len() == seats.len() {
+            pace.full += 1;
+            pace.tokens += kept.iter().map(|(_, rows)| rows).sum::<usize>();
+            pace.draft += draft;
+            pace.whole += began.elapsed();
+        }
     }
-    pace.verify -= pace.draft;
-    pace.whole = clock.elapsed();
     let texts = seats.into_iter().map(|mut own| {
         own.text.truncate(count);
         own.text
@@ -290,7 +303,8 @@ fn prompts(seats: usize) -> Vec<Vec<u32>> {
     (0..seats).map(|seat| own(seat, length(seat))).collect()
 }
 
-/// Seats that draft to uneven depths have the texts of plain steps, and a seat's draft is the same alone and beside others.
+/// Seats that draft to uneven depths have the texts of plain steps, also where an unsure head ends a draft, and a seat's draft is
+/// the same alone and beside others.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn drafted_texts_are_the_plain_ones() {
@@ -298,7 +312,12 @@ fn drafted_texts_are_the_plain_ones() {
     let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
     let prompts = prompts(MOST_STEP_SEATS);
     let known = plain(&mut target, &prompts, COUNT);
-    for seats in [1, 5, MOST_STEP_SEATS] {
+    for (seats, ends) in [
+        (1, false),
+        (5, true),
+        (MOST_STEP_SEATS, true),
+        (MOST_STEP_SEATS, false),
+    ] {
         let depth = |seat: usize, round: usize| {
             if seats == 1 {
                 DRAFTS
@@ -306,7 +325,7 @@ fn drafted_texts_are_the_plain_ones() {
                 (seat + round) % (DRAFTS + 1)
             }
         };
-        let (texts, pace) = drafted(&mut target, &prompts[..seats], COUNT, depth);
+        let (texts, pace) = drafted(&mut target, &prompts[..seats], COUNT, ends, depth);
         for (seat, (text, known)) in texts.iter().zip(&known).enumerate() {
             assert_eq!(
                 text,
@@ -316,22 +335,24 @@ fn drafted_texts_are_the_plain_ones() {
             );
         }
         println!(
-            "{seats} seats: {COUNT} tokens each in {} rounds",
+            "{seats} seats, ended by the head {ends}: {COUNT} tokens each in {} rounds",
             pace.rounds
         );
     }
-    let seats = drafting(&mut target, &prompts);
-    let runs = seats
-        .iter()
-        .enumerate()
-        .map(|(seat, own)| run_of(seat, own, 1 + seat % DRAFTS));
-    let runs = runs.collect::<Vec<_>>();
-    let together = target.draft(&runs).unwrap();
-    for (run, together) in runs.iter().zip(&together) {
-        let alone = target.draft(std::slice::from_ref(run)).unwrap();
-        assert_eq!(alone[0], *together, "seat {}", run.seat);
+    // A draft's rows take the places of the oldest ones in a full ring, so each side drafts behind prompts read anew.
+    let [alone, together] = [1, MOST_STEP_SEATS].map(|beside| {
+        let seats = drafting(&mut target, &prompts);
+        let runs = seats
+            .iter()
+            .enumerate()
+            .map(|(seat, own)| run_of(seat, own, 1 + seat % DRAFTS, seat % 2 == 0));
+        let runs = runs.collect::<Vec<_>>();
+        let told = runs.chunks(beside).map(|runs| target.draft(runs).unwrap());
+        told.collect::<Vec<_>>().concat()
+    });
+    for (seat, (alone, together)) in alone.iter().zip(&together).enumerate() {
+        assert_eq!(alone, together, "seat {seat}");
     }
-    assert!(seats.iter().all(|own| !own.prompt.is_empty()));
 }
 
 /// How many scripts a run with uneven depths builds, and what one costs the host.
@@ -346,7 +367,7 @@ fn uneven_drafts_build_scripts() {
         for _ in 0..2 {
             target.steps.built = Default::default();
             let uneven = |seat: usize, round: usize| (seat * 5 + round * 3) % (DRAFTS + 1);
-            let (_, pace) = drafted(&mut target, &prompts, 64, uneven);
+            let (_, pace) = drafted(&mut target, &prompts, 64, false, uneven);
             let (built, took) = target.steps.built;
             println!(
                 "diagnostic: {seats} seats, uneven: {built} scripts built in {} rounds, {:.2} ms each, {:.2} ms a round of {:.2} ms",
@@ -359,26 +380,29 @@ fn uneven_drafts_build_scripts() {
     }
 }
 
-/// How fast seats decode with drafts of three and without, over a text the model goes on with.
+/// How fast seats decode by the depth of their drafts, over a text the model goes on with, and where the head ends them. The
+/// rounds that every seat is in count, those behind a seat's end do not.
 #[test]
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn the_pace_of_drafts() {
     const COUNT: usize = 160;
     let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
-    for seats in [1, 2, 4, 8, 32] {
+    for seats in [1, 2, 4, 8, 16, 32] {
         let prompts = (0..seats)
             .map(|seat| own(seat, 400 + 11 * seat))
             .collect::<Vec<_>>();
-        for depth in 1..=DRAFTS {
-            let (texts, pace) = drafted(&mut target, &prompts, COUNT, |_, _| depth);
-            let tokens = texts.iter().map(Vec::len).sum::<usize>() as f64;
-            let each = |time: Duration| time.as_secs_f64() * 1e3 / pace.rounds as f64;
+        let arms = (1..=DRAFTS).map(|depth| (depth, false));
+        let arms = arms.chain([(DRAFTS.min(3), true), (DRAFTS, true)]);
+        for (depth, ends) in arms.filter(|(depth, _)| seats * (1 + depth) <= MOST_STEP_ROWS) {
+            let (_, pace) = drafted(&mut target, &prompts, COUNT, ends, |_, _| depth);
+            let tokens = pace.tokens as f64;
+            let each = |time: Duration| time.as_secs_f64() * 1e3 / pace.full as f64;
             println!(
-                "diagnostic: {seats} seats, {depth} deep: {:.1} tok/s, {:.2} tokens a round and seat, draft {:.2} ms, verify {:.2} ms, round {:.2} ms",
+                "diagnostic: {seats} seats, {depth} deep, ended by the head {ends}: {:.1} tok/s, {:.2} tokens a round and seat, draft {:.2} ms, verify {:.2} ms, round {:.2} ms",
                 tokens / pace.whole.as_secs_f64(),
-                tokens / pace.rounds as f64 / seats as f64,
+                tokens / pace.full as f64 / seats as f64,
                 each(pace.draft),
-                each(pace.verify),
+                each(pace.whole - pace.draft),
                 each(pace.whole),
             );
         }
@@ -462,11 +486,11 @@ fn the_stages_of_drafts() {
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
     let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
-    for (seats, depth) in [(1, 3), (8, 1), (32, 1), (32, 3)] {
+    for (seats, depth) in [(1, 3), (8, 1), (16, 1), (16, 2), (32, 1)] {
         let prompts = (0..seats)
             .map(|seat| own(seat, 400 + 11 * seat))
             .collect::<Vec<_>>();
-        let (_, pace) = drafted(&mut target, &prompts, 40, |seat, round| {
+        let (_, pace) = drafted(&mut target, &prompts, 40, false, |seat, round| {
             if (seat, round) == (0, 10) {
                 eprintln!("ROUND seats={seats} depth={depth}");
                 crate::kernels::restart_gpu_stamps();

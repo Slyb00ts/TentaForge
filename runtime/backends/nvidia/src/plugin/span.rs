@@ -2890,15 +2890,29 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn submit_greedy(
+    /// A span's and a group's drawn rounds are asked for unchained.
+    fn draws_chained(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::draws_chained(&**engine),
+            Self::Dense(engine) => StepEngine::draws_chained(&**engine),
+            Self::Stream(engine) => StepEngine::draws_chained(&**engine),
+            Self::Nano(engine) => StepEngine::draws_chained(&**engine),
+            _ => false,
+        }
+    }
+
+    fn submit_picks(
         &mut self,
         rows: &[StepRow],
         chain: Option<crate::engine::ChainPlan>,
+        draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         slot: usize,
     ) -> Result<crate::engine::CardStepFlight, EngineError> {
         match self {
-            Self::Card(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
-            Self::Dense(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
+            Self::Card(engine) => StepEngine::submit_picks(&mut **engine, rows, chain, draws, slot),
+            Self::Dense(engine) => {
+                StepEngine::submit_picks(&mut **engine, rows, chain, draws, slot)
+            }
             Self::DenseGroup(group) => group.told(|engine| {
                 engine.submit_greedy(
                     rows,
@@ -2906,29 +2920,33 @@ impl StepEngine for NvidiaResidentEngine {
                     slot,
                 )
             }),
-            Self::Stream(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
-            Self::StreamSpan(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
-            Self::StreamGroup(engine) => {
-                StepEngine::submit_greedy(&mut engine.engine, rows, chain, slot)
+            Self::Stream(engine) => {
+                StepEngine::submit_picks(&mut **engine, rows, chain, draws, slot)
             }
-            Self::Nano(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
+            Self::StreamSpan(engine) => {
+                StepEngine::submit_picks(&mut **engine, rows, chain, draws, slot)
+            }
+            Self::StreamGroup(engine) => {
+                StepEngine::submit_picks(&mut engine.engine, rows, chain, draws, slot)
+            }
+            Self::Nano(engine) => StepEngine::submit_picks(&mut **engine, rows, chain, draws, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }
 
-    fn collect_greedy(
+    fn collect_picks(
         &self,
         flight: &crate::engine::CardStepFlight,
         slot: usize,
     ) -> Result<Vec<[u32; 4]>, EngineError> {
         match self {
-            Self::Card(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
-            Self::Dense(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
+            Self::Card(engine) => StepEngine::collect_picks(&**engine, flight, slot),
+            Self::Dense(engine) => StepEngine::collect_picks(&**engine, flight, slot),
             Self::DenseGroup(group) => group.engine.collect_greedy(flight, slot),
-            Self::Stream(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
-            Self::StreamSpan(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
-            Self::Nano(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
-            Self::StreamGroup(engine) => StepEngine::collect_greedy(&engine.engine, flight, slot),
+            Self::Stream(engine) => StepEngine::collect_picks(&**engine, flight, slot),
+            Self::StreamSpan(engine) => StepEngine::collect_picks(&**engine, flight, slot),
+            Self::Nano(engine) => StepEngine::collect_picks(&**engine, flight, slot),
+            Self::StreamGroup(engine) => StepEngine::collect_picks(&engine.engine, flight, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }

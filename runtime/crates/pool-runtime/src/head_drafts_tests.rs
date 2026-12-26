@@ -435,8 +435,8 @@ fn a_prompt_leaves_its_last_rows() {
     own.note_prompt_end(Some(5_000));
     assert_eq!(own.reads(true, &(0..2_048), 2_048), 0);
     assert_eq!(
-        own.reads(true, &(4_096..4_800), 2_048),
-        4_800 - (5_000 - READ_ROWS)
+        own.reads(true, &(2_048..4_096), 2_048),
+        4_096 - (5_000 - READ_ROWS)
     );
     assert_eq!(own.reads(true, &(4_800..5_000), 2_048), 200);
     assert_eq!(own.reads(true, &(4_800..5_000), 64), 64);

@@ -1495,10 +1495,15 @@ impl StepEngine for CudaNanoEngine {
         false
     }
 
-    fn submit_greedy(
+    fn draws_chained(&self) -> bool {
+        true
+    }
+
+    fn submit_picks(
         &mut self,
         rows: &[StepRow],
         chain: Option<ChainPlan>,
+        draws: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
         slot: usize,
     ) -> Result<CardStepFlight, EngineError> {
         self.answered = Answered::Nothing;
@@ -1512,12 +1517,12 @@ impl StepEngine for CudaNanoEngine {
         // the span knows its rounds by their slot, so the flight's own events are never recorded
         let card = self.span.card(0).ok_or("a round on no card")?;
         let flight = CardStepFlight::new(card.create_event()?, card.create_event()?, rows.len());
-        self.span.submit(&round, slot)?;
+        self.span.submit(&round, draws, slot)?;
         self.sees_flight(&round, slot);
         Ok(flight)
     }
 
-    fn collect_greedy(
+    fn collect_picks(
         &self,
         _flight: &CardStepFlight,
         slot: usize,

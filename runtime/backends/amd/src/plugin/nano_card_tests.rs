@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::executor;
+use super::host_tier_card_tests::share;
 use super::nano::tests::plan_with;
 use super::vision_card_tests::{Host, Resident, argmax};
 use crate::kernels::nemochonk::device_tests::{ANSWERS, SEAT, digest, story};
@@ -14,7 +15,7 @@ use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
     ArtifactRepr, BatchedStepRepr, CommitVerifiedRepr, ContentHashRepr, KvBlockBytesRepr,
     ModelHandle, ModelLoadContextRepr, ModelShapeRepr, MutSliceRepr, PrecisionRoleRepr as Role,
-    SeatContextRepr, SliceRepr, StreamingWindowRepr, TensorCompositionRepr,
+    SeatContextRepr, SliceRepr, SnapshotStoreRepr, StreamingWindowRepr, TensorCompositionRepr,
     TensorPlacementQueryRepr, TensorPlacementRepr, VerifyRunInput, WorkingSetRepr, WorkspaceHandle,
     WorkspacePolicyRepr, admit_tensor_placement, precision_role,
 };
@@ -448,6 +449,56 @@ fn the_pair_answers_through_the_plugins_words() {
         );
     }
 
+    // A handle holds what a seat has read, and another seat goes on from it with the bits of the whole prompt. With no
+    // budget for its page a publication is a miss.
+    let kept = 192;
+    host.fresh_seat(&pair, 0, window);
+    host.prompt(&pair, 0, &ids[..kept], WORD, vocabulary)
+        .expect("the prefix");
+    let handle = |host: &Host, slot: u32| share(host, &pair, slot, 11, kept as u64);
+    let given = handle(&host, 0);
+    assert_eq!(host.adapter.publish_prefix(&given).expect("a miss"), 0);
+    host.adapter
+        .set_snapshot_budget(&seat, 1 << 30)
+        .expect("a budget for the pages");
+    let store = host.adapter.get_snapshot_store(&seat).expect("a store");
+    eprintln!("diagnostic: {store:?}");
+    let flags =
+        SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT | SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS;
+    assert_eq!(
+        (store.grid_positions, store.flags, store.held),
+        (32, flags, 0)
+    );
+    // the exact products keep no state inside a pass
+    let inside = share(&host, &pair, 0, 12, kept as u64 - 32);
+    assert_eq!(host.adapter.publish_prefix(&inside).expect("a miss"), 0);
+    assert_eq!(host.adapter.publish_prefix(&given).expect("a handle"), 1);
+    for slot in [last, 0] {
+        host.fresh_seat(&pair, slot, window);
+        let taken = handle(&host, slot);
+        let attached = host.adapter.attach_prefix(&taken).expect("the handle");
+        assert_eq!(attached, kept as u64);
+        let mut answers = Vec::new();
+        for (at, &id) in ids.iter().enumerate().skip(kept) {
+            answers = host
+                .step(&pair, slot, id, at as u64, vocabulary)
+                .expect("a step behind the handle");
+        }
+        assert_eq!(digest(&answers), digest(&whole), "slot {slot}");
+    }
+    let dropped = tenta_device::plugin::repr::PrefixShareRepr {
+        positions: 0,
+        ..given
+    };
+    assert_eq!(host.adapter.drop_prefix(&dropped).expect("a drop"), 1);
+    assert_eq!(
+        host.adapter
+            .get_snapshot_store(&seat)
+            .expect("a store")
+            .held,
+        0
+    );
+
     host.adapter
         .unload_region(pair.executable)
         .expect("the executable goes");
@@ -567,11 +618,14 @@ fn verified(
 /// Drafts of the prediction head, verified and committed by a host's words, end in the texts of plain steps: seats of
 /// mixed lengths that draft to uneven depths, one of them across position 2,048, where a draft may be wrong and a commit
 /// keep a part of its run. A seat that was let go drafts nothing until its next request, a verify that does not start where
-/// its seat stands or that finds the seat's last rows waiting moves nothing, and a pair whose head was taken away steps on without one.
+/// its seat stands or that finds the seat's last rows waiting moves nothing, a seat that goes on from a prefix handle drafts
+/// behind its first new rows, and a pair whose head was taken away steps on without one.
 #[test]
 #[ignore = "opens /dev/kfd on both R9700s and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn the_pair_drafts_through_the_plugins_words() {
     const WINDOW: u64 = 4096;
+    // The pool has no more blocks than the seats' windows need, so three seats leave some for the handle.
+    const PROMISED: u64 = 3072;
     const COUNT: usize = 48;
     const DEPTH: usize = 3;
     let path = std::path::Path::new(tenta_test_models::path(DRAFTED_FILE));
@@ -611,7 +665,7 @@ fn the_pair_drafts_through_the_plugins_words() {
     let vocabulary = tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
     let prompts = [story(2030), story(701), story(60)];
     let prompted = |host: &mut Host, slot: usize| {
-        host.fresh_seat(&pair, slot as u32, WINDOW);
+        host.fresh_seat(&pair, slot as u32, PROMISED);
         let row = host.prompt(&pair, slot as u32, &prompts[slot], WORD, vocabulary);
         argmax(&row.expect("a prompt"))
     };
@@ -631,8 +685,35 @@ fn the_pair_drafts_through_the_plugins_words() {
         }
     }
 
-    // The head beside it.
+    // The state inside the last pass, at the one point the prompt's end names, is a handle, and no other point is one.
     let target = host.seat(&pair, 0);
+    host.adapter
+        .set_snapshot_budget(&target, 1 << 30)
+        .expect("a budget for the pages");
+    let store = host.adapter.get_snapshot_store(&target).expect("a store");
+    let flags = SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT;
+    let flags = flags | SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS;
+    assert_eq!((store.grid_positions, store.flags), (32, flags));
+    let whole = &prompts[0];
+    let inside = tenta_schedule::nemochonk::kept_snapshot(whole.len() as u64);
+    let inside = inside.expect("a long prompt");
+    prompted(&mut host, 0);
+    let elsewhere = share(&host, &pair, 0, 13, inside - 32);
+    assert_eq!(host.adapter.publish_prefix(&elsewhere).expect("a miss"), 0);
+    let given = share(&host, &pair, 0, 14, inside);
+    assert_eq!(host.adapter.publish_prefix(&given).expect("a handle"), 1);
+    host.fresh_seat(&pair, 2, PROMISED);
+    let taken = share(&host, &pair, 2, 14, inside);
+    let attached = host.adapter.attach_prefix(&taken).expect("the handle");
+    assert_eq!(attached, inside);
+    let rest = &whole[inside as usize..];
+    let row = host.prefill(&pair, 2, inside, rest, true, vocabulary);
+    let row = row.expect("the rest of the prompt").expect("its row");
+    host.fresh_seat(&pair, 0, PROMISED);
+    let cold = host.prompt(&pair, 0, whole, WORD, vocabulary);
+    assert_eq!(digest(&row), digest(&cold.expect("the prompt")));
+
+    // The head beside it.
     assert!(
         host.adapter
             .draft(pair.executable, &target, 0, &mut [0; DEPTH])
@@ -722,6 +803,29 @@ fn the_pair_drafts_through_the_plugins_words() {
     let first = prompted(&mut host, 0);
     assert_eq!(first, plain[0][0]);
     assert!(!drafted(&mut host, &pair, 0, first, DEPTH).is_empty());
+
+    // A seat that goes on from the handle drafts behind its few new rows, and its last request does not matter.
+    for let_go in [false, true] {
+        let seat = host.seat(&pair, 2);
+        if let_go {
+            host.adapter.let_go_drafting(&seat).expect("let go");
+        }
+        host.fresh_seat(&pair, 2, PROMISED);
+        assert_eq!(host.adapter.attach_prefix(&taken).expect("it"), inside);
+        let row = host.prefill(&pair, 2, inside, rest, true, vocabulary);
+        let first = argmax(&row.expect("the rest of the prompt").expect("its row"));
+        assert_eq!(first, plain[0][0]);
+        let drafts = drafted(&mut host, &pair, 2, first, DEPTH);
+        assert!(!drafts.is_empty(), "let go before: {let_go}");
+    }
+    let dropped = tenta_device::plugin::repr::PrefixShareRepr {
+        positions: 0,
+        ..given
+    };
+    assert_eq!(host.adapter.drop_prefix(&dropped).expect("a drop"), 1);
+    host.adapter
+        .set_snapshot_budget(&target, 0)
+        .expect("no handle is left");
 
     // The head taken away. The seats step on.
     let nobody = SeatContextRepr {

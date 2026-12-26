@@ -2162,9 +2162,33 @@ fn the_planes_of_a_block_do_not_touch() {
 
 /// **A block's rows are convolved and stepped once each, in parts, and no part writes over convolved rows that are still
 /// read**: the delta rule of a part reads what the convolution of the stage before wrote, beside the convolution of the next.
+/// Of a run whose state is kept, the past rows and the matrices are copied behind the packets of its rows in front of that
+/// point, and never beside a packet that writes them.
 #[test]
 fn a_recurrence_walks_its_rows_in_parts() {
-    let runs = [1, 2 * PART_ROWS + 88, PART_ROWS];
+    let long = 2 * PART_ROWS + 88;
+    walks_in_parts([(1, None), (long, None), (PART_ROWS, None)]);
+    for kept in [
+        1,
+        88,
+        PART_ROWS - 1,
+        PART_ROWS,
+        PART_ROWS + 1,
+        2 * PART_ROWS,
+        long - 1,
+        long,
+    ] {
+        walks_in_parts([(1, None), (long, Some(kept)), (PART_ROWS, None)]);
+        walks_in_parts([
+            (1, Some(1)),
+            (long, Some(kept)),
+            (PART_ROWS, Some(PART_ROWS / 2)),
+        ]);
+    }
+}
+
+fn walks_in_parts(asked: [(usize, Option<usize>); 3]) {
+    let runs = asked.map(|(rows, _)| rows);
     let total = runs.iter().sum::<usize>();
     let heads = 0..12;
     let planes = HeadPlanes::stepped(&heads, total);
@@ -2173,17 +2197,19 @@ fn a_recurrence_walks_its_rows_in_parts() {
         ordinal: 0,
         inputs: Default::default(),
         planes: 1 << 40,
-        history: 0,
+        history: 1 << 20,
         state: 0,
         conv: 4096,
         gain: 8192,
     };
-    let mut end = 0;
-    let seats = runs.map(|rows| {
+    let (mut end, mut run) = (0, 0);
+    let seats = asked.map(|(rows, kept)| {
         end += rows;
+        run += 1;
         SeatRows {
             rows: end - rows..end,
             entry: end as u64,
+            kept: kept.map(|rows| KeptState { rows, run: run - 1 }),
         }
     });
     let to = Lines {
@@ -2217,7 +2243,33 @@ fn a_recurrence_walks_its_rows_in_parts() {
     };
     let mut convolved = vec![None; total];
     let (mut mixed, mut stepped) = (vec![0; total], vec![0; total]);
+    let mut copied = 0;
     for stage in &stages {
+        // Of each seat with a kept state: how many of its rows the past ones and the matrices have, and what this stage does.
+        for seat in seats.iter().filter(|seat| seat.kept.is_some()) {
+            let kept = seat.kept.unwrap();
+            let done = |rows: &[usize]| rows[seat.rows.clone()].iter().sum::<usize>();
+            let copies = stage
+                .iter()
+                .filter(|packet| packet.program == Program::CopyFlat);
+            for packet in copies {
+                let [to, from] = [0, 8].map(|at| RecordPoint::of(word(packet, at)).unwrap());
+                if from.run != kept.run {
+                    continue;
+                }
+                assert_eq!((to.run, to.kept, from.kept), (kept.run, true, false));
+                assert_eq!(to.offset, from.offset);
+                copied += 1;
+                let (program, rows) = if from.offset == home.history {
+                    (Program::NanoRowsMix, done(&mixed))
+                } else {
+                    (Program::NanoDelta, done(&stepped))
+                };
+                assert_eq!(rows, kept.rows, "the rows in the copy");
+                let mut beside = stage.iter().filter(|packet| packet.program == program);
+                assert!(beside.all(|packet| word(packet, 0x10) != seat.entry));
+            }
+        }
         let of = |program: Program| {
             stage
                 .iter()
@@ -2249,6 +2301,10 @@ fn a_recurrence_walks_its_rows_in_parts() {
         }
     }
     assert!(mixed.iter().chain(&stepped).all(|times| *times == 1));
+    let kept = asked.iter().filter(|(_, kept)| kept.is_some()).count();
+    assert_eq!(copied, 2 * kept);
+    // a kept state costs a part more at most, and the stage in which the matrices are copied
+    assert!(stages.len() <= 2 + 3 + 1 + 2 * usize::from(kept > 0));
 }
 
 #[test]

@@ -2314,7 +2314,7 @@ pub(crate) fn stated_seat_records(
 /// **Whether `backend` takes a snapshot of a GDP model's seat** (NemoChonk Nano: groups 28 and 29 for it), so the host keeps
 /// its prompts' prefixes and a store for the pages. A backend joins with the words that take one and give it back.
 pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
-    backend.is_nvidia() || backend.is_apple_gpu()
+    backend.is_nvidia() || backend.is_apple_gpu() || matches!(backend, Backend::Amd)
 }
 
 /// **Whether `backend` draws a model's recurrent snapshot pages from the one byte budget `P`** (the coordinator's ruling of
@@ -3123,9 +3123,9 @@ fn draft_rounds(
 }
 
 /// **Whether the drafter ends a draft by itself where it is unsure**
-/// ([`tenta_serving::concurrent::BackendRules::drafter_ends_drafts`]): NemoChonk Nano's prediction head on the targets that
-/// NVIDIA's own table names (`nano_head_ends_drafts`) and on the Apple GPU, whose device ends the draft inside its one command
-/// buffer, and nowhere else.
+/// ([`tenta_serving::concurrent::BackendRules::drafter_ends_drafts`]): NemoChonk Nano's prediction head on AMD's pair, where a
+/// pass behind the end is never sent, on the targets that NVIDIA's own table names (`nano_head_ends_drafts`) and on the Apple
+/// GPU, whose device ends the draft inside its one command buffer, and nowhere else.
 fn drafter_ends_drafts(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -3139,6 +3139,7 @@ fn drafter_ends_drafts(
         Backend::AppleGpu => true,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => tenta_backend_nvidia::plugin::nano_head_ends_drafts(compute_capability),
+        Backend::Amd => true,
         _ => {
             let _ = compute_capability;
             false
@@ -11630,7 +11631,10 @@ mod pass_rules_tests {
         let ends = |backend, shape, table, capability| {
             drafter_ends_drafts(backend, &hybrid(shape, table), capability)
         };
-        assert!(!ends(Backend::Amd, &nano, table, None));
+        assert!(ends(Backend::Amd, &nano, table, None));
+        assert!(!ends(Backend::Amd, &shape, table, None));
+        assert!(!ends(Backend::Amd, &nano, DrafterTable::None, None));
+        assert!(!ends(Backend::Cpu, &nano, table, None));
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             assert!(ends(Backend::AppleGpu, &nano, table, None));

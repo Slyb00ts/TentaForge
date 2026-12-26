@@ -387,6 +387,7 @@ impl BackendRefusal for NvidiaRefusal {
             | R::DeviceAllocationLive { .. }
             | R::DrafterLent { .. }
             | R::StepInFlight(_)
+            | R::ChainedPicksAbsent
             | R::SeatInUse(_)
             | R::VerifyLanesFull { .. }
             | R::VerifyPassesPending { .. }
@@ -568,6 +569,12 @@ mod tests {
         assert_eq!(
             code(NvidiaRefusal::StepInFlight("one plain step")),
             Some(Reason::OTHER)
+        );
+        // (ABI 70: the host latches the model on this whole sentence, so it crosses uncut)
+        assert_eq!(code(NvidiaRefusal::ChainedPicksAbsent), Some(Reason::OTHER));
+        assert_eq!(
+            NvidiaRefusal::ChainedPicksAbsent.to_string(),
+            tenta_device::plugin::repr::CHAINED_PICKS_ABSENT
         );
         assert_eq!(
             code(NvidiaRefusal::VerifyLanesFull { lanes: 3 }),

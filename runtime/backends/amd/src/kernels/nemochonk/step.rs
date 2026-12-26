@@ -19,9 +19,9 @@ use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS};
 
-/// The most rows of one step: a next token of each of [`MOST_STEP_SEATS`] seats, and three drafts behind it.
+/// The most rows of one round: a next token of as many seats, or of [`MOST_STEP_SEATS`] and three drafts behind each.
 pub(crate) const MOST_STEP_ROWS: usize = 128;
-/// The most seats of one step.
+/// The most seats of one verify, and of a round whose rows all go to the host whole.
 pub(crate) const MOST_STEP_SEATS: usize = 32;
 /// Waves of one head in the delta rule.
 pub(super) const HEAD_WAVES: usize = 16;
