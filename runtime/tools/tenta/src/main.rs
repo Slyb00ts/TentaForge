@@ -6733,11 +6733,11 @@ fn plan_at_the_widest_word<T>(
 /// # Errors
 ///
 /// `plan_at`'s refusal not for room, or its refusal at no word.
-fn plan_at_the_widest_run<T>(
-    runs: &[usize],
-    mut plan_at: impl FnMut(usize) -> io::Result<(T, bool)>,
-) -> io::Result<(T, usize)> {
-    for &word in runs {
+fn plan_at_the_widest_run<T, W: Copy + Default>(
+    runs: impl IntoIterator<Item = W>,
+    mut plan_at: impl FnMut(W) -> io::Result<(T, bool)>,
+) -> io::Result<(T, W)> {
+    for word in runs {
         match plan_at(word) {
             Ok((planned, true)) => return Ok((planned, word)),
             Ok((_, false)) => {}
@@ -6746,7 +6746,7 @@ fn plan_at_the_widest_run<T>(
         }
         memory_ceiling::clear_store_defaults();
     }
-    plan_at(0).map(|(planned, _)| (planned, 0))
+    plan_at(W::default()).map(|(planned, _)| (planned, W::default()))
 }
 
 /// Whether a pool cut to a budget holds one request of a model's whole window of `positions` beside its seat's records; a
@@ -15778,13 +15778,22 @@ fn execute_admitted_server(
         } else {
             &[]
         };
+        let copies = precision::asks_the_span_copy();
         let chosen_run = std::cell::Cell::new(None);
         let mut plan = || {
             if runs.is_empty() {
                 return plan_the_words();
             }
-            let (planned, word) = plan_at_the_widest_run(runs, |word| {
+            // the copy of the dense projections goes first where the ceiling is small: the widest run gives a prompt more
+            let widest = runs.first().filter(|_| copies).map(|&word| (word, true));
+            let runs = widest
+                .into_iter()
+                .chain(runs.iter().map(|&word| (word, false)));
+            let (planned, chosen) = plan_at_the_widest_run(runs, |(word, copy)| {
                 precision::cut_the_prompt_word(backend::prefill_chunk_tokens(), word);
+                if copies {
+                    precision::keep_the_span_copy(copy);
+                }
                 let planned = plan_the_words()?;
                 // (a window cut for the word's scratch is no whole window)
                 let holds = planned_window.get() == declared_window
@@ -15797,7 +15806,7 @@ fn execute_admitted_server(
                     )?;
                 Ok((planned, holds))
             })?;
-            chosen_run.set(Some(word));
+            chosen_run.set(Some(chosen));
             Ok(planned)
         };
         // **an unwritten drafter is left out before a start is refused**, as the one-shot road does (the review of
@@ -15841,9 +15850,9 @@ fn execute_admitted_server(
                 chosen.holds_the_window
             );
         }
-        if let Some(word) = chosen_run.get() {
+        if let Some((word, copy)) = chosen_run.get() {
             println!(
-                "tenta prompt_run model={} word={word} widest={} window={cut_window} rule=a-window-beside-it",
+                "tenta prompt_run model={} word={word} widest={} span_copy={copy} window={cut_window} rule=a-window-beside-it",
                 admitted[0].0.name,
                 runs.first().copied().unwrap_or(word)
             );
@@ -23028,6 +23037,14 @@ fn precision_of(
                 &resolved,
                 backend::weight_copy_scope(arguments.backend, &classes),
             )
+        {
+            precision::insert_in_role_order(&mut plan, entry);
+        }
+        // Nano's prompts read their dense projections from a copy with one scale for 128 columns on the cards of the table
+        if arguments.member.is_none()
+            && arguments.devices.len() <= 1
+            && backend::nano_copies_spans(arguments.backend, &classes)
+            && let Some(entry) = precision::span_copy_entry(&plan)
         {
             precision::insert_in_role_order(&mut plan, entry);
         }
@@ -36908,7 +36925,7 @@ mod ",
         // the scratch of a run of so many rows beside a pool of `left` that has to hold ten, and has to hold one to start
         let start = |left: usize| {
             let mut asked = Vec::new();
-            let planned = plan_at_the_widest_run(&[8_192, 4_096], |word| {
+            let planned = plan_at_the_widest_run([8_192, 4_096], |word| {
                 asked.push(word);
                 let pool = left.checked_sub(word / 1_024).filter(|pool| *pool > 0);
                 pool.map(|pool| (pool, pool >= 10)).ok_or_else(room)
@@ -36920,8 +36937,22 @@ mod ",
         assert_eq!(start(13), (Some((13, 0)), vec![8_192, 4_096, 0]));
         assert_eq!(start(1), (Some((1, 0)), vec![8_192, 4_096, 0]));
         assert_eq!(start(0).0, None, "the start itself has no room");
+        // the copy of the prompt's projections goes before the run is narrowed
+        let runs = [(8_192, true), (8_192, false), (4_096, false)];
+        let start = |left: usize| {
+            let planned = plan_at_the_widest_run(runs, |(word, copy)| {
+                let pool = left.checked_sub(word / 1_024 + 4 * usize::from(copy));
+                let pool = pool.filter(|pool| *pool > 0);
+                pool.map(|pool| (pool, pool >= 10)).ok_or_else(room)
+            });
+            planned.unwrap().1
+        };
+        assert_eq!(
+            [22, 21, 17, 13].map(start),
+            [runs[0], runs[1], runs[2], (0, false)]
+        );
         let mut asked = 0;
-        let lost = plan_at_the_widest_run(&[8_192, 4_096], |_| -> io::Result<((), bool)> {
+        let lost = plan_at_the_widest_run([8_192, 4_096], |_: usize| -> io::Result<((), bool)> {
             asked += 1;
             Err(io::Error::other("the card is lost"))
         });

@@ -2876,12 +2876,13 @@ impl Models {
                 .find(|entry| entry.role == tenta_device::plugin::repr::precision_role::WEIGHT_COPY)
         {
             entry.encoding = crate::plugin::precision::PLAN_Q8_BLOCKS;
-            entry.parameters = [
-                u64::from(crate::plugin::precision::PLAN_BF16),
-                record.weight_copy,
-                0,
-                0,
-            ];
+            let from = match record.weight_copy {
+                tenta_device::plugin::repr::precision_role::WEIGHT_COPY_PROMPT => {
+                    crate::plugin::precision::PLAN_Q8_BLOCKS
+                }
+                _ => crate::plugin::precision::PLAN_BF16,
+            };
+            entry.parameters = [u64::from(from), record.weight_copy, 0, 0];
         }
         // the account cap the plan named (ABI 52) is echoed beside the accounting
         if let Some(cap) = record.account_cap

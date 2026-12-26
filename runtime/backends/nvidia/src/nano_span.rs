@@ -2143,7 +2143,7 @@ mod tests {
                 let plan = NanoSeatPlan {
                     coded_prompt: true,
                     coded_turns: true,
-                    turned_downs: false,
+                    copies: crate::nano_arena::NanoCopies::default(),
                     tries: true,
                     ends: Some(ends.to_vec()),
                     slices,

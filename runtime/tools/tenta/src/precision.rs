@@ -636,11 +636,55 @@ pub(crate) fn weight_copy_entry(resolved: &Resolved, table: Option<u64>) -> Opti
     ))
 }
 
-/// **The `weight_copy=` word of a run's precision line**: `q8` where the plan asks the load-time `Q8_0` copy of the head
+/// **The `weight-copy` entry of a prompt that reads codes from a copy with one scale for 128 columns** (role 26 over
+/// `Q8_0` blocks, ADR-0050 amendment of 2026-12-26 on one scale a span): PREFERRED, for a plan whose prompt reads INT8
+/// activations; an exact prompt reads the file's own blocks.
+#[must_use]
+pub(crate) fn span_copy_entry(plan: &[Role]) -> Option<Role> {
+    let coded = |entry: &Role| entry.role == role::PROMPT_ACTIVATION && entry.encoding == Q8_BLOCKS;
+    plan.iter().any(coded).then(|| {
+        Role::request(
+            role::WEIGHT_COPY,
+            Role::PREFERRED,
+            Q8_BLOCKS,
+            [u64::from(Q8_BLOCKS), role::WEIGHT_COPY_PROMPT, 0, 0],
+        )
+    })
+}
+
+/// Whether the plan of the model that is loading asks the copy of [`span_copy_entry`].
+pub(crate) fn asks_the_span_copy() -> bool {
+    let plan = plan_of_model(selected());
+    plan.is_some_and(|plan| plan.iter().any(is_span_copy))
+}
+
+/// Keeps the copy of [`span_copy_entry`] in the plan of the model that is loading, or leaves it out: it takes room beside the
+/// weights, which a small ceiling has other uses for.
+pub(crate) fn keep_the_span_copy(kept: bool) {
+    replan(false, |current| {
+        let mut plan: Vec<_> = current
+            .iter()
+            .copied()
+            .filter(|e| !is_span_copy(e))
+            .collect();
+        if let Some(entry) = span_copy_entry(&plan).filter(|_| kept) {
+            insert_in_role_order(&mut plan, entry);
+        }
+        plan
+    });
+}
+
+fn is_span_copy(entry: &Role) -> bool {
+    entry.role == role::WEIGHT_COPY && entry.parameters[1] == role::WEIGHT_COPY_PROMPT
+}
+
+/// **The `weight_copy=` word of a run's precision line**: `spans` where a prompt reads its projections from a copy with one scale
+/// for 128 columns, `q8` where the plan asks the load-time `Q8_0` copy of the head
 /// alone, `q8-layers` where it asks the layers' matrices too, `native` where it asks none.
 #[must_use]
 pub(crate) fn weight_copy_word(plan: &[Role]) -> &'static str {
     match plan.iter().find(|entry| entry.role == role::WEIGHT_COPY) {
+        Some(entry) if is_span_copy(entry) => "spans",
         Some(entry) if entry.parameters[1] & role::WEIGHT_COPY_LAYER_MATRICES != 0 => "q8-layers",
         Some(_) => "q8",
         None => "native",

@@ -100,7 +100,7 @@ fn holds_some(
 #[ignore = "opens card 0"]
 fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
     let mut bench = Bench::open();
-    for weights in ALL {
+    for weights in ALL.into_iter().chain([Int8Weights::Spans]) {
         let table = tabled(&bench, weights);
         for (k, n) in [
             (768, 3072),
@@ -607,6 +607,26 @@ fn rows_are_coded_as_the_host_codes_them_and_no_number_is_raised() {
     }
 }
 
+/// The copy with one scale a span has the host definition's bytes, over matrices of a prompt's shapes.
+#[test]
+#[ignore = "opens card 0"]
+fn a_copy_with_one_scale_a_span_has_the_hosts_bytes() {
+    let mut bench = Bench::open();
+    let module = bench.load(&int8_spans(bench.target).unwrap());
+    for [columns, rows] in [[768, 3072], [3072, 224], [12288, 131]] {
+        let file = bench.noise.matrix(Int8Weights::Q8_0, [rows, columns]);
+        let own = spanned(&file, columns);
+        let bank = bench.buffer(&file);
+        let shape = [columns, rows].map(|n| n as u32);
+        let grid = int8_spans_grid(shape).unwrap();
+        let answer = bench.answer(own.len(), |to| {
+            let args = [Arg::Ptr(&bank), Arg::View(to), Arg::U32(shape[0])];
+            module.launch(&grid, &args, None).unwrap();
+        });
+        assert!(answer == own, "[{rows}, {columns}]");
+    }
+}
+
 /// Milliseconds of one of `runs` launches. The first settles clocks and code, then the queue holds only this kernel.
 fn time(bench: &Bench, runs: usize, run: &dyn Fn(usize)) -> f64 {
     run(runs - 1);
@@ -629,6 +649,7 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
     let mut bench = Bench::open();
     for (weights, k, n) in [
         (Int8Weights::Q8_0, 3072, 9216),
+        (Int8Weights::Spans, 3072, 9216),
         (Int8Weights::Q6K, 3072, 9216),
         (Int8Weights::Q6K, 3072, 1536),
         (Int8Weights::Q6K, 12288, 3072),
@@ -642,7 +663,10 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
         let runs = COLD.div_ceil(stored.len()).max(4);
         let copies: Vec<_> = (0..runs).map(|_| bench.buffer(&stored)).collect();
         let x = bench.noise.row(most * k);
-        let input = bench.buffer(&coded(&x, k));
+        // the widest tile reads whole ones, behind the last token too
+        let mut rows = coded(&x, k);
+        rows.resize(rows.len() + 192 * int8_row_bytes(k), 0);
+        let input = bench.buffer(&rows);
         let out = bench.card.alloc(4 * n * most).unwrap();
         let widest = weights.widest(bench.target, Int8Out::Plain);
         // short blocks in the tile that holds them, a long one in every tile
@@ -672,6 +696,10 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
                 "{weights:?} [{n}, {k}] over {tokens} tiles {tiles} ahead {ahead}: {ms:.4} ms, {rate:.1} TOP/s, \
                  the matrix at {read:.0} GB/s, {registers} registers"
             );
+        }
+        // the copy is no encoding of a file, so no exact product reads it
+        if weights == Int8Weights::Spans {
+            continue;
         }
         let tokens = most;
         let [rows, count] = [n, tokens].map(|n| n as u32);

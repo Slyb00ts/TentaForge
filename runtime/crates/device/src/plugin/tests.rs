@@ -36153,7 +36153,13 @@ fn the_weight_copy_role_is_one_spelling() {
                     .is_ok()
                 );
             }
+            let q8 = u64::from(PLAN_Q8_BLOCKS);
+            let prompt = entry(requirement, PLAN_Q8_BLOCKS, [q8, 4, 0, 0]);
+            assert!(admit_precision_plan(&[prompt], function).is_ok());
             for refused in [
+                entry(requirement, PLAN_Q8_BLOCKS, [bf16, 4, 0, 0]),
+                entry(requirement, PLAN_Q8_BLOCKS, [q8, 5, 0, 0]),
+                entry(requirement, PLAN_Q8_BLOCKS, [q8, 1, 0, 0]),
                 entry(requirement, PrecisionRoleRepr::NATIVE, [bf16, 3, 0, 0]),
                 // the form tried first and rejected by its guard (ADR-0050 amendment of 2026-12-12)
                 entry(requirement, PLAN_FP8_E4M3, [bf16, 3, 0, 0]),

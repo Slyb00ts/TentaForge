@@ -167,10 +167,10 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // every portable registration of the process, so the card's page tables are priced over them too
         Row::native(role::HOST_REGISTRATIONS).with_parameter(0, u64::MAX),
         // the load-time `Q8_0` copy of a release's `BF16` matrices (ADR-0050 role 26 `weight-copy`): Gemma 4's program,
-        // its layers' matrices and its tied head
+        // its layers' matrices and its tied head; and NemoChonk Nano's `Q8_0` projections under one scale a span
         Row::native(role::WEIGHT_COPY)
             .with(PLAN_Q8_BLOCKS)
-            .with_parameter(u64::from(PLAN_BF16), u64::from(PLAN_BF16)),
+            .with_parameter(u64::from(PLAN_BF16), u64::from(PLAN_Q8_BLOCKS)),
     ]
 }
 

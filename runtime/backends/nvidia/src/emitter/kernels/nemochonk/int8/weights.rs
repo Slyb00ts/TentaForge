@@ -18,6 +18,8 @@ pub enum Int8Weights {
     Mxfp4,
     /// The same numbers turned by columns ([`columns`](super::columns)).
     Mxfp4Columns,
+    /// A `Q8_0` matrix's copy with one scale for 128 columns ([`spans`](super::spans)).
+    Spans,
     Q6K,
     Q5K,
     Q4K,
@@ -44,6 +46,17 @@ const fn whole(bytes: u32) -> StageBytes {
 
 const Q8_0: [StageBytes; 1] = [whole(136)];
 const MXFP4: [StageBytes; 1] = [whole(68)];
+/// The codes of 128 columns, then the unit's scales.
+const SPANS: [StageBytes; 2] = [
+    StageBytes {
+        at: [0, 128],
+        bytes: 128,
+    },
+    StageBytes {
+        at: [256; 2],
+        bytes: 16,
+    },
+];
 const IQ3_S: [StageBytes; 1] = [whole(110)];
 const IQ3_XXS: [StageBytes; 1] = [whole(98)];
 const IQ2_S: [StageBytes; 1] = [whole(82)];
@@ -121,11 +134,18 @@ impl Int8Weights {
     #[must_use]
     pub const fn widest(self, target: Target, out: Int8Out) -> u32 {
         match (self, target) {
-            (Self::Q8_0, Target::Sm121a) => 24,
+            (Self::Q8_0 | Self::Spans, Target::Sm121a) => 24,
             (Self::Q5K | Self::Q4K | Self::Iq1S, _) | (Self::Q6K | Self::Iq2S, Target::Sm121a) => 8,
             _ if self.tabled() && matches!(out, Int8Out::Activated) => 8,
             _ => 16,
         }
+    }
+
+    /// Whether a tile of so many eights may load a stage ahead of its product. A lane of the copy's 128 tokens has no
+    /// registers left for one (measured: it spills 32 bytes on sm_121a).
+    #[must_use]
+    pub const fn loads_ahead(self, tiles: u32) -> bool {
+        !matches!((self, tiles), (Self::Spans, 16))
     }
 
     /// Columns and bytes of a unit. Four blocks of 32 columns are whole words, a super-block is only whole halfwords.
@@ -133,6 +153,7 @@ impl Int8Weights {
         match self {
             Self::Q8_0 => [128, 136],
             Self::Mxfp4 | Self::Mxfp4Columns => [128, 68],
+            Self::Spans => [256, super::spans::UNIT],
             Self::Q6K => [256, 210],
             Self::Q5K => [256, 176],
             Self::Q4K => [256, 144],
@@ -157,6 +178,7 @@ impl Int8Weights {
             Self::Q8_0
             | Self::Mxfp4
             | Self::Mxfp4Columns
+            | Self::Spans
             | Self::Q6K
             | Self::Q5K
             | Self::Q4K
@@ -167,7 +189,10 @@ impl Int8Weights {
 
     /// Whether a stage is the four blocks of a span, each under one scale and with no minimum.
     pub(super) const fn stage_is_a_span(self) -> bool {
-        matches!(self, Self::Q8_0 | Self::Mxfp4 | Self::Mxfp4Columns)
+        matches!(
+            self,
+            Self::Q8_0 | Self::Mxfp4 | Self::Mxfp4Columns | Self::Spans
+        )
     }
 
     /// Whether a unit is two stages.
@@ -180,6 +205,7 @@ impl Int8Weights {
             Self::Q8_0 => &Q8_0,
             Self::Mxfp4 => &MXFP4,
             Self::Mxfp4Columns => &[],
+            Self::Spans => &SPANS,
             Self::Q6K => &Q6_K,
             Self::Q5K => &Q5_K,
             Self::Q4K => &Q4_K,
@@ -269,6 +295,7 @@ impl Int8Weights {
             Self::Q8_0 => "q8_0",
             Self::Mxfp4 => "mxfp4",
             Self::Mxfp4Columns => "mxfp4_columns",
+            Self::Spans => "spans",
             Self::Q6K => "q6_k",
             Self::Q5K => "q5_k",
             Self::Q4K => "q4_k",

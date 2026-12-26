@@ -328,7 +328,7 @@ fn the_turned_copies_are_those_of_exact_decode_rows_on_the_gb10() {
     ] {
         let answers = resolve_plan(&plan, target).unwrap();
         let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, target), None);
-        assert_eq!(seat.turned_downs, own, "{target:?}");
+        assert_eq!(seat.copies.turned, own, "{target:?}");
     }
 }
 

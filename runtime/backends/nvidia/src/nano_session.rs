@@ -7,7 +7,7 @@
 use super::super::{
     NanoArenas, NanoScope, branches, error,
     products::{NanoTurn, PromptShape, ROWS_WORK, handoff_bytes},
-    tables, turned_down,
+    spanned, tables, turned_down,
 };
 use super::{
     MODEL, NanoOperators, RowToken, UNSURE_ROWS, context::SparseContext, residual::ResidualSource,
@@ -178,13 +178,22 @@ impl NanoSession {
             }
         }
         let mut copies = 0;
-        for t in scope.tensors.iter().filter(|_| scope.turned_downs) {
+        let mut spans = 0;
+        for t in scope.tensors {
+            if scope.copies == Default::default() || !scope.holds(t.span, t.offset) {
+                continue;
+            }
             let shape = t.nano_row_geometry().map_err(error)?;
-            if turned_down(&t.name, &shape) && scope.holds(t.span, t.offset) {
-                copies += super::super::products::turned_room(t.length as usize);
+            let room = super::super::products::turned_room(t.length as usize);
+            if scope.copies.turned && turned_down(&t.name, &shape) {
+                copies += room;
+            }
+            if scope.copies.spans && spanned(&t.name, &shape) {
+                spans += room;
             }
         }
         debit(&mut left, copies)?;
+        debit(&mut left, spans)?;
         tables::debit(&tables::encodings(scope, 0)?, &mut left)?;
         debit(&mut left, super::super::routed::work(prompt.rows))?;
         debit(&mut left, recurrence::WORK)?;

@@ -7,7 +7,7 @@
 use super::*;
 use definition::{
     Group, answer, blocks, coded, groups, int16_answer, int16_blocks, int16_coded, int16_codes,
-    table,
+    spanned, table,
 };
 use interpreter::{Memory, run};
 use tenta_execution_artifact::{LineOrder, TURNED_ROWS, turn_mxfp4_tiles};
@@ -36,8 +36,12 @@ const ALL: [Int8Weights; 12] = [
 
 /// A tile that stores `out` as a prompt's block takes it.
 fn dense((weights, out): (Int8Weights, Int8Out), tiles: u32, ahead: bool) -> Int8Matrix {
-    let small = matches!(weights, Int8Weights::Q8_0 | Int8Weights::Mxfp4);
+    let small = matches!(
+        weights,
+        Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans
+    );
     let tall = out == Int8Out::Activated || tiles >= 16 && small;
+    let ahead = ahead && weights.loads_ahead(tiles);
     Int8Matrix {
         weights,
         form: Int8Form::Dense { tiles, ahead, tall },
@@ -149,6 +153,9 @@ impl Noise {
     /// Stored rows of `columns`: any bits for codes, signs and scale levels, and factors of a weight's magnitude. The
     /// first unit holds the largest codes and scales, the second zeros.
     fn matrix(&mut self, weights: Int8Weights, [rows, columns]: [usize; 2]) -> Vec<u8> {
+        if weights == Int8Weights::Spans {
+            return spanned(&self.matrix(Int8Weights::Q8_0, [rows, columns]), columns);
+        }
         // where a unit's own factor lies, and its length
         let (factor, length) = match weights {
             Int8Weights::Q8_0 => (0, 34),
@@ -454,6 +461,45 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
     assert!(refuse(&far, at, [input, output]));
 }
 
+/// The copy that a card writes is the definition's, of every row and to the last scale, and its values are off by no more
+/// than half a step of theirs.
+#[test]
+fn a_copy_with_one_scale_a_span_is_written_as_defined() {
+    let [rows, columns] = [5, 1536];
+    let bank = Noise::new().matrix(Int8Weights::Q8_0, [rows, columns]);
+    let own = spanned(&bank, columns);
+    assert_eq!(own.len(), bank.len());
+    let grid = int8_spans_grid([columns as u32, rows as u32]).unwrap();
+    assert_eq!(grid.grid, [2, 5, 1]);
+    for target in TARGETS {
+        let kernel = int8_spans(target).unwrap();
+        assert_eq!(kernel.descriptor.bounds.max_local_bytes, 0);
+        let mut memory = Memory::default();
+        let [from, to] = [bank.clone(), vec![0; bank.len()]].map(|data| memory.add(data));
+        run(&kernel, &grid, &[from, to, columns as u64], &mut memory);
+        assert!(memory.bytes(to) == own, "{target:?}");
+    }
+    let [file, copy] = [(Int8Weights::Q8_0, &bank), (Int8Weights::Spans, &own)]
+        .map(|(weights, bank)| all_groups(weights, bank, columns));
+    for (file, copy) in file.iter().flatten().zip(copy.iter().flatten()) {
+        for (a, b) in file.0.iter().zip(&copy.0) {
+            let [a, b] = [(a, file.1), (b, copy.1)].map(|(&code, scale)| code as f32 * scale);
+            assert!((a - b).abs() <= 0.501 * copy.1, "{a} {b} {}", copy.1);
+        }
+    }
+    for shape in [[128, 1], [0, 1], [256, 0]] {
+        assert!(int8_spans_grid(shape).is_none());
+    }
+    // a decode row and a picked matrix have no use for the copy
+    for matrix in [
+        wide(Int8Weights::Spans, 2, true),
+        routed(Int8Weights::Spans),
+        lone(Int8Weights::Spans, 1),
+    ] {
+        assert!(int8_product(Target::Sm121a, matrix, 3072, Int8Out::Plain).is_err());
+    }
+}
+
 /// A dense launch on the host. The rows behind the last token hold no number.
 fn dense_answer(
     matrix: Int8Matrix,
@@ -498,7 +544,7 @@ fn dense_answer(
 
 #[test]
 fn a_dense_program_answers_the_definition_in_every_tile() {
-    for weights in ALL {
+    for weights in ALL.into_iter().chain([Int8Weights::Spans]) {
         let mut noise = Noise::new();
         // the last tile of rows begins inside the one before, and each row of eight starts elsewhere in a piece
         for ([rows, columns], out) in [

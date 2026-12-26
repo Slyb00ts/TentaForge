@@ -15,7 +15,8 @@ use crate::emitter::kernels::nano_product::q8_columns::{
 };
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
 use crate::emitter::kernels::nemochonk::int8::{
-    self, Int8Codes, Int8Out, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form,
+    self, Int8Codes, Int8Out, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form, int8_spans,
+    int8_spans_grid,
 };
 use crate::emitter::kernels::nemochonk::router::nano_router_rows;
 use crate::emitter::kernels::nemochonk::small::{SmallRows, nano_small_rows};
@@ -37,7 +38,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 #[path = "nano_block.rs"]
 mod block;
 pub(super) use block::{
-    CodedTurn, MOST_SLICES, PromptShape, ROWS_WORK, RowCoding, work as block_work,
+    CodedTurn, MOST_SLICES, PromptShape, ROWS_WORK, RowCoding, codes, work as block_work,
 };
 #[path = "nano_handoff.rs"]
 mod handoff;
@@ -63,6 +64,8 @@ struct Product {
     block: Option<block::Programs>,
     /// The prompt-block programs over rows of codes, where the plan asks for them and the matrix has them.
     coded: Option<block::CodedPrograms>,
+    /// The copy of the matrix that those read, where the card holds one.
+    spans: Option<CopyRoom>,
     /// The programs of a pass of decode rows, likewise.
     turns: Option<block::CodedPrograms>,
     /// The router's program over rows in FP16, where the plan lets a prompt's products read codes and the file's router is
@@ -88,12 +91,88 @@ pub(super) fn turned_room(bytes: usize) -> usize {
     bytes.next_multiple_of(256)
 }
 
-/// A `Q8_0` matrix turned by columns beside the file's rows, and its programs for one token and more.
-struct Turned {
-    /// The buffer of all copies, and where this one lies in it.
+/// Where one copy of a matrix lies in the buffer of all copies of its kind.
+struct CopyRoom {
     copies: Arc<DeviceBuffer>,
     at: usize,
     bytes: usize,
+}
+
+impl CopyRoom {
+    fn view(&self) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.copies.view(self.at, self.bytes)?)
+    }
+}
+
+/// The buffer of the copies with one scale a span, how much of it holds one, and the program that writes them.
+struct SpanCopies {
+    room: Arc<DeviceBuffer>,
+    taken: usize,
+    program: Arc<LoadedKernel>,
+}
+
+impl SpanCopies {
+    /// Room for every matrix of the part that [`super::spanned`] names, where the plan asks for their copies.
+    fn open(
+        arenas: &NanoArenas,
+        tensors: &[ManifestTensorDescriptor],
+        modules: &ModuleMap,
+    ) -> Result<Option<Self>, EngineError> {
+        if !arenas.copies.spans {
+            return Ok(None);
+        }
+        let scope = arenas.scope(tensors);
+        let mut bytes = 0;
+        for t in tensors.iter().filter(|t| scope.holds(t.span, t.offset)) {
+            let shape = t.nano_row_geometry();
+            if super::spanned(&t.name, &shape.map_err(|e| EngineError(e.to_string()))?) {
+                bytes += turned_room(host_size(t.length)?);
+            }
+        }
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let card = arenas.buffers[0].card();
+        let kernel = int8_spans(target_of(card)?).map_err(|e| EngineError(format!("{e:?}")))?;
+        let program = modules.load(card, &kernel.descriptor, &kernel.image);
+        Ok(Some(Self {
+            room: Arc::new(card.alloc(bytes)?),
+            taken: 0,
+            program: program.map_err(|e| EngineError(e.to_string()))?,
+        }))
+    }
+
+    /// Copy the matrix of `[columns, rows]` that lies in the arena at `from`, so many bytes of it.
+    fn copy(
+        &mut self,
+        arena: &DeviceBuffer,
+        from: (u64, u64),
+        shape: [u32; 2],
+    ) -> Result<CopyRoom, EngineError> {
+        let (start, bytes) = (host_size(from.0)?, host_size(from.1)?);
+        let copy = CopyRoom {
+            copies: Arc::clone(&self.room),
+            at: self.taken,
+            bytes,
+        };
+        self.taken += turned_room(bytes);
+        let grid = int8_spans_grid(shape).ok_or("a Nano matrix that is not copied")?;
+        let file = arena.view(start, bytes)?;
+        let args = [
+            Arg::View(&file),
+            Arg::View(&copy.view()?),
+            Arg::U32(shape[0]),
+        ];
+        self.program
+            .launch(&grid, &args, None)
+            .map_err(|e| EngineError(e.to_string()))?;
+        Ok(copy)
+    }
+}
+
+/// A `Q8_0` matrix turned by columns beside the file's rows, and its programs for one token and more.
+struct Turned {
+    copy: CopyRoom,
     programs: Vec<Arc<LoadedKernel>>,
     grid: LaunchConfig,
     rows: u32,
@@ -125,9 +204,11 @@ impl Turned {
             .map_err(|e| EngineError(e.to_string()))?;
         let programs = (1..=q8_columns_pay(columns)).map(|n| load(q8_columns(target, columns, n)));
         Ok(Self {
-            copies: Arc::clone(copies),
-            at,
-            bytes,
+            copy: CopyRoom {
+                copies: Arc::clone(copies),
+                at,
+                bytes,
+            },
             programs: programs.collect::<Result<_, _>>()?,
             grid: q8_columns_grid(columns, rows).ok_or(shape)?,
             rows,
@@ -136,7 +217,7 @@ impl Turned {
 
     /// The copy.
     fn weights(&self) -> Result<DeviceView<'_>, EngineError> {
-        Ok(self.copies.view(self.at, self.bytes)?)
+        self.copy.view()
     }
 
     /// The program of so many tokens, where reading by columns pays for them.
@@ -634,6 +715,13 @@ impl NanoFeedForward {
         let mut blocks = BTreeMap::new();
         // The layers whose down matrix is copied, each with its place in the one buffer of the copies, and that buffer's length.
         let (mut copied, mut copies) = (Vec::new(), 0);
+        let mut spans = SpanCopies::open(&arenas, tensors, &modules)?;
+        if let Some(spans) = &spans {
+            left = (spans.room.len() as u64)
+                .checked_next_multiple_of(CLASS_GRANULE)
+                .and_then(|bytes| left.checked_sub(bytes))
+                .ok_or("insufficient Nano projection room")?;
+        }
         let mut projections = BTreeMap::new();
         let mut largest = BRANCH_END;
         let router = nano_router_rows(target).map_err(|e| EngineError(format!("{e:?}")))?;
@@ -694,9 +782,17 @@ impl NanoFeedForward {
                 .load(card, &kernel.descriptor, &kernel.image)
                 .map_err(|e| EngineError(e.to_string()))?;
             let shape = [code, cols as u32, rows as u32];
+            let copied = spans.as_mut().filter(|_| super::spanned(&name, &g));
+            let copied = copied
+                .map(|spans| spans.copy(&arenas.buffers[0], (start, bytes), [shape[1], shape[2]]))
+                .transpose()?;
             let mut of = |codes: Int8Codes| -> Result<_, EngineError> {
                 let Some(weights) = Int8Weights::of(code) else {
                     return Ok(None);
+                };
+                let weights = match (codes, &copied) {
+                    (Int8Codes::Eight, Some(_)) => Int8Weights::Spans,
+                    _ => weights,
                 };
                 let out = block::coded_out(out, codes);
                 let class = (weights, cols, out, codes == Int8Codes::Eight);
@@ -749,6 +845,7 @@ impl NanoFeedForward {
                 out,
                 block,
                 coded,
+                spans: copied,
                 turns,
             })
         };
@@ -910,7 +1007,7 @@ impl NanoFeedForward {
             let [up, down] = names;
             let shape = tensors.iter().find(|t| t.name == down);
             let shape = shape.and_then(|t| t.nano_row_geometry().ok());
-            let turned = arenas.turned_downs && shape.is_some_and(|g| turned_down(&down, &g));
+            let turned = arenas.copies.turned && shape.is_some_and(|g| turned_down(&down, &g));
             let up = product(up, Int8Out::Activated, codes)?;
             let down = product(down, Int8Out::Plain, codes)?;
             if [up.columns, up.rows, down.columns, down.rows]

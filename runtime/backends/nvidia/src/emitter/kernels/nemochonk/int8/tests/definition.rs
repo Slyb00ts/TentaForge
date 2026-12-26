@@ -65,6 +65,14 @@ pub(super) fn groups(weights: Int8Weights, row: &[u8], grid: &[u8]) -> Vec<Group
                 vec![(codes.collect(), half(unit, 0), 0.)]
             }
             Int8Weights::Mxfp4Columns => unreachable!("a turned matrix has no rows"),
+            Int8Weights::Spans => {
+                let code = |i: usize| i32::from(unit[int8_place(i)].cast_signed());
+                let scale = |b: usize| {
+                    let own: &[u8] = &unit[256 + b / 4 * 4..];
+                    f32::from_le_bytes([own[0], own[1], own[2], own[3]])
+                };
+                whole(32, &code, &scale)
+            }
             Int8Weights::Mxfp4 => {
                 let code = |i: usize| {
                     let code = bits(&unit[1..], 8 * (i % 16) + 4 * (i / 16), 4);
@@ -199,6 +207,28 @@ pub(super) fn blocks(row: &[f32]) -> Vec<([i32; 32], f32)> {
     spans.iter().flat_map(span).collect()
 }
 
+/// The copy of a `Q8_0` matrix of `columns` with one scale for 128 of them.
+pub(super) fn spanned(bank: &[u8], columns: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for row in bank.chunks_exact(columns / 32 * 34) {
+        let groups = groups(Int8Weights::Q8_0, row, &[]);
+        let values: Vec<f32> = groups
+            .iter()
+            .flat_map(|(codes, scale, _)| codes.iter().map(move |&code| code as f32 * scale))
+            .collect();
+        for unit in blocks(&values).as_chunks::<8>().0 {
+            let mut own = [0; 272];
+            for (i, code) in unit.iter().flat_map(|block| block.0).enumerate() {
+                own[int8_place(i)] = (code as i8).cast_unsigned();
+            }
+            own[256..260].copy_from_slice(&unit[0].1.to_le_bytes());
+            own[260..264].copy_from_slice(&unit[4].1.to_le_bytes());
+            bytes.extend(own);
+        }
+    }
+    bytes
+}
+
 /// FP32 rows of `columns` as rows of codes.
 pub(in crate::emitter::kernels::nemochonk) fn coded(rows: &[f32], columns: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -220,6 +250,15 @@ pub(in crate::emitter::kernels::nemochonk) fn coded(rows: &[f32], columns: usize
 pub(super) fn answer(weights: Int8Weights, row: &[Group], token: &[([i32; 32], f32)]) -> f32 {
     /// What the matrix unit adds to an integer, so that its bits are those of a float.
     const ADDEND: f32 = 12_582_912.;
+    if weights == Int8Weights::Spans {
+        let spans = row.as_chunks::<4>().0.iter().zip(token.as_chunks::<4>().0);
+        return spans.fold(0., |sum, (row, token)| {
+            let dot =
+                |b: usize| -> i32 { row[b].0.iter().zip(token[b].0).map(|(w, x)| w * x).sum() };
+            let whole: i32 = (0..4).map(dot).sum();
+            (whole as f32 * row[0].1).mul_add(token[0].1, sum)
+        });
+    }
     if weights.stage_is_a_span() {
         let spans = row.as_chunks::<4>().0.iter().zip(token.as_chunks::<4>().0);
         return spans.fold(0., |sum, (row, token)| {

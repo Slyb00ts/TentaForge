@@ -35,8 +35,8 @@ use crate::engine::{
     MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
 };
 use crate::nano_arena::{
-    NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
-    SpanToken, turns_downs,
+    NanoCopies, NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow,
+    SpanRun, SpanToken, turns_downs,
 };
 use crate::nano_seats::{self, HELD_COPIES, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
@@ -315,6 +315,7 @@ pub(crate) fn resolve_plan(plan: &[Role], target: Option<(u32, u32)>) -> Result<
                 role::VERIFY_LANES => {
                     entry.encoding == Role::NATIVE && entry.parameters[1..] == [0; 3]
                 }
+                role::WEIGHT_COPY => copies_spans(entry) && plan.iter().any(codes_a_prompt),
                 // The card's page tables of what the process registers beside it are priced in `working_parts`.
                 role::HOST_REGISTRATIONS => {
                     crate::plugin::precision::host_registrations(std::slice::from_ref(entry))
@@ -362,6 +363,13 @@ fn codes_a_prompt(entry: &Role) -> bool {
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
 }
 
+/// Whether an entry is the copy of a prompt's `Q8_0` projections with one scale for 128 columns.
+fn copies_spans(entry: &Role) -> bool {
+    let copied = [u64::from(PLAN_Q8_BLOCKS), role::WEIGHT_COPY_PROMPT, 0, 0];
+    entry.role == role::WEIGHT_COPY
+        && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, copied)
+}
+
 /// Whether an entry is the decode rows' 16-bit activations, a scale a block of 32.
 fn codes_a_turn(entry: &Role) -> bool {
     entry.role == role::DECODE_ACTIVATION
@@ -387,7 +395,10 @@ fn seat_plan(
         places,
         coded_prompt: answers.iter().any(codes_a_prompt),
         coded_turns,
-        turned_downs: target.is_some_and(|target| turns_downs(target, coded_turns)),
+        copies: NanoCopies {
+            turned: target.is_some_and(|target| turns_downs(target, coded_turns)),
+            spans: answers.iter().any(copies_spans),
+        },
         // a plan that does not name the lanes leaves every seat one
         tries: crate::plugin::precision::verify_lanes(answers).is_none_or(|lanes| lanes > 0),
     }

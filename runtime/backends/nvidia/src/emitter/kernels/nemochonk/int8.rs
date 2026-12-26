@@ -15,7 +15,8 @@
 //! `IQ2_XS` and `IQ2_S` sixteen, is an exact integer `s`. It enters the output's running sum as
 //! `fma(f32(s), w * d, sum)`, `w` the weights' scale, in ascending order of the columns from zero. The four blocks of a
 //! `Q8_0` or an MXFP4 span enter it together: with `c = 3 * 2^22` and their integers `s0` to `s3` it is `a = (c + s0) * w0`, three times
-//! `a = fma(c + s, w, a)`, `a = fma(((w0 + w1) + w2) + w3, -c, a)` and `sum = fma(a, d, sum)`. Behind it a block of
+//! `a = fma(c + s, w, a)`, `a = fma(((w0 + w1) + w2) + w3, -c, a)` and `sum = fma(a, d, sum)`. A span under one scale of
+//! weights is one integer ([`spans`]). Behind it a block of
 //! `Q4_K` or `Q5_K`, which has a minimum `n`, enters `fma(f32(a) * d, -n, sum)`, `a` the exact sum of the activation
 //! codes. The weights' codes are those of the file: a `Q8_0` byte, a `Q4_K` or `Q5_K` number, an `IQ4_XS` level, twice an
 //! MXFP4 value, four times a `Q6_K` one, a signed grid level of the `IQ` types, eight times one of `IQ1_S` with its
@@ -52,6 +53,7 @@ use super::super::mxfp4_gemm_s8::{decode_paired, int8_tables, mask_sources, scal
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use grids::Grids;
+pub use spans::{int8_spans, int8_spans_grid};
 use std::cell::Cell;
 pub use walk::coarse::{
     COARSE_HUSHED, SHARES_TURN, coarse_bands, coarse_bands_grid, coarse_picks, coarse_picks_grid,
@@ -64,6 +66,7 @@ mod columns;
 mod grids;
 mod nibbles;
 mod six;
+mod spans;
 mod walk;
 mod weights;
 
@@ -1362,6 +1365,7 @@ enum Reader {
     Nibbles,
     Grids(Grids),
     Columns(columns::TurnedReader),
+    Spans(spans::SpanReader),
 }
 
 /// What a lane keeps of the stage that it multiplies.
@@ -1545,7 +1549,11 @@ impl Tile {
             (self.matrix.form, self.matrix.codes),
             (Int8Form::Routed, Int8Codes::Sixteen)
         );
-        let pairs = if self.matrix.joins() {
+        let pairs = if let (Reader::Spans(own), Some([_, odd])) = (&self.reader, self.odd) {
+            let read = own.read(k, [buffer, rows[1], odd], weights.pitch());
+            self.add_whole_span(k, read, (x, steps), bits, wide)?;
+            0
+        } else if self.matrix.joins() {
             let blocks = [0, 1, 2, 3].map(|b| match &self.reader {
                 Reader::Words(tables) => Ok(whole_words(k, *tables, [rows[0], own], down, b)),
                 Reader::Columns(columns) => Ok(columns.block(k, buffer, b)),
@@ -1720,6 +1728,53 @@ impl Tile {
                 let (all, by) = (addends[i / 2], by[i % 2]);
                 k.line(format!("fma.rn.f32 {sum}, {all}, 0fcb400000, {sum};"));
                 k.line(format!("fma.rn.f32 {total}, {sum}, {by}, {total};"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a span of [`Int8Weights::Spans`] to the sums of the first `wide` token fragments: its `codes` under the one scale
+    /// of each of the lane's rows, so that one integer runs through its four products. The rest is as in [`Self::add_span`].
+    fn add_whole_span(
+        &self,
+        k: &mut KernelBuilder,
+        (own, scales): ([[Reg; 4]; 4], [Reg; 2]),
+        (x, steps): ([Reg; 2], Reg),
+        bits: [Reg; 4],
+        wide: usize,
+    ) -> Result<(), EmitError> {
+        for (j, totals) in self.sums[..wide].iter().enumerate() {
+            let at = j as u32 * MMA_TOKENS * SPAN;
+            self.part_behind(k, 4 * j, 4);
+            k.line("bar.warp.sync 0xffffffff;");
+            let by = [0, 1].map(|token| {
+                let by = k.reg(RegClass::F32);
+                k.line(format!(
+                    "ld.shared.f32 {by}, [{steps}+{}];",
+                    at / 8 + 16 * token
+                ));
+                by
+            });
+            let mut dots = bits;
+            for (pair, from) in own.as_chunks::<2>().0.iter().zip(x) {
+                let codes = [0; 4].map(|_| k.reg(RegClass::B32));
+                let [a, b, c, d] = codes;
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{a}, {b}, {c}, {d}}}, [{from}+{at}];"
+                ));
+                for (own, codes) in pair.iter().zip([[a, b], [c, d]]) {
+                    let next = [0; 4].map(|_| k.reg(RegClass::B32));
+                    k.mma_s8_m16n8k32_to(next, *own, codes, dots)?;
+                    dots = next;
+                }
+            }
+            for (i, (dot, total)) in dots.into_iter().zip(totals).enumerate() {
+                let value = number(k, dot);
+                k.line(format!("mul.rn.f32 {value}, {value}, {};", scales[i / 2]));
+                k.line(format!(
+                    "fma.rn.f32 {total}, {value}, {}, {total};",
+                    by[i % 2]
+                ));
             }
         }
         Ok(())
@@ -1910,6 +1965,11 @@ pub fn int8_product(
     if halved && own == Int8Weights::Mxfp4Columns {
         return Err(EmitError::BadOperand(
             "Nano 16-bit codes over a turned bank",
+        ));
+    }
+    if own == Int8Weights::Spans && (halved || !matches!(form, Int8Form::Dense { .. })) {
+        return Err(EmitError::BadOperand(
+            "a copy of one scale a span outside a prompt's dense product",
         ));
     }
     let stage = own.stage();
@@ -2344,6 +2404,7 @@ pub fn int8_product(
                 tables,
             ))
         }
+        Int8Weights::Spans => Reader::Spans(spans::SpanReader::new(k, [lane, tiled], pitch)),
         Int8Weights::Q6K => Reader::Six,
         Int8Weights::Q5K | Int8Weights::Q4K | Int8Weights::Iq4Xs => Reader::Nibbles,
         _ => {

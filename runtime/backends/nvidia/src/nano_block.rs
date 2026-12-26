@@ -204,10 +204,13 @@ const fn dense_form(
     let whole = tiles <= widest;
     let asks = matches!((codes, target), (Int8Codes::Eight, _) | (_, Target::Sm121a));
     let tiles = if whole { tiles } else { widest };
-    let small = matches!(weights, Int8Weights::Q8_0 | Int8Weights::Mxfp4);
+    let small = matches!(
+        weights,
+        Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans
+    );
     Int8Form::Dense {
         tiles,
-        ahead: one && whole && asks,
+        ahead: one && whole && asks && weights.loads_ahead(tiles),
         tall: matches!((codes, out), (Int8Codes::Eight, Int8Out::Activated))
             || tiles >= 16 && small,
     }
@@ -231,7 +234,7 @@ const fn wide(codes: Int8Codes, tokens: usize) -> usize {
 
 /// Whether a prompt's `name` may read rows of codes under the plan. The router's scores, the rates of the recurrence, the
 /// index of the sparse attention and the vocabulary keep the exact products (ADR-0050 amendment of 2026-12-22).
-pub(super) fn codes(name: &str) -> bool {
+pub(in crate::nano_arena) fn codes(name: &str) -> bool {
     [
         "attn_q",
         "attn_k",
@@ -946,6 +949,10 @@ impl<'a> Planes<'a> {
             };
             if let Some(CodedPrograms { tiles }) = programs {
                 let from = codes.as_ref().ok_or_else(invalid)?;
+                let copy = matrix.spans.as_ref();
+                if let Some(copy) = copy.filter(|_| form == Int8Codes::Eight) {
+                    job.weights = copy.view()?;
+                }
                 let views = [&job.weights, from, &job.output].map(|v| v.address());
                 let (program, form) = &tiles[tile];
                 job.launch = int8_dense_grid(*form, out, [matrix.rows, count])

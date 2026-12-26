@@ -7381,8 +7381,8 @@ pub mod precision_role {
     /// codes times the token's `Q8_0` blocks (the integer products' rule). Lossy against the release, held to the
     /// oracle's bar by its guard; a function of the row and the token alone, so a row's bits are the same alone and in
     /// any batch. (FP8 E4M3 under one scale a row was tried first and failed the guard: the same day's amendment.)
-    /// `parameters[0]` is the stored encoding copied (`PLAN_BF16`, fixed code 1, the only one defined),
-    /// `parameters[1]` the scope bits ([`WEIGHT_COPY_LAYER_MATRICES`], [`WEIGHT_COPY_HEAD`]), never zero. The host
+    /// `parameters[0]` is the stored encoding copied (`PLAN_BF16`, fixed code 1; `PLAN_Q8_BLOCKS` with
+    /// [`WEIGHT_COPY_PROMPT`] alone), `parameters[1]` the scope bits ([`WEIGHT_COPY_LAYER_MATRICES`], [`WEIGHT_COPY_HEAD`]), never zero. The host
     /// writes it PREFERRED by default where a row of its table lists the model's class on the device's target and the
     /// class's guard held, unless the operator wrote `--decode-precision exact` or `--precision exact`; a backend whose
     /// load copies nothing (another program, a tensor group) reads it as nothing. A backend that does not list the
@@ -7393,7 +7393,12 @@ pub mod precision_role {
     /// `weight-copy`'s scope bit: the vocabulary head (a head tied to a 16-bit word table reads the copy, the table's
     /// gather keeps the release's rows).
     pub const WEIGHT_COPY_HEAD: u64 = 1 << 1;
-    /// Every scope bit `weight-copy` defines.
+    /// `weight-copy`'s scope bit with `parameters[0]` = `PLAN_Q8_BLOCKS` and no other bit (ADR-0050 amendment of 2026-12-26 on
+    /// one scale a span): NemoChonk Nano's `Q8_0` projections that a prompt reads in codes, each four blocks of 32 columns
+    /// coded again under one `f32` scale, their largest magnitude over 127, to the nearest and ties to even. A decode row
+    /// reads the file's blocks.
+    pub const WEIGHT_COPY_PROMPT: u64 = 1 << 2;
+    /// Every scope bit `weight-copy` defines for a copy of `PLAN_BF16`.
     pub const WEIGHT_COPY_SCOPES: u64 = WEIGHT_COPY_LAYER_MATRICES | WEIGHT_COPY_HEAD;
     /// `kv-disk-store`'s `parameters[1]`: the tier's blocks are in the file as the device holds them.
     pub const KV_DISK_SEAL_NONE: u64 = 0;
@@ -7771,12 +7776,19 @@ pub fn admit_precision_plan(
 }
 
 /// **`weight-copy` as it may be asked** (ADR-0050 amendment of 2026-12-12): `Q8_0` blocks copied from `BF16`, a
-/// scope of one or both defined bits.
+/// scope of one or both defined bits; or of `Q8_0` blocks, the prompt's projections alone (amendment of 2026-12-26).
 fn weight_copy_spelled(entry: &PrecisionRoleRepr) -> bool {
     entry.encoding == tenta_core_types::encoding_code::PLAN_Q8_BLOCKS
-        && entry.parameters[0] == u64::from(tenta_core_types::encoding_code::PLAN_BF16)
-        && entry.parameters[1] != 0
-        && entry.parameters[1] & !precision_role::WEIGHT_COPY_SCOPES == 0
+        && match entry.parameters {
+            [from, precision_role::WEIGHT_COPY_PROMPT, ..] => {
+                from == u64::from(tenta_core_types::encoding_code::PLAN_Q8_BLOCKS)
+            }
+            [from, scope, ..] => {
+                from == u64::from(tenta_core_types::encoding_code::PLAN_BF16)
+                    && scope != 0
+                    && scope & !precision_role::WEIGHT_COPY_SCOPES == 0
+            }
+        }
 }
 
 /// **The answer to a `set_precision_plan`, held to the request (ABI 22)**: one entry per request,

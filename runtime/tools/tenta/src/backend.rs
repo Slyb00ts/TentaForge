@@ -3854,6 +3854,18 @@ const NANO_RUN_BY_TARGET: &[(&str, &str, RunRow)] = &[
     ),
 ];
 
+/// **The cards that hold a second copy of NemoChonk Nano's dense `Q8_0` projections for its prompts**, one scale for 128
+/// columns, by backend and target (ADR-0050 amendment of 2026-12-26 on one scale a span): the products that a prompt block of
+/// the GB10 is bound by arithmetic in. A row lands with its kernels, after they held the amendment's guard.
+const NANO_SPAN_COPY_TARGETS: &[(&str, &str)] = &[("nvidia", "sm121a")];
+
+/// Whether a load of NemoChonk Nano alone on one card of `backend` holds the copy of [`NANO_SPAN_COPY_TARGETS`].
+pub(crate) fn nano_copies_spans(backend: Backend, classes: &[tenta_serving::ModelClass]) -> bool {
+    let one = classes.len() == 1 && nano_alone(classes);
+    let target = one.then(|| backend_target(backend)).flatten();
+    target.is_some_and(|target| NANO_SPAN_COPY_TARGETS.contains(&(backend.as_str(), target)))
+}
+
 /// The row of [`NANO_RUN_BY_TARGET`] for this card; `None` for every other card, model and span, whose runs are written
 /// whole.
 fn run_segment(
