@@ -13,7 +13,9 @@
 
 use super::elementwise::emit_exp;
 use super::elementwise::emit_ln;
-use super::recurrence::{OutputGate, StateFormat, block_sum, emit_gate_value};
+use super::recurrence::{
+    OutputGate, PageStride, StateFormat, block_sum, emit_gate_value, emit_page,
+};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, RegClass};
 use crate::kernel::{ArgKind, Target};
 
@@ -21,7 +23,7 @@ use crate::kernel::{ArgKind, Target};
 ///
 /// # Errors
 /// Only a builder error.
-pub fn conv_silu_runs_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_silu_runs_f32(target: Target, pages: PageStride) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "conv_silu_runs_f32")?;
     k.exact_block([256, 1, 1])?;
     for name in [
@@ -96,6 +98,8 @@ pub fn conv_silu_runs_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.u32 {first}, [{a}];"));
     k.line(format!("mad.wide.u32 {a}, {row}, 4, {counts};"));
     k.line(format!("ld.global.u32 {tokens}, [{a}];"));
+    let window = emit_page(&mut k, pages, slot, window);
+    let window_out = emit_page(&mut k, pages, slot_out, window_out);
     // window element (slot, tap, c) at ((slot * kernel + tap) * channels + c); weights at c * kernel + tap
     k.line(format!("mul.lo.u32 {widx}, {slot}, {kernel};"));
     k.line(format!("mad.lo.u32 {widx}, {widx}, {channels}, {c};"));
@@ -170,7 +174,13 @@ pub fn conv_silu_runs_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// [`EmitError::BadOperand`] for an unsupported width, or a builder error.
 pub fn delta_rule_runs_f32(target: Target, width: u32) -> Result<PtxKernel, EmitError> {
-    delta_rule_runs_f32_in(target, width, StateFormat::F32, OutputGate::Silu)
+    delta_rule_runs_f32_in(
+        target,
+        width,
+        StateFormat::F32,
+        OutputGate::Silu,
+        PageStride::Packed,
+    )
 }
 
 /// [`delta_rule_runs_f32`] over a state stored in `format`, its output gate `gate`.
@@ -182,6 +192,7 @@ pub fn delta_rule_runs_f32_in(
     width: u32,
     format: StateFormat,
     gate: OutputGate,
+    pages: PageStride,
 ) -> Result<PtxKernel, EmitError> {
     if width == 0 || !width.is_multiple_of(32) || width > 256 {
         return Err(EmitError::BadOperand(
@@ -395,6 +406,7 @@ pub fn delta_rule_runs_f32_in(
     // reads what the run wrote, so a run whose output state is elsewhere leaves its input state as it was.
     k.line(format!("mad.wide.u32 {ad}, {seat}, 4, {slots_out};"));
     k.line(format!("ld.global.u32 {slot_out}, [{ad}];"));
+    let state_out = emit_page(&mut k, pages, slot_out, state_out);
     k.line(format!("mad.lo.u32 {idx}, {slot_out}, {vh}, {head};"));
     k.line(format!("mul.wide.u32 {sp}, {idx}, {};", width * width));
     k.line(format!("cvt.u64.u32 {ad}, {j};"));
@@ -403,6 +415,7 @@ pub fn delta_rule_runs_f32_in(
     k.line(format!("add.u64 {sp}, {sp}, {state_out};"));
     k.line(format!("mad.wide.u32 {ad}, {seat}, 4, {slots};"));
     k.line(format!("ld.global.u32 {slot}, [{ad}];"));
+    let state = emit_page(&mut k, pages, slot, state);
     k.line(format!("mad.lo.u32 {idx}, {slot}, {vh}, {head};"));
     k.line(format!("mul.wide.u32 {sp_src}, {idx}, {};", width * width));
     k.line(format!("cvt.u64.u32 {ad}, {j};"));

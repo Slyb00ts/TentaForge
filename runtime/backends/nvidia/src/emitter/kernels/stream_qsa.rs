@@ -43,6 +43,7 @@
 //! [`qsa_index_scores`] or [`qsa_index_scores_row`], then [`qsa_index_select`], all on one stream.
 
 use super::attention::{f16_bits_to_f32, f32_to_f16_bits};
+use super::recurrence::{PageStride, emit_page};
 use super::rms_norm::rms_norm_reference;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, CUDA_POOL_BLOCK_POSITIONS, LaunchConfig, Target};
@@ -124,7 +125,7 @@ fn hex(value: f32) -> String {
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn qsa_index_prep(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn qsa_index_prep(target: Target, stride: PageStride) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "qsa_index_prep")?;
     k.exact_block([PREP_THREADS, 1, 1])?;
     k.shared(PREP_SLABS + PREP_THREADS * 4, 0);
@@ -210,6 +211,7 @@ pub fn qsa_index_prep(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.u32 {first}, [{a}];"));
     k.line(format!("mad.wide.u32 {a}, {seat}, 4, {pages};"));
     k.line(format!("ld.global.u32 {page}, [{a}];"));
+    let ring = emit_page(&mut k, stride, page, ring);
     k.line(format!("setp.lt.u32 {is_query}, {head}, {INDEX_HEADS};"));
     k.line(format!("add.u32 {t}, {position}, 1;"));
     k.line(format!("and.b32 {t}, {t}, {};", INDEX_BLOCK_POSITIONS - 1));
@@ -394,7 +396,7 @@ pub fn qsa_index_prep(target: Target) -> Result<PtxKernel, EmitError> {
 ///
 /// # Errors
 /// Only a builder error.
-pub fn qsa_index_ring(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn qsa_index_ring(target: Target, stride: PageStride) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "qsa_index_ring")?;
     k.exact_block([INDEX_WIDTH, 1, 1])?;
     for name in ["ik", "pos", "pages", "ring"] {
@@ -437,6 +439,7 @@ pub fn qsa_index_ring(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.u32 {last}, [{a}];"));
     k.line(format!("mad.wide.u32 {a}, {seat}, 4, {pages};"));
     k.line(format!("ld.global.u32 {page}, [{a}];"));
+    let ring = emit_page(&mut k, stride, page, ring);
     k.line(format!("add.u32 {q}, {last}, 1;"));
     k.line(format!(
         "and.b32 {q}, {q}, 0x{:08x};",
@@ -1542,10 +1545,17 @@ mod tests {
     #[test]
     fn every_kernel_builds_for_every_target_with_its_parameters() {
         for target in Target::ALL {
-            let prep = qsa_index_prep(target).unwrap();
+            let prep = qsa_index_prep(target, PageStride::Packed).unwrap();
             assert_eq!(prep.descriptor.args.len(), 15);
             assert_eq!(prep.descriptor.bounds.exact_block, Some([640, 1, 1]));
-            assert_eq!(qsa_index_ring(target).unwrap().descriptor.args.len(), 5);
+            assert_eq!(
+                qsa_index_ring(target, PageStride::Packed)
+                    .unwrap()
+                    .descriptor
+                    .args
+                    .len(),
+                5
+            );
             let tile = qsa_index_scores(target).unwrap();
             assert_eq!(tile.descriptor.args.len(), 11);
             assert_eq!(
@@ -1831,10 +1841,18 @@ mod card {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
         let mut keep = Vec::new();
-        let prep =
-            load_kernel(&card, qsa_index_prep(t).expect("builds"), &mut keep).expect("loads");
-        let ring =
-            load_kernel(&card, qsa_index_ring(t).expect("builds"), &mut keep).expect("loads");
+        let prep = load_kernel(
+            &card,
+            qsa_index_prep(t, PageStride::Packed).expect("builds"),
+            &mut keep,
+        )
+        .expect("loads");
+        let ring = load_kernel(
+            &card,
+            qsa_index_ring(t, PageStride::Packed).expect("builds"),
+            &mut keep,
+        )
+        .expect("loads");
         Prep {
             card,
             _keep: keep,

@@ -45,12 +45,37 @@ fn softplus_reference(x: f32) -> f32 {
     }
 }
 
+/// **How far one page of a state lies from the next**: what a kernel multiplies a page's number by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageStride {
+    /// A layer's part of every page is an array of its own: the part of page `p + 1` follows that of page `p`.
+    Packed,
+    /// Every layer's part of a page lies in the page's one run of memory, the pages this many bytes apart: a kernel is
+    /// given its layer's part of page zero.
+    Bytes(u32),
+}
+
+/// **Turns to the page `page` names**: answers the register that holds the start of the page's part where the part of page
+/// zero starts at `base`, and leaves zero in `page`, so that the address a kernel forms from the two is the one it forms
+/// for the first page of an array. Nothing is written for [`PageStride::Packed`].
+pub(super) fn emit_page(k: &mut KernelBuilder, pages: PageStride, page: Reg, base: Reg) -> Reg {
+    match pages {
+        PageStride::Packed => base,
+        PageStride::Bytes(bytes) => {
+            let part = k.reg(RegClass::B64);
+            k.line(format!("mad.wide.u32 {part}, {page}, {bytes}, {base};"));
+            k.line(format!("mov.u32 {page}, 0;"));
+            part
+        }
+    }
+}
+
 /// Builds `conv_silu_f32`: for each (seat, channel) and each of the seat's `tokens` consecutive rows (row
 /// `seat * tokens + t`) in order, the window of `kernel` slots shifts by one, the new value enters last, and `out = silu(sum over taps of window[tap] * weight[channel][tap])` (taps ascending, starting from +0).
 ///
 /// # Errors
 /// Only a builder error.
-pub fn conv_silu_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_silu_f32(target: Target, pages: PageStride) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "conv_silu_f32")?;
     k.exact_block([256, 1, 1])?;
     for name in ["mixed", "window", "slots", "weights", "out"] {
@@ -104,6 +129,7 @@ pub fn conv_silu_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.u32 {slot}, [{a}];"));
     k.line(format!("setp.eq.u32 {past}, {slot}, {NO_SEAT};"));
     k.line(format!("@{past} ret;"));
+    let window = emit_page(&mut k, pages, slot, window);
     // window element (slot, tap, c) at ((slot * kernel + tap) * channels + c); weights at c * kernel + tap
     k.line(format!("mul.lo.u32 {widx}, {slot}, {kernel};"));
     k.line(format!("mad.lo.u32 {widx}, {widx}, {channels}, {c};"));
@@ -177,7 +203,7 @@ pub const CONV_SEGMENT: u32 = 8;
 ///
 /// # Errors
 /// Only a builder error.
-pub fn conv_silu_chunk_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_silu_chunk_f32(target: Target, pages: PageStride) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "conv_silu_chunk_f32")?;
     k.exact_block([256, 1, 1])?;
     for name in ["mixed", "window", "slots", "weights", "out"] {
@@ -245,6 +271,7 @@ pub fn conv_silu_chunk_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("sub.u32 {seg}, {rest}, {seg};"));
     k.line(format!("mad.wide.u32 {a}, {seat}, 4, {slots};"));
     k.line(format!("ld.global.u32 {slot}, [{a}];"));
+    let window = emit_page(&mut k, pages, slot, window);
     // window element (slot, tap, c) at ((slot * kernel + tap) * channels + c)
     k.line(format!("mul.lo.u32 {wbase}, {slot}, {kernel};"));
     k.line(format!("mul.lo.u32 {wbase}, {wbase}, {channels};"));
@@ -314,7 +341,7 @@ fn emit_element(k: &mut KernelBuilder, a: Reg, (row, channels, c): (Reg, Reg, Re
 ///
 /// # Errors
 /// Only a builder error.
-pub fn conv_window_commit_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_window_commit_f32(target: Target, pages: PageStride) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "conv_window_commit_f32")?;
     k.exact_block([256, 1, 1])?;
     for name in ["mixed", "window", "slots"] {
@@ -371,6 +398,7 @@ pub fn conv_window_commit_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.f32 {v}, [{a}];"));
     k.line(format!("mad.wide.u32 {a}, {seat}, 4, {slots};"));
     k.line(format!("ld.global.u32 {slot}, [{a}];"));
+    let window = emit_page(&mut k, pages, slot, window);
     k.line(format!("mad.lo.u32 {idx}, {slot}, {kernel}, {tap};"));
     k.line(format!("mad.lo.u32 {idx}, {idx}, {channels}, {c};"));
     k.line(format!("mad.wide.u32 {a}, {idx}, 4, {window};"));
@@ -751,7 +779,13 @@ pub(super) fn block_sum(
 /// # Errors
 /// [`EmitError::BadOperand`] for an unsupported width, or a builder error.
 pub fn delta_rule_f32(target: Target, width: u32) -> Result<PtxKernel, EmitError> {
-    delta_rule_f32_in(target, width, StateFormat::F32, OutputGate::Silu)
+    delta_rule_f32_in(
+        target,
+        width,
+        StateFormat::F32,
+        OutputGate::Silu,
+        PageStride::Packed,
+    )
 }
 
 /// [`delta_rule_f32`] over a state stored in `format`, its output gate `gate`.
@@ -763,6 +797,7 @@ pub fn delta_rule_f32_in(
     width: u32,
     format: StateFormat,
     gate: OutputGate,
+    pages: PageStride,
 ) -> Result<PtxKernel, EmitError> {
     if width == 0 || !width.is_multiple_of(32) || width > 256 {
         return Err(EmitError::BadOperand(
@@ -849,6 +884,7 @@ pub fn delta_rule_f32_in(
     k.label("token_loop")?;
     k.line(format!("mad.lo.u32 {row}, {seat}, {tokens}, {tok};"));
     // state column of this thread: state + ((slot * vh + head) * width * width + j) * 4, stride width * 4
+    let state = emit_page(&mut k, pages, slot, state);
     k.line(format!("mad.lo.u32 {idx}, {slot}, {vh}, {head};"));
     k.line(format!("mul.wide.u32 {sp}, {idx}, {};", width * width));
     k.line(format!("cvt.u64.u32 {ad}, {j};"));
@@ -2350,7 +2386,7 @@ mod tests {
 
     #[test]
     fn kernels_build_and_bad_widths_are_refused() {
-        conv_silu_f32(Target::Sm121a).unwrap();
+        conv_silu_f32(Target::Sm121a, PageStride::Packed).unwrap();
         delta_rule_f32(Target::Sm121a, 128).unwrap();
         delta_rule_f32(Target::Sm121a, 64).unwrap();
         assert!(delta_rule_f32(Target::Sm121a, 100).is_err());
@@ -2476,16 +2512,32 @@ mod tests {
         type Build = Box<dyn Fn(OutputGate) -> Result<PtxKernel, EmitError>>;
         let t = Target::Sm89;
         let builds: Vec<Build> = vec![
-            Box::new(move |g| delta_rule_f32_in(t, 128, StateFormat::F32, g)),
-            Box::new(move |g| delta_rule_f32_in(t, 128, StateFormat::F16, g)),
-            Box::new(move |g| delta_rule_runs_f32_in(t, 128, StateFormat::F32, g)),
+            Box::new(move |g| delta_rule_f32_in(t, 128, StateFormat::F32, g, PageStride::Packed)),
+            Box::new(move |g| delta_rule_f32_in(t, 128, StateFormat::F16, g, PageStride::Packed)),
+            Box::new(move |g| {
+                delta_rule_runs_f32_in(t, 128, StateFormat::F32, g, PageStride::Packed)
+            }),
             Box::new(move |g| delta_rule_chunk_f32_in(t, 128, StateFormat::F32, g)),
             Box::new(move |g| delta_finish_f32(t, 128, g)),
             Box::new(move |g| {
-                delta_group_f32(t, 128, StateFormat::F16, DeltaGroupOutput::Final, g)
+                delta_group_f32(
+                    t,
+                    128,
+                    StateFormat::F16,
+                    DeltaGroupOutput::Final,
+                    g,
+                    PageStride::Packed,
+                )
             }),
             Box::new(move |g| {
-                delta_group_f32(t, 128, StateFormat::F32, DeltaGroupOutput::Final, g)
+                delta_group_f32(
+                    t,
+                    128,
+                    StateFormat::F32,
+                    DeltaGroupOutput::Final,
+                    g,
+                    PageStride::Packed,
+                )
             }),
             Box::new(move |g| {
                 delta_group_chain_f32(t, 128, StateFormat::F32, DeltaGroupOutput::Final, g)
@@ -2521,7 +2573,17 @@ mod tests {
             assert!(gates > 0, "{}", silu.descriptor.name);
         }
         // a raw group kernel reads no gate: the same text under either
-        let raw = |g| delta_group_f32(t, 128, StateFormat::F32, DeltaGroupOutput::Raw, g).unwrap();
+        let raw = |g| {
+            delta_group_f32(
+                t,
+                128,
+                StateFormat::F32,
+                DeltaGroupOutput::Raw,
+                g,
+                PageStride::Packed,
+            )
+            .unwrap()
+        };
         assert_eq!(raw(OutputGate::Silu), raw(OutputGate::Sigmoid));
         assert_eq!(OutputGate::Sigmoid.reference(0.0), 0.5);
         assert_eq!(OutputGate::Silu.reference(0.0), 0.0);

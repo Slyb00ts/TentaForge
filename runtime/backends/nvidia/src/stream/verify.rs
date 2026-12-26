@@ -245,7 +245,7 @@ impl NvidiaStreamEngine {
     /// budget. A seat holds one shadow at most, a verify run's or a cut's.
     pub(crate) fn shadow_record(&self) -> u64 {
         if self.is_one_budget() && (self.verify.is_some() || self.cut_kept.is_some()) {
-            self.snapshot_bytes()
+            self.page_record as u64
         } else {
             0
         }

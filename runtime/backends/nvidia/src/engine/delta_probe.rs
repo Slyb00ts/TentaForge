@@ -563,6 +563,7 @@ fn delta_group_on_real_rows() {
             format,
             DeltaGroupOutput::Raw,
             recurrence::OutputGate::Silu,
+            recurrence::PageStride::Packed,
         )
         .expect("built");
         let module = card.load_ptx(kernel.image.text()).expect("loaded");

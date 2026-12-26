@@ -35,26 +35,17 @@ fn stream_refuses(what: &str) -> EngineError {
 }
 
 impl NvidiaStreamEngine {
-    /// **Seat `slot`'s snapshot page**: its card page's parts in [`Self::page_parts`]' order. A seat that holds no page
+    /// **Seat `slot`'s snapshot page**: its card page's bytes ([`Self::page`]). A seat that holds no page
     /// answers zeros.
     fn snapshot(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
         if slot >= self.limits.seats {
             return Err(EngineError(format!("seat {slot} is outside the engine's")));
         }
         self.stream.synchronize().map_err(fail)?;
-        let page = self.page_held(slot);
-        let mut out = Vec::with_capacity(self.snapshot_bytes() as usize);
-        for (buffer, bytes) in self.page_parts() {
-            let at = out.len();
-            out.resize(at + bytes, 0);
-            if let Some(page) = page {
-                buffer
-                    .view(page as usize * bytes, bytes)
-                    .and_then(|view| view.read(&mut out[at..]))
-                    .map_err(fail)?;
-            }
+        let mut out = vec![0; self.snapshot_bytes() as usize];
+        if let Some(page) = self.page_held(slot) {
+            self.page(page as usize)?.read(&mut out).map_err(fail)?;
         }
-        debug_assert_eq!(out.len() as u64, self.snapshot_bytes());
         Ok(out)
     }
 
@@ -67,31 +58,15 @@ impl NvidiaStreamEngine {
                 self.snapshot_bytes()
             )));
         }
-        let card = page;
         let held = self.page_for(slot)?;
         self.stream.synchronize().map_err(fail)?;
-        let mut at = 0;
-        for (buffer, bytes) in self.page_parts() {
-            buffer
-                .view(held as usize * bytes, bytes)
-                .and_then(|view| view.write(&card[at..at + bytes]))
-                .map_err(fail)?;
-            at += bytes;
-        }
-        Ok(())
+        self.page(held as usize)?.write(page).map_err(fail)
     }
 
-    /// The card ranges of page `page`, `(address, bytes)` a part in the snapshot's order.
-    fn page_spots(&self, page: u32) -> Vec<(u64, u64)> {
-        self.page_parts()
-            .into_iter()
-            .map(|(buffer, bytes)| {
-                (
-                    buffer.address() + u64::from(page) * bytes as u64,
-                    bytes as u64,
-                )
-            })
-            .collect()
+    /// The card range of page `page`, `(address, bytes)`: one, its parts in the snapshot's order.
+    fn page_spots(&self, page: u32) -> Result<Vec<(u64, u64)>, EngineError> {
+        self.page(page as usize)
+            .map(|page| vec![(page.address(), page.len() as u64)])
     }
 
     /// What allocates page-locked host pages of `bytes` on this engine's card, from any thread.
@@ -101,7 +76,7 @@ impl NvidiaStreamEngine {
         Ok(self._card.pinned_page_maker(bytes))
     }
 
-    /// **[`Self::snapshot`] or [`Self::restore`] of seat `slot` without waiting**: the same parts in the same order, between
+    /// **[`Self::snapshot`] or [`Self::restore`] of seat `slot` without waiting**: the same bytes, between
     /// the seat's page and `host` from byte `offset` on (a span's stage has its part of the page there), on the engine's
     /// own stream, and the event recorded after them. The passes queued before this call run before the copies and those
     /// queued after it run after them, so a page read is the state at this call and a page written is what the next pass
@@ -132,16 +107,12 @@ impl NvidiaStreamEngine {
         }
         let held = self.page_for(slot)? as usize;
         let queued = (|| {
-            let mut at = offset;
-            for (buffer, bytes) in self.page_parts() {
-                let part = buffer.view(held * bytes, bytes).map_err(fail)?;
-                match way {
-                    PageWay::Out => part.read_async(host, at, &self.stream),
-                    PageWay::In => part.write_async(host, at, &self.stream),
-                }
-                .map_err(fail)?;
-                at += bytes;
+            let page = self.page(held)?;
+            match way {
+                PageWay::Out => page.read_async(host, offset, &self.stream),
+                PageWay::In => page.write_async(host, offset, &self.stream),
             }
+            .map_err(fail)?;
             let event = self._card.create_event().map_err(fail)?;
             event.record(Some(&self.stream)).map_err(fail)?;
             Ok(event)
@@ -265,7 +236,7 @@ impl StepEngine for NvidiaStreamEngine {
     }
 
     fn state_page_bytes(&self) -> u64 {
-        self.snapshot_bytes()
+        self.page_record as u64
     }
 
     fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
@@ -359,7 +330,7 @@ impl StepEngine for NvidiaStreamEngine {
         }
         let held = usize::from(self.page_held(slot).is_some())
             + usize::from(self.shadow_held(slot).is_some());
-        held as u64 * self.snapshot_bytes()
+        held as u64 * self.page_record as u64
     }
 
     fn next_state_page_map_bytes(&self) -> u64 {
@@ -733,16 +704,16 @@ impl StepEngine for NvidiaStreamEngine {
         })
     }
 
-    /// The card ranges of the seat's page in the snapshot's order ([`NvidiaStreamEngine::page_parts`]).
+    /// The card ranges of the seat's page in the snapshot's order ([`NvidiaStreamEngine::page`]).
     fn state_page_spots(&self, slot: usize) -> Option<Vec<(u64, u64)>> {
-        self.page_held(slot).map(|page| self.page_spots(page))
+        self.page_spots(self.page_held(slot)?).ok()
     }
 
     /// The ranges of the page the seat takes for an image; a prompt pass cut that walks the seat is given up, as
     /// [`Self::restore_slot`] gives it up.
     fn take_state_page_spots(&self, slot: usize) -> Result<Vec<(u64, u64)>, EngineError> {
         self.drop_cut_naming([slot]);
-        self.page_for(slot).map(|page| self.page_spots(page))
+        self.page_spots(self.page_for(slot)?)
     }
 
     fn spill_blocks(&mut self, _moves: &[(u32, u32)]) -> Result<(), EngineError> {

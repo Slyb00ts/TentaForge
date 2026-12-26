@@ -31,7 +31,7 @@ use tenta_backend_nvidia::emitter::kernels::delta_group::{
     round_tf32,
 };
 use tenta_backend_nvidia::emitter::kernels::recurrence::{
-    OutputGate, StateFormat, conv_chunk_launch_config, conv_commit_launch_config,
+    OutputGate, PageStride, StateFormat, conv_chunk_launch_config, conv_commit_launch_config,
     conv_silu_chunk_f32, conv_window_commit_f32, delta_chain_launch_config, delta_finish_f32,
     delta_finish_launch_config, delta_launch_config, delta_prepare_f32,
     delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
@@ -534,7 +534,15 @@ fn group_kernel(
     Kernel::Group(
         load(
             card,
-            &delta_group_f32(target_of(card), W as u32, format, output, OutputGate::Silu).unwrap(),
+            &delta_group_f32(
+                target_of(card),
+                W as u32,
+                format,
+                output,
+                OutputGate::Silu,
+                PageStride::Packed,
+            )
+            .unwrap(),
         ),
         parts,
         output,
@@ -1498,7 +1506,10 @@ fn conv_on_card(card: &Arc<Card>, inp: &Inputs, cv: &ConvInputs, rows: &[f32]) -
     let weights = put(f32_bytes(&cv.weights));
     let out = card.alloc(rows.len() * 4).unwrap();
     out.fill(0xff).unwrap();
-    let conv = load(card, &conv_silu_chunk_f32(target_of(card)).unwrap());
+    let conv = load(
+        card,
+        &conv_silu_chunk_f32(target_of(card), PageStride::Packed).unwrap(),
+    );
     conv_launch(&conv, inp, [&mixed, &window, &slots, &weights, &out]);
     card.synchronize().unwrap();
     let mut bytes = vec![0u8; rows.len() * 4];
@@ -1733,8 +1744,11 @@ fn the_fused_convolution_reads_the_window_it_commits() {
         &card,
         &delta_group_conv_f32(t, W as u32, StateFormat::F16, OutputGate::Silu).unwrap(),
     );
-    let conv = load(&card, &conv_silu_chunk_f32(t).unwrap());
-    let commit = load(&card, &conv_window_commit_f32(t).unwrap());
+    let conv = load(&card, &conv_silu_chunk_f32(t, PageStride::Packed).unwrap());
+    let commit = load(
+        &card,
+        &conv_window_commit_f32(t, PageStride::Packed).unwrap(),
+    );
     let group = group_kernel(&card, StateFormat::F16, 1, DeltaGroupOutput::Final);
     let put = |b: Vec<u8>| {
         let buffer = card.alloc(b.len().max(16)).unwrap();
@@ -1830,7 +1844,10 @@ fn the_fused_convolution_timing() {
         )
         .unwrap(),
     );
-    let conv = load(&card, &conv_silu_chunk_f32(target_of(&card)).unwrap());
+    let conv = load(
+        &card,
+        &conv_silu_chunk_f32(target_of(&card), PageStride::Packed).unwrap(),
+    );
     let group = group_kernel(&card, StateFormat::F16, 1, DeltaGroupOutput::Final);
     let put = |b: Vec<u8>| {
         let buffer = card.alloc(b.len().max(16)).unwrap();

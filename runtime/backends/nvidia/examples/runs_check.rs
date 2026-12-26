@@ -17,7 +17,9 @@ mod real {
     use tenta_backend_nvidia::{
         driver::{Arg, Card, DeviceBuffer, Driver},
         emitter::kernels::{
-            recurrence::{conv_launch_config, conv_silu_f32, delta_launch_config, delta_rule_f32},
+            recurrence::{
+                PageStride, conv_launch_config, conv_silu_f32, delta_launch_config, delta_rule_f32,
+            },
             recurrence_runs::{conv_silu_runs_f32, delta_rule_runs_f32},
         },
         kernel::Target,
@@ -75,9 +77,9 @@ mod real {
             let f = module.function(&k.descriptor.name)?;
             Ok((module, f))
         };
-        let (_m1, conv) = load(conv_silu_f32(t).map_err(e)?)?;
+        let (_m1, conv) = load(conv_silu_f32(t, PageStride::Packed).map_err(e)?)?;
         let (_m2, delta) = load(delta_rule_f32(t, WIDTH as u32).map_err(e)?)?;
-        let (_m3, conv_runs) = load(conv_silu_runs_f32(t).map_err(e)?)?;
+        let (_m3, conv_runs) = load(conv_silu_runs_f32(t, PageStride::Packed).map_err(e)?)?;
         let (_m4, delta_runs) = load(delta_rule_runs_f32(t, WIDTH as u32).map_err(e)?)?;
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
 

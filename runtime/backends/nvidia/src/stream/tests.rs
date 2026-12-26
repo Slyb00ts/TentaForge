@@ -122,15 +122,11 @@ fn the_working_set_prices_every_buffer_the_build_allocates() {
     names.dedup();
     assert_eq!(names.len(), sizes.len());
     assert!(sizes.iter().all(|(_, bytes)| *bytes > 0));
-    // a page a seat outside the one budget: 30 states and 30 windows, the histories, then the 10 indexer rings
-    let pages = page_allocations(&s, &l, recurrence::StateFormat::F32);
-    assert_eq!(pages.len(), 71);
-    assert_eq!(
-        pages.iter().sum::<u64>(),
-        4 * s.page_bytes(recurrence::StateFormat::F32)
-    );
+    // a page a seat outside the one budget, the pages one behind another
+    let pages = page_allocation(&s, &l, recurrence::StateFormat::F32);
+    assert_eq!(pages, 4 * s.page_bytes(recurrence::StateFormat::F32));
     let parts = working_parts(&s, &l, 4, (false, false));
-    let floor: u64 = sizes.iter().map(|(_, bytes)| bytes).sum::<u64>() + pages.iter().sum::<u64>();
+    let floor: u64 = sizes.iter().map(|(_, bytes)| bytes).sum::<u64>() + pages;
     let priced: u64 = parts.pass_scratch.iter().sum();
     assert!(priced >= floor, "{priced} below the buffers' {floor}");
     assert_eq!(parts.host_resident_weights, 248_320 * 2048 / 32 * 34);
@@ -140,9 +136,7 @@ fn the_working_set_prices_every_buffer_the_build_allocates() {
     let priced_one: u64 = one.pass_scratch.iter().sum();
     assert!(priced_one >= buffers && priced_one < floor, "{priced_one}");
     assert_eq!(
-        page_allocations(&s, &limits(64, 128), recurrence::StateFormat::F32)
-            .iter()
-            .sum::<u64>(),
+        page_allocation(&s, &limits(64, 128), recurrence::StateFormat::F32),
         64 * s.page_bytes(recurrence::StateFormat::F32),
         "a page a seat: no fixed count"
     );
@@ -328,49 +322,76 @@ fn every_arena_maps_the_same_blocks_of_an_extent_at_its_own_block() {
     assert!(!resolve.holds(at(lane as u64, 0, 1_024).0, 4_096 * 1_024 + 1));
 }
 
-/// **A page taken maps every arena up to it, and the trim gives the pages past the highest held back** (the one budget's
-/// pages, `pool.rs`, over the shared page table): scripted arenas of Qwen4-35B-A3B's page parts at a 2 MiB granule, each
-/// map and unmap the pure ranges the engine asks its arenas for. Three seats take pages 0, 1 and 2 (each mapping its page in
-/// every arena), seats 2 and 1 go, the trim unmaps every granule past page 0 that page 0 does not share, and the next seat
-/// takes page 1 again through a map, zeroed because a seat held it.
+/// **The parts of a page fill it in the snapshot's order**: every GDN layer's state and window, the n-gram history, every
+/// QSA layer's ring, none over another and none past the page's bytes. A record is the page in whole granules, so page
+/// `p + 1` begins past the last granule of page `p`.
 ///
-/// **Mutation.** Trim to the pages held rather than the highest one, keep the granule the live page shares, or skip the map
-/// of a page past a lowered frontier: this fails.
+/// **Mutation.** Lay the rings before the history, or leave a layer's window out of the sum: this fails.
+#[test]
+fn the_parts_of_a_page_fill_it_in_the_snapshots_order() {
+    let s = shape();
+    for (format, value) in [
+        (recurrence::StateFormat::F16, 2),
+        (recurrence::StateFormat::F32, 4),
+    ] {
+        let places = s.page_places(format);
+        let (state, window, ring) = (32 * 128 * 128 * value, 4 * 8192 * 4, 4 * 128 * 4);
+        let mut next = 0;
+        for (layer, at) in places.mixers.iter().enumerate() {
+            if !s.is_attention(layer) {
+                assert_eq!(*at, [next, next + state], "layer {layer}");
+                next += state + window;
+            }
+        }
+        assert_eq!(places.history, next);
+        next += 9 * 8192 * 4;
+        for (layer, at) in places.mixers.iter().enumerate() {
+            if s.is_attention(layer) {
+                assert_eq!(at[0], next, "layer {layer}");
+                next += ring;
+            }
+        }
+        assert_eq!((places.bytes, s.page_bytes(format)), (next, next as u64));
+        let granule = 2 << 20;
+        let record = s.page_record_bytes(format, granule);
+        assert!(record.is_multiple_of(granule) && record - (next as u64) < granule);
+        assert_eq!(s.page_record_bytes(format, 1), next as u64);
+    }
+    // an f16 page, 35,704,832 bytes, takes 18 granules of a discrete card
+    assert_eq!(
+        s.page_record_bytes(recurrence::StateFormat::F16, 2 << 20),
+        18 << 21
+    );
+}
+
+/// **A page taken maps its own run, and the trim gives the runs past the highest one held back** (the one budget's pages,
+/// `pool.rs`, over the shared page table): a scripted reservation of Qwen4-35B-A3B's records at a 2 MiB granule, each map
+/// and unmap the pure ranges the engine asks its own for. Three seats take pages 0, 1 and 2, each mapping its record's
+/// bytes and nothing else, seats 2 and 1 go, the trim leaves page 0's run alone, and the next seat takes page 1 again
+/// through a map, zeroed because a seat held it.
+///
+/// **Mutation.** Trim to the pages held rather than the highest one, map a page by its bytes instead of its record, or skip
+/// the map of a page past a lowered frontier: this fails.
 #[test]
 fn a_page_is_taken_by_its_map_and_given_back_by_the_trim() {
     use crate::engine::pages::{PageMemory, PageTake, RecurrentPagePool};
-    let s = shape();
-    let granule = 2 << 20;
-    let format = recurrence::StateFormat::F32;
-    let l = limits(4, 128);
-    // every arena's page bytes: the page parts' order does not matter to the frontier
-    let parts: Vec<usize> = page_allocations(&s, &l, format)
-        .iter()
-        .map(|bytes| (*bytes / l.pages() as u64) as usize)
-        .collect();
-    assert_eq!(parts.iter().sum::<usize>() as u64, s.page_bytes(format));
-    struct Arenas {
-        parts: Vec<(usize, usize)>,
-        reserved: Vec<usize>,
+    const GRANULE: usize = 2 << 20;
+    struct Runs {
+        record: usize,
         mapped_pages: usize,
-        mapped: Vec<usize>,
+        maps: Vec<(usize, usize)>,
         zeroed: Vec<usize>,
     }
-    impl PageMemory for Arenas {
+    impl PageMemory for Runs {
         fn map_up_to(&mut self, page: usize) -> R<bool> {
             if page < self.mapped_pages {
                 return Ok(true);
             }
-            let (ranges, needed) = pool::page_ranges(&self.parts, self.mapped_pages, page);
-            let mut granules = 0;
-            for ((from, len), (mapped, (_, granule))) in
-                ranges.iter().zip(self.mapped.iter_mut().zip(&self.parts))
-            {
-                let end = (from + len).next_multiple_of(*granule);
-                granules += end.saturating_sub(*mapped);
-                *mapped = (*mapped).max(end);
-            }
-            assert_eq!(granules, needed, "the map takes the granules it priced");
+            let (ranges, needed) =
+                pool::page_ranges(&[(self.record, GRANULE)], self.mapped_pages, page);
+            assert_eq!(ranges.len(), 1, "a page is one run");
+            assert_eq!(ranges[0].1, needed, "the run is the granules it is priced");
+            self.maps.extend(ranges);
             self.mapped_pages = page + 1;
             Ok(true)
         }
@@ -382,68 +403,40 @@ fn a_page_is_taken_by_its_map_and_given_back_by_the_trim() {
             Some(self.mapped_pages)
         }
     }
-    let mut arenas = Arenas {
-        parts: parts.iter().map(|one| (*one, granule)).collect(),
-        reserved: parts
-            .iter()
-            .map(|one| (4 * one).next_multiple_of(granule))
-            .collect(),
+    let record = shape().page_record_bytes(recurrence::StateFormat::F32, GRANULE as u64) as usize;
+    let mut runs = Runs {
+        record,
         mapped_pages: 0,
-        mapped: vec![0; parts.len()],
+        maps: Vec::new(),
         zeroed: Vec::new(),
     };
-    let mut table = RecurrentPagePool::new(4, 4, s.page_bytes(format));
+    let mut table = RecurrentPagePool::new(4, 4, record as u64);
     for seat in 0..3 {
-        assert_eq!(
-            table.take(seat, &mut arenas).unwrap(),
-            PageTake::Taken(seat)
-        );
+        assert_eq!(table.take(seat, &mut runs).unwrap(), PageTake::Taken(seat));
     }
-    assert_eq!(arenas.mapped_pages, 3);
-    // a state arena's page is a granule: three mapped; a ring's 2 KiB: one granule holds all three
-    let state = parts.iter().position(|one| *one == 2 << 20).unwrap();
-    let ring = parts.iter().position(|one| *one == 4 * 128 * 4).unwrap();
     assert_eq!(
-        (arenas.mapped[state], arenas.mapped[ring]),
-        (3 << 21, 2 << 20)
+        runs.maps,
+        vec![(0, record), (record, record), (2 * record, record)]
     );
     table.give_back(2);
     table.give_back(1);
     assert_eq!(table.top(), 1);
-    // the trim: every arena past page 0, the granule page 0 shares kept
-    let mut freed = 0;
-    for (index, &(one, granule)) in arenas.parts.iter().enumerate() {
-        if let Some((from, len)) = pool::trim_range(
-            (one, granule, arenas.reserved[index]),
-            arenas.mapped_pages,
-            table.top(),
-        ) {
-            let kept = from.next_multiple_of(granule);
-            freed += arenas.mapped[index].saturating_sub(kept);
-            assert!(
-                from + len >= arenas.mapped[index],
-                "arena {index}: every mapped granule past page 0 is in the range"
-            );
-            arenas.mapped[index] = kept;
-        }
-    }
-    arenas.mapped_pages = table.top();
-    table.note_frontier(arenas.frontier());
-    assert_eq!(arenas.mapped[state], 2 << 20, "page 0's granule stays");
     assert_eq!(
-        arenas.mapped[ring],
-        2 << 20,
-        "the granule page 0 shares stays"
+        pool::trim_range(
+            (record, GRANULE, 4 * record),
+            runs.mapped_pages,
+            table.top()
+        ),
+        Some((record, 2 * record)),
+        "the runs of pages 1 and 2, page 0's untouched"
     );
-    assert!(
-        freed >= 2 * (30 << 21),
-        "two pages of every state arena go back: {freed}"
-    );
+    runs.mapped_pages = table.top();
+    table.note_frontier(runs.frontier());
     assert_eq!(table.spare_pages(), 0, "no free page has memory behind it");
     // page 1 is taken again through a map, and zeroed: a seat held it
-    assert_eq!(table.take(3, &mut arenas).unwrap(), PageTake::Taken(1));
-    assert_eq!(arenas.mapped_pages, 2);
-    assert_eq!(arenas.zeroed, vec![1]);
+    assert_eq!(table.take(3, &mut runs).unwrap(), PageTake::Taken(1));
+    assert_eq!(runs.maps.last(), Some(&(record, record)));
+    assert_eq!(runs.zeroed, vec![1]);
 }
 
 #[test]
@@ -516,9 +509,7 @@ fn the_verify_lanes_are_pages_and_the_saved_sets_are_fixed() {
     };
     let page = s.page_bytes(recurrence::StateFormat::F32);
     assert_eq!(
-        page_allocations(&s, &lanes, recurrence::StateFormat::F32)
-            .iter()
-            .sum::<u64>(),
+        page_allocation(&s, &lanes, recurrence::StateFormat::F32),
         6 * page,
         "four seats' pages and two shadows"
     );

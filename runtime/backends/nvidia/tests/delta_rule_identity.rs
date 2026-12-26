@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::recurrence::{
-    OutputGate, StateFormat, delta_chain_launch_config, delta_finish_f32,
+    OutputGate, PageStride, StateFormat, delta_chain_launch_config, delta_finish_f32,
     delta_finish_launch_config, delta_launch_config, delta_prepare_f32,
     delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
     delta_rule_f32_in,
@@ -484,7 +484,7 @@ fn kernels_in(card: &Arc<Card>, format: StateFormat) -> (Kernel, Vec<Kernel>) {
     let target = target_of(card);
     (
         Kernel::Decode(load(
-            delta_rule_f32_in(target, width, format, OutputGate::Silu).unwrap(),
+            delta_rule_f32_in(target, width, format, OutputGate::Silu, PageStride::Packed).unwrap(),
         )),
         vec![
             Kernel::Chunk {
@@ -529,6 +529,7 @@ fn a_nan_alpha_or_dt_bias_reaches_its_heads_outputs_and_state_alone() {
         STATE_WIDTH as u32,
         StateFormat::F32,
         OutputGate::Silu,
+        PageStride::Packed,
     )
     .unwrap();
     let module = card.load_ptx(runs.image.text()).unwrap();

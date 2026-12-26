@@ -13,8 +13,8 @@ mod cases;
 use cases::{Cases, u32s, words};
 use tenta_backend_nvidia::{
     emitter::kernels::recurrence::{
-        OutputGate, conv_launch_config, conv_silu_f32, conv_silu_reference, delta_launch_config,
-        delta_rule_f32, delta_rule_reference,
+        OutputGate, PageStride, conv_launch_config, conv_silu_f32, conv_silu_reference,
+        delta_launch_config, delta_rule_f32, delta_rule_reference,
     },
     kernel::Target,
 };
@@ -63,7 +63,7 @@ fn main() {
     }
     let slots: Vec<u32> = ids[..M].to_vec();
     if !delta {
-        let kernel = conv_silu_f32(Target::Sm121a).unwrap();
+        let kernel = conv_silu_f32(Target::Sm121a, PageStride::Packed).unwrap();
         let mut c = Cases::new(&args[2], &kernel.descriptor.name, kernel.image.text());
         let mixed: Vec<f32> = (0..M * channels).map(|_| rng.unit(3.0)).collect();
         let weights: Vec<f32> = (0..channels * TAPS).map(|_| rng.unit(1.0)).collect();

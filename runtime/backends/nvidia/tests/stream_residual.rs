@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::k_slices::{sum_launch_config, sum_slices};
-use tenta_backend_nvidia::emitter::kernels::recurrence::NO_SEAT;
+use tenta_backend_nvidia::emitter::kernels::recurrence::{NO_SEAT, PageStride};
 use tenta_backend_nvidia::emitter::kernels::stream_ngram::{
     conv_launch_config, decode_launch_config, gate_launch_config, iq4nl_decode_reference,
     ngram_conv_f32, ngram_conv_reference, ngram_gate_f32, ngram_gate_reference,
@@ -485,7 +485,7 @@ fn the_ngram_kernels_answer_their_definitions_and_a_row_alone() {
     // ---- the convolution: seat 2 runs rows 0..5, seat 0 row 5, a padded run ----
     let conv = function(
         &card,
-        &ngram_conv_f32(target, KERNEL as u32, DILATION as u32).unwrap(),
+        &ngram_conv_f32(target, KERNEL as u32, DILATION as u32, PageStride::Packed).unwrap(),
     );
     let rows = 6;
     let weights: Vec<u16> = values(WIDTH * KERNEL, 41, 1.5)

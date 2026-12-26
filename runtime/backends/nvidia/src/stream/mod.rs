@@ -433,11 +433,6 @@ impl StreamEngineShape {
             .count()
     }
 
-    /// The GDN layers this engine runs.
-    pub(crate) fn stage_recurrent_layers(&self) -> usize {
-        self.stage_layers().len() - self.stage_attention_layers()
-    }
-
     /// Whether layer `layer` is a QSA layer (one in every `interval`, the last of each run).
     pub(crate) const fn is_attention(&self, layer: usize) -> bool {
         (layer + 1).is_multiple_of(self.engine.interval)
@@ -464,17 +459,68 @@ impl StreamEngineShape {
         (self.table_conv_kernel - 1) * self.table_conv_dilation
     }
 
-    /// Bytes of one seat's recurrent page: every GDN layer's state and convolution window, and the n-gram history.
+    /// Bytes of one seat's recurrent page: every GDN layer's state and convolution window, the n-gram history and every
+    /// QSA layer's ring of raw indexer keys ([`Self::page_places`]).
     pub(crate) fn page_bytes(&self, format: recurrence::StateFormat) -> u64 {
-        let e = &self.engine;
-        let recurrent = self.stage_recurrent_layers() as u64;
-        recurrent * (crate::engine::state_page_bytes(e, format) as u64 + window_bytes(e))
-            + u64::from(self.holds_table())
-                * u64::from(self.history_rows())
-                * u64::from(self.stream_width())
-                * 4
-            + self.stage_attention_layers() as u64 * self.index_ring_bytes()
+        self.page_places(format).bytes as u64
     }
+
+    /// **Where the parts of a page lie in it**, one behind another in the snapshot's order.
+    pub(crate) fn page_places(&self, format: recurrence::StateFormat) -> PagePlaces {
+        let e = &self.engine;
+        let mut bytes = 0;
+        let mut take = |part: usize| {
+            let at = bytes;
+            bytes += part;
+            at
+        };
+        let mut mixers: Vec<[usize; 2]> = self
+            .stage_layers()
+            .map(|layer| {
+                if self.is_attention(layer) {
+                    [0; 2]
+                } else {
+                    [
+                        take(crate::engine::state_page_bytes(e, format)),
+                        take(window_bytes(e) as usize),
+                    ]
+                }
+            })
+            .collect();
+        let history = take(
+            usize::from(self.holds_table())
+                * self.history_rows() as usize
+                * self.stream_width() as usize
+                * 4,
+        );
+        // a seat restored or continued at a position inside a block pools that block's earlier keys from its rings
+        for (layer, places) in self.stage_layers().zip(&mut mixers) {
+            if self.is_attention(layer) {
+                places[0] = take(self.index_ring_bytes() as usize);
+            }
+        }
+        PagePlaces {
+            mixers,
+            history,
+            bytes,
+        }
+    }
+
+    /// **The bytes from one page to the next, what a seat's record takes of `P`** on a card that maps `granule` bytes at a
+    /// time: whole granules, so that a page is mapped in one piece and no two pages share one.
+    pub(crate) fn page_record_bytes(&self, format: recurrence::StateFormat, granule: u64) -> u64 {
+        self.page_bytes(format).next_multiple_of(granule.max(1))
+    }
+}
+
+/// **Where the parts of a seat's recurrent page lie in it** ([`StreamEngineShape::page_places`]).
+pub(crate) struct PagePlaces {
+    /// The parts of each of the engine's layers: a GDN layer's state and window, a QSA layer's ring (its second unread).
+    pub(crate) mixers: Vec<[usize; 2]>,
+    /// The n-gram history, empty on an engine without the layer.
+    pub(crate) history: usize,
+    /// The bytes of the whole page.
+    pub(crate) bytes: usize,
 }
 
 /// Bytes of one seat's convolution window in one GDN layer.
@@ -1033,35 +1079,17 @@ pub(crate) fn step_sizes(
 }
 
 /// **The bytes the seats' recurrent pages take on the card outside the one budget**: `limits.pages()` pages of
-/// [`StreamEngineShape::page_bytes`] (one a seat), one allocation a GDN layer's states, one its windows, one the n-gram
-/// histories, one each QSA layer's rings. Under the one budget the same arenas are reservations whose pages are records
-/// of `P`, mapped as seats take them.
+/// [`StreamEngineShape::page_bytes`] (one a seat) and the verify shadows past them, in one allocation. Under the one
+/// budget the same pages are a reservation whose pages are records of `P`, mapped as seats take them.
 #[must_use]
-pub(crate) fn page_allocations(
+pub(crate) fn page_allocation(
     shape: &StreamEngineShape,
     limits: &EngineLimits,
     format: recurrence::StateFormat,
-) -> Vec<u64> {
-    let e = &shape.engine;
+) -> u64 {
     // the seats' pages and the verify shadows past them (group 22, `verify.rs`); a cut prompt pass's walk is a record of
     // `P` under the one budget alone (`cut.rs`)
-    let pages = (limits.pages() + limits.verify_lanes) as u64;
-    let mut sizes = Vec::new();
-    for layer in shape.stage_layers() {
-        if !shape.is_attention(layer) {
-            sizes.push(pages * crate::engine::state_page_bytes(e, format) as u64);
-            sizes.push(pages * window_bytes(e));
-        }
-    }
-    if shape.holds_table() {
-        sizes.push(pages * u64::from(shape.history_rows()) * u64::from(shape.stream_width()) * 4);
-    }
-    // the indexer's rings, one a QSA layer
-    sizes.extend(std::iter::repeat_n(
-        pages * shape.index_ring_bytes(),
-        shape.stage_attention_layers(),
-    ));
-    sizes
+    (limits.pages() + limits.verify_lanes) as u64 * shape.page_bytes(format)
 }
 
 /// **The rows of a pass at the floor and of a wide pass** of an engine over `limits`: its step buffers' floor and the
@@ -1090,7 +1118,7 @@ pub(crate) const WIDE_WORDS: [usize; 4] = [256, 512, 1_024, STREAM_WIDE_ROWS];
 
 /// **The working set of an engine of `shape` over `limits`**: every step buffer ([`step_sizes`], at the floor where its
 /// rows past it are the pass scratch's, [`held::held_at_the_floor`]), the sampled picker's
-/// parameters and records and, outside the one budget, the seats' recurrent pages ([`page_allocations`]), each an
+/// parameters and records and, outside the one budget, the seats' recurrent pages ([`page_allocation`]), each an
 /// allocation in the card's granule; the word table's `Q8_0` rows are host-resident weights. The key/value pool is the
 /// host's `P`, and under the one budget (`one_budget`) the pages are records of it, priced by no working set.
 #[must_use]
@@ -1125,7 +1153,7 @@ pub(crate) fn working_parts(
         crate::emitter::kernels::sampled_pick::SAMPLED_RECORD_BYTES as u64 * capacity,
     ]);
     if !one_budget {
-        sizes.extend(page_allocations(shape, limits, format));
+        sizes.push(page_allocation(shape, limits, format));
     }
     // verification's saved sets and run arrays (fixed: the shadows are pages)
     sizes.extend(verify::verify_sizes(shape, limits));
@@ -1171,7 +1199,7 @@ pub(crate) fn stage_working_parts(
         crate::emitter::kernels::sampled_pick::PARAMS_BYTES as u64 * capacity,
         crate::emitter::kernels::sampled_pick::SAMPLED_RECORD_BYTES as u64 * capacity,
     ]);
-    sizes.extend(page_allocations(shape, limits, format));
+    sizes.push(page_allocation(shape, limits, format));
     sizes.extend(verify::verify_sizes(shape, limits));
     sizes.extend(cut::cut_sizes(shape, limits, false));
     let exchange = if shape.first_stage() {
@@ -1564,7 +1592,13 @@ pub struct NvidiaStreamEngine {
     /// **Which page each seat holds** (the shared page table, `engine::pages`): pages taken as seats first need state,
     /// zeroed when taken again; records of `P` under the one budget.
     pub(crate) state_pages: Mutex<crate::engine::pages::RecurrentPagePool>,
-    /// **The page arenas of the one budget** and the pages mapped in every one (`pool::PageMaps`); empty outside it.
+    /// **The seats' pages** ([`Self::page`]): page `p` in one run from `p * page_record` on, every kernel's part of it at
+    /// its place ([`StreamEngineShape::page_places`]).
+    pub(crate) page_memory: DeviceBuffer,
+    /// The bytes from one page to the next ([`StreamEngineShape::page_record_bytes`]).
+    pub(crate) page_record: usize,
+    /// **The reservation of the pages under the one budget** and the pages mapped in it (`pool::PageMaps`); empty outside
+    /// it.
     pub(crate) page_maps: Mutex<pool::PageMaps>,
     /// **The pool's arenas of the one budget** (every QSA layer's keys, then its values: the pool device's arena order),
     /// each reserved in whole extents; empty outside it.
@@ -1795,7 +1829,7 @@ impl NvidiaStreamEngine {
             fill: &mut fill,
             pieces: rank_cut.map(|cut| &cut.pieces),
         };
-        // the seats' pages and the verify shadows past them, one arena a part
+        // the seats' pages and the verify shadows past them
         let pages = limits.pages() + limits.verify_lanes + cut::cut_pages(one_budget);
         // the whole model's figures a tensor is named by (a rank's piece of it is the namer's)
         let channels = crate::engine::channels(engine);
@@ -1817,6 +1851,19 @@ impl NvidiaStreamEngine {
         let extent_blocks =
             granule.map(|granule| pool::stream_extent_blocks(&[pool[0].1], granule));
         let (mut kv_maps, mut lane_maps, mut page_maps) = (Vec::new(), Vec::new(), Vec::new());
+        // a seat's page is one run of memory, every layer's part at its place in it
+        let places = shape.page_places(state_format);
+        let page_record = shape.page_record_bytes(state_format, granule.unwrap_or(1) as u64);
+        let page_stride = u32::try_from(page_record)
+            .map_err(|_| EngineError(format!("a seat's page of {page_record} bytes")))?;
+        let page_record = page_stride as usize;
+        let page_memory = pool::page_arena(card, (pages, page_record), one_budget, &mut page_maps)?;
+        // a layer's part of page zero and of every page after it, `page_record` bytes apart
+        let part_from = |at: usize| {
+            page_memory
+                .alias(at, page_memory.len().saturating_sub(at))
+                .map_err(fail)
+        };
         // the tensors every backend reads, by name, encodings and dimensions (`tenta_execution_artifact::StreamTensors`)
         let tensors =
             StreamTensors::of_sources(&metadata.shape, StreamForm::LlamaCpp, &metadata.sources)
@@ -1886,12 +1933,7 @@ impl NvidiaStreamEngine {
                             granule,
                             &mut lane_maps,
                         )?,
-                        index_ring: pool::page_arena(
-                            card,
-                            (pages, shape.index_ring_bytes() as usize),
-                            one_budget,
-                            &mut page_maps,
-                        )?,
+                        index_ring: part_from(places.mixers[layers.len()][0])?,
                         cache_scales: STREAM_CACHE_SCALES,
                     }))
                 }
@@ -1908,18 +1950,8 @@ impl NvidiaStreamEngine {
                         dt_bias: namer.vector(&t.dt_bias.name, u64::from(engine.value_heads))?,
                         norm: namer.vector(&t.norm.name, u64::from(e.width))?,
                         out: namer.q8(&t.out.name, inner, hidden)?,
-                        window: pool::page_arena(
-                            card,
-                            (pages, window_bytes(&e) as usize),
-                            one_budget,
-                            &mut page_maps,
-                        )?,
-                        state: pool::page_arena(
-                            card,
-                            (pages, crate::engine::state_page_bytes(&e, state_format)),
-                            one_budget,
-                            &mut page_maps,
-                        )?,
+                        window: part_from(places.mixers[layers.len()][1])?,
+                        state: part_from(places.mixers[layers.len()][0])?,
                     }))
                 }
                 _ => {
@@ -1969,15 +2001,7 @@ impl NvidiaStreamEngine {
                 norm_key: namer.vector(&g.norm_key.name, u64::from(stream_width))?,
                 norm_query: namer.vector(&g.norm_query.name, u64::from(stream_width))?,
                 norm_conv: namer.vector(&g.norm_conv.name, u64::from(stream_width))?,
-                history: pool::page_arena(
-                    card,
-                    (
-                        pages,
-                        shape.history_rows() as usize * stream_width as usize * 4,
-                    ),
-                    one_budget,
-                    &mut page_maps,
-                )?,
+                history: part_from(places.history)?,
             })
         };
         let m = &tensors.final_mix;
@@ -2019,7 +2043,14 @@ impl NvidiaStreamEngine {
                 ),
             )?;
         }
-        let kernels = Self::kernels(card, t, &shape, &limits, state_format)?;
+        let kernels = Self::kernels(
+            card,
+            t,
+            &shape,
+            &limits,
+            state_format,
+            recurrence::PageStride::Bytes(page_stride),
+        )?;
         let (floor, wide) = wide_rows(&limits);
         let mut tails = held::StepTails::under(held::TailRule::WideGranules, floor, wide);
         let buffers = Self::buffers(card, &shape, &limits, &mut tails)?;
@@ -2037,7 +2068,6 @@ impl NvidiaStreamEngine {
         // one card's engine under the one budget moves images (groups 30, 43 and 44); a stage and a rank move none
         let transfer = crate::engine::transfer::TransferJobs::new(card, one_budget)
             .map_err(|refusal| EngineError(format!("the card's transfer side: {refusal:?}")))?;
-        let page_bytes = shape.page_bytes(state_format);
         let embedded = embed::EmbeddedRows::new(card, &shape, &limits)?;
         let cut_kept = cut::CutKept::new(card, &shape, &limits, one_budget)?;
         // a chained round's pinned memory; its turn only where a stream of the card waits on a host word (the open probe)
@@ -2102,8 +2132,10 @@ impl NvidiaStreamEngine {
                     limits.pages(),
                     limits.verify_lanes + cut::cut_pages(one_budget),
                     limits.verify_lanes > 0,
-                    page_bytes,
+                    page_record as u64,
                 )),
+                page_memory,
+                page_record,
                 page_maps: Mutex::new(pool::PageMaps {
                     arenas: page_maps,
                     mapped_pages: 0,
@@ -2152,6 +2184,7 @@ impl NvidiaStreamEngine {
         shape: &StreamEngineShape,
         limits: &EngineLimits,
         state_format: recurrence::StateFormat,
+        pages: recurrence::PageStride,
     ) -> R<Kernels> {
         let mut keep = Vec::new();
         let e = &shape.engine;
@@ -2290,11 +2323,16 @@ impl NvidiaStreamEngine {
                     t,
                     shape.table_conv_kernel,
                     shape.table_conv_dilation,
+                    pages,
                 ))?,
                 &mut keep,
             )?,
-            conv: load_kernel(card, e_(recurrence::conv_silu_f32(t))?, &mut keep)?,
-            conv_runs: load_kernel(card, e_(recurrence_runs::conv_silu_runs_f32(t))?, &mut keep)?,
+            conv: load_kernel(card, e_(recurrence::conv_silu_f32(t, pages))?, &mut keep)?,
+            conv_runs: load_kernel(
+                card,
+                e_(recurrence_runs::conv_silu_runs_f32(t, pages))?,
+                &mut keep,
+            )?,
             delta_runs: load_kernel(
                 card,
                 e_(recurrence_runs::delta_rule_runs_f32_in(
@@ -2302,11 +2340,20 @@ impl NvidiaStreamEngine {
                     e.width,
                     state_format,
                     gate,
+                    pages,
                 ))?,
                 &mut keep,
             )?,
-            conv_chunk: load_kernel(card, e_(recurrence::conv_silu_chunk_f32(t))?, &mut keep)?,
-            conv_commit: load_kernel(card, e_(recurrence::conv_window_commit_f32(t))?, &mut keep)?,
+            conv_chunk: load_kernel(
+                card,
+                e_(recurrence::conv_silu_chunk_f32(t, pages))?,
+                &mut keep,
+            )?,
+            conv_commit: load_kernel(
+                card,
+                e_(recurrence::conv_window_commit_f32(t, pages))?,
+                &mut keep,
+            )?,
             delta: load_kernel(
                 card,
                 e_(recurrence::delta_rule_f32_in(
@@ -2314,6 +2361,7 @@ impl NvidiaStreamEngine {
                     e.width,
                     state_format,
                     gate,
+                    pages,
                 ))?,
                 &mut keep,
             )?,
@@ -2326,6 +2374,7 @@ impl NvidiaStreamEngine {
                         state_format,
                         output,
                         gate,
+                        pages,
                     ))?,
                     &mut keep,
                 )?,
@@ -2363,8 +2412,8 @@ impl NvidiaStreamEngine {
                 plan,
                 &mut keep,
             )?,
-            index_prep: load_kernel(card, e_(stream_qsa::qsa_index_prep(t))?, &mut keep)?,
-            index_ring: load_kernel(card, e_(stream_qsa::qsa_index_ring(t))?, &mut keep)?,
+            index_prep: load_kernel(card, e_(stream_qsa::qsa_index_prep(t, pages))?, &mut keep)?,
+            index_ring: load_kernel(card, e_(stream_qsa::qsa_index_ring(t, pages))?, &mut keep)?,
             index_scores: load_kernel(card, e_(stream_qsa::qsa_index_scores(t))?, &mut keep)?,
             index_scores_row: load_kernel(
                 card,
@@ -2604,19 +2653,12 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// **Zeroes page `page`** in every arena of a page: the fills queued on the engine's stream and waited for once (each
-    /// alone on the legacy stream is a round trip to the card, 71 of them a page: 2 to 20 ms a seat, one after another
-    /// where a wave of requests cuts the idle seats it takes).
+    /// **Zeroes page `page`**, every part of it, and waits for it.
     ///
     /// # Errors
     /// A driver refusal.
     pub(crate) fn zero_page(&self, page: usize) -> R<()> {
-        for (buffer, bytes) in self.page_parts() {
-            buffer
-                .view(page * bytes, bytes)
-                .and_then(|view| view.fill_async(0, &self.stream))
-                .map_err(fail)?;
-        }
+        self.page(page)?.fill_async(0, &self.stream).map_err(fail)?;
         self.stream.synchronize().map_err(fail)
     }
 
@@ -2632,34 +2674,15 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// **The parts of a page in the snapshot's order**, each `(arena, bytes a page)`: every GDN layer's state then its
-    /// window, in layer order, then the n-gram history.
-    pub(crate) fn page_parts(&self) -> Vec<(&DeviceBuffer, usize)> {
-        let e = &self.shape.engine;
-        let mut parts = Vec::with_capacity(2 * e.layers + 1);
-        for layer in &self.layers {
-            if let StreamMixer::Gdn(gdn) = &layer.mixer {
-                parts.push((
-                    &gdn.state,
-                    crate::engine::state_page_bytes(e, self.state_format),
-                ));
-                parts.push((&gdn.window, window_bytes(e) as usize));
-            }
-        }
-        if let Some(ngram) = &self.ngram {
-            parts.push((
-                &ngram.history,
-                self.shape.history_rows() as usize * self.shape.stream_width() as usize * 4,
-            ));
-        }
-        // every QSA layer's ring of its open block's raw indexer keys: a seat restored or continued at a position inside
-        // a block pools that block's earlier keys from it
-        for layer in &self.layers {
-            if let StreamMixer::Qsa(qsa) = &layer.mixer {
-                parts.push((&qsa.index_ring, self.shape.index_ring_bytes() as usize));
-            }
-        }
-        parts
+    /// **Page `page`**, its parts in the snapshot's order ([`StreamEngineShape::page_places`]): every GDN layer's state then
+    /// its window, in layer order, the n-gram history, then every QSA layer's ring of raw indexer keys.
+    ///
+    /// # Errors
+    /// A page past the engine's.
+    pub(crate) fn page(&self, page: usize) -> R<crate::driver::DeviceView<'_>> {
+        self.page_memory
+            .view(page * self.page_record, self.snapshot_bytes() as usize)
+            .map_err(fail)
     }
 
     /// Bytes of a snapshot page: the card's page (the seat's n-gram token history is the host's, ABI 78).

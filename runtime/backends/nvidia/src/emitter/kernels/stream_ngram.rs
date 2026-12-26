@@ -5,7 +5,7 @@
 //              and the normed stream with the gated value's norm (`ngram_gate_f32`), and the dilated depthwise causal
 //              convolution over a seat's history, added to the stream (`ngram_conv_f32`). `K = ple_key e` and
 //              `V = ple_value e` between them are the existing `Q8_0` products.
-// Example: ngram_conv_f32(Target::Sm89, 4, 3)?
+// Example: ngram_conv_f32(Target::Sm89, 4, 3, PageStride::Packed)?
 // =============================================================================
 
 //! **Definition** (`tenta_reference::qwen4_exp`, `Ple::step`, lines 1122-1188, and `sign`, line 1191, with llama.cpp's
@@ -32,7 +32,7 @@
 //! sums in [`super::stream_residual::block_sum_reference`]'s order.
 
 use super::attention::f16_bits_to_f32;
-use super::recurrence::NO_SEAT;
+use super::recurrence::{NO_SEAT, PageStride, emit_page};
 use super::stream_residual::{
     RESIDUAL_THREADS, block_sum_reference, emit_block_total, emit_q8_block, emit_sigmoid,
     inverse_rms_reference, sigmoid_reference, silu_reference,
@@ -361,7 +361,12 @@ pub fn ngram_gate_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// [`EmitError::BadOperand`] for a kernel below 2 or above 8, or a dilation of zero or above 8; a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn ngram_conv_f32(target: Target, kernel: u32, dilation: u32) -> Result<PtxKernel, EmitError> {
+pub fn ngram_conv_f32(
+    target: Target,
+    kernel: u32,
+    dilation: u32,
+    pages: PageStride,
+) -> Result<PtxKernel, EmitError> {
     if !(2..=8).contains(&kernel) || !(1..=8).contains(&dilation) {
         return Err(EmitError::BadOperand(
             "ngram_conv_f32: a kernel of 2 to 8 taps and a dilation of 1 to 8",
@@ -430,6 +435,8 @@ pub fn ngram_conv_f32(target: Target, kernel: u32, dilation: u32) -> Result<PtxK
         k.line(format!("mad.wide.u32 {address}, {run}, 4, {src};"));
         k.line(format!("ld.global.u32 {dst}, [{address}];"));
     }
+    let history = emit_page(&mut k, pages, slot, history);
+    let history_out = emit_page(&mut k, pages, slot_out, history_out);
     // the history: element (slot, j, c) at (slot * held + j) * channels + c
     let hist: Vec<Reg> = (0..held).map(|_| f(&mut k)).collect();
     k.line(format!("mul.lo.u32 {at}, {slot}, {held};"));
@@ -678,14 +685,14 @@ mod tests {
             let gate = ngram_gate_f32(target).unwrap();
             assert_eq!(gate.descriptor.args.len(), 10);
             assert!(gate.image.text().contains("max.f32"));
-            let conv = ngram_conv_f32(target, 4, 3).unwrap();
+            let conv = ngram_conv_f32(target, 4, 3, PageStride::Packed).unwrap();
             assert_eq!(conv.descriptor.name, "ngram_conv_f32_k4_d3");
             assert_eq!(conv.descriptor.args.len(), 11);
             // nine history rows read and written
             assert_eq!(conv.image.text().matches("st.global.f32").count(), 10);
         }
-        assert!(ngram_conv_f32(Target::Sm89, 1, 3).is_err());
-        assert!(ngram_conv_f32(Target::Sm89, 4, 0).is_err());
+        assert!(ngram_conv_f32(Target::Sm89, 1, 3, PageStride::Packed).is_err());
+        assert!(ngram_conv_f32(Target::Sm89, 4, 0, PageStride::Packed).is_err());
         assert_eq!(decode_launch_config(64 * 3).unwrap().grid, [24, 1, 1]);
         assert_eq!(conv_launch_config(5, 8192).unwrap().grid, [32, 5, 1]);
         assert!(conv_launch_config(0, 8192).is_none());

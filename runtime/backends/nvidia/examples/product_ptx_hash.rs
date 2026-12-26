@@ -30,7 +30,7 @@ use tenta_backend_nvidia::{
             },
             q4_0_gemm::{q4_0_gemv, q4_0_quantize_f32},
             recurrence::{
-                OutputGate, StateFormat, delta_finish_f32, delta_rule_chain_f32_in,
+                OutputGate, PageStride, StateFormat, delta_finish_f32, delta_rule_chain_f32_in,
                 delta_rule_chunk_f32_in, delta_rule_f32_in,
             },
             recurrence_runs::delta_rule_runs_f32_in,
@@ -176,12 +176,19 @@ fn main() {
     let mut delta = Family::new();
     for format in [StateFormat::F32, StateFormat::F16, StateFormat::Bf16] {
         for width in [64, 128, 256] {
-            delta.add(&delta_rule_f32_in(target, width, format, OutputGate::Silu));
+            delta.add(&delta_rule_f32_in(
+                target,
+                width,
+                format,
+                OutputGate::Silu,
+                PageStride::Packed,
+            ));
             delta.add(&delta_rule_runs_f32_in(
                 target,
                 width,
                 format,
                 OutputGate::Silu,
+                PageStride::Packed,
             ));
             delta.add(&delta_rule_chunk_f32_in(
                 target,
@@ -204,6 +211,7 @@ fn main() {
                 format,
                 output,
                 OutputGate::Silu,
+                PageStride::Packed,
             ));
             delta.add(&delta_group_chain_f32(
                 target,

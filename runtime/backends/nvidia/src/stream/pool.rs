@@ -474,16 +474,10 @@ impl NvidiaStreamEngine {
             .map_or(0, |pool| pool.granule() as u64)
     }
 
-    /// **The most bytes the arenas hold mapped past what blocks and pages need**: a granule over every pool arena and page
-    /// arena (the hybrid engine's rule); zero outside the one budget.
+    /// **The most bytes the arenas hold mapped past what blocks and pages need**: a granule over every pool arena; a page is
+    /// whole granules, so its record is all it maps. Zero outside the one budget.
     pub(crate) fn fixed_slack(&self) -> u64 {
-        let pages = self
-            .page_maps
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arenas
-            .len();
-        (self.pool_maps.len() + pages) as u64 * self.growable_granule_bytes()
+        self.pool_maps.len() as u64 * self.growable_granule_bytes()
     }
 
     /// **The bytes the indexer lanes hold mapped** (whole from the start under the one budget, [`lane_arena`]): held by

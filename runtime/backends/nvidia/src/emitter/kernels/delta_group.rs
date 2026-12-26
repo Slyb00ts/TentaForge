@@ -70,7 +70,9 @@
 
 use super::attention::{f16_bits_to_f32, f32_to_f16_bits};
 use super::elementwise::{emit_exp, emit_ln, exp_reference, ln_reference};
-use super::recurrence::{OutputGate, StateFormat, delta_finish_reference, emit_gate_value};
+use super::recurrence::{
+    OutputGate, PageStride, StateFormat, delta_finish_reference, emit_gate_value, emit_page,
+};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
@@ -682,8 +684,19 @@ pub fn delta_group_f32(
     format: StateFormat,
     output: DeltaGroupOutput,
     gate: OutputGate,
+    pages: PageStride,
 ) -> Result<PtxKernel, EmitError> {
-    build(target, width, format, output, gate, 1, Road::Whole, false)
+    build(
+        target,
+        width,
+        format,
+        output,
+        gate,
+        1,
+        Road::Whole,
+        false,
+        pages,
+    )
 }
 
 /// Builds `delta_group_conv_f32`: [`delta_group_f32`] over an f16 state writing the final outputs, **with the causal
@@ -716,6 +729,7 @@ pub fn delta_group_conv_f32(
         1,
         Road::Whole,
         true,
+        PageStride::Packed,
     )
 }
 
@@ -769,6 +783,7 @@ pub fn delta_group_products_f32(
         1,
         Road::Products,
         false,
+        PageStride::Packed,
     )
 }
 
@@ -787,7 +802,17 @@ pub fn delta_group_chain_f32(
     output: DeltaGroupOutput,
     gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
-    build(target, width, format, output, gate, 1, Road::Chain, false)
+    build(
+        target,
+        width,
+        format,
+        output,
+        gate,
+        1,
+        Road::Chain,
+        false,
+        PageStride::Packed,
+    )
 }
 
 /// **Diagnostic:** [`delta_group_f32`] with its forward substitution run `solve_passes` times a group (0: `X = R`, the
@@ -819,6 +844,7 @@ pub fn delta_group_f32_diagnostic(
         solve_passes,
         Road::Whole,
         false,
+        PageStride::Packed,
     )
 }
 
@@ -832,6 +858,7 @@ fn build(
     solve_passes: u32,
     road: Road,
     conv: bool,
+    pages: PageStride,
 ) -> Result<PtxKernel, EmitError> {
     if conv
         && (format != StateFormat::F16 || road != Road::Whole || output != DeltaGroupOutput::Final)
@@ -1169,6 +1196,7 @@ fn build(
     let sp = rd(&mut k);
     k.line(format!("mad.wide.u32 {ad}, {seat}, 4, {slots};"));
     k.line(format!("ld.global.u32 {slot_id}, [{ad}];"));
+    let state = emit_page(&mut k, pages, slot_id, state);
     k.line(format!("mad.lo.u32 {tmp}, {slot_id}, {vh}, {head};"));
     k.line(format!(
         "mul.wide.u32 {sp}, {tmp}, {};",
@@ -2867,8 +2895,15 @@ mod tests {
             (StateFormat::F32, DeltaGroupOutput::Final),
             (StateFormat::F32, DeltaGroupOutput::Raw),
         ] {
-            let kernel =
-                delta_group_f32(Target::Sm121a, 128, format, output, OutputGate::Silu).unwrap();
+            let kernel = delta_group_f32(
+                Target::Sm121a,
+                128,
+                format,
+                output,
+                OutputGate::Silu,
+                PageStride::Packed,
+            )
+            .unwrap();
             let text = kernel.image.text();
             if format == StateFormat::F16 {
                 assert!(text.contains("mma.sync.aligned.m16n8k16"));
@@ -2878,7 +2913,15 @@ mod tests {
                 assert!(!text.contains(".f16.f16"));
             }
             for target in [Target::Sm86, Target::Sm89] {
-                delta_group_f32(target, 128, format, output, OutputGate::Silu).unwrap();
+                delta_group_f32(
+                    target,
+                    128,
+                    format,
+                    output,
+                    OutputGate::Silu,
+                    PageStride::Packed,
+                )
+                .unwrap();
             }
         }
         // one block an SM: the SM's 99 KB of shared memory a block (sm_86 and sm_121a alike)
@@ -2894,7 +2937,8 @@ mod tests {
                     width,
                     StateFormat::F16,
                     DeltaGroupOutput::Raw,
-                    OutputGate::Silu
+                    OutputGate::Silu,
+                    PageStride::Packed,
                 )
                 .is_err(),
                 "width {width}"
@@ -2906,7 +2950,8 @@ mod tests {
                 128,
                 StateFormat::Bf16,
                 DeltaGroupOutput::Raw,
-                OutputGate::Silu
+                OutputGate::Silu,
+                PageStride::Packed,
             )
             .is_err()
         );

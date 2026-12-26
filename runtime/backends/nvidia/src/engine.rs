@@ -3719,7 +3719,14 @@ impl Engine {
             } else {
                 None
             },
-            conv_runs: load_kernel(card, e(recurrence_runs::conv_silu_runs_f32(t))?, &mut keep)?,
+            conv_runs: load_kernel(
+                card,
+                e(recurrence_runs::conv_silu_runs_f32(
+                    t,
+                    recurrence::PageStride::Packed,
+                ))?,
+                &mut keep,
+            )?,
             delta_runs: load_kernel(
                 card,
                 e(recurrence_runs::delta_rule_runs_f32_in(
@@ -3727,12 +3734,31 @@ impl Engine {
                     shape.width,
                     state_format,
                     recurrence::OutputGate::Silu,
+                    recurrence::PageStride::Packed,
                 ))?,
                 &mut keep,
             )?,
-            conv: load_kernel(card, e(recurrence::conv_silu_f32(t))?, &mut keep)?,
-            conv_chunk: load_kernel(card, e(recurrence::conv_silu_chunk_f32(t))?, &mut keep)?,
-            conv_commit: load_kernel(card, e(recurrence::conv_window_commit_f32(t))?, &mut keep)?,
+            conv: load_kernel(
+                card,
+                e(recurrence::conv_silu_f32(t, recurrence::PageStride::Packed))?,
+                &mut keep,
+            )?,
+            conv_chunk: load_kernel(
+                card,
+                e(recurrence::conv_silu_chunk_f32(
+                    t,
+                    recurrence::PageStride::Packed,
+                ))?,
+                &mut keep,
+            )?,
+            conv_commit: load_kernel(
+                card,
+                e(recurrence::conv_window_commit_f32(
+                    t,
+                    recurrence::PageStride::Packed,
+                ))?,
+                &mut keep,
+            )?,
             delta: load_kernel(
                 card,
                 e(recurrence::delta_rule_f32_in(
@@ -3740,6 +3766,7 @@ impl Engine {
                     shape.width,
                     state_format,
                     recurrence::OutputGate::Silu,
+                    recurrence::PageStride::Packed,
                 ))?,
                 &mut keep,
             )?,
@@ -3763,6 +3790,7 @@ impl Engine {
                                 state_format,
                                 output,
                                 recurrence::OutputGate::Silu,
+                                recurrence::PageStride::Packed,
                             ))?,
                             &mut keep,
                         )?,

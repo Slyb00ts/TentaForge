@@ -1097,9 +1097,9 @@ fn seat_records_of(
         return crate::plugin::nano::seat_records();
     }
     let engine = engine_shape(shape).ok()?;
-    // **the stream engine's page** (`stream::StreamEngineShape::page_bytes`: every GDN layer's state and window, the n-gram
-    // history and every QSA layer's ring of raw indexer keys), the engine's own figure; its verify lane is a shadow page of
-    // the same arenas, a record of `P` (group 22, `stream::verify`)
+    // **the stream engine's page** (`stream::StreamEngineShape::page_record_bytes`: every GDN layer's state and window, the n-gram
+    // history and every QSA layer's ring of raw indexer keys, in one run of whole granules), the engine's own figure; its
+    // verify lane is a shadow page beside it, a record of `P` (group 22, `stream::verify`)
     if shape.stream.stream_present != 0 {
         let stream = crate::stream::StreamEngineShape::of_repr(&engine, shape).ok()?;
         let format = if state_value_bytes == 2 {
@@ -1107,7 +1107,7 @@ fn seat_records_of(
         } else {
             crate::emitter::kernels::recurrence::StateFormat::F32
         };
-        let page = stream.page_bytes(format);
+        let page = stream.page_record_bytes(format, crate::engine::ALLOCATION_GRANULE);
         return Some(tenta_pool_runtime::SeatRecords {
             state: page,
             verify: page,

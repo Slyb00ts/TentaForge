@@ -11,7 +11,7 @@
 //! chunk (256 rows for Qwen4-35B-A3B) runs as one wide pass where the pool lends its scratch ([`CUT_PASS_ROWS`]), else as
 //! passes of the floor's rows (128), each bit for bit the uncut road's. The 30 GDN layers fold a recurrence each, so a segment cannot
 //! leave the seat's own record half advanced: the first segment copies the seat's page (every part of
-//! [`NvidiaStreamEngine::page_parts`], at its exact bytes) into a page of the same arenas taken as the seat's verify
+//! [`NvidiaStreamEngine::page`], at its exact bytes) into a page of the same arenas taken as the seat's verify
 //! shadow, and every pass's GDN states, windows, n-gram history and indexer rings read and write that copy (the pass's
 //! `pages` word names it), so the chunk's second pass reads what its first wrote. After the chunk's last pass the copy
 //! becomes the seat's page (the shadow adopted: no copy back, the page ids swap). A cut given up gives the shadow back,
@@ -364,12 +364,9 @@ impl NvidiaStreamEngine {
 
     /// **The walk's start**: page `from`'s every part copied into page `to` at its exact bytes.
     fn walk_from(&self, from: u32, to: u32) -> R<()> {
-        for (buffer, bytes) in self.page_parts() {
-            let source = buffer.view(from as usize * bytes, bytes).map_err(fail)?;
-            let target = buffer.view(to as usize * bytes, bytes).map_err(fail)?;
-            source.copy_to_async(&target, &self.stream).map_err(fail)?;
-        }
-        Ok(())
+        self.page(from as usize)?
+            .copy_to_async(&self.page(to as usize)?, &self.stream)
+            .map_err(fail)
     }
 
     /// **Each walked seat's table row at the chunk's reach**, in walk order.
