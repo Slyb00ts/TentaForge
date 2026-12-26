@@ -77,7 +77,7 @@ fn instruction(statement: &str) -> &str {
 /// Checks every instruction of `text`.
 ///
 /// # Errors
-/// The first arithmetic instruction on a float type without `.rn`, `.rz`, `.rm` or `.rp`, or a float
+/// The first arithmetic instruction on a float type without `.rn`, `.rz`, `.rm`, `.rp` or `.approx`, or a float
 /// `atom` / `red` add.
 pub fn check_rounding(text: &str) -> Result<(), RoundingViolation> {
     let clean = without_comments(text);
@@ -92,7 +92,9 @@ pub fn check_rounding(text: &str) -> Result<(), RoundingViolation> {
         let modifiers: Vec<&str> = parts.collect();
         let is_float = modifiers.iter().any(|m| FLOAT_TYPES.contains(m));
         let broken = if ARITHMETIC.contains(&base) {
-            is_float && !modifiers.iter().any(|m| ROUNDING.contains(m))
+            // an estimate says what it is, and has no mode
+            let states = |m: &&str| ROUNDING.contains(m) || *m == "approx";
+            is_float && !modifiers.iter().any(states)
         } else {
             matches!(base, "atom" | "red") && is_float && modifiers.contains(&"add")
         };

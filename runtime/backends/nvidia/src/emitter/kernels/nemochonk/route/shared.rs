@@ -102,7 +102,7 @@ pub fn nano_coded_launches(
     let bank = |(weights, bytes): (Int8Weights, u64), shape: [u32; 2], out| {
         let matrix = Int8Matrix {
             weights,
-            form: Int8Form::Routed,
+            form: Int8Form::Routed { tiles: 1 },
             codes,
         };
         let one = bytes / u64::from(EXPERTS);

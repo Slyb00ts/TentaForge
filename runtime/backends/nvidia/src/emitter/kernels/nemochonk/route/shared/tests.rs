@@ -283,7 +283,7 @@ mod card {
                 [0, 1].map(|bank| {
                     let matrix = Int8Matrix {
                         weights: stored[bank].unwrap(),
-                        form: Int8Form::Routed,
+                        form: Int8Form::Routed { tiles: 1 },
                         codes,
                     };
                     let (columns, out) = sides[bank];

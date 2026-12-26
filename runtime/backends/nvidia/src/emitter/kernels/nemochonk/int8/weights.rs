@@ -141,6 +141,17 @@ impl Int8Weights {
         }
     }
 
+    /// Eights of tokens of a tile of picked matrices, over a prompt's rows of codes. A wide pass has some 200 tokens an expert,
+    /// so twice the tokens are fewer reads of each, and the GB10 has the registers and, in dynamic shared memory, the room
+    /// for the ones that a GGUF of MXFP4 experts asks for.
+    #[must_use]
+    pub const fn picked(self, target: Target) -> u32 {
+        match (self, target) {
+            (Self::Mxfp4 | Self::Mxfp4Columns, Target::Sm121a) => 16,
+            _ => 8,
+        }
+    }
+
     /// Whether a tile of so many eights may load a stage ahead of its product. A lane of the copy's 128 tokens has no
     /// registers left for one (measured: it spills 32 bytes on sm_121a).
     #[must_use]

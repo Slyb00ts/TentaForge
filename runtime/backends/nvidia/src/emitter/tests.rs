@@ -145,6 +145,7 @@ fn rounding_rule_refuses_float_arithmetic_without_a_modifier() {
         "fma.f32 %f0, %f1, %f2, %f3;",
         "@%p0 sub.f32 %f0, %f1, %f2;",
         "div.f32 %f0, %f1, %f2;",
+        "rcp.f32 %f0, %f1;",
         "mad.bf16 %h0, %h1, %h2, %h3;",
     ] {
         assert!(check_rounding(bad).is_err(), "{bad}");
@@ -153,6 +154,7 @@ fn rounding_rule_refuses_float_arithmetic_without_a_modifier() {
         "add.rn.f32 %f0, %f1, %f2;",
         "fma.rn.ftz.f32 %f0, %f1, %f2, %f3;",
         "@%p0 mul.rz.f32 %f0, %f1, %f2;",
+        "rcp.approx.ftz.f32 %f0, %f1;",
         "add.u64 %rd0, %rd1, %rd2;",
         "mul.wide.u32 %rd0, %r0, 4;",
         "mad.lo.u32 %r0, %r1, %r2, %r3;",

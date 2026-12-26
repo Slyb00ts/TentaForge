@@ -23,8 +23,8 @@ use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
 };
 use crate::emitter::kernels::nemochonk::int8::{
-    INT8_TILE, Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors,
-    int8_header, int8_product, int8_row_bytes, int8_views,
+    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors, int8_header,
+    int8_product, int8_row_bytes, int8_tile, int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
@@ -72,7 +72,8 @@ const _: () = assert!(TILE >= HEADER);
 /// Bytes of one latent row in codes. A pass over codes takes less than an exact one: its activations have a third of the
 /// bytes, and one copy of the latent rows, behind the packets, serves every turn.
 const CODED_ROW: usize = int8_row_bytes(EXPERT_WIDTH);
-const _: () = assert!(ROUTES * (2 * INT8_TILE + int8_row_bytes(INNER)) + CODED_ROW <= ROW_INPUT);
+const _: () =
+    assert!(ROUTES * (2 * int8_tile(128) + int8_row_bytes(INNER)) + CODED_ROW <= ROW_INPUT);
 /// The granules either form is charged as.
 const _: () = assert!(
     (work(PromptShape::CODED.rows) as u64).div_ceil(CLASS_GRANULE) == 221
@@ -131,10 +132,17 @@ impl Bank {
         }
     }
 
+    /// Tokens of a tile over codes, one without them.
+    fn tile_tokens(&self) -> usize {
+        self.coded
+            .as_ref()
+            .map_or(1, |coded| coded.matrix.tokens() as usize)
+    }
+
     /// Descriptor bytes of a prompt block's jobs, each a matrix and an input row.
     fn header(&self, jobs: &[(usize, usize)]) -> usize {
-        if self.coded.is_some() {
-            int8_header(jobs)
+        if let Some(coded) = &self.coded {
+            int8_header(coded.matrix, jobs)
         } else if self.tiles.is_some() {
             tile_header(jobs)
         } else {
@@ -706,7 +714,9 @@ impl NanoExperts {
                         let weights = weights.ok_or("no Nano expert codes")?;
                         let matrix = Int8Matrix {
                             weights,
-                            form: Int8Form::Routed,
+                            form: Int8Form::Routed {
+                                tiles: weights.picked(target),
+                            },
                             codes,
                         };
                         let image = int8_product(target, matrix, cols as u32, out)

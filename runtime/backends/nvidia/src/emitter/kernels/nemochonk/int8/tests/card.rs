@@ -287,15 +287,19 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
                 turn_mxfp4_tiles(LineOrder::Plain, &rows, k, &mut stored).unwrap();
             }
             let bank = bench.buffer(&stored);
-            let tokens = 37;
+            let tokens = 141;
             let x = bench.noise.row(tokens * k);
             let rows = coded(&x, k);
             let line = out.line(Int8Codes::Eight, n);
-            let matrix = routed(weights);
-            let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
-            let module = bench.load(&kernel);
-            let run = |jobs: &[(usize, usize)], gap: usize| {
-                let header = int8_header(jobs);
+            let tiles = [8, weights.picked(bench.target)].map(|tiles| {
+                let matrix = picking(weights, tiles);
+                let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
+                (matrix, bench.load(&kernel))
+            });
+            let run = |jobs: &[(usize, usize)], gap: usize, wide: usize| {
+                let (matrix, module) = &tiles[wide];
+                let matrix = *matrix;
+                let header = int8_header(matrix, jobs);
                 let mut packet = vec![0; header + gap];
                 let shape = [k as u32, n as u32];
                 let sizes = [rows.len(), jobs.len() * line];
@@ -315,21 +319,28 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
                     module.launch(&grid.unwrap(), &args, None).unwrap();
                 })
             };
-            // Tiles of 32, 5, 9, 1 and 17 tokens, so every token count of the loop runs.
-            let picks = [(4, 0..37), (0, 3..12), (2, 36..37), (1, 11..28)];
+            // full tiles and parts of one, of either width
+            let picks = [
+                (4, 0..141),
+                (0, 3..12),
+                (2, 36..37),
+                (1, 11..28),
+                (3, 0..70),
+            ];
             let jobs: Vec<_> = picks
                 .into_iter()
                 .flat_map(|(id, tokens)| tokens.map(move |t| (id, t)))
                 .collect();
-            let together = run(&jobs, 0);
-            assert!(together == run(&jobs, 4096), "rows behind a gap");
+            let together = run(&jobs, 0, 0);
+            assert!(together == run(&jobs, 4096, 0), "rows behind a gap");
+            assert!(together == run(&jobs, 0, 1), "tiles of the other width");
             for (i, &(id, t)) in jobs.iter().enumerate() {
                 let line = &together[i * line..][..line];
                 let case = format!("{weights:?} expert {id} token {t}");
                 let rows = &own[id * n..][..n];
                 holds_some(line, out, (file, rows), &x[t * k..][..k], &case);
-                if i % 7 == 0 {
-                    assert!(line == run(&[(id, t)], 0), "{case} alone");
+                if i % 23 == 0 {
+                    assert!(line == run(&[(id, t)], 0, i / 23 % 2), "{case} alone");
                 }
             }
         }
@@ -627,6 +638,103 @@ fn a_copy_with_one_scale_a_span_has_the_hosts_bytes() {
     }
 }
 
+/// Counts, over every FP32 number that there is, where a tile's own activation is not a 256th of the shared one, where its
+/// scale and its factor of a largest value of such are not the shared ones, and how many largest values there were.
+/// Below 2^-126 the 256th loses bits, but no scale is less than 2^-100, so either value is code 0 and both count as none.
+fn counts(target: Target) -> PtxKernel {
+    use super::super::{activate, block_scale};
+    let mut k = KernelBuilder::new(target, "nano_counts").unwrap();
+    k.exact_block([256, 1, 1]).unwrap();
+    k.param("out", ArgKind::Ptr).unwrap();
+    let out = k.ld_param("out").unwrap();
+    let [first, i, bits, tmp] = [0; 4].map(|_| k.reg(RegClass::B32));
+    let counted = [0; 4].map(|_| k.reg(RegClass::B32));
+    let [long, short, most, whole] = [0; 4].map(|_| k.reg(RegClass::F32));
+    let [p, q, none] = [0; 3].map(|_| k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {first}, %tid.x;"));
+    k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {first}, {tmp}, 256, {first};"));
+    k.line(format!("mul.lo.u32 {first}, {first}, 4096;"));
+    for reg in counted.iter().chain([&i]) {
+        k.line(format!("mov.b32 {reg}, 0;"));
+    }
+    k.label("next").unwrap();
+    k.line(format!("add.u32 {bits}, {first}, {i};"));
+    for x in [long, short, most] {
+        k.line(format!("mov.b32 {x}, {bits};"));
+    }
+    crate::emitter::kernels::nano_prefill::activated(&mut k, long);
+    activate::activated(&mut k, short);
+    k.line(format!("setp.lt.f32 {p}, {short}, 0f00800000;"));
+    k.line(format!("@{p} mov.b32 {short}, 0f00000000;"));
+    k.line(format!("setp.lt.f32 {p}, {long}, 0f04800000;"));
+    k.line(format!("@{p} mov.b32 {long}, 0f00000000;"));
+    k.line(format!("mul.rn.f32 {short}, {short}, 0f43800000;"));
+    k.line(format!("mul.rn.f32 {whole}, {most}, 0f43800000;"));
+    let shared = block_scale(&mut k, Int8Codes::Eight, whole);
+    let [scale, by] = activate::scale(&mut k, most);
+    k.line(format!("mul.rn.f32 {by}, {by}, 0f3B800000;"));
+    // no activated sum is negative or above 256, so what is, has no scale to compare
+    k.line(format!("setp.geu.f32 {p}, {most}, 0f00000000;"));
+    k.line(format!("setp.gt.f32 {q}, {most}, 0f3F800000;"));
+    k.line(format!("not.pred {q}, {q};"));
+    k.line(format!("and.pred {q}, {p}, {q};"));
+    let pairs = [[long, short], [shared[0], scale], [shared[1], by]];
+    for (at, pair) in pairs.into_iter().enumerate() {
+        // no number has one form here
+        let [a, b] = pair.map(|x| {
+            let form = k.reg(RegClass::B32);
+            k.line(format!("mov.b32 {form}, {x};"));
+            k.line(format!("testp.notanumber.f32 {none}, {x};"));
+            k.line(format!("@{none} mov.b32 {form}, 0x7fc00000;"));
+            form
+        });
+        k.line(format!("setp.ne.u32 {p}, {a}, {b};"));
+        if at > 0 {
+            k.line(format!("and.pred {p}, {p}, {q};"));
+        }
+        k.line(format!("@{p} add.u32 {}, {}, 1;", counted[at], counted[at]));
+    }
+    k.line(format!("@{q} add.u32 {}, {}, 1;", counted[3], counted[3]));
+    k.line(format!("add.u32 {i}, {i}, 1;"));
+    k.line(format!("setp.lt.u32 {p}, {i}, 4096;"));
+    k.line(format!("@{p} bra next;"));
+    for (at, count) in counted.into_iter().enumerate() {
+        k.line(format!(
+            "atom.global.add.u32 {tmp}, [{out}+{}], {count};",
+            4 * at
+        ));
+    }
+    k.line("ret;");
+    k.finish().unwrap()
+}
+
+/// A tile's activation and scales have the shared ones' bits for every number.
+#[test]
+#[ignore = "opens card 0"]
+fn an_activated_sum_and_its_scale_have_the_shared_bits_for_every_number() {
+    let bench = Bench::open();
+    let module = bench.load(&counts(bench.target));
+    let out = bench.buffer(&[0; 16]);
+    let grid = LaunchConfig {
+        grid: [4096, 1, 1],
+        block: [256, 1, 1],
+        dynamic_shared_bytes: 0,
+    };
+    module.launch(&grid, &[Arg::Ptr(&out)], None).unwrap();
+    let mut words = [0; 16];
+    out.read(&mut words).unwrap();
+    let words: Vec<_> = words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    // zero to one, the negative zero, and what is no number
+    let largest = 0x3f80_0001 + 1 + 2 * 0x7f_ffff;
+    assert_eq!(words, [0, 0, 0, largest]);
+}
+
 /// Milliseconds of one of `runs` launches. The first settles clocks and code, then the queue holds only this kernel.
 fn time(bench: &Bench, runs: usize, run: &dyn Fn(usize)) -> f64 {
     run(runs - 1);
@@ -767,13 +875,13 @@ fn picks_are_timed_beside_the_exact_product() {
             let case = format!("{weights:?} [{n}, {k}] {} jobs", jobs.len());
 
             let input = coded(&x, k);
-            let mut packet = vec![0; int8_header(&jobs)];
+            let matrix = picking(weights, weights.picked(bench.target));
+            let mut packet = vec![0; int8_header(matrix, &jobs)];
             let (at, sizes) = (
                 packet.len(),
                 [input.len(), jobs.len() * out.line(Int8Codes::Eight, n)],
             );
             let size = bank.len() as u64;
-            let matrix = routed(weights);
             let grid = int8_descriptors((matrix, shape), size, &jobs, out, at, sizes, &mut packet);
             packet.extend(&input);
             let packet = bench.buffer(&packet);

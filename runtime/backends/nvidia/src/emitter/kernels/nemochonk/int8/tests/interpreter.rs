@@ -236,6 +236,7 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
         "max.f32" => bits(float(0).max(float(1))),
         "max.NaN.f32" => bits(larger(float(0), float(1))),
         // a stand-in for the card's approximation
+        "rcp.approx.ftz.f32" => bits(float(0).recip()),
         "ex2.approx.f32" => bits(float(0).exp2()),
         "rsqrt.approx.ftz.f32" => bits(float(0).sqrt().recip()),
         "setp.eq.u32" => u64::from(low(0) == low(1)),

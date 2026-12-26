@@ -15,7 +15,7 @@ use super::{
 };
 use crate::driver::{DeviceBuffer, DeviceView};
 use crate::emitter::kernels::nano_prefill::experts::side_by_side;
-use crate::emitter::kernels::nemochonk::int8::{INT8_TILE, INT8_TILE_TOKENS, int8_row_bytes};
+use crate::emitter::kernels::nemochonk::int8::{int8_row_bytes, int8_tile};
 use crate::emitter::kernels::nemochonk::residual::EXPERT_WIDTH;
 use crate::engine::EngineError;
 use crate::kernel::LaunchConfig;
@@ -51,14 +51,16 @@ impl Places {
     }
 }
 
-/// The widest pass has its lines, its latent rows and its packets, and still the activations of a third of its jobs.
-const _: () = {
+/// The widest pass has its lines, its latent rows and its packets, and still the activations of a third of its jobs, in
+/// tiles of either width.
+const fn room(tokens: usize) -> bool {
     let rows = PromptShape::CODED.rows * MOST_SLICES;
-    let tiles = rows * ROUTES / INT8_TILE_TOKENS + 512;
-    let fixed = rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + 2 * tiles * INT8_TILE;
+    let tiles = rows * ROUTES / tokens + 512;
+    let fixed = rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + 2 * tiles * int8_tile(tokens);
     let activations = rows * ROUTES / 3 * int8_row_bytes(INNER);
-    assert!(fixed + activations <= work(PromptShape::CODED.rows));
-};
+    fixed + activations <= work(PromptShape::CODED.rows)
+}
+const _: () = assert!(room(64) && room(128));
 
 /// Jobs whose activations stand together: an up launch and the down launch behind it, each with the place of its
 /// descriptors.
@@ -69,12 +71,12 @@ struct Go {
 }
 
 /// Cut jobs that stand side by side by expert into goes of at most `most`. A go ends where a tile does, so all of them
-/// have the tiles of one.
-fn goes(list: &[ExpertJob], most: usize) -> Option<Vec<Range<usize>>> {
+/// have the tiles of one, `tokens` each.
+fn goes(list: &[ExpertJob], tokens: usize, most: usize) -> Option<Vec<Range<usize>>> {
     let mut goes = Vec::new();
     let mut own = 0..0;
     for run in list.chunk_by(|a, b| a.local_expert == b.local_expert) {
-        for tile in run.chunks(INT8_TILE_TOKENS) {
+        for tile in run.chunks(tokens) {
             if tile.len() > most {
                 return None;
             }
@@ -146,12 +148,14 @@ impl NanoExperts {
             .map(|job| (job.local_expert, job.destination / ROUTES))
             .collect();
         let [_, activated] = up.lines();
+        // both banks cut their tiles where a go may end
+        let tokens = up.tile_tokens().max(down.tile_tokens());
         let line = 4 * EXPERT_WIDTH;
         // every go has its descriptors ahead of the activations, which they share
         let filled = at.room.start + up.header(&named) + down.header(&named);
         let most = at.latents.start.saturating_sub(filled) / activated;
         let mut turns = Vec::new();
-        for jobs in goes(list, most).ok_or_else(invalid)? {
+        for jobs in goes(list, tokens, most).ok_or_else(invalid)? {
             let own = &named[jobs.clone()];
             let bytes = activated * own.len();
             let mut address = |bank: &super::Bank, jobs: &[_], from: usize, sizes: [usize; 2]| {
@@ -210,6 +214,7 @@ mod tests {
     /// The goes have every job once and in order, none has more than fits, and together they have the tiles of one launch.
     #[test]
     fn goes_end_where_tiles_do() {
+        const TILE: usize = 128;
         let picks = |rows: usize| -> Vec<[usize; ROUTES]> {
             let route = |row: usize| std::array::from_fn(|i| (row * row / 7 + 37 * i) % 512);
             (0..rows).map(route).collect()
@@ -219,11 +224,10 @@ mod tests {
             side_by_side(&mut jobs[0], |job| job.local_expert);
             let tiles = |jobs: &[ExpertJob]| {
                 let runs = jobs.chunk_by(|a, b| a.local_expert == b.local_expert);
-                runs.map(|run| run.len().div_ceil(INT8_TILE_TOKENS))
-                    .sum::<usize>()
+                runs.map(|run| run.len().div_ceil(TILE)).sum::<usize>()
             };
-            for most in [INT8_TILE_TOKENS, 1000, rows * ROUTES] {
-                let goes = goes(&jobs[0], most).unwrap();
+            for most in [TILE, 1000, rows * ROUTES] {
+                let goes = goes(&jobs[0], TILE, most).unwrap();
                 assert!(goes.iter().all(|go| (1..=most).contains(&go.len())));
                 assert!(goes.iter().cloned().flatten().eq(0..rows * ROUTES));
                 let cut: usize = goes.iter().map(|go| tiles(&jobs[0][go.clone()])).sum();
@@ -234,7 +238,7 @@ mod tests {
             local_expert: 3,
             destination: 0,
         });
-        assert!(goes(&alone, 0).is_none());
+        assert!(goes(&alone, TILE, 0).is_none());
     }
 
     /// The parts of a joined pass of any slices follow each other to the last byte of the work, each at a multiple of 16.

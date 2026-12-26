@@ -94,9 +94,14 @@ fn walked(matrix: Int8Matrix) -> usize {
 }
 
 fn routed(weights: Int8Weights) -> Int8Matrix {
+    picking(weights, 8)
+}
+
+/// Picked matrices in tiles of so many eights of tokens.
+fn picking(weights: Int8Weights, tiles: u32) -> Int8Matrix {
     Int8Matrix {
         weights,
-        form: Int8Form::Routed,
+        form: Int8Form::Routed { tiles },
         codes: Int8Codes::Eight,
     }
 }
@@ -331,7 +336,11 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
                 };
                 [768, 4096].map(|columns| (matrix, columns))
             });
-            let banks = banks.into_iter().flatten();
+            let picked = picking(weights, weights.picked(target));
+            let banks = banks
+                .into_iter()
+                .flatten()
+                .chain([768, 4096].map(|n| (picked, n)));
             let rows = [1, 2, MOST_PARTS].map(|parts| (lone(weights, parts), 3072));
             let wide = [(lone(weights, 1), 12288)];
             let others = pairs.into_iter().flatten().chain(rows).chain(wide);
@@ -357,7 +366,7 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
                 assert!(text.contains(".row.col.s32.s8.s8.s32"));
                 let asks = match matrix.form {
                     Int8Form::Dense { ahead, .. } => ahead,
-                    Int8Form::Routed => matrix.codes == Int8Codes::Eight,
+                    Int8Form::Routed { .. } => matrix.codes == Int8Codes::Eight,
                     Int8Form::Lone { .. } => target == Target::Sm121a,
                     Int8Form::Walk { .. } => false,
                 };
@@ -420,8 +429,8 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
     let weights = Int8Weights::Mxfp4;
     let (shape, matrix) = ([768, 4096], 768 / 32 * 17 * 4096);
     let jobs: Vec<_> = (0..72).map(|i| (3, i)).chain([(1, 7)]).collect();
-    let header = int8_header(&jobs);
-    assert_eq!(header, 3 * INT8_TILE);
+    let header = int8_header(routed(weights), &jobs);
+    assert_eq!(header, 3 * int8_tile(64));
     let (input, output) = (72 * 864, jobs.len() * 4608);
     let mut bytes = vec![0; header];
     let at = header + 4096;
@@ -437,7 +446,7 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
         .iter()
         .map(|b| u32::from_le_bytes(*b) as usize)
         .collect();
-    let tiles = words.as_chunks::<{ INT8_TILE / 4 }>().0;
+    let tiles = words.as_chunks::<{ int8_tile(64) / 4 }>().0;
     let heads: Vec<_> = tiles
         .iter()
         .map(|tile| [tile[0], tile[1], tile[2]])
@@ -765,10 +774,10 @@ fn a_routed_program_answers_the_definition_in_every_tile() {
             let own = all_groups(weights, &bank, columns);
             let x = noise.row(11 * columns);
             let input = coded(&x, columns);
-            let matrix = routed(weights);
-            let kernel = int8_product(Target::Sm121a, matrix, columns as u32, out).unwrap();
-            let run = |jobs: &[(usize, usize)]| {
-                let header = int8_header(jobs);
+            let run = |jobs: &[(usize, usize)], tiles: u32| {
+                let matrix = picking(weights, tiles);
+                let kernel = int8_product(Target::Sm121a, matrix, columns as u32, out).unwrap();
+                let header = int8_header(matrix, jobs);
                 let mut packet = vec![0; header];
                 let shape = [columns, rows].map(|n| n as u32);
                 let sizes = [input.len(), jobs.len() * out.line(Int8Codes::Eight, rows)];
@@ -787,7 +796,9 @@ fn a_routed_program_answers_the_definition_in_every_tile() {
                 memory.bytes(to).to_vec()
             };
             let jobs: Vec<_> = (0..11).map(|t| (2, t)).chain([(0, 4)]).collect();
-            let together = run(&jobs);
+            let together = run(&jobs, 8);
+            let widest = weights.picked(Target::Sm121a);
+            assert!(widest == 8 || run(&jobs, widest) == together, "{weights:?}");
             let lines = together.chunks_exact(out.line(Int8Codes::Eight, rows));
             for (&(id, t), line) in jobs.iter().zip(lines) {
                 let case = format!("{weights:?} of {columns}, expert {id} token {t}");
@@ -802,7 +813,7 @@ fn a_routed_program_answers_the_definition_in_every_tile() {
             }
             let line = out.line(Int8Codes::Eight, rows);
             assert!(
-                run(&[(2, 9)]) == together[9 * line..][..line],
+                run(&[(2, 9)], widest) == together[9 * line..][..line],
                 "{weights:?} alone"
             );
         }
@@ -832,7 +843,7 @@ fn a_turned_bank_answers_what_the_files_rows_do() {
     let matrix = routed(weights);
     let kernel = int8_product(Target::Sm121a, matrix, columns as u32, out).unwrap();
     let jobs: Vec<_> = (0..11).map(|t| (1, t)).chain([(0, 4)]).collect();
-    let header = int8_header(&jobs);
+    let header = int8_header(matrix, &jobs);
     let mut packet = vec![0; header];
     let sizes = [input.len(), jobs.len() * 4 * rows];
     let bytes = bank.len() as u64;
