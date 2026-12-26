@@ -823,6 +823,17 @@ impl fmt::Display for ServingRefusal {
             Self::KvPoolShortOfRecords {
                 needed_blocks,
                 room_blocks,
+                pool_blocks: _,
+            } if needed_blocks <= room_blocks => write!(
+                formatter,
+                "this server is short of memory for records, not for key and value blocks: the request's \
+                 {needed_blocks} blocks fit, and the records it needs beside them (recurrent state, the rings a longer \
+                 prompt streams through, a drafter's contexts) do not, every idle seat's given back; a shorter prompt or a \
+                 smaller max_tokens may need no ring, a larger --vram holds both"
+            ),
+            Self::KvPoolShortOfRecords {
+                needed_blocks,
+                room_blocks,
                 pool_blocks,
             } => write!(
                 formatter,

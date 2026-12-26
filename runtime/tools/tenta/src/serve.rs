@@ -4936,6 +4936,23 @@ fn warm_the_pool(
             promised = 0;
         }
     }
+    // **A pool that holds no request at all refuses the start** (one RTX 3090, 2026-12-26: at 1,250 and 1,290 MiB the server
+    // started and answered every request 400 "can give it at most 0"): nothing is seated and the model is alone on its
+    // device, so what a prompt of one token is refused now it is refused for good. Room another process holds may come back
+    let least = tenta_serving::opening_padding(&*executor, chunk).saturating_add(1);
+    if promised == 0
+        && let Some((wanted, room)) = executor.reserve_seat(slot, least).map_err(refusal_as_io)?
+        && !executor.reserve_room_short(wanted, room)
+    {
+        executor.release_seat(slot).map_err(refusal_as_io)?;
+        if lifecycle {
+            executor.retire_seat(slot).map_err(refusal_as_io)?;
+        }
+        return Err(io::Error::other(format!(
+            "{name}: the memory of this start holds no request: a prompt of one token may need {wanted} blocks, and beside one \
+             seat's records and the pass's working memory the key and value pool gives {room}; write a larger --vram"
+        )));
+    }
     // **The passes run once inside the promise** (S3's second stage): one prompt chunk of the widest width a call takes
     // and one decode step on the scratch seat, so what the backend builds at a pass's first run (its scratch's first touch,
     // the driver's lazy state, a first graph) exists before the readings below; the tokens are the vocabulary's second id,
@@ -5121,6 +5138,8 @@ struct Idle {
     /// The model's last short reservation named the device's live room (group 39's `need=room`): memory held outside
     /// this server, which a wait may see given back; never read as never fits.
     room_outside: bool,
+    /// The model's last short reservation named a record it lacked (group 39's `need=ring|state`), whatever its blocks.
+    records: bool,
     /// The blocks of the model's whole pool, whatever holds them, where the backend says it.
     pool_blocks: Option<u64>,
 }
@@ -5172,6 +5191,22 @@ fn ended_wait_refusal(
                     pool_blocks: room_blocks,
                     ring_blocks: 0,
                 },
+            }
+        }
+        // **the blocks fit and a record beside them does not** (one RTX 3090, 2026-12-26: "room for 224 more blocks and this
+        // request may need 92; it fits when a request in flight finishes" on an idle server, for the ring its prompt
+        // streams through): nothing is in flight and every idle seat gave, so waiting changes nothing
+        ServingRefusal::KvPoolExhausted {
+            wanted_blocks,
+            room_blocks,
+        } if idle.device && idle.records && wanted_blocks > 0 => {
+            ServingRefusal::KvPoolShortOfRecords {
+                needed_blocks: wanted_blocks,
+                room_blocks,
+                pool_blocks: idle
+                    .pool_blocks
+                    .and_then(|blocks| usize::try_from(blocks).ok())
+                    .unwrap_or(room_blocks),
             }
         }
         ServingRefusal::KvPoolExhausted { .. } if !idle.model => ServingRefusal::KvPoolDrainBound {
@@ -8604,6 +8639,7 @@ impl ServingHost {
                                     && !runtime.tier_moves_in_flight()
                                     && !runtime.own_room_on_its_way(),
                                 room_outside: runtime.room_held_outside(&refusal),
+                                records: runtime.short_of_records(&refusal),
                                 pool_blocks: runtime.kv_pool_figures().map(|(blocks, _)| blocks),
                             };
                             // **a never-fits answered below the pool says so beside the wait's lines** (the 3090's cell of
@@ -11328,6 +11364,31 @@ pub(crate) mod tests {
             "{:?}",
             asked.borrow()
         );
+    }
+
+    /// **A start whose pool holds no request is refused by name; one that holds the shortest is not** (one RTX 3090,
+    /// 2026-12-26: a server at 1,250 MiB started and answered every request 400).
+    ///
+    /// **Mutation.** Skip the least promise in `warm_the_pool`: the first start is warmed.
+    #[test]
+    fn a_start_that_can_hold_no_request_is_refused() {
+        let chunk = crate::backend::chunk_shape().prefill_chunk();
+        let warmed = |positions: usize| {
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let executor = ScriptedExecutor::new(vec![0; 4])
+                .expect("a scripted executor")
+                .budgeted(positions)
+                .stating_a_least_chunk(chunk / 2, &asked);
+            let executor: tenta_serving::SharedExecutor = Rc::new(RefCell::new(executor));
+            warm_the_pool("small", &executor, 4_096)
+        };
+        let refused = warmed(0).expect_err("nothing fits").to_string();
+        assert!(
+            refused.contains("small: the memory of this start holds no request")
+                && refused.contains("write a larger --vram"),
+            "{refused}"
+        );
+        warmed(chunk / 2 + 1).expect("the shortest request fits");
     }
 
     /// **A capped model (Gemma 4 text) serves its file's sampled defaults through the binary's own wiring** (decision 8
@@ -18737,6 +18798,7 @@ mod ended_wait_tests {
             model: true,
             device: true,
             room_outside: false,
+            records: false,
             pool_blocks: Some(34),
         };
         // **a request the whole pool holds is short of room for records, and is told so** (one RTX 3090, 2026-12-26)
@@ -18766,6 +18828,36 @@ mod ended_wait_tests {
                 && sentence.contains("35 of the pool's 1976 blocks")
                 && !sentence.contains("never"),
             "{sentence}"
+        );
+        // **and so is one whose blocks fit where the ring beside them does not** (the same card, a pool of 970 blocks: 92
+        // wanted, room for 224, answered 429 "it fits when a request in flight finishes" with none in flight); a short
+        // that names no record, or one beside a running request, stays the pool's own
+        let fits = || ServingRefusal::KvPoolExhausted {
+            wanted_blocks: 92,
+            room_blocks: 224,
+        };
+        let ringless = Idle {
+            records: true,
+            pool_blocks: Some(970),
+            ..idle
+        };
+        let records = ended_wait_refusal(fits(), ringless, waited, || None);
+        assert_eq!(records.http_status(), 400);
+        let sentence = records
+            .pool_message()
+            .expect("the client is told the pool's refusal");
+        assert!(
+            sentence.contains("the request's 92 blocks fit") && !sentence.contains("in flight"),
+            "{sentence}"
+        );
+        assert_eq!(ended_wait_refusal(fits(), idle, waited, || None), fits());
+        let beside_another = Idle {
+            device: false,
+            ..ringless
+        };
+        assert_eq!(
+            ended_wait_refusal(fits(), beside_another, waited, || None),
+            fits()
         );
         // (a backend that states no pool is answered as before)
         let never = ended_wait_refusal(
@@ -18814,6 +18906,7 @@ mod ended_wait_tests {
             model: false,
             device: false,
             room_outside: false,
+            records: false,
             pool_blocks: None,
         };
         assert!(matches!(
@@ -18829,6 +18922,7 @@ mod ended_wait_tests {
             model: true,
             device: false,
             room_outside: false,
+            records: false,
             pool_blocks: None,
         };
         assert_eq!(

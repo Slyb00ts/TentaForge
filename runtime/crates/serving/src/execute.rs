@@ -2933,6 +2933,13 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **Whether the last short reservation, answered `wanted` blocks against `room`, was short of a record** (`need=ring`
+    /// or `need=state` of the same sentence): only for a refusal of those same figures, as [`Self::reserve_room_short`].
+    /// The default has none.
+    fn reserve_records_short(&self, _wanted: usize, _room: usize) -> bool {
+        false
+    }
+
     // ---- asynchronous tier moves (ABI 54 group 44, H1) ----------------------------------------------
 
     /// **Whether this executor moves cached prefixes to the tier below without the serve loop waiting** (group 44): the
@@ -12741,6 +12748,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             .get()
             .is_some_and(|(_, kept_wanted, kept_room)| (kept_wanted, kept_room) == (wanted, room))
             && self.reserve_short("room").is_some()
+    }
+
+    fn reserve_records_short(&self, wanted: usize, room: usize) -> bool {
+        self.reserve_answer
+            .get()
+            .is_some_and(|(_, kept_wanted, kept_room)| (kept_wanted, kept_room) == (wanted, room))
+            && (self.reserve_short("ring").is_some() || self.reserve_short("state").is_some())
     }
 
     fn reserve_short(&self, need: &str) -> Option<BusyShort> {
@@ -33458,6 +33472,21 @@ impl ExecutorFlowRuntime {
         self.executor
             .try_borrow()
             .is_ok_and(|executor| executor.reserve_room_short(*wanted_blocks, *room_blocks))
+    }
+
+    /// **Whether `refusal` is this model's last short reservation, short of a record** (`need=ring|state`): the blocks may
+    /// fit beside what is held while the ring a longer prompt streams through, or a seat's state, does not.
+    pub fn short_of_records(&self, refusal: &ServingRefusal) -> bool {
+        let ServingRefusal::KvPoolExhausted {
+            wanted_blocks,
+            room_blocks,
+        } = refusal
+        else {
+            return false;
+        };
+        self.executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.reserve_records_short(*wanted_blocks, *room_blocks))
     }
 
     /// **Whether a seat given for a record has not landed yet** ([`Self::record_gives`]): the serve round then

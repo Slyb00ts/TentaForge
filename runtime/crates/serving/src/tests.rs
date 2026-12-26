@@ -430,6 +430,26 @@ fn http_body(answer: &str) -> JsonValue {
     parse_json(body, &GrammarLimits::strict()).expect("the answer body is JSON")
 }
 
+/// The reused prompt tokens a client is told, `usage.prompt_tokens_details.cached_tokens`, by the whole body and by a stream's
+/// usage frame, which name one figure. Asked by the tests of each road a prefix comes back on: a live seat, a parked prefix, a
+/// snapshot's handle.
+///
+/// **Mutation.** Leave the field out of `ChatCompletion::usage`, or write the prefilled tokens in it: all three roads fail.
+fn cached_tokens_told(answer: &ServingAnswer) -> usize {
+    let shape = crate::wire::ChatCompletion::of(answer, "m", 0, "");
+    let told = |body: &str| {
+        let body = parse_json(body, &GrammarLimits::strict()).expect("a body");
+        let details = body
+            .get("usage")
+            .and_then(|usage| usage.get("prompt_tokens_details"))
+            .expect("the details of the prompt's tokens");
+        json_u64(details, "cached_tokens").expect("the cached tokens")
+    };
+    let whole = told(&crate::wire::write_chat_completion(&shape));
+    assert_eq!(whole, told(&crate::wire::write_chat_usage_chunk(&shape)));
+    usize::try_from(whole).expect("a count")
+}
+
 /// A whole-number field read back as the integer it renders.
 ///
 /// `None` when the field is absent or is not a non-negative whole number, so a body that answered
@@ -11579,6 +11599,10 @@ fn a_second_request_reuses_what_the_seat_already_holds() {
         "the seat holds this prompt and nothing was reused"
     );
     assert_eq!(
+        (cached_tokens_told(&first), cached_tokens_told(&second)),
+        (0, reused)
+    );
+    assert_eq!(
         reused % PREFILL_CHUNK,
         0,
         "a reusable prefix is a whole number of prefill chunks: {reused}"
@@ -14354,6 +14378,7 @@ fn a_restore_is_promised_the_whole_record_it_brings_back() {
         answer.reused_prefix_tokens() > 0,
         "the parked prefix was not restored, so this test says nothing about a restore"
     );
+    assert_eq!(cached_tokens_told(&answer), answer.reused_prefix_tokens());
     let own = (answer.prompt_tokens() + PREFILL_CHUNK)
         .max(answer.prompt_tokens() + answer.committed_tokens().len() + 1);
     assert!(
@@ -24788,6 +24813,10 @@ fn a_recurrent_seat_publishes_a_snapshot_and_a_hit_attaches_exactly_there() {
         "attached at the snapshot's own position"
     );
     assert_eq!(second.reused_prefix_tokens(), positions);
+    assert_eq!(
+        (cached_tokens_told(&first), cached_tokens_told(&second)),
+        (0, positions)
+    );
     assert_eq!(
         world.steps.borrow().prefilled[prefills_before].0 as usize,
         positions,

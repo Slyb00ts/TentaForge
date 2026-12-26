@@ -1688,6 +1688,8 @@ pub struct ChatCompletion<'answer> {
     /// Reply text a stream was still holding at the end of the run.
     content_tail: &'answer str,
     prompt_tokens: usize,
+    /// The prompt tokens the seat already held, or a cached prefix brought.
+    cached_tokens: usize,
     generated_tokens: usize,
     stop_reason: Option<&'answer StopReason>,
     trace: &'answer str,
@@ -1723,6 +1725,7 @@ impl<'answer> ChatCompletion<'answer> {
             created,
             text: answer.text(),
             prompt_tokens: answer.prompt_tokens(),
+            cached_tokens: answer.reused_prefix_tokens(),
             generated_tokens: answer.generated_tokens(),
             stop_reason: answer.stop_reason(),
             // Rendered by the caller and borrowed, not rendered here: `ServingTrace::render`
@@ -1789,11 +1792,14 @@ impl<'answer> ChatCompletion<'answer> {
         }
     }
 
+    /// The counts, in the shape's own names. `prompt_tokens_details.cached_tokens` is how many of the prompt's tokens this
+    /// request did not prefill, zero on a cold seat: it stands in every body, whichever road brought them.
     fn usage(&self) -> String {
         let total = self.prompt_tokens.saturating_add(self.generated_tokens);
         format!(
-            "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{total}}}",
-            self.prompt_tokens, self.generated_tokens
+            "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{total},\
+             \"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+            self.prompt_tokens, self.generated_tokens, self.cached_tokens
         )
     }
 
@@ -2178,6 +2184,7 @@ pub(crate) mod tool_call_wire_tests {
             calls_in_tail: 0,
             content_tail: "",
             prompt_tokens: 5,
+            cached_tokens: 4,
             generated_tokens: 9,
             stop_reason: Some(reason),
             trace: "t",
