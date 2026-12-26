@@ -24,7 +24,7 @@ use super::sparse::{
 use super::unsure::{FEW_ROWS, UNSURE_ROWS};
 use super::{
     BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS,
-    WINDOW, malformed, other, refused,
+    WINDOW, expert_shares, malformed, other, refused,
 };
 use crate::kernels::qwen::allocation_bytes;
 use crate::memory::{PAGE_BYTES, mapping_overhead_bytes};
@@ -146,8 +146,8 @@ impl Directory {
     }
     /// Refuses, by name, a tensor the host reads in a type it does not decode.
     pub(super) fn readable(&self) -> io::Result<()> {
-        let name = "token_embd.weight";
-        let embedding = self.shaped(name, NANO.vocabulary, STREAM_WORDS)?;
+        let (name, rows, columns) = TOKEN_ROWS;
+        let embedding = self.shaped(name, rows, columns)?;
         super::target::decoder(name, embedding)?;
         for (name, stored) in self.vectors() {
             super::target::decoder(name, stored)?;
@@ -457,6 +457,9 @@ pub(crate) fn drafting_budget(positions: usize) -> io::Result<u64> {
     Ok(most)
 }
 
+/// The token embeddings, which lie in host memory.
+pub(super) const TOKEN_ROWS: MatrixShape = ("token_embd.weight", NANO.vocabulary, STREAM_WORDS);
+
 /// The matrix behind the last hidden row.
 pub(super) const READOUT: MatrixShape = ("output.weight", NANO.vocabulary, STREAM_WORDS);
 
@@ -540,9 +543,11 @@ pub(super) struct Price {
     coded: bool,
     /// The results of each card in host memory.
     pub(super) results: u64,
-    /// The results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows, one on the
+    /// The token embeddings, the results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows, one on the
     /// packets of the steps, their signals and the rows they answer.
     pub(super) host: u64,
+    /// The part of them that the token embeddings are.
+    pub(super) tokens: u64,
     pub(super) workers: u64,
 }
 
@@ -782,6 +787,8 @@ impl Price {
         let decays = kinds.clone().filter(|(sparse, _)| !sparse).count();
         let routed = kinds.filter(|&(_, forward)| forward == 2).count();
         let workers = super::host::pool_bytes();
+        let (name, rows, columns) = TOKEN_ROWS;
+        let tokens = mapped_bytes(directory.shaped(name, rows, columns)?.geometry.bytes())?;
         let host = mapped_bytes(results)? * cards.len() as u64
             + vectors
             + single(decays * DECAYS * STREAM_WORDS)
@@ -790,6 +797,7 @@ impl Price {
             + PLAN_BYTES * cards.len() as u64
             + stepping
             + workers
+            + tokens
             // Bound both the fetched bytes and their contiguous copy while binding decay matrices.
             + 2 * single(DECAYS * STREAM_WORDS);
         Ok(Self {
@@ -797,6 +805,7 @@ impl Price {
             cards,
             coded: false,
             results,
+            tokens,
             host,
             workers,
         })
@@ -830,8 +839,8 @@ impl Price {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 format!(
-                    "NemoChonk: the host needs {} bytes and may take {}",
-                    self.host, allowance.host
+                    "NemoChonk: the host needs {} bytes, {} of them for the token embeddings, and may take {}",
+                    self.host, self.tokens, allowance.host
                 ),
             ));
         }
@@ -873,13 +882,16 @@ impl NemochonkQuote {
     ) -> io::Result<Self> {
         // The price names the short card, so the layout is asked without a limit.
         let limits = vec![u64::MAX; allowance.cards.len()];
+        let shares = expert_shares(limits.len())?;
         let arena = |layout: TensorParallelResult<NanoRankLayout>| {
             Ok::<_, io::Error>(layout.map_err(malformed)?.arena_bytes().to_vec())
         };
-        let mut arenas = vec![arena(NanoRankLayout::new(manifest, &limits))?];
+        let mut arenas = vec![arena(NanoRankLayout::with_shares(
+            manifest, &limits, &shares,
+        ))?];
         if limits.len() == PAIR_CARDS {
             arenas.push(arena(NanoRankLayout::with_shared_readout(
-                manifest, &limits,
+                manifest, &limits, &shares,
             ))?);
         }
         let directory = Directory::of(manifest)?;

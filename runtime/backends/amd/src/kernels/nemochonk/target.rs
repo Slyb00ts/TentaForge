@@ -15,8 +15,8 @@ use super::plan::{
 };
 use super::price::{
     CardPrice, DECAY, DENSE_PAIR, Directory, EXPERT_BANKS, GAIN, MatrixShape, NemochonkQuote,
-    OUTPUT, PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, copy_end,
-    mapped_bytes, named, residual_vectors,
+    OUTPUT, PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, TOKEN_ROWS,
+    copy_end, mapped_bytes, named, residual_vectors,
 };
 use super::prompt::{PlacedRows, PromptCall, VocabularyRows};
 use super::round::{
@@ -31,12 +31,12 @@ use super::step::{MOST_STEP_ROWS, embeds};
 use super::tables::CardTables;
 use super::unsure::{RUN_ROWS, dealt};
 use super::{
-    BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, malformed, other,
-    refused,
+    BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, expert_shares,
+    malformed, other, refused,
 };
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
 use crate::kernels::qwen::DispatchRunner;
-use crate::memory::{ChargedAs, F32Part, MemoryBuffer, PoolLedger};
+use crate::memory::{ChargedAs, F32Part, MemoryBuffer, MemoryKind, PoolLedger, system_bound};
 use crate::submit::NativeContext;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -61,7 +61,7 @@ pub(super) struct PairCard {
     heads: Range<usize>,
     /// The rows of the readout among its weights.
     readout: Range<usize>,
-    /// The last card reads the embeddings of its drafts from the first one's.
+    /// The last card reads the first one's rows of the output matrix for the picks of its drafts.
     arena: Joint,
     copies: Option<MemoryBuffer>,
     maps: BTreeMap<u32, MemoryBuffer>,
@@ -241,6 +241,29 @@ impl PairCard {
     }
 }
 
+/// Host memory of `bytes` for the token embeddings, `priced` where it is mapped, which every card reads. It is the driver's
+/// own, never registered pages of the process: the driver stops the queues of a process whose registered pages the system
+/// takes back.
+fn token_rows(cards: &[NativeContext], bytes: u64, priced: u64) -> io::Result<Joint> {
+    let (first, peers) = cards.split_first().ok_or_else(|| refused("no card"))?;
+    if mapped_bytes(bytes)? != priced {
+        return Err(refused(
+            "the token embeddings are not the size they were priced at",
+        ));
+    }
+    system_bound::admit(bytes, 1)?;
+    let buffer = MemoryBuffer::allocate(first, bytes, MemoryKind::HostRegion).map_err(|error| {
+        if system_bound::refused_by_kfd(&error) {
+            system_bound::learn_from_refusal();
+        }
+        io::Error::new(
+            error.kind(),
+            format!("NemoChonk: {bytes} bytes of host memory for the token embeddings: {error}"),
+        )
+    })?;
+    Joint::of(buffer, peers.first())
+}
+
 /// A copied range of the first card's arena, and where a card keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Twin {
@@ -311,6 +334,8 @@ fn located(
 /// The destinations of a load.
 struct Arenas {
     cards: Vec<PairCard>,
+    /// The token embeddings, in memory of the driver's that every card reads.
+    tokens: Joint,
     /// Each card's copies.
     twins: Vec<Vec<Twin>>,
     /// The planes of the blocks on the matrix units, where they are priced.
@@ -324,6 +349,9 @@ impl Arenas {
     /// Places one authenticated part. What the copies of any card need goes to them from the same bytes.
     fn write(&mut self, rank: usize, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let at = usize::try_from(offset).map_err(other)?;
+        if rank == self.cards.len() {
+            return self.tokens.buffer.write(at, bytes);
+        }
         self.cards
             .get_mut(rank)
             .ok_or_else(|| refused("a write to no card"))?
@@ -430,6 +458,7 @@ impl NemochonkUpload {
                 .iter()
                 .map(|card| card.context().clone())
                 .collect::<Vec<_>>();
+            let tokens = token_rows(&contexts, layout.aside_bytes(), price.tokens)?;
             let cards = cards.into_iter().zip(&price.cards).enumerate();
             let cards = cards.map(|(rank, (runner, card))| {
                 let peer = (contexts.len() == PAIR_CARDS).then(|| &contexts[1 - rank]);
@@ -452,6 +481,7 @@ impl NemochonkUpload {
             let seats = SeatRoom::open(&runners, shape, &records, budgets)?;
             Ok(Arenas {
                 cards,
+                tokens,
                 twins,
                 room,
                 steps,
@@ -459,11 +489,12 @@ impl NemochonkUpload {
                 fault: Arc::clone(&fault),
             })
         };
+        let shares = expert_shares(arena.len())?;
         let cut = |manifest: &ExecutionManifest| {
             if price.is_halved() {
-                NanoRankLayout::with_shared_readout(manifest, &arena)
+                NanoRankLayout::with_shared_readout(manifest, &arena, &shares)
             } else {
-                NanoRankLayout::new(manifest, &arena)
+                NanoRankLayout::with_shares(manifest, &arena, &shares)
             }
         };
         let open = |layout: &NanoRankLayout| {
@@ -520,6 +551,7 @@ impl NemochonkUpload {
         let (layout, arenas) = self.receiver.finish().map_err(malformed)?;
         let Arenas {
             cards,
+            tokens,
             twins,
             room,
             mut steps,
@@ -537,6 +569,7 @@ impl NemochonkUpload {
             layout: &layout,
             directory: &self.directory,
             twins: &twins,
+            tokens: &tokens,
             vectors: &vectors,
             seats: &seats,
             readers,
@@ -564,6 +597,7 @@ impl NemochonkUpload {
         }
         Ok(NemochonkTarget {
             grid,
+            tokens,
             units,
             width: CodeWidth::Int8,
             tiled: self.directory.tiled()?,
@@ -672,7 +706,7 @@ pub(super) struct TargetLayer {
     pub(super) forward: Forward,
 }
 
-/// The stored rows of the token embeddings on the first card.
+/// The stored rows of the token embeddings, where every card reads them.
 pub(super) struct EmbeddingRows {
     pub(super) address: u64,
     pub(super) stride: usize,
@@ -699,6 +733,7 @@ struct Binder<'a> {
     layout: &'a NanoRankLayout,
     directory: &'a Directory,
     twins: &'a [Vec<Twin>],
+    tokens: &'a Joint,
     vectors: &'a [Vectors],
     seats: &'a SeatRoom,
     /// How many cards have every matrix a row reads.
@@ -1109,14 +1144,14 @@ impl Binder<'_> {
         layers.collect()
     }
     fn embedding(&self) -> io::Result<EmbeddingRows> {
-        let name = "token_embd.weight";
-        let stored = self.directory.shaped(name, NANO.vocabulary, STREAM_WORDS)?;
-        let (rank, local, _) = located(self.layout, stored, 0..NANO.vocabulary)?;
-        if rank != 0 {
-            return Err(refused("the token embeddings are off the first card"));
+        let (name, rows, columns) = TOKEN_ROWS;
+        let stored = self.directory.shaped(name, rows, columns)?;
+        let (rank, local, _) = located(self.layout, stored, 0..rows)?;
+        if rank != self.cards.len() {
+            return Err(refused("the token embeddings are not beside the cards"));
         }
         Ok(EmbeddingRows {
-            address: self.card(0)?.arena.buffer.va() + local,
+            address: self.tokens.buffer.va() + local,
             stride: usize::try_from(stored.geometry.stride).map_err(other)?,
             decoder: decoder(name, stored)?,
             program: embeds(stored.geometry.ggml_type),
@@ -1668,7 +1703,7 @@ impl PairCards {
         Ok(shared.as_slice())
     }
 
-    /// Bytes of the first card's memory, read through card copies: the host reads card memory itself at tens of
+    /// Bytes that the first card reads, through card copies: the host reads card memory itself at tens of
     /// megabytes a second.
     fn fetch(&mut self, ranges: &[(u64, usize)]) -> io::Result<Vec<Vec<u8>>> {
         let mut all = Vec::with_capacity(ranges.len());
@@ -1759,25 +1794,18 @@ fn first_range(
 
 impl EmbeddingRows {
     /// The embeddings of a block's tokens, `[rows, 3072]`.
-    pub(super) fn rows(
-        &self,
-        team: &Team,
-        grid: &mut PairCards,
-        tokens: &[u32],
-    ) -> io::Result<Vec<f32>> {
-        let ranges = tokens
-            .iter()
-            .map(|&token| {
-                (
-                    self.address + u64::from(token) * self.stride as u64,
-                    self.stride,
-                )
-            })
-            .collect::<Vec<_>>();
-        let raw = grid.fetch(&ranges)?;
+    pub(super) fn rows(&self, team: &Team, memory: &Joint, tokens: &[u32]) -> io::Result<Vec<f32>> {
+        let start = memory.offset(self.address)?;
+        let mut raw = vec![0; tokens.len() * self.stride];
+        for (&token, row) in tokens.iter().zip(raw.chunks_exact_mut(self.stride)) {
+            memory
+                .buffer
+                .read(start + token as usize * self.stride, row)?;
+        }
         let mut rows = vec![0.; tokens.len() * STREAM_WORDS];
         host::abreast_into(team, &mut rows, STREAM_WORDS, |i, row| {
-            self.decoder.decode(&raw[i], row)
+            self.decoder
+                .decode(&raw[i * self.stride..][..self.stride], row)
         })
         .ok_or_else(|| refused("a token embedding is no number"))?;
         Ok(rows)
@@ -1885,6 +1913,8 @@ pub(crate) struct NemochonkTarget {
     under: VecDeque<Under>,
     vectors: Vec<Vectors>,
     pub(super) embedding: EmbeddingRows,
+    /// The memory they lie in.
+    tokens: Joint,
     /// Each card's rows of the output matrix.
     pub(super) readout: Vec<ProductMatrix>,
     /// The host rows of a block, kept for their pages.
@@ -2381,9 +2411,7 @@ impl NemochonkTarget {
                 StepToken::Picked(_) => Err(refused("a pick for embeddings the host makes")),
             });
             let tokens = given.collect::<io::Result<Vec<_>>>()?;
-            let embeddings = self
-                .embedding
-                .rows(&Team::lease(), &mut self.grid, &tokens)?;
+            let embeddings = self.embedding.rows(&Team::lease(), &self.tokens, &tokens)?;
             self.steps.embed(self.grid.first()?, &embeddings)?;
         }
         let bound = StepSources {
@@ -2484,7 +2512,7 @@ impl NemochonkTarget {
         tokens: &[u32],
         parts: &[(usize, Range<usize>)],
     ) -> io::Result<Vec<f32>> {
-        let mut rows = self.embedding.rows(team, &mut self.grid, tokens)?;
+        let mut rows = self.embedding.rows(team, &self.tokens, tokens)?;
         super::prompt::overlay(&self.placed, parts, &mut rows);
         Ok(rows)
     }

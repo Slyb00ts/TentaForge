@@ -423,6 +423,69 @@ fn sparse_row(
     Ok((rank, ordinal * stride + slice_compact_row(position, ranks)))
 }
 
+/// The experts of every rank, the first ones on the first rank. A rank sums the experts it holds before the ranks meet, so
+/// the shares are part of a model's bits: they are a constant of the model and the target, never of a start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpertShares(Vec<Range<usize>>);
+
+impl ExpertShares {
+    /// The same number on every rank, or one expert more on the later ones where the ranks do not divide them.
+    ///
+    /// # Errors
+    /// No rank, or more than experts.
+    pub fn equal(ranks: usize) -> TensorParallelResult<Self> {
+        Ok(Self(floor_partition(NANO_ROUTED_EXPERTS, ranks)?))
+    }
+
+    /// `counts` experts on the ranks.
+    ///
+    /// # Errors
+    /// A rank without an expert, or counts that are not all of them.
+    pub fn of(counts: &[usize]) -> TensorParallelResult<Self> {
+        let mut end = 0;
+        let ranges = counts.iter().map(|&count| {
+            let start = end;
+            end += count;
+            start..end
+        });
+        let ranges = ranges.collect::<Vec<_>>();
+        if end != NANO_ROUTED_EXPERTS || counts.contains(&0) || counts.len() > MAX_TENSOR_RANKS {
+            return Err(refuse("invalid Nano expert shares"));
+        }
+        Ok(Self(ranges))
+    }
+
+    #[must_use]
+    pub fn ranks(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Relative byte ranges within one authenticated expert tensor, as [`expert_ranges`] has them for equal shares.
+    ///
+    /// # Errors
+    /// A tensor that is no bank of experts.
+    pub fn bytes(
+        &self,
+        rows: u64,
+        stride: u64,
+        bytes: u64,
+    ) -> TensorParallelResult<Vec<Range<u64>>> {
+        let matrix = rows
+            .checked_mul(stride)
+            .ok_or_else(|| refuse("expert matrix overflow"))?;
+        if !matches!(rows, 768 | 4096)
+            || bytes == 0
+            || matrix.checked_mul(NANO_ROUTED_EXPERTS as u64) != Some(bytes)
+        {
+            return Err(refuse("invalid Nano expert storage"));
+        }
+        let ranges = self.0.iter();
+        Ok(ranges
+            .map(|r| r.start as u64 * matrix..r.end as u64 * matrix)
+            .collect())
+    }
+}
+
 /// Relative byte ranges within one authenticated expert tensor. The caller
 /// supplies the validated row stride of this tensor, including block scales.
 /// Unequal shares never split a row or one expert between ranks.
@@ -432,19 +495,7 @@ pub fn expert_ranges(
     bytes: u64,
     ranks: usize,
 ) -> TensorParallelResult<Vec<Range<u64>>> {
-    let matrix = rows
-        .checked_mul(stride)
-        .ok_or_else(|| refuse("expert matrix overflow"))?;
-    if !matches!(rows, 768 | 4096)
-        || bytes == 0
-        || matrix.checked_mul(NANO_ROUTED_EXPERTS as u64) != Some(bytes)
-    {
-        return Err(refuse("invalid Nano expert storage"));
-    }
-    Ok(floor_partition(NANO_ROUTED_EXPERTS, ranks)?
-        .into_iter()
-        .map(|r| r.start as u64 * matrix..r.end as u64 * matrix)
-        .collect())
+    ExpertShares::equal(ranks)?.bytes(rows, stride, bytes)
 }
 
 /// A selected matrix and its result position in the original routing order.
@@ -1047,6 +1098,33 @@ mod tests {
         assert!(expert_ranges(4096, u64::MAX, 1, 1).is_err());
         assert!(expert_ranges(4096, 408, 855638015, 2).is_err());
         assert!(expert_ranges(768, 2176, 855638016, 0).is_err());
+    }
+
+    /// Equal shares lie where a floor partition puts them, byte for byte, and written ones cover the same bank.
+    #[test]
+    fn uneven_shares_cover_a_bank_and_equal_ones_lie_as_before() {
+        const MATRIX: u64 = 4096 * 408;
+        for ranks in 1..=MAX_TENSOR_RANKS {
+            let cut = |rank: usize| (rank * 512 / ranks) as u64 * MATRIX;
+            let before = (0..ranks).map(|rank| cut(rank)..cut(rank + 1));
+            let shares = ExpertShares::equal(ranks).unwrap();
+            assert_eq!(shares.ranks(), ranks);
+            let equal = shares.bytes(4096, 408, 855638016).unwrap();
+            assert_eq!(equal, before.collect::<Vec<_>>());
+            assert_eq!(equal, expert_ranges(4096, 408, 855638016, ranks).unwrap());
+        }
+        let shares = ExpertShares::of(&[263, 249]).unwrap();
+        assert_eq!(
+            shares.bytes(4096, 408, 855638016).unwrap(),
+            [0..263 * MATRIX, 263 * MATRIX..855638016]
+        );
+        assert_eq!(
+            ExpertShares::of(&[256, 256]).unwrap(),
+            ExpertShares::equal(2).unwrap()
+        );
+        for counts in [&[][..], &[512, 0], &[256, 255], &[256, 257], &[74; 7]] {
+            assert!(ExpertShares::of(counts).is_err(), "{counts:?}");
+        }
     }
 
     #[test]

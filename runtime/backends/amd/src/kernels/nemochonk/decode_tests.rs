@@ -26,7 +26,7 @@ use super::target::{
     EmbeddingRows, ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer,
     Vectors,
 };
-use super::{LATENT_WORDS, NANO, STREAM_WORDS};
+use super::{LATENT_WORDS, NANO, PAIR_EXPERTS, STREAM_WORDS};
 use crate::kernels::schedule::CHAIN_SOURCE_NONE;
 use std::io;
 use std::ops::Range;
@@ -639,11 +639,11 @@ fn a_step_on_one_card_follows_the_definition() {
     steps(ALONE, 0);
 }
 
-/// The engine's usual start: both cards have half of the experts, of the heads and of the readout.
+/// The engine's usual start: each card has its share of the experts, and half of the heads and of the readout.
 const HALVED: Spread = Spread {
     cards: 2,
     stepping: 2,
-    owner: |expert| expert / 256,
+    owner: |expert| usize::from(expert >= PAIR_EXPERTS[0]),
     halves: true,
     code: 14,
     coded: false,

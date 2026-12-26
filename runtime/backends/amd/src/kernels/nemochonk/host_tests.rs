@@ -8,17 +8,20 @@ use super::host::{
     Blocks, Decays, IndexNorm, Landed, StoredRowDecoder, Team, abreast, abreast_into, add_rows,
     blend, blend_plain, finite_block, route_block,
 };
-use super::matrix::lane_table;
+use super::matrix::{CodeWidth, lane_table};
 use super::plan::{DECAYS, HEAD_BANDS, Picks, STORAGES, TILE_TOKENS, TileStorage, head_runs};
 use super::plan_tests::{Noise, same};
 use super::price::{
     Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeats, PlacedTensor, Price,
-    READOUT, SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
+    READOUT, SHARED_PAIR, TAPS, TOKEN_ROWS, copy_end, mapped_bytes, matrices, named, pieces,
+    residual_vectors,
 };
 use super::seats::{BLOCK_POSITIONS, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::NANO_CHOSEN_POSITIONS;
+use super::step::{GatheredRecords, MOST_STEP_ROWS, StepGather};
 use super::target::{Twin, layer_key, twin_parts};
-use super::{GATES, LATENT_WORDS, NANO, STREAM_WORDS, WINDOW};
+use super::{GATES, LATENT_WORDS, NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, own_experts};
+use crate::memory::PAGE_BYTES;
 use std::ops::Range;
 use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
@@ -529,7 +532,9 @@ fn directory_of(code: impl Fn(&str) -> u32) -> Directory {
             others.into_iter().chain([(decays, alpha)])
         });
     let vector = ("output_norm.weight".to_owned(), stored(0, 1, STREAM_WORDS));
-    Directory::made(made.chain(recurrent).chain([vector]))
+    let (name, rows, columns) = TOKEN_ROWS;
+    let tokens = (name.to_owned(), stored(code(name), rows, columns));
+    Directory::made(made.chain(recurrent).chain([vector, tokens]))
 }
 
 fn cache_plan() -> [PrecisionRoleRepr; 2] {
@@ -633,6 +638,17 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     assert!(!admits(&[cards[0] - 1, cards[1]], price.host));
     assert!(!admits(&[cards[0], cards[1] - 1], price.host));
     assert!(!admits(&cards, price.host - 1) && !admits(&cards[..1], price.host));
+    // The token embeddings are the host's, whole pages of them, and a host without room for them is told so.
+    let rows = directory.get(TOKEN_ROWS.0).unwrap().geometry.bytes();
+    assert!((rows..rows + 2 * PAGE_BYTES).contains(&price.tokens) && price.host > price.tokens);
+    let bare = NemochonkAllowance {
+        cards: cards.to_vec(),
+        weights: None,
+        host: price.host - price.tokens,
+    };
+    let refusal = price.admit(&bare).unwrap_err().to_string();
+    let named = format!("{} of them for the token embeddings", price.tokens);
+    assert!(refusal.contains(&named), "{refusal}");
     // The parts a card is accounted by add up to its price, and a bound on its weights is one more limit.
     let held = second.holding().unwrap();
     assert_eq!(held.total().unwrap(), cards[1]);
@@ -1084,4 +1100,35 @@ fn cold_host_refusal_does_not_start_workers() {
     let actual = WorkerPool::global().held_bytes() as u64;
     let warm = Price::admitted(&directory, (&arena, None), &seat, &limit, 2).unwrap();
     assert_eq!(cold.host - warm.host, reservation - actual);
+}
+
+/// The rows of every step up to the widest are gathered for the experts of either card of a pair, in records of either width.
+#[test]
+fn a_full_step_is_gathered_for_the_experts_of_either_card() {
+    let width = CodeWidth::Int16;
+    let mut first = 0;
+    for rank in 0..PAIR_CARDS {
+        let count = own_experts(rank, PAIR_CARDS);
+        for rows in 1..=MOST_STEP_ROWS {
+            for down_rows in [width.record_rows(), width.turned_rows()] {
+                let gather = StepGather {
+                    picks: 0x1000,
+                    own: 0x2000,
+                    records: GatheredRecords {
+                        ups: 0x3000,
+                        downs: 0x4000,
+                        slots: 0x5000,
+                    },
+                    places: 0,
+                    first,
+                    count,
+                    rows,
+                    down_rows,
+                };
+                assert!(gather.packet().is_ok(), "card {rank}, {rows} rows");
+            }
+        }
+        first += count;
+    }
+    assert_eq!(first, NEMOCHONK_EXPERTS);
 }

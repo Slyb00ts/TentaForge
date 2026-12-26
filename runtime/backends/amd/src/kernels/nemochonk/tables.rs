@@ -14,7 +14,7 @@ use super::step::OWN_EXPERT_BYTES;
 use super::target::{
     ExpertLayer, Forward, RecurrentLayer, TargetLayer, TokenMixer, Vectors, vector,
 };
-use super::{LATENT_WORDS, NANO, PAIR_CARDS, STREAM_WORDS, refused};
+use super::{LATENT_WORDS, NANO, PAIR_CARDS, STREAM_WORDS, own_experts, refused};
 use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
@@ -36,7 +36,7 @@ pub(super) const fn align(bytes: usize) -> usize {
 /// A bound on the bytes of the tables of the card `rank` of so many.
 pub(super) const fn table_bytes(rank: usize, cards: usize) -> usize {
     let norm = 2 * align(INDEX_CODES * 4);
-    let own = align(NEMOCHONK_EXPERTS / cards * OWN_EXPERT_BYTES);
+    let own = align(own_experts(rank, cards) * OWN_EXPERT_BYTES);
     let reads = VISITS * (VISIT_BYTES + 2 * align(STREAM_WORDS * 4));
     let rows = 2 * align(STREAM_WORDS * 4) + align(LATENT_WORDS * 4);
     // Of all heads, for a card that steps them alone.

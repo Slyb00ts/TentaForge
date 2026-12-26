@@ -64,7 +64,8 @@ use super::target::{
 };
 use super::unsure::{UnsureDelta, UnsureMix, UnsurePlanes};
 use super::{
-    GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, WINDOW, refused,
+    GATES, LATENT_WORDS, MOST_EXPERTS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS,
+    WINDOW, refused,
 };
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES};
 use crate::kernels::qwen::PICK_SHARE_BYTES;
@@ -331,7 +332,7 @@ impl StepPlanes {
             }
         };
         let near = |bytes: usize| if rank == 0 { bytes } else { 0 };
-        let (_, expert_tiles) = gathered(MOST_STEP_ROWS, NEMOCHONK_EXPERTS / PAIR_CARDS);
+        let (_, expert_tiles) = gathered(MOST_STEP_ROWS, MOST_EXPERTS);
         let only = |bytes: usize| if coded { bytes } else { 0 };
         let own = OwnRows {
             // In front, where every user of the scratch has them.

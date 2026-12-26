@@ -13260,8 +13260,9 @@ fn server_seats(
             }
         }
         // **every served model's own embedding decision, drafter or not** (the 3090's two-model check of 2026-11-18): the
-        // operator's `--embedding-in-host` where written, else the model's fit, else the device
-        for (declared, ..) in admitted {
+        // operator's `--embedding-in-host` where written, else the model's fit, else the device. Only NVIDIA has that choice:
+        // a table AMD always keeps in host memory is in its placement line's `host`
+        for (declared, ..) in admitted.iter().filter(|_| arguments.backend.is_nvidia()) {
             let (place, by) = match host_embedding_written() {
                 Some(written) => (written, "flag"),
                 None => host_embedding_decided(&declared.name)

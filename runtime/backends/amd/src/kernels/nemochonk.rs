@@ -113,6 +113,8 @@ mod verify_device_tests;
 
 use std::io;
 use tenta_core_types::ModelShape;
+use tenta_execution_artifact::NEMOCHONK_EXPERTS;
+use tenta_tensor_parallel::nemochonk::ExpertShares;
 
 pub(crate) use block::UNIT_ROWS;
 pub(crate) use drafts::{
@@ -145,6 +147,32 @@ const QUERY_WORDS: usize = NANO.query_heads * NANO.head_dim;
 
 /// The cards of the one placement this backend has run the target on.
 pub(crate) const PAIR_CARDS: usize = 2;
+/// The experts of each card of a pair of R9700s, which are the only cards the engine runs on: the second card has the
+/// prediction head beside its share, so seven experts of its half lie on the first. A card sums what it holds before the cards
+/// meet, so the bits of a text follow the shares. That is why they are this constant for every load over a pair, with the
+/// head or without, and never follow what a start finds free.
+const PAIR_EXPERTS: [usize; PAIR_CARDS] = [263, 249];
+/// Experts of the card `rank` of so many.
+const fn own_experts(rank: usize, cards: usize) -> usize {
+    if cards == PAIR_CARDS {
+        PAIR_EXPERTS[rank]
+    } else {
+        NEMOCHONK_EXPERTS / cards
+    }
+}
+/// The most experts of one card of a pair.
+const MOST_EXPERTS: usize = if PAIR_EXPERTS[0] > PAIR_EXPERTS[1] {
+    PAIR_EXPERTS[0]
+} else {
+    PAIR_EXPERTS[1]
+};
+const _: () = assert!(PAIR_EXPERTS[0] + PAIR_EXPERTS[1] == NEMOCHONK_EXPERTS);
+
+/// The shares of the experts over `cards` cards, as the rank layout takes them.
+fn expert_shares(cards: usize) -> io::Result<ExpertShares> {
+    let counts = (0..cards).map(|rank| own_experts(rank, cards));
+    ExpertShares::of(&counts.collect::<Vec<_>>()).map_err(malformed)
+}
 /// The most rows of one block. The buffers follow it, a row's bits do not.
 const BLOCK_ROWS: usize = 256;
 /// Bytes of a position's row in the index of one sparse layer.

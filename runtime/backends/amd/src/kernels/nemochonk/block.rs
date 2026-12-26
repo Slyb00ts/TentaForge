@@ -54,7 +54,8 @@ use super::step::{StepStore, ordered};
 use super::tables::{CardTables, VisitPlace};
 use super::target::{ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer};
 use super::{
-    GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, WINDOW, refused,
+    GATES, LATENT_WORDS, MOST_EXPERTS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS,
+    WINDOW, refused,
 };
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES};
 use std::io;
@@ -83,8 +84,7 @@ const fn other(rank: usize) -> usize {
     PAIR_CARDS - 1 - rank
 }
 
-/// Experts of one card, and the most token tiles their rows take.
-const OWN_EXPERTS: usize = NEMOCHONK_EXPERTS / PAIR_CARDS;
+/// The most token tiles the rows of one card's experts take.
 const EXPERT_TILES: usize = TablePlaces::of(UNIT_ROWS, CodeWidth::Int8).tiles;
 const WIDE_TILES: usize = TablePlaces::of(WIDE_ROWS, CodeWidth::Int16).tiles;
 /// The most rows of a block whose codes have two bytes: the planes are those of a whole block of [`CodeWidth::Int8`].
@@ -435,7 +435,7 @@ impl ExpertBank {
             .ok_or_else(astray)?;
         let own = &experts[start..];
         let count = own.iter().take_while(|pair| pair.up.rank == rank).count();
-        if count > OWN_EXPERTS || own[count..].iter().any(|pair| pair.up.rank == rank) {
+        if count > MOST_EXPERTS || own[count..].iter().any(|pair| pair.up.rank == rank) {
             return Err(astray());
         }
         let lowest = |of: fn(&ProductPair) -> ProductMatrix| ProductMatrix {
@@ -497,10 +497,10 @@ impl TablePlaces {
     /// Every pick may lie on one card, and the last tile of each expert may hold one row.
     const fn of(rows: usize, width: CodeWidth) -> Self {
         let picks = GATES * rows;
-        let own = if picks < OWN_EXPERTS {
+        let own = if picks < MOST_EXPERTS {
             picks
         } else {
-            OWN_EXPERTS
+            MOST_EXPERTS
         };
         Self {
             width,

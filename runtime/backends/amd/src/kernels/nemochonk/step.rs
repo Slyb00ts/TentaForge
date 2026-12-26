@@ -13,7 +13,7 @@
 use super::matrix::{CodeWidth, PART_WORDS, TILE_ROWS, low_high};
 use super::plan::{DECAYS, HEAD_LANES, HEAD_UNIT, KEY_WORDS, Lines, tile_magic};
 use super::seats::CacheBlock;
-use super::{GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS, refused};
+use super::{GATES, LATENT_WORDS, MOST_EXPERTS, PAIR_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, NANO_STEP_EMBED_THREADS, Program};
 use std::io;
 use std::ops::Range;
@@ -344,8 +344,19 @@ const fn filled(picks: usize, experts: usize, unit: usize) -> usize {
     if all < picks { all } else { picks }
 }
 
+/// The most records of a product on one card, whole lines of them: a full step's downs in the fuller share of a pair have more
+/// than there are experts, for each expert's last one may hold a single row.
+pub(super) const MOST_RECORDS: usize = {
+    let downs = gathered_downs(MOST_STEP_ROWS, MOST_EXPERTS, CodeWidth::Int16.turned_rows());
+    let most = if downs > NEMOCHONK_EXPERTS {
+        downs
+    } else {
+        NEMOCHONK_EXPERTS
+    };
+    most.next_multiple_of(4)
+};
 /// Bytes of the records of a step's ups, or of its downs, and of the slots, at the most.
-pub(super) const RECORDS_BYTES: usize = NEMOCHONK_EXPERTS * PART_WORDS * 4;
+pub(super) const RECORDS_BYTES: usize = MOST_RECORDS * PART_WORDS * 4;
 pub(super) const SLOTS_BYTES: usize = NEMOCHONK_EXPERTS * TILE_ROWS * 4;
 
 impl StepGather {
@@ -358,7 +369,7 @@ impl StepGather {
             || self.first + self.count > NEMOCHONK_EXPERTS
             || tiles > NEMOCHONK_EXPERTS
             || ![width.record_rows(), width.turned_rows()].contains(&self.down_rows)
-            || downs > NEMOCHONK_EXPERTS
+            || downs > MOST_RECORDS
         {
             return Err(refused("the experts of no or too many rows, or of no card"));
         }

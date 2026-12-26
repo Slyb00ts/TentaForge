@@ -3,13 +3,16 @@
 // Description: Translate authenticated Nano target intervals to rank-local arenas.
 // Example: let layout = NanoRankLayout::new(target.manifest(), &[limit; 4])?;
 // =============================================================================
-use super::{expert_ranges, refuse};
+use super::{ExpertShares, refuse};
 use crate::TensorParallelResult;
 use crate::partition::MAX_TENSOR_RANKS;
 use std::collections::BTreeMap;
 use tenta_execution_artifact::{
     ExecutionManifest, NEMOCHONK_PROFILE_NAME, NanoMtpHead, NanoRowGeometry,
 };
+
+/// The token embeddings.
+const TOKEN_ROWS: &str = "token_embd.weight";
 
 #[derive(Debug)]
 struct Cut {
@@ -36,16 +39,23 @@ pub struct NanoRankLayout {
     tensors: BTreeMap<(u32, u64), NanoRowGeometry>,
     cuts: BTreeMap<(u32, u64), Cut>,
     totals: Vec<u64>,
+    /// The bytes of the arena beside the ranks', where a layout has one.
+    aside: Option<u64>,
 }
 
 impl NanoRankLayout {
-    #[cfg(test)]
-    pub(super) fn upload_fixture() -> Self {
-        let mut layout = Self {
+    fn empty(ranks: usize) -> Self {
+        Self {
             tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
-            totals: vec![0; 2],
-        };
+            totals: vec![0; ranks],
+            aside: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_fixture() -> Self {
+        let mut layout = Self::empty(2);
         for (span, start, length, rank) in [(0, 0, 3, 0), (0, 3, 5, 1), (1, 0, 3, 0), (1, 64, 6, 0)]
         {
             layout.add(span, start, length, Some(rank)).unwrap();
@@ -55,7 +65,8 @@ impl NanoRankLayout {
 
     /// Each limit covers just this target arena, after reserving other work.
     pub fn new(manifest: &ExecutionManifest, limits: &[u64]) -> TensorParallelResult<Self> {
-        Self::place(manifest, limits, |name| {
+        let shares = ExpertShares::equal(limits.len())?;
+        Self::place(manifest, limits, &shares, None, |name| {
             Ok(if name.ends_with("_exps.weight") {
                 Holder::Shares
             } else {
@@ -64,16 +75,38 @@ impl NanoRankLayout {
         })
     }
 
-    /// [`Self::new`] with the rows of the output matrix in halves on the first two ranks, each of which picks among its own.
+    /// [`Self::new`] with the experts in `shares` and the token embeddings in an arena beside the ranks', for a backend that keeps
+    /// them in host memory: a step reads one row of theirs a token. That arena goes by the number behind the last rank's
+    /// and has [`Self::aside_bytes`].
     ///
     /// # Errors
-    /// One rank, or as [`Self::new`].
+    /// Shares of other ranks, or as [`Self::new`].
+    pub fn with_shares(
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+        shares: &ExpertShares,
+    ) -> TensorParallelResult<Self> {
+        Self::place(manifest, limits, shares, Some(0), |name| {
+            Ok(match name {
+                TOKEN_ROWS => Holder::One(limits.len()),
+                name if name.ends_with("_exps.weight") => Holder::Shares,
+                _ => Holder::One(0),
+            })
+        })
+    }
+
+    /// [`Self::with_shares`] with the rows of the output matrix in halves on the first two ranks, each of which picks among its own.
+    ///
+    /// # Errors
+    /// One rank, or as [`Self::with_shares`].
     pub fn with_shared_readout(
         manifest: &ExecutionManifest,
         limits: &[u64],
+        shares: &ExpertShares,
     ) -> TensorParallelResult<Self> {
-        Self::place(manifest, limits, |name| {
+        Self::place(manifest, limits, shares, Some(0), |name| {
             Ok(match name {
+                TOKEN_ROWS => Holder::One(limits.len()),
                 "output.weight" => Holder::Halves,
                 name if name.ends_with("_exps.weight") => Holder::Shares,
                 _ => Holder::One(0),
@@ -98,7 +131,10 @@ impl NanoRankLayout {
         if ends.len() != limits.len() || !rising || ends.last().is_none_or(|&end| end > layers) {
             return Err(refuse("invalid Nano stage ends"));
         }
-        Self::place(manifest, limits, |name| stage_of(name, ends, layers))
+        let shares = ExpertShares::equal(limits.len())?;
+        Self::place(manifest, limits, &shares, None, |name| {
+            stage_of(name, ends, layers)
+        })
     }
 
     /// The layout of the model's prediction head on the one card that has it: every tensor of its image at its own place in the
@@ -107,11 +143,7 @@ impl NanoRankLayout {
     /// # Errors
     /// None for a head that an image can hold.
     pub fn of_head(head: &NanoMtpHead) -> TensorParallelResult<Self> {
-        let mut layout = Self {
-            tensors: BTreeMap::new(),
-            cuts: BTreeMap::new(),
-            totals: vec![0],
-        };
+        let mut layout = Self::empty(1);
         for (_, offset, geometry) in head.tensors() {
             layout.tensors.insert((0, offset), geometry);
             layout.add(0, offset, geometry.bytes(), Some(0))?;
@@ -125,9 +157,12 @@ impl NanoRankLayout {
     fn place(
         manifest: &ExecutionManifest,
         limits: &[u64],
+        shares: &ExpertShares,
+        aside: Option<u64>,
         holder: impl Fn(&str) -> TensorParallelResult<Holder>,
     ) -> TensorParallelResult<Self> {
         if !(1..=MAX_TENSOR_RANKS).contains(&limits.len())
+            || shares.ranks() != limits.len()
             || manifest.profile.name != NEMOCHONK_PROFILE_NAME
             || manifest.schedule_class != 7
             || manifest.tensors.len() != 1048
@@ -139,9 +174,8 @@ impl NanoRankLayout {
         };
         manifest.encode().map_err(|e| refuse(&e.to_string()))?;
         let mut layout = Self {
-            tensors: BTreeMap::new(),
-            cuts: BTreeMap::new(),
-            totals: vec![0; limits.len()],
+            aside,
+            ..Self::empty(limits.len())
         };
         let mut banks = 0;
         for tensor in &manifest.tensors {
@@ -164,7 +198,7 @@ impl NanoRankLayout {
                     [768, 4096, 512] | [768, 4096, 512, 1] => 4096,
                     _ => return Err(refuse("invalid Nano expert bank")),
                 };
-                let ranges = expert_ranges(rows, geometry.stride, tensor.length, limits.len())?;
+                let ranges = shares.bytes(rows, geometry.stride, tensor.length)?;
                 for (rank, part) in ranges.into_iter().enumerate() {
                     let start = tensor
                         .offset
@@ -216,9 +250,11 @@ impl NanoRankLayout {
         }
         let place = match rank {
             Some(rank) => {
+                let beside = rank == self.totals.len();
                 let cursor = self
                     .totals
                     .get_mut(rank)
+                    .or(self.aside.as_mut().filter(|_| beside))
                     .ok_or_else(|| refuse("invalid Nano rank"))?;
                 let local = cursor
                     .checked_next_multiple_of(256)
@@ -237,6 +273,12 @@ impl NanoRankLayout {
     #[must_use]
     pub fn arena_bytes(&self) -> &[u64] {
         &self.totals
+    }
+
+    /// The bytes of the arena beside the ranks'.
+    #[must_use]
+    pub fn aside_bytes(&self) -> u64 {
+        self.aside.unwrap_or(0)
     }
 
     /// Deliver an already authenticated logical range to rank-local destinations.
@@ -343,7 +385,7 @@ fn runs(holder: Holder, tensor: &NanoRowGeometry) -> Vec<(u64, Option<usize>)> {
 /// The rank of a span whose stages end at `ends` that holds the tensor `name` of a model of `layers` layers.
 fn stage_of(name: &str, ends: &[usize], layers: usize) -> TensorParallelResult<Holder> {
     let place = |stage: Option<usize>| stage.map_or(Holder::Nobody, Holder::One);
-    if name == "token_embd.weight" {
+    if name == TOKEN_ROWS {
         return Ok(Holder::One(0));
     }
     let Some(rest) = name.strip_prefix("blk.") else {
@@ -365,11 +407,7 @@ mod tests {
 
     #[test]
     fn row_requests_stay_inside_one_tensor_and_one_owner() {
-        let mut layout = NanoRankLayout {
-            tensors: BTreeMap::new(),
-            cuts: BTreeMap::new(),
-            totals: vec![0; 2],
-        };
+        let mut layout = NanoRankLayout::empty(2);
         let row = NanoRowGeometry {
             ggml_type: 14,
             columns: 256,
@@ -410,11 +448,7 @@ mod tests {
 
     #[test]
     fn exact_edges_padding_and_foreign_spans_are_distinct() {
-        let mut layout = NanoRankLayout {
-            tensors: BTreeMap::new(),
-            cuts: BTreeMap::new(),
-            totals: vec![0; 2],
-        };
+        let mut layout = NanoRankLayout::empty(2);
         layout.add(0, 100, 19, Some(0)).unwrap();
         layout.add(0, 119, 41, Some(1)).unwrap();
         layout.add(1, 100, 31, Some(0)).unwrap();
@@ -441,11 +475,7 @@ mod tests {
 
     #[test]
     fn verified_ranges_check_gaps_before_writing_and_stop_at_the_first_sink_error() {
-        let mut layout = NanoRankLayout {
-            tensors: BTreeMap::new(),
-            cuts: BTreeMap::new(),
-            totals: vec![0; 3],
-        };
+        let mut layout = NanoRankLayout::empty(3);
         layout.add(0, 10, 4, Some(0)).unwrap();
         layout.add(0, 14, 3, Some(1)).unwrap();
         layout.add(0, 17, 1, Some(2)).unwrap();
@@ -480,11 +510,7 @@ mod tests {
 
     #[test]
     fn bytes_that_no_rank_holds_are_checked_and_go_nowhere() {
-        let mut layout = NanoRankLayout {
-            tensors: BTreeMap::new(),
-            cuts: BTreeMap::new(),
-            totals: vec![0],
-        };
+        let mut layout = NanoRankLayout::empty(1);
         layout.add(0, 0, 2, Some(0)).unwrap();
         layout.add(0, 2, 3, None).unwrap();
         layout.add(0, 5, 1, Some(0)).unwrap();
@@ -530,11 +556,31 @@ mod tests {
     }
 
     #[test]
+    fn an_arena_beside_the_ranks_goes_by_the_next_number_and_counts_for_no_rank() {
+        let mut layout = NanoRankLayout {
+            aside: Some(0),
+            ..NanoRankLayout::empty(2)
+        };
+        layout.add(0, 0, 300, Some(2)).unwrap();
+        layout.add(0, 300, 5, Some(0)).unwrap();
+        layout.add(0, 305, 7, Some(2)).unwrap();
+        assert_eq!(
+            (layout.arena_bytes(), layout.aside_bytes()),
+            (&[5, 0][..], 519)
+        );
+        assert_eq!(layout.locate(0, 306).unwrap(), (2, 513, 6));
+        assert!(layout.add(0, 400, 1, Some(3)).is_err());
+        // A layout without one knows no such number.
+        assert!(NanoRankLayout::empty(2).add(0, 0, 1, Some(2)).is_err());
+    }
+
+    #[test]
     fn an_alignment_or_length_overflow_cannot_advance_a_rank() {
         let mut layout = NanoRankLayout {
             tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
             totals: vec![u64::MAX, u64::MAX - 255],
+            aside: None,
         };
         assert!(layout.add(0, 0, 1, Some(0)).is_err());
         assert!(layout.add(0, 0, 256, Some(1)).is_err());

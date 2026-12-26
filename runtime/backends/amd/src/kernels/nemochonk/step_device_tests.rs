@@ -18,10 +18,11 @@ use super::rows::{
 };
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::step::{
-    GatheredRecords, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES, StepGather, StepNorm,
-    StepRates, StepRoute, StepStore, embedded, embeds, gathered, gathered_downs,
+    GatheredRecords, MOST_RECORDS, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES,
+    StepGather, StepNorm, StepRates, StepRoute, StepStore, embedded, embeds, gathered,
+    gathered_downs,
 };
-use super::{GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS};
+use super::{GATES, LATENT_WORDS, PAIR_CARDS, PAIR_WORDS, STREAM_WORDS, own_experts};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, ElementwiseOp, elementwise_flat};
 use crate::kernels::stream::{self, NormStrides};
@@ -315,13 +316,14 @@ fn the_rows_of_each_expert_lie_in_their_order() {
             .map(|at| (picks[at], at / GATES, at))
             .collect::<Vec<_>>();
         order.sort_unstable();
-        let banks = [(0, 256), (256, 256), (0, 512)];
+        let [first, second] = [0, 1].map(|rank| own_experts(rank, PAIR_CARDS));
+        let banks = [(0, 256), (256, 256), (0, first), (first, second), (0, 512)];
         let width = CodeWidth::Int16;
         let most = [width.record_rows(), width.turned_rows()];
         for ((first, count), down_rows) in banks.iter().flat_map(|&b| most.map(|rows| (b, rows))) {
             let down_records = gathered_downs(rows, count, down_rows);
-            // A pair's card has half of the experts. All of them on one have more tiles than slots for this many rows.
-            if gathered(rows, count).1.max(down_records) > NEMOCHONK_EXPERTS {
+            // All experts on one card have more tiles than slots, or more records than places, for this many rows.
+            if gathered(rows, count).1 > NEMOCHONK_EXPERTS || down_records > MOST_RECORDS {
                 continue;
             }
             let own = (0..count).flat_map(|i| [(i as u64) << 20, ((i as u64) << 20) + 0x9_0000]);
