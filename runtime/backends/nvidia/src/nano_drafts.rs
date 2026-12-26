@@ -36,6 +36,16 @@ impl Drop for Place {
 pub struct Readout(Arc<Place>);
 
 impl Readout {
+    /// A place on no card.
+    #[cfg(test)]
+    pub(crate) fn nowhere() -> Self {
+        Self(Arc::new(Place {
+            at: 0,
+            number: 0,
+            free: Arc::default(),
+        }))
+    }
+
     pub(super) fn at(&self) -> u64 {
         self.0.at
     }

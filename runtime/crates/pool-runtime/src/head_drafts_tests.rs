@@ -102,6 +102,13 @@ impl Script {
         })
     }
 
+    /// The seats that a draft of seat 0 is made beside, with the token that each goes on from.
+    fn beside(&mut self) -> Vec<(usize, u32)> {
+        let held = self.held.iter().copied().map(Some).collect::<Vec<_>>();
+        let asks = drafted_beside(&mut self.seats, 0, &held, PASS_ROWS);
+        asks.iter().map(|ask| (ask.seat, ask.token)).collect()
+    }
+
     fn draft(&mut self, seat: usize, depth: usize) -> Vec<u32> {
         let position = self.held[seat];
         let token = told(seat, position);
@@ -481,4 +488,32 @@ fn a_failed_draft_leaves_nothing_read() {
     for seat in &own.seats {
         assert_eq!((seat.written(), seat.can_draft(5)), (0, false));
     }
+}
+
+/// A sampled seat goes on from the token drawn, which is not always the target's best: behind a step, behind the row that a
+/// verify kept last, and never from a row that had no number.
+#[test]
+fn a_draft_beside_goes_on_from_the_token_that_was_drawn() {
+    let mut script = Script::new(2);
+    script.step(0, 4);
+    script.step(1, 4);
+    script.draft(1, DEPTH);
+    script.step(1, 1);
+    script.seats[1].drew(0, Some(96));
+    assert_eq!(script.beside(), [(1, 96)]);
+
+    script.draft(1, DEPTH);
+    for row in 0..3 {
+        script.seats[1].verified(told(1, 5 + row), 5 + row, Some(told(1, 6 + row)));
+    }
+    script.seats[1].drew(0, Some(90));
+    script.seats[1].drew(1, Some(91));
+    script.seats[1].drew(2, None);
+    script.seats[1].commit(5, 2);
+    script.held[1] = 7;
+    assert_eq!(script.beside(), [(1, 91)]);
+
+    script.step(1, 1);
+    script.seats[1].drew(0, None);
+    assert_eq!(script.beside(), []);
 }

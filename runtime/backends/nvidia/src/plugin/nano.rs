@@ -1477,7 +1477,12 @@ impl StepEngine for CudaNanoEngine {
             Some((self.answered.kept(row as usize)? as u32, params))
         };
         let kept: Option<Vec<_>> = picks.iter().map(kept).collect();
-        kept.map(|picks| self.span.sampled(&picks)).transpose()
+        let Some(picks) = kept else {
+            return Ok(None);
+        };
+        let records = self.span.sampled(&picks)?;
+        self.sees_draws(&picks, &records);
+        Ok(Some(records))
     }
 
     /// The picks of a round stay on the first card, where the round behind it reads them.

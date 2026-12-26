@@ -200,6 +200,15 @@ impl<R: Clone> HeadSeat<R> {
         });
     }
 
+    /// **What was drawn behind row `row` of the seat's last pass** stands for the target's own pick, `None` where its row has no
+    /// number: the next token of a sampled seat is the draw. A verify whose rows were kept before it was drawn from has one row.
+    pub fn drew(&mut self, row: usize, pick: Option<u32>) {
+        match self.unsure.get_mut(row) {
+            Some(own) => own.pick = pick,
+            None => self.picked = pick,
+        }
+    }
+
     /// The first `kept` rows of the verify that began at `first` are the seat's.
     pub fn commit(&mut self, first: usize, kept: usize) {
         self.kept = None;

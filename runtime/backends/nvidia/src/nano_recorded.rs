@@ -1006,6 +1006,147 @@ mod tests {
         }
     }
 
+    /// **Beside another seat's draft the head goes on from the token that was drawn.** The seats draw so hot that most draws are
+    /// not the greedy pick. The first seat's ask drafts for all of them, and what waits for a seat is there for its drawn token
+    /// and is the draft that the seat gets alone, behind a prompt, a step and a verify.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn a_draft_beside_goes_on_from_the_drawn_token_in_mxfp4() {
+        use crate::engine::{MixedRun, SpeculativeRun, StepRow};
+        use crate::plugin::nano::CudaNanoEngine;
+        use crate::plugin::serving::StepEngine;
+        use tenta_device::plugin::repr::SamplingParamsRepr;
+        const SEATS: usize = 4;
+        const PROMPT: usize = 60;
+        const DEPTH: usize = 3;
+        const ROUNDS: usize = 24;
+        let Some(image) = head_image() else { return };
+        let Some(span) = session(MXFP4, Opens::Spanned, [SEATS, 4096], true) else {
+            return;
+        };
+        let mut engine = CudaNanoEngine::of_span(span, SEATS);
+        engine.enable_verify(SEATS).unwrap();
+        engine.attach_head(&image.head, &image.bytes).unwrap();
+        (0..SEATS).for_each(|seat| engine.dflash_take_in(seat));
+        // the greedy pick and the draw of each of the last pass's rows, whose seats and positions these are
+        let draw = |engine: &mut CudaNanoEngine, rows: &[(usize, usize)]| -> Vec<[u32; 2]> {
+            let greedy = engine.greedy_picks(rows.len()).unwrap().unwrap();
+            let ask = |(row, &(seat, position)): (usize, &(usize, usize))| {
+                let params = SamplingParamsRepr {
+                    temperature: 2.,
+                    top_p: 1.,
+                    top_k: 0,
+                    soft_cap: 0.,
+                    seed: 1 + seat as u64,
+                    position: position as u64,
+                };
+                (row as u32, params)
+            };
+            let asks: Vec<_> = rows.iter().enumerate().map(ask).collect();
+            let drawn = engine.sampled_picks(&asks).unwrap().unwrap();
+            let both = greedy.iter().zip(drawn);
+            both.map(|(greedy, drawn)| [greedy[0], drawn[0]]).collect()
+        };
+        let token = |seat: usize, i: usize| (1000 + (i + 977 * seat) * 7919 % 90_000) as u32;
+        let prompts: Vec<Vec<u32>> = (0..SEATS)
+            .map(|seat| (0..PROMPT).map(|i| token(seat, i)).collect())
+            .collect();
+        let run = |(seat, tokens)| MixedRun {
+            slot: seat as u32,
+            first: 0,
+            tokens,
+            decode: false,
+        };
+        let runs: Vec<_> = prompts
+            .iter()
+            .map(Vec::as_slice)
+            .enumerate()
+            .map(run)
+            .collect();
+        let all: Vec<_> = (0..SEATS).collect();
+        while engine.step_prompts(&runs, &all, None).unwrap() {}
+        let mut held = [PROMPT; SEATS];
+        let mut last = draw(&mut engine, &[0, 1, 2, 3].map(|seat| (seat, PROMPT)));
+        let (mut waited, mut other) = (0, 0);
+        for round in 0..ROUNDS {
+            let mut drafts = vec![Vec::new(); SEATS];
+            for seat in 0..SEATS {
+                let [greedy, drawn] = last[seat];
+                let mut asks = held;
+                let mut beside = None;
+                if seat > 0 {
+                    beside = engine.waits_beside(seat, held[seat], drawn, DEPTH);
+                    asks = [0; SEATS];
+                    asks[seat] = held[seat];
+                }
+                let own = engine.dflash_draft(seat as u32, drawn, DEPTH, &asks);
+                drafts[seat] = own.unwrap();
+                // nobody had asked in the first round
+                if seat > 0 && round > 0 {
+                    assert_eq!(
+                        beside.as_ref(),
+                        Some(&drafts[seat]),
+                        "round {round} seat {seat}"
+                    );
+                    waited += 1;
+                    other += usize::from(greedy != drawn);
+                }
+            }
+            if round % 3 == 2 {
+                let row = |seat: usize| StepRow {
+                    slot: seat as u32,
+                    token: last[seat][1],
+                    position: held[seat] as u32,
+                };
+                engine
+                    .step(&all.iter().map(|&seat| row(seat)).collect::<Vec<_>>(), 1)
+                    .unwrap();
+                held.iter_mut().for_each(|held| *held += 1);
+                last = draw(&mut engine, &[0, 1, 2, 3].map(|seat| (seat, held[seat])));
+                continue;
+            }
+            // one seat's run has no draft
+            let runs: Vec<_> = (0..SEATS)
+                .map(|seat| {
+                    let own = &drafts[seat][..if (round + seat) % 4 == 3 {
+                        0
+                    } else {
+                        drafts[seat].len()
+                    }];
+                    SpeculativeRun {
+                        slot: seat as u32,
+                        first: held[seat] as u32,
+                        tokens: [&[last[seat][1]], own].concat(),
+                    }
+                })
+                .collect();
+            engine.verify_step(&runs).unwrap();
+            let rows = runs.iter().flat_map(|run| {
+                (1..=run.tokens.len()).map(|n| (run.slot as usize, run.first as usize + n))
+            });
+            let picks = draw(&mut engine, &rows.collect::<Vec<_>>());
+            let (mut picks, mut keeps) = (picks.as_slice(), Vec::new());
+            for (seat, run) in runs.iter().enumerate() {
+                let (own, rest) = picks.split_at(run.tokens.len());
+                picks = rest;
+                let right = run.tokens[1..].iter().zip(own);
+                let kept = 1 + right.take_while(|(draft, own)| **draft == own[1]).count();
+                last[seat] = own[kept - 1];
+                held[seat] += kept;
+                if run.tokens.len() > 1 {
+                    keeps.push((run.slot, kept));
+                }
+            }
+            if !keeps.is_empty() {
+                engine.commit_verified(&keeps).unwrap();
+            }
+        }
+        println!(
+            "{waited} drafts waited, {other} of them behind a draw that is not the greedy pick"
+        );
+        assert!(other > waited / 4);
+    }
+
     /// **A seat that drafts tells the text that it tells without.** The seats ask for another number of drafts every round, some
     /// step in between, one never asks and one is let go on its way. Two rounds are sometimes on the cards at once, where the
     /// second reads the picks of the first. A seat that has told its text begins again beside the others.

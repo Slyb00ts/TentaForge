@@ -14,7 +14,7 @@
 use super::{CudaNanoEngine, EngineError, MixedRun, rows_named, rows_of};
 use crate::nano_arena::{HEAD_ROWS, HeadInput, Readout, RowToken, SpanRow, SpanRun, SpanToken};
 use std::collections::BTreeMap;
-use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_pool_runtime::head_drafts::{
     HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, HeadToken, READ_ROWS, drafted_beside,
 };
@@ -59,6 +59,13 @@ pub(super) struct NanoDrafting {
     last: usize,
     /// The first position of each run that waits for its commit.
     unsure: BTreeMap<usize, usize>,
+    /// The seat of each kept row of the last pass that ended, and which row of the seat's run it is.
+    kept: BTreeMap<usize, (usize, usize)>,
+}
+
+/// The token that a sampled record drew.
+fn drawn_of(record: [u32; 4]) -> Option<u32> {
+    Some(record[0]).filter(|token| *token != SampledPickRepr::NONE_TOKEN)
 }
 
 fn pick_of(record: [u32; 4]) -> Option<u32> {
@@ -97,6 +104,8 @@ impl NanoDrafting {
     /// The seat holds the rows of a pass that ended with these records.
     fn saw(&mut self, rows: Noted, records: &[[u32; 4]]) {
         let pick = rows.pick.and_then(|own| pick_of(*records.get(own)?));
+        self.kept
+            .extend(rows.pick.map(|kept| (kept, (rows.seat, 0))));
         let count = rows.tokens.len();
         let from = count - rows.places.len();
         let seat = &mut self.seats[rows.seat];
@@ -116,8 +125,34 @@ impl NanoDrafting {
         }
     }
 
+    /// A verify of these runs has ended with these records.
+    fn saw_runs(&mut self, runs: &[SpanRun<'_>], records: &[[u32; 4]]) {
+        self.kept.clear();
+        let mut row = 0;
+        for run in runs {
+            let places = self.taken.remove(&run.seat).unwrap_or_default();
+            for (at, (token, readout)) in run.tokens.iter().zip(places).enumerate() {
+                let pick = records.get(row + at).copied().and_then(pick_of);
+                self.seats[run.seat].verified(*token, readout, pick);
+                self.kept.insert(row + at, (run.seat, at));
+            }
+            row += run.tokens.len();
+            self.unsure.insert(run.seat, run.position);
+        }
+    }
+
+    /// The host drew from kept rows of the last pass, and its seats go on from the draws.
+    fn drew(&mut self, draws: impl Iterator<Item = (usize, Option<u32>)>) {
+        for (kept, pick) in draws {
+            if let Some(&(seat, row)) = self.kept.get(&kept) {
+                self.seats[seat].drew(row, pick);
+            }
+        }
+    }
+
     /// Nothing of the seat is known any more.
     fn forget(&mut self, seat: usize) {
+        self.kept.retain(|_, own| own.0 != seat);
         self.taken.remove(&seat);
         self.unsure.remove(&seat);
         self.call.retain(|rows| rows.seat != seat);
@@ -173,6 +208,7 @@ impl CudaNanoEngine {
     /// A round of these rows has ended.
     pub(super) fn sees_round(&mut self, rows: &[SpanRow]) {
         let own = self.drafting.get_mut();
+        own.kept.clear();
         for rows in own.round(rows) {
             own.saw(rows, &self.picks);
         }
@@ -233,6 +269,7 @@ impl CudaNanoEngine {
     /// The prompt call has ended.
     pub(super) fn sees_call(&mut self) {
         let own = self.drafting.get_mut();
+        own.kept.clear();
         for rows in std::mem::take(&mut own.call) {
             own.saw(rows, &self.picks);
         }
@@ -240,21 +277,26 @@ impl CudaNanoEngine {
 
     /// A verify of these runs has ended, and its picks are here.
     pub(super) fn sees_runs(&mut self, runs: &[SpanRun<'_>]) {
-        let own = self.drafting.get_mut();
-        let mut picks = self.picks.iter();
-        for &SpanRun {
-            seat,
-            position,
-            tokens,
-        } in runs
-        {
-            let picks: Vec<_> = picks.by_ref().take(tokens.len()).collect();
-            let places = own.taken.remove(&seat).unwrap_or_default();
-            for ((token, readout), pick) in tokens.iter().zip(places).zip(picks) {
-                own.seats[seat].verified(*token, readout, pick_of(*pick));
-            }
-            own.unsure.insert(seat, position);
-        }
+        self.drafting.get_mut().saw_runs(runs, &self.picks);
+    }
+
+    /// The host drew these records from these kept rows of the last pass.
+    pub(super) fn sees_draws(&mut self, rows: &[(u32, SamplingParamsRepr)], records: &[[u32; 4]]) {
+        let draws = rows.iter().zip(records);
+        let draws = draws.map(|(&(kept, _), record)| (kept as usize, drawn_of(*record)));
+        self.drafting.get_mut().drew(draws);
+    }
+
+    /// The draft that waits for the seat behind `token`, made beside another seat's. It is taken: the next ask runs one.
+    #[cfg(test)]
+    pub(crate) fn waits_beside(
+        &mut self,
+        seat: usize,
+        position: usize,
+        token: u32,
+        depth: usize,
+    ) -> Option<Vec<u32>> {
+        self.drafting.get_mut().seats[seat].asks(position, token, depth)
     }
 
     /// The seats keep as many rows of their runs as each names.
@@ -413,5 +455,64 @@ impl CudaNanoEngine {
             })
         });
         Ok(answers.collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Beside another seat's draft a sampled seat is drafted for behind the token that was drawn, not behind the greedy pick.
+    #[test]
+    fn a_draw_names_the_token_that_its_seat_goes_on_from() {
+        const POSITIONS: usize = 3;
+        let greedy = |token: u32| [token, 1, 1.0f32.to_bits(), 0];
+        let drawn = |token: u32| drawn_of([token, 1, 0, 0]);
+        let mut own = NanoDrafting::new(3);
+        let mut held = [POSITIONS; 3];
+        let beside = |own: &mut NanoDrafting, held: &[usize; 3]| {
+            let held: Vec<_> = held.iter().copied().map(Some).collect();
+            let asks = drafted_beside(&mut own.seats, 0, &held, HEAD_ROWS);
+            asks.iter()
+                .map(|ask| (ask.seat, ask.token))
+                .collect::<Vec<_>>()
+        };
+        for seat in 0..3 {
+            own.seats[seat].saw(POSITIONS - 1, 5, Readout::nowhere(), None);
+            own.seats[seat].asks(0, 5, 3);
+            own.taken.insert(seat, vec![Readout::nowhere()]);
+        }
+        // a round of seat 2, then seat 1, of which seat 1 draws
+        let rows = [2, 1].map(|seat| SpanRow {
+            seat,
+            position: POSITIONS,
+            token: SpanToken::Id(6),
+        });
+        for noted in own.round(&rows) {
+            own.saw(noted, &[greedy(70), greedy(80)]);
+        }
+        held[1..].fill(POSITIONS + 1);
+        own.drew([(1, drawn(81))].into_iter());
+        assert_eq!(beside(&mut own, &held), [(1, 81), (2, 70)]);
+
+        // a verify of both, whose seats keep one row and two
+        for seat in [1, 2] {
+            own.seats[seat].asks(0, 5, 3);
+            own.taken.insert(seat, vec![Readout::nowhere(); 3]);
+        }
+        let run = |seat| SpanRun {
+            seat,
+            position: POSITIONS + 1,
+            tokens: &[7, 8, 9],
+        };
+        let records: Vec<_> = (90..96).map(greedy).collect();
+        own.saw_runs(&[run(1), run(2)], &records);
+        own.drew((0..6).map(|kept| (kept, drawn(60 + kept as u32))));
+        for (seat, kept) in [(1, 1), (2, 2)] {
+            own.seats[seat].commit(POSITIONS + 1, kept);
+            held[seat] += kept;
+        }
+        assert_eq!(beside(&mut own, &held), [(1, 60), (2, 64)]);
+        assert_eq!(drawn(SampledPickRepr::NONE_TOKEN), None);
     }
 }
