@@ -243,8 +243,8 @@ pub(super) struct SeatRoom {
     shape: SeatRoomShape,
     cards: Vec<SeatCard>,
     table: BlockTable,
-    /// The pieces of the blocks that have memory: the first ones.
-    backed: usize,
+    /// Which pieces of the blocks have memory. The table hands out no block of the others.
+    backed: Vec<bool>,
     records: PoolRecords,
     /// The number of the record of zeros. The kept ones lie behind it.
     zeros: usize,
@@ -298,7 +298,9 @@ impl SeatRoom {
         let geometry =
             CacheGeometry::new(window, shape.seats, 1, BLOCK_POSITIONS).map_err(other)?;
         let mut table = BlockTable::pooled(geometry, shape.blocks).map_err(other)?;
-        table.limit_blocks(0).map_err(other)?;
+        if !table.keep_back(0..shape.blocks) {
+            return Err(refused("a new pool that holds a block"));
+        }
         let zeros = shape.seats + SHADOWS;
         let caps = RecordCaps::counted(shape.seats, SHADOWS, 0, 0);
         let mut room = Self {
@@ -306,7 +308,7 @@ impl SeatRoom {
             shape,
             cards,
             table,
-            backed: 0,
+            backed: vec![false; shape.extents()],
             records: PoolRecords::new(shape.seats, caps, RecordRule::default()),
             zeros,
             kept: Default::default(),
@@ -407,9 +409,24 @@ impl SeatRoom {
         backed.skip(kept).collect()
     }
 
-    /// The pieces of the blocks that have memory and hold nothing: the last ones.
-    fn idle_extents(&self) -> usize {
-        self.backed - self.table.held_extent().div_ceil(EXTENT_BLOCKS)
+    /// The blocks of a piece.
+    const fn blocks_in(&self, extent: usize) -> Range<usize> {
+        let end = (extent + 1) * EXTENT_BLOCKS;
+        let most = self.shape.blocks;
+        extent * EXTENT_BLOCKS..if end < most { end } else { most }
+    }
+
+    /// The pieces of the blocks that have memory.
+    fn backed_extents(&self) -> impl DoubleEndedIterator<Item = usize> {
+        let pieces = self.backed.iter().enumerate();
+        pieces.filter(|(_, backed)| **backed).map(|(at, _)| at)
+    }
+
+    /// Those of them that hold nothing, wherever they lie.
+    fn idle_extents(&self) -> impl DoubleEndedIterator<Item = usize> {
+        let held = |block: usize| self.table.holders(block as u32) > 0;
+        self.backed_extents()
+            .filter(move |extent| !self.blocks_in(*extent).any(held))
     }
 
     /// The kept records with memory that no call writes. A state one holds goes with it, and its prompt then has no handle.
@@ -442,22 +459,36 @@ impl SeatRoom {
         Ok(true)
     }
 
-    /// Gives an idle piece of the blocks back, if there is one.
+    /// Gives an idle piece of the blocks back, the last one, if there is one.
     fn give_extent(&mut self) -> io::Result<bool> {
-        if self.idle_extents() == 0 {
+        let Some(extent) = self.idle_extents().next_back() else {
             return Ok(false);
+        };
+        if !self.table.keep_back(self.blocks_in(extent)) {
+            return Err(refused(
+                "an idle piece of the pool with a block that is held",
+            ));
         }
-        self.reach(self.backed - 1)?;
-        self.take_away(Piece::Blocks(self.backed), self.cards.len())?;
+        self.backed[extent] = false;
+        self.take_away(Piece::Blocks(extent), self.cards.len())?;
         Ok(true)
     }
 
-    /// Lets the table hand out the blocks of the first `extents` pieces.
-    fn reach(&mut self, extents: usize) -> io::Result<()> {
-        let blocks = (extents * EXTENT_BLOCKS).min(self.shape.blocks);
-        self.table.limit_blocks(blocks).map_err(other)?;
-        self.backed = extents;
-        Ok(())
+    /// Backs the first piece of the blocks that has no memory. The answer is false where there is none, or no room for it.
+    fn back_extent(&mut self) -> io::Result<bool> {
+        let Some(extent) = self.backed.iter().position(|backed| !backed) else {
+            return Ok(false);
+        };
+        if !self.place(Piece::Blocks(extent))? {
+            return Ok(false);
+        }
+        if !self.table.hand_back(self.blocks_in(extent)) {
+            return Err(refused(
+                "a piece of the pool without memory that a seat holds",
+            ));
+        }
+        self.backed[extent] = true;
+        Ok(true)
     }
 
     /// Gives back what lies idle where another workspace draws on a card's budget.
@@ -488,12 +519,48 @@ impl SeatRoom {
         })
     }
 
+    /// What lies idle on each card, what it lends the rows of a verify included.
+    fn idle(&self) -> impl Fn(&SeatCard) -> u64 + use<> {
+        let pieces = [self.idle_pieces(), self.idle_extents().count()].map(|count| count as u64);
+        move |card| {
+            card.lent + pieces[0] * card.record_charge() + pieces[1] * card.blocks.slot_charge()
+        }
+    }
+
     /// Whether the seats leave that much, with all that lies idle given back.
     pub(super) fn leaves(&self, bytes: &[u64]) -> bool {
-        let pieces = [self.idle_pieces(), self.idle_extents()].map(|count| count as u64);
-        !self.lacks(bytes, |card| {
-            pieces[0] * card.record_charge() + pieces[1] * card.blocks.slot_charge()
-        })
+        !self.lacks(bytes, self.idle())
+    }
+
+    /// The bytes that are missing over all cards for `bytes` a card beside [`LOAN_SPARE`], where seats whose request is over and
+    /// prefix handles hold as much. None where the seats with a promise alone leave too little.
+    pub(super) fn owed(&self, bytes: &[u64]) -> Option<u64> {
+        let live = |seat: &usize| self.promised[*seat] > 0;
+        let over = (0..self.shape.seats)
+            .filter(|seat| !live(seat) && self.records.slot(RecordKind::State, *seat).is_some());
+        let over = over.count() as u64;
+        let mut kept = vec![false; self.backed.len()];
+        for seat in (0..self.shape.seats).filter(live) {
+            self.rows[seat]
+                .iter()
+                .for_each(|&block| kept[block as usize / EXTENT_BLOCKS] = true);
+        }
+        let extents = self
+            .backed_extents()
+            .filter(|extent| !kept[*extent])
+            .count();
+        let extents = (extents - self.idle_extents().count()) as u64;
+        let idle = self.idle();
+        if self.lacks(bytes, |card| {
+            idle(card) + over * card.record_charge() + extents * card.blocks.slot_charge()
+        }) {
+            return None;
+        }
+        let missing = self.cards.iter().zip(bytes).filter_map(|(card, bytes)| {
+            let room = card.budget.as_ref()?.available() + idle(card);
+            Some((bytes + LOAN_SPARE).saturating_sub(room))
+        });
+        Some(missing.sum())
     }
 
     /// Gives idle memory back until every budget has `bytes` a card for the rows of a verify and [`LOAN_SPARE`] beside them.
@@ -536,9 +603,10 @@ impl SeatRoom {
             |card| card.blocks.slot_charge(),
             |card| records * card.record_charge(),
         );
-        let extents = self.backed.saturating_add(more).min(self.shape.extents());
-        let blocks = (extents * EXTENT_BLOCKS).min(self.shape.blocks);
-        self.table.free_blocks() + blocks - self.table.block_limit()
+        let bare = self.backed.iter().enumerate();
+        let bare = bare.filter(|(_, backed)| !**backed).take(more);
+        let blocks = bare.map(|(at, _)| self.blocks_in(at).len());
+        self.table.free_blocks() + blocks.sum::<usize>()
     }
 
     /// The blocks a lone seat could have when the room was opened.
@@ -548,7 +616,8 @@ impl SeatRoom {
 
     /// The records [`Self::acquire`] could back now, and the bytes of one over all cards.
     pub(super) fn record_supply(&self) -> (usize, u64) {
-        let [extents, kept] = [self.idle_extents(), self.idle_kept().count()].map(|own| own as u64);
+        let [extents, kept] =
+            [self.idle_extents().count(), self.idle_kept().count()].map(|own| own as u64);
         let more = self.pieces(SeatCard::record_charge, |card| {
             extents * card.blocks.slot_charge() + kept * card.record_charge()
         });
@@ -629,11 +698,8 @@ impl SeatRoom {
         }
         let wanted = needed - held;
         while self.table.free_blocks() < wanted {
-            let next = self.backed;
-            let backed = next < self.shape.extents() && self.place(Piece::Blocks(next))?;
-            if backed {
-                self.reach(next + 1)?;
-            } else if next == self.shape.extents() || !self.give_record()? {
+            let bare = self.backed.contains(&false);
+            if !self.back_extent()? && !(bare && self.give_record()?) {
                 let free = self.free().min(wanted - 1);
                 return Ok(Some(Shortage { wanted, free }));
             }
@@ -769,7 +835,10 @@ impl SeatRoom {
                 budget.is_some_and(|budget| budget.available() + idle < card.record_charge())
             })
         };
-        if short(self, [self.idle_extents(), self.idle_records().len()]) {
+        if short(
+            self,
+            [self.idle_extents().count(), self.idle_records().len()],
+        ) {
             return Ok(false);
         }
         while short(self, [0; 2]) && (self.give_extent()? || self.give_record()?) {}

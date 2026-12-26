@@ -49,6 +49,7 @@ use tenta_execution_artifact::{
     ResidentMetadataContext, chunk_hash, nemochonk_branches,
 };
 use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out};
+use tenta_schedule::planner::{lane_cut, multi_token_runs};
 use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, NanoUpload};
 use tenta_tensor_parallel::partition::slice_positions;
 
@@ -2057,33 +2058,36 @@ impl NemochonkTarget {
         self.steps.tries(&self.grid.cards, self.seats.budgets())
     }
 
-    /// Has the rows of a verify get the memory of their large room, from what the seats leave idle. The answer is false where
-    /// that is not enough, or where rows wait in the small one, which they always have. It stays until a seat is short.
+    /// Has the rows of a verify get the memory of the widest room that what the seats leave idle is enough for. The answer is
+    /// false where it is enough for none, or where rows wait in the small one, which they always have. It stays until a seat is
+    /// short, or until there is enough for a wider one.
     ///
     /// # Errors
     ///
     /// A card's refusal.
     pub(crate) fn lend(&mut self) -> io::Result<bool> {
-        let Some(bytes) = self.steps.loan() else {
-            return Ok(false);
+        let held = self.steps.lent();
+        if held == Some(0) || self.tried.iter().any(Option::is_some) {
+            return Ok(held.is_some());
+        }
+        let loans = self.steps.loans();
+        let wider = &loans[..held.unwrap_or(loans.len())];
+        let Some(room) = { wider.iter() }.position(|bytes| self.seats.leaves(bytes)) else {
+            return Ok(held.is_some());
         };
-        if self.steps.lent() {
-            return Ok(true);
-        }
-        if self.tried.iter().any(Option::is_some) || !self.seats.leaves(&bytes) {
-            return Ok(false);
-        }
         self.settle();
-        let lent = self.seats.make_way(&bytes)? && self.steps.lend()?;
+        self.take_back()?;
+        let bytes = &loans[room];
+        let lent = self.seats.make_way(bytes)? && self.steps.lend(room)?;
         if lent {
-            self.seats.lends(&bytes);
+            self.seats.lends(bytes);
         }
         Ok(lent)
     }
 
     /// Takes that memory back where no row waits in it. The answer says whether the seats have more room now.
     pub(super) fn take_back(&mut self) -> io::Result<bool> {
-        if !self.steps.lent() || self.tried.iter().any(Option::is_some) {
+        if self.steps.lent().is_none() || self.tried.iter().any(Option::is_some) {
             return Ok(false);
         }
         self.settle();
@@ -2097,15 +2101,31 @@ impl NemochonkTarget {
         self.tries_rows() > 0
     }
 
+    /// The bytes that are missing over all cards for the widest room which seats whose request is over and prefix handles could make
+    /// way for. Zero where there is none wider than the one there is.
+    pub(crate) fn tries_owed(&self) -> u64 {
+        let loans = self.steps.loans();
+        let held = self.steps.lent().unwrap_or(loans.len());
+        let owed = loans[..held]
+            .iter()
+            .find_map(|bytes| self.seats.owed(bytes));
+        owed.unwrap_or(0)
+    }
+
     /// How many of them have room now, those that wait among them.
     pub(crate) fn tries_rows(&self) -> usize {
         self.steps.tries_rows()
     }
 
-    /// Whether the rows of a verify may be this many beside those that wait, `whole` of which are asked for their
-    /// vocabulary rows.
-    pub(crate) fn takes_tries(&self, rows: &[usize], whole: usize) -> bool {
-        self.places(&dealt(rows, round_rows(whole)), rows).is_some()
+    /// How many runs of several rows have to be cut to their first one, the last ones first, for the rows of a verify to have room
+    /// beside those that wait. `whole` of the rows are asked for their vocabulary rows. None where cutting all is not enough.
+    pub(crate) fn tries_past(&self, rows: &[usize], whole: usize) -> Option<usize> {
+        let runs = multi_token_runs(rows.iter().copied());
+        (0..=runs).find(|cut| {
+            let rows = lane_cut(rows.iter().copied(), runs - cut);
+            self.places(&dealt(&rows, round_rows(whole)), &rows)
+                .is_some()
+        })
     }
 
     /// The first row of each round among all that wait, or none where the room is held.

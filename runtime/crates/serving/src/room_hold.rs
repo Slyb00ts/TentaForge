@@ -61,8 +61,7 @@ impl RoomHold {
     }
 
     /// Whether `slot` is held.
-    #[cfg(test)]
-    fn holds(&self, slot: RequestSlotId) -> bool {
+    pub(crate) fn holds(&self, slot: RequestSlotId) -> bool {
         self.held
             .try_borrow()
             .is_ok_and(|held| held.contains_key(&slot))

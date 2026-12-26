@@ -144,7 +144,7 @@ const fn exact(chosen: bool) -> StepForm {
         chosen,
         coded: false,
         unsure: None,
-        lent: false,
+        lent: None,
     }
 }
 
@@ -719,7 +719,7 @@ fn the_queues_of_a_step_never_wait_for_ever() {
                 chosen,
                 coded,
                 unsure: None,
-                lent: false,
+                lent: None,
             };
             let written = world.scripts(1, kind).unwrap().into_iter();
             let mut scripts = written.flat_map(|step| step.scripts).collect::<Vec<_>>();

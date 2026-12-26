@@ -29,6 +29,9 @@ pub(super) const RUN_ROWS: usize = 32;
 /// The rows that a card has room for whatever its seats hold: a whole draft of one seat, or the three
 /// tokens that each of four seats drafts at the most, as many as gain by them.
 pub(crate) const FEW_ROWS: usize = 16;
+/// The rows of the rooms a budget may lend, the wide one first. A row keeps 2.4 MB a card, so a crowd whose seats leave no room
+/// for a full pass still has some for half of one: each of 32 seats and as many tokens beside them.
+pub(crate) const LENT_ROWS: [usize; 2] = [UNSURE_ROWS, UNSURE_ROWS / 2];
 
 /// Bytes of a run as the programs read it: the address of the seat's record, and two words.
 pub(super) const RUN_BYTES: usize = 16;

@@ -618,7 +618,8 @@ fn verified(
 /// Drafts of the prediction head, verified and committed by a host's words, end in the texts of plain steps: seats of
 /// mixed lengths that draft to uneven depths, one of them across position 2,048, where a draft may be wrong and a commit
 /// keep a part of its run. A seat that was let go drafts nothing until its next request, a verify that does not start where
-/// its seat stands or that finds the seat's last rows waiting moves nothing, a seat that goes on from a prefix handle drafts
+/// its seat stands or that finds the seat's last rows waiting moves nothing, a round reads no more than one ring of new prompts for the
+/// head, a seat that goes on from a prefix handle drafts
 /// behind its first new rows, and a pair whose head was taken away steps on without one.
 #[test]
 #[ignore = "opens /dev/kfd on both R9700s and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
@@ -800,9 +801,11 @@ fn the_pair_drafts_through_the_plugins_words() {
     let ended = host.seat(&pair, 0);
     host.adapter.truncate_seat(&ended, 0).expect("cut");
     host.adapter.reserve_seat(&ended, 0).expect("released");
-    let first = prompted(&mut host, 0);
-    assert_eq!(first, plain[0][0]);
-    assert!(!drafted(&mut host, &pair, 0, first, DEPTH).is_empty());
+    let new = [0, 1].map(|slot| prompted(&mut host, slot));
+    assert_eq!(new, [plain[0][0], plain[1][0]]);
+    for (slot, first) in new.into_iter().enumerate() {
+        assert!(!drafted(&mut host, &pair, slot as u32, first, DEPTH).is_empty());
+    }
 
     // A seat that goes on from the handle drafts behind its few new rows, and its last request does not matter.
     for let_go in [false, true] {
@@ -836,7 +839,7 @@ fn the_pair_drafts_through_the_plugins_words() {
     host.adapter
         .attach_drafter(&target, &nobody)
         .expect("the head goes");
-    let row = host.step(&pair, 0, first, prompts[0].len() as u64, vocabulary);
+    let row = host.step(&pair, 0, new[0], prompts[0].len() as u64, vocabulary);
     assert_eq!(argmax(&row.expect("a step")), plain[0][1]);
     let context = ModelLoadContextRepr {
         device_incarnation: head.device_incarnation,

@@ -36,6 +36,28 @@ pub const READ_ROWS: usize = 2048;
 /// The readout places a backend sets aside for each seat, which all seats share: few of them wait for the head at once, and a
 /// prompt that finds fewer free leaves the readouts of its last rows alone.
 pub const SEAT_READOUTS: usize = 256 + 8;
+/// **What the head still reads of new prompts before the target's next pass**: one ring's worth, whoever asks. Fifteen seats of
+/// NemoChonk Nano on two R9700s that drafted for the first time in one round had it wait 108 ms for the head, and all 32 took
+/// 194 ms from the clients (`evidence/TF-P02-142/amd-many-clients-20261226.md`). A seat that is left behind drafts nothing and is
+/// read on in the next round.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CatchingUp {
+    read: usize,
+}
+
+impl CatchingUp {
+    /// Whether another pass of at most `rows` rows is read in this round.
+    #[must_use]
+    pub const fn takes(&self, rows: usize) -> bool {
+        self.read + rows <= READ_ROWS
+    }
+
+    /// A pass read so many.
+    pub const fn took(&mut self, rows: usize) {
+        self.read += rows;
+    }
+}
+
 /// How many drafts made for a seat beside others it may leave before none is made any more.
 const QUIET_DRAFTS: u32 = 4;
 
@@ -312,7 +334,14 @@ impl<R: Clone> HeadSeat<R> {
     /// draft's first pass reads beside its own. The pass that read them is told by [`Self::has_read`].
     pub fn owes(&mut self, beside: usize, most: usize) -> Option<Vec<HeadRow<R>>> {
         let rows = self.owed.len().min(most);
-        (self.owed.len() > beside).then(|| self.owed.drain(..rows).collect())
+        self.is_behind(beside)
+            .then(|| self.owed.drain(..rows).collect())
+    }
+
+    /// Whether the head has to read rows of the seat in a pass of their own before it can draft: [`Self::owes`] has some.
+    #[must_use]
+    pub fn is_behind(&self, beside: usize) -> bool {
+        self.owed.len() > beside
     }
 
     /// The head has read `rows` more of the seat's rows.

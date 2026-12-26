@@ -4661,6 +4661,37 @@ fn a_pools_limit_withholds_the_blocks_past_it() {
         .expect("seven blocks once the limit is raised");
 }
 
+/// **Blocks kept back in the middle of a pool are nobody's until they are handed back**: what is held cannot be kept back, a row
+/// takes the lowest block of the others, and what comes back is handed out again in its order.
+///
+/// **Mutation.** Leave the free list as it was in `keep_back`: the second row is given block four.
+#[test]
+fn blocks_kept_back_are_handed_to_no_row() {
+    use crate::capacity::{BlockTable, CacheGeometry};
+
+    let geometry = CacheGeometry::new(64 * 16, 3, 8, 16).expect("a geometry");
+    let mut table = BlockTable::pooled(geometry, 12).expect("a pool");
+    let block = geometry.block_positions();
+    table.map_through(0, 4 * block).expect("four blocks");
+    table.map_through(1, 4 * block).expect("four behind them");
+    assert!(!table.keep_back(0..4), "the first row holds them");
+    table.release(0).expect("released");
+    assert!(!table.keep_back(2..6), "the second row holds two of them");
+    assert_eq!(table.free_blocks(), 8);
+    assert!(table.keep_back(0..4));
+    assert!(!table.keep_back(0..4), "once");
+    assert_eq!(table.free_blocks(), 4);
+    table.map_through(2, block).expect("a block");
+    assert_eq!(table.mapped(2, 0).expect("mapped"), Some(8));
+    assert!(table.map_through(0, 4 * block).is_err(), "three are left");
+    assert!(!table.hand_back(3..5), "the second row holds block four");
+    assert!(table.hand_back(0..4));
+    assert!(!table.hand_back(0..4), "they are free");
+    table.map_through(0, block).expect("a block");
+    assert_eq!(table.mapped(0, 0).expect("mapped"), Some(0));
+    assert_eq!(table.free_blocks(), 6);
+}
+
 /// **A pool hands out its lowest free block first, always** (window a49-dsone, 2026-11-12): a pool
 /// that spans the card and host memory keeps its low blocks on the card, so after a long request
 /// whose tail ran into the high blocks is given back, the next request is mapped from block zero —

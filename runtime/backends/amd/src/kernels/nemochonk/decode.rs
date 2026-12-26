@@ -119,8 +119,8 @@ pub(super) struct StepForm {
     pub(super) coded: bool,
     /// Where its rows wait among those of [`UnsurePlanes`], if they may be taken back.
     pub(super) unsure: Option<usize>,
-    /// Whether they wait in memory that the seats' budget lends.
-    pub(super) lent: bool,
+    /// Which of the rooms that the seats' budget lends they wait in, if it lends one.
+    pub(super) lent: Option<usize>,
 }
 
 /// The queues of a card in a step: the streams with the attention and the pairs, and the experts.

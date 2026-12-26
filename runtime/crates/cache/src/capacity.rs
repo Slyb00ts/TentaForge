@@ -1640,6 +1640,33 @@ impl BlockTable {
         self.refs.len().saturating_sub(self.limit)
     }
 
+    /// **Takes free blocks out of every row's reach, wherever they lie**, and answers whether it did: a backend that gives the
+    /// memory of a piece of its pool back while blocks behind the piece are held ([`Self::limit_blocks`] reaches the end of the
+    /// pool alone). Nothing changes where one of them is not free. No row is handed one before [`Self::hand_back`].
+    pub fn keep_back(&mut self, blocks: std::ops::Range<usize>) -> bool {
+        let own = |block: &u32| blocks.contains(&(*block as usize));
+        if self.free.iter().filter(|block| own(block)).count() != blocks.len() {
+            return false;
+        }
+        self.free.retain(|block| !own(block));
+        true
+    }
+
+    /// **Has the rows reach blocks again that were kept back** ([`Self::keep_back`]), and answers whether it did: nothing changes
+    /// where one of them is free or held.
+    pub fn hand_back(&mut self, blocks: std::ops::Range<usize>) -> bool {
+        let held = self.refs.get(blocks.clone());
+        if held.is_none_or(|held| held.iter().any(|holders| *holders > 0)) || { self.free.iter() }
+            .any(|block| blocks.contains(&(*block as usize)))
+        {
+            return false;
+        }
+        let own = blocks.filter_map(|block| u32::try_from(block).ok());
+        self.free.extend(own);
+        self.free_unordered = true;
+        true
+    }
+
     /// The first physical block no row may be handed ([`Self::limit_blocks`]).
     #[must_use]
     pub const fn block_limit(&self) -> usize {

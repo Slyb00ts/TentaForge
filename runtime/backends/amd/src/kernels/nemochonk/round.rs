@@ -29,7 +29,7 @@ use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::tables::{CardTables, align};
 use super::target::{EmbeddingRows, PairCard, TargetLayer, recurrent_layers};
-use super::unsure::{FEW_ROWS, Run, UNSURE_ROWS, UnsurePlanes};
+use super::unsure::{FEW_ROWS, LENT_ROWS, Run, UnsurePlanes};
 use super::{NANO, PAIR_CARDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{
@@ -149,21 +149,31 @@ impl UnsureRoom {
     }
 }
 
-/// The two rooms: one for a few rows, which has memory for as long as the target lives, and one for as many as ever wait, whose
-/// memory the cards' budgets lend. All rows that wait are in one of them, the second one while it has memory.
+/// The rooms: one for a few rows, which has memory for as long as the target lives, and one for each of [`LENT_ROWS`], of which
+/// one at the most has memory, lent by the cards' budgets. All rows that wait are in one room, the lent one while there is one.
 struct UnsureRooms {
     few: UnsureRoom,
-    lent: UnsureRoom,
+    lent: Vec<UnsureRoom>,
 }
 
 impl UnsureRooms {
+    /// Which of the lent rooms has its memory.
+    fn lent(&self) -> Option<usize> {
+        self.lent.iter().position(UnsureRoom::has_memory)
+    }
+
     /// The room that rows wait in now.
     fn now(&mut self) -> &mut UnsureRoom {
-        if self.lent.has_memory() {
-            &mut self.lent
-        } else {
-            &mut self.few
+        match self.lent() {
+            Some(room) => &mut self.lent[room],
+            None => &mut self.few,
         }
+    }
+
+    /// The planes of one of the lent rooms, or of the one for a few rows.
+    fn planes(&self, lent: Option<usize>) -> &[UnsurePlanes] {
+        let room = lent.and_then(|room| self.lent.get(room));
+        &room.unwrap_or(&self.few).planes
     }
 }
 
@@ -427,7 +437,7 @@ impl Rounds {
                         chosen,
                         coded,
                         unsure: None,
-                        lent: false,
+                        lent: None,
                     };
                     let slot = rounds.scripted(kind, bound)?;
                     let kept = rounds.kept[slot].iter().flat_map(|kept| &kept.scripts);
@@ -471,13 +481,7 @@ impl Rounds {
             readout: bound.readout,
             planes: &self.room.planes,
             heads: &self.room.heads,
-            unsure: self.unsure.as_ref().map_or(&[], |rooms| {
-                if kind.lent {
-                    &rooms.lent.planes
-                } else {
-                    &rooms.few.planes
-                }
-            }),
+            unsure: { self.unsure.as_ref() }.map_or(&[], |rooms| rooms.planes(kind.lent)),
             host: self.room.host(kind.bank),
             signals: self.room.signals[kind.bank].va(),
             slot,
@@ -508,7 +512,7 @@ impl Rounds {
         Ok(slot)
     }
 
-    /// Reserves the rooms for rows that may be taken back. The small one has its memory at once. The other one's comes from each
+    /// Reserves the rooms for rows that may be taken back. The small one has its memory at once. The others' comes from each
     /// card's account in `budgets`, where it has one, by [`Self::lend`].
     pub(super) fn tries(
         &mut self,
@@ -545,48 +549,53 @@ impl Rounds {
                 ));
             }
         }
-        let lent = open(UNSURE_ROWS, budgets)?;
+        let lent = LENT_ROWS.map(|rows| open(rows, budgets.clone()));
+        let lent = lent.into_iter().collect::<io::Result<_>>()?;
         self.unsure = Some(UnsureRooms { few, lent });
         Ok(())
     }
 
-    /// What the large room takes of each card's budget while it has memory, or none without a room.
-    pub(super) fn loan(&self) -> Option<Vec<u64>> {
-        let rooms = self.unsure.as_ref()?;
-        Some(rooms.lent.loans.iter().map(Loan::charge).collect())
+    /// What each of the rooms of [`LENT_ROWS`] takes of each card's budget while it has memory. None without rooms.
+    pub(super) fn loans(&self) -> Vec<Vec<u64>> {
+        let rooms = self.unsure.iter().flat_map(|rooms| &rooms.lent);
+        let charges = rooms.map(|room| room.loans.iter().map(Loan::charge).collect());
+        charges.collect()
     }
 
-    /// Whether the large room has its memory.
-    pub(super) fn lent(&self) -> bool {
-        let rooms = self.unsure.as_ref();
-        rooms.is_some_and(|rooms| rooms.lent.has_memory())
+    /// Which of the rooms of [`LENT_ROWS`] has its memory.
+    pub(super) fn lent(&self) -> Option<usize> {
+        self.unsure.as_ref().and_then(UnsureRooms::lent)
     }
 
-    /// Gives the large room its memory on every card, or on none, which the answer false says, where a budget is short. No row
-    /// waits.
-    pub(super) fn lend(&mut self) -> io::Result<bool> {
-        for loan in self.unsure.iter_mut().flat_map(|own| &mut own.lent.loans) {
+    /// Gives one of those rooms its memory on every card, or on none, which the answer false says, where a budget is short. No
+    /// other one has any, and no row waits.
+    pub(super) fn lend(&mut self, room: usize) -> io::Result<bool> {
+        let rooms = self.unsure.as_mut();
+        let Some(own) = rooms.and_then(|rooms| rooms.lent.get_mut(room)) else {
+            return Ok(false);
+        };
+        for loan in &mut own.loans {
             if !loan.take()? {
                 self.take_back()?;
                 return Ok(false);
             }
         }
-        Ok(self.unsure.is_some())
+        Ok(true)
     }
 
-    /// Takes the large room's memory back. Nothing is on the cards, and no row waits.
+    /// Takes the memory of the lent room back. Nothing is on the cards, and no row waits.
     pub(super) fn take_back(&mut self) -> io::Result<()> {
-        let mut loans = self.unsure.iter_mut().flat_map(|own| &mut own.lent.loans);
+        let rooms = self.unsure.iter_mut().flat_map(|rooms| &mut rooms.lent);
+        let mut loans = rooms.flat_map(|room| &mut room.loans);
         loans.try_for_each(Loan::give_back)
     }
 
     /// How many rows that may be taken back have room now, those that wait among them.
     pub(super) fn tries_rows(&self) -> usize {
-        match &self.unsure {
-            None => 0,
-            Some(rooms) if rooms.lent.has_memory() => UNSURE_ROWS,
-            Some(_) => FEW_ROWS,
-        }
+        let rooms = self.unsure.as_ref();
+        rooms.map_or(0, |rooms| {
+            rooms.lent().map_or(FEW_ROWS, |room| LENT_ROWS[room])
+        })
     }
 
     /// Whether another round may start behind those under way.
@@ -644,7 +653,7 @@ impl Rounds {
             chosen: rows.iter().any(|row| sees(row) > NANO_CHOSEN_POSITIONS),
             coded,
             unsure: unsure.map(|(at, _)| at),
-            lent: unsure.is_some() && self.lent(),
+            lent: unsure.and_then(|_| self.lent()),
         };
         let slot = self.scripted(kind, bound)?;
         self.room.picks.set_page(bank)?;

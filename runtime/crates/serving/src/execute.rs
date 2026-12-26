@@ -2167,10 +2167,10 @@ pub trait ModelStepExecutor: fmt::Debug {
 
     /// **Whether a verify or draft word was refused `BUSY` for want of records since the last ask** (the group 39 record
     /// `records-short`, the memory contract's C2: a verify shadow or a drafter ring the one budget could not hold after the
-    /// retired seats' spare pages went back), cleared by the asking. The room road answers it by taking the least
-    /// recently used warm idle seat back, whose records come back at its retire.
-    fn take_records_short(&mut self) -> bool {
-        false
+    /// retired seats' spare pages went back), cleared by the asking: what the last such refusal was short of. The room road
+    /// answers it by taking the least recently used warm idle seat back, whose records come back at its retire.
+    fn take_records_short(&mut self) -> Option<RecordsShort> {
+        None
     }
 
     /// [`Self::take_records_short`] read without clearing it: a draft refused for want of a ring is the round's, not the
@@ -4304,7 +4304,7 @@ pub struct AdapterModelStepExecutor {
     /// sharing is offered too.
     prefix_spill_offered: bool,
     /// **Whether a verify or draft word answered `BUSY` with a `records-short` record** since the room road last asked.
-    records_short: std::cell::Cell<bool>,
+    records_short: std::cell::Cell<Option<RecordsShort>>,
     /// Whether the last step or prompt chunk refused `BUSY` named memory in its reason record
     /// ([`ModelStepExecutor::busy_was_for_room`]).
     busy_for_room: std::cell::Cell<bool>,
@@ -5018,7 +5018,7 @@ impl AdapterModelStepExecutor {
             pin_offered: false,
             spill_offered: false,
             prefix_spill_offered: false,
-            records_short: std::cell::Cell::new(false),
+            records_short: std::cell::Cell::new(None),
             busy_for_room: std::cell::Cell::new(false),
             busy_short: std::cell::Cell::new(None),
             busy_moving: std::cell::Cell::new(false),
@@ -5602,7 +5602,7 @@ impl AdapterModelStepExecutor {
             .unwrap_or("");
         // a verify lane is no record of the budget (allocated at the seal): no seat given back cures it
         if detail.starts_with(RECORDS_SHORT) && !detail.contains("need=lane") {
-            self.records_short.set(true);
+            self.records_short.set(Some(RecordsShort::default()));
         }
         let bytes: u64 = detail
             .split_once(if detail.starts_with(RECORDS_SHORT) {
@@ -5725,11 +5725,16 @@ impl AdapterModelStepExecutor {
                 })
             });
         if let Some((short, lane)) = short {
-            // a verify lane is no record of the budget: the round is cut or made plain, no seat is asked for
-            if !lane {
-                self.records_short.set(true);
+            let verify = !matches!(function, Word::Draft | Word::DraftSampled);
+            // a verify lane is no record of the budget: the round is cut or made plain, no seat is asked for; nor is one for a
+            // verify whose record names zero bytes: whatever stands idle holds too little for it
+            if !lane && !(verify && short.bytes == 0) {
+                self.records_short.set(Some(RecordsShort {
+                    bytes: short.bytes,
+                    verify,
+                }));
             }
-            if !matches!(function, Word::Draft | Word::DraftSampled) {
+            if verify {
                 self.verify_short.set(Some(short));
             }
         }
@@ -12232,8 +12237,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         })
     }
 
-    fn take_records_short(&mut self) -> bool {
-        self.records_short.replace(false)
+    fn take_records_short(&mut self) -> Option<RecordsShort> {
+        self.records_short.take()
     }
 
     fn seat_export_refused_for_good(&self) -> Option<&'static str> {
@@ -12272,7 +12277,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn records_short_noted(&self) -> bool {
-        self.records_short.get()
+        self.records_short.get().is_some()
     }
 
     fn verify_short(&self) -> Option<VerifyShort> {
@@ -15779,6 +15784,15 @@ pub struct VerifyShort {
     pub runs: Option<usize>,
 }
 
+/// [`ModelStepExecutor::take_records_short`]'s answer: the word that was refused for want of records, and what it was short of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordsShort {
+    /// The record's bytes, zero where it names none.
+    pub bytes: u64,
+    /// A verify word's, for which a cached prefix goes too once no idle seat is left; a draft word's ring has its own road.
+    pub verify: bool,
+}
+
 /// **The bytes a records sentence names** (`bytes=<N>` or `bytes_short=<N>`, whichever comes first), zero where it
 /// names none.
 fn named_bytes(detail: &str) -> u64 {
@@ -16366,6 +16380,8 @@ pub struct SpeculationCounts {
     pub lanes: Option<usize>,
     pub lane_limited_rounds: u64,
     pub lane_cuts: u64,
+    /// Verify rounds cut, or stepped plain, because the device had no room for their rows.
+    pub verify_short_rounds: u64,
 }
 
 impl SpeculationCounts {
@@ -16417,6 +16433,8 @@ impl SpeculationCounts {
                 .lane_limited_rounds
                 .saturating_sub(earlier.lane_limited_rounds),
             lane_cuts: self.lane_cuts.saturating_sub(earlier.lane_cuts),
+            verify_short_rounds: { self.verify_short_rounds }
+                .saturating_sub(earlier.verify_short_rounds),
         }
     }
 }
@@ -16684,6 +16702,8 @@ pub(crate) struct SpeculationTally {
     /// Rounds the lanes limited, and rounds offered again with fewer runs.
     lane_limited: std::cell::Cell<u64>,
     lane_cuts: std::cell::Cell<u64>,
+    /// [`SpeculationCounts::verify_short_rounds`].
+    verify_short_rounds: std::cell::Cell<u64>,
     /// **Each live seat's decayed draft acceptance** (successes, failures), the same counts the
     /// request keeps for itself, readable by the gate; a seat's entry goes with its request.
     seat_acceptance: RefCell<std::collections::HashMap<RequestSlotId, (f64, f64)>>,
@@ -17084,6 +17104,7 @@ impl SpeculationTally {
             lanes: self.lanes.get(),
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
+            verify_short_rounds: self.verify_short_rounds.get(),
         }
     }
 
@@ -20036,6 +20057,10 @@ enum RoomFor {
     /// A request's own prompt and growth: a cached prefix is spilled into the model's host store first (ABI 59), where
     /// the backend spills prefixes.
     Request,
+    /// **The rows of a verify**, as a request's, but only from prompts nobody came back for
+    /// ([`crate::prefix_cache::SharedPrefixes::seen_once`]): a draft saves milliseconds, and a conversation that has to be read
+    /// again waits for all of it (two R9700s, 2026-12-26: 3 of 18 fourth turns found their context gone).
+    Verify,
     /// **An image coming back from a tier below** (AMD's 226K disk restore of 2026-11-18): its own lead lands in the
     /// model's host store, so a cached prefix in its way is never spilled into store room the lead needs; where the store
     /// cannot hold both it leaves for the tier below (or is given back where that tier holds its image already). A 155K
@@ -20056,7 +20081,10 @@ enum RoomFor {
 impl RoomFor {
     /// Whether the room road spills a cached prefix in the way into the model's host store (ABI 59) before it exports one.
     const fn spills(self) -> bool {
-        matches!(self, Self::Request | Self::ImportThroughTheStore)
+        matches!(
+            self,
+            Self::Request | Self::Verify | Self::ImportThroughTheStore
+        )
     }
 }
 
@@ -23053,6 +23081,9 @@ pub struct ExecutorFlowRuntime {
     /// records (state pages, rings) come back only at their retire, so the driver retires them at the next boundary and the
     /// request, told to wait, is asked again.
     records_wanted: std::cell::Cell<bool>,
+    /// The last verify refused for want of records was given nothing for ([`FlowRuntime::give_records_back`]): a round refused so
+    /// again is held off its drafts for a while.
+    verify_given_nothing: std::cell::Cell<bool>,
     /// **The last reservation answered a wait for room its own model's idle seats are giving** (the review of 33b0ff0c2,
     /// its High): the arm of a request larger than what the pool shows gave idle seats back (or may at the next boundary)
     /// and answered the wait on purpose, so the serve loop must not read the idle device as never fits
@@ -23917,6 +23948,7 @@ impl ExecutorFlowRuntime {
             uses: Cell::new(0),
             device_room: None,
             records_wanted: std::cell::Cell::new(false),
+            verify_given_nothing: std::cell::Cell::new(false),
             own_give_on_its_way: std::cell::Cell::new(false),
             pool_free_seen: std::cell::Cell::new(0),
             pool_gives: std::cell::Cell::new(0),
@@ -25934,6 +25966,14 @@ impl ExecutorFlowRuntime {
             if closed >= gap {
                 break;
             }
+            if room_for == RoomFor::Verify
+                && !self
+                    .shared
+                    .try_borrow()
+                    .is_ok_and(|shared| shared.seen_once(handle, std::time::Duration::ZERO))
+            {
+                continue;
+            }
             // a prefix on its way to the tier below is already counted as coming back (a stream between two windows too), and
             // so is one whose blocks a spill into the host store has planned (ABI 59)
             if executor.moving_prefix(handle)
@@ -26438,9 +26478,10 @@ impl ExecutorFlowRuntime {
     /// the request road gives them: spilled into the host store where the backend spills prefixes, else their exports
     /// enqueued, one no tier keeps given back, and one no move takes given back through the tier only where the executor
     /// moves nothing asynchronously. Nothing where they do not close the gap. Answers whether room may come of it.
-    fn give_cached_room_for_a_busy_step(&self, gap: usize) -> bool {
+    /// `room_for` is [`RoomFor::Verify`] where the step can run without the room.
+    fn give_cached_room_for_a_busy_step(&self, gap: usize, room_for: RoomFor) -> bool {
         let _cause = LoopCause::of("busy-step");
-        let cached = self.cached_room(gap, RoomFor::Request);
+        let cached = self.cached_room(gap, room_for);
         let frees = cached
             .iter()
             .fold(0_usize, |sum, (_, freed)| sum.saturating_add(*freed));
@@ -27094,7 +27135,7 @@ impl ExecutorFlowRuntime {
     /// [`Self::give_cached_room_for_a_busy_step`], for a test.
     #[cfg(test)]
     pub(crate) fn give_cached_room_for_a_busy_step_for_test(&self, gap: usize) -> bool {
-        self.give_cached_room_for_a_busy_step(gap)
+        self.give_cached_room_for_a_busy_step(gap, RoomFor::Request)
     }
 
     /// The cached prefixes the request's room road would choose for `gap` blocks, for a test ([`Self::cached_room`]).
@@ -33762,6 +33803,22 @@ impl ExecutorFlowRuntime {
         }
     }
 
+    /// A request waits for `bytes` of room from now on, for a test.
+    #[cfg(test)]
+    pub(crate) fn note_waiting_request_for_test(&self, bytes: u64) {
+        if let Some(tally) = self.speculation.as_ref() {
+            tally.room_hold.note_short(bytes, std::time::Instant::now());
+        }
+    }
+
+    /// Somebody came back for the cached prefix `handle`, for a test.
+    #[cfg(test)]
+    pub(crate) fn came_back_for_test(&self, handle: u64) {
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.came_back(handle);
+        }
+    }
+
     /// The seats given for a record and whether each is owed its retire, for a test.
     #[cfg(test)]
     pub(crate) fn record_gives_for_test(&self) -> Vec<(u32, bool)> {
@@ -33774,6 +33831,13 @@ impl ExecutorFlowRuntime {
                     .collect()
             },
         )
+    }
+
+    /// A verify round had to go without some or all of its drafts for want of room ([`SpeculationCounts::verify_short_rounds`]).
+    fn count_a_verify_short_of_room(&self) {
+        if let Some(tally) = &self.speculation {
+            SpeculationTally::add(&tally.verify_short_rounds, 1);
+        }
     }
 
     /// Whether a seat given for a record waits for its retire ([`Self::record_gives`]).
@@ -34074,7 +34138,7 @@ impl ExecutorFlowRuntime {
             && !lane
             && !record_coming
             && let Some(left) = left.filter(|left| *left > 0 && !spent)
-            && self.give_cached_room_for_a_busy_step(left)
+            && self.give_cached_room_for_a_busy_step(left, RoomFor::Request)
         {
             gave = true;
             if ticket.is_some() {
@@ -35205,15 +35269,43 @@ impl FlowRuntime for ExecutorFlowRuntime {
         let short = self
             .executor
             .try_borrow_mut()
-            .is_ok_and(|mut executor| executor.take_records_short());
-        if !short {
+            .ok()
+            .and_then(|mut executor| executor.take_records_short());
+        let Some(short) = short else {
+            return Ok(false);
+        };
+        // **A verify's rows are asked for last** (two R9700s, NemoChonk Nano, 2026-12-26: 16 clients behind a load of 32 wrote
+        // 1,079 tokens a second where a fresh server wrote 1,407, every verify refused beside the seats of requests that were
+        // over): the room a request waits for, or an answer swapped out, is that one's, and the round steps plain meanwhile
+        let first = |tally: &Rc<SpeculationTally>| tally.room_hold.waits(std::time::Instant::now());
+        let swapped = || {
+            let swapped = self.swapped.try_borrow();
+            swapped.is_ok_and(|swapped| swapped.iter().any(Option::is_some))
+        };
+        if short.verify && (self.speculation.as_ref().is_some_and(first) || swapped()) {
+            self.verify_given_nothing.set(true);
             return Ok(false);
         }
         // **An idle seat gives by the ladder's one rule** (the memory contract's C2, through
         // [`ExecutorFlowRuntime::own_idle_seat_for_a_record`]): moved whole where a move takes it, dropped only on a
         // seat no move will take, never the anchor, the next only once this one has landed; a verify lane's shortage
         // sets no flag at all. The driver retires a dropped seat at this boundary and the backend's records come back.
-        if self.own_idle_seat_for_a_record(RequestSlotId::new(u32::MAX), false)? != OwnGive::Gave {
+        let gave = self.own_idle_seat_for_a_record(RequestSlotId::new(u32::MAX), false)?;
+        if short.verify {
+            // (no idle seat is left: cached prompts nobody came back for, oldest first, for the bytes that are missing and no
+            // more, by the road of a step's blocks, a move before a drop)
+            let block = { self.executor.try_borrow() }.map_or(None, |own| own.kv_block_bytes());
+            let blocks = block
+                .filter(|block| *block > 0)
+                .map(|block| usize::try_from(short.bytes.div_ceil(block)).unwrap_or(usize::MAX));
+            let cached = gave == OwnGive::Nothing
+                && blocks.is_some_and(|blocks| {
+                    self.give_cached_room_for_a_busy_step(blocks, RoomFor::Verify)
+                });
+            self.verify_given_nothing
+                .set(gave == OwnGive::Nothing && !cached);
+        }
+        if gave != OwnGive::Gave {
             return Ok(false);
         }
         self.offer_to_device();
@@ -35627,6 +35719,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // every seat's draft is dropped and the driver forms the plain batch ([`FlowRuntime::round_steps_plain`]),
         // counted by the gate as a plain round. The next round may draft again.
         let mut short_before: Option<(usize, u64)> = None;
+        // whether this round was counted among those short of room ([`SpeculationCounts::verify_short_rounds`])
+        let mut counted = false;
         let mut records_cuts = 0_usize;
         // whether an offer within the lanes was refused with no figure: the round's seats leave the runs no room
         let mut crowded = false;
@@ -35712,7 +35806,24 @@ impl FlowRuntime for ExecutorFlowRuntime {
                     }
                     let multi = multi_token_runs(&offered);
                     let short = executor.verify_short();
-                    crowded |= short.is_none() && multi <= lanes;
+                    if short.is_some() && !std::mem::replace(&mut counted, true) {
+                        self.count_a_verify_short_of_room();
+                    }
+                    // (or refused with a figure nothing standing idle could give, or did)
+                    crowded |= match short {
+                        None => multi <= lanes,
+                        Some(short) => short.bytes == 0 || self.verify_given_nothing.get(),
+                    };
+                    // a seat whose own records gave way to a waiting request may copy where room is free; a copy of its text is
+                    // worth nobody's context
+                    let drafts = |run: &DraftRun| {
+                        let tally = self.speculation.as_ref();
+                        run.tokens.len() > 1
+                            && !tally.is_some_and(|tally| tally.room_hold.holds(run.slot))
+                    };
+                    if !offered.iter().any(drafts) {
+                        let _nobodys = executor.take_records_short();
+                    }
                     let fewer = match short {
                         None => Some(lanes.min(multi.saturating_sub(1))),
                         Some(_) if records_cuts >= RECORDS_CUTS_MOST => None,
@@ -35751,6 +35862,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 // how many runs the budget cannot back (AMD's `shadows_short=`), the round without them is offered,
                 // once; else the round is plain
                 Ok(0) if executor.verify_short().is_some() => {
+                    if !std::mem::replace(&mut counted, true) {
+                        self.count_a_verify_short_of_room();
+                    }
                     let multi = multi_token_runs(&offered);
                     let cut = executor
                         .verify_short()

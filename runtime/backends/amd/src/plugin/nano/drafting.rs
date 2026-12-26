@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::SampledPickRepr;
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    HeadAsk, HeadDraft, HeadPart, HeadRings, HeadSeat, HeadTokens, READ_ROWS, drafted_beside,
+    CatchingUp, HeadAsk, HeadDraft, HeadPart, HeadRings, HeadSeat, HeadTokens, READ_ROWS,
+    drafted_beside,
 };
 
 /// The rows of a seat in a pass that has not ended.
@@ -60,6 +61,8 @@ pub(super) struct Drafting {
     /// Whether the last verify had more rows than there is room for. Nobody drafts then before the seats have stepped, or the same
     /// verify would come again.
     full: bool,
+    /// The rows the head has read in passes of their own since the seats' last pass.
+    catching_up: CatchingUp,
 }
 
 /// How many of `depth` tokens each of `seats` seats may draft where `rows` rows have room to wait for their commit: the last
@@ -108,6 +111,7 @@ impl Drafting {
         prompt: bool,
     ) -> Noted {
         let rows = tokens.len();
+        self.catching_up = CatchingUp::default();
         let places = self.seats.get_mut(seat).and_then(|own| {
             if !self.rings.joins(seat, own) {
                 return None;
@@ -382,15 +386,21 @@ impl NanoResidentPair {
         let whole = answers
             .iter()
             .filter(|row| matches!(row, RowAnswer::Row(_)));
-        if !self.target.takes_tries(&counts, whole.count()) {
-            let why = if self.drafting.unsure.is_empty() {
-                // A draft had the memory, and a seat took it since.
-                self.drafting.full = true;
-                "NemoChonk Nano: the seats leave no memory for the rows of a verify"
-            } else {
-                "NemoChonk Nano: the rows of other verifies wait for their commits"
-            };
-            return Err(AmdPluginRefusal::VerifyRoomHeld(why.to_owned()));
+        let several = counts.iter().filter(|rows| **rows > 1).count();
+        match self.target.tries_past(&counts, whole.count()) {
+            Some(0) => {}
+            _ if !self.drafting.unsure.is_empty() => {
+                let why = "NemoChonk Nano: the rows of other verifies wait for their commits";
+                return Err(AmdPluginRefusal::VerifyRoomHeld(why.to_owned()));
+            }
+            // Cut by that many runs it has room, and the caller offers it so. None fits where a draft had the memory and a seat
+            // took it since.
+            short => {
+                let runs = short.map_or(several, |runs| runs.min(several));
+                self.drafting.full = runs == several;
+                let bytes = self.target.tries_owed();
+                return Err(AmdPluginRefusal::VerifyRowsShort { runs, bytes });
+            }
         }
         let began = Instant::now();
         let mut placed = Vec::with_capacity(runs.len());
@@ -522,8 +532,10 @@ impl NanoResidentPair {
         if let Some(kept) = self.drafting.seats[seat].asks(position, token, depth) {
             return Ok(kept);
         }
-        // Rows from before the draft, which a pass of their own reads.
-        while let Some(rows) = self.drafting.seats[seat].owes(DRAFTS, HEAD_ROWS) {
+        // Rows from before the draft, which passes of their own read, as many as [`CatchingUp`] has for a round.
+        while self.drafting.catching_up.takes(HEAD_ROWS)
+            && let Some(rows) = self.drafting.seats[seat].owes(DRAFTS, HEAD_ROWS)
+        {
             let count = rows.len();
             let part = HeadPart {
                 seat,
@@ -535,6 +547,10 @@ impl NanoResidentPair {
                 return Err(refusal);
             }
             self.drafting.seats[seat].has_read(count);
+            self.drafting.catching_up.took(count);
+        }
+        if self.drafting.seats[seat].is_behind(DRAFTS) {
+            return Ok(Vec::new());
         }
         let able = (0..self.drafting.seats.len()).map(|seat| self.drafts_behind(seat));
         let able = able.collect::<Vec<_>>();

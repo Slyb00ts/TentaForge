@@ -2931,6 +2931,8 @@ struct ScriptedSteps {
     lifecycle: Option<SeatLifecycleScript>,
     /// Whether the next ask of `take_records_short` answers that a verify or draft word was short of records.
     records_short: bool,
+    /// The bytes a verify was refused for, answered to the next ask of `take_records_short`.
+    verify_short: Option<u64>,
     /// The handles the store holds, with the positions each was parked at and the bytes it holds.
     ///
     /// **The bytes are the fixture's own and not a stand-in for the device's copy.** What a
@@ -3603,6 +3605,7 @@ impl ScriptedSteps {
             parks: false,
             lifecycle: None,
             records_short: false,
+            verify_short: None,
             parked: Vec::new(),
             park_calls: Vec::new(),
             grafts: Vec::new(),
@@ -4951,8 +4954,14 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         })
     }
 
-    fn take_records_short(&mut self) -> bool {
-        std::mem::take(&mut self.records_short)
+    fn take_records_short(&mut self) -> Option<crate::execute::RecordsShort> {
+        if let Some(bytes) = self.verify_short.take() {
+            return Some(crate::execute::RecordsShort {
+                bytes,
+                verify: true,
+            });
+        }
+        std::mem::take(&mut self.records_short).then(crate::execute::RecordsShort::default)
     }
 
     fn side_table_coming(&self) -> bool {
@@ -28957,6 +28966,88 @@ fn a_step_short_of_a_record_gives_an_idle_seat_by_the_ladder() {
         (0, 0),
         "a seat was dropped for a verify lane"
     );
+}
+
+/// **A verify refused for the room of its rows is given the seats of requests that are over, one a boundary, and cached prefixes
+/// once none is left; behind a request that waits for room it is given nothing** (two R9700s, NemoChonk Nano, 2026-12-26: 16
+/// clients behind a load of 32 wrote 1,079 tokens a second where a fresh server wrote 1,407).
+///
+/// **Mutation.** Leave the cache out of the road: nothing is spilled when the seats are gone. Leave the waiting request out: a
+/// seat goes while it waits. Ask the cache first: a prefix is spilled beside an idle seat. Ask with `RoomFor::Request`: the context
+/// of a conversation goes.
+#[test]
+fn a_verify_short_of_room_is_given_idle_seats_and_then_the_cache() {
+    let world_of = || {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![0; 64]; 4])
+            .sharing_blocks()
+            .budgeted(100_000)
+            .handing_seats_out();
+        steps.spills_prefixes = true;
+        let mut world = tiered_world(
+            steps,
+            crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+        );
+        world.runtime = world.runtime.speculating(true);
+        run_one(&mut world, &long_generation()).expect("the first request is answered");
+        world
+            .seat(&unrelated_generation())
+            .expect("the second request is seated beside the cached prefix");
+        let slot = world.serving.in_flight_slots()[0].1;
+        for idle in 2..4_u32 {
+            world.runtime.note_seat_residency(
+                tenta_executor::slot::RequestSlotId::new(idle),
+                crate::fixture::tenant(),
+                crate::fixture::context_id(),
+                vec![1, 2, 3],
+            );
+        }
+        (world, slot)
+    };
+    let dropped = |world: &ConcurrentWorld, live: u32| -> usize {
+        let steps = world.steps.borrow();
+        let gone = |(word, seat, positions): &&(&str, u32, usize)| {
+            *word == "truncate" && *positions == 0 && *seat != live
+        };
+        steps.seat_log.iter().filter(gone).count()
+    };
+    let refuse = |world: &ConcurrentWorld| {
+        world.steps.borrow_mut().verify_short = Some(2 * 64);
+        crate::ports::FlowRuntime::give_records_back(&world.runtime).expect("asked")
+    };
+    let (world, slot) = world_of();
+    let before = dropped(&world, slot.get());
+    let mut gone = Vec::new();
+    for _ in 0..4 {
+        refuse(&world);
+        answer_owed_retires(&world);
+        gone.push((
+            dropped(&world, slot.get()) - before,
+            share_words(&world, "spill-prefix").len().min(1),
+        ));
+    }
+    let seats = gone[3].0;
+    assert!(seats >= 2, "the idle seats were not given: {gone:?}");
+    for (at, (given, spilled)) in gone.iter().enumerate() {
+        assert_eq!(*given, seats.min(at + 1), "one seat a boundary: {gone:?}");
+        assert_eq!(*spilled, usize::from(at >= seats), "{gone:?}");
+    }
+    // a prompt somebody came back for stays
+    let (world, _) = world_of();
+    let handle = share_words(&world, "publish")[0].0;
+    world.runtime.came_back_for_test(handle);
+    for _ in 0..4 {
+        refuse(&world);
+        answer_owed_retires(&world);
+    }
+    assert!(share_words(&world, "spill-prefix").is_empty());
+    // a request that waits for room is first
+    let (world, slot) = world_of();
+    let before = dropped(&world, slot.get());
+    world.runtime.note_waiting_request_for_test(1);
+    assert!(!refuse(&world), "a retire was asked for");
+    assert_eq!(dropped(&world, slot.get()), before);
+    assert!(share_words(&world, "spill-prefix").is_empty());
 }
 
 /// **A prompt seen once goes before an idle seat on the step's road** (the ladder's leftover, the open items of

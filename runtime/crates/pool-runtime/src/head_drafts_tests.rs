@@ -574,3 +574,39 @@ fn a_seat_past_the_rings_drafts_once_one_comes_back() {
     assert!(!step(&mut rings, &mut seats, 7, 1));
     assert!(step(&mut rings, &mut seats, 5, 0));
 }
+
+/// **A round reads one ring's worth of new prompts, whoever asks**: three seats whose prompts are new to the head are read in the
+/// order they ask, a round at a time, no row of one is lost where the round ends inside it, and a prompt that fills the ring has a
+/// round of its own.
+#[test]
+fn new_prompts_are_read_one_rings_worth_a_round() {
+    const PASS: usize = 256;
+    let prompts = [READ_ROWS, READ_ROWS / 2 + PASS, READ_ROWS];
+    let mut script = Script::new(prompts.len());
+    for (seat, rows) in prompts.into_iter().enumerate() {
+        script.step(seat, rows);
+    }
+    let mut read = vec![Vec::new(); prompts.len()];
+    let mut ready = Vec::new();
+    for _ in 0..3 {
+        let mut round = CatchingUp::default();
+        let mut rows = 0;
+        for (seat, read) in read.iter_mut().enumerate() {
+            while round.takes(PASS)
+                && let Some(own) = script.seats[seat].owes(DEPTH, PASS)
+            {
+                round.took(own.len());
+                rows += own.len();
+                read.extend(own.iter().map(|row| row.token));
+            }
+        }
+        assert!(rows <= READ_ROWS);
+        let behind = |seat: &usize| !script.seats[*seat].is_behind(DEPTH);
+        ready.push((0..prompts.len()).filter(behind).count());
+    }
+    assert_eq!(ready, [1, 2, 3]);
+    for (seat, rows) in prompts.into_iter().enumerate() {
+        let own: Vec<u32> = (0..rows).map(|at| told(seat, at)).collect();
+        assert_eq!(read[seat], own, "seat {seat}");
+    }
+}

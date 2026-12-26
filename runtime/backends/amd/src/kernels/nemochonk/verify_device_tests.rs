@@ -12,7 +12,7 @@ use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
 use super::step::MOST_STEP_SEATS;
 use super::target::{NemochonkTarget, StepAsked};
-use super::unsure::{FEW_ROWS, UNSURE_ROWS};
+use super::unsure::{FEW_ROWS, LENT_ROWS, UNSURE_ROWS};
 use crate::kernels::qwen::JudgedProposal;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -242,6 +242,7 @@ fn far_rows_that_stay_are_as_many_steps() {
 /// Seats have the memory that rows of a verify wait in as soon as they are short of it, but not while rows wait there. The host
 /// counts on it before. What a verify answers does not tell whether its memory went and came back. While the seats have it all,
 /// also those that have ended, a few seats verify in room of their own, and a verify past that is refused with no seat moved.
+/// A budget with too little for the wide room lends the narrow one until there is enough.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn seats_take_the_memory_of_waiting_rows() {
@@ -265,7 +266,7 @@ fn seats_take_the_memory_of_waiting_rows() {
         let mut rest = DRAFTING..MOST_STEP_SEATS;
         let refused = rest.find(|&seat| !target.acquire(seat).unwrap());
         let refused = refused.expect("a budget that is short of a seat");
-        assert!(target.steps.lent());
+        assert!(target.steps.lent().is_some());
         target.keep(&[(0, 0)]).unwrap();
         let clock = Instant::now();
         assert!(target.acquire(refused).unwrap());
@@ -273,21 +274,30 @@ fn seats_take_the_memory_of_waiting_rows() {
             "seat {refused} has the memory back in {:.2} ms",
             clock.elapsed().as_secs_f64() * 1e3
         );
-        assert!(!target.steps.lent());
+        assert!(target.steps.lent().is_none());
         let state = target.state_digests(0).unwrap();
         while target
             .acquire(rest.next().expect("a seat too many"))
             .unwrap()
         {}
         assert!(!target.lend().unwrap());
+        // No request goes on with any of these seats, and a caller is told what they would have to give.
+        assert!(target.tries_owed() > 0);
         let crowd = [row_of(0, 1); FEW_ROWS + 1];
         assert!(target.verify(&crowd).is_err());
         assert_eq!(target.state_digests(0).unwrap(), state);
         tried(&mut target, &known, (4, turn));
-        assert!(!target.steps.lent());
-        for seat in DRAFTING..MOST_STEP_SEATS {
+        assert!(target.steps.lent().is_none());
+        // Seat by seat the memory comes back: first enough for the narrow room, then for the wide one in its place.
+        let mut rooms = Vec::new();
+        for seat in (DRAFTING..MOST_STEP_SEATS).rev() {
             target.retire(seat).unwrap();
+            if target.lend().unwrap() && rooms.last() != Some(&target.tries_rows()) {
+                rooms.push(target.tries_rows());
+                tried(&mut target, &known, (4, turn));
+            }
         }
+        assert_eq!(rooms, [LENT_ROWS[1], LENT_ROWS[0]]);
     }
 }
 
