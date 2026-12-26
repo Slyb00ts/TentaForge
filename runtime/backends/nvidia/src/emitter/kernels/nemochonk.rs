@@ -718,6 +718,106 @@ pub fn nano_gate_reference(result: &[f32; 64], gate: &[f32; 64], gain: &[f32; 64
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Every program that a load of Nano builds, for every target we list: a card refuses a module that asks a block for
+    /// more shared memory than it has, and the emitter does before it. The products of codes have the same test over all
+    /// their forms (`int8::tests`).
+    #[test]
+    fn a_nano_loads_programs_fit_every_target() {
+        use crate::emitter::kernels::nano_product::q8_columns;
+        use crate::emitter::kernels::{nano_prefill, nano_product};
+        use sparse::partial::{units as attend, whole};
+        const COLUMNS: u32 = 3072;
+        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 33] = [
+            nano_rates,
+            nano_opening,
+            nano_gate,
+            nano_convolution,
+            |target| nano_partial(target, false),
+            block::nano_recurrence_rows,
+            block::nano_recurrence_halves,
+            block::nano_recurrence_unsure,
+            block::nano_history_rows,
+            block::nano_history_halves,
+            block::nano_rates_rows,
+            block::nano_gate_rows,
+            block::nano_gate_single,
+            residual::nano_latent,
+            |target| residual::nano_residual(target, residual::TurnRows::Coded),
+            router::nano_router_rows,
+            |target| small::nano_small_rows(target, small::SmallRows::Rates),
+            |target| small::nano_small_rows(target, small::SmallRows::One),
+            sparse::index_mean,
+            sparse::index_mean_wide,
+            sparse::index_norm,
+            sparse::cache_rows,
+            sparse::index_scan,
+            sparse::index_pick,
+            sparse::fold,
+            sparse::units::index_units,
+            whole::nano_row_scores,
+            whole::nano_row_sums,
+            attend::nano_row_attend,
+            join::nano_join,
+            join::nano_leave,
+            int8::head_shares,
+            q8_columns::turn_q8,
+        ];
+        for target in Target::ALL {
+            let [most, dynamic] = target.most_shared();
+            let holds = |kernel: Result<PtxKernel, EmitError>| {
+                let kernel = kernel.unwrap();
+                let bounds = &kernel.descriptor.bounds;
+                assert!(bounds.static_shared_bytes <= most, "{target:?}");
+                assert!(bounds.max_dynamic_shared_bytes <= dynamic, "{target:?}");
+            };
+            plain.iter().for_each(|build| holds(build(target)));
+            for rows in [residual::ResidualRows::F32, residual::ResidualRows::Bf16] {
+                holds(residual::nano_residual(
+                    target,
+                    residual::TurnRows::Whole(rows),
+                ));
+            }
+            for codes in [
+                None,
+                Some(int8::Int8Codes::Eight),
+                Some(int8::Int8Codes::Sixteen),
+            ] {
+                if let Some(codes) = codes {
+                    holds(int8::int8_rows(target, codes));
+                }
+                for jobs in [route::Jobs::Own, route::Jobs::Shared] {
+                    holds(route::nano_route(target, jobs, codes));
+                }
+                holds(route::shared::nano_expert_tiles(target, codes));
+            }
+            holds(route::nano_route(target, route::Jobs::OwnTurned, None));
+            holds(int8::coarse_planes(target, COLUMNS));
+            holds(int8::coarse_scan(target, COLUMNS));
+            for weights in [int8::Int8Weights::Q8_0, int8::Int8Weights::Mxfp4] {
+                holds(int8::coarse_picks(target, weights, COLUMNS));
+                holds(int8::coarse_bands(target, weights, COLUMNS));
+            }
+            holds(nano_prefill::columns::column_tiles(target, 4096));
+            // The turned widths of a release: the down matrices of the shared branch and of a dense layer.
+            for columns in [4096, 12_288] {
+                for tokens in 1..=q8_columns::q8_columns_pay(columns) {
+                    holds(q8_columns::q8_columns(target, columns, tokens));
+                }
+            }
+            // MXFP4, Q8_0 and BF16, the release's own encodings
+            for code in [39, 8, 30] {
+                holds(nano_product::nano_product(target, code));
+            }
+            for code in [39, 8] {
+                holds(nano_product::experts(target, code));
+                holds(nano_product::nano_up(target, code, true));
+            }
+            for (columns, up) in [(768, true), (4096, false)] {
+                holds(nano_prefill::experts::expert_tiles(target, 39, columns, up));
+            }
+        }
+    }
+
     #[test]
     fn exact_views_for_nano_convolution_grid() {
         let sizes = [67584, 270336, 202752, 67584];

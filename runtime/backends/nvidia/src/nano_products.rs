@@ -21,7 +21,7 @@ use crate::emitter::kernels::nemochonk::router::nano_router_rows;
 use crate::emitter::kernels::nemochonk::small::{SmallRows, nano_small_rows};
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
-use crate::kernel::LaunchConfig;
+use crate::kernel::{LaunchConfig, Target};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
@@ -69,7 +69,7 @@ struct Product {
     /// BF16.
     halves: Option<Arc<LoadedKernel>>,
     /// The program of a small matrix whose rows a prompt under the coded plan reads in more bits than a code has.
-    small: Option<(SmallRows, Arc<LoadedKernel>)>,
+    small: Option<(Target, SmallRows, Arc<LoadedKernel>)>,
 }
 
 /// Matrices that read one input and write one behind another.
@@ -732,7 +732,7 @@ impl NanoFeedForward {
                 .then(|| SmallRows::of([code, cols as u32, rows as u32]))
                 .flatten();
             let small = match small {
-                Some(of) => Some((of, small_program(of, &mut smalls)?)),
+                Some(of) => Some((target, of, small_program(of, &mut smalls)?)),
                 None => None,
             };
             Ok(Product {

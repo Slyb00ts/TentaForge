@@ -961,7 +961,7 @@ impl<'a> Planes<'a> {
                 job.program = program;
                 job.words = vec![count];
                 job.reads = Reads::Halves;
-            } else if let (Some(from), Some((of, program))) = (&floats, small) {
+            } else if let (Some(from), Some((target, of, program))) = (&floats, small) {
                 if (*of, matrix.rows) == (SmallRows::Rates, RATE_ROWS[1]) {
                     // the launch over the matrix before it has both
                     let both = jobs.last_mut().filter(|both| {
@@ -974,8 +974,8 @@ impl<'a> Planes<'a> {
                     continue;
                 }
                 let views = [&job.weights, from, &job.output].map(DeviceView::len);
-                job.launch =
-                    nano_small_rows_grid(*of, [matrix.rows, count], views).ok_or_else(invalid)?;
+                job.launch = nano_small_rows_grid(*target, *of, [matrix.rows, count], views)
+                    .ok_or_else(invalid)?;
                 job.program = program;
             } else if let (Some(_), Some((turned, program))) = (&floats, turned) {
                 // The copy that a few rows read has the bits of the file's rows.

@@ -401,6 +401,8 @@ struct Programs {
     rows: [Arc<LoadedKernel>; 2],
     /// Any rows in the order of the units, and before that the index scores of those that pick.
     units: Option<[Arc<LoadedKernel>; 2]>,
+    /// The target that they were built for.
+    target: Target,
 }
 
 /// Rows of a staged pass that go through a layer together.
@@ -464,6 +466,7 @@ impl SeatAttention {
                 } else {
                     None
                 },
+                target,
             },
             work,
             shape,
@@ -769,7 +772,10 @@ impl SeatAttention {
             let [rows, visible] = [rows, scan.visible].map(|n| n as u32);
             let (program, grid) = match (self.order, &self.programs.units) {
                 (RowOrder::Tiles, _) => (&self.programs.scan, index_scan_grid(rows, visible)),
-                (RowOrder::Units, Some([_, scores])) => (scores, index_units_grid(rows, visible)),
+                (RowOrder::Units, Some([_, scores])) => {
+                    let target = self.programs.target;
+                    (scores, index_units_grid(target, rows, visible))
+                }
                 (RowOrder::Units, None) => return Err(invalid()),
             };
             let grid = grid.ok_or_else(invalid)?;

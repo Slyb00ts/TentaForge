@@ -857,3 +857,24 @@ fn the_distance_between_pages_moves_addresses_alone() {
         }
     }
 }
+
+#[test]
+fn a_block_past_the_targets_shared_memory_is_refused() {
+    for target in Target::ALL {
+        for (at, most) in target.most_shared().into_iter().enumerate() {
+            let build = |bytes| {
+                let mut asked = [0; 2];
+                asked[at] = bytes;
+                let mut b = KernelBuilder::new(target, "shared_words").unwrap();
+                b.shared(asked[0], asked[1]);
+                b.finish()
+            };
+            assert!(build(most).is_ok());
+            let refused = EmitError::TooMuchShared {
+                target,
+                bytes: most + 1,
+            };
+            assert_eq!(build(most + 1).unwrap_err(), refused);
+        }
+    }
+}

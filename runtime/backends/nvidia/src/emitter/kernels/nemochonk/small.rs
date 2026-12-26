@@ -12,17 +12,25 @@
 //! each. An output needs no other row, so it is its own in every pass. A value that FP16 cannot hold leaves outputs that are
 //! no numbers.
 //!
-//! **Work.** A block has [`PRODUCT_TOKENS`] tokens and all rows of the two rate matrices, or [`PRODUCT_ROWS`] rows of another one. It holds
-//! two stages of [`STAGE`] columns: one is multiplied while the other fills. Every warp multiplies tokens of its own.
+//! **Work.** A block has the tokens of [`block_of`] and all rows of the two rate matrices, or [`PRODUCT_ROWS`] rows of another
+//! one. It holds two stages of [`STAGE`] columns: one is multiplied while the other fills. Every warp multiplies
+//! [`OWN_TOKENS`] tokens of its own.
 
 use super::router::regs;
 use super::*;
 
-/// Tokens of a block.
-const PRODUCT_TOKENS: u32 = 128;
-/// Warps of a block, which share its tokens. A lane of four would hold twice the sums and the columns on their way, more
-/// than it has registers for.
-const WARPS: u32 = 8;
+/// Tokens of a warp. A lane of twice as many would hold twice the sums and the columns on their way, more than it has
+/// registers for.
+const OWN_TOKENS: u32 = 16;
+/// Tokens and warps of a block. A discrete card's block has 48 KB of shared memory ([`Target::most_shared`]), which holds
+/// half as many tokens beside the weight rows. An output is its own in either.
+const fn block_of(target: Target) -> [u32; 2] {
+    let warps = match target {
+        Target::Sm86 | Target::Sm89 => 4,
+        Target::Sm121a => 8,
+    };
+    [warps * OWN_TOKENS, warps]
+}
 /// Weight rows of a block over one matrix.
 const PRODUCT_ROWS: u32 = 64;
 /// The rows of the widest of them, the index queries.
@@ -77,6 +85,7 @@ impl SmallRows {
 /// byte lengths of its weights, the FP32 rows and the output.
 #[must_use]
 pub fn nano_small_rows_grid(
+    target: Target,
     of: SmallRows,
     [rows, tokens]: [u32; 2],
     buffers: [usize; 3],
@@ -96,9 +105,10 @@ pub fn nano_small_rows_grid(
         .into_iter()
         .zip(needs)
         .all(|(has, needs)| has == needs as usize);
+    let [own, warps] = block_of(target);
     (fits && tokens > 0).then_some(LaunchConfig {
-        grid: [across, tokens.div_ceil(PRODUCT_TOKENS), 1],
-        block: [32, WARPS, 1],
+        grid: [across, tokens.div_ceil(own), 1],
+        block: [32, warps, 1],
         dynamic_shared_bytes: 0,
     })
 }
@@ -109,9 +119,9 @@ pub fn nano_small_rows_grid(
 /// Invalid PTX program.
 pub fn nano_small_rows(target: Target, of: SmallRows) -> Result<PtxKernel, EmitError> {
     let pair = of == SmallRows::Rates;
-    let (rows_here, warps) = (of.rows(), WARPS);
-    let own_tokens = PRODUCT_TOKENS / warps;
-    let held = (rows_here + PRODUCT_TOKENS) * LINE;
+    let ([block_tokens, warps], own_tokens) = (block_of(target), OWN_TOKENS);
+    let rows_here = of.rows();
+    let held = (rows_here + block_tokens) * LINE;
     let mut k = KernelBuilder::new(
         target,
         if pair {
@@ -149,7 +159,7 @@ pub fn nano_small_rows(target: Target, of: SmallRows) -> Result<PtxKernel, EmitE
     k.line(format!("mov.u32 {first}, %ctaid.x;"));
     k.line(format!("mul.lo.u32 {first}, {first}, {PRODUCT_ROWS};"));
     k.line(format!("mov.u32 {token}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {token}, {token}, {PRODUCT_TOKENS};"));
+    k.line(format!("mul.lo.u32 {token}, {token}, {block_tokens};"));
     k.line(format!(
         "mad.lo.u32 {token}, {warp}, {own_tokens}, {token};"
     ));

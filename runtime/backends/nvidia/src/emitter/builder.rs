@@ -108,6 +108,11 @@ pub enum EmitError {
     },
     /// An operand register of the wrong class for the instruction.
     BadOperand(&'static str),
+    /// More shared memory a block than the target's cards give ([`Target::most_shared`]): the driver would refuse the module.
+    TooMuchShared {
+        target: Target,
+        bytes: u32,
+    },
 }
 
 /// A finished kernel: the module image and the descriptor that goes with it.
@@ -332,8 +337,16 @@ impl KernelBuilder {
     /// Writes the text, checks it and returns the kernel with its descriptor.
     ///
     /// # Errors
-    /// [`EmitError::MissingRounding`] for the first float instruction without a rounding modifier.
+    /// [`EmitError::MissingRounding`] for the first float instruction without a rounding modifier, and
+    /// [`EmitError::TooMuchShared`] for a block that the target's cards do not hold.
     pub fn finish(mut self) -> Result<PtxKernel, EmitError> {
+        let target = self.target;
+        let asked = [self.static_shared_bytes, self.max_dynamic_shared_bytes];
+        for (bytes, most) in asked.into_iter().zip(target.most_shared()) {
+            if bytes > most {
+                return Err(EmitError::TooMuchShared { target, bytes });
+            }
+        }
         if self.quits {
             self.body.push("quit:".into());
             self.body.push("ret;".into());

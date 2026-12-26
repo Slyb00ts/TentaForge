@@ -12,14 +12,19 @@
 //! added, then the last two, then both sums. A score needs no other row and no other position, so it is its own in every
 //! pass. A dot that is not finite makes its score a NaN, and so does a query that FP16 cannot hold.
 //!
-//! **Work.** A block has [`ROWS`] rows, whose queries it rounds once, and walks [`WALKED`] stages of [`STAGE`] positions. One
+//! **Work.** A block has [`rows_of`] rows, whose queries it rounds once, and walks [`WALKED`] stages of [`STAGE`] positions. One
 //! stage is multiplied while the next one fills. Every warp brings the positions that it multiplies.
 
 use super::*;
 
-/// Rows of a block, and the queries of them.
-const ROWS: u32 = 16;
-const QUERIES: u32 = ROWS * SCORED_QUERIES as u32;
+/// Rows of a block. Two stages of positions leave a discrete card's block room for the queries of eight
+/// ([`Target::most_shared`]).
+const fn rows_of(target: Target) -> u32 {
+    match target {
+        Target::Sm86 | Target::Sm89 => 8,
+        Target::Sm121a => 16,
+    }
+}
 /// Positions of a stage, those of a warp among them, and stages that a block walks.
 const STAGE: u32 = 128;
 const OWN: u32 = 32;
@@ -39,9 +44,13 @@ const BROUGHT: u32 = OWN / CACHE_BLOCK;
 
 /// The launch of [`index_units`] for `rows` rows over the first `visible` positions.
 #[must_use]
-pub fn index_units_grid(rows: u32, visible: u32) -> Option<LaunchConfig> {
+pub fn index_units_grid(target: Target, rows: u32, visible: u32) -> Option<LaunchConfig> {
     ((1..=1 << 20).contains(&visible) && (1..=1 << 16).contains(&rows)).then_some(LaunchConfig {
-        grid: [visible.div_ceil(STAGE * WALKED), rows.div_ceil(ROWS), 1],
+        grid: [
+            visible.div_ceil(STAGE * WALKED),
+            rows.div_ceil(rows_of(target)),
+            1,
+        ],
         block: [32, WARPS, 1],
         dynamic_shared_bytes: 0,
     })
@@ -51,9 +60,11 @@ pub fn index_units_grid(rows: u32, visible: u32) -> Option<LaunchConfig> {
 /// # Errors
 /// Invalid PTX program.
 pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
+    let block_rows = rows_of(target);
+    let block_queries = block_rows * SCORED_QUERIES as u32;
     let mut k = KernelBuilder::new(target, "nano_index_units")?;
     k.exact_block([32, WARPS, 1])?;
-    k.shared(QUERIES_AT + QUERIES * QUERY, 0);
+    k.shared(QUERIES_AT + block_queries * QUERY, 0);
     for name in ["index", "queries", "weights", "scores"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -78,7 +89,7 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mov.u32 {warp}, %tid.y;"));
     k.line(format!("mov.u32 {held}, smem;"));
     k.line(format!("mov.u32 {first}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {first}, {first}, {ROWS};"));
+    k.line(format!("mul.lo.u32 {first}, {first}, {block_rows};"));
     k.line(format!("mov.u32 {position}, %ctaid.x;"));
     k.line(format!(
         "mul.lo.u32 {position}, {position}, {};",
@@ -93,7 +104,7 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
 
     // A warp rounds a run of the queries, one a turn. Rows past the last one are zeros, and nothing stores what they score.
     let to = k.reg(RegClass::B32);
-    let mine = QUERIES / WARPS;
+    let mine = block_queries / WARPS;
     k.line(format!("mad.wide.u32 {queries}, {first}, 2048, {queries};"));
     k.line(format!(
         "mad.wide.u32 {queries}, {warp}, {}, {queries};",
@@ -111,7 +122,7 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
             let ahead = query / SCORED_QUERIES as u32;
             k.line(format!(
                 "mad.lo.u32 {tmp}, {warp}, {}, {first};",
-                ROWS / WARPS
+                block_rows / WARPS
             ));
             k.line(format!("add.u32 {tmp}, {tmp}, {ahead};"));
             k.line(format!("setp.lt.u32 {test}, {tmp}, {rows};"));
@@ -157,26 +168,28 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {place}, {odd}, 8, {line};"));
     k.line(format!("add.u32 {tmp}, {position}, {place};"));
     k.line(format!("mad.wide.u32 {scores}, {tmp}, 4, {scores};"));
-    let eights: [([Reg; 2], Reg, Reg); QUERIES as usize / 8] = std::array::from_fn(|eight| {
-        let weighed: [Reg; 2] = regs(&mut k, RegClass::F32);
-        let (at, stored) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
-        k.line(format!("add.u32 {tmp}, {own_row}, {};", 2 * eight));
-        k.line(format!("setp.lt.u32 {stored}, {tmp}, {rows};"));
-        for w in weighed {
-            k.line(format!("mov.f32 {w}, {zero};"));
-        }
-        let [a, b] = weighed;
-        k.line(format!(
-            "@{stored} ld.global.v2.f32 {{{a}, {b}}}, [{weights}+{}];",
-            32 * eight
-        ));
-        for w in weighed {
-            k.line(format!("mul.rn.f32 {w}, {w}, 0f{scale:08x};"));
-        }
-        k.line(format!("mul.wide.u32 {wide}, {stride}, {};", 8 * eight));
-        k.line(format!("add.u64 {at}, {scores}, {wide};"));
-        (weighed, at, stored)
-    });
+    let eights: Vec<([Reg; 2], Reg, Reg)> = (0..block_queries / 8)
+        .map(|eight| {
+            let weighed: [Reg; 2] = regs(&mut k, RegClass::F32);
+            let (at, stored) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
+            k.line(format!("add.u32 {tmp}, {own_row}, {};", 2 * eight));
+            k.line(format!("setp.lt.u32 {stored}, {tmp}, {rows};"));
+            for w in weighed {
+                k.line(format!("mov.f32 {w}, {zero};"));
+            }
+            let [a, b] = weighed;
+            k.line(format!(
+                "@{stored} ld.global.v2.f32 {{{a}, {b}}}, [{weights}+{}];",
+                32 * eight
+            ));
+            for w in weighed {
+                k.line(format!("mul.rn.f32 {w}, {w}, 0f{scale:08x};"));
+            }
+            k.line(format!("mul.wide.u32 {wide}, {stride}, {};", 8 * eight));
+            k.line(format!("add.u64 {at}, {scores}, {wide};"));
+            (weighed, at, stored)
+        })
+        .collect();
 
     // Where the lane brings its sixteen bytes, and where it loads.
     let [brought, a_at, b_at] = regs(&mut k, RegClass::B32);
@@ -235,15 +248,15 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
         bring(&mut k, 1 - stage, STAGE, Some(more));
         k.line("cp.async.wait_group 1;");
         k.line("bar.warp.sync 0xffffffff;");
-        let sums: [[[Reg; 4]; QUERIES as usize / 8]; 2] =
-            std::array::from_fn(|_| std::array::from_fn(|_| regs(&mut k, RegClass::F32)));
+        let sums: [Vec<[Reg; 4]>; 2] =
+            [(); 2].map(|()| eights.iter().map(|_| regs(&mut k, RegClass::F32)).collect());
         for step in 0..COLUMNS / SUMMED {
             let a: [[Reg; 4]; 2] = std::array::from_fn(|sixteen| {
                 let at = stage * HELD + sixteen as u32 * 16 * POSITION + step * SUMMED;
                 let [low, high] = [0, 8].map(|below| halves(&mut k, a_at, at + below * POSITION));
                 [low[0], high[0], low[1], high[1]]
             });
-            for eight in 0..QUERIES as usize / 8 {
+            for eight in 0..eights.len() {
                 let b: [Reg; 2] = regs(&mut k, RegClass::B32);
                 let at = QUERIES_AT + 8 * eight as u32 * QUERY + step * 2 * SUMMED;
                 k.line(format!(
@@ -260,10 +273,10 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("add.u32 {tmp}, {position}, {place};"));
             k.line(format!("add.u32 {tmp}, {tmp}, {};", 16 * sixteen));
             k.line(format!("setp.lt.u32 {test}, {tmp}, {visible};"));
-            for ([a, b, c, d], (weighed, at, stored)) in sums.iter().zip(eights) {
+            for ([a, b, c, d], (weighed, at, stored)) in sums.iter().zip(&eights) {
                 let [low, high] = [[a, b], [c, d]].map(|dots| {
                     let part = k.reg(RegClass::F32);
-                    for (i, (dot, w)) in dots.into_iter().zip(weighed).enumerate() {
+                    for (i, (dot, w)) in dots.into_iter().zip(*weighed).enumerate() {
                         let [value, finite] = [k.reg(RegClass::F32), k.reg(RegClass::Pred)];
                         k.line(format!("testp.finite.f32 {finite}, {dot};"));
                         k.line(format!("max.f32 {value}, {dot}, {zero};"));
@@ -292,7 +305,7 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
                 ));
             }
         }
-        for (_, at, _) in eights {
+        for (_, at, _) in &eights {
             k.line(format!("add.u64 {at}, {at}, {};", 4 * STAGE));
         }
         k.line(format!("add.u32 {position}, {position}, {STAGE};"));

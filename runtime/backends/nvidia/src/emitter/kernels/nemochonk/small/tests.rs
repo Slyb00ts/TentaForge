@@ -8,41 +8,49 @@ use super::*;
 
 #[test]
 fn a_launch_takes_whole_views_alone() {
-    for (of, rows, tokens, grid) in [
-        (SmallRows::Rates, 72, 1, [1, 1, 1]),
-        (SmallRows::Rates, 72, 129, [1, 2, 1]),
-        (SmallRows::One, 512, 2048, [8, 16, 1]),
-        (SmallRows::One, 128, 128, [2, 1, 1]),
+    const WIDE: Target = Target::Sm121a;
+    for (target, of, rows, tokens, grid) in [
+        (WIDE, SmallRows::Rates, 72, 1, [1, 1, 1]),
+        (WIDE, SmallRows::Rates, 72, 129, [1, 2, 1]),
+        (WIDE, SmallRows::One, 512, 2048, [8, 16, 1]),
+        (WIDE, SmallRows::One, 128, 128, [2, 1, 1]),
+        (Target::Sm86, SmallRows::Rates, 72, 129, [1, 3, 1]),
+        (Target::Sm89, SmallRows::One, 512, 2048, [8, 32, 1]),
     ] {
         let views = [rows * PACKED_ROW, tokens * TOKEN_ROW, 4 * rows * tokens].map(|n| n as usize);
-        let launch = nano_small_rows_grid(of, [rows, tokens], views).unwrap();
-        assert_eq!((launch.grid, launch.block), (grid, [32, WARPS, 1]));
+        let launch = nano_small_rows_grid(target, of, [rows, tokens], views).unwrap();
+        let warps = block_of(target)[1];
+        assert_eq!((launch.grid, launch.block), (grid, [32, warps, 1]));
         for i in 0..3 {
             let mut short = views;
             short[i] -= 1;
-            assert!(nano_small_rows_grid(of, [rows, tokens], short).is_none());
+            assert!(nano_small_rows_grid(target, of, [rows, tokens], short).is_none());
         }
     }
     let fits = |rows: u32| [rows * PACKED_ROW, TOKEN_ROW, 4 * rows].map(|n| n as usize);
-    assert!(nano_small_rows_grid(SmallRows::Rates, [24, 1], fits(24)).is_none());
-    assert!(nano_small_rows_grid(SmallRows::One, [72, 1], fits(72)).is_none());
-    assert!(nano_small_rows_grid(SmallRows::One, [64, 0], [64 * 3264, 0, 0]).is_none());
+    assert!(nano_small_rows_grid(WIDE, SmallRows::Rates, [24, 1], fits(24)).is_none());
+    assert!(nano_small_rows_grid(WIDE, SmallRows::One, [72, 1], fits(72)).is_none());
+    assert!(nano_small_rows_grid(WIDE, SmallRows::One, [64, 0], [64 * 3264, 0, 0]).is_none());
 }
 
 #[test]
 fn every_output_is_stored_once() {
-    for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-        for (of, shared) in [(SmallRows::Rates, 64_512), (SmallRows::One, 55_296)] {
+    for target in Target::ALL {
+        let shared = match target {
+            Target::Sm86 | Target::Sm89 => [46_080, 36_864],
+            Target::Sm121a => [64_512, 55_296],
+        };
+        for (of, shared) in [SmallRows::Rates, SmallRows::One].into_iter().zip(shared) {
             let kernel = nano_small_rows(target, of).unwrap();
             let bounds = &kernel.descriptor.bounds;
-            assert_eq!(bounds.exact_block, Some([32, WARPS, 1]));
+            assert_eq!(bounds.exact_block, Some([32, block_of(target)[1], 1]));
             assert_eq!(
                 (bounds.static_shared_bytes, bounds.max_local_bytes),
                 (shared, 0)
             );
             let text = kernel.image.text();
             // 128 columns a turn, sixteen a product, of all rows of the block by sixteen tokens of the warp's own.
-            let own = (PRODUCT_TOKENS / WARPS) as usize;
+            let own = OWN_TOKENS as usize;
             let products = 8 * of.rows() as usize / 8 * (own / 16);
             assert_eq!(text.matches("mma.sync.aligned.m16n8k16").count(), products);
             let stores = of.rows() as usize * own / 32 / 2;
@@ -127,7 +135,7 @@ mod card {
                     tokens * TOKEN_ROW as usize,
                     4 * matrices[0] * tokens,
                 ];
-                let grid = nano_small_rows_grid(of, first, views).unwrap();
+                let grid = nano_small_rows_grid(target, of, first, views).unwrap();
                 let mut args = vec![Arg::Ptr(&weights[0]), Arg::Ptr(&input), Arg::Ptr(&outs[0])];
                 args.extend(first.map(Arg::U32));
                 if let Some(rows) = matrices.get(1) {

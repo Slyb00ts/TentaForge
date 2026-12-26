@@ -19,7 +19,11 @@ fn every_program_builds_without_other_memory() {
         }
         let bounds = index_units(target).unwrap().descriptor.bounds;
         assert_eq!(bounds.max_local_bytes, 0);
-        assert_eq!(bounds.static_shared_bytes, 2 * 18_432 + 18_432);
+        let queries = match target {
+            Target::Sm86 | Target::Sm89 => 9_216,
+            Target::Sm121a => 18_432,
+        };
+        assert_eq!(bounds.static_shared_bytes, 2 * 18_432 + queries);
         // The squares of the widest row, and what the lanes find in them.
         let bounds = index_mean_wide(target).unwrap().descriptor.bounds;
         assert_eq!(bounds.max_local_bytes, 0);
@@ -40,8 +44,11 @@ fn a_launch_covers_every_row_and_position() {
     }
     assert_eq!(cache_rows_grid(7).unwrap().grid, [5, 7, 1]);
     assert_eq!(index_scan_grid(9, 2049).unwrap().grid, [65, 2, 1]);
-    assert_eq!(index_units_grid(17, 1025).unwrap().grid, [2, 2, 1]);
-    assert!(index_units_grid(0, 1).is_none() && index_units_grid(1, 0).is_none());
+    for (target, blocks) in [(Target::Sm86, 3), (Target::Sm89, 3), (Target::Sm121a, 2)] {
+        let grid = |rows, visible| index_units_grid(target, rows, visible);
+        assert_eq!(grid(17, 1025).unwrap().grid, [2, blocks, 1]);
+        assert!(grid(0, 1).is_none() && grid(1, 0).is_none());
+    }
     assert_eq!(index_pick_grid(3).unwrap().grid, [3, 1, 1]);
     assert!(index_norm_grids(0, 128).is_none() && index_norm_grids(1, 64).is_none());
     assert!(cache_rows_grid(0).is_none());
@@ -539,7 +546,7 @@ mod card {
                 Arg::U64(table),
             ];
             let grid = if units {
-                index_units_grid(rows as u32, seen as u32)
+                index_units_grid(bench.target, rows as u32, seen as u32)
             } else {
                 index_scan_grid(rows as u32, seen as u32)
             };

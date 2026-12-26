@@ -67,6 +67,18 @@ impl Target {
         matches!(self, Self::Sm121a)
     }
 
+    /// The most shared memory a block may take, as a kernel's static array and as its launch's dynamic one. The driver of
+    /// an sm_86 card refuses a module past the first. The GB10's loads one of 64,512 bytes, though the card names the same
+    /// 48 KB, and none of our programs asks it for more.
+    #[must_use]
+    pub const fn most_shared(self) -> [u32; 2] {
+        const DYNAMIC: u32 = 99 << 10;
+        match self {
+            Self::Sm86 | Self::Sm89 => [48 << 10, DYNAMIC],
+            Self::Sm121a => [64_512, DYNAMIC],
+        }
+    }
+
     /// `mma.sync` with `e4m3`/`e5m2` operands.
     #[must_use]
     pub const fn supports_fp8_mma(self) -> bool {
