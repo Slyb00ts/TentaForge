@@ -15,6 +15,7 @@ use crate::nano_arena::{NanoArenas, head_tensors};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tenta_execution_artifact::NanoMtpHead;
+use tenta_pool_runtime::head_drafts::{HeadRings, HeadSeat};
 
 /// Bytes of a readout.
 const ROW: u64 = 4 * MODEL.hidden as u64;
@@ -67,9 +68,8 @@ pub(super) struct Drafts {
     /// Where the readouts lie on the last card, zero without a head, and the places that nobody names.
     base: u64,
     free: Arc<Mutex<Vec<u32>>>,
-    /// The ring of each seat that drafts, and the others.
-    rings: BTreeMap<usize, usize>,
-    spare: Vec<usize>,
+    /// The rings of the seats that draft.
+    rings: HeadRings,
     /// The places that the last rows of a seat's next run leave their readouts at.
     leaves: BTreeMap<usize, Vec<Readout>>,
 }
@@ -112,7 +112,7 @@ impl NanoSpan {
         self.drafts = Drafts {
             base,
             free: Arc::new(Mutex::new(numbers)),
-            spare: (0..RINGS).rev().collect(),
+            rings: HeadRings::new(RINGS),
             ..Drafts::default()
         };
         Ok(())
@@ -174,26 +174,24 @@ impl NanoSpan {
     }
 
     /// Give the seat a ring, where it has none. `false` where other seats have them all.
+    #[cfg(test)]
     pub(crate) fn take_ring(&mut self, seat: usize) -> bool {
-        let drafts = &mut self.drafts;
-        if !drafts.rings.contains_key(&seat) {
-            let Some(ring) = drafts.spare.pop() else {
-                return false;
-            };
-            drafts.rings.insert(seat, ring);
-        }
-        true
+        self.drafts.rings.take(seat)
+    }
+
+    /// Whether the seat's next rows are the head's to read ([`HeadRings::joins`]).
+    pub(crate) fn joins_head(&mut self, seat: usize, own: &mut HeadSeat<Readout>) -> bool {
+        self.drafts.rings.joins(seat, own)
     }
 
     /// The ring of the seat goes to the next one that drafts. Its rows are nobody's.
     pub(crate) fn give_ring(&mut self, seat: usize) {
-        let ring = self.drafts.rings.remove(&seat);
-        self.drafts.spare.extend(ring);
+        self.drafts.rings.give(seat);
     }
 
     #[must_use]
     pub(crate) fn has_ring(&self, seat: usize) -> bool {
-        self.drafts.rings.contains_key(&seat)
+        self.drafts.rings.of(seat).is_some()
     }
 
     /// Run the head over rows of some seats, each of which has a ring that took `taken` rows before. With `answers` it says what
@@ -211,11 +209,8 @@ impl NanoSpan {
         self.end_prompts(&seats)?;
         let mut runs = Vec::with_capacity(parts.len());
         for (seat, taken, rows) in parts {
-            let ring = *self
-                .drafts
-                .rings
-                .get(seat)
-                .ok_or("a draft without a ring")?;
+            let ring = self.drafts.rings.of(*seat);
+            let ring = ring.ok_or("a draft without a ring")?;
             let row = |&(token, before): &HeadInput<'_>| NanoHeadRow {
                 token,
                 before: before.map_or(0, Readout::at),

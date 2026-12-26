@@ -517,3 +517,60 @@ fn a_draft_beside_goes_on_from_the_token_that_was_drawn() {
     script.seats[1].drew(0, None);
     assert_eq!(script.beside(), []);
 }
+
+/// **A crowd larger than the rings**: the seat past them steps on without drafts, takes the ring that comes back first and
+/// drafts from its own rows alone. A ring goes back once, and a request that was let go takes none.
+///
+/// **Mutation caught:** a ring handed to two seats, one that keeps what the head has read of its last holder, or one taken for a
+/// request that was let go.
+#[test]
+fn a_seat_past_the_rings_drafts_once_one_comes_back() {
+    let mut rings = HeadRings::new(32);
+    let mut seats = (0..33)
+        .map(|_| HeadSeat::<usize>::default())
+        .collect::<Vec<_>>();
+    let step = |rings: &mut HeadRings, seats: &mut [HeadSeat<usize>], seat: usize, at: usize| {
+        let own = &mut seats[seat];
+        let joins = rings.joins(seat, own);
+        if joins {
+            own.saw(at, told(seat, at), at, Some(told(seat, at + 1)));
+        }
+        joins
+    };
+    for seat in 0..33 {
+        assert_eq!(
+            step(&mut rings, &mut seats, seat, 0),
+            seat < 32,
+            "seat {seat}"
+        );
+    }
+    let mut held = (0..32)
+        .map(|seat| rings.of(seat).unwrap())
+        .collect::<Vec<_>>();
+    held.sort_unstable();
+    assert_eq!(held, (0..32).collect::<Vec<_>>());
+    assert!(!seats[32].can_draft(1) && !step(&mut rings, &mut seats, 32, 1));
+
+    // Seat 5 was read by the head, and its request ends.
+    seats[5].has_read(1);
+    let ring = rings.of(5);
+    seats[5].begin();
+    rings.give(5);
+    rings.give(5);
+    assert!(step(&mut rings, &mut seats, 32, 2));
+    assert_eq!((rings.of(32), seats[32].written()), (ring, 0));
+    // The rows before the ring are not known, so the head begins with the next one.
+    assert!(seats[32].owed.is_empty() && seats[32].can_draft(3));
+    assert!(step(&mut rings, &mut seats, 32, 3));
+    let owed = seats[32].owed.iter().map(|row| (row.token, row.before));
+    assert_eq!(owed.collect::<Vec<_>>(), [(told(32, 3), Some(2))]);
+    assert!(
+        !step(&mut rings, &mut seats, 5, 0),
+        "every ring is taken again"
+    );
+
+    seats[7].let_go();
+    rings.give(7);
+    assert!(!step(&mut rings, &mut seats, 7, 1));
+    assert!(step(&mut rings, &mut seats, 5, 0));
+}

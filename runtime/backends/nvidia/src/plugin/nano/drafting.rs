@@ -181,12 +181,7 @@ impl CudaNanoEngine {
             }
             // a request may begin behind a cached prefix, and one that found every ring taken has the next that comes back:
             // the head has read none of the seat's rows then, so it reads no row that the ring held for another
-            if !own.seats[seat].is_let_go()
-                && !self.span.has_ring(seat)
-                && self.span.take_ring(seat)
-            {
-                own.forget(seat);
-            }
+            self.span.joins_head(seat, &mut own.seats[seat]);
         }
         if !self.feeds(seat) {
             return;

@@ -137,7 +137,7 @@ fn drafting(target: &mut NemochonkTarget, prompts: &[Vec<u32>]) -> Vec<Drafting>
                 .drain(..own.owed.len().min(HEAD_ROWS))
                 .collect::<Vec<_>>();
             let run = HeadRun {
-                seat,
+                ring: seat,
                 taken: own.taken,
                 rows: rows
                     .iter()
@@ -160,7 +160,7 @@ fn run_of(seat: usize, own: &Drafting, wants: usize, ends: bool) -> HeadRun<'_> 
         .iter()
         .map(|(token, before)| (*token, before.as_ref()));
     HeadRun {
-        seat,
+        ring: seat,
         taken: own.taken,
         rows: rows.chain([(own.next, Some(&own.last))]).collect(),
         wants,
@@ -208,7 +208,7 @@ fn drafted(
             for (run, own) in runs.iter().zip(target.draft(&runs).unwrap()) {
                 assert!(!own.no_number && own.tokens.len() <= run.wants);
                 assert!(ends || own.tokens.len() == run.wants);
-                let at = going.iter().position(|&seat| seat == run.seat).unwrap();
+                let at = going.iter().position(|&seat| seat == run.ring).unwrap();
                 all[at] = Some(own.tokens);
             }
         }

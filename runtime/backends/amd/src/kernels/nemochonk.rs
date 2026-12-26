@@ -116,7 +116,8 @@ use tenta_core_types::ModelShape;
 
 pub(crate) use block::UNIT_ROWS;
 pub(crate) use drafts::{
-    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, SPARE_READOUTS, head_room,
+    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, SPARE_READOUTS,
+    head_rings, head_room,
 };
 pub(crate) use price::{
     NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats, drafting_budget,

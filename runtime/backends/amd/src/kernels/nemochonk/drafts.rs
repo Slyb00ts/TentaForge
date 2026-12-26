@@ -1,7 +1,7 @@
 // =============================================================================
 // File: drafts.rs
 // Description: The room of NemoChonk Nano's own prediction head on the last card of a target: the output matrix it picks its tokens by, the rings of the seats, the readouts the target's rows leave for it, and the drafts of several seats together.
-// Example: target.attach_head(&head, image)?; let left = target.readouts(1, 0); let tokens = target.draft(&[HeadRun { seat, taken, rows, wants: 3, ends: true }])?;
+// Example: target.attach_head(&head, image)?; let left = target.readouts(1, 0); let tokens = target.draft(&[HeadRun { ring, taken, rows, wants: 3, ends: true }])?;
 // =============================================================================
 
 //! **The whole head runs on the last card**, so a draft waits for nobody. That card has the head's image, a copy of the first
@@ -45,6 +45,16 @@ use tenta_quant::coarse_rows;
 pub(crate) const DRAFTS: usize = TURNS;
 pub(crate) const HEAD_ROWS: usize = MOST_READ;
 pub(crate) const HEAD_SEATS: usize = MOST_ANSWERED;
+
+/// How many seats the head knows rows of at a time, beside `seats` seats: as many as a call drafts for. A crowd that is larger
+/// writes faster without drafts, and a ring for each of its seats would take the card the memory of their caches.
+pub(crate) const fn head_rings(seats: usize) -> usize {
+    if seats < HEAD_SEATS {
+        seats
+    } else {
+        HEAD_SEATS
+    }
+}
 
 /// The places the rows of prompts leave to those of rounds.
 pub(crate) const SPARE_READOUTS: usize = 256;
@@ -205,8 +215,9 @@ pub(crate) type HeadInput<'a> = (u32, Option<&'a Readout>);
 
 /// What a draft reads of a seat.
 pub(crate) struct HeadRun<'a> {
-    pub(crate) seat: usize,
-    /// The rows its ring has taken before.
+    /// The ring that has the seat's rows, below [`head_rings`].
+    pub(crate) ring: usize,
+    /// The rows the ring has taken before.
     pub(crate) taken: usize,
     pub(crate) rows: Vec<HeadInput<'a>>,
     /// The tokens it wants behind the last of them.
@@ -218,7 +229,7 @@ pub(crate) struct HeadRun<'a> {
 /// A row of one pass.
 #[derive(Clone, Copy)]
 struct PassRow {
-    seat: usize,
+    ring: usize,
     /// How many rows its ring has taken before it.
     place: usize,
     /// Its token, or the row of the pass before whose pick it is.
@@ -233,14 +244,14 @@ fn first_pass(runs: &[HeadRun<'_>], order: &[usize], planes: &HeadPlanes) -> (Ve
     let answered = wanting.max(1);
     let row = |run: usize, at: usize| {
         let HeadRun {
-            seat,
+            ring,
             taken,
             ref rows,
             ..
         } = runs[run];
         let (token, before) = rows[at];
         PassRow {
-            seat,
+            ring,
             place: taken + at,
             token: Ok(token),
             before: before.map_or(planes.none, Readout::address),
@@ -264,7 +275,7 @@ fn next_pass(
     planes: &HeadPlanes,
 ) -> Vec<PassRow> {
     let row = |&(run, at): &(usize, usize)| PassRow {
-        seat: runs[run].seat,
+        ring: runs[run].ring,
         place: runs[run].taken + runs[run].rows.len() + turn - 1,
         token: Err(at),
         before: planes.answer(at),
@@ -290,9 +301,9 @@ pub(super) struct HeadRoom {
     vocabulary: Vocabulary,
     planes: HeadPlanes,
     kept: MemoryBuffer,
-    /// A ring a seat.
+    /// [`head_rings`] of them.
     rings: MemoryBuffer,
-    seats: usize,
+    count: usize,
     landed: MemoryBuffer,
     readouts: Joint,
     free: Arc<Mutex<Free>>,
@@ -309,7 +320,7 @@ pub(super) fn head_bytes(seats: usize, copied: u64) -> io::Result<([u64; 2], u64
     let Room { kept, scratch } = HeadPlanes::at(Room::default()).bytes;
     let own = [
         kept,
-        (seats * RING_BYTES + READ_BEHIND) as u64,
+        (head_rings(seats) * RING_BYTES + READ_BEHIND) as u64,
         copied,
         (COPY_BYTES + READ_BEHIND) as u64,
     ];
@@ -460,6 +471,7 @@ impl HeadRoom {
             kept.write((address - kept.va()) as usize, &bytes)?;
         }
         let places = readout_places(seats);
+        let count = head_rings(seats);
         let readouts = card.runner.allocate((places * READOUT_BYTES) as u64)?;
         let peer = cards[..last].first().map(|card| card.runner.context());
         Ok(Self {
@@ -469,8 +481,8 @@ impl HeadRoom {
             kept,
             rings: card
                 .runner
-                .allocate_device((seats * RING_BYTES + READ_BEHIND) as u64)?,
-            seats,
+                .allocate_device((count * RING_BYTES + READ_BEHIND) as u64)?,
+            count,
             landed: card.runner.allocate(LANDED_BYTES as u64)?,
             readouts: Joint::of(readouts, peer)?,
             free: Arc::new(Mutex::new(Free::all(places))),
@@ -558,7 +570,7 @@ impl HeadRoom {
         let own = self.planes.turns[turn];
         let mut entries = Vec::with_capacity(rows.len() * super::head::HEAD_ENTRY_BYTES);
         for row in rows {
-            let ring = self.rings.va() + (row.seat * RING_BYTES) as u64;
+            let ring = self.rings.va() + (row.ring * RING_BYTES) as u64;
             entries.extend(head_entry(
                 row.before,
                 ring,
@@ -583,9 +595,9 @@ impl HeadRoom {
         let odd = |(at, run): (usize, &HeadRun<'_>)| {
             run.rows.is_empty()
                 || run.wants > TURNS
-                || run.seat >= self.seats
+                || run.ring >= self.count
                 || run.rows.iter().any(|row| row.0 as usize >= NANO.vocabulary)
-                || runs[..at].iter().any(|before| before.seat == run.seat)
+                || runs[..at].iter().any(|before| before.ring == run.ring)
         };
         let mut order = (0..runs.len()).collect::<Vec<_>>();
         order.sort_by_key(|&run| Reverse(runs[run].wants));
@@ -596,7 +608,7 @@ impl HeadRoom {
                 .is_some_and(|&run| runs[run].wants > 0)
         {
             return Err(refused(
-                "a draft of no or too many rows, or of a seat twice",
+                "a draft of no or too many rows, or of a ring twice",
             ));
         }
         Ok(order)
@@ -795,17 +807,17 @@ mod tests {
     #[test]
     fn a_draft_goes_on_from_the_rows_of_the_seats_that_are_left() {
         let planes = HeadPlanes::at(Room::default());
-        let run = |seat: usize, rows: usize, wants: usize| HeadRun {
-            seat,
-            taken: 10 * seat,
+        let run = |ring: usize, rows: usize, wants: usize| HeadRun {
+            ring,
+            taken: 10 * ring,
             rows: (0..rows)
-                .map(|at| ((100 * seat + at) as u32, None))
+                .map(|at| ((100 * ring + at) as u32, None))
                 .collect(),
             wants,
             ends: true,
         };
         let told = |rows: &[PassRow]| {
-            let rows = rows.iter().map(|row| (row.seat, row.place, row.token));
+            let rows = rows.iter().map(|row| (row.ring, row.place, row.token));
             rows.collect::<Vec<_>>()
         };
         let runs = [run(1, 3, 1), run(2, 1, 0), run(3, 2, 3)];

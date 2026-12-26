@@ -529,31 +529,40 @@ fn queues_that_take_turns_keep_their_bits() {
         .queues_for_a_test()
         .map(|queue| queue.turns_for_a_test().unwrap());
     let turns = turns.collect::<Vec<_>>();
-    let ended = AtomicBool::new(false);
-    let taken = std::thread::scope(|scope| {
-        let taker = scope.spawn(|| {
-            let mut taken = 0;
-            while !ended.load(Ordering::Relaxed) {
-                // Each queue is the first one taken in turn: the others run dry behind a queue that stands.
-                for at in 0..turns.len() {
-                    turns[(taken + at) % turns.len()].take().expect("a turn");
+    // A queue stands with waves on its card a part of the time only, and the others run dry behind it then. So each pass of the
+    // same work takes one queue alone, the first that has never been taken in the middle of its waves.
+    let (mut taken, mut saved) = (0, vec![false; turns.len()]);
+    for _ in 0..4 * turns.len() {
+        let Some(queue) = saved.iter().position(|&saved| !saved) else {
+            break;
+        };
+        let ended = AtomicBool::new(false);
+        taken += std::thread::scope(|scope| {
+            let taker = scope.spawn(|| {
+                let mut taken = 0;
+                while !ended.load(Ordering::Relaxed) {
+                    turns[queue].take().expect("a turn");
+                    taken += 1;
+                    // Another part of a step each time.
+                    std::thread::sleep(std::time::Duration::from_micros(400 + taken * 370 % 1700));
                 }
-                taken += 1;
-                std::thread::sleep(std::time::Duration::from_micros(1500));
-            }
+                taken
+            });
+            let shared =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| told(&mut target)));
+            ended.store(true, Ordering::Relaxed);
+            let taken = taker.join().expect("the taker");
+            assert!(
+                shared.expect("the work between the turns") == known,
+                "bits of {taken} turns of queue {queue}"
+            );
             taken
         });
-        let shared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| told(&mut target)));
-        ended.store(true, Ordering::Relaxed);
-        let taken = taker.join().expect("the taker");
-        assert!(
-            shared.expect("the work between the turns") == known,
-            "bits of {taken} turns"
-        );
-        taken
-    });
-    let saved = target.saved_waves().unwrap();
-    println!("{taken} turns of every queue, waves saved: {saved:?}");
+        for (saved, now) in saved.iter_mut().zip(target.saved_waves().unwrap()) {
+            *saved |= now;
+        }
+    }
+    println!("{taken} turns, waves saved: {saved:?}");
     assert!(taken > 20 && saved.iter().all(|&saved| saved));
 }
 

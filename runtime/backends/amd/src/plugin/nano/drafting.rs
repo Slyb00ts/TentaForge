@@ -14,7 +14,7 @@ use super::{NanoChunk, NanoResidentPair, lost, put};
 use crate::kernels::nemochonk::{
     DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS, NANO,
     NemochonkTarget, Readout, Readouts, SPARE_READOUTS, StepAnswer, StepAsk, StepAsked, StepToken,
-    UNSURE_ROWS,
+    UNSURE_ROWS, head_rings,
 };
 use crate::kernels::qwen::JudgedProposal;
 use crate::kernels::schedule::RowAnswer;
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::SampledPickRepr;
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS, drafted_beside,
+    HeadAsk, HeadDraft, HeadPart, HeadRings, HeadSeat, HeadTokens, READ_ROWS, drafted_beside,
 };
 
 /// The rows of a seat in a pass that has not ended.
@@ -50,6 +50,7 @@ impl Noted {
 pub(super) struct Drafting {
     /// Empty without a head.
     seats: Vec<HeadSeat<Readout>>,
+    rings: HeadRings,
     /// The chunks of the prompt call that is open, or that stopped behind a layer.
     call: Vec<Noted>,
     /// The steps queued and not completed.
@@ -108,6 +109,9 @@ impl Drafting {
     ) -> Noted {
         let rows = tokens.len();
         let places = self.seats.get_mut(seat).and_then(|own| {
+            if !self.rings.joins(seat, own) {
+                return None;
+            }
             let wanted = own.reads(prompt, &(first..first + rows), READ_ROWS);
             let mut places = target.readouts(wanted, if prompt { SPARE_READOUTS } else { 0 });
             if places.is_none() && prompt && wanted > 0 {
@@ -170,6 +174,7 @@ impl Drafting {
         if let Some(own) = self.seats.get_mut(seat) {
             own.begin();
         }
+        self.rings.give(seat);
     }
 
     /// The places of the rows of a step, each a seat's next one.
@@ -309,6 +314,7 @@ impl NanoResidentPair {
         let (seats, _) = self.target.shape();
         self.drafting = Drafting {
             seats: (0..seats).map(|_| HeadSeat::default()).collect(),
+            rings: HeadRings::new(head_rings(seats)),
             ..Drafting::default()
         };
         Ok(())
@@ -332,6 +338,7 @@ impl NanoResidentPair {
         if let Some(own) = self.drafting.seats.get_mut(seat) {
             own.let_go();
         }
+        self.drafting.rings.give(seat);
     }
 
     /// The seat's request has ended: the next one may draft again.
@@ -562,18 +569,21 @@ impl NanoResidentPair {
 
     /// The tokens behind the last row of each part, as many as it wants.
     fn head_tokens(&mut self, parts: &[HeadPart<Readout>]) -> AmdPluginResult<Vec<HeadTokens>> {
-        let runs = parts.iter().map(|part| HeadRun {
-            seat: part.seat,
-            taken: self.drafting.seats[part.seat].written(),
-            rows: part
-                .rows
-                .iter()
-                .map(|row| (row.token, row.before.as_ref()))
-                .collect(),
-            wants: part.wants,
-            ends: true,
+        let runs = parts.iter().map(|part| {
+            let ring = self.drafting.rings.of(part.seat).ok_or_else(|| {
+                AmdPluginRefusal::DraftPassFailed("a draft without a ring".to_owned())
+            })?;
+            let rows = part.rows.iter();
+            Ok(HeadRun {
+                ring,
+                taken: self.drafting.seats[part.seat].written(),
+                rows: rows.map(|row| (row.token, row.before.as_ref())).collect(),
+                wants: part.wants,
+                ends: true,
+            })
         });
-        let drafted = self.target.draft(&runs.collect::<Vec<_>>());
+        let runs = runs.collect::<AmdPluginResult<Vec<_>>>()?;
+        let drafted = self.target.draft(&runs);
         drafted.map_err(|error| {
             if self.target.failed() {
                 lost(&error)

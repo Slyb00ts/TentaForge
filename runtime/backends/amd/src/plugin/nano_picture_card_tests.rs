@@ -10,6 +10,7 @@ use super::nano::tests::plan_with;
 use super::vision_card_tests::{Host, NANO_TOWER, Resident, argmax, nano_patches};
 use crate::kernels::nemochonk::device_tests::{SEAT, story};
 use std::path::Path;
+use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::hosting::TrustedModelTransport;
 use tenta_device::plugin::repr::{
     FeatureWindowInput, PrecisionRoleRepr as Role, PrefillChunkInput, WorkspacePolicyRepr,
@@ -27,8 +28,9 @@ const SEATS: u32 = 4;
 const AHEAD: usize = 100;
 const BEHIND: u32 = 13;
 
-/// The text model over the pair, with room of a GiB for its seats.
-fn load(host: &mut Host) -> Resident {
+/// The text model over the pair, with room of a GiB for its seats. `coded` is the plan of a served start, whose prompt runs on
+/// the matrix units; without it the prompt keeps the exact products.
+fn load(host: &mut Host, coded: bool) -> Resident {
     let path = Path::new(tenta_test_models::path(FILE));
     let schema = ManifestProducer::decoder_binding_schema().expect("the schema");
     let mut original = OriginalModelProduction::prepare(
@@ -46,14 +48,22 @@ fn load(host: &mut Host) -> Resident {
     let model = original.model().expect("the admitted model");
     let produced = original.produced().expect("its manifest");
     let snapshot = super::tests::snapshot_repr(&model.nano_target_snapshot().expect("a snapshot"));
-    let budget = Role::request(
-        precision_role::POOL_ACCOUNTING,
-        Role::REQUIRED,
-        Role::NATIVE,
-        [1, 0, 0, 0],
-    );
+    let required = |id: u32, encoding: u32, first: u64| {
+        Role::request(id, Role::REQUIRED, encoding, [first, 0, 0, 0])
+    };
+    let mut plan = plan_with(&[required(precision_role::POOL_ACCOUNTING, Role::NATIVE, 1)]);
+    if coded {
+        plan.push(required(
+            precision_role::PROMPT_ACTIVATION,
+            PLAN_Q8_BLOCKS,
+            0,
+        ));
+        plan.push(required(precision_role::DECODE_ACTIVATION, PLAN_INT16, 0));
+    }
+    // The adapter takes the roles of a plan in their order.
+    plan.sort_by_key(|entry| entry.role);
     host.pool = Some((WorkspacePolicyRepr::POOL_ONE_BUDGET, 1 << 30));
-    host.plan = Some(plan_with(&[budget]));
+    host.plan = Some(plan);
     let loaded = host.try_load_spanning(
         produced.manifest(),
         &snapshot,
@@ -90,7 +100,7 @@ fn chunks(slot: u32, prompt: &[u32]) -> Vec<PrefillChunkInput<'_>> {
 
 /// **A picture leaves the same bits on every road**: a prompt whose picture lies over several words, in words of 256 one a
 /// call, in one chunk run (joined into blocks of the engine), in a call beside another seat's text, and in calls that stop
-/// at layers' ends. The step behind it is the same too. Another picture under the same tokens leaves another row, and a
+/// at layers' ends, on the matrix units of a served start. The step behind it is the same too. Another picture under the same tokens leaves another row, and a
 /// text without a picture the row it had before a tower was there.
 ///
 /// **Mutation caught:** rows placed at a chunk's first position where the picture's stands, a run whose second chunk takes
@@ -98,10 +108,23 @@ fn chunks(slot: u32, prompt: &[u32]) -> Vec<PrefillChunkInput<'_>> {
 #[test]
 #[ignore = "opens /dev/kfd on both R9700s and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf and its Q8_0 mmproj"]
 fn a_picture_leaves_the_same_bits_on_every_road() {
+    let stops = pictured(true);
+    assert!(stops > 0, "no call stopped");
+}
+
+/// The same for the exact products, whose passes read no budget: a call that offers one runs whole.
+#[test]
+#[ignore = "opens /dev/kfd on both R9700s and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf and its Q8_0 mmproj"]
+fn a_picture_leaves_the_same_bits_in_the_exact_products() {
+    assert_eq!(pictured(false), 0, "an exact pass stopped");
+}
+
+/// Holds every road to the same bits, and answers how often the call with a budget stopped.
+fn pictured(coded: bool) -> usize {
     let _lock = executor::plugin_lock();
     executor::reset();
     let mut host = Host::open_pair();
-    let text = load(&mut host);
+    let text = load(&mut host, coded);
     let vocabulary =
         tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano().vocabulary as usize;
     let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
@@ -226,7 +249,6 @@ fn a_picture_leaves_the_same_bits_on_every_road() {
         };
         first += piece.len() as u64;
     }
-    assert!(stops > 0, "no call stopped");
     assert!(bits(&last.expect("a row")) == bits(&words), "{stops} stops");
 
     seat(&mut host, 2, &other);
@@ -244,9 +266,10 @@ fn a_picture_leaves_the_same_bits_on_every_road() {
         "rows left behind"
     );
     println!(
-        "nano-picture rows={rows} prompt={} stops={stops}",
+        "nano-picture coded={coded} rows={rows} prompt={} stops={stops}",
         prompt.len()
     );
     drop(host);
     executor::reset();
+    stops
 }

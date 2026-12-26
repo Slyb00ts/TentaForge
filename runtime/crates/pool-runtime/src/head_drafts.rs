@@ -20,9 +20,13 @@
 //!
 //! **A draft ends where the head is unsure**, by [`crate::head_chance`], on a backend whose head says how sure it is
 //! ([`HeadToken::share`]). It may end up empty, and that is what its seat is answered: no pass runs again for it.
+//!
+//! **A ring is a request's, from its first rows until it ends or the gate lets it go** ([`HeadRings`]). There are fewer rings than
+//! seats: a crowd that is larger writes faster without drafts, and a ring for each of its seats would take the memory of their
+//! caches.
 
 use crate::head_chance::DraftChance;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 /// **The rows of a seat the head has read before its first draft**, at most: its prompt's last ones, as many as its ring holds.
@@ -34,6 +38,60 @@ pub const READ_ROWS: usize = 2048;
 pub const SEAT_READOUTS: usize = 256 + 8;
 /// How many drafts made for a seat beside others it may leave before none is made any more.
 const QUIET_DRAFTS: u32 = 4;
+
+/// **The rings that hold what the head has read**, and the seats that have them.
+#[derive(Debug, Default)]
+pub struct HeadRings {
+    taken: BTreeMap<usize, usize>,
+    spare: Vec<usize>,
+}
+
+impl HeadRings {
+    #[must_use]
+    pub fn new(count: usize) -> Self {
+        Self {
+            taken: BTreeMap::new(),
+            spare: (0..count).rev().collect(),
+        }
+    }
+
+    /// **Whether the seat's next rows are the head's to read**: not where the gate let its request go or every ring is another
+    /// request's. A request that finds a ring late begins there with nothing read, so no row of the ring's last holder is
+    /// read for it.
+    pub fn joins<R: Clone>(&mut self, seat: usize, own: &mut HeadSeat<R>) -> bool {
+        if own.is_let_go() {
+            return false;
+        }
+        if self.of(seat).is_none() {
+            if !self.take(seat) {
+                return false;
+            }
+            own.clear();
+        }
+        true
+    }
+
+    /// Gives the seat a ring, where it has none. `false` where other seats have them all.
+    pub fn take(&mut self, seat: usize) -> bool {
+        if !self.taken.contains_key(&seat) {
+            let Some(ring) = self.spare.pop() else {
+                return false;
+            };
+            self.taken.insert(seat, ring);
+        }
+        true
+    }
+
+    /// The ring of the seat goes to the next one that asks. Its rows are nobody's.
+    pub fn give(&mut self, seat: usize) {
+        self.spare.extend(self.taken.remove(&seat));
+    }
+
+    #[must_use]
+    pub fn of(&self, seat: usize) -> Option<usize> {
+        self.taken.get(&seat).copied()
+    }
+}
 
 /// A row the head reads: a token, and the target's readout of the position before it, none before the first.
 #[derive(Clone, Debug, PartialEq, Eq)]
