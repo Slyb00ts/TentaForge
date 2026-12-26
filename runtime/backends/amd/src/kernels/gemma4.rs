@@ -58,7 +58,9 @@ use tenta_core_types::ModelShape;
 use tenta_core_types::encoding_code::{
     BF16_RESIDENT, MLX_AFFINE_RESIDENT, MXFP4_RESIDENT, Q4_0_SOURCE,
 };
-use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+use tenta_device::plugin::repr::{
+    DraftProposalRepr, GreedyPickRepr, SampledPickRepr, SamplingParamsRepr, SpeculativePickRepr,
+};
 use tenta_execution_artifact::{
     GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
     GEMMA4_VALUES_FROM_KEYS, Gemma4Layer, Gemma4Metadata, MUSE_GLIMMER_Q4_K, ResidentMetadata,
@@ -976,13 +978,46 @@ struct ChainedPass {
     rows: Vec<(usize, usize)>,
 }
 
-/// **How a row a step reads is answered** (ADR-0063, ABI 45 group 42): whole, its logits copied to the host, or
-/// picked on the card, greedily or drawn under its own parameters, only the pick's word and record crossing.
+/// **How a row a step reads is answered** (ADR-0063, ABI 45/46 group 42): whole, its logits copied to the host, or
+/// picked on the card, greedily, drawn under its own parameters or judging a draft's token under them, only the pick's
+/// word and record crossing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum RowDraw {
     Row,
     Greedy,
     Sampled(SamplingParamsRepr),
+    /// `SpeculativePickRepr::of_row` of a row with a draft token after it.
+    Judged(SamplingParamsRepr, super::qwen::JudgedProposal),
+}
+
+impl RowDraw {
+    /// **A speculative row of a vocabulary of `rows`** (ABI 46): judging `proposal`'s token, or the plain draw where
+    /// the definition judges none (a run's last row, or a proposal whose token has no weight).
+    #[must_use]
+    pub(crate) fn speculative(
+        params: SamplingParamsRepr,
+        proposal: Option<&DraftProposalRepr>,
+        rows: usize,
+    ) -> Self {
+        proposal
+            .and_then(|proposal| super::qwen::JudgedProposal::of(proposal, &params, rows))
+            .map_or(Self::Sampled(params), |judge| Self::Judged(params, judge))
+    }
+
+    /// The parameters a row is drawn under, `None` for a greedy pick and a row answered whole.
+    fn params(&self) -> Option<&SamplingParamsRepr> {
+        match self {
+            Self::Sampled(params) | Self::Judged(params, _) => Some(params),
+            Self::Row | Self::Greedy => None,
+        }
+    }
+
+    /// The soft-cap the row is read under before it is drawn (ABI 71), `None` where it has none.
+    fn cap(&self) -> Option<f32> {
+        self.params()
+            .map(|params| params.soft_cap)
+            .filter(|cap| cap.to_bits() != 0)
+    }
 }
 
 /// **What a drawn step answers**: each run's rows answered whole (none where it asks for none or every one was picked),
@@ -994,6 +1029,7 @@ pub(crate) type StepAnswers = (Vec<Option<Vec<f32>>>, Vec<Picked>);
 pub(crate) enum Picked {
     Greedy(GreedyPickRepr),
     Sampled(SampledPickRepr),
+    Judged(SpeculativePickRepr),
 }
 
 /// **One run of a step**: `tokens` written at positions `first ..` of a seat whose blocks lie, one table row a pool
@@ -5065,14 +5101,17 @@ impl Gemma4Engine {
             || runs.len() > CHAIN_ROWS.min(PICK_RECORDS).min(GEMMA4_HEAD_ROWS)
             || sources.len() != runs.len()
             || draws.len() != runs.len()
-            || draws.contains(&RowDraw::Row)
+            || draws
+                .iter()
+                .any(|draw| matches!(draw, RowDraw::Row | RowDraw::Judged(..)))
             || runs
                 .iter()
                 .any(|run| run.tokens.len() != 1 || run.logits != RowsRead::Last)
         {
             return Err(refuse(
                 io::ErrorKind::InvalidInput,
-                "a chained Gemma 4 pass of one token a run, every row picked, at most a selection page's rows",
+                "a chained Gemma 4 pass of one token a run, every row picked with no draft's token to judge, at most a \
+                 selection page's rows",
             ));
         }
         let previous = self.chained.back().map_or(0, |pass| pass.draws.len());
@@ -6866,18 +6905,13 @@ impl Gemma4Engine {
         let mut capped = false;
         let mut row = 0;
         while row < draws.len() {
-            let cap = match draws[row] {
-                RowDraw::Sampled(params) if params.soft_cap.to_bits() != 0 => params.soft_cap,
-                _ => {
-                    row += 1;
-                    continue;
-                }
+            let Some(cap) = draws[row].cap() else {
+                row += 1;
+                continue;
             };
             let run = draws[row..]
                 .iter()
-                .take_while(|draw| {
-                    matches!(draw, RowDraw::Sampled(params) if params.soft_cap.to_bits() == cap.to_bits())
-                })
+                .take_while(|draw| draw.cap().map(f32::to_bits) == Some(cap.to_bits()))
                 .count();
             let args = SoftCapArguments::new(
                 head + row as u64 * row_bytes,
@@ -6917,6 +6951,12 @@ impl Gemma4Engine {
                 RowDraw::Sampled(params) => (
                     Gemma4Kernel::SampledPick,
                     super::qwen::sampled_pick_arguments(word, source, vocabulary, record, params),
+                ),
+                RowDraw::Judged(params, judge) => (
+                    Gemma4Kernel::SpeculativePick,
+                    super::qwen::speculative_pick_arguments(
+                        word, source, vocabulary, record, params, judge,
+                    ),
                 ),
                 _ => (
                     Gemma4Kernel::ArgmaxPick,
@@ -6998,6 +7038,19 @@ impl Gemma4Engine {
                         )));
                     }
                     picked.push(Picked::Sampled(record));
+                    answered.push(None);
+                }
+                RowDraw::Judged(_, judge) => {
+                    let token = self.selection.token(row, scanned)?;
+                    let record = self.selection.speculative(row)?;
+                    let draft = judge.ids.get(judge.lane as usize).copied();
+                    if record.admit(vocabulary_word, draft).is_err() || record.token != token {
+                        return Err(super::chunk::SelectionUnconfirmed::error(format!(
+                            "row {row}'s speculative pick record {record:?} does not admit or does not name the \
+                             selection {token}, so the step that produced it is not usable"
+                        )));
+                    }
+                    picked.push(Picked::Judged(record));
                     answered.push(None);
                 }
             }

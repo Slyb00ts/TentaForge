@@ -1447,6 +1447,9 @@ fn complete_chained_on(
                     .map(|record| match record {
                         crate::kernels::gemma4::Picked::Greedy(pick) => ChainedPick::Greedy(pick),
                         crate::kernels::gemma4::Picked::Sampled(pick) => ChainedPick::Sampled(pick),
+                        crate::kernels::gemma4::Picked::Judged(_) => {
+                            unreachable!("a chained pass judges no draft (`chained_submit`)")
+                        }
                     })
                     .collect();
                 (picks, elapsed)
@@ -3141,6 +3144,13 @@ impl LoadedModel {
             .flatten()
             .map(|written| written.min(positions));
         self.mark_written(slot as usize, if positions == 0 { Some(0) } else { held });
+        // **A drafter's context is never longer than its seat**: the host cuts a seat back over a chained step it throws
+        // away, and a context that kept the step's position would leave the seat's next draft empty
+        if positions > 0 {
+            for drafter in self.gemma4_drafters_mut() {
+                drafter.keep(seat.index(), kept);
+            }
+        }
         // **A seat cut to nothing has consumed no image row** (ABI 38): the tower seat's region is
         // left alone, for the host to drop.
         if positions == 0
@@ -9168,8 +9178,9 @@ pub(super) fn rows_only<'a>(
 }
 
 /// **A batched decode or a verify pass of Gemma 4's program answering `answers`** (ADR-0063, ABI 45 group 42), one
-/// a stream: a greedy or sampled pick drawn on the card, only its record crossing; a row, and a speculative pick (its
-/// one definition read on the host from its row), answered from the row copied whole.
+/// a stream: a greedy, sampled or speculative pick made on the card, only its record crossing; a row answered from the
+/// row copied whole. A speculative row with no token to judge (a run's last, or a proposal the definition judges as
+/// none) is the plain draw, as every engine answers it (`StreamDraw::judge`).
 pub(super) fn gemma4_answers(
     engine: &mut crate::kernels::chunk::NativePrefillEngine,
     tokens: &[u32],
@@ -9178,15 +9189,19 @@ pub(super) fn gemma4_answers(
     verify: bool,
 ) -> io::Result<()> {
     use crate::kernels::gemma4::{Picked, RowDraw};
-    // a sampled row longer than the program draws from is drawn on the host, from its row
-    let drawn_on_card = engine.vocabulary() <= crate::kernels::schedule::SAMPLED_PICK_MOST_ELEMENTS;
+    // a sampled row longer than the programs draw from is drawn on the host, from its row
+    let vocabulary = engine.vocabulary();
+    let drawn_on_card = vocabulary <= crate::kernels::schedule::SAMPLED_PICK_MOST_ELEMENTS;
     let draws: Vec<RowDraw> = answers
         .iter()
         .map(|answer| match answer {
-            RowAnswer::Row(_) | RowAnswer::Speculative(..) => RowDraw::Row,
-            RowAnswer::Sampled(..) if !drawn_on_card => RowDraw::Row,
+            RowAnswer::Row(_) => RowDraw::Row,
             RowAnswer::Pick(_) => RowDraw::Greedy,
+            RowAnswer::Sampled(..) | RowAnswer::Speculative(..) if !drawn_on_card => RowDraw::Row,
             RowAnswer::Sampled(params, _) => RowDraw::Sampled(*params),
+            RowAnswer::Speculative(params, proposal, _) => {
+                RowDraw::speculative(*params, proposal.as_ref(), vocabulary)
+            }
         })
         .collect();
     let picked = if verify {
@@ -9213,7 +9228,7 @@ pub(super) fn gemma4_answers(
                 }
                 into.copy_from_slice(&row);
             }
-            RowAnswer::Speculative(params, proposal, pick) => {
+            RowAnswer::Speculative(params, proposal, pick) if !drawn_on_card => {
                 let row = rows.next().ok_or_else(short)?;
                 **pick = tenta_device::plugin::repr::SpeculativePickRepr::of_row(
                     &row,
@@ -9223,7 +9238,9 @@ pub(super) fn gemma4_answers(
             }
             RowAnswer::Pick(pick) => match picked.next().ok_or_else(short)? {
                 Picked::Greedy(record) => **pick = record,
-                Picked::Sampled(_) => return Err(io::Error::other("a greedy row answered a draw")),
+                Picked::Sampled(_) | Picked::Judged(_) => {
+                    return Err(io::Error::other("a greedy row answered a draw"));
+                }
             },
             RowAnswer::Sampled(params, pick) if !drawn_on_card => {
                 let row = rows.next().ok_or_else(short)?;
@@ -9231,7 +9248,18 @@ pub(super) fn gemma4_answers(
             }
             RowAnswer::Sampled(_, pick) => match picked.next().ok_or_else(short)? {
                 Picked::Sampled(record) => **pick = record,
-                Picked::Greedy(_) => return Err(io::Error::other("a sampled row answered a scan")),
+                Picked::Greedy(_) | Picked::Judged(_) => {
+                    return Err(io::Error::other("a sampled row answered another pick"));
+                }
+            },
+            RowAnswer::Speculative(_, _, pick) => match picked.next().ok_or_else(short)? {
+                Picked::Judged(record) => **pick = record,
+                Picked::Sampled(record) => {
+                    **pick = crate::kernels::schedule::plain_speculative(record);
+                }
+                Picked::Greedy(_) => {
+                    return Err(io::Error::other("a speculative row answered a scan"));
+                }
             },
         }
     }

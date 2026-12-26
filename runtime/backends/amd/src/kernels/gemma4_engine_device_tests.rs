@@ -2207,6 +2207,135 @@ fn a_sampled_pick_under_a_soft_cap_is_the_one_definition_of_its_capped_row() {
     assert!(moved > 0, "the cap moved no pick of {draws}");
 }
 
+/// **A speculative row is judged on the card by the one definition** (ABI 46 group 42): three seats' decode rows
+/// answered whole, then the same step stepped again with two rows judging a proposal and one answered whole, uncapped
+/// and under the soft-caps of 30 and 4, over four seeds and five proposals a row (the drafter's own draw of sixteen
+/// candidates, and the point masses of prompt lookup on the row's first, second and an unlikely token, and no
+/// proposal: a run's last row). Every record is `SpeculativePickRepr::of_row` of the raw row, tokens are kept and
+/// refused, and the row answered whole keeps the head's bits.
+///
+/// **Mutation caught.** The cap's dispatch skipping a judged row, or a judged row's record read as a sampled one.
+#[test]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file"]
+fn a_speculative_row_is_judged_on_the_card_by_the_one_definition() {
+    use crate::kernels::schedule::plain_speculative;
+    use tenta_device::plugin::repr::{
+        DraftProposalRepr, SPECULATIVE_KEPT, SPECULATIVE_RESIDUAL, SpeculativePickRepr,
+    };
+    let image = Image::read(E2B);
+    let context = card();
+    let mut rig = image.engine(
+        &context,
+        PoolSize {
+            blocks: 24,
+            seats: 3,
+            positions: 2048,
+        },
+    );
+    let prompts = [tokens(40, 151), tokens(73, 153), tokens(17, 157)];
+    let decode = [tokens(1, 161), tokens(1, 167), tokens(1, 171)];
+    let seats: Vec<usize> = (0..3).map(|_| rig.open_seat().expect("a seat")).collect();
+    for (seat, prompt) in seats.iter().zip(&prompts) {
+        rig.step(&[Ask {
+            seat: *seat,
+            tokens: prompt,
+            first: 0,
+            logits: false,
+        }])
+        .expect("a prompt");
+    }
+    let asks: Vec<Ask<'_>> = seats
+        .iter()
+        .zip(prompts.iter().zip(&decode))
+        .map(|(seat, (prompt, token))| Ask {
+            seat: *seat,
+            tokens: token,
+            first: prompt.len(),
+            logits: true,
+        })
+        .collect();
+    let rows: Vec<Vec<f32>> = rig
+        .step(&asks)
+        .expect("the rows")
+        .into_iter()
+        .map(|row| row.expect("a row"))
+        .collect();
+    let tops: Vec<Vec<u32>> = rows
+        .iter()
+        .map(|row| {
+            let mut ranked: Vec<u32> = (0..row.len() as u32).collect();
+            ranked.sort_unstable_by(|a, b| row[*b as usize].total_cmp(&row[*a as usize]));
+            ranked.truncate(16);
+            ranked
+        })
+        .collect();
+    let (mut kept, mut refused, mut drawn) = (0_u32, 0_u32, 0_u32);
+    for cap in [0.0_f32, 30.0, 4.0] {
+        for seed in [0x5eed_u64, 7, 0xdead_beef, 1 << 40] {
+            for kind in 0..5 {
+                let judged = |row: usize| {
+                    let params = SamplingParamsRepr {
+                        temperature: 1.0,
+                        top_p: 0.95,
+                        top_k: 0,
+                        soft_cap: cap,
+                        seed,
+                        position: 41 + row as u64,
+                    };
+                    // a drafter flatter than the row it drafts for, so some of its tokens are refused
+                    let scores: Vec<f32> = tops[row]
+                        .iter()
+                        .map(|id| rows[row][*id as usize] / 2.0)
+                        .collect();
+                    let proposal = match kind {
+                        0 => DraftProposalRepr::drawn(&tops[row], &scores, &params),
+                        1 => Some(DraftProposalRepr::point(tops[row][0])),
+                        2 => Some(DraftProposalRepr::point(tops[row][1])),
+                        3 => Some(DraftProposalRepr::point(tops[row][15] ^ 1)),
+                        _ => None,
+                    };
+                    (params, proposal)
+                };
+                let asked = [judged(0), judged(2)];
+                let draw = |(params, proposal): &(_, Option<DraftProposalRepr>)| {
+                    RowDraw::speculative(*params, proposal.as_ref(), rows[0].len())
+                };
+                let (answered, picked) = rig
+                    .step_drawn(&asks, &[draw(&asked[0]), RowDraw::Row, draw(&asked[1])])
+                    .expect("the judged step");
+                assert_eq!(picked.len(), 2);
+                for ((pick, (params, proposal)), row) in
+                    picked.iter().zip(&asked).zip([&rows[0], &rows[2]])
+                {
+                    let record = match pick {
+                        Picked::Judged(record) => *record,
+                        Picked::Sampled(record) => plain_speculative(*record),
+                        Picked::Greedy(record) => panic!("a scan of a judged row: {record:?}"),
+                    };
+                    let want = SpeculativePickRepr::of_row(row, params, proposal.as_ref());
+                    assert_eq!(
+                        (record.token, record.verdict, record.candidates),
+                        (want.token, want.verdict, want.candidates),
+                        "cap {cap}, seed {seed:#x}, proposal {kind}"
+                    );
+                    match want.verdict {
+                        SPECULATIVE_KEPT => kept += 1,
+                        SPECULATIVE_RESIDUAL => refused += 1,
+                        _ => drawn += 1,
+                    }
+                }
+                assert_eq!(
+                    bits(answered[1].as_ref().expect("the middle row")),
+                    bits(&rows[1]),
+                    "the row answered whole keeps the head's bits"
+                );
+            }
+        }
+    }
+    println!("gemma4_judged kept={kept} refused={refused} drawn={drawn}");
+    assert!(kept > 0 && refused > 0 && drawn > 0);
+}
+
 /// **A chained greedy pass is the unchained greedy step, bit for bit** (ABI 44 group 41): three seats past their
 /// prompts decode eight steps as ordinary greedy steps, each fed the pick before it; then the same seats again, from
 /// the same prompts, as chained passes, each queued behind the one on the card and reading its picks there (`ChainIds`
@@ -2278,6 +2407,7 @@ fn chained_passes_answer_the_unchained_picks(
     let key = |record: &Picked| match record {
         Picked::Greedy(record) => (false, record.token, record.candidates, record.value),
         Picked::Sampled(record) => (true, record.token, record.candidates, record.draws),
+        Picked::Judged(record) => panic!("a step of no draft judged one: {record:?}"),
     };
     for &count in counts {
         // a lone seat is the last of `kinds` (a sampled one where any is), several seats the first
@@ -2606,6 +2736,7 @@ fn ablation_families() -> Vec<(&'static str, Vec<String>)> {
                 "CopyFlat",
                 "ArgmaxPick",
                 "SampledPick",
+                "SpeculativePick",
                 "ChainIds",
                 "SoftCap",
             ]),

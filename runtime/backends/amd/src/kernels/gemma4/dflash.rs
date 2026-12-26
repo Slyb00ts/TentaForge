@@ -2961,10 +2961,11 @@ impl Gemma4Engine {
         drafter.append(&runs, lane)
     }
 
-    /// **What a step's picks say each seat drafts next** (the host's greedy acceptance, made on the card): a verify run
-    /// of `[anchor, proposals…]` at `first` whose rows were all picked greedily keeps the proposals its picks name, and
-    /// its next draft is at the position past them after the pick that ends them. Every other run's seat expects
-    /// nothing (its next ask drafts on its own). `draws` are the step's, one a row it reads; `picked` its picks.
+    /// **What a step's picks say each seat drafts next** (the host's acceptance, made on the card): a run of
+    /// `[anchor, proposals…]` at `first` whose rows were all picked on the card, greedily, by a draw or by the judge of its
+    /// proposals, keeps the proposals its picks name, and its next draft is at the position past them after the pick that
+    /// ends them. A kept proposal's pick is the proposal, and a refused one's never is. Every other run's seat expects
+    /// nothing, and its next ask drafts in a pass of its own. `draws` are the step's, one a row it reads; `picked` its picks.
     pub(super) fn expect_drafts(
         &mut self,
         runs: &[super::Gemma4Run<'_>],
@@ -2984,34 +2985,17 @@ impl Gemma4Engine {
             };
             let run_draws = draws.get(drawn..drawn + read).unwrap_or_default();
             drawn += read;
-            let picks: Vec<u32> = run_draws
-                .iter()
-                .filter(|draw| **draw != super::RowDraw::Row)
-                .filter_map(|_| {
-                    let token = match picked.get(pick)? {
-                        // a record with no candidate is no token: the shared walk stops at it and anchors nothing
-                        super::Picked::Greedy(record) => Some(
-                            record
-                                .chosen()
-                                .unwrap_or(tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN),
-                        ),
-                        super::Picked::Sampled(_) => None,
-                    };
-                    pick += 1;
-                    token
-                })
-                .collect();
+            let picks = pick_tokens(run_draws, picked.get(pick..).unwrap_or_default());
+            pick += picks.len();
             let Some(seat) = seats.get(index).copied() else {
                 continue;
             };
-            let greedy = read > 0
-                && picks.len() == read
-                && run_draws.iter().all(|draw| *draw == super::RowDraw::Greedy);
+            let every = read > 0 && read == run.tokens.len() && picks.len() == read;
             drafter.contexts.expect_run(
                 seat,
                 run.first,
                 run.tokens,
-                (run.logits == super::RowsRead::Every && greedy).then_some(picks.as_slice()),
+                every.then_some(picks.as_slice()),
             );
         }
     }
@@ -3343,6 +3327,21 @@ impl Gemma4Engine {
             .map(|slot| proposals_of(&records[slot * want..(slot + 1) * want], vocabulary))
             .collect())
     }
+}
+
+/// **The tokens a run's rows were picked as**, one a row of `draws` that was picked on the card, `picked` beginning at the
+/// run's first pick. A record with no candidate is the no-token word: the shared walk stops at it and anchors nothing.
+fn pick_tokens(draws: &[super::RowDraw], picked: &[super::Picked]) -> Vec<u32> {
+    let rows = draws.iter().filter(|draw| **draw != super::RowDraw::Row);
+    rows.zip(picked)
+        .map(|(_, pick)| match pick {
+            super::Picked::Greedy(record) => record
+                .chosen()
+                .unwrap_or(tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN),
+            super::Picked::Sampled(record) => record.token,
+            super::Picked::Judged(record) => record.token,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3692,5 +3691,60 @@ mod rank_share_tests {
             Vec::<u32>::new()
         );
         assert_eq!(proposals_of(&[pick(0, -3.0)], vocabulary), vec![0]);
+    }
+    /// **A run judged on the card names its seat's next draft as a greedy one does**: behind the proposals it kept, after the
+    /// token that took the refused one's place, or after the last row's draw. A row answered whole has no pick, and a run
+    /// beside it reads its own.
+    ///
+    /// **Mutation caught:** judged or drawn rows named nothing, and every seat drafted in a pass of its own at a temperature
+    /// above zero (eight seats 28.6 ms where one pass takes 5.4).
+    #[test]
+    fn a_judged_run_names_its_seats_next_draft() {
+        use super::super::{Picked, RowDraw};
+        use tenta_device::plugin::repr::{
+            SPECULATIVE_DRAWN, SPECULATIVE_KEPT, SPECULATIVE_RESIDUAL, SampledPickRepr,
+            SamplingParamsRepr, SpeculativePickRepr,
+        };
+        let judged = |token: u32, verdict: u32| {
+            Picked::Judged(SpeculativePickRepr {
+                token,
+                verdict,
+                candidates: 3,
+                reserved: 0,
+            })
+        };
+        let drawn = |token: u32| {
+            Picked::Sampled(SampledPickRepr {
+                token,
+                candidates: 3,
+                ..SampledPickRepr::default()
+            })
+        };
+        let draws = [RowDraw::Sampled(SamplingParamsRepr::default()); 3];
+        let next = |picked: &[Picked]| {
+            let tokens = pick_tokens(&draws, picked);
+            tenta_pool_runtime::draft_contexts::next_draft(20, &[7, 1, 2], &tokens)
+        };
+        let kept = |token| judged(token, SPECULATIVE_KEPT);
+        assert_eq!(
+            next(&[kept(1), judged(9, SPECULATIVE_RESIDUAL), drawn(5)]),
+            Some((22, 9))
+        );
+        assert_eq!(
+            next(&[kept(1), kept(2), judged(5, SPECULATIVE_DRAWN)]),
+            Some((23, 5))
+        );
+        assert_eq!(
+            next(&[judged(8, SPECULATIVE_RESIDUAL), kept(2), drawn(5)]),
+            Some((21, 8))
+        );
+        assert_eq!(
+            next(&[kept(1), kept(2), drawn(SampledPickRepr::NONE_TOKEN)]),
+            None
+        );
+        assert_eq!(
+            pick_tokens(&[RowDraw::Row, draws[0]], &[drawn(4), drawn(6)]),
+            vec![4]
+        );
     }
 }

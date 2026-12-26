@@ -628,18 +628,15 @@ fn muse_glimmers_drafter_split_over_a_pair_proposes_the_greedy_continuation() {
     muse_drafter_follows(true);
 }
 
-fn muse_drafter_follows(pair: bool) {
-    let _lock = executor::plugin_lock();
-    executor::reset();
+/// Muse Glimmer on the served road with one seat, its own drafter attached; nothing where the file or the cards are not.
+fn muse_with_its_drafter(pair: bool) -> Option<Loaded> {
     let directory = std::path::PathBuf::from(tenta_test_models::path("muse-glimmer/meta-gguf"));
-    let Some(mut loaded) = load_on(
+    let loaded = load_on(
         std::path::Path::new(&muse_glimmer()),
         (1, 4_096),
         Road::Served,
         pair,
-    ) else {
-        return;
-    };
+    )?;
     let target = loaded.host.seat(&loaded.text, 0);
     let (drafter, shape) = executor::load_pinned_dflash_for_a_test(
         &target,
@@ -658,6 +655,15 @@ fn muse_drafter_follows(pair: bool) {
     executor::backend()
         .attach_drafter(&target, &drafter)
         .expect("the drafter attached");
+    Some(loaded)
+}
+
+fn muse_drafter_follows(pair: bool) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = muse_with_its_drafter(pair) else {
+        return;
+    };
     // (the prose once, never its repetition: a repeated text is copied, not drafted)
     let prompts: Vec<Vec<u32>> = std::iter::once(loaded.prose[..100].to_vec())
         .chain(loaded.others.iter().cloned())
@@ -705,6 +711,41 @@ fn muse_drafter_follows(pair: bool) {
     assert!(
         mean >= GLIMMER_DRAFTED_FLOOR,
         "{mean:.3} tokens a draft, under {GLIMMER_DRAFTED_FLOOR}"
+    );
+    drop(loaded);
+    executor::reset();
+}
+
+/// **A seat cut back over a step the host throws away drafts what it drafted before that step.** A request's end leaves the
+/// seats beside it one chained step too far, and the host cuts them back to where their requests stand.
+///
+/// **Mutation caught:** the key and value cut alone, the drafter's context left a position longer than its seat: the draft
+/// is empty.
+#[test]
+#[ignore = "opens /dev/kfd and needs Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and Meta's drafter beside it (muse-glimmer/meta-gguf); card 0 under its lock"]
+fn a_seat_cut_back_over_a_step_drafts_as_before_it() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = muse_with_its_drafter(false) else {
+        return;
+    };
+    let prompt = loaded.prose[..100].to_vec();
+    let row = loaded.prompt(0, &prompt, (prompt.len() + 64) as u64);
+    let (token, stands) = (argmax(&row), prompt.len() as u64);
+    let before = loaded.draft(0, token);
+    assert!(!before.is_empty(), "no proposal behind the prompt");
+    let kept = loaded.step(0, token, stands);
+    let seat = loaded.host.seat(&loaded.text, 0);
+    loaded
+        .host
+        .adapter
+        .truncate_seat(&seat, stands)
+        .expect("the step cut off");
+    assert_eq!(loaded.draft(0, token), before, "the draft behind the cut");
+    assert_eq!(
+        bits(&loaded.step(0, token, stands)),
+        bits(&kept),
+        "the step run again"
     );
     drop(loaded);
     executor::reset();

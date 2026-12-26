@@ -154,10 +154,12 @@ pub(crate) enum Gemma4Kernel {
     F16T128,
     /// The dense engine's flat copy: the rows the head answered, from the card to the host's logits.
     CopyFlat,
-    /// The dense engine's greedy and sampled picks (ADR-0063, ABI 45 group 42): a row the head answered, scanned or
-    /// drawn on the card, only its word and its sixteen-byte record crossing to the host.
+    /// The dense engine's greedy, sampled and speculative picks (ADR-0063, ABI 45/46 group 42): a row the head
+    /// answered, scanned, drawn or judging a draft's token on the card, only its word and its sixteen-byte record
+    /// crossing to the host.
     ArgmaxPick,
     SampledPick,
+    SpeculativePick,
     /// The dense engine's chained greedy prologue (ABI 44 group 41): a chained pass's ids from the pass before it.
     ChainIds,
     /// The drafter head's mask (ADR-0016 amendment of 2026-12-16): the words a draft never proposes out of its rows.
@@ -375,7 +377,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 122] = [
+    pub(crate) const ALL: [Self; 123] = [
         Self::Half,
         Self::Q40,
         Self::Q40T128,
@@ -395,6 +397,7 @@ impl Gemma4Kernel {
         Self::CopyFlat,
         Self::ArgmaxPick,
         Self::SampledPick,
+        Self::SpeculativePick,
         Self::ChainIds,
         Self::MaskWords,
         Self::Norm,
@@ -526,6 +529,7 @@ impl Gemma4Kernel {
             Self::CopyFlat => Program::CopyFlat,
             Self::ArgmaxPick => Program::F32ArgmaxPick,
             Self::SampledPick => Program::F32SampledPick,
+            Self::SpeculativePick => Program::F32SpeculativePick,
             Self::ChainIds => Program::ChainIds,
             Self::MaskWords => Program::F32MaskWords,
             Self::Elementwise => Program::Elementwise,
@@ -668,6 +672,7 @@ impl Gemma4Kernel {
             Self::CopyFlat => super::CopyFlatKernelIr::V1.kernarg_bytes,
             Self::ArgmaxPick => super::ArgmaxPickKernelIr::V1.kernarg_bytes,
             Self::SampledPick => super::SampledPickKernelIr::V1.kernarg_bytes,
+            Self::SpeculativePick => super::SpeculativePickKernelIr::V1.kernarg_bytes,
             Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
             Self::MaskWords => super::MaskWordsKernelIr::V1.kernarg_bytes,
             Self::Elementwise => super::ElementwiseKernelIr::V1.kernarg_bytes,

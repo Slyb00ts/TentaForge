@@ -596,7 +596,8 @@ pub const fn chain_refusal_of(
 
 /// **Where a verify run's seat drafts next under greedy acceptance**: the run `[anchor, proposals…]` written at `first`,
 /// `picks` its rows' greedy picks; the proposals its picks name are kept, and the next draft is at the position past them
-/// after the pick that ends them (the host's own acceptance at T=0). `None` for picks that are not one a row, and where
+/// after the pick that ends them (the host's own acceptance at T=0, and at T>0 where the device draws or judges every row:
+/// a proposal kept is that row's pick, a refused one never is). `None` for picks that are not one a row, and where
 /// the pick that ends them is no token (`GreedyPickRepr::NONE_TOKEN`, what a caller writes for a record
 /// `GreedyPickRepr::chosen` reads as none): the walk stops at the first such pick, as the host's acceptance does, and
 /// a row with no candidate anchors no draft.
@@ -2784,7 +2785,7 @@ impl DraftContexts {
     }
 
     /// **What a step's picks say `seat` drafts next**: `Some((position, anchor))` from a verify run all of whose rows were
-    /// picked greedily ([`next_draft`]), `None` for any other run (its next ask drafts on its own).
+    /// picked on the device ([`next_draft`]), `None` for any other run (its next ask drafts on its own).
     pub fn expect(&mut self, seat: usize, next: Option<(usize, u32)>) {
         if let Some(expected) = self.expected.get_mut(seat) {
             *expected = next;
@@ -2798,8 +2799,8 @@ impl DraftContexts {
     }
 
     /// **A step's run of `seat` read back**: `tokens` written at `first`, `greedy` the greedy picks of its rows where every
-    /// row was read and picked greedily (a verify run), `None` otherwise (a decode or prompt row, a run whose rows were read
-    /// or drawn). The seat expects the draft its picks name ([`next_draft`]), or none; every backend's step answers it so.
+    /// row was picked on the device (greedily, or drawn or judged there where the backend passes those), `None` otherwise (a
+    /// run with a row nobody picked there). The seat expects the draft its picks name ([`next_draft`]), or none; every backend's step answers it so.
     pub fn expect_run(
         &mut self,
         seat: usize,
