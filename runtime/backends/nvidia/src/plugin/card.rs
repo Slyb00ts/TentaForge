@@ -18,6 +18,7 @@ use crate::driver::{Card, CardInfo, DeviceBuffer, Driver, DriverError, host_avai
 use crate::plugin::error::NvidiaRefusal;
 use crate::plugin::error::NvidiaResult;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// What the plugin reads of an opened card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +161,30 @@ fn no_room_to_open(ordinal: u32, call: &str, host: (Option<u64>, Option<&str>)) 
     )
 }
 
+/// How long an open that the driver has no memory for is tried again, and the pause between two tries.
+const OPEN_AGAIN: (Duration, Duration) = (Duration::from_secs(5), Duration::from_millis(100));
+
+/// **Open a card, and again while the driver answers that it is out of memory**, for the first span of `again` with its second
+/// between two tries. A start of a server on one GB10 was refused so with 121 GB free, went on without its drafter, and opened the
+/// same card for its model a moment later. Every other refusal is answered at once. The tries that were refused and the time they
+/// took are the second answer.
+fn open_again<T>(
+    again: (Duration, Duration),
+    mut open: impl FnMut() -> Result<T, DriverError>,
+) -> (Result<T, DriverError>, (u32, Duration)) {
+    let (begin, mut refused) = (Instant::now(), 0);
+    loop {
+        let answer = open();
+        let short = answer.as_ref().is_err_and(DriverError::is_out_of_memory);
+        refused += u32::from(short);
+        let took = begin.elapsed();
+        if !short || took + again.1 > again.0 {
+            return (answer, (refused, took));
+        }
+        std::thread::sleep(again.1);
+    }
+}
+
 /// The cards of this process, through the CUDA driver.
 #[derive(Default)]
 pub(crate) struct DriverCards {
@@ -207,13 +232,23 @@ impl CardPort for DriverCards {
     }
 
     fn open(&mut self, ordinal: u32) -> NvidiaResult<Self::Card> {
-        let card = self.driver()?.open(ordinal).inspect_err(|error| {
+        let driver = self.driver()?;
+        let (card, (refused, took)) = open_again(OPEN_AGAIN, || driver.open(ordinal));
+        let seconds = took.as_secs_f64();
+        let card = card.inspect_err(|error| {
             if error.is_out_of_memory() {
                 let pieces = std::fs::read_to_string("/proc/buddyinfo").ok();
                 let host = (host_available_memory(), pieces.as_deref());
-                eprintln!("{}", no_room_to_open(ordinal, error.call, host));
+                let said = no_room_to_open(ordinal, error.call, host);
+                eprintln!("{said}; tried {refused} times in {seconds:.1} s");
             }
         })?;
+        if refused > 0 {
+            eprintln!(
+                "tenta-backend-nvidia open late: the driver answered out of memory for card {ordinal} {refused} times, and \
+                 opened it after {seconds:.1} s"
+            );
+        }
         // the stream wait the disk tier is listed on is probed once at the open, its verdict kept on the card and said on stderr; any refusal
         // leaves the disk tier unlisted, but a wait still queued holds every later host copy and free of the card
         if card
@@ -319,6 +354,8 @@ pub(crate) fn test_cards_or_skip(default: &[u32], least: usize) -> Option<Vec<u3
 #[cfg(test)]
 mod stream_wait_open_tests {
     use super::{CardPort, DriverCards, no_room_to_open};
+    use super::{Duration, open_again};
+    use crate::driver::DriverError;
     use crate::driver::ffi::{PROBE_FAULT, ProbeFault, STREAM_WAIT_NOT_RELEASED};
     use crate::plugin::error::NvidiaRefusal;
     use crate::plugin::precision::listed_rows;
@@ -363,6 +400,37 @@ mod stream_wait_open_tests {
                 ..
             })
         ));
+    }
+
+    /// **Mutations caught:** an open refused for good at the first word, a try behind the bound, another refusal tried again.
+    #[test]
+    fn an_open_is_tried_again_only_for_memory_and_for_a_bounded_time() {
+        let refusal = |code| DriverError {
+            call: "cuDevicePrimaryCtxRetain",
+            code,
+            name: String::new(),
+            log: String::new(),
+        };
+        let [bound, pause] = [200, 10].map(Duration::from_millis);
+        let run = |code, until: u32| {
+            let mut tries = 0;
+            let (answer, (refused, took)) = open_again((bound, pause), || {
+                tries += 1;
+                if tries < until {
+                    Err(refusal(code))
+                } else {
+                    Ok(tries)
+                }
+            });
+            (answer.ok(), refused, tries, took)
+        };
+        assert!(refusal(2).is_out_of_memory() && !refusal(1).is_out_of_memory());
+        assert!(matches!(run(2, 1), (Some(1), 0, 1, _)));
+        assert!(matches!(run(2, 4), (Some(4), 3, 4, _)));
+        assert!(matches!(run(1, 4), (None, 0, 1, _)));
+        let (answer, refused, tries, took) = run(2, u32::MAX);
+        assert!(answer.is_none() && refused == tries && tries > 1);
+        assert!(took < bound + Duration::from_secs(2), "{took:?}");
     }
 
     #[test]
