@@ -1585,6 +1585,9 @@ pub(crate) trait StepEngine {
     /// **Seat `slot`'s next request starts** (its first promise, where a left-out seat is taken in): a seat the host's gate
     /// let go ([`StepEngine::dflash_let_go`]) may be drafted again. Nothing for an engine without a drafter.
     fn dflash_take_in(&mut self, _slot: usize) {}
+    /// **Seat `slot`'s drafts give way for a while** (ABI 92's `hold_drafting`): its context stays fed while `on`
+    /// (`tenta_pool_runtime::draft_contexts::DraftContexts::keep_fed`). Nothing for an engine without such a drafter.
+    fn dflash_keep_fed(&mut self, _slot: usize, _on: bool) {}
     /// Notes the seats between requests (no promise) for the drafter (see [`Engine::dflash_note_idle`]).
     fn dflash_note_idle(&mut self, _idle: &[usize]) {}
     /// Whether seat `slot` holds a drafter ring now (see [`Engine::dflash_ring_held`]); none for an engine without one.
@@ -2767,6 +2770,8 @@ pub(crate) struct ServedModel<E: StepEngine> {
     pending: BTreeMap<usize, (usize, usize, u64)>,
     /// Seats whose drafts the host let go while a run of theirs waited for its commit ([`Self::let_go_drafting`]).
     let_go_due: std::collections::BTreeSet<usize>,
+    /// Seats whose drafts give way to a waiting request ([`Self::hold_drafting`]), and the bytes each gave.
+    drafts_held: std::collections::BTreeMap<usize, u64>,
     /// The verify passes run so far, which number the pending runs' passes.
     verify_passes: u64,
     /// The verify lanes the engine allocated at the seal and its seats share (`limits.verify_lanes`), or `None` for an
@@ -2907,6 +2912,7 @@ impl<E: StepEngine> ServedModel<E> {
             chained: chained::ChainedBook::default(),
             pending: BTreeMap::new(),
             let_go_due: std::collections::BTreeSet::new(),
+            drafts_held: std::collections::BTreeMap::new(),
             verify_passes: 0,
             verify_lanes,
             transfer: transfer::NvidiaTransferState::default(),
@@ -5009,12 +5015,56 @@ impl<E: StepEngine> ServedModel<E> {
     pub(crate) fn let_go_drafting(&mut self, slot: u32) -> NvidiaResult<()> {
         let seat = index(slot)?;
         self.engine.dflash_let_go(seat);
+        self.drafts_held.remove(&seat);
         if self.pending.get(&seat).is_some_and(|&(_, len, _)| len > 1) {
             self.let_go_due.insert(seat);
         } else {
             self.give_the_draft_records_back(seat);
         }
         Ok(())
+    }
+
+    /// **ABI 92's `hold_drafting`**: seat `slot`'s verify shadow leaves its promise for a waiting request (`held`) and its
+    /// drafter context stays, fed; without `held` the shadow is promised again where the budget holds it beside every other
+    /// promise. Answers the bytes moved. Zero after a hold: the engine's verify takes no record of the budget, the request is
+    /// promised undrafted, or a run of it waits for its commit. Zero after a release: there is no room, the seat stays held.
+    pub(crate) fn hold_drafting(&mut self, slot: u32, held: bool) -> NvidiaResult<u64> {
+        let seat = index(slot)?;
+        match (held, self.drafts_held.get(&seat).copied()) {
+            (true, None) => {
+                if !self.engine.state_drafts(seat)
+                    || self.pending.get(&seat).is_some_and(|&(_, len, _)| len > 1)
+                {
+                    return Ok(0);
+                }
+                let promised = self.seats.promised_positions();
+                let bytes = self.engine.state_verify_records_of(&promised, seat);
+                if bytes > 0 {
+                    self.drafts_held.insert(seat, bytes);
+                    self.engine.dflash_keep_fed(seat, true);
+                    self.promise_draft_records(seat, false);
+                }
+                Ok(bytes)
+            }
+            (false, Some(bytes)) => {
+                if !self.undrafted_runs_have_room(&[seat]) {
+                    return Ok(0);
+                }
+                self.promise_draft_records(seat, true);
+                self.drafts_held.remove(&seat);
+                self.engine.dflash_keep_fed(seat, false);
+                Ok(bytes)
+            }
+            // (asked twice: as it stands)
+            (_, bytes) => Ok(bytes.unwrap_or(0)),
+        }
+    }
+
+    /// Seat `seat`'s verify shadow promised with its blocks, or not.
+    fn promise_draft_records(&mut self, seat: usize, promised: bool) {
+        self.engine.state_draft(seat, promised);
+        // (a smaller hold always fits, a larger one was asked for first)
+        let _ = self.hold_promises();
     }
 
     /// **Seat `seat`'s request drafts no more**: its context goes back and the promises are held without its shadow.
@@ -17707,6 +17757,59 @@ mod tests {
             assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
             assert!(served.engine.state_drafts(0), "a new request drafts again");
         }
+    }
+
+    /// **A drafting seat's shadow goes to a waiting request and comes back when that one has gone** (ABI 92): a budget that holds
+    /// one seat's shadow. Seat 0 drafts; held, its shadow leaves the promise, its ring stays, and seat 1's request drafts.
+    /// Beside seat 1 a release finds no room, answers held and moves no promise; behind it seat 0 drafts again.
+    /// **Mutations caught:** a hold that keeps the shadow promised or gives the ring back; a release that takes room it has not;
+    /// a hold that outlives the request.
+    #[test]
+    fn a_held_seats_shadow_goes_to_the_next_request_and_comes_back() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let (mut served, shadow, _) = served_with_one_shadow(&ledger);
+        let account = served.engine.account.clone().expect("the pool's account");
+        assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+        let (held, mapped) = (account.held_ahead(), account.own_mapped());
+        assert_eq!(served.hold_drafting(0, true), Ok(shadow));
+        assert_eq!(served.hold_drafting(0, true), Ok(shadow), "asked twice");
+        assert_eq!(account.held_ahead(), held - shadow);
+        assert_eq!(account.own_mapped(), mapped, "the ring stays");
+        assert_eq!(served.reserve_seat(1, 2 * 16).expect("asked").granted, 1);
+        assert!(served.engine.state_drafts(1));
+        let beside = account.held_ahead();
+        assert_eq!(served.hold_drafting(0, false), Ok(0), "no room");
+        assert_eq!(account.held_ahead(), beside);
+        served.release_seat(1).expect("seat 1 leaves");
+        assert_eq!(served.reserve_seat(1, 0).expect("asked").granted, 1);
+        assert_eq!(served.hold_drafting(0, false), Ok(shadow));
+        assert_eq!(account.held_ahead(), held);
+        assert_eq!(served.hold_drafting(0, true), Ok(shadow));
+        served.release_seat(0).expect("seat 0 leaves");
+        assert_eq!(served.reserve_seat(0, 0).expect("asked").granted, 1);
+        assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+        assert!(served.engine.state_drafts(0) && served.drafts_held.is_empty());
+    }
+
+    /// **A seat whose run waits for its commit gives nothing**, and drafts on; behind the commit it gives. **Mutation
+    /// caught:** a waiting run's shadow given away.
+    #[test]
+    fn a_seat_whose_run_waits_is_not_held() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let (mut served, shadow, _) = served_with_one_shadow(&ledger);
+        let row = served.row_bytes();
+        assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+        served
+            .execute_payload(true, &payload(0, 0, &[5, 6]), row)
+            .expect("a prompt");
+        served
+            .verify_rows(&[run_in(0, 2, &[5, 6])], 2 * row)
+            .expect("a drafting seat verifies");
+        assert_eq!(served.hold_drafting(0, true), Ok(0));
+        assert!(served.engine.state_drafts(0));
+        served.commit_verified(&[(0, 1)]).expect("committed");
+        assert_eq!(served.hold_drafting(0, true), Ok(shadow));
+        assert!(!served.engine.state_drafts(0));
     }
 
     /// **A let-go while a run of the seat waits for its commit takes effect at that commit**, or at the seat's release: the

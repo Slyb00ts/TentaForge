@@ -3461,6 +3461,13 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// nothing: the device's idle rule lets the seat go as it did.
     fn let_go_drafting(&mut self, _slot: RequestSlotId) {}
 
+    /// **Seat `slot`'s verify records go to a waiting request** (group 22's `hold_drafting`, ABI 92; `held`), or are promised to
+    /// it again. Answers the bytes moved: zero after a hold, the seat gave nothing and drafts on; zero after a release, there
+    /// is no room and it stays held ([`crate::room_hold`]).
+    fn hold_drafting(&mut self, _slot: RequestSlotId, _held: bool) -> u64 {
+        0
+    }
+
     /// **Where the attached drafter's drafts stop paying** (`BackendRules::draft_break_even`, read by
     /// [`ExecutorFlowRuntime::speculating`]), `None` with no drafter attached or no row measured.
     fn draft_break_even(&self) -> Option<DraftBreakEven> {
@@ -14156,6 +14163,29 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
     }
 
+    fn hold_drafting(&mut self, slot: RequestSlotId, held: bool) -> u64 {
+        if !self.drafter_attached || self.validate_slot(slot).is_err() {
+            return 0;
+        }
+        // (a seat whose verify waits for its commit gives nothing)
+        self.flush_commits();
+        let Ok(seat) = self.seat_context(slot) else {
+            return 0;
+        };
+        // (a refusal moved nothing, which is what zero says of either)
+        let moved = self.resources.execution().hold_drafting(&seat, held);
+        eprintln!(
+            "tenta serve drafts_{} slot={} bytes={}",
+            if held { "give_way" } else { "come_back" },
+            slot.get(),
+            moved
+                .as_ref()
+                .map_or_else(|refusal| format!("{refusal:?}"), u64::to_string)
+        );
+        self.forget_slot(slot);
+        moved.unwrap_or(0)
+    }
+
     fn resume_drafting(&mut self, slot: RequestSlotId) {
         // the seat's chained step in flight is settled first (the review of cda89ea68, Medium 1): on a seat that cannot
         // rewind it is adopted, so the seat's next word takes its pick as the step it ran, and a verify the seat now
@@ -16510,6 +16540,8 @@ pub(crate) struct SpeculationTally {
     /// **The drafting seats held plain beside a cut prompt** ([`Self::hold_beside_a_cut_prompt`]): they draft nothing,
     /// are priced as drafting nothing and ride the chain until no cut prompt waits.
     seats_cut_held: RefCell<std::collections::HashSet<RequestSlotId>>,
+    /// The seats whose drafts gave way to a waiting request.
+    room_hold: crate::room_hold::RoomHold,
     /// Seats held beside a cut prompt since the start ([`SpeculationCounts::gate_cut_held`]).
     gate_cut_held: std::cell::Cell<u64>,
     /// **The seats the table road holds to a plain step in the round being gathered** ([`Self::table_cut`]),
@@ -16682,6 +16714,7 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.seats_cut_held.try_borrow_mut() {
             seats.remove(&slot);
         }
+        tally.room_hold.forget(slot);
         tally.forget_copies(slot);
         if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
             if speculates {
@@ -16737,6 +16770,7 @@ impl Drop for LiveSeat {
         if let Ok(mut seats) = self.0.seats_cut_held.try_borrow_mut() {
             seats.remove(&self.1);
         }
+        self.0.room_hold.forget(self.1);
         self.0.forget_copies(self.1);
         if let Ok(mut drafting) = self.0.drafting_seats.try_borrow_mut() {
             drafting.remove(&self.1);
@@ -28590,6 +28624,14 @@ impl ExecutorFlowRuntime {
             .copied()
     }
 
+    /// Lets `slot`'s request go for good, as the gate does.
+    #[cfg(test)]
+    pub(crate) fn let_go_for_test(&self, slot: RequestSlotId) {
+        if let Some(tally) = &self.speculation {
+            tally.let_go_for_good(slot);
+        }
+    }
+
     /// Marks the load as fallen, so the next gate asks the executor for a coordinated probe, for the gate's tests.
     #[cfg(test)]
     pub(crate) fn ask_a_probe_for_test(&self) {
@@ -31218,15 +31260,15 @@ impl ExecutorFlowRuntime {
     }
 
     /// **How often room came back that no request's end tells of**: the device's gives ([`Self::device_room_gives`]) and the
-    /// seats the gate let go, whose draft records go back at once (ADR-0013 amendment of 2026-12-26). What a serve loop
+    /// seats the gate let go or whose drafts gave way ([`crate::room_hold`]), whose draft records go back at once (ADR-0013
+    /// amendments of 2026-12-26). What a serve loop
     /// compares to ask the head of its queue again: left to its retry of once a second, a client waited up to that long
     /// beside room that stood free.
     #[must_use]
     pub fn room_gives(&self) -> u64 {
-        let let_go = self
-            .speculation
-            .as_ref()
-            .map_or(0, |tally| tally.gate_let_go.get());
+        let let_go = self.speculation.as_ref().map_or(0, |tally| {
+            tally.gate_let_go.get() + tally.room_hold.gives.get()
+        });
         self.device_room_gives().saturating_add(let_go)
     }
 
@@ -32174,6 +32216,11 @@ impl ExecutorFlowRuntime {
                 });
             }
             let Some((wanted, room)) = short else {
+                if room_for == RoomFor::Request
+                    && let Some(tally) = &self.speculation
+                {
+                    tally.room_hold.note_seated();
+                }
                 if let Some(room) = &self.device_room {
                     room.want(false);
                     // the seat that was short found its room: a give on its way for it has landed
@@ -32406,6 +32453,20 @@ impl ExecutorFlowRuntime {
                     // **The other models of the device give their oldest idle room back** at their next safe point
                     // ([`Self::give_room_to_the_device`]); this request asks again when it is retried
                     self.want_device_room(Some(gap as u64));
+                    // **and the drafts of the seats that run give way at the next round boundary** ([`crate::room_hold`])
+                    if room_for == RoomFor::Request
+                        && let Some(tally) = &self.speculation
+                        && let Ok(executor) = self.executor.try_borrow()
+                    {
+                        // (only what the cache, the idle seats and the moves on their way leave open: asked again, they give)
+                        let bytes = executor.kv_block_bytes().unwrap_or(0);
+                        let others = idle.iter().map(|(_, frees)| *frees).sum::<usize>();
+                        let left = gap.saturating_sub(coming + cached_frees + others);
+                        tally.room_hold.note_short(
+                            bytes.saturating_mul(left as u64),
+                            std::time::Instant::now(),
+                        );
+                    }
                     if let Ok(mut short) = self.short_seats.try_borrow_mut() {
                         short.insert(slot.get(), 0);
                     }
@@ -33161,6 +33222,13 @@ impl ExecutorFlowRuntime {
         self.seat_short_said.set(short.map(|short| short.bytes));
         // then the model's own cached prefixes through the cache arm, and the other models of its device
         let (_, gave) = self.room_for_a_shortfall(RequestSlotId::new(u32::MAX), short);
+        // and where the cache gave nothing, the drafts of the seats that run, at the next round boundary ([`crate::room_hold`])
+        if !gave
+            && let Some(short) = short
+            && let Some(tally) = &self.speculation
+        {
+            tally.room_hold.note_short(short.bytes, now);
+        }
         // an idle context, never a live seat another model could spill: records are said as no amount, and a want of no
         // amount spills no live seat, so asking again for that would only spin.
         // **What answered is named** (AMD's tight cell of 2026-11-20: `seat_short .. gave=true` stood 7.2 s with no
@@ -34931,6 +34999,21 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 return Err(refusal);
             }
         };
+        // **the device promised the seat its draft records with its blocks**: a held seat drafts again, and of one let go for
+        // good the device is told once more, or it kept them for drafts that never come
+        if restored.is_some()
+            && let Some(tally) = &self.speculation
+        {
+            let held = tally.room_hold.forget(slot);
+            if tally.let_go(slot) {
+                executor.let_go_drafting(slot);
+            } else if held {
+                if let Ok(mut live) = tally.drafting_seats.try_borrow_mut() {
+                    live.insert(slot);
+                }
+                executor.resume_drafting(slot);
+            }
+        }
         drop(executor);
         let mut counts = self.swap_counts.get();
         if restored.is_none() {
@@ -35469,6 +35552,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
                     }
                 }
             }
+            self.drafts_give_way(tally, seats);
             // **Beside a prompt whose passes are cut no seat drafts** ([`SpeculationTally::hold_beside_a_cut_prompt`]),
             // decided as the break-even is: the executor is told, so the round rides the chain
             let (held, released) = tally.hold_beside_a_cut_prompt(seats);
@@ -36032,6 +36116,47 @@ pub(crate) fn copy_lengths(
 }
 
 impl ExecutorFlowRuntime {
+    /// **The drafts of a round's seats give way to a waiting request, and come back when nobody waits** ([`crate::room_hold`]):
+    /// a held seat is taken out of the seats that draft and steps on the chain.
+    fn drafts_give_way(&self, tally: &SpeculationTally, seats: &[RequestSlotId]) {
+        let Ok(mut executor) = self.executor.try_borrow_mut() else {
+            return;
+        };
+        let gain = |slot: RequestSlotId| tally.expected_rate(slot) * tally.yield_of(slot);
+        for slot in tally.room_hold.pass(seats) {
+            if tally.let_go_for_good(slot) {
+                executor.let_go_drafting(slot);
+            }
+        }
+        let drafting: Vec<(RequestSlotId, f64)> = {
+            let live = tally.drafting_seats.try_borrow();
+            let drafts =
+                |slot: &&RequestSlotId| live.as_ref().is_ok_and(|live| live.contains(slot));
+            let seats = seats.iter().filter(drafts);
+            seats.map(|slot| (*slot, gain(*slot))).collect()
+        };
+        let ask = |slot, held| executor.hold_drafting(slot, held);
+        let held = tally.room_hold.hold(&drafting, ask);
+        for slot in held {
+            if let Ok(mut live) = tally.drafting_seats.try_borrow_mut() {
+                live.remove(&slot);
+            }
+            executor.stop_drafting(slot);
+        }
+        let ask = |slot, held| executor.hold_drafting(slot, held);
+        let now = std::time::Instant::now();
+        if let Some(slot) = tally.room_hold.release(seats, now, gain, ask) {
+            if let Ok(mut live) = tally.drafting_seats.try_borrow_mut() {
+                live.insert(slot);
+            }
+            executor.resume_drafting(slot);
+            // (as behind a cut prompt: a lone chain naming the seat is over)
+            if tally.lone_chained.get() == Some(slot) {
+                tally.lone_chained.set(None);
+            }
+        }
+    }
+
     /// **The round gate's decision for a round over `seats`** (TF-P02-130,
     /// [`round_draft_lengths`]), or `None` where it leaves each request to decide alone: a round of
     /// one seat (a request alone pays the whole round, and its own price already says so), the

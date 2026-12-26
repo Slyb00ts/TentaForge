@@ -3382,12 +3382,12 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(91),
+        supported: AbiVersion(92),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
         table: "PluginTables",
-        expected: 2512,
+        expected: 2520,
         declared,
     };
     let mut malformed_group = with(18, 1360);
@@ -3575,7 +3575,10 @@ fn abi33_refuses_other_versions() {
         ("v89, 2512 bytes", with(89, 2512), mismatch(89)),
         ("v90, 2464 bytes", with(90, 2464), mismatch(90)),
         ("v90, 2512 bytes", with(90, 2512), mismatch(90)),
-        ("v91, 2464 bytes", with(91, 2464), size_mismatch(2464)),
+        // ABI 92 appends a word to group 22's table (`PluginTables` 2512 -> 2520 bytes)
+        ("v91, 2512 bytes", with(91, 2512), mismatch(91)),
+        ("v91, 2520 bytes", with(91, 2520), mismatch(91)),
+        ("v92, 2512 bytes", with(92, 2512), size_mismatch(2512)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3611,7 +3614,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(91, 2512).admit(), Ok(()));
+    assert_eq!(with(92, 2520).admit(), Ok(()));
 }
 
 #[test]
@@ -3742,7 +3745,7 @@ fn optional_group_wrappers_have_c_offsets() {
         std::mem::size_of::<OptionalApiTable<ModelArtifactLoadApi>>(),
         96
     );
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::align_of::<PluginTables>(), 8);
     assert_eq!(std::mem::offset_of!(PluginTables, struct_size), 0);
     assert_eq!(std::mem::offset_of!(PluginTables, abi_version), 8);
@@ -3891,7 +3894,7 @@ fn plugin_tables_append_the_identity_wrapper_at_1016() {
     // W03. Appended as the thirteenth optional table; every earlier offset is unchanged. The name
     // and the 1016 offset stay at ABI 11 to 16 because that is exactly what this test's subject
     // is: the fourteenth to eighteenth wrappers were appended after it and moved nothing.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::align_of::<PluginTables>(), 8);
     for (field, offset, expected) in [
         (
@@ -4005,7 +4008,7 @@ fn plugin_tables_append_the_model_execution_state_wrapper_at_1040() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // W03 at ABI 11. The fourteenth optional table, appended, with the thirteen function pointers
     // of its payload at the wrapper's own offsets.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_execution_state),
         1040
@@ -4111,7 +4114,7 @@ fn plugin_tables_append_the_serving_support_wrapper_at_1160() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // W03 at ABI 12 (ADR-0037). The fifteenth optional table, appended, with its three function
     // pointers at the wrapper's own offsets.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::offset_of!(PluginTables, serving_support), 1160);
     assert_eq!(
         std::mem::offset_of!(PluginTables, serving_support.present),
@@ -4158,7 +4161,7 @@ fn plugin_tables_append_the_serving_support_wrapper_at_1160() {
 #[test]
 fn plugin_tables_append_the_model_step_rows_wrapper_at_1200() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::offset_of!(PluginTables, model_step_rows), 1200);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_step_rows.present),
@@ -4190,7 +4193,7 @@ fn plugin_tables_append_the_model_step_rows_wrapper_at_1200() {
 #[test]
 fn plugin_tables_append_the_placement_capabilities_wrapper_at_1224() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(
         std::mem::offset_of!(PluginTables, placement_capabilities),
         1224
@@ -4255,7 +4258,7 @@ fn plugin_tables_append_the_placement_capabilities_wrapper_at_1224() {
 fn plugin_tables_append_the_weight_streaming_wrapper_at_1272() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 19 moved it from 1264 by the eight bytes group 18's table grew.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::offset_of!(PluginTables, weight_streaming), 1272);
     assert_eq!(
         std::mem::offset_of!(PluginTables, weight_streaming.present),
@@ -4318,7 +4321,7 @@ fn plugin_tables_append_the_weight_streaming_wrapper_at_1272() {
 fn plugin_tables_append_the_model_encode_wrapper_at_1336() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ADR-0043: group 20 is a pure append after group 19; ABI 19 moved it 1328 -> 1336.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::offset_of!(PluginTables, model_encode), 1336);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_encode.present),
@@ -4346,7 +4349,7 @@ fn plugin_tables_append_the_model_encode_wrapper_at_1336() {
 fn plugin_tables_append_the_tensor_graph_wrapper_at_1360() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ADR-0045: group 21 is a pure append after group 20; ABI 19 moved it 1352 -> 1360.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph), 1360);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_graph.present),
@@ -4378,7 +4381,7 @@ fn plugin_tables_append_the_tensor_graph_wrapper_at_1360() {
 fn plugin_tables_append_the_speculative_verify_wrapper_at_1392() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 20: group 22 is a pure append after group 21; the structure grows 1392 -> 1440.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(std::mem::offset_of!(PluginTables, speculative_verify), 1392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speculative_verify.reserved),
@@ -4424,29 +4427,29 @@ fn plugin_tables_append_the_speculative_verify_wrapper_at_1392() {
 fn plugin_tables_append_the_device_span_wrapper_at_1440() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 21: group 23 is a pure append after group 22; the structure grows 1440 -> 1472.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, device_span), 1456);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, device_span), 1464);
     assert_eq!(
         std::mem::offset_of!(PluginTables, device_span.reserved),
-        1460
+        1468
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, device_span.table), 1464);
+    assert_eq!(std::mem::offset_of!(PluginTables, device_span.table), 1472);
     for (field, offset, expected) in [
         (
             "span_model",
             std::mem::offset_of!(PluginTables, device_span.table.span_model),
-            1472,
+            1480,
         ),
         (
             "get_stage_ledger",
             std::mem::offset_of!(PluginTables, device_span.table.get_stage_ledger),
-            1480,
+            1488,
         ),
         // ABI 56 appends `plan_stage_working_set` to the table.
         (
             "plan_stage_working_set",
             std::mem::offset_of!(PluginTables, device_span.table.plan_stage_working_set),
-            1488,
+            1496,
         ),
     ] {
         assert_eq!(offset, expected, "DeviceSpanApi.{field} moved");
@@ -4463,16 +4466,16 @@ fn plugin_tables_append_the_device_span_wrapper_at_1440() {
 fn plugin_tables_append_the_compute_precision_wrapper_at_1472() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 22: group 24 is a pure append after group 23; the structure grows 1472 -> 1520.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, compute_precision), 1496);
-    assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1544);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, compute_precision), 1504);
+    assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1552);
     assert_eq!(
         std::mem::offset_of!(PluginTables, compute_precision.reserved),
-        1500
+        1508
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, compute_precision.table),
-        1504
+        1512
     );
     for (field, offset, expected) in [
         (
@@ -4481,22 +4484,22 @@ fn plugin_tables_append_the_compute_precision_wrapper_at_1472() {
                 PluginTables,
                 compute_precision.table.get_precision_capabilities
             ),
-            1512,
+            1520,
         ),
         (
             "plan_working_set_bytes",
             std::mem::offset_of!(PluginTables, compute_precision.table.plan_working_set_bytes),
-            1520,
+            1528,
         ),
         (
             "set_precision_plan",
             std::mem::offset_of!(PluginTables, compute_precision.table.set_precision_plan),
-            1528,
+            1536,
         ),
         (
             "get_precision_plan",
             std::mem::offset_of!(PluginTables, compute_precision.table.get_precision_plan),
-            1536,
+            1544,
         ),
     ] {
         assert_eq!(offset, expected, "ComputePrecisionApi.{field} moved");
@@ -4897,6 +4900,14 @@ fn speculative_verify_group_functions_and_predicates_are_one_row() {
             DrainingAdmission::Drain,
             None,
         ),
+        // ABI 92: a seat held or released; a release promises room.
+        (
+            GroupFunction::HoldDrafting,
+            386,
+            "hold_drafting",
+            DrainingAdmission::NewWork,
+            None,
+        ),
     ] {
         assert_eq!(function as u32, raw);
         assert_eq!(GroupFunction::from_raw(raw), Ok(function));
@@ -4925,6 +4936,7 @@ fn speculative_verify_group_functions_and_predicates_are_one_row() {
             GroupFunction::Draft,
             GroupFunction::VerifyCallRows,
             GroupFunction::LetGoDrafting,
+            GroupFunction::HoldDrafting,
         ]
     );
     assert_eq!(
@@ -5017,8 +5029,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 91);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(91));
+    assert_eq!(PLUGIN_ABI_VERSION, 92);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(92));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -5079,7 +5091,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
         ("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
         ("NegotiationOfferRepr", 272, 8),
-        ("PluginTables", 2512, 8),
+        ("PluginTables", 2520, 8),
         ("BackendApi", 80, 8),
         ("MemoryApi", 64, 8),
         ("QueuesEventsApi", 72, 8),
@@ -5132,8 +5144,8 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("TensorGraphApi", 24, 8),
         ("VerifyRunRepr", 40, 8),
         ("CommitVerifiedRepr", 24, 8),
-        ("OptionalApiTable<SpeculativeVerifyApi>", 64, 8),
-        ("SpeculativeVerifyApi", 56, 8),
+        ("OptionalApiTable<SpeculativeVerifyApi>", 72, 8),
+        ("SpeculativeVerifyApi", 64, 8),
         ("DeviceStageRepr", 32, 8),
         ("OptionalApiTable<DeviceSpanApi>", 40, 8),
         ("DeviceSpanApi", 32, 8),
@@ -5408,7 +5420,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         (mutable.size, mutable.align)
     );
     let tables = pinned[position("PluginTables")];
-    assert_eq!((tables.size, tables.align), (2512, 8));
+    assert_eq!((tables.size, tables.align), (2520, 8));
 }
 
 // ABI 10, the opened device identity report's admission (W13-W18).
@@ -7905,7 +7917,7 @@ fn every_abi_function_declares_what_a_draining_backend_owes_it() {
     }
     assert_eq!(
         new_work.len() + drain.len() + observation.len(),
-        212,
+        213,
         "the ABI's function count moved without this table moving with it"
     );
 
@@ -8005,7 +8017,7 @@ fn opened_identity_is_an_observation_and_the_function_count_is_126() {
         .iter()
         .map(|entry| entry.functions().len())
         .sum();
-    assert_eq!(count, 212);
+    assert_eq!(count, 213);
 }
 
 // ---- generations ---------------------------------------------------------------------------------------
@@ -16441,6 +16453,10 @@ impl TrustedModelTransport for OwnerScriptedAdapter {
         self.inner.let_go_drafting(seat)
     }
 
+    fn hold_drafting(&mut self, seat: &SeatContextRepr, held: bool) -> Result<u64, PluginRefusal> {
+        self.inner.hold_drafting(seat, held)
+    }
+
     fn get_speech_patches(
         &mut self,
         model: super::repr::ModelHandle,
@@ -24161,22 +24177,30 @@ fn speculative_verification_holds_on_the_fixture_in_both_hosting_modes() {
 /// 736e5e318): on a sealed fixture model's seat `let_go_drafting` answers `OK` in process and through the worker (the
 /// bridge carries opcode 139 rather than refusing the seat locally); refused `INVALID` by the backend it answers that
 /// refusal and leaves the adapter serving; refused `DEVICE_LOST` it answers the same terminal refusal in both modes and
-/// fences the adapter. The modes' answers agree word for word.
+/// fences the adapter. The modes' answers agree word for word. The same of `hold_drafting` (ABI 92, opcode 144), held and
+/// given back, whose answer is the bytes the fixture moved.
 ///
-/// **Mutation caught:** the bridge answering the word without crossing (the fixture's refusal never reached), or a
-/// terminal refusal rewritten on the way back.
+/// **Mutation caught:** the bridge answering a word without crossing (the fixture's refusal never reached, its bytes zero), or
+/// a terminal refusal rewritten on the way back.
 #[cfg(unix)]
 #[test]
 fn a_seat_let_go_crosses_and_keeps_its_refusal_in_both_modes() {
     let _lock = fixture::behaviour_lock();
     let drive = |adapter: &mut dyn WorkerTransport,
+                 held: Option<bool>,
                  refused: Option<Status>|
      -> (String, Option<PluginRefusal>) {
         let (model, workspace, context, _) = seal_a_fixture_model(adapter);
         let (seat, _) = seat_and_prefix(model, workspace, &context, 1, 0, 0);
-        let answer = adapter.let_go_drafting(&seat);
+        let answer = match held {
+            None => adapter.let_go_drafting(&seat).map(|()| 0),
+            Some(held) => adapter.hold_drafting(&seat, held),
+        };
         match refused {
-            None => assert_eq!(answer, Ok(()), "a seat let go"),
+            None => assert!(
+                matches!(&answer, Ok(bytes) if (*bytes > 0) == held.is_some()),
+                "{held:?}: {answer:?}"
+            ),
             Some(status) => assert!(
                 matches!(&answer, Err(refusal) if refusal.status() == status),
                 "refused {status:?}: {answer:?}"
@@ -24185,28 +24209,36 @@ fn a_seat_let_go_crosses_and_keeps_its_refusal_in_both_modes() {
         (
             format!(
                 "{:?} fenced={}",
-                answer.as_ref().map_err(PluginRefusal::code),
+                answer.as_ref().map_err(|refusal| refusal.code()),
                 adapter.terminally_fenced()
             ),
             answer.err(),
         )
     };
-    for refused in [None, Some(Status::INVALID), Some(Status::DEVICE_LOST)] {
+    let refusals = [None, Some(Status::INVALID), Some(Status::DEVICE_LOST)];
+    let words = [None, Some(true), Some(false)];
+    for (held, refused) in words
+        .into_iter()
+        .flat_map(|held| refusals.map(|refused| (held, refused)))
+    {
+        let word = held.map_or(GroupFunction::LetGoDrafting, |_| {
+            GroupFunction::HoldDrafting
+        });
         let behaviour = Behaviour {
-            refuse_function: refused.map(|_| GroupFunction::LetGoDrafting),
+            refuse_function: refused.map(|_| word),
             refuse_status: refused,
             ..Behaviour::conforming()
         };
         fixture::configure(behaviour);
         let mut adapter =
             InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted");
-        let (here, lost) = drive(&mut adapter, refused);
+        let (here, lost) = drive(&mut adapter, held, refused);
         fixture::configure(behaviour);
         let (core_stream, worker_thread) = spawn_worker(1, || {
             InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted")
         });
         let mut client = BridgeClient::new(core_stream, 1);
-        let (there, _) = drive(&mut client, refused);
+        let (there, _) = drive(&mut client, held, refused);
         let terminal = refused == Some(Status::DEVICE_LOST);
         if terminal {
             drop(client);
@@ -24219,7 +24251,7 @@ fn a_seat_let_go_crosses_and_keeps_its_refusal_in_both_modes() {
             worker_thread.finish(ExpectedExit::CleanShutdown, "worker served the let-go word");
         }
         fixture::configure(Behaviour::conforming());
-        assert_eq!(here, there, "the modes differ for {refused:?}");
+        assert_eq!(here, there, "the modes differ for {word:?} {refused:?}");
         assert_eq!(here.ends_with("fenced=true"), terminal, "{here}");
     }
 }
@@ -26405,28 +26437,28 @@ fn a_plan_frame_is_bounded_by_the_role_limit_and_the_frame() {
 fn plugin_tables_append_the_tensor_span_wrapper_at_1520() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 23: group 25 is a pure append after group 24; the structure grows 1520 -> 1560.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1544);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1552);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_span.reserved),
-        1548
+        1556
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, tensor_span.table), 1552);
+    assert_eq!(std::mem::offset_of!(PluginTables, tensor_span.table), 1560);
     for (field, offset, expected) in [
         (
             "span_tensor",
             std::mem::offset_of!(PluginTables, tensor_span.table.span_tensor),
-            1560,
+            1568,
         ),
         (
             "get_tensor_placement",
             std::mem::offset_of!(PluginTables, tensor_span.table.get_tensor_placement),
-            1568,
+            1576,
         ),
         (
             "get_tensor_links",
             std::mem::offset_of!(PluginTables, tensor_span.table.get_tensor_links),
-            1576,
+            1584,
         ),
     ] {
         assert_eq!(offset, expected, "TensorSpanApi.{field} moved");
@@ -26443,22 +26475,22 @@ fn plugin_tables_append_the_tensor_span_wrapper_at_1520() {
 fn plugin_tables_append_the_tensor_composition_wrapper_at_1560() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 24: group 26 is a pure append after group 25; the structure grows 1560 -> 1584.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, tensor_composition), 1584);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, tensor_composition), 1592);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_composition.reserved),
-        1588
+        1596
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_composition.table),
-        1592
+        1600
     );
     assert_eq!(
         std::mem::offset_of!(
             PluginTables,
             tensor_composition.table.get_tensor_composition
         ),
-        1600
+        1608
     );
     // ABI 25 appends group 27 exactly where group 26's wrapper ends: no padding between them.
     assert_eq!(
@@ -26472,19 +26504,19 @@ fn plugin_tables_append_the_tensor_composition_wrapper_at_1560() {
 fn plugin_tables_append_the_tensor_exchange_wrapper_at_1584() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 25: group 27 is a pure append after group 26; the structure grows 1584 -> 1608.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, tensor_exchange), 1608);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, tensor_exchange), 1616);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_exchange.reserved),
-        1612
+        1620
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_exchange.table),
-        1616
+        1624
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_exchange.table.join_tensor_group),
-        1624
+        1632
     );
     // ABI 26 appends group 28 exactly where group 27's wrapper ends: no padding between them.
     assert_eq!(
@@ -26498,36 +26530,36 @@ fn plugin_tables_append_the_tensor_exchange_wrapper_at_1584() {
 fn plugin_tables_append_the_cache_sharing_wrapper_at_1608() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 26: group 28 is a pure append after group 27; the structure grows 1608 -> 1656.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, cache_sharing), 1632);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, cache_sharing), 1640);
     assert_eq!(
         std::mem::offset_of!(PluginTables, cache_sharing.reserved),
-        1636
+        1644
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, cache_sharing.table),
-        1640
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, cache_sharing.table.publish_prefix),
         1648
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, cache_sharing.table.attach_prefix),
+        std::mem::offset_of!(PluginTables, cache_sharing.table.publish_prefix),
         1656
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, cache_sharing.table.drop_prefix),
+        std::mem::offset_of!(PluginTables, cache_sharing.table.attach_prefix),
         1664
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, cache_sharing.table.get_prefix_holding),
+        std::mem::offset_of!(PluginTables, cache_sharing.table.drop_prefix),
         1672
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, cache_sharing.table.get_prefix_holding),
+        1680
     );
     // ABI 59 appends `spill_prefix` to the table.
     assert_eq!(
         std::mem::offset_of!(PluginTables, cache_sharing.table.spill_prefix),
-        1680
+        1688
     );
     // ABI 27 appends group 29 exactly where group 28's wrapper ends: no padding between them.
     assert_eq!(
@@ -26541,26 +26573,26 @@ fn plugin_tables_append_the_cache_sharing_wrapper_at_1608() {
 fn plugin_tables_append_the_recurrent_snapshots_wrapper_at_1656() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 27: group 29 is a pure append after group 28; the structure grows 1656 -> 1688.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(
         std::mem::offset_of!(PluginTables, recurrent_snapshots),
-        1688
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, recurrent_snapshots.reserved),
-        1692
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, recurrent_snapshots.table),
         1696
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, recurrent_snapshots.table.set_snapshot_budget),
+        std::mem::offset_of!(PluginTables, recurrent_snapshots.reserved),
+        1700
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, recurrent_snapshots.table),
         1704
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, recurrent_snapshots.table.get_snapshot_store),
+        std::mem::offset_of!(PluginTables, recurrent_snapshots.table.set_snapshot_budget),
         1712
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, recurrent_snapshots.table.get_snapshot_store),
+        1720
     );
     // ABI 28 appends group 30 exactly where group 29's wrapper ends: no padding between them.
     assert_eq!(
@@ -26575,23 +26607,23 @@ fn plugin_tables_append_the_prefix_transfer_wrapper_at_1688() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 28: group 30 is a pure append after group 29; the structure grew 1688 -> 1720, and ABI 30
     // appended group 31 after it (1744).
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, prefix_transfer), 1720);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, prefix_transfer), 1728);
     assert_eq!(
         std::mem::offset_of!(PluginTables, prefix_transfer.reserved),
-        1724
+        1732
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, prefix_transfer.table),
-        1728
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, prefix_transfer.table.export_prefix),
         1736
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, prefix_transfer.table.import_prefix),
+        std::mem::offset_of!(PluginTables, prefix_transfer.table.export_prefix),
         1744
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, prefix_transfer.table.import_prefix),
+        1752
     );
     // ABI 30 appends group 31 exactly where group 30's wrapper ends: no padding between them.
     assert_eq!(
@@ -26605,20 +26637,20 @@ fn plugin_tables_append_the_prefix_transfer_wrapper_at_1688() {
 fn plugin_tables_append_the_greedy_rows_wrapper_at_1784() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 32: group 33 is a pure append after group 32; the structure grows 1784 -> 1816.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows), 1816);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows), 1824);
     assert_eq!(
         std::mem::offset_of!(PluginTables, greedy_rows.reserved),
-        1820
+        1828
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows.table), 1824);
+    assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows.table), 1832);
     assert_eq!(
         std::mem::offset_of!(PluginTables, greedy_rows.table.step_greedy),
-        1832
+        1840
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, greedy_rows.table.prefill_greedy),
-        1840
+        1848
     );
     // ABI 35 appends group 34's wrapper directly after it, with no padding between them.
     assert_eq!(
@@ -26631,15 +26663,15 @@ fn plugin_tables_append_the_greedy_rows_wrapper_at_1784() {
 #[test]
 fn plugin_tables_append_the_speech_synthesis_wrapper_at_1824() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, speech_synthesis), 1856);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, speech_synthesis), 1864);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_synthesis.table.get_voice),
-        1872
+        1880
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_synthesis.table.synthesize),
-        1880
+        1888
     );
     // ABI 36 appends group 35's wrapper directly after it, with no padding between them.
     assert_eq!(
@@ -26652,23 +26684,23 @@ fn plugin_tables_append_the_speech_synthesis_wrapper_at_1824() {
 #[test]
 fn plugin_tables_append_the_async_step_wrapper_at_1856() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, async_step), 1888);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, async_step), 1896);
     assert_eq!(
         std::mem::offset_of!(PluginTables, async_step.table.enqueue_step_rows),
-        1904
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, async_step.table.enqueue_encode_features),
         1912
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, async_step.table.poll_step),
+        std::mem::offset_of!(PluginTables, async_step.table.enqueue_encode_features),
         1920
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, async_step.table.collect_step),
+        std::mem::offset_of!(PluginTables, async_step.table.poll_step),
         1928
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, async_step.table.collect_step),
+        1936
     );
     // ABI 38 appends group 36's wrapper directly after it, with no padding between them.
     assert_eq!(
@@ -26681,11 +26713,11 @@ fn plugin_tables_append_the_async_step_wrapper_at_1856() {
 #[test]
 fn plugin_tables_append_the_tower_attachment_wrapper_at_1904() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, tower_attachment), 1936);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, tower_attachment), 1944);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tower_attachment.table.attach_tower),
-        1952
+        1960
     );
     // ABI 39 appends group 37's wrapper directly after it, with no padding between them.
     assert_eq!(
@@ -26698,14 +26730,14 @@ fn plugin_tables_append_the_tower_attachment_wrapper_at_1904() {
 #[test]
 fn plugin_tables_append_the_shared_graph_weights_wrapper_at_1928() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
     assert_eq!(
         std::mem::offset_of!(PluginTables, shared_graph_weights),
-        1960
+        1968
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, shared_graph_weights.table.share_graph_weights),
-        1976
+        1984
     );
     // ABI 41 appends group 38's wrapper directly after it, with no padding between them.
     assert_eq!(
@@ -26718,29 +26750,29 @@ fn plugin_tables_append_the_shared_graph_weights_wrapper_at_1928() {
 #[test]
 fn plugin_tables_append_the_seat_lifecycle_wrapper_at_1952() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, seat_lifecycle), 1984);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, seat_lifecycle), 1992);
     assert_eq!(
         std::mem::offset_of!(PluginTables, seat_lifecycle.table.acquire_seat),
-        2000
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, seat_lifecycle.table.retire_seat),
         2008
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, seat_lifecycle.table.get_seat_supply),
+        std::mem::offset_of!(PluginTables, seat_lifecycle.table.retire_seat),
         2016
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, seat_lifecycle.table.get_seat_supply),
+        2024
     );
     // ABI 53 appends `pin_seat` to the table.
     assert_eq!(
         std::mem::offset_of!(PluginTables, seat_lifecycle.table.pin_seat),
-        2024
+        2032
     );
     // ABI 56 appends `spill_seat` to the table.
     assert_eq!(
         std::mem::offset_of!(PluginTables, seat_lifecycle.table.spill_seat),
-        2032
+        2040
     );
     // ABI 42 appends group 39's wrapper right after it.
     assert_eq!(
@@ -26912,11 +26944,11 @@ fn a_refusal_record_is_admitted_only_within_its_bounds() {
 fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 53's `pin_seat` grows group 38's wrapper by 8, so this wrapper and every one after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, refusal_reason), 2040);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, refusal_reason), 2048);
     assert_eq!(
         std::mem::offset_of!(PluginTables, refusal_reason.table.get_refusal_reason),
-        2056
+        2064
     );
     // The wrapper is followed by group 40's directly (no padding between them), which ends the
     // structure exactly: no tail padding and no field after it.
@@ -26925,26 +26957,26 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
             + std::mem::size_of::<OptionalApiTable<super::api::RefusalReasonApi>>(),
         std::mem::offset_of!(PluginTables, speech_batch)
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, speech_batch), 2064);
+    assert_eq!(std::mem::offset_of!(PluginTables, speech_batch), 2072);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_batch)
             + std::mem::size_of::<OptionalApiTable<super::api::SpeechBatchApi>>(),
         std::mem::offset_of!(PluginTables, chained_greedy)
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, chained_greedy), 2088);
+    assert_eq!(std::mem::offset_of!(PluginTables, chained_greedy), 2096);
     assert_eq!(
         std::mem::offset_of!(PluginTables, chained_greedy)
             + std::mem::size_of::<OptionalApiTable<super::api::ChainedGreedyApi>>(),
         std::mem::offset_of!(PluginTables, sampled_rows)
     );
     // ABI 70's two words inside group 41's table move every wrapper after it by 16
-    assert_eq!(std::mem::offset_of!(PluginTables, sampled_rows), 2136);
+    assert_eq!(std::mem::offset_of!(PluginTables, sampled_rows), 2144);
     assert_eq!(
         std::mem::offset_of!(PluginTables, sampled_rows)
             + std::mem::size_of::<OptionalApiTable<super::api::SampledRowsApi>>(),
         std::mem::offset_of!(PluginTables, seat_image)
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, seat_image), 2184);
+    assert_eq!(std::mem::offset_of!(PluginTables, seat_image), 2192);
     assert_eq!(
         std::mem::offset_of!(PluginTables, seat_image)
             + std::mem::size_of::<OptionalApiTable<super::api::SeatImageApi>>(),
@@ -26953,14 +26985,14 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
     // Group 46 (ABI 66) begins exactly where ABI 54's group 44 wrapper ends: no padding between them.
     assert_eq!(
         std::mem::offset_of!(PluginTables, prefix_transfer_async),
-        2224
+        2232
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, prefix_transfer_async)
             + std::mem::size_of::<OptionalApiTable<super::api::PrefixTransferAsyncApi>>(),
         std::mem::offset_of!(PluginTables, disk_directory)
     );
-    assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2320);
+    assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2328);
     assert_eq!(
         std::mem::offset_of!(PluginTables, disk_directory)
             + std::mem::size_of::<OptionalApiTable<super::api::DiskDirectoryApi>>(),
@@ -26999,27 +27031,27 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
 fn plugin_tables_append_the_speech_window_wrapper_at_1744() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 31: group 32 is a pure append after group 31; the structure grows 1744 -> 1784.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, speech_window), 1776);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, speech_window), 1784);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_window.reserved),
-        1780
+        1788
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_window.table),
-        1784
-    );
-    assert_eq!(
-        std::mem::offset_of!(PluginTables, speech_window.table.encode_features),
         1792
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, speech_window.table.get_cross_region),
+        std::mem::offset_of!(PluginTables, speech_window.table.encode_features),
         1800
     );
     assert_eq!(
-        std::mem::offset_of!(PluginTables, speech_window.table.drop_cross),
+        std::mem::offset_of!(PluginTables, speech_window.table.get_cross_region),
         1808
+    );
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, speech_window.table.drop_cross),
+        1816
     );
     // Group 33 begins exactly where group 32's wrapper ends: no padding between them.
     assert_eq!(
@@ -27039,19 +27071,19 @@ fn plugin_tables_append_the_speech_window_wrapper_at_1744() {
 fn plugin_tables_append_the_batched_prefill_wrapper_at_1720() {
     // ABI 84's `verify_call_rows` grows group 22's wrapper by 8, so every wrapper after it moved by 8.
     // ABI 30: group 31 is a pure append after group 30; the structure grows 1720 -> 1744.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
-    assert_eq!(std::mem::offset_of!(PluginTables, batched_prefill), 1752);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2520);
+    assert_eq!(std::mem::offset_of!(PluginTables, batched_prefill), 1760);
     assert_eq!(
         std::mem::offset_of!(PluginTables, batched_prefill.reserved),
-        1756
+        1764
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, batched_prefill.table),
-        1760
+        1768
     );
     assert_eq!(
         std::mem::offset_of!(PluginTables, batched_prefill.table.prefill_rows),
-        1768
+        1776
     );
 }
 

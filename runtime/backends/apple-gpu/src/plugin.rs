@@ -2786,7 +2786,21 @@ pub fn speculative_verify_table() -> SpeculativeVerifyApi {
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
         let_go_drafting: Some(let_go_drafting),
+        hold_drafting: Some(hold_drafting),
     }
+}
+
+/// **ABI 92 `hold_drafting`**: no record moves, whatever is asked (`AppleBackend::hold_drafting`).
+extern "C" fn hold_drafting(seat: *const SeatContextRepr, held: u32, out: *mut u64) -> Status {
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if held > 1 {
+            return Status::INVALID;
+        }
+        finish(out, executor::chain_backend().hold_drafting(&seat))
+    })
 }
 
 /// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go (`AppleBackend::let_go_drafting`). The word

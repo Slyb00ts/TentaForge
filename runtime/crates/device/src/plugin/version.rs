@@ -775,7 +775,14 @@ use std::fmt;
 /// nothing committed, and the same window goes on, bit for bit. A mel window and `enqueue_encode_features` carry none, and
 /// the bridge sends none. No layout moves (`PluginTables` 2512 bytes) and no opcode is added (143); conformance check 73
 /// `tower-window-cut-admitted` (73 checks); ABI 90 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 91;
+///
+/// Version 92 (ADR-0013 amendment of 2026-12-26 on drafts that give way) appends to group 22 the word `hold_drafting` (id
+/// 386), mandatory with the group: the verify records a device keeps ahead for a live seat go back to its pool for a waiting
+/// request (`held = 1`) and are promised to the seat again where they fit (`held = 0`); the answer is the bytes moved, zero a
+/// hold that gave nothing (the seat drafts on) or a release without room (it stays held), both `OK`. `SpeculativeVerifyApi` grows 56 -> 64 and its wrapper
+/// 64 -> 72, so `PluginTables` grows 2512 -> 2520 and every group after 22 moves by 8; the bridge carries the word (opcode
+/// 144); conformance check 74 `hold-drafting-is-admitted` (74 checks); ABI 91 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 92;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

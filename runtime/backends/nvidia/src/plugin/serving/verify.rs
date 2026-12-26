@@ -517,6 +517,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// Forgets seat `seat`'s pending run (a release): the engine's real state is as it was before the run.
     pub(super) fn forget_pending(&mut self, seat: usize) {
         self.let_go_due.remove(&seat);
+        self.drafts_held.remove(&seat);
         if self.pending.remove(&seat).is_some() {
             self.engine.cancel_verify(seat as u32);
         }

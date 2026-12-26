@@ -1,0 +1,199 @@
+//! **The drafts of live requests give way to one that waits for room** (ADR-0013 amendment of 2026-12-26, ABI 92), over the
+//! whole runtime: `crate::room_hold` holds the rule's own tests.
+
+use super::speculation_policy::speculating_world;
+use super::*;
+
+/// The positions a seat's verify record takes.
+const RECORD: usize = 100;
+
+/// A script of `length` tokens that repeats nothing for long, then the end and what a run reads past it.
+fn text(seed: u32, length: u32) -> Vec<u32> {
+    let mut state = seed;
+    let mut tokens: Vec<u32> = (0..length)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % SCRIPT_END_OF_SEQUENCE
+        })
+        .collect();
+    tokens.push(SCRIPT_END_OF_SEQUENCE);
+    // (a run of drafts reaches past the end)
+    tokens.extend([0; 40]);
+    tokens
+}
+
+/// What a world of three requests over a pool of `budget` positions did.
+#[derive(Debug)]
+struct Seen {
+    texts: Vec<Vec<u32>>,
+    /// The rounds the third request waited, refused.
+    waited: usize,
+    /// Every `hold_drafting`, and how many positions were promised at most.
+    told: Vec<(u32, bool, u64)>,
+    promise: usize,
+}
+
+/// Two long requests, then a short third; `speculating` or not.
+fn three(budget: Option<usize>, speculating: bool) -> Seen {
+    let scripts = vec![text(3, 300), text(5, 300), text(1, 20)];
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .verifying()
+        .drafting_per_seat(vec![4; 3])
+        .pricing_rows(0.01)
+        .pricing_rounds(0.2)
+        .holding_lanes(8);
+    steps.budget = budget;
+    steps.verify_record = if speculating { RECORD } else { 0 };
+    let mut world = speculating_world(steps, 3, 400, speculating);
+    let request =
+        || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    for _ in 0..2 {
+        world.seat(&request()).expect("the pool holds two");
+    }
+    let (mut waited, mut seated, mut texts) = (0, false, Vec::new());
+    for _ in 0..4_000 {
+        if !seated {
+            match world.seat(&request()) {
+                Ok(_) => seated = true,
+                Err(ServingRefusal::KvPoolExhausted { .. }) => waited += 1,
+                Err(refusal) => panic!("the third request was refused: {refusal}"),
+            }
+        }
+        world.advance().expect("a round");
+        for answer in world.serving.take_answers() {
+            texts.push((answer.slot().get(), answer.committed_tokens().to_vec()));
+        }
+        if seated && world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let failures = world.serving.take_failures();
+    assert!(failures.is_empty(), "{failures:?}");
+    texts.sort();
+    let steps = world.steps.borrow();
+    Seen {
+        texts: texts.into_iter().map(|(_, text)| text).collect(),
+        waited,
+        told: steps.hold_told.clone(),
+        promise: steps
+            .reservations
+            .iter()
+            .map(|(_, positions)| *positions)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// **A request that lacks one seat's record waits a round, not for an answer to end**: one seat gives its record at the next
+/// boundary, the request is seated, and once its room is back the seat drafts again. Every text is that of speculation off.
+/// A pool that holds all three asks nobody; one whose records together do not close the gap keeps both seats drafting.
+///
+/// **Mutations.** Leave `note_short` out: the request waits for an answer to end. Give every record at once: two seats hold.
+/// Hold where the gap stays open: the last case is told a hold.
+#[test]
+fn a_request_that_lacks_one_seats_record_waits_a_round() {
+    let plain = three(None, false);
+    assert_eq!((plain.texts.len(), plain.waited), (3, 0));
+    let (promise, whole) = (plain.promise, 3 * (plain.promise + RECORD));
+
+    let free = three(Some(whole), true);
+    assert_eq!(free.texts, plain.texts);
+    assert_eq!((free.waited, free.told.len()), (0, 0), "{:?}", free.told);
+
+    let short = three(Some(whole - RECORD), true);
+    assert_eq!(short.texts, plain.texts);
+    assert!((1..=4).contains(&short.waited), "{}", short.waited);
+    let moved: Vec<bool> = short
+        .told
+        .iter()
+        .filter(|(_, _, bytes)| *bytes > 0)
+        .map(|(_, held, _)| *held)
+        .collect();
+    assert_eq!(moved, [true, false], "{:?}", short.told);
+
+    // two promises and their records, and less than a record beside the two: nothing the drafts give seats a third
+    let tight = 2 * (promise + RECORD) + RECORD / 2;
+    assert!(promise > 3 * RECORD, "{promise}");
+    let kept = three(Some(tight), true);
+    assert_eq!(kept.texts, plain.texts);
+    assert!(kept.waited > 32, "{}", kept.waited);
+    let still: i64 = kept
+        .told
+        .iter()
+        .filter(|(_, _, bytes)| *bytes > 0)
+        .map(|(_, held, _)| if *held { 1 } else { -1 })
+        .sum();
+    assert_eq!(still, 0, "{:?}", kept.told);
+}
+
+/// **A seat swapped out while its drafts are held comes back drafting, and one let go for good comes back let go**: its return
+/// promises its record with its blocks, so a hold that stood on would keep the record for a seat that steps plain.
+///
+/// **Mutation.** Leave the hold as it was at the return: the seat is told no `resume_drafting` and drafts nothing more.
+#[test]
+fn a_held_seat_comes_back_from_a_swap_drafting() {
+    let plain = three(None, false);
+    for let_go in [false, true] {
+        let scripts = vec![text(3, 300), text(5, 300), text(1, 20)];
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(scripts)
+            .verifying()
+            .drafting_per_seat(vec![4; 3])
+            .pricing_rows(0.01)
+            .pricing_rounds(0.2)
+            .holding_lanes(8)
+            .parking()
+            .strictly();
+        steps.budget = Some(3 * (plain.promise + RECORD) - RECORD);
+        steps.verify_record = RECORD;
+        let mut world = speculating_world(steps, 3, 400, true);
+        let request = || {
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")])
+        };
+        for _ in 0..2 {
+            world.seat(&request()).expect("the pool holds two");
+        }
+        let (mut seated, mut texts, mut swapped) = (false, Vec::new(), None);
+        for _ in 0..4_000 {
+            seated = seated || world.seat(&request()).is_ok();
+            world.advance().expect("a round");
+            for answer in world.serving.take_answers() {
+                texts.push((answer.slot().get(), answer.committed_tokens().to_vec()));
+            }
+            let held = world.steps.borrow().gave_way.first().copied();
+            // (the driver swaps at a boundary, where no seat waits for a commit)
+            let boundary = world
+                .steps
+                .borrow()
+                .verify_start
+                .iter()
+                .all(Option::is_none);
+            if let (Some(seat), 1, None, true) = (held, texts.len(), swapped, boundary) {
+                let slot = tenta_executor::slot::RequestSlotId::new(seat);
+                let stands = world.steps.borrow().content[seat as usize].len() as u64;
+                if let_go {
+                    world.runtime.let_go_for_test(slot);
+                }
+                assert!(world.runtime.swap_out(slot, stands).expect("a swap out"));
+                let back = world.runtime.swap_in(slot, 0).expect("a swap in");
+                assert_eq!(back, crate::ports::SwapIn::Restored);
+                let steps = world.steps.borrow();
+                assert!(steps.recorded.contains(&seat), "promised with its record");
+                assert_eq!(steps.let_go_told.contains(&seat), let_go);
+                assert_eq!(steps.drafting_told.last() == Some(&(seat, true)), !let_go);
+                swapped = Some((seat, steps.hold_told.len()));
+            }
+            if seated && world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let (_, told) = swapped.expect("a held seat was swapped");
+        assert!(world.serving.take_failures().is_empty());
+        texts.sort();
+        let texts: Vec<Vec<u32>> = texts.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, plain.texts);
+        // (nobody asks the device to release a hold it no longer knows)
+        assert_eq!(world.steps.borrow().hold_told.len(), told);
+    }
+}

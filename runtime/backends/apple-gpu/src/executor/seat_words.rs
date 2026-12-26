@@ -2069,6 +2069,13 @@ impl AppleBackend {
         self.engine_of_mut(model)?.let_go_drafting(index)
     }
 
+    /// **ABI 92's `hold_drafting`**: zero, no record moves. This backend does not give a live seat's verify records back yet, so
+    /// the host reads that holding the seat makes no room and leaves it drafting.
+    pub fn hold_drafting(&mut self, seat: &SeatContextRepr) -> AppleResult<u64> {
+        self.admit_seat(seat, GroupFunction::HoldDrafting)?;
+        Ok(0)
+    }
+
     /// **Ends each named seat's verify keeping a prefix of its rows** (ABI 20 group 22).
     pub fn commit_verified(
         &mut self,

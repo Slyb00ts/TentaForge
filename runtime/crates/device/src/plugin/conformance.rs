@@ -420,11 +420,14 @@ pub enum ConformanceCheck {
     /// without a budget, and refuses a budget on a mel window and on a queued one; the record of a window that stopped is a
     /// step in flight.
     TowerWindowCutAdmitted,
+    /// **Check 74 (ABI 92): a seat held is admitted as a seat word.** As check 68, for `hold_drafting`: a seat context naming
+    /// no workspace is refused, never fencing; with a predicate undeclared the host refuses the word as undeclared.
+    HoldDraftingIsAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 74] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -551,6 +554,8 @@ impl ConformanceCheck {
         Self::SpeechNoNumberAdmitted,
         // Check 73, appended in its turn (ABI 91).
         Self::TowerWindowCutAdmitted,
+        // Check 74, appended in its turn (ABI 92).
+        Self::HoldDraftingIsAdmitted,
     ];
 
     #[must_use]
@@ -645,6 +650,7 @@ impl ConformanceCheck {
             Self::SpeechPrefillPackedEqualsAlone => "speech-prefill-packed-equals-alone",
             Self::SpeechNoNumberAdmitted => "speech-no-number-admitted",
             Self::TowerWindowCutAdmitted => "tower-window-cut-admitted",
+            Self::HoldDraftingIsAdmitted => "hold-drafting-is-admitted",
         }
     }
 
@@ -1059,6 +1065,13 @@ impl ConformanceCheck {
                  vision tower; what IS checked is the host's admission of the budget. The walk between two segments is \
                  `tenta_schedule::tower_walk`, held by its own tests, and each backend whose tower stops keeps a permanent \
                  cut-versus-whole card test (ADR-0013 amendment of 2026-12-23 on a tower pass cut).",
+            ),
+            Self::HoldDraftingIsAdmitted => Some(
+                "that a held seat's records reach a waiting request and come back. The suite loads no model, so the word is \
+                 refused for its seat before the backend is reached. What IS checked: that it follows the declaration, that \
+                 the bridge carries it, and that nothing fences. The serving crate's tests hold when the host asks, and each \
+                 backend that keeps such records holds the promise's figures with a seat held (ADR-0013 amendment of \
+                 2026-12-26 on drafts that give way).",
             ),
             Self::LetGoDraftingIsAdmitted => Some(
                 "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
@@ -11006,6 +11019,32 @@ fn run_held<B>(
         } else {
             CheckOutcome::Unrefused
         },
+        not_applicable: None,
+    });
+    // **Check 74 (ABI 92)**: the word on a seat context naming no workspace.
+    let held_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let answer = adapter.hold_drafting(&seat, true);
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::SpeculativeVerify.bit());
+        serving_support_follows_declaration(
+            expected_predicates & mask == mask,
+            &answer,
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::HoldDraftingIsAdmitted,
+        outcome: held_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

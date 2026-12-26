@@ -3531,7 +3531,26 @@ pub(crate) fn speculative_verify_table() -> SpeculativeVerifyApi {
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
         let_go_drafting: Some(let_go_drafting),
+        hold_drafting: Some(hold_drafting),
     }
+}
+
+/// **ABI 92 `hold_drafting`**: the seat's drafts give way to a waiting request, or are promised again (`ServedModel::hold_drafting`).
+extern "C" fn hold_drafting(seat: *const SeatContextRepr, held: u32, out: *mut u64) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if held > 1 || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        finish(
+            out,
+            with_seat(&seat, GroupFunction::HoldDrafting, |served, _| {
+                served.hold_drafting(seat.slot, held == 1)
+            }),
+        )
+    })
 }
 
 /// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go for good. The seat is admitted as every group

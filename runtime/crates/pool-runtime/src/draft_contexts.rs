@@ -1178,6 +1178,8 @@ pub struct DraftContexts {
     /// **The seats whose request drafts nothing** ([`Self::leave_out`]): their promise asks the pool nothing and their
     /// passes open no context, until [`Self::take_in`].
     left_out: std::collections::HashSet<usize>,
+    /// **The seats whose drafts gave way to a waiting request** ([`Self::keep_fed`]): fed however long nobody asks them.
+    kept_fed: std::collections::HashSet<usize>,
     /// **The step the device's draft pass rounds a context's first position up to** ([`Self::reads_from_base`]); zero for a
     /// pass that knows no first position.
     base_step: usize,
@@ -1236,6 +1238,7 @@ impl DraftContexts {
             pinned_prefixes: HashMap::new(),
             deferred: HashMap::new(),
             left_out: std::collections::HashSet::new(),
+            kept_fed: std::collections::HashSet::new(),
             base_step: 0,
         })
     }
@@ -2084,8 +2087,26 @@ impl DraftContexts {
     /// Answers whether it held a context it let go now.
     pub fn let_go_for_good(&mut self, seat: usize) -> bool {
         let seats = self.seats();
+        self.kept_fed.remove(&seat);
         note_let_go(&mut self.feed, seats, seat);
         self.let_go(&[seat]) > 0
+    }
+
+    /// **`seat`'s drafts give way to a waiting request for a while** (ABI 92's `hold_drafting`): until `on` is false, its
+    /// release or its let-go no idle count and no chained step lets its context go, and it may chain at every step, so it
+    /// drafts from a context without a gap once the hold ends.
+    pub fn keep_fed(&mut self, seat: usize, on: bool) {
+        if on {
+            self.kept_fed.insert(seat);
+        } else {
+            self.kept_fed.remove(&seat);
+        }
+    }
+
+    /// Whether `seat`'s context is kept fed ([`Self::keep_fed`]).
+    #[must_use]
+    pub fn is_kept_fed(&self, seat: usize) -> bool {
+        self.kept_fed.contains(&seat)
     }
 
     /// **`seat`'s request drafts nothing** (the 3090's 32K prompt of 2026-12-11, refused 400 for the eight blocks its
@@ -2137,6 +2158,9 @@ impl DraftContexts {
         for &(seat, rows) in runs {
             if let Some(note) = self.feed.get_mut(seat) {
                 *note = after_pass(*note, rows, sequence);
+                if self.kept_fed.contains(&seat) {
+                    note.2 = 0;
+                }
             }
             if !feeds_drafter(&self.feed, seat, Some(0)) && !idle.contains(&seat) {
                 idle.push(seat);
@@ -2252,6 +2276,7 @@ impl DraftContexts {
             put(&mut self.since_ask, seat, NEVER_ASKED);
             put(&mut self.feed, seat, (false, false, 0));
             put(&mut self.chained, seat, 0);
+            self.kept_fed.remove(&seat);
             let _ = self.table.release(seat);
             self.give_ring(seat);
         }
@@ -2282,6 +2307,9 @@ impl DraftContexts {
         position: usize,
         in_flight: usize,
     ) -> Option<&'static str> {
+        if self.kept_fed.contains(&seat) {
+            return None;
+        }
         chain_refusal_of(
             self.held(seat),
             self.since_ask.get(seat).copied().unwrap_or(NEVER_ASKED),
@@ -3013,6 +3041,39 @@ mod tests {
         assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false).len(), 1);
         assert_eq!(contexts.held(0), None, "the idle seat kept its context");
         assert_eq!(contexts.held(1), Some(23), "the asking seat was let go");
+    }
+
+    /// **A seat whose drafts gave way keeps its context** (ABI 92, [`DraftContexts::keep_fed`]) past the idle passes, chains
+    /// though it has just asked, and goes by the idle rule again once the hold ends; its let-go and its release end the hold.
+    /// **Mutations caught:** the idle count kept while it is held; the hold outliving the seat; a chain refused.
+    #[test]
+    fn a_seat_whose_drafts_gave_way_keeps_its_context() {
+        let mut contexts = DraftContexts::new(2, 1024, 64).expect("contexts");
+        contexts.start_at(0, 0);
+        contexts.start_at(1, 0);
+        contexts.keep_fed(1, true);
+        for _ in 0..2 * DRAFTER_IDLE_PASSES {
+            contexts.note_pass(&[(0, 1), (1, 1)], false);
+        }
+        assert_eq!((contexts.held(0), contexts.held(1)), (None, Some(0)));
+        contexts.note_steps(&[1], false);
+        assert_eq!(contexts.chain_refusal(1, 0, 0), None);
+        contexts.keep_fed(1, false);
+        for _ in 0..DRAFTER_IDLE_PASSES {
+            assert!(contexts.held(1).is_some());
+            contexts.note_pass(&[(1, 1)], false);
+        }
+        assert_eq!(contexts.held(1), None);
+        for lets_go in [false, true] {
+            contexts.start_at(1, 0);
+            contexts.keep_fed(1, true);
+            if lets_go {
+                contexts.let_go_for_good(1);
+            } else {
+                contexts.release(1);
+            }
+            assert!(!contexts.is_kept_fed(1), "{lets_go}");
+        }
     }
 
     /// **A seat the host's gate let go goes at once** (ABI 86, [`DraftContexts::let_go_for_good`]): its context goes, it

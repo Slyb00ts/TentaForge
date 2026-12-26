@@ -14371,7 +14371,40 @@ pub fn speculative_verify_table() -> crate::plugin::api::SpeculativeVerifyApi {
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
         let_go_drafting: Some(let_go_drafting),
+        hold_drafting: Some(hold_drafting),
     }
+}
+
+/// **The fixture's seat held** (ABI 92): it moves one row of records either way, as a device with room for them does.
+extern "C" fn hold_drafting(seat: *const SeatContextRepr, held: u32, out: *mut u64) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::HoldDrafting;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        if held > 1 || !can_write(out) {
+            return Status::INVALID;
+        }
+        let context = match seat_context(seat, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let state = state();
+        if let Err(status) = admitted_workspace(
+            &state,
+            context.model,
+            context.workspace,
+            context.security,
+            context.device_incarnation,
+        ) {
+            return status;
+        }
+        drop(state);
+        match ffi::write_out_within_call(function, out, 4096) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
 }
 
 /// **The fixture's seat let go** (ABI 86): it feeds no drafter, so a seat it holds is let go with no effect.

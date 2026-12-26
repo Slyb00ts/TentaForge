@@ -196,6 +196,7 @@ pub mod reasoning;
 pub mod receive;
 pub mod replicas;
 pub mod request;
+mod room_hold;
 pub mod sampling;
 pub mod server;
 pub mod server_log;

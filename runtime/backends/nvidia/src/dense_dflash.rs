@@ -1629,6 +1629,7 @@ impl LayeredDrafter {
     ) {
         for &seat in seats {
             if self.contexts.held(seat).is_some()
+                && !self.contexts.is_kept_fed(seat)
                 && tenta_pool_runtime::draft_contexts::chained_step_lets_go(
                     self.asked_once.contains(&seat),
                     rows,

@@ -1151,6 +1151,16 @@ api_table! {
     /// out until its promise is given back (AMD) captures nothing of that prompt, and one that starts it again at the
     /// prompt's run from position zero feeds it until its idle rule, as before the word; no draft is asked of it.
     ///
+    /// **ABI 92: `hold_drafting`**, mandatory with the group: a request waits for room that the seat's drafts hold. `held = 1`
+    /// takes the verify records the backend keeps ahead for the seat out of its promise; the request goes on undrafted, and
+    /// its drafter context stays fed however long nobody asks it. `held = 0` promises them again where the budget holds them
+    /// beside every other promise. The out parameter is the bytes of records the word moved. After a hold zero says that
+    /// nothing was given and the seat drafts on (a backend that keeps no records ahead for a seat, or one whose verify still
+    /// waits for its commit), any other answer that it is held. After a release zero says that the seat stays held, any other
+    /// answer that it drafts again. A release that finds no room is `OK` and zero: it is no `BUSY` and writes no group 39
+    /// record, so nobody gives room for a draft. The hold ends with the request or with its `let_go_drafting`. No row of any
+    /// step changes.
+    ///
     /// **Complete on return**, as group 17 is: no event is minted and no token is an authorization.
     SpeculativeVerifyApi, "SpeculativeVerifyApi", FunctionGroup::SpeculativeVerify, {
         verify_rows: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<VerifyRunRepr>, SliceRepr<MutSliceRepr<f32>>, *mut u64) -> Status => GroupFunction::VerifyRows,
@@ -1159,6 +1169,7 @@ api_table! {
         draft: extern "C" fn(ExecutableHandle, *const SeatContextRepr, u32, MutSliceRepr<u32>, *mut u64) -> Status => GroupFunction::Draft,
         verify_call_rows: extern "C" fn(*const SeatContextRepr, *mut u64) -> Status => GroupFunction::VerifyCallRows,
         let_go_drafting: extern "C" fn(*const SeatContextRepr) -> Status => GroupFunction::LetGoDrafting,
+        hold_drafting: extern "C" fn(*const SeatContextRepr, u32, *mut u64) -> Status => GroupFunction::HoldDrafting,
     }
 }
 

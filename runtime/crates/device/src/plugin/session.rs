@@ -3456,6 +3456,18 @@ impl ExecutionFront {
         })
     }
 
+    /// **Takes a live seat's verify records for a waiting request, or gives them again (ABI 92, group 22)**: see
+    /// [`crate::plugin::hosting::TrustedModelTransport::hold_drafting`].
+    pub fn hold_drafting(
+        &self,
+        seat: &crate::plugin::repr::SeatContextRepr,
+        held: bool,
+    ) -> PluginResult<u64> {
+        self.session.call(GroupFunction::HoldDrafting, |adapter| {
+            adapter.hold_drafting(seat, held)
+        })
+    }
+
     /// **Runs each named speech seat's prompt (ABI 88, group 51)**: see
     /// [`crate::plugin::hosting::TrustedModelTransport::prefill_speech`].
     pub fn prefill_speech(

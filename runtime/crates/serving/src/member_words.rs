@@ -925,7 +925,7 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
 
     // **the drafter's break-even is read through** (the review of cda89ea68, Medium 3): the gate holds a seat undrafted
     // past it on a group across processes as on every other road; holding a seat is the leader's alone (its drafts and
-    // verifies are stated words), and `stop_drafting`, `resume_drafting` and `let_go_drafting` are not forwarded, as
+    // verifies are stated words), and `stop_drafting`, `resume_drafting`, `let_go_drafting` and `hold_drafting` are not forwarded, as
     // `open_request` is not (the members' drafters let a seat go by their idle rule)
     fn draft_break_even(&self) -> Option<tenta_schedule::planner::DraftBreakEven> {
         self.inner.draft_break_even()

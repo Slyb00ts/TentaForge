@@ -3824,6 +3824,21 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn dflash_keep_fed(&mut self, slot: usize, on: bool) {
+        match self {
+            Self::Dense(engine) => StepEngine::dflash_keep_fed(&mut **engine, slot, on),
+            Self::Stream(engine) => StepEngine::dflash_keep_fed(&mut **engine, slot, on),
+            Self::StreamSpan(engine) => StepEngine::dflash_keep_fed(&mut **engine, slot, on),
+            Self::StreamGroup(engine) => {
+                StepEngine::dflash_keep_fed(&mut engine.engine, slot, on);
+            }
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::dflash_keep_fed(rank, slot, on)),
+            _ => {}
+        }
+    }
+
     fn dflash_take_in(&mut self, slot: usize) {
         match self {
             Self::Card(engine) => StepEngine::dflash_take_in(&mut **engine, slot),

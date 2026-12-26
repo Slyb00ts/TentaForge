@@ -3087,6 +3087,13 @@ struct ScriptedSteps {
     drafting_told: Vec<(u32, bool)>,
     /// Every `let_go_drafting` (ABI 86), as the seat the device was told the gate let go.
     let_go_told: Vec<u32>,
+    /// **The positions of the budget the verify record of a promised seat takes** (`hold_drafting`, ABI 92), zero for none.
+    verify_record: usize,
+    /// The seats whose record stands, and those whose drafts gave way.
+    recorded: std::collections::BTreeSet<u32>,
+    gave_way: std::collections::BTreeSet<u32>,
+    /// Every `hold_drafting`: the seat, whether it was to hold, the bytes answered.
+    hold_told: Vec<(u32, bool, u64)>,
     /// Every `imported_tokens`, as the seat and the tokens it was told it stands at.
     imported: Vec<(u32, Vec<u32>)>,
     /// How many times the runtime asked for a coordinated probe ([`ModelStepExecutor::reprobe`]).
@@ -3711,6 +3718,10 @@ impl ScriptedSteps {
             break_even: None,
             drafting_told: Vec::new(),
             let_go_told: Vec::new(),
+            verify_record: 0,
+            recorded: std::collections::BTreeSet::new(),
+            gave_way: std::collections::BTreeSet::new(),
+            hold_told: Vec::new(),
             imported: Vec::new(),
             reprobes: 0,
             round_clock_restarts: 0,
@@ -4209,7 +4220,8 @@ impl ScriptedSteps {
         let records = self
             .records_per_seat
             .saturating_mul(taken)
-            .saturating_add(self.withheld_records);
+            .saturating_add(self.withheld_records)
+            .saturating_add(self.verify_record.saturating_mul(self.recorded.len()));
         self.budget.map(|budget| budget.saturating_sub(records))
     }
 
@@ -5124,6 +5136,26 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.let_go_told.push(slot.get());
     }
 
+    fn hold_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId, held: bool) -> u64 {
+        let seat = slot.get();
+        let moved = if held {
+            self.recorded.remove(&seat) && self.gave_way.insert(seat)
+        } else {
+            let promised: usize = self.promised.iter().sum();
+            let room = self
+                .beside_the_records()
+                .map_or(usize::MAX, |budget| budget.saturating_sub(promised));
+            room >= self.verify_record && self.gave_way.remove(&seat) && self.recorded.insert(seat)
+        };
+        let bytes = if moved {
+            self.verify_record as u64 * 64
+        } else {
+            0
+        };
+        self.hold_told.push((seat, held, bytes));
+        bytes
+    }
+
     fn imported_tokens(&mut self, slot: tenta_executor::slot::RequestSlotId, tokens: &[u32]) {
         self.imported.push((slot.get(), tokens.to_vec()));
     }
@@ -5719,10 +5751,22 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             if self.prices_rises && held > positions {
                 return Ok(Some((held, room.min(held.saturating_sub(1)))));
             }
-            let wanted = positions.saturating_sub(held);
+            let record =
+                if self.recorded.contains(&slot.get()) || self.gave_way.contains(&slot.get()) {
+                    0
+                } else {
+                    self.verify_record
+                };
+            let wanted = positions.saturating_sub(held).saturating_add(record);
             if wanted > room {
                 return Ok(Some((wanted, room)));
             }
+        }
+        if self.verify_record > 0 && positions == 0 {
+            self.recorded.remove(&slot.get());
+            self.gave_way.remove(&slot.get());
+        } else if self.verify_record > 0 && !self.gave_way.contains(&slot.get()) {
+            self.recorded.insert(slot.get());
         }
         self.reserve_record = None;
         if positions > 0
@@ -20324,6 +20368,7 @@ mod cached_room;
 mod chat_completions;
 mod decode_gap;
 mod device_lost;
+mod drafts_give_way;
 mod ending_requests;
 
 mod gathered_prompts;

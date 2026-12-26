@@ -3826,7 +3826,24 @@ pub fn speculative_verify_table() -> SpeculativeVerifyApi {
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
         let_go_drafting: Some(let_go_drafting),
+        hold_drafting: Some(hold_drafting),
     }
+}
+
+/// **ABI 92 `hold_drafting`**: no record moves, whatever is asked ([`executor::AmdBackend::hold_drafting`]).
+extern "C" fn hold_drafting(seat: *const SeatContextRepr, held: u32, out: *mut u64) -> Status {
+    core_ffi::guard(|| {
+        let seat = match model_in(seat) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if held > 1 {
+            return Status::INVALID;
+        }
+        answering(out, || {
+            on_model(seat.model.0.raw, |backend| backend.hold_drafting(&seat))
+        })
+    })
 }
 
 /// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go, so its model's drafters let it go now

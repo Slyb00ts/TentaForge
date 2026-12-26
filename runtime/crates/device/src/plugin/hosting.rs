@@ -1221,6 +1221,11 @@ pub trait TrustedModelTransport {
     /// its next pass boundary). `OK` with no effect where no drafter is attached.
     fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()>;
 
+    /// **The verify records of the live seat `seat` names go back to the pool for a waiting request** (ABI 92, group 22;
+    /// `held`), or are promised to it again where they fit. Answers the bytes moved: zero after a hold, nothing was given and
+    /// the seat drafts on; zero after a release, there is no room and it stays held. Admitted as [`Self::let_go_drafting`].
+    fn hold_drafting(&mut self, seat: &SeatContextRepr, held: bool) -> PluginResult<u64>;
+
     // ---- a seated speech model streamed a patch at a time (ABI 87 group 51) ------------------------
 
     /// **Answers what the loaded speech model is** (`get_speech_patches`), the sealed model and its load context as
@@ -8863,6 +8868,30 @@ impl TrustedModelTransport for InProcessAdapter {
             Ok(()) => Ok(()),
             Err(error) => Err(self.fenced_if_uncertain(error)),
         }
+    }
+
+    fn hold_drafting(&mut self, seat: &SeatContextRepr, held: bool) -> PluginResult<u64> {
+        let function = GroupFunction::HoldDrafting;
+        // a seat word without the live-ticket rule, as `let_go_drafting`: the promise changes, no row of a step does
+        self.require(function)?;
+        if self.post_callback_fenced {
+            return Err(PluginRefusal::WorkerLost {
+                incarnation: self.generation,
+            });
+        }
+        seat.admit(function)?;
+        self.admit_seat_owner(
+            seat.model,
+            seat.workspace,
+            seat.security,
+            seat.device_incarnation,
+            function,
+        )?;
+        let hold = self
+            .speculative_verify_table()?
+            .hold_drafting
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        self.model_state_out(function, 0_u64, |out| hold(seat, u32::from(held), out))
     }
 
     fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64> {

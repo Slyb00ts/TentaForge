@@ -347,6 +347,8 @@ pub enum Opcode {
     // An executable, a workspace context and the rows (slot, patch, noise, destination capacity); its reply every row's
     // answer and, in row order, the samples the row wrote.
     StepSpeechRows = 143,
+    // ABI 92's drafts that give way: a seat context and the flag; its reply the bytes moved (a `u64`).
+    HoldDrafting = 144,
 }
 
 /// Maximum encoded payload, excluding the four-byte frame prefix.
@@ -790,7 +792,7 @@ pub(crate) fn checked_frame_length(current: usize, additional: usize) -> PluginR
 }
 
 impl Opcode {
-    const ALL: [Opcode; 143] = [
+    const ALL: [Opcode; 144] = [
         Opcode::Create,
         Opcode::Destroy,
         Opcode::OpenDevice,
@@ -934,6 +936,7 @@ impl Opcode {
         Opcode::EncodeReference,
         Opcode::PrefillSpeech,
         Opcode::StepSpeechRows,
+        Opcode::HoldDrafting,
     ];
 
     fn from_raw(raw: u32) -> PluginResult<Self> {
@@ -1097,6 +1100,7 @@ impl Opcode {
             Self::StageSideRows => Some(GroupFunction::StageSideRows),
             Self::VerifyCallRows => Some(GroupFunction::VerifyCallRows),
             Self::LetGoDrafting => Some(GroupFunction::LetGoDrafting),
+            Self::HoldDrafting => Some(GroupFunction::HoldDrafting),
             Self::GetSpeechPatches => Some(GroupFunction::GetSpeechPatches),
             Self::EncodeReference => Some(GroupFunction::EncodeReference),
             Self::PrefillSpeech => Some(GroupFunction::PrefillSpeech),
@@ -5568,6 +5572,7 @@ fn function_bearing_refusal(opcode: Opcode) -> bool {
             | Opcode::StageSideRows
             | Opcode::VerifyCallRows
             | Opcode::LetGoDrafting
+            | Opcode::HoldDrafting
             | Opcode::GetSpeechPatches
             | Opcode::EncodeReference
             | Opcode::PrefillSpeech
@@ -11297,6 +11302,17 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         Ok(())
     }
 
+    fn hold_drafting(&mut self, seat: &SeatContextRepr, held: bool) -> PluginResult<u64> {
+        let function = GroupFunction::HoldDrafting;
+        // the worker admits the seat's owner, as `let_go_drafting`'s
+        self.admit_local(function)?;
+        seat.admit(function)?;
+        let mut encoder = Encoder::with_opcode(Opcode::HoldDrafting);
+        seat.encode(&mut encoder);
+        encoder.u32(u32::from(held));
+        self.call(Opcode::HoldDrafting, encoder)
+    }
+
     fn get_speech_patches(
         &mut self,
         model: ModelHandle,
@@ -13295,6 +13311,10 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
         }
         Opcode::VerifyCallRows | Opcode::LetGoDrafting => {
             SeatContextRepr::decode(decoder)?;
+        }
+        Opcode::HoldDrafting => {
+            SeatContextRepr::decode(decoder)?;
+            decoder.u32()?;
         }
         Opcode::GetSpeechPatches => {
             ModelHandle::decode(decoder)?;
@@ -16138,6 +16158,15 @@ fn dispatch(
             adapter
                 .let_go_drafting(&seat)
                 .and_then(|()| encode_reply_into(reply, &Unit))
+        }
+        Opcode::HoldDrafting => {
+            let seat = SeatContextRepr::decode(decoder)?;
+            let held = decoder.u32()?;
+            decoder.expect_end()?;
+            crate::plugin::hosting::admit_flag(held, GroupFunction::HoldDrafting)?;
+            adapter
+                .hold_drafting(&seat, held == 1)
+                .and_then(|moved| encode_reply_into(reply, &moved))
         }
         Opcode::VerifyCallRows => {
             let workspace = SeatContextRepr::decode(decoder)?;

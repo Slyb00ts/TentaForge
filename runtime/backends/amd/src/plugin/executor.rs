@@ -5225,6 +5225,14 @@ impl AmdBackend {
         self.resident_model(model_raw)?.let_go_drafting(seat.slot)
     }
 
+    /// **ABI 92's `hold_drafting`**: zero, no record moves. This backend does not give a live seat's verify records back yet, so
+    /// the host reads that holding the seat makes no room and leaves it drafting.
+    pub fn hold_drafting(&mut self, seat: &SeatContextRepr) -> AmdPluginResult<u64> {
+        self.fence(seat.device_incarnation)?;
+        self.admit_seat(seat, GroupFunction::HoldDrafting)?;
+        Ok(0)
+    }
+
     /// **ABI 20 group 22's `commit_verified`**: each named seat keeps the first `kept` positions of
     /// its verified run.
     pub fn commit_verified(
