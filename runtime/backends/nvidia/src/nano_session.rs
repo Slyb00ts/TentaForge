@@ -7,7 +7,7 @@
 use super::super::{
     NanoArenas, NanoScope, branches, error,
     products::{NanoTurn, PromptShape, ROWS_WORK, handoff_bytes},
-    tables,
+    tables, turned_down,
 };
 use super::{
     MODEL, NanoOperators, RowToken, UNSURE_ROWS, context::SparseContext, residual::ResidualSource,
@@ -171,6 +171,14 @@ impl NanoSession {
                     .ok_or("Nano vector budget exhausted")?;
             }
         }
+        let mut copies = 0;
+        for t in scope.tensors.iter().filter(|_| scope.turned_downs) {
+            let shape = t.nano_row_geometry().map_err(error)?;
+            if turned_down(&t.name, &shape) && scope.holds(t.span, t.offset) {
+                copies += super::super::products::turned_room(t.length as usize);
+            }
+        }
+        debit(&mut left, copies)?;
         tables::debit(&tables::encodings(scope, 0)?, &mut left)?;
         debit(&mut left, super::super::routed::work(prompt.rows))?;
         debit(&mut left, recurrence::WORK)?;

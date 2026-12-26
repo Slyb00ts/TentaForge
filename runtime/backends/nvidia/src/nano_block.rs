@@ -711,6 +711,8 @@ impl<'a> Planes<'a> {
         let invalid = || EngineError::from("invalid Nano block product");
         let scratch = &block.scratch;
         let few = block.few(matrices, tokens);
+        let turned = matrices.turned.as_ref();
+        let turned = turned.and_then(|t| Some((t, t.program(tokens)?)));
         let matrices = &matrices.list;
         let columns = matrices.first().ok_or_else(invalid)?.columns;
         let count = u32::try_from(tokens).map_err(|_| invalid())?;
@@ -827,6 +829,12 @@ impl<'a> Planes<'a> {
                 job.program = program;
                 job.words = vec![count];
                 job.reads = Reads::Halves;
+            } else if let (Some(_), Some((turned, program))) = (&floats, turned) {
+                // The copy that a few rows read has the bits of the file's rows.
+                job.weights = turned.weights()?;
+                job.launch = turned.grid;
+                job.program = program;
+                job.words = vec![turned.rows];
             } else if tokens == 1 {
                 // The decode program, whose bits the block programs repeat.
                 if floats.is_none() {

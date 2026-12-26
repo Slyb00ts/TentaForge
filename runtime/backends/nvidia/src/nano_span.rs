@@ -1956,6 +1956,7 @@ mod tests {
                 let plan = NanoSeatPlan {
                     coded_prompt: true,
                     coded_turns: true,
+                    turned_downs: false,
                     tries: true,
                     ends: Some(ends.to_vec()),
                     places: NanoSeatPlaces {

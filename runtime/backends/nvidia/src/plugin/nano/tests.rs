@@ -246,7 +246,7 @@ fn a_road_reads_codes_only_where_the_plan_asks_for_them() {
         };
         let coded = |plan: &[Role]| {
             let answers = resolve_plan(plan, RTX_3090).unwrap();
-            let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), &answers, None);
+            let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, RTX_3090), None);
             (answers[2], [seat.coded_prompt, seat.coded_turns])
         };
         for requirement in [Role::REQUIRED, Role::PREFERRED] {
@@ -271,8 +271,24 @@ fn a_road_reads_codes_only_where_the_plan_asks_for_them() {
         }
     }
     let answers = resolve_plan(&plan_with(&[]), RTX_3090).unwrap();
-    let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), &answers, None);
+    let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, RTX_3090), None);
     assert_eq!([seat.coded_prompt, seat.coded_turns], [false; 2]);
+}
+
+/// Only the GB10 keeps copies turned by columns, for decode rows whose products are exact.
+#[test]
+fn the_turned_copies_are_those_of_exact_decode_rows_on_the_gb10() {
+    let codes = Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, PLAN_INT16, [0; 4]);
+    for (target, plan, own) in [
+        (Some((12, 1)), plan_with(&[]), true),
+        (Some((12, 1)), plan_with(&[codes]), false),
+        (RTX_3090, plan_with(&[]), false),
+        (None, plan_with(&[]), false),
+    ] {
+        let answers = resolve_plan(&plan, target).unwrap();
+        let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, target), None);
+        assert_eq!(seat.turned_downs, own, "{target:?}");
+    }
 }
 
 /// The GB10 and a target nobody measured decode over 16-bit codes only where the plan requires them. A prompt has no such

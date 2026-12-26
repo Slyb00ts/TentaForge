@@ -7,14 +7,18 @@
 use super::NanoArenas;
 use super::side::SideRoad;
 use super::tables::{LaneTable, LaneTables};
-use super::{HEAD_LAYER, branches};
+use super::{HEAD_LAYER, branches, turned_down};
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
+use crate::emitter::kernels::nano_product::q8_columns::{
+    q8_columns, q8_columns_grid, q8_columns_pay, turn_q8, turn_q8_grid,
+};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
 use crate::emitter::kernels::nemochonk::int8::{
     self, Int8Codes, Int8Out, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form,
 };
 use crate::emitter::kernels::nemochonk::router::nano_router_rows;
+use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use crate::nano_attention::normalize;
@@ -70,6 +74,71 @@ struct Matrices {
     merged: Vec<Merged>,
     /// Those that a pass of two rows and more takes, for each number of rows. Every other matrix has its tiles.
     few: Vec<Vec<Merged>>,
+    /// The copy of the only matrix that a few decode rows read, where the card holds one.
+    turned: Option<Turned>,
+}
+
+/// The room of a matrix of `bytes` in the one buffer that holds every [`Turned`] copy of a card.
+pub(super) fn turned_room(bytes: usize) -> usize {
+    bytes.next_multiple_of(256)
+}
+
+/// A `Q8_0` matrix turned by columns beside the file's rows, and its programs for one token and more.
+struct Turned {
+    /// The buffer of all copies, and where this one lies in it.
+    copies: Arc<DeviceBuffer>,
+    at: usize,
+    bytes: usize,
+    programs: Vec<Arc<LoadedKernel>>,
+    grid: LaunchConfig,
+    rows: u32,
+}
+
+impl Turned {
+    /// Copy a matrix of the arena on its card, `at` bytes into the buffer of all copies.
+    fn copy(
+        arena: &DeviceBuffer,
+        (copies, at): (&Arc<DeviceBuffer>, usize),
+        modules: &ModuleMap,
+        matrix: &Product,
+    ) -> Result<Self, EngineError> {
+        let card = arena.card();
+        let target = target_of(card)?;
+        let load = |kernel: Result<PtxKernel, EmitError>| {
+            let kernel = kernel.map_err(|e| EngineError(format!("{e:?}")))?;
+            modules
+                .load(card, &kernel.descriptor, &kernel.image)
+                .map_err(|e| EngineError(e.to_string()))
+        };
+        let Product { columns, rows, .. } = *matrix;
+        let shape = "a Nano matrix that is not turned";
+        let bytes = matrix.bytes;
+        let [from, to] = [arena.view(matrix.start, bytes)?, copies.view(at, bytes)?];
+        let args = [Arg::View(&from), Arg::View(&to), Arg::U32(columns)];
+        load(turn_q8(target))?
+            .launch(&turn_q8_grid(columns, rows).ok_or(shape)?, &args, None)
+            .map_err(|e| EngineError(e.to_string()))?;
+        let programs = (1..=q8_columns_pay(columns)).map(|n| load(q8_columns(target, columns, n)));
+        Ok(Self {
+            copies: Arc::clone(copies),
+            at,
+            bytes,
+            programs: programs.collect::<Result<_, _>>()?,
+            grid: q8_columns_grid(columns, rows).ok_or(shape)?,
+            rows,
+        })
+    }
+
+    /// The copy.
+    fn weights(&self) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.copies.view(self.at, self.bytes)?)
+    }
+
+    /// The program of so many tokens, where reading by columns pays for them.
+    fn program(&self, tokens: usize) -> Option<&LoadedKernel> {
+        let program = self.programs.get(tokens.checked_sub(1)?)?;
+        Some(program.as_ref())
+    }
 }
 
 impl Matrices {
@@ -304,7 +373,22 @@ impl<'a> Group<'a> {
         let place = |rows: u32| start + 4 * rows as usize;
         let mut jobs = Vec::with_capacity(list.len());
         let mut row = 0;
-        for (i, matrix) in list.iter().enumerate() {
+        let turned = matrices.turned.as_ref();
+        if let Some((turned, function)) = turned.and_then(|t| Some((t, t.program(1)?))) {
+            row = turned.rows;
+            jobs.push(Job {
+                members: vec![0],
+                function,
+                grid: &turned.grid,
+                weights: turned.weights()?,
+                output: scratch.view(start, place(row) - start)?,
+                table: None,
+                word: row,
+                further: Vec::new(),
+                turns: None,
+            });
+        }
+        for (i, matrix) in list.iter().enumerate().skip(jobs.len()) {
             let end = row + matrix.rows;
             let merged = matrices.merged.iter().find_map(|launch| {
                 let at = launch.members.iter().position(|m| m.matrix == i)?;
@@ -539,6 +623,8 @@ impl NanoFeedForward {
         let mut programs: BTreeMap<_, block::Programs> = BTreeMap::new();
         let mut coded = BTreeMap::new();
         let mut blocks = BTreeMap::new();
+        // The layers whose down matrix is copied, each with its place in the one buffer of the copies, and that buffer's length.
+        let (mut copied, mut copies) = (Vec::new(), 0);
         let mut projections = BTreeMap::new();
         let mut largest = BRANCH_END;
         let router = nano_router_rows(target).map_err(|e| EngineError(format!("{e:?}")))?;
@@ -687,7 +773,12 @@ impl NanoFeedForward {
                     turns: None,
                 });
             }
-            Ok(Matrices { list, merged, few })
+            Ok(Matrices {
+                list,
+                merged,
+                few,
+                turned: None,
+            })
         };
         let layers = super::every_layer().end;
         let scores = arenas.part.last().then_some(None);
@@ -787,6 +878,9 @@ impl NanoFeedForward {
             let coded = names.iter().all(|name| integer(name));
             let codes = [prompt.codes.is_some() && coded, turns.is_some() && coded];
             let [up, down] = names;
+            let shape = tensors.iter().find(|t| t.name == down);
+            let shape = shape.and_then(|t| t.nano_row_geometry().ok());
+            let turned = arenas.turned_downs && shape.is_some_and(|g| turned_down(&down, &g));
             let up = product(up, Int8Out::Activated, codes)?;
             let down = product(down, Int8Out::Plain, codes)?;
             if [up.columns, up.rows, down.columns, down.rows]
@@ -795,6 +889,10 @@ impl NanoFeedForward {
                 return Err("invalid Nano product shapes".into());
             }
             let mut pair = [merge(vec![up])?, merge(vec![down])?];
+            if turned {
+                copied.push((id, copies));
+                copies += turned_room(pair[1].list[0].bytes);
+            }
             // The activation between them lies in FP32 where such a launch stores or reads it.
             for i in 0..pair[0].few.len() {
                 if pair.iter().any(|m| m.few[i].is_empty()) {
@@ -802,6 +900,18 @@ impl NanoFeedForward {
                 }
             }
             blocks.insert(id, pair);
+        }
+        if copies != 0 {
+            left = (copies as u64)
+                .checked_next_multiple_of(CLASS_GRANULE)
+                .and_then(|bytes| left.checked_sub(bytes))
+                .ok_or("insufficient Nano projection room")?;
+            let room = Arc::new(card.alloc(copies)?);
+            for (id, at) in copied {
+                let [_, down] = blocks.get_mut(&id).ok_or("missing Nano block")?;
+                let copy = Turned::copy(&arenas.buffers[0], (&room, at), &modules, &down.list[0])?;
+                down.turned = Some(copy);
+            }
         }
         let extra = (largest as u64).next_multiple_of(CLASS_GRANULE)
             - (WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE);

@@ -16,6 +16,8 @@ mod expert_rows;
 mod grid_rows;
 pub use grid_rows::product_table;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) mod q8_columns;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 mod q8_rows;
 
 /// Physical GGUF block width in bytes, consumed by a warp per iteration.

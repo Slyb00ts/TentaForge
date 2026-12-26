@@ -36,7 +36,7 @@ use crate::engine::{
 };
 use crate::nano_arena::{
     NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
-    SpanToken,
+    SpanToken, turns_downs,
 };
 use crate::nano_seats::{self, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
@@ -343,13 +343,21 @@ fn codes_a_turn(entry: &Role) -> bool {
         && (entry.encoding, entry.parameters) == (PLAN_INT16, [0; 4])
 }
 
-/// The seats that the answers to a plan ask for, over stages that end at `ends` where it is a span.
-fn seat_plan(places: NanoSeatPlaces, answers: &[Role], ends: Option<&[usize]>) -> NanoSeatPlan {
+/// The seats that the answers to a plan ask for on a card of `compute_capability`, over stages that end at `ends` where it is
+/// a span.
+fn seat_plan(
+    places: NanoSeatPlaces,
+    (answers, compute_capability): (&[Role], Option<(u32, u32)>),
+    ends: Option<&[usize]>,
+) -> NanoSeatPlan {
+    let coded_turns = answers.iter().any(codes_a_turn);
+    let target = compute_capability.and_then(|c| crate::engine::target_of_capability(c).ok());
     NanoSeatPlan {
         ends: ends.map(<[usize]>::to_vec),
         places,
         coded_prompt: answers.iter().any(codes_a_prompt),
-        coded_turns: answers.iter().any(codes_a_turn),
+        coded_turns,
+        turned_downs: target.is_some_and(|target| turns_downs(target, coded_turns)),
         // a plan that does not name the lanes leaves every seat one
         tries: crate::plugin::precision::verify_lanes(answers).is_none_or(|lanes| lanes > 0),
     }
@@ -519,7 +527,7 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
     })?;
     let answers =
         resolve_plan(&beside.plan, query.compute_capability).map_err(NvidiaRefusal::NotComputed)?;
-    let seat = seat_plan(places, &answers, None);
+    let seat = seat_plan(places, (&answers, query.compute_capability), None);
     let held = NanoHolding::of(&beside.manifest, &seat, (&[u64::MAX], u64::MAX))?;
     let [held] = held[..] else {
         return Err(unanswered("a price of no card"));
@@ -616,7 +624,7 @@ pub(crate) fn stage_working_parts(
     })?;
     let answers =
         resolve_plan(&beside.plan, query.compute_capability).map_err(NvidiaRefusal::NotComputed)?;
-    let seat = seat_plan(places, &answers, Some(ends));
+    let seat = seat_plan(places, (&answers, query.compute_capability), Some(ends));
     let cards = vec![u64::MAX; ends.len()];
     let held = NanoHolding::of(&beside.manifest, &seat, (&cards, u64::MAX))?;
     let stages = stage_layers(Some(ends));
@@ -804,7 +812,11 @@ impl CudaNanoLoad {
             copies: record_copies(cards.len()),
             grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
         };
-        let seat = seat_plan(places, answers, ends.as_deref());
+        let seat = seat_plan(
+            places,
+            (answers, Some(card.info().compute_capability)),
+            ends.as_deref(),
+        );
         let held = NanoHolding::of(manifest, &seat, (&free, host))?;
         for (stage, (held, room)) in held.iter().zip(&rooms).enumerate() {
             eprintln!(

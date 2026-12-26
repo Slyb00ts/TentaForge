@@ -282,6 +282,10 @@ mod tests {
             },
             coded_prompt: true,
             coded_turns,
+            turned_downs: crate::nano_arena::turns_downs(
+                crate::engine::target_of(&cards[0]).unwrap(),
+                coded_turns,
+            ),
             tries: true,
             ends,
         };

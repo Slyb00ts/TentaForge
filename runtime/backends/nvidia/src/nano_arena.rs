@@ -7,6 +7,7 @@
 use crate::driver::{
     CLASS_GRANULE, Card, CardInfo, DeviceBuffer, PinnedBuffer, host_available_memory,
 };
+use crate::emitter::kernels::nano_product::q8_columns::q8_turns;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::Target;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
     COMPONENT_METADATA, LineOrder, MAX_CHUNK_BYTES, ManifestTensorDescriptor, NANO_MTP_ALIGN,
-    NANO_MTP_BLOCK, NANO_MTP_TENSORS, NanoMtpHead, ResidentMetadataContext, chunk_hash,
-    nano_mtp_tensor_name, nemochonk_branches, turn_mxfp4_tiles,
+    NANO_MTP_BLOCK, NANO_MTP_TENSORS, NanoMtpHead, NanoRowGeometry, ResidentMetadataContext,
+    chunk_hash, nano_mtp_tensor_name, nemochonk_branches, turn_mxfp4_tiles,
 };
 use tenta_tensor_parallel::TensorParallelResult;
 use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload, nano_turns};
@@ -195,12 +196,29 @@ const fn turns_banks(target: Target, coded_turns: bool) -> bool {
     matches!(target, Target::Sm121a) && !coded_turns
 }
 
+/// Whether a plan's card holds a second copy of some down matrices, turned by columns, for its decode rows: those of
+/// [`turns_banks`], whose products are exact and bound by what they read.
+pub(crate) const fn turns_downs(target: Target, coded_turns: bool) -> bool {
+    turns_banks(target, coded_turns)
+}
+
+/// Whether a matrix is one that such a card copies: the `Q8_0` down projection of a dense layer or of a shared branch. The
+/// activation in front of it leaves a quarter of the values of the first and half of the second. A prompt reads the file's
+/// rows, since one of its rows is seldom zero where all the others are.
+fn turned_down(name: &str, shape: &NanoRowGeometry) -> bool {
+    let down = [".ffn_down.weight", ".ffn_down_shexp.weight"];
+    let [columns, rows] = [shape.columns, shape.rows].map(|n| u32::try_from(n).unwrap_or(0));
+    down.iter().any(|end| name.ends_with(end)) && shape.ggml_type == 8 && q8_turns(columns, rows)
+}
+
 /// What a session is priced from.
 #[derive(Clone, Copy)]
 struct NanoScope<'a> {
     tensors: &'a [ManifestTensorDescriptor],
     layout: &'a NanoRankLayout,
     part: &'a NanoPart,
+    /// Whether the card copies the matrices of [`turned_down`].
+    turned_downs: bool,
 }
 
 impl NanoScope<'_> {
@@ -278,6 +296,7 @@ impl NanoArenaUpload {
     fn finish(
         self,
         coded: [bool; 2],
+        turned_downs: bool,
         parts: impl IntoIterator<Item = NanoPart>,
     ) -> Result<Vec<NanoArenas>, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
@@ -299,6 +318,7 @@ impl NanoArenaUpload {
                     prompt,
                     turns: coded[1].then_some(Int8Codes::Sixteen),
                     turned: self.turns,
+                    turned_downs,
                     layout: Arc::clone(&layout),
                     part,
                     buffers: own,
@@ -334,6 +354,8 @@ pub struct NanoArenas {
     turns: Option<Int8Codes>,
     /// Whether the load turned the experts' down banks, those that `nano_turns` names.
     turned: bool,
+    /// Whether the seats' operators copy the matrices of [`turned_down`].
+    turned_downs: bool,
     /// Where the coordinator's F32 matrices that a binding asked about lie, and whether each holds BF16 values since.
     narrowed: Mutex<BTreeMap<u64, bool>>,
 }
@@ -411,6 +433,7 @@ impl NanoArenas {
             prompt: PromptShape::HEAD,
             turns,
             turned,
+            turned_downs: false,
             narrowed: Mutex::default(),
         })
     }
@@ -437,6 +460,7 @@ impl NanoArenas {
             tensors,
             layout: &self.layout,
             part: &self.part,
+            turned_downs: self.turned_downs,
         }
     }
 
@@ -560,6 +584,7 @@ mod tests {
             places: NanoSeatPlaces::alone(positions),
             coded_prompt: false,
             coded_turns: false,
+            turned_downs: false,
             tries: false,
             ends: None,
         }
@@ -713,6 +738,8 @@ pub struct NanoSeatPlan {
     pub coded_prompt: bool,
     /// Whether the products of a decode row read 16-bit ones (ADR-0050 amendment of 2026-12-23), which changes no price.
     pub coded_turns: bool,
+    /// Whether the card holds the copies of [`turns_downs`], which take room beside the weights.
+    pub turned_downs: bool,
     /// Whether rows may be taken back again, which takes a room for their inputs on every card and, on the first, one for the
     /// tokens of the head that drafts them.
     pub tries: bool,
@@ -796,6 +823,7 @@ impl NanoSeatPlan {
                     tensors: &manifest.tensors,
                     layout,
                     part: &part,
+                    turned_downs: self.turned_downs,
                 };
                 let after = NanoSession::workspace(scope, (&before.0, host), &self.places, prompt)?;
                 host = after.1;
@@ -1085,7 +1113,7 @@ impl NanoTargetUpload {
         }
         let cuts: Vec<_> = self.parts.iter().map(|part| part.part.clone()).collect();
         let coded = [self.plan.coded_prompt, self.plan.coded_turns];
-        let weights = self.upload.finish(coded, cuts)?;
+        let weights = self.upload.finish(coded, self.plan.turned_downs, cuts)?;
         let mut sessions = Vec::with_capacity(weights.len());
         for (weights, part) in weights.into_iter().zip(&self.parts) {
             let (device, host) = &part.before;
