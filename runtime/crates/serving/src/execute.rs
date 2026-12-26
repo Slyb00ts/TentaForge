@@ -5547,12 +5547,12 @@ impl AdapterModelStepExecutor {
             _ => PoisonedBy::Word,
         };
         for slot in slots {
-            self.poison(slot, "a word cut short after it began");
-            self.forget_slot(slot);
             self.poison_causes
                 .borrow_mut()
                 .entry(slot.get())
                 .or_insert_with(|| (cause.clone(), by));
+            self.poison(slot, "a word cut short after it began");
+            self.forget_slot(slot);
         }
     }
 
@@ -6592,6 +6592,11 @@ impl AdapterModelStepExecutor {
         let mut poisoned = self.poisoned.borrow_mut();
         if !poisoned.contains(&slot) {
             poisoned.push(slot);
+            // (the seat's next word names it, where no refusal of the backend's did)
+            self.poison_causes
+                .borrow_mut()
+                .entry(slot.get())
+                .or_insert_with(|| (why.to_owned(), PoisonedBy::Word));
             eprintln!(
                 "tenta serve seat_poisoned slot={} why={}",
                 slot.get(),
@@ -11710,17 +11715,6 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // **A batch nobody has claimed yet is still the batch**, as `decode_batched` rules: the
         // steps of the last one are taken over several turns, and a new one before they are would
         // run their seats twice. A run whose request moved on is settled and dropped.
-        let plain: Vec<BatchedStep> = runs
-            .iter()
-            .filter_map(|run| match run.tokens.as_slice() {
-                [token] => Some(BatchedStep {
-                    slot: run.slot,
-                    token: *token,
-                    position: run.position,
-                }),
-                _ => None,
-            })
-            .collect();
         let stale: Vec<RequestSlotId> = self
             .verified
             .iter()
@@ -11736,11 +11730,24 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             }
         }
         // A seat whose step a settled chain adopted (ABI 44) holds it here, so no verify round
-        // starts over a seat that already ran its next step.
-        let adopted = self.prepared.still_held(&plain).is_some();
+        // starts over a seat that already ran its next step. **On a seat that cannot rewind a drafted run's first token asks for
+        // its step too**: dropped, the seat stands past its request for good, and its answer ended in a 400 (Qwen4-35B-A3B on one
+        // RTX 3090, 2026-12-26: a copy of a seat whose drafts had given way, offered while the chain had run its next step)
+        let asked: Vec<BatchedStep> = runs
+            .iter()
+            .filter(|run| !self.rewinds || run.tokens.len() == 1)
+            .filter_map(|run| {
+                run.tokens.first().map(|token| BatchedStep {
+                    slot: run.slot,
+                    token: *token,
+                    position: run.position,
+                })
+            })
+            .collect();
+        let adopted = self.prepared.still_held(&asked).is_some();
         self.settle_dropped_ahead();
         if !self.verified.is_empty() || adopted {
-            if self.verified.is_empty() && self.prepared.holds_only_adopted_of(&plain) {
+            if self.verified.is_empty() && self.prepared.holds_only_adopted_of(&asked) {
                 self.prepared.answer_together();
                 self.verify_beside_adopted = true;
             }
@@ -14281,14 +14288,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         };
         // (a refusal moved nothing, which is what zero says of either)
         let moved = self.resources.execution().hold_drafting(&seat, held);
-        eprintln!(
-            "tenta serve drafts_{} slot={} bytes={}",
-            if held { "give_way" } else { "come_back" },
-            slot.get(),
-            moved
-                .as_ref()
-                .map_or_else(|refusal| format!("{refusal:?}"), u64::to_string)
-        );
+        // (a seat whose records find no room yet is asked again and again: nothing came back)
+        if held || !matches!(moved, Ok(0)) {
+            eprintln!(
+                "tenta serve drafts_{} slot={} bytes={}",
+                if held { "give_way" } else { "come_back" },
+                slot.get(),
+                moved
+                    .as_ref()
+                    .map_or_else(|refusal| format!("{refusal:?}"), u64::to_string)
+            );
+        }
         self.forget_slot(slot);
         moved.unwrap_or(0)
     }
@@ -36314,7 +36324,14 @@ fn plan_copies(
         }
         return;
     };
-    let held = |slot: RequestSlotId| tally.let_go(slot) || tally.undrafted(slot);
+    // (every hold that told the executor the seat drafts no more: a copy of a seat it still steps on the chain was verified over
+    // the step the chain had run)
+    let held = |slot: RequestSlotId| {
+        tally.let_go(slot)
+            || tally.undrafted(slot)
+            || tally.cut_held(slot)
+            || tally.room_hold.holds(slot)
+    };
     copying.retain(|slot| {
         let stays = chosen.contains_key(slot) || !seats.contains(slot);
         if !stays && held(*slot) {

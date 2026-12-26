@@ -5284,6 +5284,13 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         position: u64,
         tokens: usize,
     ) {
+        // (the chain would run the step the copy's verify begins with)
+        let told = self.drafting_told.iter().rfind(|told| told.0 == slot.get());
+        assert!(
+            told.is_none_or(|told| told.1),
+            "seat {} copies and was last told to draft no more",
+            slot.get()
+        );
         let said = (slot.get(), position, tokens);
         if self.copies_said.last() != Some(&said) {
             self.copies_said.push(said);

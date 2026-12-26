@@ -26,6 +26,9 @@ pub(crate) const LEAST_ROUNDS: u32 = 32;
 /// The rounds after which a held seat is let go for good.
 pub(crate) const MOST_ROUNDS: u32 = 256;
 
+/// The boundaries that pass before a held seat whose records found no room is asked for again.
+pub(crate) const ASKED_AGAIN_AFTER: u32 = 8;
+
 /// The seats held for a waiting request, and what is known of it.
 #[derive(Debug, Default)]
 pub(crate) struct RoomHold {
@@ -36,6 +39,8 @@ pub(crate) struct RoomHold {
     record_bytes: Cell<u64>,
     /// The held seats and the rounds each has been held.
     held: RefCell<BTreeMap<RequestSlotId, u32>>,
+    /// The boundaries left before a release is asked again ([`ASKED_AGAIN_AFTER`]).
+    pause: Cell<u32>,
     /// The holds so far: room came back that no request's end tells of.
     pub(crate) gives: Cell<u64>,
 }
@@ -148,16 +153,22 @@ impl RoomHold {
         if self.waits(now) {
             return None;
         }
+        if self.pause.get() > 0 {
+            self.pause.set(self.pause.get() - 1);
+            return None;
+        }
         let mut held = self.held.try_borrow_mut().ok()?;
         let slot = held
             .iter()
             .filter(|(slot, rounds)| **rounds >= LEAST_ROUNDS && seats.contains(slot))
             .map(|(slot, _)| *slot)
             .max_by(|a, b| gain(*a).total_cmp(&gain(*b)))?;
-        (ask(slot, false) > 0).then(|| {
-            held.remove(&slot);
-            slot
-        })
+        if ask(slot, false) == 0 {
+            self.pause.set(ASKED_AGAIN_AFTER);
+            return None;
+        }
+        held.remove(&slot);
+        Some(slot)
     }
 }
 
@@ -214,7 +225,7 @@ mod tests {
     /// first and one a boundary; one held for too long is let go.
     ///
     /// **Mutations caught:** a release beside a waiting request, in the round behind the hold, or without room; two at once; a
-    /// hold without an end.
+    /// hold without an end; the device asked at every boundary while it has no room.
     #[test]
     fn a_held_seat_comes_back_when_nobody_waits() {
         let drafting = seats(&[1.0, 2.0, 3.0]);
@@ -240,6 +251,10 @@ mod tests {
             "it waits"
         );
         assert_eq!(hold.release(&live, late, gain, |_, _| 0), None, "no room");
+        for _ in 0..ASKED_AGAIN_AFTER {
+            let asked = |_, _| panic!("asked again at once");
+            assert_eq!(hold.release(&live, late, gain, asked), None);
+        }
         assert_eq!(hold.release(&live, late, gain, |_, _| 100), Some(live[1]));
         assert!(hold.holds(live[0]) && !hold.holds(live[1]));
         // seated: nobody waits from then on

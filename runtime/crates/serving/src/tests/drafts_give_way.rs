@@ -31,11 +31,18 @@ struct Seen {
     /// Every `hold_drafting`, and how many positions were promised at most.
     told: Vec<(u32, bool, u64)>,
     promise: usize,
+    /// Every copy said: its seat and the position.
+    copies: Vec<(u32, u64)>,
 }
 
 /// Two long requests, then a short third; `speculating` or not.
 fn three(budget: Option<usize>, speculating: bool) -> Seen {
     let scripts = vec![text(3, 300), text(5, 300), text(1, 20)];
+    three_of(scripts, budget, speculating)
+}
+
+/// [`three`] with these texts.
+fn three_of(scripts: Vec<Vec<u32>>, budget: Option<usize>, speculating: bool) -> Seen {
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(scripts)
         .verifying()
@@ -82,6 +89,11 @@ fn three(budget: Option<usize>, speculating: bool) -> Seen {
             .map(|(_, positions)| *positions)
             .max()
             .unwrap_or(0),
+        copies: steps
+            .copies_said
+            .iter()
+            .map(|said| (said.0, said.1))
+            .collect(),
     }
 }
 
@@ -125,6 +137,34 @@ fn a_request_that_lacks_one_seats_record_waits_a_round() {
         .map(|(_, held, _)| if *held { 1 } else { -1 })
         .sum();
     assert_eq!(still, 0, "{:?}", kept.told);
+}
+
+/// **A seat whose drafts gave way copies off the chain** (Qwen4-35B-A3B on one RTX 3090, 2026-12-26: one of eight answers ended in a
+/// 400): the executor is told that it drafts again before a copy of it is verified, or the chain runs the step the copy begins with.
+/// Every scripted world holds that (`ScriptedSteps::verifies_copy`); this one has a held seat that copies. The texts are those of
+/// speculation off.
+///
+/// **Mutation.** Leave the held seats out of the holds `plan_copies` reads: the copy is said of a seat told to draft no more.
+#[test]
+fn a_held_seat_copies_off_the_chain() {
+    let texts = || {
+        let mut long = text(3, 40).repeat(8);
+        long.retain(|token| *token != SCRIPT_END_OF_SEQUENCE);
+        long.push(SCRIPT_END_OF_SEQUENCE);
+        long.extend([0; 40]);
+        vec![long.clone(), long, text(1, 20)]
+    };
+    let plain = three_of(texts(), None, false);
+    let whole = 3 * (plain.promise + RECORD);
+    let short = three_of(texts(), Some(whole - RECORD), true);
+    assert_eq!(short.texts, plain.texts);
+    let held = short.told.iter().find(|told| told.1 && told.2 > 0);
+    let held = held.expect("a seat gave way").0;
+    assert!(
+        short.copies.iter().any(|copy| copy.0 == held),
+        "{:?}",
+        short.copies
+    );
 }
 
 /// **A seat swapped out while its drafts are held comes back drafting, and one let go for good comes back let go**: its return

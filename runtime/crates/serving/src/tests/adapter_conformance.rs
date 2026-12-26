@@ -9965,6 +9965,77 @@ fn a_verify_run_over_a_plain_batched_step_takes_its_row_and_verifies_the_rest() 
     fixture.shutdown();
 }
 
+/// **A drafted run of a seat the chain ran one step ahead takes that step, on seats that cannot rewind** (Qwen4-35B-A3B on one RTX
+/// 3090, 2026-12-26): two greedy seats ride the chain, then a round of one plain run and one drafted run is offered while the chain
+/// holds both seats' next step. No verify starts over them, neither seat is given up, and both take their picks; the walk's further
+/// tokens are the seat's ordinary steps.
+///
+/// **Mutation caught.** Only the plain runs asked for what is held: the drafted seat's step is dropped untaken and its next word is
+/// refused, which names why.
+#[test]
+fn a_drafted_run_takes_the_step_the_chain_ran_ahead() {
+    use crate::execute::BatchedStep;
+    let vocab = 8_u32;
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 4);
+    executor.set_chained_greedy(true);
+    executor.set_rewinds(false);
+    let mut state = [(2_u32, 4_u64), (5, 9)];
+    for slot in slots {
+        executor.reserve_seat(slot, 64).expect("seat reserved");
+        executor.select_row_argmax(slot, true);
+        executor.open_request(slot, false);
+    }
+    for _ in 0..3 {
+        let steps: Vec<BatchedStep> = slots
+            .iter()
+            .zip(&state)
+            .map(|(slot, (token, position))| BatchedStep {
+                slot: *slot,
+                token: *token,
+                position: *position,
+            })
+            .collect();
+        executor.decode_batched(&steps).expect("the batch");
+        for (at, step) in steps.iter().enumerate() {
+            state[at] = (picked_token(&mut executor, step, false), step.position + 1);
+        }
+    }
+    assert!(executor.chain_in_flight().is_some());
+    let runs = [
+        crate::execute::DraftRun {
+            slot: slots[0],
+            position: state[0].1,
+            tokens: vec![state[0].0],
+        },
+        crate::execute::DraftRun {
+            slot: slots[1],
+            position: state[1].1,
+            tokens: vec![state[1].0, 1, 2],
+        },
+    ];
+    assert_eq!(executor.prepare_verify_batch(&runs).expect("an offer"), 0);
+    assert!(slots.iter().all(|slot| executor.holds_adopted(*slot)));
+    for (slot, (token, position)) in slots.into_iter().zip(state) {
+        let step = BatchedStep {
+            slot,
+            token,
+            position,
+        };
+        let next = picked_token(&mut executor, &step, false);
+        let after = BatchedStep {
+            slot,
+            token: next,
+            position: position + 1,
+        };
+        let _ = picked_token(&mut executor, &after, false);
+    }
+    for slot in slots {
+        executor.release_seat(slot).expect("released");
+    }
+    fixture.shutdown();
+}
+
 /// The two runs the verify-greedy witnesses below share: a drafted run on each of the two prompted seats.
 fn greedy_verify_runs(seats: [RequestSlotId; 2]) -> [crate::execute::DraftRun; 2] {
     [
