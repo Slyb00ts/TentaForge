@@ -167,6 +167,91 @@ fn a_held_seat_copies_off_the_chain() {
     );
 }
 
+/// **A seat whose drafts give way a second time while it still copies copies off the chain again**: two requests quote their own text
+/// for long, and a short third is asked for twice, each time where the pool lacks one seat's record. A seat that copies in every round,
+/// through the hold, the release and the next hold, was down as put back already. Every scripted world holds that a copy is said of no
+/// seat last told to draft no more. The texts are those of speculation off.
+///
+/// **Mutation.** Tell the executor of a held seat's copy only where the seat was not down as copying.
+#[test]
+fn a_seat_held_again_while_it_copies_is_put_back_again() {
+    let run = |speculating: bool| {
+        let mut long = text(3, 40).repeat(30);
+        long.retain(|token| *token != SCRIPT_END_OF_SEQUENCE);
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![long.clone(), long, text(1, 20)])
+            .verifying()
+            .drafting_per_seat(vec![4; 3])
+            .pricing_rows(0.01)
+            .pricing_rounds(0.2)
+            .holding_lanes(8);
+        steps.budget = Some(1 << 20);
+        steps.verify_record = if speculating { RECORD } else { 0 };
+        let mut world = speculating_world(steps, 3, 2_000, speculating);
+        let request = || {
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")])
+        };
+        for _ in 0..2 {
+            world.seat(&request()).expect("the pool holds two");
+        }
+        let first = world.steps.borrow().reservations.first().copied();
+        let promise = first.expect("the first promise").1;
+        let (mut asked, mut seated, mut texts) = (0, false, Vec::new());
+        for round in 0..8_000 {
+            let back = {
+                let steps = world.steps.borrow();
+                let moved = steps.hold_told.iter().rfind(|told| told.2 > 0);
+                moved.is_none_or(|told| !told.1)
+            };
+            if seated && asked < 2 && world.serving.in_flight() == 2 && back {
+                seated = false;
+            }
+            if !seated && round > 8 {
+                {
+                    // (the free seat reads its script from the start; the pool lacks one record beside the two and it)
+                    let mut steps = world.steps.borrow_mut();
+                    steps.answered[2] = 0;
+                    let promised: usize = steps.promised.iter().sum();
+                    steps.budget = Some(promised + promise + 2 * steps.verify_record);
+                }
+                match world.seat(&request()) {
+                    Ok(_) => (seated, asked) = (true, asked + 1),
+                    Err(ServingRefusal::KvPoolExhausted { .. }) => {}
+                    Err(refusal) => panic!("the third request was refused: {refusal}"),
+                }
+            }
+            if seated {
+                world.steps.borrow_mut().budget = Some(1 << 20);
+            }
+            world.advance().expect("a round");
+            for answer in world.serving.take_answers() {
+                texts.push((answer.slot().get(), answer.committed_tokens().to_vec()));
+            }
+            if world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let failures = world.serving.take_failures();
+        assert!(failures.is_empty(), "{failures:?}");
+        texts.sort();
+        let steps = world.steps.borrow();
+        let copies: Vec<u32> = steps.copies_said.iter().map(|said| said.0).collect();
+        (texts, steps.hold_told.clone(), copies)
+    };
+    let (plain, ..) = run(false);
+    let (texts, told, copies) = run(true);
+    assert_eq!((plain.len(), texts.len()), (4, 4), "{told:?}");
+    assert_eq!(texts, plain);
+    let holds = |slot: u32| {
+        let held = |told: &&(u32, bool, u64)| told.0 == slot && told.1 && told.2 > 0;
+        told.iter().filter(held).count()
+    };
+    let held = (0..2).find(|slot| holds(*slot) > 1);
+    let held = held.unwrap_or_else(|| panic!("no seat was held twice: {told:?}"));
+    let said = copies.iter().filter(|slot| **slot == held).count();
+    assert!(said > 32, "{said} copies of seat {held}");
+}
+
 /// **A seat swapped out while its drafts are held comes back drafting, and one let go for good comes back let go**: its return
 /// promises its record with its blocks, so a hold that stood on would keep the record for a seat that steps plain.
 ///

@@ -36341,7 +36341,9 @@ fn plan_copies(
     });
     for slot in chosen.keys() {
         let lone = tally.lone_chained.get() == Some(*slot);
-        if (lone || held(*slot)) && copying.insert(*slot) {
+        if lone || held(*slot) {
+            // (told at every copy: a seat released and held again while it copies is on the chain again)
+            copying.insert(*slot);
             executor.resume_drafting(*slot);
             if lone {
                 tally.lone_chained.set(None);
