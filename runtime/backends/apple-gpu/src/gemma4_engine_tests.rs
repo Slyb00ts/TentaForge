@@ -1998,6 +1998,7 @@ fn a_drafted_seat_let_go_and_restarted_in_place_is_fed_again() {
         None,
         "a seat held plain its idle passes is let go"
     );
+    assert!(engine.dflash_went_idle(0), "the idle rule is not named");
     // the same seat restarted in place from position zero
     let restart = prompt(99, length);
     prompt_pass_by_pass(&mut engine, &restart);
@@ -2006,6 +2007,13 @@ fn a_drafted_seat_let_go_and_restarted_in_place_is_fed_again() {
         Some(length),
         "the restarted prompt's context"
     );
+    assert!(!engine.dflash_went_idle(0), "a fed seat reads as idle");
+    // a context lost any other way is no idle seat's
+    if let Some(state) = engine.dflash_slot_mut() {
+        state.forget(0);
+    }
+    assert!(!engine.dflash_went_idle(0), "a lost context reads as idle");
+    prompt_pass_by_pass(&mut engine, &restart);
     let proposals = engine
         .dflash_draft(
             device,

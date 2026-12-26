@@ -2006,6 +2006,12 @@ impl AppleBackend {
                 return Ok(0);
             }
             if !engine.can_draft(index) {
+                // by design, and said so: the other sentence is a drafter that lost a seat it should have kept
+                if engine.drafter_went_idle(index) {
+                    return Err(AppleRefusal::NoEngine(
+                        "the drafter let this seat go by its idle rule, after the passes it waits without a draft",
+                    ));
+                }
                 return Err(AppleRefusal::NoEngine(
                     "the drafter does not know this seat's history",
                 ));

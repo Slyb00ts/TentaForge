@@ -936,6 +936,15 @@ pub(crate) trait DflashDrive: DrafterHost {
             .is_some_and(|state| state.let_go.get(seat).copied().unwrap_or(false))
     }
 
+    /// **Whether the idle rule let `seat`'s context go** ([`Self::dflash_note_pass`]): it holds none, and its decode passes
+    /// without a draft reached the rule's count. A seat whose context was lost any other way answers no.
+    fn dflash_went_idle(&self, seat: usize) -> bool {
+        self.dflash_slot().as_ref().is_some_and(|state| {
+            state.held_at(seat).is_none()
+                && !tenta_pool_runtime::draft_contexts::feeds_drafter(&state.feed, seat, Some(0))
+        })
+    }
+
     /// **Whether a pass of `runs` (`(seat, first)`) feeds the attached DFlash drafter**: one of its seats does
     /// ([`DflashState::feeds`]); a pass none of whose seats does captures no tap. Any other drafter, or none, answers yes.
     fn dflash_pass_feeds(&self, mut runs: impl Iterator<Item = (usize, usize)>) -> bool {

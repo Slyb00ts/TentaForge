@@ -3948,6 +3948,15 @@ mod imp {
             }
         }
 
+        /// Whether `seat`'s drafter context went by the idle rule, not by a fault.
+        pub(crate) fn drafter_went_idle(&self, seat: usize) -> bool {
+            match self {
+                Self::Hybrid(engine) => engine.dflash_went_idle(seat),
+                Self::Dense(engine) => engine.dflash_went_idle(seat),
+                _ => false,
+            }
+        }
+
         /// Starts the MTP head at `position` for `seat`, as an attach does.
         #[cfg(test)]
         pub(crate) fn start_head_at(&mut self, seat: usize, position: usize) {
@@ -5196,6 +5205,10 @@ mod imp {
         }
 
         pub(crate) fn can_draft(&self, _seat: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn drafter_went_idle(&self, _seat: usize) -> bool {
             match *self {}
         }
 
