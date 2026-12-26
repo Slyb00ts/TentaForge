@@ -15,8 +15,8 @@
 //! first. When the seat asks, that draft answers, if it is the one asked for; otherwise one runs.
 //!
 //! What a seat keeps on the device is one record of the pool's: the head's rows ([`RING_BYTES`]) and the room a verify's rows
-//! wait in. It is taken with the first draft and goes back with the request, or when the host's gate lets the seat go. **A pool
-//! short of it serves the seat without drafts.**
+//! wait in. It is taken with the promise a request begins with, or with its first draft where no seat had drafted before, and goes
+//! back with the request, or when the host's gate lets the seat go. **A pool short of it serves the seat without drafts.**
 
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
@@ -26,7 +26,7 @@ use tenta_pool_runtime::head_drafts::{
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::nano_price::{
     DRAFT_PASSES, MODEL_WIDTH, RING_BYTES, STEP_ROWS, VOCABULARY, WAITING_BYTES, WAITING_ROWS,
-    drafting_record_bytes,
+    drafting_record_bytes, extent_record_bytes,
 };
 use crate::refusal::{AppleRefusal, AppleResult};
 
@@ -203,6 +203,7 @@ impl NanoEngine {
     pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
         if let Some(own) = self.seats.get_mut(seat) {
             own.drafting.head.note_prompt_end(prompt_end);
+            own.prompt_end = prompt_end;
         }
     }
 
@@ -241,6 +242,50 @@ impl NanoEngine {
         own.drafting.ring = made.split_off(1);
         own.waiting.room = made;
         Ok(())
+    }
+
+    /// Whether `seat` holds no such record though requests verify drafts here, or a head proposes them.
+    pub(super) fn lacks_drafting(&self, seat: usize) -> bool {
+        (self.verifies || self.head.is_some()) && self.seats[seat].waiting.room.is_empty()
+    }
+
+    /// **Takes it for a request that begins**, whose drafts count again though the seat's last was let go, and answers whether the
+    /// seat lacks none.
+    pub(super) fn takes_drafting(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+    ) -> AppleResult<bool> {
+        let head = &mut self.seats[seat].drafting.head;
+        if head.is_let_go() {
+            head.begin();
+        }
+        if !self.lacks_drafting(seat) {
+            return Ok(true);
+        }
+        match self.own_drafting(device, seat) {
+            Err(refusal) if is_short(&refusal) => Ok(false),
+            made => made.map(|()| true),
+        }
+    }
+
+    /// The extents its room is.
+    pub(super) const fn drafting_extents(&self) -> usize {
+        drafting_record_bytes(self.page).div_ceil(extent_record_bytes(self.page)) as usize
+    }
+
+    /// Gives back the record of a seat whose rows it holds none of and whose head has read nothing, and answers whether there was one:
+    /// a request without drafts is served, one without extents waits.
+    pub(super) fn drop_an_unread_drafting(&mut self) -> AppleResult<bool> {
+        let unread = |own: &Seat| {
+            let waiting = &own.waiting;
+            let idle = waiting.rows == 0 && waiting.pending.is_none();
+            !waiting.room.is_empty() && idle && own.drafting.head.written() == 0
+        };
+        let Some(seat) = self.seats.iter().position(unread) else {
+            return Ok(false);
+        };
+        self.drop_drafting(seat).map(|()| true)
     }
 
     /// Gives that record back, but for a seat whose rows wait in it.

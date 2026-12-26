@@ -15,7 +15,8 @@
 //! and frees. The dense engine shares blocks alone. **The hybrid engine's recurrent state is no
 //! block** (ADR-0053): a handle of its seat is the blocks plus one snapshot page — the state and
 //! windows at exactly the handle's positions, in host memory this layer owns — and an attach is
-//! valid at exactly that position. Every publish on the encoder is a miss (its seats hold
+//! valid at exactly that position. NemoChonk Nano's handles are the same over extents of 2,048
+//! positions, the numbers in their `blocks` ([`crate::nano`]). Every publish on the encoder is a miss (its seats hold
 //! nothing).
 //!
 //! **A miss is an answer, not a refusal**: an engine that does not share, a seat holding fewer
@@ -32,42 +33,41 @@ use tenta_device::plugin::repr::{PrefixHoldingRepr, PrefixShareRepr, SeatContext
 /// publish past it is a miss, never an eviction this layer would have to choose.
 pub(super) const MAX_SHARED_PREFIXES: usize = 4096;
 
-/// **The grid a recurrent seat is snapshotted on** (`SnapshotStoreRepr::grid_positions`): the
-/// engine imposes none beyond whole cache blocks, because its passes are the host's chunks and a
-/// pass of one chunk is the same arithmetic whichever positions it starts at. The host publishes
-/// on its own chunk grid, and a hit is bit-identical to a miss on that grid (the real-model test).
-pub(super) const SNAPSHOT_GRID_POSITIONS: u64 = crate::placement::METAL_BLOCK_POSITIONS;
-
-/// **One snapshot page**: a recurrent seat's state and windows at one position, in host memory. It
-/// is zeroed when it goes, so one tenant's state is never left for another's allocation to find.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct SnapshotPage(Vec<u8>);
+/// **One snapshot page**: a recurrent seat's state and windows at one position, in host memory or in a
+/// buffer a pass of the device wrote. It is zeroed when it goes, so one tenant's state is never left
+/// for another's allocation to find.
+pub(super) enum SnapshotPage {
+    Copied(Vec<u8>),
+    Kept(crate::platform::PlatformBuffer),
+}
 
 impl SnapshotPage {
-    pub(super) const fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.0
+        match self {
+            Self::Copied(own) => own,
+            Self::Kept(own) => own.bytes(),
+        }
     }
 }
 
 impl std::fmt::Debug for SnapshotPage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "SnapshotPage({} bytes)", self.0.len())
+        write!(formatter, "SnapshotPage({} bytes)", self.bytes().len())
     }
 }
 
 impl Drop for SnapshotPage {
     fn drop(&mut self) {
-        self.0.fill(0);
+        // a device's buffer is zeroed as every other
+        if let Self::Copied(own) = self {
+            own.fill(0);
+        }
     }
 }
 
 /// **One published prefix handle**: the physical blocks it holds a reference on, in order, how many
 /// positions they cover, and who may attach it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct SharedPrefix {
     pub(super) blocks: Vec<u32>,
     pub(super) positions: u64,
@@ -142,7 +142,7 @@ impl AppleBackend {
                 "a prefix handle the host already published",
             ));
         }
-        if !record.engine.shares_prefixes()
+        if !record.engine.gives_handles()
             || record.shares.len() >= MAX_SHARED_PREFIXES
             || record.engine.verify_pending(seat)
         {
@@ -167,21 +167,38 @@ impl AppleBackend {
         }
         // **A seat that folds a recurrence is published only where it stands** (ADR-0053): its
         // state is the fold of every position it took, so a seat past `positions` holds the
-        // state of a later one. The page is taken before the blocks are shared, so a store that
+        // state of a later one, unless a pass kept the one there as it read on. The page is taken before the blocks are shared, so a store that
         // cannot give one leaves nothing shared.
         let mut page = None;
         let mut charged = 0;
         if record.engine.folds_recurrence() {
-            if figures.held_positions != share.positions
-                || !share.positions.is_multiple_of(SNAPSHOT_GRID_POSITIONS)
+            if !share
+                .positions
+                .is_multiple_of(record.engine.snapshot_grid())
+                || !record.engine.gives_snapshot(seat, share.positions)
             {
                 return Ok(0);
             }
-            match record.engine.snapshot_record_bytes() {
+            let record_bytes = record.engine.snapshot_record_bytes();
+            let room = match record_bytes {
                 // the operator's zero switches snapshots off whatever holds them
-                Some(_) if record.snapshot_budget == 0 => return Ok(0),
+                Some(_) => record.snapshot_budget != 0,
+                // the host's store, held to its budget
+                None => {
+                    let page_bytes = record.engine.snapshot_page_bytes().max(1) as u64;
+                    let pages = SharedPrefix::pages(&record.shares) as u64;
+                    pages < record.snapshot_budget / page_bytes
+                }
+            };
+            if !room {
+                return Ok(0);
+            }
+            if let Some(kept) = record.engine.take_kept_snapshot(seat, positions) {
+                charged = record_bytes.unwrap_or(0);
+                page = Some(SnapshotPage::Kept(kept));
+            } else {
                 // under the pool's budget the page is a record of it: no room is a miss
-                Some(bytes) => {
+                if let Some(bytes) = record_bytes {
                     let Some(device) = self
                         .models
                         .get(&model)
@@ -189,29 +206,18 @@ impl AppleBackend {
                     else {
                         return Ok(0);
                     };
-                    if record
-                        .engine
-                        .hold_snapshot_record(&device.device, bytes)
-                        .is_err()
-                    {
+                    let held = record.engine.hold_snapshot_record(&device.device, bytes);
+                    if held.is_err() {
                         return Ok(0);
                     }
                     charged = bytes;
                 }
-                // the host's store, held to its budget
-                None => {
-                    let page_bytes = record.engine.snapshot_page_bytes().max(1) as u64;
-                    let room = record.snapshot_budget / page_bytes;
-                    if (SharedPrefix::pages(&record.shares) as u64) >= room {
-                        return Ok(0);
+                match record.engine.snapshot_state(seat) {
+                    Ok(state) => page = Some(SnapshotPage::Copied(state)),
+                    Err(error) => {
+                        record.engine.release_snapshot_record(charged)?;
+                        return Err(error);
                     }
-                }
-            }
-            match record.engine.snapshot_state(seat) {
-                Ok(state) => page = Some(SnapshotPage::new(state)),
-                Err(error) => {
-                    record.engine.release_snapshot_record(charged)?;
-                    return Err(error);
                 }
             }
         }
@@ -283,7 +289,7 @@ impl AppleBackend {
             .get(&device_handle)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Device))?
             .device;
-        if !record.engine.shares_prefixes() {
+        if !record.engine.gives_handles() {
             return Ok(0);
         }
         if record.engine.seat_figures(seat)?.held_blocks != 0 {
@@ -292,9 +298,11 @@ impl AppleBackend {
             ));
         }
         match &held.page {
-            Some(page) => record
-                .engine
-                .attach_state(device, seat, &blocks, page.bytes())?,
+            Some(page) => {
+                record
+                    .engine
+                    .attach_state(device, seat, positions, &blocks, page.bytes())?;
+            }
             None => record
                 .engine
                 .adopt_prefix(device, seat, positions, &blocks)?,
@@ -345,12 +353,10 @@ impl AppleBackend {
             .engines
             .get(&model)
             .ok_or(AppleRefusal::NoEngine("no engine for this model"))?;
-        let blocks = record
-            .shares
-            .get(&share.handle)
-            .map(|held| held.blocks.as_slice())
-            .unwrap_or_default();
-        let (handle, seat) = record.engine.prefix_holding(blocks, seat);
+        let held = record.shares.get(&share.handle);
+        let (blocks, charged) =
+            held.map_or((&[][..], 0), |held| (held.blocks.as_slice(), held.charged));
+        let (handle, seat) = record.engine.prefix_holding(blocks, charged, seat);
         Ok(PrefixHoldingRepr {
             struct_size: std::mem::size_of::<PrefixHoldingRepr>(),
             handle_freeable: handle as u64,

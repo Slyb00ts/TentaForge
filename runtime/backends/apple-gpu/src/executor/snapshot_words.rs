@@ -13,7 +13,7 @@
 //! Both words name a seat context and act on its workspace; which of its seats is named is not read
 //! (the ABI's rule, as group 16's budget and ledger).
 
-use super::share_words::{SNAPSHOT_GRID_POSITIONS, SharedPrefix};
+use super::share_words::SharedPrefix;
 use super::{AppleBackend, AppleHandleKind, AppleRefusal, AppleResult};
 
 use tenta_device::plugin::groups::GroupFunction;
@@ -34,6 +34,7 @@ impl AppleBackend {
         if SharedPrefix::pages(&record.shares) != 0 {
             return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
         }
+        record.engine.keep_snapshots(bytes != 0)?;
         record.snapshot_budget = bytes;
         Ok(())
     }
@@ -79,14 +80,21 @@ impl AppleBackend {
             page_bytes,
             pages,
             held: SharedPrefix::pages(&record.shares) as u64,
-            grid_positions: SNAPSHOT_GRID_POSITIONS,
+            grid_positions: record.engine.snapshot_grid(),
             residence,
-            // the promise the host cuts a prompt's last snapshot by, for this load alone
-            flags: if record.engine.standing_cut_exact(record.chunk) {
-                SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT
-            } else {
-                0
-            },
+            // the promise the host cuts a prompt's last snapshot by, for this load alone, and whether it needs no cut
+            flags: [
+                (
+                    record.engine.standing_cut_exact(record.chunk),
+                    SnapshotStoreRepr::FLAG_STANDING_CUT_EXACT,
+                ),
+                (
+                    record.engine.snapshots_in_pass(),
+                    SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS,
+                ),
+            ]
+            .into_iter()
+            .fold(0, |flags, (set, own)| if set { flags | own } else { flags }),
         })
     }
 }

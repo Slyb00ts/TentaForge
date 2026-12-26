@@ -16294,6 +16294,18 @@ fn nemochonk_nano_mxfp4_drafts_with_its_own_head() {
 }
 
 #[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
+fn nemochonk_nano_mxfp4_goes_on_from_a_cut() {
+    nemochonk_snapshots::goes_on_from_a_cut(&nemochonk_group31::MXFP4);
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
+fn nemochonk_nano_iq2_xxs_goes_on_from_a_cut() {
+    nemochonk_snapshots::goes_on_from_a_cut(&nemochonk_group31::IQ2_XXS);
+}
+
+#[test]
 #[ignore = "a clock: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
 fn nemochonk_nano_mxfp4_prompt_clock() {
     nemochonk_group31::prompt_clock(&nemochonk_group31::MXFP4, nemochonk_group31::Cut::Served);
@@ -16340,6 +16352,7 @@ mod dspine_serve;
 mod nemochonk_drafts;
 mod nemochonk_group31;
 mod nemochonk_pictures;
+mod nemochonk_snapshots;
 mod piper_group34;
 mod prompt_cuts;
 mod vision_group32;

@@ -82,7 +82,7 @@ const LIMIT: usize = 2_048;
 /// Tokens of one prompt call for one seat, the server's.
 pub(super) const CHUNK: usize = 512;
 /// One more than a decode pass has rows.
-const SEATS: u32 = 33;
+pub(super) const SEATS: u32 = 33;
 /// Five extents of [`LIMIT`] positions a seat: a text can cross the first one's end, and stand past the first wave of the index's
 /// scores, which is four of them.
 pub(super) const WINDOW: u64 = 10_240;
@@ -175,7 +175,7 @@ impl Report {
     }
 
     /// Holds `got` to the very bits of `wanted`.
-    fn same_row(&mut self, got: &[u8], wanted: &[u8], what: impl FnOnce() -> String) {
+    pub(super) fn same_row(&mut self, got: &[u8], wanted: &[u8], what: impl FnOnce() -> String) {
         self.holds(got == wanted, || {
             let (got, wanted) = (row_floats(got), row_floats(wanted));
             let pairs = || got.iter().zip(&wanted);
@@ -886,7 +886,7 @@ pub(super) fn with_nano<R>(stepping: &mut Stepping, body: impl FnOnce(&mut NanoE
     lent.expect("an engine")
 }
 
-fn records(stepping: &mut Stepping, slot: u32) -> [u8; 32] {
+pub(super) fn records(stepping: &mut Stepping, slot: u32) -> [u8; 32] {
     let bytes = with_nano(stepping, |engine| engine.records(slot as usize));
     Sha256::digest(&bytes).into()
 }

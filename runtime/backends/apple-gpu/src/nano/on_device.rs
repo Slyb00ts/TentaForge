@@ -44,9 +44,9 @@ use crate::engine::picks::{PickBuffers, StagedPicks, SuppressedList, encode_pick
 use crate::error::MetalError;
 use crate::kernels::{NanoDeltaWaits, PickKernels};
 use crate::nano_price::{
-    BLOCKS, CHANNELS, LIMIT, MODEL_WIDTH, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS,
-    RECURRENT_HEADS, ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, VOCABULARY,
-    coded_type, extents, wide, wide_bytes,
+    BLOCKS, CHANNELS, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NORM_BYTES, PROMPT_ROWS,
+    RECURRENT_BLOCKS, RECURRENT_HEADS, ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS,
+    TILE_JOBS, VOCABULARY, coded_type, extents, wide, wide_bytes,
 };
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -56,8 +56,7 @@ use ahead::Riding;
 
 use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::pass::{
-    ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts, site,
-    watched,
+    ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, Parts, site, watched,
 };
 use super::plan::{
     NanoAttention, NanoBranch, NanoFeed, NanoPlace, NanoPlan, PlannedBlock, Recurrent, RoutedFeed,
@@ -98,23 +97,31 @@ pub(super) struct SeatPass<'a> {
     /// How many of the last rows leave their readouts, what the output matrix multiplies: those whose logits are asked for, and
     /// the rows of a drafting seat before them.
     pub(super) readouts: usize,
-    pub(super) held: NanoHeld<'a>,
+    /// The matrix and the history of every recurrent block.
+    pub(super) state: &'a mut Vec<[MetalBuffer; 2]>,
+    /// Where its extents lie among those the pass borrows, which seats that share one have there once.
+    pub(super) extents: Vec<usize>,
     /// The rows of a drafting seat that its state does not hold, and the buffer they wait in.
     pub(super) waits: Option<(Waits, &'a mut Vec<MetalBuffer>)>,
+    /// How many of its first rows its state is kept behind, and the page it is copied to.
+    pub(super) keeps: Option<(usize, &'a mut Vec<MetalBuffer>)>,
 }
 
 /// **A seat of a pass**: its rows, and where its buffers stand in the pass's set, a matrix and a history for every
-/// recurrent block, the one its rows wait in where some may, and then its extents.
+/// recurrent block and then the one its rows wait in where some may; and its extents, wherever they stand.
 #[derive(Clone, Copy)]
-struct SeatRows {
+struct SeatRows<'s> {
     span: PassSpan,
     set: usize,
+    extents: &'s [usize],
     waits: Option<Waits>,
+    /// How many of its first rows its state is kept behind, and where the page stands.
+    keeps: Option<(usize, usize)>,
     /// Where its rows begin among those the convolution leaves, the waiting ones first.
     mixed: usize,
 }
 
-impl SeatRows {
+impl SeatRows<'_> {
     /// The matrix and the history of recurrent block `at`.
     const fn state(self, at: usize) -> [usize; 2] {
         [self.set + 2 * at, self.set + 2 * at + 1]
@@ -126,6 +133,42 @@ impl SeatRows {
             .map(|waits| (waits, self.set + 2 * RECURRENT_BLOCKS))
     }
 
+    /// Its rows up to where its state is kept, which is all of them where it is not.
+    fn until_kept(self) -> Self {
+        let Some((rows, _)) = self.keeps else {
+            return self;
+        };
+        let waits = self.waits.map(|own| Waits {
+            stored: own.waiting + rows,
+            ..own
+        });
+        let span = PassSpan { rows, ..self.span };
+        Self {
+            span,
+            waits,
+            ..self
+        }
+    }
+
+    /// Those behind that. The state holds the rows that waited.
+    fn behind_kept(self) -> Option<Self> {
+        let (rows, _) = self.keeps?;
+        let own = self.span;
+        let span = PassSpan {
+            first: own.first + rows,
+            base: own.base + rows,
+            rows: own.rows - rows,
+            ..own
+        };
+        (span.rows > 0).then_some(Self {
+            span,
+            waits: None,
+            keeps: None,
+            mixed: self.until_kept().walked().end,
+            ..self
+        })
+    }
+
     /// Its rows among those the convolution leaves.
     fn walked(self) -> Range<usize> {
         let waiting = self.waits.map_or(0, |waits| waits.waiting);
@@ -133,13 +176,12 @@ impl SeatRows {
     }
 
     const fn extent(self, at: usize) -> usize {
-        self.set + 2 * RECURRENT_BLOCKS + self.waits.is_some() as usize + at
+        self.extents[at]
     }
 
     /// The extents its rows attend over.
     fn places(self) -> Vec<usize> {
-        let held = 0..extents(self.span.end());
-        held.map(|at| self.extent(at)).collect()
+        self.extents[..extents(self.span.end())].to_vec()
     }
 
     /// Whether the index picks what its rows attend to.
@@ -423,7 +465,7 @@ struct Pass<'s> {
     tiles: &'s NanoTiles,
     coded: Option<&'s NanoCoded>,
     arena: &'s MetalBuffer,
-    seats: &'s [SeatRows],
+    seats: &'s [SeatRows<'s>],
     count: usize,
     kind: RowKind,
     heads: &'s [Heads],
@@ -459,7 +501,7 @@ impl<'s> Pass<'s> {
     }
 
     /// One dispatch a seat, beside one another.
-    fn a_seat(self, dispatch: impl Fn(SeatRows) -> Build<'s>) -> Vec<Build<'s>> {
+    fn a_seat(self, dispatch: impl Fn(SeatRows<'s>) -> Build<'s>) -> Vec<Build<'s>> {
         self.seats.iter().copied().map(dispatch).collect()
     }
 
@@ -751,14 +793,28 @@ impl<'s> Pass<'s> {
             lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
             return;
         }
-        let mut mix = self.a_seat(|seat| self.convolution(seat, own, at));
+        let mut mix = self.a_seat(|seat| self.convolution(seat.until_kept(), own, at));
         mix.push(build(move |set| {
             let (inputs, [rates]) = set.slots([wide::ALPHA, wide::BETA], [wide::RATES])?;
             let sides = [own.bias.view(self.arena)?, own.decay.view(self.arena)?];
             self.parts.rows.rates(rows, inputs, sides, rates)
         }));
         lane.push_back(mix);
-        lane.push_back(self.a_seat(|seat| self.delta(seat, at)));
+        let mut told = self.a_seat(|seat| self.delta(seat.until_kept(), at));
+        // the recurrence of a seat whose state is kept goes on behind the copies of what it has written
+        let keeps = self.seats.iter().copied().filter(|own| own.keeps.is_some());
+        let behind = keeps.clone().filter_map(SeatRows::behind_kept);
+        told.extend(keeps.clone().map(|seat| self.keep(seat, at, true)));
+        lane.push_back(told);
+        let mut mix = keeps
+            .map(|seat| self.keep(seat, at, false))
+            .collect::<Vec<_>>();
+        mix.extend(behind.clone().map(|seat| self.convolution(seat, own, at)));
+        for step in [mix, behind.map(|seat| self.delta(seat, at)).collect()] {
+            if !step.is_empty() {
+                lane.push_back(step);
+            }
+        }
         let Some(asked) = asked else { return };
         lane.push_back(vec![build(move |set| {
             let (inputs, [out, status]) = set.slots(
@@ -773,8 +829,25 @@ impl<'s> Pass<'s> {
         lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
     }
 
+    /// The history of a seat's `at`th recurrent block into the page its state is kept in, or the matrix.
+    fn keep(self, seat: SeatRows<'s>, at: usize, history: bool) -> Build<'s> {
+        let from = seat.state(at)[usize::from(history)];
+        let (first, bytes) = if history {
+            (MATRIX_BYTES, HISTORY_BYTES)
+        } else {
+            (0, MATRIX_BYTES)
+        };
+        let page = seat.keeps.map_or(from, |own| own.1);
+        build(move |set| {
+            let ([state], [page]) = set.slots([from], [page])?;
+            let place = at * (MATRIX_BYTES + HISTORY_BYTES) + first;
+            let page = MetalViewMut::new(page, place, bytes)?;
+            self.parts.rows.keep(state, page)
+        })
+    }
+
     /// A seat's rows through the convolution of its `at`th recurrent block, behind those that wait.
-    fn convolution(self, seat: SeatRows, own: &'s Recurrent, at: usize) -> Build<'s> {
+    fn convolution(self, seat: SeatRows<'s>, own: &'s Recurrent, at: usize) -> Build<'s> {
         let [_, history] = seat.state(at);
         build(move |set| {
             const INPUTS: [usize; 3] = [wide::QUERY_ROWS, wide::KEY, wide::VALUE];
@@ -802,7 +875,7 @@ impl<'s> Pass<'s> {
     /// which it leaves in `codes` too.
     fn recurrence(
         self,
-        seat: SeatRows,
+        seat: SeatRows<'s>,
         own: &'s Recurrent,
         at: usize,
         codes: Option<CodedRows>,
@@ -846,7 +919,7 @@ impl<'s> Pass<'s> {
     }
 
     /// The same rows through its delta rule: the state takes them, or those its waiting ones name.
-    fn delta(self, seat: SeatRows, at: usize) -> Build<'s> {
+    fn delta(self, seat: SeatRows<'s>, at: usize) -> Build<'s> {
         const HEADS: usize = RECURRENT_HEADS;
         let [matrix, _] = seat.state(at);
         build(move |set| {
@@ -934,7 +1007,7 @@ impl<'s> Pass<'s> {
 
     /// The steps of one seat's attention: its rows' codes join its extents, and each row attends to the positions up to
     /// itself, past [`LIMIT`] to those its index picks.
-    fn attention(self, seat: SeatRows, own: &'s Sparse, at: usize, site: u32) -> Lane<'s> {
+    fn attention(self, seat: SeatRows<'s>, own: &'s Sparse, at: usize, site: u32) -> Lane<'s> {
         let mut lane = Lane::new();
         let (span, listed) = (seat.span, seat.listed());
         lane.push_back(vec![build(move |set| {
@@ -1459,23 +1532,25 @@ impl NanoOnDevice {
         &mut self,
         device: &MetalDevice,
         (parts, arena): (&Parts, &MetalBuffer),
-        held: &mut [SeatPass<'_>],
+        (held, extents_of): (&mut [SeatPass<'_>], &mut Vec<MetalBuffer>),
         Behind { picks, mut ahead }: Behind<'_>,
         kind: RowKind,
         stretch: Stretch,
     ) -> Result<StretchRan, AppleRefusal> {
         let (mut count, mut walked) = (0, 0);
         for own in held.iter() {
-            let SeatPass { span, held, .. } = own;
+            let span = own.span;
             // a seat's rows lie in one window of a prompt pass, so in one extent, on one side of the index's limit
             if span.rows == 0
                 || (span.kind, span.first) != (kind, count)
                 || span.base / PROMPT_ROWS != (span.end() - 1) / PROMPT_ROWS
-                || held.state.len() != RECURRENT_BLOCKS
-                || held.extents.len() < extents(span.end())
+                || own.state.len() != RECURRENT_BLOCKS
+                || own.extents.len() < extents(span.end())
                 || own.heads > own.readouts
                 || own.readouts > span.rows
                 || own.waits.as_ref().is_some_and(|own| own.1.len() != 1)
+                || { own.keeps.as_ref() }
+                    .is_some_and(|own| own.1.len() != 1 || !(1..=span.rows).contains(&own.0))
             {
                 return Err(AppleRefusal::OutOfRange);
             }
@@ -1523,20 +1598,32 @@ impl NanoOnDevice {
         let clock = stretch
             .until
             .map(|until| Clock::begins(until, rows, times, Instant::now()));
-        // the seats' buffers stand in the pass's set while it runs
+        // the seats' buffers stand in the pass's set while it runs, the extents of all of them first
+        let shared = room.len();
+        room.append(extents_of);
+        let places = held.iter().map(|own| {
+            let places = own.extents.iter();
+            places.map(|at| shared + at).collect::<Vec<_>>()
+        });
+        let places = places.collect::<Vec<_>>();
         let mut seats = Vec::<SeatRows>::with_capacity(held.len());
-        for own in held.iter_mut() {
+        for (own, extents) in held.iter_mut().zip(&places) {
             seats.push(SeatRows {
                 span: own.span,
                 set: room.len(),
+                extents,
                 waits: own.waits.as_ref().map(|own| own.0),
+                keeps: None,
                 mixed: seats.last().map_or(0, |own| own.walked().end),
             });
-            room.extend(own.held.state.drain(..).flatten());
+            room.extend(own.state.drain(..).flatten());
             if let Some((_, kept)) = &mut own.waits {
                 room.append(kept);
             }
-            room.append(own.held.extents);
+            if let (Some((rows, page)), Some(seat)) = (&mut own.keeps, seats.last_mut()) {
+                seat.keeps = Some((*rows, room.len()));
+                room.append(page);
+            }
         }
         let behind = room.len();
         let staged = staged.zip(row_picks.held.take());
@@ -1579,15 +1666,18 @@ impl NanoOnDevice {
             row_picks.held = PickBuffers::take_back(room, capacity);
         }
         for (own, seat) in held.iter_mut().zip(&seats).rev() {
-            own.held.extents.extend(room.drain(seat.extent(0)..));
+            if let Some((_, page)) = &mut own.keeps {
+                page.extend(room.pop());
+            }
             if let Some((_, kept)) = &mut own.waits {
                 kept.extend(room.pop());
             }
             let mut state = room.drain(seat.set..);
             while let (Some(matrix), Some(history)) = (state.next(), state.next()) {
-                own.held.state.push([matrix, history]);
+                own.state.push([matrix, history]);
             }
         }
+        extents_of.extend(room.drain(shared..));
         let sites = held
             .iter()
             .map(|own| Lost::of(sites.get(own.span.placed())?));

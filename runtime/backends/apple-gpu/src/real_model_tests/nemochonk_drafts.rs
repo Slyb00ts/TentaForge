@@ -15,6 +15,7 @@ use super::nemochonk_group31::{
     CHUNK, DecodeRows, GREETING, HIDDEN, MXFP4, PROMPT, Report, VOCABULARY, WINDOW, extended,
     model, open_on_units, pick, prompt, ran, tell, with_nano,
 };
+use super::nemochonk_snapshots::{attach as attach_prefix, kept, part, publish, store};
 use super::*;
 use crate::model_load::{DrafterShape, Sealed};
 use crate::nano_price::LIMIT;
@@ -133,10 +134,15 @@ struct Telling {
 impl Telling {
     fn begin(stepping: &mut Stepping, slot: u32, tokens: &[u32]) -> Self {
         let row = prompt(stepping, slot, tokens, CHUNK);
+        Self::behind(slot, tokens.len(), &row)
+    }
+
+    /// The text behind a prompt of `prompt` tokens that `slot` has read to its deciding `row`.
+    fn behind(slot: u32, prompt: usize, row: &[u8]) -> Self {
         Self {
             slot,
-            prompt: tokens.len(),
-            ids: vec![pick(&row)],
+            prompt,
+            ids: vec![pick(row)],
             rounds: 0,
             proposed: Vec::new(),
             drafts: true,
@@ -418,6 +424,41 @@ pub(super) fn with_its_own_head() {
             &format!("seat {} of {SEATED}", own.slot),
         );
     }
+    // a seat that attaches a prefix reads its head from there, whether its last request was let go or not: seat 2's was
+    //
+    // **Mutation:** begin no head at the attach (`Seat::forget`): the first draft reads rows of the seat's last text
+    store(&mut stepping, 1);
+    let (tokens, wanted) = (&prompts[3], &plain[3]);
+    let end = tokens.len();
+    for slot in 0..SEATED as u32 {
+        let seat = stepping.seat(slot);
+        ran("a cut to nothing", stepping.adapter.truncate_seat(&seat, 0));
+    }
+    part(&mut stepping, 0, tokens, 0..end);
+    assert_eq!(publish(&mut stepping, 0, 1, kept(end)), 1);
+    let readers = [1, 2, 6].map(|slot| {
+        attach_prefix(&mut stepping, slot, 1, kept(end));
+        let row = part(&mut stepping, slot, tokens, kept(end)..end);
+        let mut own = [Telling::behind(slot, end, &row)];
+        while !own[0].told() {
+            round(&mut stepping, &mut own);
+        }
+        let [own] = own;
+        let what = format!("seat {slot} behind a prefix it attached");
+        same(&mut report, &own, wanted, &what);
+        let asked = own.proposed.iter().map(Vec::len).sum::<usize>();
+        eprintln!(
+            "nano drafted behind a prefix seat={slot} rounds={} drafts={asked}",
+            own.rounds
+        );
+        report.holds(asked * 2 > own.rounds, || {
+            format!("{what}: {asked} drafts in {} rounds", own.rounds)
+        });
+        own.proposed
+    });
+    report.holds(readers.iter().all(|own| own == &readers[0]), || {
+        "a reader's drafts follow what its seat told before".to_owned()
+    });
     drop(stepping);
     executor::reset();
     report.end("drafts with its own head");

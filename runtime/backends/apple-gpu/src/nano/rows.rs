@@ -148,6 +148,7 @@ pub(super) struct NanoRows {
     /// In `f32`, or in FP16.
     gate: [MetalPipeline; 2],
     latent: MetalPipeline,
+    keep: MetalPipeline,
 }
 
 impl NanoRows {
@@ -194,6 +195,7 @@ impl NanoRows {
                 kernel("nano_gate_rows", &[1], 32)?,
             ],
             latent: kernel("nano_latent_rows", &[], 256)?,
+            keep: kernel("nano_keep_state", &[], 256)?,
         })
     }
 
@@ -513,6 +515,27 @@ impl NanoRows {
             bindings,
             [rows * RECURRENT_HEADS, 1, 1],
             [32, 1, 1],
+        ))
+    }
+
+    /// All of `state` into `page`, bit for bit.
+    pub(super) fn keep<'a>(
+        &'a self,
+        state: &'a MetalBuffer,
+        page: MetalViewMut<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_keep_state";
+        let bytes = page.byte_len();
+        hold(NAME, &[("state", state.byte_len(), bytes)])?;
+        Ok(MetalDispatch::checked(
+            &self.keep,
+            vec![
+                MetalBinding::Read(state),
+                MetalBinding::WriteAt(page),
+                MetalBinding::Inline(words([(bytes / 16) as u32])),
+            ],
+            [(bytes / 16).div_ceil(256), 1, 1],
+            [256, 1, 1],
         ))
     }
 

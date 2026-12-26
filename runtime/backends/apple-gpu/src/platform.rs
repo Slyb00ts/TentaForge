@@ -1962,9 +1962,59 @@ mod imp {
             matches!(self, Self::Dense(_) | Self::Hybrid(_))
         }
 
+        /// Whether a prefix handle may hold blocks of a seat. Those of NemoChonk Nano's go no further: its seats give no image,
+        /// so [`Self::shares_prefixes`] leaves it out.
+        pub(crate) fn gives_handles(&self) -> bool {
+            self.shares_prefixes() || matches!(self, Self::Nano(_))
+        }
+
         /// Whether the seats fold a recurrence, so a shared prefix needs a snapshot page.
         pub(crate) fn folds_recurrence(&self) -> bool {
-            matches!(self, Self::Hybrid(_))
+            matches!(self, Self::Hybrid(_) | Self::Nano(_))
+        }
+
+        /// The positions a snapshot stands on a multiple of (`SnapshotStoreRepr::grid_positions`): whole blocks and no more, for
+        /// a hybrid engine's passes are the host's chunks, and NemoChonk Nano's own grid.
+        pub(crate) fn snapshot_grid(&self) -> u64 {
+            match self {
+                Self::Nano(_) => tenta_schedule::nemochonk::SNAPSHOT_GRID,
+                _ => crate::placement::METAL_BLOCK_POSITIONS,
+            }
+        }
+
+        /// Whether there is a state of `seat` at `positions`: where it stands, or where a pass of NemoChonk Nano's kept one.
+        pub(crate) fn gives_snapshot(&self, seat: usize, positions: u64) -> bool {
+            match self {
+                Self::Nano(engine) => {
+                    usize::try_from(positions).is_ok_and(|at| engine.gives_snapshot(seat, at))
+                }
+                _ => { self.seat_figures(seat) }.is_ok_and(|own| own.held_positions == positions),
+            }
+        }
+
+        /// Whether a snapshot may stand inside a pass (`SnapshotStoreRepr::FLAG_IN_PASS_SNAPSHOTS`).
+        pub(crate) fn snapshots_in_pass(&self) -> bool {
+            matches!(self, Self::Nano(engine) if engine.snapshots_in_pass())
+        }
+
+        /// Says whether the host's store is on: an engine whose passes keep a snapshot keeps none without one.
+        pub(crate) fn keep_snapshots(&mut self, on: bool) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Nano(engine) => engine.keep_snapshots(on),
+                _ => Ok(()),
+            }
+        }
+
+        /// The state of `seat` that a pass kept at `positions`, handed over with the record it is charged as.
+        pub(crate) fn take_kept_snapshot(
+            &mut self,
+            seat: usize,
+            positions: usize,
+        ) -> Option<PlatformBuffer> {
+            let Self::Nano(engine) = self else {
+                return None;
+            };
+            engine.take_kept(seat, positions).map(PlatformBuffer)
         }
 
         /// Whether this load promises that a prompt cut at any multiple of the snapshot grid answers
@@ -1972,6 +2022,7 @@ mod imp {
         pub(crate) fn standing_cut_exact(&self, pass: usize) -> bool {
             match self {
                 Self::Hybrid(engine) => engine.standing_cut_exact(pass),
+                Self::Nano(engine) => engine.standing_cut_exact(),
                 _ => false,
             }
         }
@@ -1980,12 +2031,12 @@ mod imp {
         pub(crate) fn snapshot_page_bytes(&self) -> usize {
             match self {
                 Self::Hybrid(engine) => engine.snapshot_page_bytes(),
+                Self::Nano(_) => crate::nano::NanoEngine::snapshot_page_bytes(),
                 Self::Dense(_)
                 | Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => 0,
             }
@@ -1997,6 +2048,7 @@ mod imp {
         pub(crate) fn snapshot_record_bytes(&self) -> Option<u64> {
             match self {
                 Self::Hybrid(engine) => engine.snapshot_record_bytes(),
+                Self::Nano(engine) => engine.snapshot_record_bytes(),
                 _ => None,
             }
         }
@@ -2010,7 +2062,10 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Hybrid(engine) => engine.hold_snapshot_record(device.metal(), bytes),
-                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+                Self::Nano(engine) => engine.hold_snapshot_record(device.metal(), bytes),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine's seats hold no recurrent state",
+                )),
             }
         }
 
@@ -2021,6 +2076,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Hybrid(engine) => engine.release_snapshot_record(bytes),
+                Self::Nano(engine) => engine.release_snapshot_record(bytes),
                 _ => Ok(()),
             }
         }
@@ -2033,6 +2089,7 @@ mod imp {
                     .budget()
                     .map(crate::seats::PoolBudget::free),
                 Self::Dense(engine) => engine.seats().budget().map(crate::seats::PoolBudget::free),
+                Self::Nano(engine) => engine.pool().budget().map(crate::seats::PoolBudget::free),
                 _ => None,
             }
         }
@@ -2044,6 +2101,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<Vec<u8>> {
             match self {
                 Self::Hybrid(engine) => engine.snapshot_state(seat),
+                Self::Nano(engine) => engine.snapshot_state(seat),
                 Self::Dense(_)
                 | Self::Encoder(_)
                 | Self::Speech(_)
@@ -2052,9 +2110,6 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine's seats hold no recurrent state",
-                )),
-                Self::Nano(_) => Err(crate::refusal::AppleRefusal::NoEngine(
-                    "a NemoChonk Nano seat gives no snapshot of its state",
                 )),
             }
         }
@@ -2064,11 +2119,15 @@ mod imp {
             &mut self,
             device: &PlatformDevice,
             seat: usize,
+            positions: usize,
             blocks: &[u32],
             page: &[u8],
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Hybrid(engine) => engine.attach_state(device.metal(), seat, blocks, page),
+                Self::Nano(engine) => {
+                    engine.attach_state(device.metal(), seat, positions, blocks, page)
+                }
                 Self::Dense(_)
                 | Self::Encoder(_)
                 | Self::Speech(_)
@@ -2077,9 +2136,6 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine's seats hold no recurrent state",
-                )),
-                Self::Nano(_) => Err(crate::refusal::AppleRefusal::NoEngine(
-                    "a NemoChonk Nano seat gives no snapshot of its state",
                 )),
             }
         }
@@ -2093,11 +2149,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seats_mut().share(seat, positions),
                 Self::Hybrid(engine) => engine.share(seat, positions),
+                Self::Nano(engine) => engine.share(seat, positions),
                 Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine shares no prefix blocks",
@@ -2144,28 +2200,30 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seats_mut().unshare(blocks),
                 Self::Hybrid(engine) => engine.unshare(blocks),
+                Self::Nano(engine) => engine.unshare(blocks),
                 Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
-                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(0),
             }
         }
 
-        /// The blocks a handle and a seat are each the last holder of.
-        pub(crate) fn prefix_holding(&self, blocks: &[u32], seat: usize) -> (usize, usize) {
+        /// The blocks a handle, whose page is a record of `charged` bytes, and a seat are each the last holder of.
+        pub(crate) fn prefix_holding(
+            &self,
+            blocks: &[u32],
+            charged: u64,
+            seat: usize,
+        ) -> (usize, usize) {
             match self {
                 Self::Dense(engine) => engine.seats().prefix_holding(blocks, seat),
                 Self::Hybrid(engine) => engine.prefix_holding(blocks, seat),
+                Self::Nano(engine) => engine.prefix_holding(blocks, charged, seat),
                 Self::Encoder(engine) => (0, engine.seat_pool().held_blocks(seat)),
                 Self::Speech(engine) => (0, engine.pool().held_blocks(seat)),
-                Self::Voice(_)
-                | Self::Patches(_)
-                | Self::Nano(_)
-                | Self::Vision(_)
-                | Self::PostNorm(_) => (0, 0),
+                Self::Voice(_) | Self::Patches(_) | Self::Vision(_) | Self::PostNorm(_) => (0, 0),
             }
         }
 
@@ -4685,7 +4743,35 @@ mod imp {
             match *self {}
         }
 
+        pub(crate) fn gives_handles(&self) -> bool {
+            match *self {}
+        }
+
         pub(crate) fn folds_recurrence(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn snapshot_grid(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn gives_snapshot(&self, _seat: usize, _positions: u64) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn snapshots_in_pass(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn keep_snapshots(&mut self, _on: bool) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn take_kept_snapshot(
+            &mut self,
+            _seat: usize,
+            _positions: usize,
+        ) -> Option<PlatformBuffer> {
             match *self {}
         }
 
@@ -4731,6 +4817,7 @@ mod imp {
             &mut self,
             _device: &PlatformDevice,
             _seat: usize,
+            _positions: usize,
             _blocks: &[u32],
             _page: &[u8],
         ) -> crate::refusal::AppleResult<()> {
@@ -4762,7 +4849,12 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn prefix_holding(&self, _blocks: &[u32], _seat: usize) -> (usize, usize) {
+        pub(crate) fn prefix_holding(
+            &self,
+            _blocks: &[u32],
+            _charged: u64,
+            _seat: usize,
+        ) -> (usize, usize) {
             match *self {}
         }
 

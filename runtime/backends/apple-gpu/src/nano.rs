@@ -7,7 +7,7 @@
 
 //! A seat holds two kinds of record: the state of its 32 recurrent blocks, taken with its id, and extents of 2048
 //! positions for its eight sparse blocks, taken as it is promised or grows. The state folds every row it saw, so a seat
-//! starts at position zero or goes on where it stands.
+//! starts at position zero, goes on where it stands, or behind a prefix handle where another stood ([`snapshots`]).
 //!
 //! **The exact rows have one definition**, a prompt's and a decode step's alike ([`pass`]): their products are the serial
 //! chain's bits in every form, the recurrence advances a row at a time, and the sparse attention runs on the host in
@@ -26,12 +26,14 @@ mod coded;
 mod coded_device_tests;
 mod drafting;
 mod embed;
+mod extents;
 mod on_device;
 mod pass;
 mod plan;
 mod products;
 mod ring;
 mod rows;
+mod snapshots;
 mod sparse;
 mod tower;
 mod turns;
@@ -56,9 +58,9 @@ use crate::engine::picks::SuppressedList;
 use crate::error::MetalError;
 use crate::kernels::NanoDelta;
 use crate::nano_price::{
-    BLOCKS, CUT_SEATS, EXTENT_BYTES, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NanoAsked,
-    PROMPT_ROWS, RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, WAITING_ROWS,
-    drafting_record_bytes, extent_record_bytes, extents, slot, slot_words, state_record_bytes,
+    BLOCKS, CUT_SEATS, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NanoAsked, PROMPT_ROWS,
+    RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, WAITING_ROWS, drafting_record_bytes,
+    extent_record_bytes, extents, slot, slot_words, state_record_bytes,
 };
 use crate::placement::{BatchRoom, CacheKind, METAL_BLOCK_POSITIONS, SeatFigures, SeatPlan};
 use crate::platform::{PackedPrompt, PassAnswers, Pick};
@@ -69,11 +71,13 @@ use crate::stream_program::PromptPacking;
 use drafting::Drafting;
 use embed::Embedding;
 pub(crate) use embed::Starts;
+use extents::{LentExtents, SeatExtents};
 use on_device::{Behind, NanoHead, NanoOnDevice, SeatPass, Stretch};
 use pass::{Asked, NanoHeld, Parts, Stop, named};
 use plan::NanoPlan;
 use products::NanoTiles;
 use rows::{NanoRows, Waits};
+use snapshots::Kept;
 use sparse::Codes;
 pub(crate) use tower::{NanoTower, price as tower_price};
 use turns::{PassSpan, RowKind};
@@ -123,7 +127,6 @@ struct Seat {
     state: Vec<[MetalBuffer; 2]>,
     /// Whether a pass has written the state since it was last zero.
     written: bool,
-    extents: Vec<MetalBuffer>,
     /// Positions whose extents stay through a cut.
     promised: usize,
     standing: Standing,
@@ -131,6 +134,9 @@ struct Seat {
     images: ImageCursor,
     waiting: Waiting,
     drafting: Drafting,
+    /// Where the prompt of its next prompt rows ends, as the host notes it before each call.
+    prompt_end: Option<usize>,
+    kept: Option<Kept>,
 }
 
 impl Seat {
@@ -208,6 +214,8 @@ struct Call<'a> {
     first: usize,
     starts: Starts<'a>,
     picks: &'a [Pick],
+    /// Where the prompt its rows are part of ends, or none for rows that are no prompt's.
+    prompt_end: Option<usize>,
 }
 
 impl Call<'_> {
@@ -475,6 +483,14 @@ pub(crate) struct NanoEngine {
     /// How long a prompt pass may run before it stops at a block's end, where it may.
     cut_after: Option<Duration>,
     cut: Option<CutPass>,
+    /// Whether prompt passes keep the state the host's snapshot store may ask for ([`snapshots`]).
+    keeps: bool,
+    /// The pages set aside for them.
+    aside: Vec<MetalBuffer>,
+    /// The seat for which the host was last asked for a prefix, and the extents handles alone held then.
+    asked_beside: Option<(usize, usize)>,
+    /// Whether a seat has been asked to verify a draft: from then on a promise takes the seat's drafting record too.
+    verifies: bool,
     /// The state a cut pass writes, a record for each of up to [`CUT_SEATS`] seats; none under the exact plan.
     walked: Vec<Vec<[MetalBuffer; 2]>>,
     seats: Vec<Seat>,
@@ -482,8 +498,8 @@ pub(crate) struct NanoEngine {
     pool: SeatPool,
     window: usize,
     pool_blocks: usize,
-    /// The extents the pool's positions make, over every seat.
-    most_extents: usize,
+    /// The extents of every seat and handle, at most as many as the pool's positions make.
+    extents: SeatExtents,
     page: u64,
     /// The tokens no pick answers.
     suppressed: Vec<u32>,
@@ -599,12 +615,21 @@ impl NanoEngine {
             prompt_word: 0,
             cut_after: None,
             cut: None,
+            keeps: false,
+            aside: Vec::new(),
+            asked_beside: None,
+            verifies: false,
             walked,
             seats: (0..seats.seats).map(|_| Seat::default()).collect(),
             pool,
             window: seats.window,
             pool_blocks: seats.pool_blocks,
-            most_extents: most_extents(&seats),
+            extents: SeatExtents::new(
+                seats.seats,
+                seats.window,
+                most_extents(&seats),
+                extent_record_bytes(page),
+            )?,
             page,
             suppressed: Vec::new(),
             head: None,
@@ -690,23 +715,21 @@ impl NanoEngine {
             let states = self.seats.iter().filter(|own| !own.state.is_empty());
             let drafting = self.seats.iter().filter(|own| !own.waiting.room.is_empty());
             states.count() as u64 * self.state_bytes()
-                + self.held_extents() as u64 * extent_record_bytes(self.page)
+                + self.page_bytes_held()
+                + self.extents.in_use() as u64 * extent_record_bytes(self.page)
                 + drafting.count() as u64 * drafting_record_bytes(self.page)
         })
     }
 
-    fn held_extents(&self) -> usize {
-        self.seats.iter().map(|own| own.extents.len()).sum()
-    }
-
     /// The extents the seats may still take.
     fn free_extents(&self) -> usize {
-        let left = self.most_extents.saturating_sub(self.held_extents());
+        let left = self.extents.free();
         let Some(account) = self.pool.account() else {
             return left;
         };
         let own = account.reach().saturating_sub(account.own_mapped());
-        let free = account.free().min(own) / extent_record_bytes(self.page);
+        let free = account.free().min(own) + self.pages_to_give();
+        let free = free / extent_record_bytes(self.page);
         usize::try_from(free).map_or(left, |free| free.min(left))
     }
 
@@ -722,7 +745,13 @@ impl NanoEngine {
         }
         let bytes = self.state_bytes();
         let sizes = [MATRIX_BYTES, HISTORY_BYTES].repeat(RECURRENT_BLOCKS);
-        let made = take_record(&mut self.pool, device, bytes, &sizes).map_err(|refusal| {
+        let mut made = take_record(&mut self.pool, device, bytes, &sizes);
+        if made.as_ref().is_err_and(is_short) && !self.asks_for_a_prefix(seat) {
+            while made.as_ref().is_err_and(is_short) && self.drop_a_page()? {
+                made = take_record(&mut self.pool, device, bytes, &sizes);
+            }
+        }
+        let made = made.map_err(|refusal| {
             if is_short(&refusal) {
                 return AppleRefusal::RecordsShort {
                     bytes,
@@ -744,38 +773,60 @@ impl NanoEngine {
 
     /// **Holds extents for `positions` positions of `seat`**, all of them or no more than before.
     fn grow(&mut self, device: &MetalDevice, seat: usize, positions: usize) -> AppleResult<()> {
-        let before = self.seats[seat].extents.len();
-        let bytes = extent_record_bytes(self.page);
-        while self.seats[seat].extents.len() < extents(positions) {
-            let made = if self.held_extents() < self.most_extents {
-                take_record(&mut self.pool, device, bytes, &[EXTENT_BYTES])
-            } else {
-                Err(AppleRefusal::BudgetShort {
-                    asked: bytes,
-                    free: 0,
-                })
-            };
-            match made {
-                Ok(made) => self.seats[seat].extents.extend(made),
-                Err(refusal) => {
-                    self.keep(seat, before)?;
-                    return Err(refusal);
-                }
+        let held = self.pool.held(seat);
+        loop {
+            let pool = (&mut self.pool, device);
+            match self.extents.grow(pool, seat, held, positions) {
+                Err(refusal) if is_short(&refusal) && self.drop_a_page()? => {}
+                grown => return grown,
             }
         }
-        Ok(())
     }
 
-    /// Gives back the extents of `seat` behind its first `kept`, and answers how many.
-    fn keep(&mut self, seat: usize, kept: usize) -> AppleResult<usize> {
-        let bytes = extent_record_bytes(self.page);
-        let mut given = 0;
-        while self.seats[seat].extents.len() > kept {
-            drop(self.seats[seat].extents.pop());
-            self.pool.release_record(bytes)?;
-            given += 1;
+    /// **The same for a promise**, where the host can still give a prefix back before the pages set aside go; those of a request
+    /// that `opens` are part of what it asks for, and so is its seat's drafting record: at its first verify a pool that prefixes
+    /// fill has no room for one. A host with nothing to give seats it without.
+    fn grow_beside_pages(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+        positions: usize,
+        opens: bool,
+    ) -> AppleResult<()> {
+        let short = AppleRefusal::BudgetShort {
+            asked: self.snapshot_record_bytes().unwrap_or(0),
+            free: 0,
+        };
+        let drafts = !opens || self.takes_drafting(device, seat)?;
+        let all = (self.set_aside(device)? && drafts) || !opens;
+        if !all && self.asks_for_a_prefix(seat) {
+            return Err(short);
         }
-        Ok(given)
+        let held = self.pool.held(seat);
+        let pool = (&mut self.pool, device);
+        match self.extents.grow(pool, seat, held, positions) {
+            Err(refusal) if is_short(&refusal) && all && self.asks_for_a_prefix(seat) => {
+                Err(refusal)
+            }
+            Err(refusal) if is_short(&refusal) => {
+                let mut grown = self.grow(device, seat, positions);
+                while grown.as_ref().is_err_and(is_short) && self.drop_an_unread_drafting()? {
+                    grown = self.grow(device, seat, positions);
+                }
+                grown
+            }
+            grown => grown,
+        }
+    }
+
+    /// The extents `seat` lacks to hold `positions`.
+    fn lacking(&self, seat: usize, positions: usize) -> usize {
+        self.extents.lacking(seat, self.pool.held(seat), positions)
+    }
+
+    /// Gives back the extents of `seat` behind its first `kept`, and answers how many nobody holds any more.
+    fn keep(&mut self, seat: usize, kept: usize) -> AppleResult<usize> {
+        self.extents.keep(&mut self.pool, seat, kept)
     }
 
     /// **Starts `seat` again**: it holds no position, and its state is zero. No pass is running, for each ends inside its
@@ -832,10 +883,11 @@ impl NanoEngine {
         if positions > 0 {
             self.pool.mark_live(seat);
             self.own_state(device, seat)?;
-            match self.grow(device, seat, positions) {
-                Ok(()) => {}
+            let opens = self.seats[seat].promised == 0;
+            match self.grow_beside_pages(device, seat, positions, opens) {
+                Ok(()) => self.asked_beside = None,
                 Err(refusal) if is_short(&refusal) => {
-                    return Ok(Some(self.shortfall(seat, positions)));
+                    return Ok(Some(self.shortfall(seat, positions, opens)));
                 }
                 Err(refusal) => return Err(refusal),
             }
@@ -846,8 +898,14 @@ impl NanoEngine {
     }
 
     /// What `seat` lacks for `positions`, and what there is: always less, for the extents were just refused.
-    fn shortfall(&self, seat: usize, positions: usize) -> (usize, usize) {
-        let missing = extents(positions).saturating_sub(self.seats[seat].extents.len());
+    fn shortfall(&self, seat: usize, positions: usize, opens: bool) -> (usize, usize) {
+        let mut missing = self.lacking(seat, positions);
+        if opens && !self.all_aside() {
+            missing += self.page_extents();
+        }
+        if opens && self.lacks_drafting(seat) {
+            missing += self.drafting_extents();
+        }
         let wanted = missing.max(1) * EXTENT_BLOCKS;
         let room = self.free_blocks().min(wanted - 1);
         // a shortage of the device's room and not of the budget's own arithmetic is one the host waits for
@@ -874,7 +932,13 @@ impl NanoEngine {
             return Ok(0);
         }
         self.restart(seat);
-        let given = self.keep(seat, extents(self.seats[seat].promised))?;
+        self.drop_kept(seat)?;
+        // what it shares is not written again, so those promised in its place are others
+        let kept = match self.extents.shared_positions(seat) {
+            0 => extents(self.seats[seat].promised),
+            _ => 0,
+        };
+        let given = self.keep(seat, kept)?;
         Ok(given * EXTENT_BLOCKS)
     }
 
@@ -882,6 +946,7 @@ impl NanoEngine {
     pub(crate) fn release(&mut self, seat: usize) -> AppleResult<()> {
         self.pool.admit(seat)?;
         self.restart(seat);
+        self.drop_kept(seat)?;
         self.seats[seat].promised = 0;
         self.keep(seat, 0)?;
         self.drop_drafting(seat)?;
@@ -893,6 +958,7 @@ impl NanoEngine {
     pub(crate) fn retire(&mut self, seat: usize) -> AppleResult<()> {
         self.pool.retire(seat)?;
         self.give_up(seat);
+        self.drop_kept(seat)?;
         self.keep(seat, 0)?;
         self.seats[seat].waiting.forget();
         self.drop_drafting(seat)?;
@@ -936,9 +1002,7 @@ impl NanoEngine {
         if self.admit_batch(reaches).is_err() {
             return BatchRoom::Never;
         }
-        let lacking = |&(seat, end): &(usize, usize)| {
-            extents(end).saturating_sub(self.seats[seat].extents.len())
-        };
+        let lacking = |&(seat, end): &(usize, usize)| self.lacking(seat, end);
         if reaches.iter().map(lacking).sum::<usize>() <= self.free_extents() {
             BatchRoom::Fits
         } else {
@@ -984,6 +1048,10 @@ impl NanoEngine {
                     "seat {seat} holds part of a pass the device refused: it starts again at position zero"
                 )));
             }
+        } else if self.extents.shared_positions(seat) > 0 {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a step from position zero over the prefix seat {seat} shares: it is cut to nothing first"
+            )));
         }
         self.own_state(device, seat)?;
         self.grow(device, seat, end)
@@ -1013,8 +1081,15 @@ impl NanoEngine {
             first,
             starts,
             picks: &[pick],
+            prompt_end: self.noted_end(seat, self.prompt_rows),
         };
         self.step(device, arena, &[call])
+    }
+
+    /// Where the prompt of `seat` ends, for rows of a `prompt`.
+    fn noted_end(&self, seat: usize, prompt: bool) -> Option<usize> {
+        let own = self.seats.get(seat).filter(|_| prompt)?;
+        own.prompt_end
     }
 
     /// **A prompt chunk of each of several seats**, image rows among a chunk's own as in [`Self::step_from`].
@@ -1032,6 +1107,7 @@ impl NanoEngine {
                 images: run.images,
             },
             picks: std::slice::from_ref(&run.pick),
+            prompt_end: self.noted_end(run.seat, run.kind == tenta_pool_runtime::RunKind::Prompt),
         });
         self.step(device, arena, &runs.collect::<Vec<_>>())
     }
@@ -1057,6 +1133,7 @@ impl NanoEngine {
                     images: None,
                 },
                 picks,
+                prompt_end: None,
             });
         self.step(device, arena, &calls.collect::<Vec<_>>())
     }
@@ -1093,6 +1170,9 @@ impl NanoEngine {
             }
             self.give_up(call.seat);
             self.admit_run(device, call.seat, call.first, call.starts.tokens)?;
+        }
+        for call in calls {
+            self.ready_kept(device, call)?;
         }
         let (most, seats) = match &self.passes {
             Passes::Exact(_) => (ROWS, 1),
@@ -1209,6 +1289,7 @@ impl NanoEngine {
             self.give_up(seat);
             self.admit_run(device, seat, first, tokens)?;
             if tokens.len() > 1 {
+                self.verifies = true;
                 self.own_drafting(device, seat)?;
             }
             let (own, rest) = left.split_at(tokens.len());
@@ -1221,6 +1302,7 @@ impl NanoEngine {
                     images: None,
                 },
                 picks: own,
+                prompt_end: None,
             });
         }
         self.prompt_rows = false;
@@ -1284,6 +1366,7 @@ impl NanoEngine {
 
     /// `call` has run: its seat holds its rows.
     fn commit(&mut self, call: &Call<'_>, seconds: f64) -> AppleResult<()> {
+        self.kept_by(call);
         crate::platform::count_headless(call.heads().is_empty());
         if let Some(images) = call.starts.images {
             self.seats[call.seat].images = images.plan.after;
@@ -1391,10 +1474,6 @@ impl NanoEngine {
             let own = own.ok_or(AppleRefusal::OutOfRange)?;
             let copy = if copied { walked.next() } else { None };
             let Some(span) = laid.span else { continue };
-            let held = NanoHeld {
-                state: copy.unwrap_or(&mut own.state),
-                extents: &mut own.extents,
-            };
             let waits = own.waiting.waits(span.rows);
             let heads = call.heads_in(&part.positions);
             let own_picks = heads.clone().map(|at| call.picks[at - call.heads().start]);
@@ -1413,61 +1492,76 @@ impl NanoEngine {
             if whole && parts.len() == 1 && part.positions == (call.first..call.end()) {
                 ahead = head.take().and_then(|head| own.drafting.ahead(head, call));
             }
+            let positions = &part.positions;
+            let inside = |own: &&mut Kept| positions.start < own.at && own.at <= positions.end;
+            let kept = own.kept.as_mut().filter(|own| !own.written);
+            let kept = kept.filter(inside).filter(|_| call.prompt_end.is_some());
             let pass = SeatPass {
                 span,
+                keeps: kept.map(|own| (own.at - positions.start, &mut own.page)),
                 heads,
                 readouts: read.unwrap_or(0).max(heads),
-                held,
+                state: copy.unwrap_or(&mut own.state),
+                extents: Vec::new(),
                 waits: waits.map(|waits| (waits, &mut own.waiting.room)),
             };
-            running.push((pass, (&mut laid.lost, &mut laid.readouts)));
+            running.push((pass, (call.seat, &mut laid.lost, &mut laid.readouts)));
         }
         if running.is_empty() {
             return Ok((0., BLOCKS));
         }
         let (mut held, notes): (Vec<_>, Vec<_>) = running.into_iter().unzip();
-        let mut drafted = None;
-        let (seconds, next, places, readouts) = match &mut self.passes {
-            Passes::Exact(room) => {
-                let [
+        let mut lent = LentExtents::default();
+        for (own, (seat, ..)) in held.iter_mut().zip(&notes) {
+            own.extents = self.extents.lend(*seat, &mut lent);
+        }
+        let ran = match &mut self.passes {
+            Passes::Exact(room) => match &mut held[..] {
+                [
                     SeatPass {
                         span,
                         heads,
-                        held,
+                        state,
                         waits: None,
                         ..
                     },
-                ] = &mut held[..]
-                else {
-                    return Err(AppleRefusal::OutOfRange);
-                };
-                let asked = Asked {
-                    base: span.base,
-                    rows: span.rows,
-                    head: *heads > 0,
-                };
-                let held = NanoHeld {
-                    state: held.state,
-                    extents: held.extents,
-                };
-                match pass::run(device, &self.parts, arena, room, held, asked, &Workers) {
-                    Ok(seconds) => (seconds, BLOCKS, vec![None], Vec::new()),
-                    Err(Stop::NoNumber(place)) => (0., BLOCKS, vec![Some((0, place))], Vec::new()),
-                    Err(Stop::Refused(refusal)) => return Err(refusal),
+                ] => {
+                    let asked = Asked {
+                        base: span.base,
+                        rows: span.rows,
+                        head: *heads > 0,
+                    };
+                    let held = NanoHeld {
+                        state,
+                        extents: &mut lent.buffers,
+                    };
+                    match pass::run(device, &self.parts, arena, room, held, asked, &Workers) {
+                        Ok(seconds) => Ok((seconds, BLOCKS, vec![None], Vec::new(), None)),
+                        Err(Stop::NoNumber(place)) => {
+                            Ok((0., BLOCKS, vec![Some((0, place))], Vec::new(), None))
+                        }
+                        Err(Stop::Refused(refusal)) => Err(refusal),
+                    }
                 }
-            }
+                _ => Err(AppleRefusal::OutOfRange),
+            },
             Passes::OnDevice(passes) => {
                 let (target, picks) = ((&self.parts, arena), &picks[..]);
                 let behind = Behind { picks, ahead };
-                let ran = passes.run(device, target, &mut held, behind, kind, stretch)?;
-                drafted = ran.drafted;
-                let places = ran.lost.into_iter();
-                let places = places.map(|own| own.map(|own| (own.row, named(own.site))));
-                (ran.seconds, ran.next, places.collect(), ran.readouts)
+                let held = (&mut held[..], &mut lent.buffers);
+                let ran = passes.run(device, target, held, behind, kind, stretch);
+                ran.map(|ran| {
+                    let places = ran.lost.into_iter();
+                    let places = places.map(|own| own.map(|own| (own.row, named(own.site))));
+                    let places = places.collect();
+                    (ran.seconds, ran.next, places, ran.readouts, ran.drafted)
+                })
             }
         };
+        self.extents.take_back(lent);
+        let (seconds, next, places, readouts, drafted) = ran?;
         let mut readouts = readouts.into_iter();
-        for ((lost, kept), place) in notes.into_iter().zip(places) {
+        for ((_, lost, kept), place) in notes.into_iter().zip(places) {
             // a block that ran before was the first
             *lost = lost.take().or(place);
             *kept = readouts.next().unwrap_or([0..0, 0..0]);
@@ -1648,7 +1742,7 @@ impl NanoEngine {
             .flat_map(MetalBuffer::as_bytes)
             .copied()
             .collect::<Vec<_>>();
-        for (at, extent) in own.extents.iter().enumerate() {
+        for (at, extent) in self.extents.of_seat(seat).enumerate() {
             let positions = held.saturating_sub(at * LIMIT).min(LIMIT);
             for block in 0..SPARSE_BLOCKS {
                 let stored = extent.as_bytes();

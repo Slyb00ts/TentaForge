@@ -330,6 +330,17 @@ kernel void nano_gate_rows(device const float *row [[buffer(0)]],
     if (nano_narrows && !finite) nano_report(status + group / 24, site);
 }
 
+// ---- a kept state -----------------------------------------------------------------
+
+// A seat's matrix or history into the page of a snapshot, as integers so that no value
+// is read as a number.
+kernel void nano_keep_state(device const uint4 *state [[buffer(0)]],
+                            device uint4 *page [[buffer(1)]],
+                            constant uint &quads [[buffer(2)]],
+                            uint at [[thread_position_in_grid]]) {
+    if (at < quads) page[at] = state[at];
+}
+
 // **The recurrence of a few tokens of a seat in one step**: nano_convolution_rows, nano_rates_rows, nano_delta_f32 and
 // nano_gate_rows behind one another, bit for bit, with no barrier of the pass between them. A decode round runs 32 such
 // blocks, and each of those steps keeps the device waiting for the last thread of the one before.
