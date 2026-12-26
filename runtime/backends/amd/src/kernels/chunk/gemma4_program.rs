@@ -1141,14 +1141,40 @@ impl NativePrefillEngine {
                 .iter()
                 .map(|&(seat, tokens, ..)| (seat.index(), tokens.len(), kind))
                 .collect();
-            let refused = {
-                let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
-                let tenta_cache::kv_table::KvTable::Whole(table) = table else {
-                    return Err(Self::not_one_table());
-                };
-                lanes.words_of_runs(table, &worded).err()
+            // **a raise the backed blocks cannot hold backs what it lacks and is asked again, as a promise is**
+            // (`promise_backed`, at most once a run: each refusal names one seat's lack). Without it a verify run past the
+            // decode word was refused on a card with 60,000 free blocks, every round (Gemma 4 12B, 2026-12-26: 233 rounds)
+            let asks = if self.pool.extents.is_some() {
+                worded.len()
+            } else {
+                0
             };
-            if let Some(refusal) = refused {
+            let refused = tenta_pool_runtime::promise_backed(
+                self,
+                asks,
+                |engine| {
+                    let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut engine.pool;
+                    let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                        return Err(Self::not_one_table());
+                    };
+                    tenta_schedule::seat::shortfall(lanes.words_of_runs(table, &worded))
+                },
+                |engine, blocks| {
+                    let limit = engine.pool.table.block_limit();
+                    let started = std::time::Instant::now();
+                    let _ = engine.back_on_demand(blocks)?;
+                    let grew = engine.pool.table.block_limit().saturating_sub(limit);
+                    // (rare, and inside a round of every seat: said, so a long round can be traced to it)
+                    eprintln!(
+                        "tenta serve ring_backed runs={} lacked={blocks} backed={grew} ms={:.2}",
+                        worded.len(),
+                        started.elapsed().as_secs_f64() * 1e3
+                    );
+                    Ok(grew > 0)
+                },
+            )?;
+            if let Some((wanted, free)) = refused {
+                let refusal = tenta_cache::CapacityRefusal::PoolExhausted { wanted, free };
                 let (seat, rows) = worded
                     .first()
                     .map_or((0, 0), |&(seat, rows, _)| (seat, rows));

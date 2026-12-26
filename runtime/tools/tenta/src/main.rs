@@ -10154,7 +10154,8 @@ fn measure_agreement(
 }
 
 /// How a request's speculation reads in the serve log: `off(<why>)`, or
-/// `drafting(rounds=<n> drafted=<n> accepted=<n> tokens_per_round=<x> drafter_attached=<bool>)`,
+/// `drafting(rounds=<n> drafted=<n> accepted=<n> lookup_rounds=<n> lookups=<agreed>:<kept>/<drafted>,.. tokens_per_round=<x>
+/// undrafted=<why>:<positions> drafter_attached=<bool>)`,
 /// where a request drafting with no drafter attached drafted by prompt lookup alone.
 fn speculation_note(record: Option<tenta_serving::execute::RequestSpeculation>) -> String {
     match record {
@@ -10162,15 +10163,17 @@ fn speculation_note(record: Option<tenta_serving::execute::RequestSpeculation>) 
         Some(record) => match record.off_reason {
             Some(reason) => format!("off({})", reason.replace(' ', "-")),
             None => format!(
-                "drafting(rounds={} drafted={} accepted={} lookup_rounds={} tokens_per_round={} \
-                 drafter_attached={})",
+                "drafting(rounds={} drafted={} accepted={} lookup_rounds={} lookups={} \
+                 tokens_per_round={} undrafted={} drafter_attached={})",
                 record.verify_steps,
                 record.drafted,
                 record.accepted,
                 record.lookup_steps,
+                record.lookups(),
                 record
                     .tokens_per_round()
                     .map_or_else(|| "-".to_owned(), |value| format!("{value:.2}")),
+                record.undrafted(),
                 record.drafter,
             ),
         },

@@ -219,12 +219,21 @@ fn scripted_cut(
 
 /// Seat `seat`'s script: `length` tokens of the fixture's vocabulary, then the end of sequence.
 pub(super) fn script(seat: usize, length: usize) -> Vec<u32> {
-    let mut tokens: Vec<u32> = (0..length)
-        .map(|step| u32::try_from((seat * 3 + step * 7) % 5).expect("a token"))
+    let text = never_repeating(PLACES);
+    let from = seat * 7 % PLACES;
+    let mut tokens: Vec<u32> = text[..PLACES]
+        .iter()
+        .copied()
+        .cycle()
+        .skip(from)
+        .take(length)
         .collect();
     tokens.push(SCRIPT_END_OF_SEQUENCE);
     tokens
 }
+
+/// The tokens after which [`never_repeating`] has said every three neighbours once.
+const PLACES: usize = (SCRIPT_END_OF_SEQUENCE as usize).pow(3);
 
 /// Verify passes in which `slot` ran its next token alone while another seat verified a draft.
 fn plain_beside_drafts(passes: &[Vec<(u32, usize)>], slot: u32) -> usize {
@@ -1440,91 +1449,531 @@ fn a_request() -> ServingRequest {
     ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")])
 }
 
-/// **A lone request whose drafter's drafts lost keeps its prompt lookup, judged by its own counts** (ADR-0062 amendment of
-/// 2026-12-25): every draft of the drafter is wrong at its first token, and a verify costs 2.1 plain steps, so its last
-/// probe is spent within the first tokens. Where seats rewind, the device is told once that the drafter is done, and what
-/// the text repeats is copied from there on; where they cannot, the request steps plain to its end as before. A text that
-/// repeats nothing is let go within [`crate::execute::LOOKUP_ALONE_QUIET`] tokens of the turn. No text changes.
+/// **A request whose drafter's drafts lost copies what its text repeats** (ADR-0062 amendment of 2026-12-25 on a copy before a
+/// head), whether its seat rewinds or not: every draft of the drafter is wrong at its first token, and a verify costs 2.1 plain
+/// steps, so its last probe is spent within the first tokens. A text that repeats nothing copies nothing. No text changes.
 ///
-/// **Mutations caught.** No turn to lookup, or one where seats cannot rewind; lookup judged by the drafter's lost counts (it
-/// never drafts); no end of a lookup that keeps nothing (its probes go on to the end of the text).
+/// **Mutation caught.** A hold of the drafter's drafts that holds the copies too: nothing is copied behind the first tokens.
 #[test]
-fn a_lone_request_whose_drafter_lost_keeps_its_prompt_lookup() {
-    let run = |script: Vec<u32>, rewinding: bool, speculating: bool| {
-        let mut steps = lost_drafter([script.clone(), script]);
-        if !rewinding {
-            steps = steps.not_rewinding();
-        }
-        let mut world = speculating_world(steps, 2, 160, speculating);
-        world.seat(&a_request()).expect("a request is seated");
-        let (texts, counts) = run_out(&mut world);
-        let gone = world.steps.borrow().let_go_told.len();
-        (texts, gone, counts)
-    };
-    let (plain, ..) = run(repeating(160), true, false);
-    let (texts, gone, counts) = run(repeating(160), true, true);
-    assert_eq!(texts, plain);
-    assert_eq!((gone, counts.gate_let_go), (1, 0), "{counts:?}");
-    assert!(counts.lookup_accepted > 80, "{counts:?}");
-    let (texts, gone, counts) = run(repeating(160), false, true);
-    assert_eq!(texts, plain);
-    assert_eq!((gone, counts.lookup_accepted), (0, 0), "{counts:?}");
-    let (plain, ..) = run(never_repeating(160), true, false);
-    let (texts, gone, counts) = run(never_repeating(160), true, true);
-    assert_eq!(texts, plain);
-    assert_eq!(
-        (gone, counts.lookup_accepted, counts.gate_let_go),
-        (1, 0, 1),
-        "{counts:?}"
-    );
-}
-
-/// **The tokens a turned request writes beside another are no quiet of its lookup** (the review of 2026-12-25): it turned
-/// alone, wrote more than [`crate::execute::LOOKUP_ALONE_QUIET`] tokens that repeat nothing beside a second request, and
-/// alone again it still copies what its text repeats.
-///
-/// **Mutation caught.** The mark left where the request turned: it is let go for good at its first position alone.
-#[test]
-fn a_request_that_turned_to_lookup_keeps_it_past_a_neighbour() {
-    let mut own = never_repeating(64);
-    own.pop();
-    own.extend(own.clone());
-    own.extend(own.clone());
-    let mut world = speculating_world(
-        lost_drafter([own.clone(), never_repeating(60)]),
-        2,
-        160,
-        true,
-    );
-    world.seat(&a_request()).expect("the first request");
-    while world.steps.borrow().let_go_told.is_empty() {
-        assert_ne!(
-            world.advance().expect("a round"),
-            Turn::Idle,
-            "it never turned"
+fn a_lone_request_whose_drafter_lost_copies_from_its_text() {
+    for rewinding in [true, false] {
+        let run = |script: Vec<u32>, speculating: bool| {
+            let mut steps = lost_drafter([script.clone(), script]);
+            if !rewinding {
+                steps = steps.not_rewinding();
+            }
+            let mut world = speculating_world(steps, 2, 160, speculating);
+            world.seat(&a_request()).expect("a request is seated");
+            let (texts, counts) = run_out(&mut world);
+            let word = (1..64).find_map(|request| {
+                let request = tenta_core_types::RequestId::new(request).ok()?;
+                Some(world.runtime.take_request_speculation(request)?.undrafted())
+            });
+            (texts, counts, word.unwrap_or_default())
+        };
+        let (plain, ..) = run(repeating(160), false);
+        let (texts, counts, _) = run(repeating(160), true);
+        assert_eq!(texts, plain);
+        assert!(counts.lookup_accepted > 100, "{counts:?}");
+        assert!(counts.lookup_steps < 20, "{counts:?}");
+        let (plain, ..) = run(never_repeating(160), false);
+        let (texts, counts, word) = run(never_repeating(160), true);
+        assert_eq!(texts, plain);
+        assert_eq!(counts.lookup_steps, 0, "{counts:?}");
+        // (the request's line in the serve log says why it stepped without a draft)
+        let held = word
+            .strip_prefix("held:")
+            .or_else(|| word.strip_prefix("let-go:"));
+        assert!(
+            held.is_some_and(|count| count.parse::<u64>().is_ok_and(|count| count > 100)),
+            "{word}"
         );
     }
-    world.seat(&a_request()).expect("its neighbour");
-    let (texts, counts) = run_out(&mut world);
-    assert_eq!(texts.len(), 2);
-    assert_eq!(texts[0], own[..160]);
-    assert_eq!(counts.gate_let_go, 0, "{counts:?}");
-    assert!(counts.lookup_accepted > 20, "{counts:?}");
 }
 
-/// **A lookup that loses by time is stopped though its rounds are cold** (the review of 2026-12-25): every copy is kept
-/// whole, and a verify round takes the time of forty plain steps, more than any copy gives. The gate holds the request after
-/// its first rounds, probes twice and lets it go.
+/// **What its drafter keeps moves a request's copies and never its text** (2026-12-26): a text that repeats, over drafters that keep
+/// none to four of a draft's tokens, for one request and for two beside each other.
 ///
-/// **Mutation caught.** Cold rounds left out of the time gate, as a drafter's are: the request copies at a loss to its end.
+/// **Mutation caught.** A copy's tokens committed unverified.
 #[test]
-fn a_lookup_that_loses_by_time_is_let_go_though_its_rounds_are_cold() {
+fn a_copy_against_any_drafter_leaves_the_text() {
+    for seats in 1..=2 {
+        let run = |kept: usize, speculating: bool| {
+            // (a run of drafts reaches past the end)
+            let script = |length| [repeating(length), vec![0; 40]].concat();
+            let steps = lost_drafter([script(160), script(130)])
+                .drafting_per_seat(vec![kept; 2])
+                .pricing_rounds(0.4)
+                .cutting_rounds(4);
+            let mut world = speculating_world(steps, 2, 160, speculating);
+            for _ in 0..seats {
+                world.seat(&a_request()).expect("a request is seated");
+            }
+            run_out(&mut world)
+        };
+        let (plain, _) = run(0, false);
+        assert_eq!(plain.len(), seats);
+        for kept in 0..=4 {
+            let (texts, counts) = run(kept, true);
+            assert_eq!(texts, plain, "{kept} kept: {counts:?}");
+            assert!(counts.lookup_accepted > 0, "{kept} kept: {counts:?}");
+        }
+    }
+}
+
+/// **A lone seat leaves its chain only for a copy that pays for the step the chain ran ahead.** At a plain step of 10 ms and a
+/// round of copies of 12, two tokens that hold six times in ten are copied off the chain and not on it, a long run on it too,
+/// and a price of 40 ms is what stood against the long run, never against the two tokens.
+///
+/// **Mutations caught.** The step left out of the price; the token the chain writes counted as copied; every likely copy taken
+/// for one the price stood against.
+#[test]
+fn a_copy_pays_for_the_step_the_chain_ran_ahead() {
+    let slot = tenta_executor::slot::RequestSlotId::new(0);
+    let ask = |chained: bool, seconds: f64, holds: &[f64]| {
+        let mut steps = ScriptedSteps::new(Vec::new()).timing_lone_rounds(0.01, seconds);
+        steps.copies_said.push((0, 1, 1));
+        if chained {
+            steps.rewinds = false;
+            steps.held_picks.push((0, 7, 9));
+        }
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = crate::execute::CopyOffer {
+            position: 9,
+            holds: holds.to_vec(),
+            untried: false,
+            drafts_kept: None,
+        };
+        let offers = std::collections::HashMap::from([(slot, offer)]);
+        let tally = crate::execute::SpeculationTally::default();
+        crate::execute::copy_lengths(&executor, &tally, &[slot], None, &offers)
+    };
+    let (short, long) = ([0.6, 0.36], [0.9, 0.85, 0.8, 0.75, 0.7]);
+    assert_eq!(ask(false, 0.012, &short).0, [2]);
+    assert_eq!(ask(true, 0.012, &short), (vec![0], false));
+    assert_eq!(ask(true, 0.012, &long).0, [4]);
+    assert_eq!(ask(true, 0.04, &long), (vec![0], true));
+    assert_eq!(ask(true, 0.04, &short), (vec![0], false));
+}
+
+/// **Several seats leave their plain steps only for copies that pay for the turn** (2026-12-26): eight seats at a plain step of
+/// 17 ms and a round of copies of 25. One likely token a seat is copied where the turn costs nothing and not where it costs
+/// 17 ms, five are copied there too, and a price of 80 ms is what stood against the five, never against the one.
+///
+/// **Mutations caught.** The turn left out of the price; every likely copy taken for one the price stood against.
+#[test]
+fn copies_of_several_seats_pay_for_the_turn_from_plain_steps() {
+    let seats: Vec<_> = (0..8)
+        .map(tenta_executor::slot::RequestSlotId::new)
+        .collect();
+    let ask = |turn: f64, seconds: f64, holds: &[f64]| {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .timing_lone_rounds(0.017, seconds)
+            .turning_to_copies(turn);
+        steps.copies_said.push((0, 1, 1));
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = |slot| {
+            let offer = crate::execute::CopyOffer {
+                position: 9,
+                holds: holds.to_vec(),
+                untried: false,
+                drafts_kept: None,
+            };
+            (slot, offer)
+        };
+        let offers = seats.iter().copied().map(offer).collect();
+        let tally = crate::execute::SpeculationTally::default();
+        let (lengths, stood) =
+            crate::execute::copy_lengths(&executor, &tally, &seats, Some(&[]), &offers);
+        (lengths.iter().sum::<usize>(), stood)
+    };
+    let (short, long) = ([0.7], [0.95, 0.9, 0.85, 0.8, 0.75]);
+    assert_eq!(ask(0.0, 0.025, &short).0, 8);
+    assert_eq!(ask(0.017, 0.025, &short), (0, false));
+    assert_eq!(ask(0.017, 0.025, &long).0, 40);
+    assert_eq!(ask(0.017, 0.08, &long), (0, true));
+}
+
+/// **A copy nothing but its length speaks for is worth half beside others** (2026-12-26, Qwen4-35B-A3B asked about a text on one
+/// R9700: eight seats paid for copies that kept 28 % of their tokens). One seat's seven tokens are copied beside seven plain
+/// steps once a match held in its text, not before; where all eight hold one they are copied at once, and so by a seat alone.
+///
+/// **Mutations caught.** The first match trusted beside others; the doubt put on a seat alone; a copy never tried never made.
+#[test]
+fn an_untried_copy_is_worth_half_beside_others() {
+    let ask = |seats: u32, copying: usize, untried: bool| {
+        let seats: Vec<_> = (0..seats)
+            .map(tenta_executor::slot::RequestSlotId::new)
+            .collect();
+        let mut steps = ScriptedSteps::new(Vec::new()).timing_lone_rounds(0.017, 0.02);
+        steps.copies_said.push((0, 1, 1));
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = |slot| {
+            let offer = crate::execute::CopyOffer {
+                position: 9,
+                holds: (1..=7).map(|tokens| 0.9_f64.powi(tokens)).collect(),
+                untried,
+                drafts_kept: None,
+            };
+            (slot, offer)
+        };
+        let offers = seats.iter().copied().take(copying).map(offer).collect();
+        let tally = crate::execute::SpeculationTally::default();
+        let gate = Some(&[][..]);
+        let (lengths, _) = crate::execute::copy_lengths(&executor, &tally, &seats, gate, &offers);
+        lengths.iter().sum::<usize>()
+    };
+    assert_eq!(ask(8, 1, false), 7);
+    assert_eq!(ask(8, 1, true), 0);
+    assert_eq!(ask(8, 8, true), 56);
+    assert_eq!(ask(1, 1, true), 7);
+}
+
+/// **In a round of drafts a copy beats what its seat's drafter would keep and most of what it would lose** (2026-12-26, NemoChonk Nano,
+/// eight clients on one M5 Max: the head keeps 75 of 100 drafts, copies let through on a slightly better guess took that to 70 and
+/// the burst was 1.7 % slower). Three tokens kept eight times in ten do not take the place of three drafts kept three times in
+/// four, three that hold 97 times in 100 do.
+///
+/// **Mutation caught.** The lost drafts left out.
+#[test]
+fn a_copy_beside_drafts_beats_most_of_what_they_lose() {
+    let seats: Vec<_> = (0..2)
+        .map(tenta_executor::slot::RequestSlotId::new)
+        .collect();
+    let ask = |held: f64| {
+        let mut steps = ScriptedSteps::new(Vec::new()).timing_lone_rounds(0.017, 0.02);
+        steps.copies_said.push((0, 1, 1));
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = |slot| {
+            let offer = crate::execute::CopyOffer {
+                position: 9,
+                holds: (1..=3).map(|tokens| held.powi(tokens)).collect(),
+                untried: false,
+                drafts_kept: None,
+            };
+            (slot, offer)
+        };
+        let offers = seats.iter().copied().map(offer).collect();
+        let tally = crate::execute::SpeculationTally::default();
+        for slot in &seats {
+            tally.may_draft(*slot);
+            tally.drafter_kept(*slot, 300.0, 100.0);
+        }
+        let gate: Vec<_> = seats.iter().map(|slot| (*slot, 3)).collect();
+        crate::execute::copy_lengths(&executor, &tally, &seats, Some(&gate), &offers).0
+    };
+    assert_eq!(ask(0.8), [0, 0]);
+    assert_eq!(ask(0.97), [3, 3]);
+}
+
+/// **A round no gate decided is a round of copies where each seat that may draft holds one** (2026-12-26, Gemma 4 12B on one
+/// R9700: one seat of seven might draft, and eight rounds of 81 ms followed each other beside a plain step of 17). At a price of
+/// 80 ms nothing is copied and the price stood against it; at 25 every copy runs; a seat that may draft and holds no copy
+/// verifies its draft anyway, and the others copy beside it.
+///
+/// **Mutations caught.** The copies of such a round weighed row by row, as beside drafts; a seat that steps plain weighed against
+/// drafts it does not make.
+#[test]
+fn a_round_no_gate_decided_weighs_its_copies_whole() {
+    let seats: Vec<_> = (0..7)
+        .map(tenta_executor::slot::RequestSlotId::new)
+        .collect();
+    let ask = |seconds: f64, drafts_only: bool| {
+        let mut steps = ScriptedSteps::new(Vec::new()).timing_lone_rounds(0.017, seconds);
+        steps.copies_said.push((0, 1, 1));
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = |slot| {
+            let offer = crate::execute::CopyOffer {
+                position: 9,
+                holds: vec![0.99, 0.98, 0.97],
+                untried: false,
+                drafts_kept: None,
+            };
+            (slot, offer)
+        };
+        let copying = seats.iter().copied().skip(usize::from(drafts_only));
+        let offers = copying.map(offer).collect();
+        let tally = crate::execute::SpeculationTally::default();
+        tally.may_draft(seats[0]);
+        // (a seat that steps plain gives no draft up, however well its drafter did)
+        for slot in &seats {
+            tally.drafter_kept(*slot, 400.0, 0.0);
+        }
+        let (lengths, stood) =
+            crate::execute::copy_lengths(&executor, &tally, &seats, None, &offers);
+        (lengths.iter().sum::<usize>(), stood)
+    };
+    assert_eq!(ask(0.08, false), (0, true));
+    assert_eq!(ask(0.025, false).0, 21);
+    assert!(ask(0.08, true).0 > 0);
+}
+
+/// **A request copies beside others, with a drafter that never held**: eight requests, four whose texts repeat and four whose do
+/// not. Only the four copy, and every text is the one of speculation off.
+///
+/// **Mutation caught.** The copies of a round left to a lone request: nothing is copied.
+#[test]
+fn requests_copy_beside_others_that_have_nothing_to_copy() {
+    let scripts = |speculating: bool| {
+        let texts: Vec<Vec<u32>> = (0..8)
+            .map(|seat| {
+                if seat < 4 {
+                    repeating(96)
+                } else {
+                    script(seat, 96)
+                }
+            })
+            .collect();
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(texts)
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![0; 8])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(1.1)
+            .cutting_rounds(1);
+        let mut world = speculating_world(steps, 8, 96, speculating);
+        for _ in 0..8 {
+            world.seat(&a_request()).expect("a request is seated");
+        }
+        let (texts, counts) = run_out(&mut world);
+        let copied: std::collections::BTreeSet<u32> = world
+            .steps
+            .borrow()
+            .copies_said
+            .iter()
+            .map(|said| said.0)
+            .collect();
+        (texts, counts, copied)
+    };
+    let (plain, ..) = scripts(false);
+    let (texts, counts, copied) = scripts(true);
+    assert_eq!(texts, plain);
+    assert_eq!(copied.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    assert!(counts.lookup_accepted > 4 * 40, "{counts:?}");
+}
+
+/// **A seat promised undrafted costs the others neither their copies nor their chain** (two R9700s, 2026-12-26: NemoChonk Nano,
+/// 14 seats, four refused offers a round, each cutting another seat's copy, and most rounds plain at the end): eight requests
+/// whose texts repeat, four of them promised undrafted. Each such seat is refused a handful of times in its whole request, the
+/// other four copy as if it were not there, on a backend that sizes lanes and on one that does not, and a lone such request is
+/// asked as seldom. Every text is the one of speculation off.
+///
+/// **Mutations caught.** The refused seat's run left in the round and another cut for it; its drafts asked again the round
+/// after; the refusal of a lone verify not noted.
+#[test]
+fn a_seat_promised_undrafted_leaves_the_others_their_copies() {
+    let run = |seats: u32, undrafted: Vec<u32>, lanes: Option<usize>, speculating: bool| {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![repeating(400); 8])
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![0; 8])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(1.1)
+            .cutting_rounds(1)
+            // (the backends give such a seat no ring either: its drafter answers nothing)
+            .ringless_for(undrafted.iter().map(|seat| *seat as usize).collect())
+            .promising_undrafted(undrafted);
+        if let Some(lanes) = lanes {
+            steps = steps.holding_lanes(lanes);
+        }
+        let mut world = speculating_world(steps, 8, 400, speculating);
+        for _ in 0..seats {
+            world.seat(&a_request()).expect("a request is seated");
+        }
+        let (texts, counts) = run_out(&mut world);
+        let steps = world.steps.borrow();
+        let refused = (steps.lane_refusals.len(), steps.lone_refused);
+        // (where the first verify that ran stood, by its last seat)
+        let first = steps
+            .verify_passes
+            .first()
+            .and_then(|pass| pass.last())
+            .map(|run| run.1);
+        (texts, counts.lookup_accepted, refused, first)
+    };
+    for lanes in [Some(8), None] {
+        let (plain, ..) = run(8, Vec::new(), lanes, false);
+        let (texts, four, refused, first) = run(8, vec![0, 1, 2, 3], lanes, true);
+        assert_eq!(texts, plain);
+        // (plain for 32 rounds, then 64, 128, 256: at most six tries in this many rounds)
+        assert!(
+            (4..=4 * 6).contains(&refused.0) && refused.1 == 0,
+            "{lanes:?}: {refused:?}"
+        );
+        let (texts, eight, none, undisturbed) = run(8, Vec::new(), lanes, true);
+        assert_eq!((texts, none), (plain, (0, 0)));
+        assert_eq!(
+            first, undisturbed,
+            "{lanes:?}: the others' first copies did not run"
+        );
+        assert!(
+            four * 10 >= eight * 4,
+            "{lanes:?}: four seats copied {four}, eight {eight}"
+        );
+    }
+    let (plain, ..) = run(1, Vec::new(), Some(8), false);
+    let (texts, copied, refused, _) = run(1, vec![0], Some(8), true);
+    assert_eq!((texts, copied), (plain, 0));
+    assert!(
+        refused.0 == 0 && (1..=5).contains(&refused.1),
+        "{refused:?}"
+    );
+}
+
+/// **Seats that leave a verify no room are not asked in every round** (NemoChonk Nano on two R9700s, 32 clients, 2026-12-26:
+/// 23,654 refused offers in one start, 966 tokens a second beside main's 1,358): eight requests whose texts repeat on a backend
+/// that refuses every verify of eight seats and names no reason. They are refused a handful of times and step plain; once the
+/// shortest has ended the other seven copy at once. Every text is that of speculation off.
+///
+/// **Mutations caught.** The refusal forgotten at the next round: hundreds of refused offers. The wait kept once a seat has
+/// gone: the seven copy two thirds of what seven alone do.
+#[test]
+fn seats_that_leave_a_verify_no_room_are_not_asked_every_round() {
+    let run = |seats: usize, crowded: usize, speculating: bool| {
+        let mut texts = vec![repeating(400); 8];
+        // (it ends just behind a try, so a wait it leaves behind is a long one)
+        texts[0] = repeating(66);
+        // (a run of copies reaches past the end)
+        texts[0].extend([0; 40]);
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(texts.split_off(8 - seats))
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![0; seats])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(1.1)
+            .cutting_rounds(1)
+            .holding_lanes(8)
+            .crowded_from(crowded);
+        let mut world = speculating_world(steps, seats as u32, 400, speculating);
+        for _ in 0..seats {
+            world.seat(&a_request()).expect("a request is seated");
+        }
+        let (texts, counts) = run_out(&mut world);
+        let refused = world.steps.borrow().lane_refusals.len();
+        (texts, counts.lookup_accepted, refused)
+    };
+    let (plain, ..) = run(8, usize::MAX, false);
+    let (texts, copied, refused) = run(8, 8, true);
+    assert_eq!(texts, plain);
+    // (plain for 8 rounds, then twice as many up to 512: seven tries in the 520 rounds of eight seats, each cut run by run)
+    assert!((1..=7 * 8).contains(&refused), "{refused}");
+    let (_, seven, none) = run(7, 8, true);
+    assert_eq!(none, 0);
+    assert!(copied * 4 >= seven * 3, "{copied} copied beside {seven}");
+}
+
+/// **A round of long copies the pool's blocks do not hold runs with shorter ones** (Gemma 4 12B on one R9700, 2026-12-26: 233
+/// rounds of long copies refused one after the other, each stepped plain, 384 tok/s became 250): two requests whose texts
+/// repeat, on a pool that holds no run past a decode word. Every refused round is offered once more and copies, on a backend
+/// that sizes lanes and on one that does not, and the texts are those of speculation off.
+///
+/// **Mutation caught.** The refused round not offered again: no seat copies past the refusals.
+#[test]
+fn a_round_whose_long_copies_find_no_blocks_copies_shorter() {
+    let run = |rows: usize, lanes: Option<usize>, speculating: bool| {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![repeating(400); 2])
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![0; 2])
+            .pricing_rows(ROW_COST / 100.0)
+            .pricing_rounds(1.1)
+            .cutting_rounds(1)
+            // (a verify whose rows cost nothing more: the longest copy pays; and two seats whose drafter's drafts never do)
+            .timing_lone_rounds(0.010, 0.012)
+            .breaking_even(&[(1, 1.1)])
+            .holding_runs_of(rows);
+        if let Some(lanes) = lanes {
+            steps = steps.holding_lanes(lanes);
+        }
+        let mut world = speculating_world(steps, 2, 400, speculating);
+        for _ in 0..2 {
+            world.seat(&a_request()).expect("a request is seated");
+        }
+        let (texts, counts) = run_out(&mut world);
+        let steps = world.steps.borrow();
+        let longest = steps
+            .verify_passes
+            .iter()
+            .flatten()
+            .map(|run| run.2.len())
+            .max();
+        (
+            texts,
+            counts.lookup_accepted,
+            steps.lane_refusals.len(),
+            longest.unwrap_or(0),
+        )
+    };
+    for lanes in [Some(8), None] {
+        let (plain, ..) = run(usize::MAX, lanes, false);
+        let (texts, free, none, longest) = run(usize::MAX, lanes, true);
+        assert_eq!((texts, none), (plain.clone(), 0));
+        assert!(longest > tenta_pool_runtime::RING_CHAIN, "{longest}");
+        let (texts, copied, refused, longest) = run(tenta_pool_runtime::RING_CHAIN, lanes, true);
+        assert_eq!(texts, plain);
+        assert!(refused > 0 && longest <= tenta_pool_runtime::RING_CHAIN);
+        assert!(copied * 10 >= free * 7, "{lanes:?}: {copied} of {free}");
+    }
+}
+
+/// **Seats that copy at every position step plain now and then**, so the plain step their copies are weighed against stays the one
+/// of now: eight requests whose texts repeat, and a plain price that ages after six verify passes.
+///
+/// **Mutation caught.** Leave the age out of the choice: every pass from the first copy to the end of the texts copies.
+#[test]
+fn seats_that_copy_all_the_time_measure_the_plain_step_again() {
+    let run = |speculating: bool, ages: usize| {
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![repeating(400); 8])
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![0; 8])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(1.1)
+            .cutting_rounds(1)
+            .aging_the_plain_price(ages);
+        let mut world = speculating_world(steps, 8, 400, speculating);
+        for _ in 0..8 {
+            world.seat(&a_request()).expect("a request is seated");
+        }
+        let (texts, _) = run_out(&mut world);
+        let steps = world.steps.borrow();
+        let copies: std::collections::BTreeSet<u64> =
+            steps.copies_said.iter().map(|said| said.1).collect();
+        (texts, steps.offered.len(), copies.len())
+    };
+    let (plain, ..) = run(false, usize::MAX);
+    let (texts, never, copied) = run(true, usize::MAX);
+    assert_eq!(texts, plain);
+    let (texts, aged, _) = run(true, 6);
+    assert_eq!(texts, plain);
+    assert!(copied > 12, "{copied}");
+    assert!(
+        aged > never,
+        "{aged} batches of plain steps, {never} without an age"
+    );
+}
+
+/// **Copies that lose by time stop once a round of them was measured**: every copy is kept whole, and a round that checks one
+/// takes the time of forty plain steps, more than any copy gives.
+///
+/// **Mutation caught.** Copies chosen at the estimate whatever was measured: the request copies at a loss to its end.
+#[test]
+fn copies_that_lose_by_time_stop_at_the_first_measured_round() {
     let script = repeating(400);
     let steps = lost_drafter([script.clone(), script.clone()]).timing_lone_rounds(0.01, 0.4);
     let mut world = speculating_world(steps, 2, 400, true);
     world.seat(&a_request()).expect("a request is seated");
     let (texts, counts) = run_out(&mut world);
     assert_eq!(texts[0], script[..400]);
-    assert_eq!(counts.gate_let_go, 1, "{counts:?}");
-    assert!((1..=8).contains(&counts.lookup_steps), "{counts:?}");
+    assert_eq!(counts.lookup_steps, 1, "{counts:?}");
 }

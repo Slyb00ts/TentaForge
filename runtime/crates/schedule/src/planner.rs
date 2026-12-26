@@ -1232,6 +1232,16 @@ pub struct VerifyRoundPrice {
 }
 
 impl RoundPrices {
+    /// **These prices for seats whose next step their chain ran ahead**: leaving the chain throws that step away, so the first
+    /// round off it costs `turn` seconds more, one plain step for a seat alone.
+    #[must_use]
+    pub fn off_the_chain(mut self, turn: f64) -> Self {
+        for round in &mut self.verify {
+            round.seconds += turn;
+        }
+        self
+    }
+
     /// **What a verify round of `extra` drafted rows making `calls` calls is expected to cost**:
     /// the rounds measured with as many calls, along their slope (flat before one is measured,
     /// which overprices a round narrower than those measured and so never drafts on a guess);
@@ -1293,6 +1303,13 @@ pub const fn verify_round_calls_of(rows: usize, call_rows: usize) -> usize {
 /// they are expected to serve more, so it never knowingly loses; the margin keeps a round near the
 /// crossover from changing side on every new estimate.
 pub const ROUND_GATE_MARGIN: f64 = 0.05;
+
+/// **How much better a round of copies must be expected to serve than the plain steps of several seats**: three twentieths. What a
+/// copy will keep is a guess of a few matches, and the steps it takes the place of were measured, so one that only just wins
+/// loses on average. Of 91 runs of such rounds at two to eight seats (2026-12-26, Qwen4-35B-A3B on one RTX 3090) the 12 expected to
+/// commit less than 1.35 times a plain step's tokens lost 74 ms together, those over twice as much won 21 s
+/// (`evidence/TF-P02-140/a-gate-that-locked-20261226.md`).
+pub const CROWD_COPY_MARGIN: f64 = 0.15;
 
 /// **Each seat's draft length for one round, or none at all: a plain batched step** (TF-P02-130; the round gate, row 11
 /// of the host inventory, moved from the serving executor unchanged in S6-0's sixth move).
@@ -1441,6 +1458,94 @@ pub fn round_draft_choice(
         }
     }
     (lengths, best.0, plain)
+}
+
+/// **What a verify round that only checks copies of the text costs before one was measured**, against the plain step: the round,
+/// and each copied row for a seat alone and, beside others, at most a third of a seat's share of the step. The first such round
+/// replaces it.
+#[must_use]
+pub fn copy_round_unmeasured(plain: f64, seats: usize) -> VerifyRoundPrice {
+    VerifyRoundPrice {
+        calls: 1,
+        extra_rows: 0.0,
+        seconds: plain * 1.15,
+        slope: Some(plain * (0.35 / seats.max(7) as f64)),
+    }
+}
+
+/// **How many tokens each seat copies from its own text in a round whose other rows are plain steps** (ADR-0062 amendment of
+/// 2026-12-25 on the text before the drafter). `holds[i][j]` is how likely the first `j + 1` tokens of seat `i`'s copy are all
+/// kept, empty for a seat with none. As [`round_draft_lengths`] does, the round takes the tokens worth most while they serve more
+/// a second, and none where that is not [`ROUND_GATE_MARGIN`] over the plain step of a lone seat, [`CROWD_COPY_MARGIN`] over that
+/// of several, and over `beside`, the tokens a second the seats' drafter serves them at now. `prices` are those of rounds that check copies: no pass of a drafter is in them.
+#[must_use]
+pub fn round_copy_lengths(
+    holds: &[Vec<f64>],
+    most_rows: usize,
+    prices: &RoundPrices,
+    waiting: usize,
+    beside: f64,
+) -> Vec<usize> {
+    let seats = holds.len();
+    let mut lengths = vec![0; seats];
+    if seats == 0 || prices.plain.is_nan() || prices.plain <= 0.0 {
+        return lengths;
+    }
+    let mut tokens: Vec<(f64, usize)> = holds
+        .iter()
+        .enumerate()
+        .flat_map(|(seat, holds)| holds.iter().map(move |held| (*held, seat)))
+        .filter(|(held, _)| *held > 0.0)
+        .collect();
+    // (a seat's own tokens stay in order: none is likelier than the one before it, and the sort is stable)
+    tokens.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let waiting = waiting as f64;
+    let plain = (seats as f64 + waiting) / prices.plain;
+    let mut expected = seats as f64;
+    let margin = if seats > 1 {
+        CROWD_COPY_MARGIN
+    } else {
+        ROUND_GATE_MARGIN
+    };
+    let mut best = (plain.max(beside) * (1.0 + margin), 0);
+    for (index, (held, _)) in tokens.iter().enumerate() {
+        let copied = index + 1;
+        if seats + copied > most_rows {
+            break;
+        }
+        expected += held;
+        let calls = verify_round_calls_of(seats + copied, prices.call_rows);
+        let Some(seconds) = prices.verify_seconds(copied, calls) else {
+            break;
+        };
+        let served = (expected + waiting) / seconds;
+        if served > best.0 {
+            best = (served, copied);
+        }
+    }
+    for (_, seat) in tokens.iter().take(best.1) {
+        if let Some(length) = lengths.get_mut(*seat) {
+            *length += 1;
+        }
+    }
+    lengths
+}
+
+/// **How many tokens a seat copies in a round that verifies drafts anyway**, or none where its drafter's draft is worth more:
+/// a row costs `row` tokens of the round's own rate, so each source is worth the tokens it is expected to keep over what its
+/// rows cost, and the copy takes the rows that are worth more than that. `drafts[j]` is how likely the first `j + 1` tokens of
+/// the drafter's draft are all kept.
+#[must_use]
+pub fn copy_beside_drafts(holds: &[f64], drafts: &[f64], row: f64) -> usize {
+    let copied = holds.iter().take_while(|held| **held > row).count();
+    let worth = |held: &[f64], tokens: usize| -> f64 {
+        held.iter().take(tokens).map(|held| held - row).sum()
+    };
+    if copied > 0 && worth(holds, copied) > worth(drafts, drafts.len()).max(0.0) {
+        copied
+    } else {
+        0
+    }
 }
 
 /// **The rows of a verify call where the model answers no wider** (ABI 84's default,
@@ -2264,6 +2369,81 @@ pub fn plan_verify<S: Copy>(
         })
         .collect();
     Ok(Word::Verify { calls })
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::{RoundPrices, copy_beside_drafts, copy_round_unmeasured, round_copy_lengths};
+
+    /// The prices of a round of copies over `seats` seats before one was measured, a plain step of 10 ms.
+    fn copy_prices(seats: usize) -> RoundPrices {
+        RoundPrices {
+            plain: 0.01,
+            verify: vec![copy_round_unmeasured(0.01, seats)],
+            call_rows: 0,
+        }
+    }
+
+    /// **A lone seat copies a likely run whole, stops where its tokens no longer pay, and copies nothing on a poor chance.**
+    /// A drafter that serves the seat faster than the copy keeps the round.
+    ///
+    /// **Mutations caught.** The plain step left out of the bar; `beside` left out; the longest copy taken whatever it holds.
+    #[test]
+    fn a_lone_seat_copies_while_it_pays() {
+        let prices = copy_prices(1);
+        let copy = |holds: Vec<f64>, beside| round_copy_lengths(&[holds], 64, &prices, 0, beside);
+        assert_eq!(copy(vec![0.9; 8], 0.0), [8]);
+        assert_eq!(copy(vec![0.9, 0.9, 0.9, 0.01, 0.01], 0.0), [3]);
+        assert_eq!(copy(vec![0.2, 0.05], 0.0), [0]);
+        assert_eq!(copy(Vec::new(), 0.0), [0]);
+        // eight copied tokens serve (1 + 7.2) / 15.5 ms = 529 a second
+        assert_eq!(copy(vec![0.9; 8], 400.0), [8]);
+        assert_eq!(copy(vec![0.9; 8], 520.0), [0]);
+    }
+
+    /// **Beside other seats a copy pays for the round of them all**: one seat's two tokens do not carry the seven that step
+    /// plain, one seat's long copy and four seats' short ones do, and no round passes its rows.
+    ///
+    /// Four seats' single tokens would serve a tenth more on the guess, which is too little to act on.
+    ///
+    /// **Mutations caught.** The round's fixed part charged to the copying seat's own step alone; the margin of a lone seat.
+    #[test]
+    fn a_copy_beside_others_pays_for_their_round() {
+        let prices = copy_prices(8);
+        let round = |held: &[usize], rows| {
+            let holds: Vec<Vec<f64>> = (0..8)
+                .map(|seat| vec![0.95; held.get(seat).copied().unwrap_or(0)])
+                .collect();
+            round_copy_lengths(&holds, rows, &prices, 0, 0.0)
+        };
+        assert_eq!(round(&[2], 64), [0; 8]);
+        assert_eq!(round(&[1; 4], 64), [0; 8]);
+        assert_eq!(round(&[16], 64), [16, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(round(&[3; 4], 64), [3, 3, 3, 3, 0, 0, 0, 0]);
+        assert!(round(&[31; 8], 32).iter().sum::<usize>() <= 24);
+        // a round measured at three plain steps carries none of them
+        let mut dear = prices.clone();
+        dear.verify[0].seconds = 0.03;
+        dear.verify[0].slope = Some(0.0);
+        assert_eq!(
+            round_copy_lengths(&vec![vec![0.95; 2]; 8], 64, &dear, 0, 0.0),
+            [0; 8]
+        );
+    }
+
+    /// **In a round of drafts the source that is worth more over its rows is verified**, and a copy ends at the token that is
+    /// not worth its row.
+    ///
+    /// **Mutation caught.** The copy taken whenever there is one: a short match replaces a draft that holds.
+    #[test]
+    fn a_seat_takes_the_better_of_its_two_sources() {
+        assert_eq!(copy_beside_drafts(&[0.9; 8], &[0.8, 0.6, 0.4], 0.1), 8);
+        assert_eq!(copy_beside_drafts(&[0.5], &[0.8, 0.6, 0.4], 0.1), 0);
+        assert_eq!(copy_beside_drafts(&[0.9, 0.5, 0.05], &[], 0.1), 2);
+        assert_eq!(copy_beside_drafts(&[0.05], &[], 0.1), 0);
+        // drafts that lose do not lower the bar under nothing
+        assert_eq!(copy_beside_drafts(&[0.05], &[0.0; 3], 0.1), 0);
+    }
 }
 
 #[cfg(test)]

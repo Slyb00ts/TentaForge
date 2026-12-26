@@ -63,6 +63,7 @@
 pub mod budget;
 pub mod composition;
 pub mod config;
+pub mod copy;
 pub mod drafter;
 pub mod driver;
 pub mod error;
@@ -91,6 +92,7 @@ pub use composition::CompositionPolicy;
 pub use config::{
     SPECULATION_FINGERPRINT_SCHEMA_VERSION, SpeculationConfig, SpeculationFingerprint,
 };
+pub use copy::{COPY_LEAST_MATCH, COPY_LONG_MATCH, Copy, CopyRecord, TextIndex};
 pub use driver::PlainDecoder;
 pub use error::{SpeculationRefusal, SpeculationResult};
 pub use lookup::{GreedyWalk, LookupDrafter, WalkStep, argmax};

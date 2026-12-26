@@ -2830,6 +2830,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         runtime.note_cut_prompt_waits(self.cut_prompt_waits(runtime));
         runtime.note_first_text_waits(self.seated.iter().any(Seat::awaits_first_text));
         runtime.note_next_call(self.next_call(runtime, &round));
+        // (what each seat's own text proposes is known before the round is decided: a copy is part of its price)
+        for (seat, _) in &round {
+            seat.flight.note_own_text();
+        }
         runtime.gate_round(Some(&slots));
         for (seat, pending) in round {
             steps.push(BatchedStep {

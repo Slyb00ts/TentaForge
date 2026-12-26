@@ -1638,6 +1638,115 @@ fn a_passs_words_are_asked_as_one() {
         .expect("one raise beside a decode row");
 }
 
+/// **A verify run past the decode word finds its rings on a pool backed on demand** (Gemma 4 12B on one R9700, 2026-12-26: a
+/// copy of more than 16 rows was refused on a card with 60,000 free blocks, 233 rounds in a row, since the raise asked the
+/// blocks backed so far and nothing backed more): two seats decode past the window with their rings lowered, the table is
+/// backed for what they were promised and no more, and one pass verifies a long run of each. Asked alone the raise is
+/// refused; asked as a promise is ([`promise_backed`], once a run) it is given, and both runs map.
+///
+/// A pool that ends between the two raises refuses the pass with both seats' words and promises as they were.
+///
+/// **Mutation caught.** No ask behind the backing, or one for the whole pass where each refusal names one seat's lack.
+#[test]
+fn a_long_verify_run_finds_its_rings_on_a_pool_backed_on_demand() {
+    let mut lanes = gemma(2, 2, 256);
+    let total: usize = 4_096;
+    let pool = 8_000;
+    let mut table = table(&lanes, 8_192, pool);
+    for seat in 0..2 {
+        lanes.reserve(&mut table, seat, total).expect("promised");
+        for end in (256..=1_536).step_by(256) {
+            lanes.map_and_rows(&mut table, seat, end).expect("mapped");
+            let mark = lanes.mark(seat, end, end);
+            lanes.commit(&mut table, mark).expect("committed");
+        }
+        lanes
+            .word_of_run(&mut table, seat, 1, RunKind::Decode)
+            .expect("lowered");
+    }
+    let backed = (table.held_extent()..=pool)
+        .find(|&blocks| {
+            let mut table = table.clone();
+            table.limit_blocks(blocks).is_ok() && lanes.reserve(&mut table, 0, total).is_ok()
+        })
+        .expect("the blocks the promises stand on");
+    table.limit_blocks(backed).expect("limited");
+    let rows = crate::RING_CHAIN + 9;
+    let runs = [(0, rows, RunKind::Decode), (1, rows, RunKind::Decode)];
+    assert!(
+        lanes
+            .clone()
+            .words_of_runs(&mut table.clone(), &runs)
+            .is_err(),
+        "the raise asks more than the promises"
+    );
+    // **a pool that ends between the two raises refuses the pass with nothing changed**: one block short of both, the first
+    // seat's raise is granted behind the backing and put back with the second's refusal
+    let both = (backed..=pool)
+        .find(|&blocks| {
+            let mut table = table.clone();
+            table.limit_blocks(blocks).is_ok()
+                && lanes.clone().words_of_runs(&mut table, &runs).is_ok()
+        })
+        .expect("both raises fit");
+    let one = |table: &BlockTable| {
+        lanes
+            .clone()
+            .words_of_runs(&mut table.clone(), &runs[..1])
+            .is_ok()
+    };
+    let mut short = table.clone();
+    short.limit_blocks(both - 1).expect("limited");
+    assert!(one(&short) && !one(&table), "one raise fits, two do not");
+    let mut refused = (table.clone(), lanes.clone());
+    let answer = promise_backed(
+        &mut refused,
+        runs.len(),
+        |engine| match engine.1.words_of_runs(&mut engine.0, &runs) {
+            Ok(()) => Ok(None),
+            Err(CapacityRefusal::PoolExhausted { wanted, free }) => Ok(Some((wanted, free))),
+            Err(other) => Err(other.to_string()),
+        },
+        |engine, _| {
+            let limit = engine.0.block_limit();
+            engine
+                .0
+                .limit_blocks(both - 1)
+                .map_err(|refusal| refusal.to_string())?;
+            Ok(both - 1 > limit)
+        },
+    );
+    assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+    assert_eq!((&refused.0, &refused.1), (&short, &lanes));
+    let mut engine = (table, lanes, 0_usize);
+    let answer = promise_backed(
+        &mut engine,
+        runs.len(),
+        |engine| match engine.1.words_of_runs(&mut engine.0, &runs) {
+            Ok(()) => Ok(None),
+            Err(CapacityRefusal::PoolExhausted { wanted, free }) => Ok(Some((wanted, free))),
+            Err(other) => Err(other.to_string()),
+        },
+        |engine, blocks| {
+            engine.2 += 1;
+            let limit = (engine.0.block_limit() + blocks).min(pool);
+            engine
+                .0
+                .limit_blocks(limit)
+                .map_err(|refusal| refusal.to_string())?;
+            Ok(true)
+        },
+    );
+    assert_eq!(answer, Ok(None));
+    assert!((1..=2).contains(&engine.2), "{} backings", engine.2);
+    for seat in 0..2 {
+        engine
+            .1
+            .map_and_rows(&mut engine.0, seat, 1_536 + rows)
+            .expect("the run maps");
+    }
+}
+
 /// **A seat the card could hold whole is promised from the card, a seat past it the store**
 /// (`BlockTable::promise_the_store_past_the_card`, ADR-0069 amendment of 2026-12-08): beside a store, a second seat of
 /// 4,096 positions is refused where the card holds two seats but a block (the 32-client cell's rule of 2026-12-07), and

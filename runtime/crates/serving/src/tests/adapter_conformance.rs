@@ -10604,3 +10604,436 @@ fn a_capped_draw_is_the_devices_where_its_picks_cap_and_the_hosts_from_the_row_e
     assert_eq!(Some(roads[0].clone()), walk(drawing, start));
     assert!(moved > 0, "the cap moved no pick");
 }
+
+/// An executor's rounds on a clock of the test's own: each opens where the one before it ended.
+struct RoundClock {
+    executor: AdapterModelStepExecutor,
+    now: Instant,
+    seats: usize,
+}
+
+impl RoundClock {
+    /// `count` rounds of `rows` rows, `milliseconds` each; a round of more rows than seats verifies.
+    fn run(&mut self, count: usize, rows: usize, milliseconds: u64) {
+        for _ in 0..count {
+            self.executor
+                .record_cost(rows > self.seats, self.seats, rows, self.now);
+            self.now += Duration::from_millis(milliseconds);
+        }
+    }
+
+    /// The drafted tokens a round of the seats would take now, each seat keeping four drafts in five.
+    fn drafts(&mut self) -> usize {
+        // (the round last opened is priced when the next one opens)
+        self.executor
+            .record_cost(false, self.seats, self.seats, self.now);
+        self.executor.restart_round_clock();
+        if self.seats == 1 {
+            return crate::execute::adaptive_draft_length(
+                15,
+                Some((8.0, 2.0)),
+                self.executor.verify_row_cost(1),
+                self.executor.verify_fixed_cost(1),
+                (1, 0),
+                false,
+            );
+        }
+        let prices = self.executor.round_prices(self.seats);
+        prices.map_or(0, |prices| {
+            crate::execute::round_draft_lengths(
+                &vec![0.8; self.seats],
+                15,
+                64,
+                &prices,
+                (true, 0),
+                1.0,
+            )
+            .iter()
+            .sum()
+        })
+    }
+}
+
+/// **The plain steps around copies pay for the turn, not the plain price** (2026-12-26, Gemma 4 12B on one R9700): eight seats step
+/// plain in 17 ms on the chain; the step before a round of copies waits for the one the chain ran ahead (34 ms) and the one behind
+/// opens it anew (27 ms). The turn costs 27 ms, one step before it was measured, a share a round where four rounds follow one turn,
+/// and nothing behind another round of copies. A seat that cannot rewind keeps the step ahead.
+///
+/// **Mutations caught:** either plain step left out; the step before the copies counted in the plain price; the turn charged behind
+/// another round of copies, or whole to each of several; a kept step charged; no guess before the first turn.
+#[test]
+fn the_plain_steps_around_copies_pay_for_the_turn() {
+    // (a step before the copies of 24 ms is near enough to a step behind another to be taken for one)
+    let turns = [
+        (true, 1, 34, 27.0),
+        (true, 4, 34, 6.75),
+        (false, 1, 34, 10.0),
+        (true, 1, 24, 17.0),
+    ];
+    for (rewinds, streak, before, turn) in turns {
+        let (mut fixture, mut executor, _execution) = create_conforming_executor(16);
+        executor.set_rewinds(rewinds);
+        let mut rounds = RoundClock {
+            executor,
+            now: Instant::now(),
+            seats: 8,
+        };
+        let turn_of = |rounds: &RoundClock| rounds.executor.copy_turn_seconds(8) * 1e3;
+        let mut position = 0;
+        rounds.run(6, 8, 17);
+        rounds.executor.chain_the_next_dispatch();
+        rounds.run(1, 8, before);
+        let guessed = if rewinds { 17.0 } else { 0.0 };
+        assert!((turn_of(&rounds) - guessed).abs() < 1e-6);
+        for _ in 0..12 {
+            for _ in 0..streak {
+                position += 1;
+                rounds
+                    .executor
+                    .verifies_copy(RequestSlotId::new(0), position, 7);
+                rounds.run(1, 15, 40);
+                assert!(turn_of(&rounds).abs() < 1e-6, "behind copies");
+            }
+            rounds.run(1, 8, 27);
+            rounds.run(4, 8, 17);
+            rounds.executor.chain_the_next_dispatch();
+            rounds.run(1, 8, before);
+        }
+        let measured = turn_of(&rounds);
+        assert!((measured - turn).abs() < turn * 0.12, "{measured} {turn}");
+        let prices = rounds.executor.copy_prices(8).expect("a plain step");
+        assert!((prices.plain - 0.017).abs() < 1e-6, "{}", prices.plain);
+        assert!((prices.verify[0].seconds - 0.04).abs() < 1e-6);
+        fixture.shutdown();
+    }
+}
+
+/// **Copies whose seats draw have a price of their own** (2026-12-26, Gemma 4 12B on one R9700): rounds of 25 ms where every seat
+/// takes the likeliest token say nothing of the 186 ms one takes where a seat draws, and that one says nothing of them.
+///
+/// **Mutations caught:** one price for both; a round booked by the seats of the round planned behind it.
+#[test]
+fn copies_whose_seats_draw_have_a_price_of_their_own() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 8,
+    };
+    let seats: Vec<RequestSlotId> = (0..8).map(RequestSlotId::new).collect();
+    let mut position = 0;
+    let mut copies = |rounds: &mut RoundClock, draws: bool, milliseconds: u64| {
+        for slot in &seats {
+            rounds.executor.select_row_argmax(*slot, !draws);
+        }
+        rounds.executor.plans_round_of(&seats);
+        position += 1;
+        rounds.executor.verifies_copy(seats[0], position, 7);
+        rounds.run(1, 15, milliseconds);
+        let prices = rounds.executor.copy_prices(8).expect("a plain step");
+        prices.verify[0].seconds * 1e3
+    };
+    rounds.run(6, 8, 17);
+    for _ in 0..12 {
+        copies(&mut rounds, false, 25);
+    }
+    // (a round is priced when the one behind it opens)
+    let guess = copies(&mut rounds, true, 186);
+    assert!((guess - 17.0 * 1.15).abs() < 1e-6, "{guess}");
+    let drawn = copies(&mut rounds, true, 186);
+    assert!((drawn - 186.0).abs() < 1e-6, "{drawn}");
+    let taken = copies(&mut rounds, false, 25);
+    assert!((taken - 25.0).abs() < 1e-6, "{taken}");
+    fixture.shutdown();
+}
+
+/// **A crowd that ends one by one pays a dear round of copies once, not once at each number of seats** (2026-12-26, Gemma 4 12B on
+/// one R9700, T = 0.7: a round took 186 ms where the guess was 25). Seven seats are priced from what eight measured, in proportion
+/// to their own plain step; the price is asked again after the usual wait; greedy rounds and a seat alone borrow nothing.
+///
+/// **Mutations caught:** nothing borrowed; the price borrowed by greedy rounds or by a seat alone; the steps passed over never
+/// counted; a kind due to be asked again priced from its neighbour.
+#[test]
+fn a_number_of_seats_never_measured_borrows_the_nearest_price_of_copies() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 8,
+    };
+    let slots: Vec<RequestSlotId> = (0..8).map(RequestSlotId::new).collect();
+    let price = |rounds: &mut RoundClock, seats: usize, draws: bool| {
+        for slot in &slots {
+            rounds.executor.select_row_argmax(*slot, !draws);
+        }
+        rounds.executor.plans_round_of(&slots[..seats]);
+        let prices = rounds.executor.copy_prices(seats).expect("a plain step");
+        prices.verify_seconds(7, 1).expect("a price") * 1e3
+    };
+    for seats in [1, 7, 8] {
+        rounds.seats = seats;
+        rounds.run(6, seats, 17);
+    }
+    let guess = price(&mut rounds, 7, true);
+    let alone = price(&mut rounds, 1, true);
+    assert!(guess < 30.0, "{guess}");
+    let greedy = price(&mut rounds, 7, false);
+    let _drawn = price(&mut rounds, 8, true);
+    rounds.executor.verifies_copy(RequestSlotId::new(0), 1, 7);
+    rounds.run(1, 15, 186);
+    rounds.run(1, 8, 17);
+    assert!((price(&mut rounds, 7, true) - 186.0).abs() < 8.0);
+    assert!((price(&mut rounds, 7, false) - greedy).abs() < 1e-6);
+    assert!((price(&mut rounds, 1, true) - alone).abs() < 1e-6);
+    // (the wait of a dear price runs at any number of seats that borrows it)
+    let _drawn = price(&mut rounds, 7, true);
+    for _ in 0..32 {
+        rounds.executor.passed_copies_over(7);
+    }
+    assert!((price(&mut rounds, 7, true) - guess).abs() < 1e-6);
+    fixture.shutdown();
+}
+
+/// **A round of copies that has answered prices the one chosen behind it** (2026-12-26, Gemma 4 12B on one R9700, T = 0.7: a round
+/// is recorded only when the next opens, so each dear first one was run twice, 179 and 181 ms). A round still out prices nothing;
+/// recorded, it is not counted again; and what it took over the guess is the copied rows' as well.
+///
+/// **Mutations caught:** the round in hand left out, or read before it answered; the slope of the guess kept as it was.
+#[test]
+fn a_round_of_copies_in_hand_prices_the_next() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now() - Duration::from_millis(6 * 17 + 186),
+        seats: 8,
+    };
+    let price = |rounds: &RoundClock, copied: usize| {
+        let prices = rounds.executor.copy_prices(8).expect("a plain step");
+        prices.verify_seconds(copied, 1).expect("a price") * 1e3
+    };
+    rounds.run(6, 8, 17);
+    let (few, many) = (price(&rounds, 7), price(&rounds, 56));
+    rounds.executor.verifies_copy(RequestSlotId::new(0), 1, 7);
+    rounds.run(1, 15, 186);
+    assert!((price(&rounds, 7) - few).abs() < 1e-6, "still out");
+    rounds.executor.answers_the_round(15);
+    // (the test's own time since is in the round, as a host's is)
+    let seen = price(&rounds, 7);
+    assert!(seen >= 185.9, "{seen}");
+    let grown = price(&rounds, 56) / seen;
+    assert!((grown - many / few).abs() < 0.05, "{grown}");
+    rounds.run(1, 8, 17);
+    assert!((price(&rounds, 7) - 186.0).abs() < 1e-3);
+    fixture.shutdown();
+}
+
+/// **Rounds that alternate with copies do not raise the plain price of a request alone**: a steady 15 ms, then single plain steps of
+/// 29 ms, each behind a round that verified.
+///
+/// **Mutation.** Do not note the kind of the round before: the price climbs to 24 ms.
+#[test]
+fn a_single_plain_step_between_drafts_leaves_the_plain_price() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 1,
+    };
+    rounds.run(12, 1, 15);
+    for _ in 0..20 {
+        rounds.run(2, 3, 21);
+        rounds.run(1, 1, 29);
+    }
+    rounds.run(1, 3, 21);
+    let prices = rounds
+        .executor
+        .copy_prices(1)
+        .expect("a measured plain step");
+    assert!((0.0149..0.0152).contains(&prices.plain), "{}", prices.plain);
+    fixture.shutdown();
+}
+
+/// **One plain round that opened the chain does not open the drafts of a crowd** (2026-12-26): six seats of Qwen4-35B-A3B on one
+/// RTX 3090, plain steps of 13 ms in a run and one of 41 behind the prompts, verify rounds of 31 that then ran for seconds.
+/// Where nothing else was measured near, the gate steps plain once more, and a refresh is two plain rounds.
+///
+/// **Mutations caught:** the round of 41 ms recorded beside followed ones; its own count read before a followed count near it; the
+/// price it left not called stale; a broken chain counted, or a dearer load never; a refresh over after its first round; a refresh that never ends while seats come and go.
+#[test]
+fn a_plain_round_that_opened_the_chain_prices_no_crowd() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 6,
+    };
+    let plain = |rounds: &RoundClock, seats| {
+        let prices = rounds.executor.copy_prices(seats);
+        (prices.expect("a plain step").plain * 1e3).round() as u64
+    };
+    // a server whose first plain round stood behind the prompts: the price is asked for again at once
+    rounds.run(1, 6, 41);
+    assert!(rounds.executor.plain_price_stale(6), "it is open");
+    rounds.run(1, 15, 31);
+    assert_eq!(plain(&rounds, 6), 41, "all that is known");
+    rounds.run(8, 15, 31);
+    assert!(rounds.executor.plain_price_stale(6));
+    rounds.run(1, 6, 41);
+    assert!(rounds.executor.plain_price_stale(6), "the first of two");
+    rounds.run(1, 6, 13);
+    assert!(!rounds.executor.plain_price_stale(6), "the second is open");
+    rounds.run(1, 15, 31);
+    assert_eq!(plain(&rounds, 6), 13);
+
+    // dear single rounds change nothing, here or at the count beside it
+    for _ in 0..5 {
+        rounds.run(3, 15, 31);
+        rounds.run(1, 6, 30);
+    }
+    rounds.seats = 7;
+    rounds.run(1, 7, 30);
+    rounds.run(3, 16, 31);
+    assert_eq!((plain(&rounds, 6), plain(&rounds, 7)), (13, 13));
+
+    // nor does a chain that broke among plain rounds, though a round stands before it; a load that stays dear counts
+    rounds.seats = 6;
+    rounds.run(1, 6, 30);
+    for _ in 0..4 {
+        rounds.run(3, 6, 13);
+        rounds.run(1, 6, 26);
+    }
+    rounds.run(1, 6, 13);
+    assert_eq!(plain(&rounds, 6), 13);
+    // (the third is open)
+    rounds.run(3, 6, 26);
+    assert_eq!(plain(&rounds, 6), 26, "the cost doubled and stays");
+    rounds.run(4, 6, 13);
+    assert_eq!(plain(&rounds, 6), 13, "and fell again");
+    rounds.seats = 7;
+
+    // a refresh is due after 64 verify rounds, and is two rounds though a seat leaves between them
+    // (the last one is open)
+    rounds.run(65, 16, 31);
+    assert!(rounds.executor.plain_price_stale(7));
+    rounds.run(1, 7, 30);
+    assert!(rounds.executor.plain_price_stale(7));
+    rounds.seats = 6;
+    rounds.run(1, 6, 30);
+    rounds.run(2, 15, 31);
+    assert!(!rounds.executor.plain_price_stale(6));
+    assert_eq!(plain(&rounds, 6), 13);
+    fixture.shutdown();
+}
+
+/// **A single dear plain round neither opens a crowd's drafts nor ends those that pay** (2026-12-26), and the round that opens the
+/// chain is followed by another once a number of seats, not each time clients come and go. A price from a run ages both ways: one
+/// that is too high is measured after 64 verify rounds, one that is too low by the plain steps it brings.
+///
+/// **Mutations caught:** the single rounds recorded (six seats draft at 146 tokens a second where plain steps give 461); a known
+/// price forgotten when the seats change; a refresh that keeps the old price, or one that never ends while clients come and go;
+/// drafting that pays held plain at 1, 4 or 8 seats.
+#[test]
+fn single_plain_rounds_neither_open_drafts_that_lose_nor_end_those_that_pay() {
+    // (seats, rows of a round that drafts, a plain step in a run, a single one, a verify round, whether drafts pay)
+    for (seats, rows, plain, single, verify, pays) in [
+        (1, 8, 10, 25, 31, true),
+        (4, 28, 12, 28, 24, true),
+        (8, 40, 20, 45, 48, true),
+        (6, 30, 13, 30, 70, false),
+        (6, 30, 13, 41, 70, false),
+    ] {
+        let (mut fixture, executor, _execution) = create_conforming_executor(16);
+        let mut rounds = RoundClock {
+            executor,
+            now: Instant::now(),
+            seats,
+        };
+        rounds.run(6, seats, plain);
+        rounds.run(12, rows, verify);
+        for _ in 0..8 {
+            rounds.run(1, seats, single);
+            rounds.run(4, rows, verify);
+        }
+        assert_eq!(rounds.drafts() > 0, pays, "{seats} seats, {single} ms");
+        fixture.shutdown();
+    }
+
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 6,
+    };
+    rounds.run(2, 6, 13);
+    rounds.run(1, 15, 31);
+    for seats in [7, 6, 5, 6, 8, 7, 5, 6] {
+        rounds.seats = seats;
+        rounds.run(2, seats + 9, 31);
+        assert!(!rounds.executor.plain_price_stale(seats), "{seats} seats");
+    }
+    let plain = |rounds: &RoundClock| rounds.executor.copy_prices(6).expect("a price").plain * 1e3;
+    // the contexts grew: the low price brings plain steps, and they measure themselves
+    rounds.run(20, 6, 19);
+    assert!((18.0..19.1).contains(&plain(&rounds)), "{}", plain(&rounds));
+    // they are short again: two plain rounds after 64 that verified
+    // (the last one is open)
+    rounds.run(65, 15, 31);
+    assert!(rounds.executor.plain_price_stale(6));
+    rounds.run(2, 6, 13);
+    rounds.run(1, 15, 31);
+    assert!((12.9..14.5).contains(&plain(&rounds)), "{}", plain(&rounds));
+    // one plain round alone, at the price known, is no refresh and does not put the next one off
+    rounds.run(65, 15, 31);
+    rounds.run(1, 6, 13);
+    rounds.run(1, 15, 31);
+    assert!(rounds.executor.plain_price_stale(6));
+    // a client that comes between the two rounds of a refresh does not start it again
+    rounds.run(1, 6, 13);
+    rounds.seats = 7;
+    rounds.run(1, 7, 13);
+    rounds.run(1, 16, 31);
+    assert!(!rounds.executor.plain_price_stale(7));
+    fixture.shutdown();
+}
+
+/// **A burst of slow rounds leaves the gate where it was, one seat or eight** (ADR-0062 amendment of 2026-12-26): the times
+/// of Qwen4-35B-A3B on one RTX 3090 beside other work, rounds of 200 to 800 ms among those of 45, which left a request alone
+/// at 12.7 plain steps a verify round and undrafted for four answers. Slow verify rounds, slow plain steps and both kinds by
+/// turns; and rounds that stay dear are followed, and drafted again when they are cheap again.
+///
+/// **Mutations caught:** the stall recorded (the drafts go to none, or grow), a stall never believed, the price of the dear
+/// time averaged into the first cheap rounds, the round gate's own price of eight seats left out of any of it.
+#[test]
+fn slow_rounds_of_a_loaded_host_leave_the_gate_where_it_was() {
+    for (seats, rows, plain, verify) in [(1, 8, 10, 31), (8, 40, 20, 48)] {
+        let (mut fixture, executor, _execution) = create_conforming_executor(16);
+        let mut rounds = RoundClock {
+            executor,
+            now: Instant::now(),
+            seats,
+        };
+        rounds.run(12, seats, plain);
+        rounds.run(12, rows, verify);
+        let before = rounds.drafts();
+        assert!(before > 0, "{seats} seats draft at the load's own prices");
+
+        rounds.run(3, rows, verify);
+        rounds.run(6, rows, 260);
+        assert_eq!(rounds.drafts(), before, "{seats} seats, slow verify rounds");
+        rounds.run(6, seats, 260);
+        assert_eq!(rounds.drafts(), before, "{seats} seats, slow plain steps");
+        for _ in 0..6 {
+            rounds.run(2, rows, 400);
+            rounds.run(1, rows, verify);
+            rounds.run(2, seats, 200);
+            rounds.run(1, seats, plain);
+        }
+        assert_eq!(rounds.drafts(), before, "{seats} seats, both by turns");
+
+        rounds.run(12, rows, 260);
+        assert_eq!(rounds.drafts(), 0, "{seats} seats, dear for good");
+        rounds.run(3, rows, verify);
+        assert_eq!(rounds.drafts(), before, "{seats} seats, cheap again");
+        fixture.shutdown();
+    }
+}

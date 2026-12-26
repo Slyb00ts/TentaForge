@@ -1014,9 +1014,10 @@ fn the_words_a_laned_round_gate_asks_are_todays() {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
     // pinned 2026-11-21 on main at ca0ca7f1b; again 2026-12-09, when a seat given no draft for eight gate rounds in a
-    // row is let go (`SEAT_LET_GO_ROUNDS`)
+    // row is let go (`SEAT_LET_GO_ROUNDS`); and on 2026-12-25 over scripts that repeat nothing, by the code before copies of
+    // the text were gated and the code after it alike
     assert_eq!(
-        digest, 13_855_321_823_603_136_164,
+        digest, 17_526_365_216_714_910_412,
         "the words a laned round gate asks moved: {words}"
     );
 }

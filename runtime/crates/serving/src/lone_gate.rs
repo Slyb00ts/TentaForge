@@ -40,6 +40,9 @@ pub(crate) struct LoneRoundSample {
     pub(crate) committed: u64,
     /// Its seconds, as recorded in the cost fits.
     pub(crate) seconds: f64,
+    /// What the same round costs behind another verify round, where it was not and that was measured
+    /// (`VerifyRoundSample::followed`).
+    pub(crate) followed: Option<f64>,
     /// **Whether a plain step rode the road a request let go takes** (2026-12-15): the chained greedy step where seats
     /// cannot rewind, any plain step where they rewind. A measure prices the request's plain step by such steps; an
     /// unchained step (the step leaving the chain, 14.7 ms on the R9700 pair against 7.4) only where none came.
@@ -257,6 +260,9 @@ pub(crate) struct LoneGate {
     /// and the plain steps that pay for the last one.
     paid_probes: bool,
     probe_wait: u32,
+    /// **What this run's drafting still owes, in seconds** (2026-12-26): what each round behind plain steps cost over one behind
+    /// another round ([`LoneRoundSample::followed`]), and what the rounds since lost or gained against plain steps.
+    owed: f64,
     /// The position of the last draft a seat proposed in this run (a seat its acceptance holds plain waits from it).
     last_proposed: Option<u64>,
     /// Acceptance probes proposed since the seat's own price last drafted (the early ones, then the late ones).
@@ -267,6 +273,8 @@ pub(crate) struct LoneGate {
     dispatched: u64,
     /// **The probe whose first round is still to be judged** ([`Self::judge_probe`]).
     probe_open: Option<OpenProbe>,
+    /// The round that has just ended, as far as it is known before the next one publishes it ([`Self::judge_in_hand`]).
+    in_hand: Option<LoneRoundSample>,
     /// **An acceptance probe whose first round lost by time**, and the seats and prompts its own price read then: the
     /// seat is held as its acceptance holds it until its next probe, or until those change ([`Self::probe_holds`]).
     probe_lost: Option<(usize, usize)>,
@@ -471,8 +479,11 @@ impl LoneGate {
             self.acceptance_wait(long)
                 .is_some_and(|wait| position >= since + wait)
         } else {
-            self.acceptance_probes = 0;
-            self.burst_left = false;
+            // (not before its drafting paid for the switch: [`Self::owed`])
+            if self.owed <= 0.0 {
+                self.acceptance_probes = 0;
+                self.burst_left = false;
+            }
             false
         };
         self.asked_probe = Some((position, due));
@@ -506,6 +517,27 @@ impl LoneGate {
             }
         }
         self.last_proposed = Some(position);
+    }
+
+    /// **The drafter answered the probe asked at `position` with nothing**: it holds no context of the seat any more, so the
+    /// probe is spent, of whichever kind it was. Left open it was asked again at every position, 530 times over four answers of
+    /// Qwen4-35B-A3B on one RTX 3090, and each ask took the seat off its chain: 104 to 118 tokens a second against 125 with
+    /// speculation off.
+    pub(crate) fn asked_in_vain(&mut self, position: u64) {
+        if self.last_proposed == Some(position) {
+            return;
+        }
+        if self.try_waits() {
+            self.probe_open = None;
+            self.last_proposed = Some(position);
+            self.hold();
+        } else if self.asked_probe == Some((position, true)) {
+            if self.acceptance_probes >= LONE_REPROBES && !self.paid_probes {
+                self.open_late();
+            }
+            self.acceptance_probes = self.acceptance_probes.saturating_add(1);
+            self.last_proposed = Some(position);
+        }
     }
 
     /// **Whether the request steps plain to its end** (2026-12-11): judged plain by time past its last probe. Such a
@@ -560,11 +592,6 @@ impl LoneGate {
             .map(u64::from)
     }
 
-    /// **Whether a short seat its acceptance holds has no probe left** ([`Self::acceptance_wait`]).
-    pub(crate) fn acceptance_probes_spent(&self) -> bool {
-        self.last_proposed.is_some() && self.acceptance_wait(self.long).is_none()
-    }
-
     /// **The plain steps a request judged plain waits for its next probe**: [`LONE_REPROBE_PLAIN`] for each early probe,
     /// then a long request's late waits ([`LONE_LATE_WAITS`]); `None` past them.
     fn time_wait(&self) -> Option<u32> {
@@ -577,6 +604,24 @@ impl LoneGate {
     /// What the gate did since the start.
     pub(crate) const fn counts(&self) -> LoneCounts {
         self.counts
+    }
+
+    /// **Whether a try this gate opened still waits for its draft** ([`Self::proposed`]): the table road lets it through.
+    pub(crate) fn try_waits(&self) -> bool {
+        self.probe_open
+            .is_some_and(|probe| probe.time && probe.proposed_at.is_none())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_open_try() -> Self {
+        Self {
+            probe_open: Some(OpenProbe {
+                time: true,
+                proposed_at: None,
+                seats: Default::default(),
+            }),
+            ..Self::default()
+        }
     }
 
     /// Whether the run was judged plain.
@@ -616,6 +661,33 @@ impl LoneGate {
         }
     }
 
+    /// **The price's sums with `sample` read in**, `None` where it prices nothing. **A round behind plain steps counts with what
+    /// it kept, at the seconds of a round behind another** (2026-12-26): its own hold the switch, which [`Self::owe`] charges.
+    /// Left out whole, a probe of Gemma 4 12B on one RTX 3090 that kept eight tokens told the gate nothing; the four rounds
+    /// behind it kept 2, 3, 1 and 1, and the request was let go for good at a turn that drafts at 9 ms a token against 13
+    /// (`evidence/TF-P02-140/a-gate-that-locked-20261226.md`).
+    fn verify_with(&self, sample: LoneRoundSample) -> Option<(f64, f64)> {
+        let seconds = if sample.warm {
+            Some(sample.seconds)
+        } else {
+            sample.followed
+        };
+        { seconds.filter(|_| sample.verify && sample.committed > 0) }.map(|seconds| {
+            (
+                self.verify.0 * LONE_DECAY + seconds,
+                self.verify.1 * LONE_DECAY + sample.committed as f64,
+            )
+        })
+    }
+
+    /// Whether the round that has just ended, which no sample tells yet, still makes the drafts pay at a plain step of `plain`.
+    fn pays_with_the_round_in_hand(&self, plain: f64) -> bool {
+        self.in_hand
+            .filter(|hand| self.seen.is_none_or(|seen| hand.dispatch > seen))
+            .and_then(|hand| self.verify_with(hand))
+            .is_some_and(|(seconds, tokens)| seconds < plain * tokens)
+    }
+
     /// **Reads one measured round** (each dispatch once).
     pub(crate) fn note(&mut self, sample: LoneRoundSample) {
         if self.seen.is_some_and(|seen| seen >= sample.dispatch) {
@@ -627,11 +699,9 @@ impl LoneGate {
         }
         self.judge_probe(sample);
         if sample.verify {
-            if sample.warm && sample.committed > 0 {
-                self.verify = (
-                    self.verify.0 * LONE_DECAY + sample.seconds,
-                    self.verify.1 * LONE_DECAY + sample.committed as f64,
-                );
+            self.owe(sample);
+            if let Some(verify) = self.verify_with(sample) {
+                self.verify = verify;
                 self.verify_rounds = self.verify_rounds.saturating_add(1);
             }
         } else if !sample.chained {
@@ -725,6 +795,10 @@ impl LoneGate {
     /// are read only once the next round opens, so from the probe's proposal until its round is judged every round steps
     /// plain ([`Self::probe_awaits`]): one plain step a probe, where a losing probe's second verify round ran before.
     ///
+    /// **It is judged at what the rounds behind it cost** (2026-12-26, [`LoneRoundSample::followed`]): a probe's draft is not
+    /// made a pass ahead, which no round behind it pays again. Judged at its own seconds a probe of Gemma 4 12B on one RTX 3090
+    /// had to commit four tokens where its rounds pay from three. What a lost one is paid back for is its own seconds.
+    ///
     /// **A time probe that lost is held again through [`Self::hold`]** (its Medium 4), the time gate's own hold: a
     /// request that crossed [`LONE_LATE_LEAST`] during the probe goes to its late probes, and the fed-step guard is read
     /// again.
@@ -748,8 +822,10 @@ impl LoneGate {
         let Some(plain) = self.known_plain(sample.length) else {
             return;
         };
-        let lost = sample.seconds - sample.committed as f64 * plain;
-        if lost <= 0.0 {
+        let kept = sample.committed as f64 * plain;
+        let lost = sample.seconds - kept;
+        // (what the rounds behind it would cost: the probe's own draft was not made a pass ahead, and theirs are)
+        if lost <= 0.0 || sample.followed.is_some_and(|seconds| seconds <= kept) {
             self.burst_left = false;
             self.probe_wait = 0;
             return;
@@ -767,7 +843,8 @@ impl LoneGate {
     /// **A probe's first round judged in hand** (`ModelStepExecutor::lone_round_in_hand`): the round of one seat whose
     /// commit is in, read before the next round is dispatched, so a losing probe runs no second round and a paying one
     /// takes no plain step for its judgement (the review of 1184782df, its Medium 1). Answers whether it judged one; the
-    /// sample published later judges nothing more.
+    /// sample published later judges nothing more. A judgement of the request reads the round too
+    /// ([`Self::pays_with_the_round_in_hand`]).
     pub(crate) fn judge_in_hand(&mut self, sample: LoneRoundSample) -> bool {
         let open = self
             .probe_open
@@ -775,6 +852,7 @@ impl LoneGate {
         if open {
             self.judge_probe(sample);
         }
+        self.in_hand = Some(sample);
         open
     }
 
@@ -810,14 +888,42 @@ impl LoneGate {
     }
 
     /// **The time gate holds the request plain**: its judgement, or a time probe whose first round lost. Its early probes
-    /// are skipped where a probe's fed steps cost ([`Self::reprobe_pays`]) or a long request's drafter parks
-    /// ([`Self::skips_early_probes`]), read afresh at every hold.
+    /// are skipped where a long request's drafter parks ([`Self::skips_early_probes`]), and all but one where a probe's fed
+    /// steps cost ([`Self::reprobe_pays`]), read afresh at every hold.
+    ///
+    /// **No request is let go for good without a probe** (2026-12-26): a judgement reads a few rounds, and what it costs to
+    /// be wrong is the rest of the answer. Eight fed steps at 8 % and one lost round are two plain steps.
     fn hold(&mut self) {
         self.held_plain = true;
         self.held_steps = 0;
-        if !self.reprobe_pays() || self.skips_early_probes() {
+        if self.skips_early_probes() {
             self.reprobes = LONE_REPROBES;
+        } else if !self.reprobe_pays() {
+            self.reprobes = match self.reprobes {
+                0 => LONE_REPROBES - 1,
+                _ => LONE_REPROBES,
+            };
         }
+    }
+
+    /// **Rounds that paid over a whole judgement, and for their own opening, give the early probes back**: a later hold of the
+    /// request is a new one, at a new price, and has its own. Without the opening a request whose rounds gain less than a
+    /// switch costs would go to and fro and pay it each time.
+    fn paid(&mut self) {
+        if self.verify_rounds >= LONE_JUDGE_ROUNDS && self.owed <= 0.0 {
+            self.reprobes = 0;
+        }
+    }
+
+    /// **A verify round enters what the drafting owes** ([`Self::owed`]): its seconds less what its tokens take in plain steps,
+    /// the switch in them; before a plain step is measured the switch alone. What was gained before is no credit for a switch.
+    fn owe(&mut self, sample: LoneRoundSample) {
+        let lost = match (self.known_plain(sample.length), sample.followed) {
+            (Some(plain), _) => sample.seconds - sample.committed as f64 * plain,
+            (None, Some(behind)) => (sample.seconds - behind).max(0.0),
+            (None, None) => 0.0,
+        };
+        self.owed = (self.owed + lost).max(0.0);
     }
 
     /// **Whether the round of a request `length` positions long steps plain** (asked once a round, by the request
@@ -906,12 +1012,15 @@ impl LoneGate {
             // **a committed token of a verify round costs more than a plain step**: the request steps plain to its end
             let judged =
                 self.verify_rounds >= LONE_JUDGE_ROUNDS || verify >= self.plain.0 * LONE_CLEAR_LOSS;
-            if verify >= self.plain.0 && judged {
-                // where a probe's fed steps cost (a measured ratio), the request is let go at once: no probe; and a long
+            if verify >= self.plain.0 && judged && !self.pays_with_the_round_in_hand(self.plain.0) {
+                // where a probe's fed steps cost (a measured ratio), the request has one probe; and a long
                 // request on a backend that parks goes to its late probes ([`Self::skips_early_probes`])
                 self.hold();
                 self.counts.held_steps = self.counts.held_steps.saturating_add(1);
                 return true;
+            }
+            if verify < self.plain.0 {
+                self.paid();
             }
             return false;
         }
@@ -927,6 +1036,7 @@ impl LoneGate {
             .flatten()
             .any(|(at, seconds)| at <= length && verify < seconds)
         {
+            self.paid();
             return false;
         }
         let skip = if rewinds { 0 } else { LONE_PLAIN_SKIP };
@@ -960,6 +1070,7 @@ mod tests {
             warm: true,
             committed,
             seconds,
+            followed: None,
             chained: true,
             fed: false,
             length: 0,
@@ -1277,7 +1388,8 @@ mod tests {
         tokens.extend([6; 56]);
         run_trace(&mut turned, 2_000, 0.088, 0.134, &tokens);
         assert!(!turned.held_plain());
-        assert_eq!(turned.reprobes, 1, "one probe, then drafting");
+        assert_eq!(turned.counts().reprobes, 1, "one probe, then drafting");
+        assert_eq!(turned.reprobes, 0, "its rounds paid: its probes are back");
         assert!(!turned.settled_plain());
     }
 
@@ -1330,7 +1442,7 @@ mod tests {
         tokens.extend([6; 40]);
         run_trace(&mut turned, 112_274, losing.0, losing.1, &tokens);
         assert!(!turned.held_plain() && !turned.settled_plain());
-        assert_eq!((turned.reprobes, turned.late_reprobes), (LONE_REPROBES, 1));
+        assert_eq!((turned.reprobes, turned.late_reprobes), (0, 1));
     }
 
     /// **No request runs more than [`LONE_LATE_WAITS`]' two late probes, and none on a backend whose drafter parks
@@ -2430,5 +2542,195 @@ mod tests {
         );
         opened.open_run(20);
         assert_eq!(opened.seen, Some(9), "only a run's first ask marks it");
+    }
+
+    /// **A probe is judged at what the rounds behind it cost**, and paid back for what it cost itself: three tokens in 46 ms
+    /// lose against a plain step of 12.5, and the rounds behind it take 31.
+    ///
+    /// **Mutations caught:** the probe judged at its own seconds alone; a probe that keeps one token passed too; the wait
+    /// behind a lost probe read off the cheaper round.
+    #[test]
+    fn a_probe_is_judged_at_what_the_rounds_behind_it_cost() {
+        let probed = |committed, followed| {
+            let mut gate = LoneGate {
+                floor: Some((50, 0.0125)),
+                reprobes: 1,
+                probe_open: Some(OpenProbe {
+                    time: true,
+                    proposed_at: Some(4),
+                    seats: ALONE,
+                }),
+                ..LoneGate::default()
+            };
+            gate.note(LoneRoundSample {
+                warm: false,
+                followed,
+                ..at(100, sample(5, true, committed, 0.046))
+            });
+            (gate.held_plain(), gate.probe_wait)
+        };
+        assert_eq!(probed(3, Some(0.031)), (false, 0));
+        assert!(probed(3, None).0, "no such price: its own seconds");
+        let lost = probed(1, Some(0.031));
+        assert_eq!(lost, probed(1, None));
+        assert!(lost.0 && lost.1 > 0);
+    }
+
+    /// **A request is held on everything its rounds kept** (2026-12-26): the probe that opened with eight tokens, whose rounds
+    /// behind it kept 2, 3, 1 and 1, drafts on; so does one whose last round, not published yet, kept ten.
+    ///
+    /// **Mutations caught:** the round behind plain steps left out of the price; read at its own seconds; the round in hand not
+    /// asked; one published already asked again.
+    #[test]
+    fn a_request_is_held_on_everything_its_rounds_kept() {
+        let judged = |first: u64, in_hand: Option<(u64, u64)>| {
+            let mut gate = LoneGate {
+                plain: (0.0131, 2.0),
+                plain_fresh: 1,
+                plain_at: 100,
+                reprobes: LONE_REPROBES,
+                ..LoneGate::default()
+            };
+            let mut length = 100;
+            for (dispatch, tokens) in [first, 2, 3, 1, 1].into_iter().enumerate() {
+                length += tokens;
+                gate.note(LoneRoundSample {
+                    warm: dispatch > 0,
+                    followed: (dispatch == 0).then_some(0.0315),
+                    ..at(
+                        length,
+                        sample(
+                            1 + dispatch as u64,
+                            true,
+                            tokens,
+                            if dispatch == 0 { 0.15 } else { 0.0315 },
+                        ),
+                    )
+                });
+            }
+            if let Some((dispatch, tokens)) = in_hand {
+                gate.judge_in_hand(at(length, sample(dispatch, true, tokens, 0.0315)));
+            }
+            gate.plain_now(length, true)
+        };
+        assert!(!judged(8, None), "the probe's first round kept eight");
+        assert!(judged(1, None), "one token a round");
+        assert!(!judged(1, Some((6, 10))), "the last round kept ten");
+        assert!(judged(1, Some((6, 1))), "the last round kept one");
+        assert!(judged(1, Some((5, 10))), "a round already read");
+    }
+
+    /// **No request is let go without a probe, though the steps that wait for one feed its drafter** (a fed step 8 % dearer): one
+    /// probe where it loses, and a request whose rounds then pay a whole judgement long has its probes again.
+    ///
+    /// **Mutations caught:** let go at the judgement; two probes at 8 %; the probes never given back.
+    #[test]
+    fn no_request_is_let_go_without_a_probe() {
+        let start = || LoneGate {
+            floor: Some((50, 0.0125)),
+            fed_ratio: Some(1.08),
+            ..LoneGate::default()
+        };
+        let mut losing = start();
+        run(&mut losing, 100, (0.0125, 0.031, 1), 200);
+        assert!(losing.settled_plain());
+        assert_eq!(losing.counts().reprobes, 1);
+        let mut turned = start();
+        run(&mut turned, 100, (0.0125, 0.031, 1), 12);
+        assert!(turned.held_plain() && !turned.settled_plain());
+        run(&mut turned, 200, (0.0125, 0.031, 6), 40);
+        assert!(!turned.held_plain());
+        assert_eq!((turned.counts().reprobes, turned.reprobes), (1, 0));
+    }
+
+    /// **A request whose drafts pay only without the switch does not go to and fro** (2026-12-26): each switch from plain steps
+    /// costs 15 ms over a round behind another, and its rounds gain that back only slowly. It has its two probes and no more;
+    /// one whose rounds pay for the switch has them again.
+    ///
+    /// **Mutations caught:** probes given back over any judgement that paid; the switch not counted; an acceptance probe given
+    /// back at the first round that drafts.
+    #[test]
+    fn a_request_whose_drafts_do_not_pay_for_the_switch_stops_switching() {
+        // a held request's second probe pays by the rounds behind it, then eight rounds keep two tokens in `round` each
+        let drafted = |round: f64| {
+            let mut gate = LoneGate {
+                floor: Some((50, 0.0125)),
+                held_plain: true,
+                reprobes: 1,
+                acceptance_probes: LONE_REPROBES,
+                ..LoneGate::default()
+            };
+            let mut length = 100;
+            while gate.plain_now(length, true) {
+                length += 1;
+            }
+            gate.proposed(length);
+            gate.note(LoneRoundSample {
+                warm: false,
+                followed: Some(0.031),
+                ..at(length, sample(1, true, 3, 0.046))
+            });
+            gate.acceptance_probe(length + 1, false, false);
+            let spent = gate.acceptance_probes;
+            for dispatch in 2..10 {
+                length += 3;
+                assert!(!gate.plain_now(length, true));
+                gate.note(at(length, sample(dispatch, true, 2, round)));
+            }
+            assert!(!gate.plain_now(length + 3, true));
+            gate.acceptance_probe(length + 4, false, false);
+            gate.hold();
+            (spent, gate.acceptance_probes, gate.settled_plain())
+        };
+        // (15 ms of a switch; 6.5 back in the probe, then 0.7 a round or 5)
+        assert_eq!(
+            drafted(0.0243),
+            (LONE_REPROBES, LONE_REPROBES, true),
+            "it gained 12.1 of the 15 ms: no probe after the hold"
+        );
+        assert_eq!(drafted(0.020), (LONE_REPROBES, 0, false));
+        // (no plain step measured yet: the switch is owed all the same)
+        let mut opening = LoneGate {
+            acceptance_probes: LONE_REPROBES,
+            ..LoneGate::default()
+        };
+        opening.note(LoneRoundSample {
+            warm: false,
+            followed: Some(0.031),
+            ..at(100, sample(1, true, 3, 0.046))
+        });
+        opening.acceptance_probe(101, false, false);
+        assert_eq!(opening.acceptance_probes, LONE_REPROBES);
+    }
+
+    /// **A probe a drafter answers with nothing is spent** (2026-12-26), by acceptance and by time.
+    ///
+    /// **Mutations caught:** the probe left open (asked at every position); a time probe left open (the request never settles).
+    #[test]
+    fn a_probe_answered_with_nothing_is_spent() {
+        let mut held = LoneGate::default();
+        let mut asked = Vec::new();
+        for position in 100..200 {
+            if held.acceptance_probe(position, true, false) {
+                held.asked_in_vain(position);
+                held.asked_in_vain(position);
+                asked.push(position);
+            }
+        }
+        assert_eq!(asked, [108, 116]);
+        let mut timed = LoneGate {
+            held_plain: true,
+            reprobes: 1,
+            ..LoneGate::default()
+        };
+        let probes = (100..200).filter(|&length| {
+            let probe = !timed.plain_now(length, true);
+            if probe {
+                timed.asked_in_vain(length);
+            }
+            probe
+        });
+        assert_eq!(probes.count(), 1);
+        assert!(timed.settled_plain());
     }
 }

@@ -712,6 +712,8 @@ fn stated_run(run: &DraftRun) -> (u32, u64, Vec<u32>) {
 // `BUSY` gives the drafter up for the request, as its `BUSY` is uncertain there) (the review of d62617c82): a member's verify round
 // refused for want of records is then cut as lanes are (a run a refusal, the seats' own verifies after it), and a member's
 // request asks no room for a ring. Slower in that case, never another token; forwarded with the members' records road.
+// Nor are `take_verify_refused_seat` and `take_verify_blocks_short`: a member's round refused for a seat promised undrafted, or
+// for the blocks of long copies, steps plain and is offered again.
 impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
     fn declarations(&self) -> &BackendDeclarations {
         self.inner.declarations()

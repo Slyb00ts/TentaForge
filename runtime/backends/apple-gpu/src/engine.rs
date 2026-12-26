@@ -2042,6 +2042,9 @@ impl DenseEngine {
             .iter()
             .map(|&(seat, tokens, kind)| (seat, tokens.len(), kind))
             .collect();
+        if self.pool.ring_runs(&worded).is_err() {
+            self.back_ring_words(device, &worded)?;
+        }
         self.pool.ring_runs(&worded)?;
         let tokens: Vec<u32> = runs
             .iter()
@@ -2077,6 +2080,31 @@ impl DenseEngine {
             self.pool.map_through(info.seat, info.first + info.count)?;
         }
         Ok((infos, tokens))
+    }
+
+    /// **Grows the caches by what a refused raise of `runs`' ring promises lacks**, asked again at most once a run (each
+    /// refusal names one seat's lack), in the order a pass's own blocks are backed ([`crate::pool_view::back_pass`]): a
+    /// decoding seat takes no record another seat is promised. Without it a verify run past the decode word was refused
+    /// beside free budget in every round (read off the R9700's Gemma 4 12B, 2026-12-26). The caller asks the raise itself.
+    fn back_ring_words(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[(usize, usize, RunKind)],
+    ) -> AppleResult<()> {
+        for _ in 0..runs.len() {
+            let Some((wanted, room)) = self.pool.ring_shortfall(runs)? else {
+                break;
+            };
+            let limit = self.pool.block_limit();
+            match crate::pool_view::back_pass(self, device, limit + wanted.saturating_sub(room)) {
+                Err(error) if crate::pool_view::ordinary_busy(&error) => break,
+                answered => answered?,
+            }
+            if self.pool.block_limit() <= limit {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// **Commits a pass that ran**, whatever the program: each run's seat holds the positions it wrote, and the pass's

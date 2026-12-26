@@ -4095,6 +4095,11 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
         self.flow.pending_decode()
     }
 
+    /// Reads what this request's own text proposes; see `tenta_request_runtime::stub::FlowBackend::note_own_text`.
+    pub fn note_own_text(&self) {
+        self.flow.note_own_text();
+    }
+
     /// The draft this request's next step would propose; see
     /// `tenta_request_runtime::stub::FlowBackend::pending_draft`.
     pub fn pending_draft(&self) -> Vec<u32> {

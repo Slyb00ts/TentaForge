@@ -2872,6 +2872,12 @@ struct ScriptedSteps {
     /// rounds run so far: a verify by the tokens its commit kept, a plain step as `None`.
     lone_seconds: Option<(f64, f64)>,
     lone_ran: Vec<Option<u64>>,
+    /// The copies of its text that a request said it verifies next: the seat, the position and the tokens.
+    copies_said: Vec<(u32, u64, usize)>,
+    /// The verify passes after which the price of a plain step is stale ([`Self::aging_the_plain_price`]), and those that had
+    /// run at the last batch of plain steps.
+    plain_ages_after: Option<usize>,
+    passes_at_plain: usize,
     /// Every set of steps a driver offered as one batch, in the order it offered them.
     ///
     /// Recorded rather than acted on: this fixture has no batched dispatch and answers zero. What a
@@ -3114,6 +3120,8 @@ struct ScriptedSteps {
     /// The rows a verify of a seat holds, and what a lone round takes with each number of drafts.
     run_rows: Option<usize>,
     lone_rounds: Option<[f64; 5]>,
+    /// What a turn to copies costs ([`Self::turning_to_copies`]).
+    copy_turn: f64,
     /// **Row buffers the serving core handed back**, kept for the next row to be written into.
     ///
     /// One per declared seat at most, which is the bound `PreparedRows` keeps on the real path:
@@ -3155,8 +3163,19 @@ struct ScriptedSteps {
     /// Batched rounds with a run of more than one token still to refuse `VerifyLanesFull` whatever
     /// the lanes: a backend whose lanes some other pending run holds.
     busy_rounds: usize,
+    /// The seats of a batched round that leave a run of more than one token no room: refused `VerifyLanesFull` too.
+    crowded_from: usize,
     /// Every batched round refused `VerifyLanesFull`, as the runs it was offered.
     lane_refusals: Vec<Vec<(u32, usize)>>,
+    /// **The seats whose request is promised undrafted**: a verify with a run of more than one token on one of them is refused
+    /// with no effect, naming the first ([`crate::execute::ModelStepExecutor::take_verify_refused_seat`]).
+    undrafted_seats: Vec<u32>,
+    /// The rows of the longest run the pool's blocks hold: a round with a longer one is refused for blocks.
+    longest_run: usize,
+    /// Whether the last round was refused so ([`crate::execute::ModelStepExecutor::take_verify_blocks_short`]).
+    blocks_short: bool,
+    /// The seat the last verify so refused named, until it is read.
+    refused_seat: Option<u32>,
     /// What [`crate::execute::ModelStepExecutor::drafter_seat_room`] answers.
     seat_room: Option<crate::execute::DrafterSeatRoom>,
     /// **The runs of more than one token the budget has records for** (a lane, a shadow each), for the next
@@ -3535,6 +3554,9 @@ impl ScriptedSteps {
             decoded: Vec::new(),
             lone_seconds: None,
             lone_ran: Vec::new(),
+            copies_said: Vec::new(),
+            plain_ages_after: None,
+            passes_at_plain: 0,
             offered: Vec::new(),
             next_call: tenta_schedule::planner::NextCall::Decode,
             next_calls_stated: Vec::new(),
@@ -3618,6 +3640,7 @@ impl ScriptedSteps {
             price_due_behind: None,
             run_rows: None,
             lone_rounds: None,
+            copy_turn: 0.0,
             verifies: false,
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
@@ -3630,7 +3653,12 @@ impl ScriptedSteps {
             round_calls: 0,
             lanes: None,
             busy_rounds: 0,
+            crowded_from: usize::MAX,
             lane_refusals: Vec::new(),
+            undrafted_seats: Vec::new(),
+            longest_run: usize::MAX,
+            blocks_short: false,
+            refused_seat: None,
             seat_room: None,
             records_fit: None,
             holds_batches: false,
@@ -4283,11 +4311,29 @@ impl ScriptedSteps {
         self
     }
 
+    /// Refuses a round with a run of more than `rows` rows for want of blocks ([`Self::longest_run`]).
+    fn holding_runs_of(mut self, rows: usize) -> Self {
+        self.longest_run = rows;
+        self
+    }
+
+    /// Promises the requests on `seats` undrafted ([`Self::undrafted_seats`]).
+    fn promising_undrafted(mut self, seats: Vec<u32>) -> Self {
+        self.undrafted_seats = seats;
+        self
+    }
+
     /// Refuses the next `rounds` batched rounds that carry a draft `VerifyLanesFull`, whatever
     /// their lanes: the backend's own retryable `BUSY`; `usize::MAX` refuses every batched round,
     /// drafted or not.
     fn busy_for(mut self, rounds: usize) -> Self {
         self.busy_rounds = rounds;
+        self
+    }
+
+    /// Refuses every batched round of `seats` seats and more that carries a draft, whatever their lanes, for no reason given.
+    fn crowded_from(mut self, seats: usize) -> Self {
+        self.crowded_from = seats;
         self
     }
 
@@ -4381,6 +4427,18 @@ impl ScriptedSteps {
     /// Measures every round of a lone request: a plain step at `plain` seconds, a verify at `verify`, each of them cold.
     const fn timing_lone_rounds(mut self, plain: f64, verify: f64) -> Self {
         self.lone_seconds = Some((plain, verify));
+        self
+    }
+
+    /// A round of copies over several seats costs `seconds` more, whatever ran before it.
+    const fn turning_to_copies(mut self, seconds: f64) -> Self {
+        self.copy_turn = seconds;
+        self
+    }
+
+    /// The price of a plain step is stale once `passes` verify passes ran behind the last one.
+    const fn aging_the_plain_price(mut self, passes: usize) -> Self {
+        self.plain_ages_after = Some(passes);
         self
     }
 
@@ -4706,6 +4764,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                     committed: *committed,
                     seconds: verify,
                     warm: false,
+                    followed: None,
                 }),
                 None,
             ),
@@ -5016,6 +5075,16 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.last_short
     }
 
+    fn take_verify_refused_seat(&mut self) -> Option<tenta_executor::slot::RequestSlotId> {
+        self.refused_seat
+            .take()
+            .map(tenta_executor::slot::RequestSlotId::new)
+    }
+
+    fn take_verify_blocks_short(&mut self) -> bool {
+        std::mem::take(&mut self.blocks_short)
+    }
+
     fn draft_was_busy(&self) -> bool {
         self.last_draft_busy
     }
@@ -5061,6 +5130,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn reprobe(&mut self) {
         self.reprobes += 1;
+    }
+
+    fn plain_price_stale(&self, _seats: usize) -> bool {
+        self.plain_ages_after
+            .is_some_and(|passes| self.verify_passes.len() - self.passes_at_plain >= passes)
     }
 
     fn restart_round_clock(&mut self) {
@@ -5120,6 +5194,35 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .iter()
             .min_by_key(|(count, _)| count.abs_diff(seats))
             .map(|(_, prices)| prices.clone())
+    }
+
+    fn verifies_copy(
+        &mut self,
+        slot: tenta_executor::slot::RequestSlotId,
+        position: u64,
+        tokens: usize,
+    ) {
+        let said = (slot.get(), position, tokens);
+        if self.copies_said.last() != Some(&said) {
+            self.copies_said.push(said);
+        }
+    }
+
+    fn copy_turn_seconds(&self, seats: usize) -> f64 {
+        if seats > 1 { self.copy_turn } else { 0.0 }
+    }
+
+    fn copy_prices(&self, seats: usize) -> Option<crate::execute::RoundPrices> {
+        let (plain, seconds) = self.lone_seconds?;
+        let mut verify = tenta_schedule::planner::copy_round_unmeasured(plain, seats);
+        if !self.copies_said.is_empty() {
+            (verify.seconds, verify.slope) = (seconds, Some(0.0));
+        }
+        Some(crate::execute::RoundPrices {
+            plain,
+            verify: vec![verify],
+            call_rows: 0,
+        })
     }
 
     fn drafts(&self) -> bool {
@@ -5208,6 +5311,12 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             self.noted_ahead.push(run.slot.get());
             return Ok(Vec::new());
         }
+        if run.tokens.len() > 1 && self.undrafted_seats.contains(&run.slot.get()) {
+            self.refused_seat = Some(run.slot.get());
+            self.lone_refused += 1;
+            self.noted_ahead.push(run.slot.get());
+            return Ok(Vec::new());
+        }
         // a lone verify refused `BUSY` with no effect: no row, the seat's own steps follow
         if self.verify_answers_nothing > 0 {
             self.verify_answers_nothing -= 1;
@@ -5269,6 +5378,36 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         }
         let multi = crate::execute::multi_token_runs(runs);
         self.last_short = None;
+        if let Some(run) = runs
+            .iter()
+            .find(|run| run.tokens.len() > 1 && self.undrafted_seats.contains(&run.slot.get()))
+        {
+            self.refused_seat = Some(run.slot.get());
+            self.lane_refusals.push(
+                runs.iter()
+                    .map(|run| (run.slot.get(), run.tokens.len()))
+                    .collect(),
+            );
+            // (as for records: a backend that sizes no lanes takes no part of the round and says so)
+            let Some(lanes) = self.lanes else {
+                self.last_short = Some(crate::execute::VerifyShort::default());
+                return Ok(0);
+            };
+            return Err(ServingRefusal::VerifyLanesFull { lanes });
+        }
+        if runs.iter().any(|run| run.tokens.len() > self.longest_run) {
+            self.blocks_short = true;
+            self.lane_refusals.push(
+                runs.iter()
+                    .map(|run| (run.slot.get(), run.tokens.len()))
+                    .collect(),
+            );
+            let Some(lanes) = self.lanes else {
+                self.last_short = Some(crate::execute::VerifyShort::default());
+                return Ok(0);
+            };
+            return Err(ServingRefusal::VerifyLanesFull { lanes });
+        }
         if let Some((fit, offers)) = self.records_fit
             && multi > fit
         {
@@ -5296,10 +5435,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         // `usize::MAX` refuses every round, drafted or not: a backend whose lanes stay held.
         let always = self.busy_rounds == usize::MAX;
         let busy = always || (self.busy_rounds > 0 && multi > 0);
+        let crowded = multi > 0 && runs.len() >= self.crowded_from;
         // As the NVIDIA engine counts: the runs already waiting for their commits beside this
         // round's (`held + wanted > lanes`).
         let held = self.pending_multi.len();
-        if busy || self.lanes.is_some_and(|lanes| held + multi > lanes) {
+        if busy || crowded || self.lanes.is_some_and(|lanes| held + multi > lanes) {
             if !always {
                 self.busy_rounds = self.busy_rounds.saturating_sub(usize::from(busy));
             }
@@ -7186,6 +7326,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         &mut self,
         steps: &[crate::execute::BatchedStep],
     ) -> crate::error::ServingResult<usize> {
+        self.passes_at_plain = self.verify_passes.len();
         self.offered.push(
             steps
                 .iter()
@@ -22740,12 +22881,12 @@ fn a_drafter_models_blocks_answer_as_speculation_off() {
 /// the drafter is waited for and asked once a position by the gather and the proposal).
 ///
 /// The prompt is two periods of a sequence whose every eight tokens occur once a period, and the
-/// target continues it, so prompt lookup beside the drafter copies a whole period from the
-/// context while the drafter's block is wrong at its fourth token. The committed tokens are
-/// speculation off's, lookup's drafts were verified, and the drafter was still asked.
+/// target continues it, so the request copies whole runs of its text while the drafter's block is
+/// wrong at its fourth token. The committed tokens are speculation off's, and where the text says
+/// what comes next no pass of the drafter is spent on it (ADR-0062 amendment of 2026-12-25).
 ///
-/// **Mutation.** Never make the lookup beside the drafter (`ExecutorBackend::draft_of`): no verify
-/// step is lookup's. Answer the lookup kept for another position: the walk verifies tokens the
+/// **Mutation.** Ask the drafter before the text (`ExecutorBackend::draft_of`): it is asked at
+/// every position. Answer the copy kept for another position: the walk verifies tokens the
 /// target does not say there and confirms fewer of them.
 #[test]
 fn a_recurrence_beside_the_drafter_replaces_its_block_and_answers_as_speculation_off() {
@@ -22778,7 +22919,7 @@ fn a_recurrence_beside_the_drafter_replaces_its_block_and_answers_as_speculation
     assert_eq!(plain, script[..30].to_vec());
     let counts = counts.expect("speculation was on");
     assert!(counts.lookup_steps > 0, "no draft was lookup's: {counts:?}");
-    assert!(drafted > 0, "the drafter was never asked");
+    assert_eq!(drafted, 0, "the drafter was asked where the text answers");
     assert!(
         counts.lookup_accepted > counts.lookup_steps,
         "lookup's copies confirmed too little: {counts:?}"
@@ -22830,24 +22971,26 @@ fn a_seat_without_a_drafter_ring_answers_as_a_seat_that_never_drafted() {
     assert_eq!(counts.drafted, counts.lookup_drafted, "{counts:?}");
 }
 
-/// **A drafter that ends its drafts by itself says with an empty one that no token pays here**
-/// (`BackendRules::drafter_ends_drafts`): the position steps plain, prompt lookup does not draft in its place, the drafter is
-/// asked again at the next, and the committed tokens are speculation off's.
+/// **An unsure drafter leaves the position to the text** (ADR-0062 amendment of 2026-12-25 on a copy before a head). A drafter
+/// that ends its drafts by itself (`BackendRules::drafter_ends_drafts`) says with an empty one that no token of its own pays
+/// here. That says nothing of a place where the text stood before: the request still copies it there, the drafter is asked
+/// again at the next position without one, and the committed tokens are speculation off's.
 ///
-/// **Mutation.** Let the empty answer fall to the request's own prompt lookup: the script repeats itself, so it drafts.
+/// **Mutation.** Let the empty draft end the position before the text is asked: nothing is copied.
 #[test]
-fn an_unsure_drafters_empty_draft_is_no_lookups_turn() {
+fn an_unsure_drafter_leaves_the_position_to_the_text() {
     let prompt = [5_u32, 5, 5, 5];
-    let script = [0_u32, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3];
+    let period = [0_u32, 1, 2, 3, 4, 1, 0, 3, 2, 4];
+    let script: Vec<u32> = period.iter().copied().cycle().take(40).collect();
     let run = |speculating: bool, ends: bool| {
-        let mut executor = ScriptedSteps::new(script.to_vec())
+        let mut executor = ScriptedSteps::new(script.clone())
             .not_rewinding()
             .verifying()
             .drafting(3)
             .ringless();
         executor.ends_drafts = ends;
         let steps = std::rc::Rc::new(std::cell::RefCell::new(executor));
-        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 14, 1.0, speculating);
+        let (mut flow, runtime) = executor_flow_over(&steps, None, &prompt, 40, 0.0, speculating);
         flow.choose_plan(&[tenta_core_types::PlanEpoch::initial()])
             .expect("a plan variant");
         flow.prefill().expect("the prompt runs");
@@ -22857,18 +23000,14 @@ fn an_unsure_drafters_empty_draft_is_no_lookups_turn() {
         (flow.generated().to_vec(), counts, asks)
     };
     let (never, _, _) = run(false, true);
-    let (lost, counts, _) = run(true, false);
-    assert_eq!(lost, never);
-    assert!(counts.expect("speculation was on").lookup_drafted > 0);
-    let (unsure, counts, asks) = run(true, true);
-    assert_eq!(unsure, never, "an empty draft changed the answer");
-    let counts = counts.expect("speculation was on");
-    assert_eq!(
-        (counts.drafted, counts.lookup_drafted),
-        (0, 0),
-        "{counts:?}"
-    );
-    assert!(asks > 1, "an empty draft stopped the asking: {asks}");
+    for ends in [false, true] {
+        let (unsure, counts, asks) = run(true, ends);
+        assert_eq!(unsure, never, "an empty draft changed the answer");
+        let counts = counts.expect("speculation was on");
+        assert_eq!(counts.drafted, counts.lookup_drafted, "{counts:?}");
+        assert!(counts.lookup_accepted > 10, "{counts:?}");
+        assert!(asks > 1, "an empty draft stopped the asking: {asks}");
+    }
 }
 
 /// **The adaptive verify width is priced at the seat's whole context, its prompt and what it generated**
@@ -22935,7 +23074,7 @@ fn the_adaptive_verify_width_is_priced_at_the_prompt_and_the_generation() {
 /// drafter's fifteen-token block (its fourth token wrong) with up to 31 tokens of the copy, so a
 /// verify run carries more than sixteen tokens; the committed answer is speculation off's.
 ///
-/// **Mutation.** Cap `lookup_draft_limit` at `limit`: no run is longer than sixteen tokens.
+/// **Mutation.** Cap `SpeculationTally::longest_copy` at the drafter's block: no run is longer than sixteen tokens.
 #[test]
 fn a_lookup_copy_beside_the_drafter_fills_a_whole_run() {
     let mut state = 0x2545_f491_u32;

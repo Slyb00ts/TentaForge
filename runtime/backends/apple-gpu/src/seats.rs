@@ -2724,6 +2724,38 @@ impl SeatPool {
         self.lane_words(&runs)
     }
 
+    /// **[`Self::ring_runs`], the blocks a refused raise lacks answered** (`(wanted, room)`, as [`Self::reserve`] answers a
+    /// promise's) instead of its `BUSY`: what the engine grows the caches by before it asks again.
+    ///
+    /// # Errors
+    /// The table's refusal of a seat, by name.
+    pub(crate) fn ring_shortfall(
+        &mut self,
+        runs: &[(usize, usize, RunKind)],
+    ) -> AppleResult<Option<(usize, usize)>> {
+        let runs: Vec<(usize, usize, RunKind)> = runs
+            .iter()
+            .copied()
+            .filter(|&(seat, ..)| Some(seat) != self.pipelined)
+            .collect();
+        match self.word_lanes(&runs) {
+            Ok(()) => Ok(None),
+            Err(tenta_cache::CapacityRefusal::PoolExhausted { wanted, free }) => {
+                Ok(Some((wanted, free)))
+            }
+            Err(refusal) => Err(refused(refusal)),
+        }
+    }
+
+    /// `SeatLanes::words_of_runs` over `runs`, the table's own refusal; nothing on a pool of one lane or for no run.
+    fn word_lanes(&mut self, runs: &[(usize, usize, RunKind)]) -> tenta_cache::CapacityResult<()> {
+        if !self.laned() || runs.is_empty() {
+            return Ok(());
+        }
+        let (table, lanes) = self.table_and_lanes();
+        lanes.words_of_runs(table, runs)
+    }
+
     /// **A pipelined prompt's seat has its rings promised for the wide word `rows`** before its first pass is on the
     /// device (the passes on the device and the one being mapped read at once), and is left out of [`Self::ring_runs`]
     /// until [`Self::ring_pipeline_ended`]. A raise the pool cannot promise is refused (`BUSY`) with the seat's promise as
@@ -2754,11 +2786,7 @@ impl SeatPool {
         if !self.laned() || runs.is_empty() {
             return Ok(());
         }
-        let worded = {
-            let (table, lanes) = self.table_and_lanes();
-            lanes.words_of_runs(table, runs)
-        };
-        match worded {
+        match self.word_lanes(runs) {
             Ok(()) => {}
             Err(refusal @ tenta_cache::CapacityRefusal::PoolExhausted { .. }) => {
                 let (seat, rows, _) = runs[0];

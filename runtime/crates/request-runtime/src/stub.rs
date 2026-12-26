@@ -175,6 +175,10 @@ pub trait FlowBackend {
         None
     }
 
+    /// **Reads what the request's own text proposes for its next step**, before the round is decided and before any draft is asked
+    /// for ([`Self::pending_draft`]). Nothing for a backend that does not speculate.
+    fn note_own_text(&self, _position: u64, _continuation: &[u32]) {}
+
     /// **The draft this backend's next step would propose**, gathered beside
     /// [`Self::pending_decode`] so a driver can verify every seat's draft in one batched pass
     /// (TF-P02-021 phase 2). A hint as advisory as the decode hint: a step whose own proposal

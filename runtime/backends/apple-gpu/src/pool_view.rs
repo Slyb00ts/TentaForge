@@ -889,9 +889,22 @@ pub(crate) fn back_for<H: ArenaHost>(
         .iter()
         .map(|&(seat, _, reach)| (seat, reach))
         .collect();
-    let Some(blocks) = host.pool().backing_for(&reaches) else {
+    match host.pool().backing_for(&reaches) {
+        Some(blocks) => back_pass(host, device, blocks),
+        None => Ok(()),
+    }
+}
+
+/// **Backs the pool through `blocks` for a pass**, its blocks' and its rings' alike ([`back_for`]; a raised ring promise,
+/// `DenseEngine::admit_pass`). Nothing on a pool cut at its size.
+pub(crate) fn back_pass<H: ArenaHost>(
+    host: &mut H,
+    device: &MetalDevice,
+    blocks: usize,
+) -> AppleResult<()> {
+    if host.pool().extents().is_none() {
         return Ok(());
-    };
+    }
     // **the blocks a pass writes leave the promised seats' records their room** (AMD's `card_room_for`, A2-5): backed
     // first past every record they still want, the drafting ones included; what that leaves short, past the mandatory
     // ones alone (a seat that then finds no room for a checkpoint or a ring drafts nothing); a growth the budget still

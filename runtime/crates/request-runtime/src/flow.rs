@@ -798,6 +798,14 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         run
     }
 
+    /// Reads what the request's own text proposes for the next step, where [`Self::pending_draft`] would ask for a draft.
+    pub fn note_own_text(&self) {
+        if self.is_generating() && self.prefill_remaining() == 0 {
+            self.backend
+                .note_own_text(self.generated.len() as u64, &self.generated);
+        }
+    }
+
     /// The draft the next step would propose, under the same conditions as
     /// [`Self::pending_decode`]; empty when none.
     #[must_use]
