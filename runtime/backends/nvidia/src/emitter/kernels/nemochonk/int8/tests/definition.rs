@@ -179,21 +179,24 @@ pub(super) fn groups(weights: Int8Weights, row: &[u8], grid: &[u8]) -> Vec<Group
     row.chunks_exact(bytes).flat_map(unit).collect()
 }
 
-/// A row's blocks of 32 activations: each one's codes and its scale.
+/// A row's blocks of 32 activations: each one's codes and its scale, which the four blocks of a span share.
 pub(super) fn blocks(row: &[f32]) -> Vec<([i32; 32], f32)> {
-    let block = |values: &[f32; 32]| {
+    let span = |values: &[f32; 128]| {
         let most = values.iter().fold(0f32, |most, v| most.max(v.abs()));
         if values.iter().any(|v| !v.is_finite()) {
-            return ([0; 32], f32::NAN);
+            return [([0; 32], f32::NAN); 4];
         }
         if most < 2f32.powi(-100) {
-            return ([0; 32], 0.);
+            return [([0; 32], 0.); 4];
         }
         let by = f64::from(127. / most);
         let code = |v: f32| (f64::from(v) * by).round_ties_even() as i32;
-        (values.map(code), most / 127.)
+        let blocks = values.as_chunks::<32>().0;
+        std::array::from_fn(|b| (blocks[b].map(code), most / 127.))
     };
-    row.as_chunks::<32>().0.iter().map(block).collect()
+    let (spans, rest) = row.as_chunks::<128>();
+    assert!(rest.is_empty(), "a row is whole spans");
+    spans.iter().flat_map(span).collect()
 }
 
 /// FP32 rows of `columns` as rows of codes.
@@ -212,8 +215,25 @@ pub(in crate::emitter::kernels::nemochonk) fn coded(rows: &[f32], columns: usize
 }
 
 /// A row's answer over a token: the exact integer dot of every group, in column order, and behind it what the exact sum
-/// of the token's codes takes off for the group's minimum.
-pub(super) fn answer(row: &[Group], token: &[([i32; 32], f32)]) -> f32 {
+/// of the token's codes takes off for the group's minimum. The four groups of a `Q8_0` or an MXFP4 span
+/// join first.
+pub(super) fn answer(weights: Int8Weights, row: &[Group], token: &[([i32; 32], f32)]) -> f32 {
+    /// What the matrix unit adds to an integer, so that its bits are those of a float.
+    const ADDEND: f32 = 12_582_912.;
+    if weights.stage_is_a_span() {
+        let spans = row.as_chunks::<4>().0.iter().zip(token.as_chunks::<4>().0);
+        return spans.fold(0., |sum, (row, token)| {
+            let number = |b: usize| {
+                let dot: i32 = row[b].0.iter().zip(token[b].0).map(|(w, x)| w * x).sum();
+                ADDEND + dot as f32
+            };
+            let scale = |b: usize| row[b].1;
+            let first = number(0) * scale(0);
+            let joined = (1..4).fold(first, |sum, b| number(b).mul_add(scale(b), sum));
+            let count = scale(0) + scale(1) + scale(2) + scale(3);
+            count.mul_add(-ADDEND, joined).mul_add(token[0].1, sum)
+        });
+    }
     let mut column = 0;
     row.iter().fold(0f32, |sum, (codes, w, least)| {
         let (x, d) = &token[column / 32];

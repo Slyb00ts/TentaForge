@@ -10,6 +10,10 @@
 //! An `mma` wants four columns of one row in a register and a line has one column of many rows, so a warp turns its part of
 //! a stage first, in place. It rotates the words of four columns that share a register against each other by a code each,
 //! and every step behind that is one selection by a mask.
+//!
+//! **Where a column lies in the stage.** Sixteen bytes of a column, the rows of two warps, are a slot. The lanes of a warp
+//! read slots that are two columns apart to turn them, and columns of either parity to multiply them. [`slot`] spreads both
+//! over the banks of the shared memory: in the order of the columns 32 lanes met on four banks of 32.
 
 use super::super::super::mxfp4_gemm_s8::decode_paired;
 use super::{Block, Copy, ROWS, SPAN, Tables, WARPS};
@@ -19,25 +23,54 @@ use tenta_execution_artifact::{TURNED_LINE, TURNED_ROWS};
 /// Rows of a turned tile and the bytes of its lines, each the codes of one column.
 const TILE_ROWS: u32 = TURNED_ROWS as u32;
 const LINE: u32 = TURNED_LINE as u32;
-/// Blocks of rows whose weights a stage holds together. A block that takes them one after the other reads every line twice.
-pub(super) const HEIGHTS: u32 = 2;
-/// Bytes of a column that a block of rows takes.
+/// Groups of warps whose rows a stage holds, so that a block reads both sectors of its half lines together.
+const GROUPS: u32 = 2;
+/// Bytes of a column that a group's rows take.
 const PART: u32 = ROWS * WARPS / 2;
-const _: () = assert!(HEIGHTS * PART == 64);
-/// Rows of a block, which has a lane for each column of a stage, and the blocks of a tile, which are the shares of a line.
-const BLOCK: u32 = HEIGHTS * ROWS * WARPS;
-const SHARES: u32 = LINE / (HEIGHTS * PART);
-const _: () = assert!(SPAN == 32 * WARPS && SHARES * BLOCK == TILE_ROWS);
+const _: () = assert!(GROUPS * PART == 64);
+/// Rows of a group, and their bytes in a stage.
+const GROUP: u32 = ROWS * WARPS;
+const GROUP_BYTES: u32 = GROUP * PITCH;
+/// Rows of a block, which has a lane for each sector of a stage's codes, and the blocks of a tile, which are the shares of a
+/// line.
+const BLOCK: u32 = GROUPS * GROUP;
+const LANES: u32 = 32 * WARPS * GROUPS;
+const SHARES: u32 = LINE / (GROUPS * PART);
+const _: () = assert!(LANES * 32 == SPAN * GROUPS * PART && SHARES * BLOCK == TILE_ROWS);
 /// Bytes a row of a stage takes in shared memory: its codes and four scales.
 pub(super) const PITCH: u32 = SPAN / 2 + SPAN / 32;
-/// How far the four columns of a register lie behind the first.
-const MEMBERS: [u32; 4] = [0, 16, 1, 17];
+/// Bytes of a slot.
+const SLOT: u32 = 16;
+/// Bytes of the slots of a stage that hold the same rows. A group's rows are two such runs, [`PART`] bytes a column.
+const RUN: u32 = SPAN * SLOT;
+const _: () = assert!(2 * RUN == SPAN * PART);
+
+/// The slot of a column of a stage: the columns `2 i` of each sixteen come first and then the ones beside them, whose
+/// pairs are swapped.
+const fn slot(column: u32) -> u32 {
+    let (odd, pair) = (column % 2, column / 2 % 8);
+    column / 16 * 16 + 8 * odd + (pair ^ odd)
+}
+
+/// `to` gets the place of the column in `column`, one of a stage, with a multiple of eight that is known behind it.
+fn slot_of(k: &mut KernelBuilder, column: Reg) -> Reg {
+    let [to, odd, pair] = regs(k);
+    k.line(format!("and.b32 {odd}, {column}, 1;"));
+    k.line(format!("bfe.u32 {pair}, {column}, 1, 3;"));
+    k.line(format!("xor.b32 {pair}, {pair}, {odd};"));
+    k.line(format!("and.b32 {to}, {column}, -16;"));
+    k.line(format!("mad.lo.u32 {to}, {odd}, 8, {to};"));
+    k.line(format!("add.u32 {to}, {to}, {pair};"));
+    k.line(format!("mul.lo.u32 {to}, {to}, {SLOT};"));
+    to
+}
 
 /// Where a lane turns a stage and reads it.
 pub(super) struct TurnedReader {
-    /// The four columns' words that the lane turns, the word that it reads of the first register, and the rotation of that.
-    turn: Reg,
-    own: Reg,
+    /// The words of the even columns that the lane turns and of the odd ones, the word that it reads of a block's first
+    /// register and of the last one, and the rotation of both.
+    turn: [Reg; 2],
+    own: [Reg; 2],
     rotation: Reg,
     /// Its row's first scale.
     scale: Reg,
@@ -63,26 +96,45 @@ impl TurnedReader {
         at: u32,
         tables: Tables,
     ) -> Self {
-        let [turn, own, rotation, scale, tmp] = regs(k);
+        let [rotation, scale, tmp, column, half, group] = regs(k);
+        // where the rows of the warp's group begin, and of them its half of a slot in the run that has its rows
+        k.line(format!("shr.u32 {group}, {warp}, {};", WARPS.ilog2()));
+        k.line(format!("mad.lo.u32 {group}, {group}, {GROUP_BYTES}, {at};"));
+        k.line(format!("bfe.u32 {tmp}, {warp}, 1, 1;"));
+        k.line(format!("mad.lo.u32 {half}, {tmp}, {RUN}, {group};"));
+        k.line(format!("and.b32 {tmp}, {warp}, 1;"));
+        k.line(format!("mad.lo.u32 {half}, {tmp}, {}, {half};", ROWS / 2));
         // the lane turns columns `32 b + 2 i` and the three beside them
-        k.line(format!("shr.u32 {turn}, {lane}, 3;"));
-        k.line(format!("and.b32 {tmp}, {lane}, 7;"));
-        k.line(format!("mul.lo.u32 {turn}, {turn}, {};", 32 * PART));
-        k.line(format!("mad.lo.u32 {turn}, {tmp}, {}, {turn};", 2 * PART));
-        k.line(format!("mad.lo.u32 {turn}, {warp}, {}, {turn};", ROWS / 2));
-        k.line(format!("add.u32 {turn}, {turn}, {at};"));
+        let turn = [0, 1].map(|odd| {
+            k.line(format!("shr.u32 {tmp}, {lane}, 3;"));
+            k.line(format!("shl.b32 {column}, {tmp}, 5;"));
+            k.line(format!("and.b32 {tmp}, {lane}, 7;"));
+            k.line(format!("mad.lo.u32 {column}, {tmp}, 2, {column};"));
+            k.line(format!("add.u32 {column}, {column}, {odd};"));
+            let at = slot_of(k, column);
+            k.line(format!("add.u32 {at}, {at}, {half};"));
+            at
+        });
         // register `g` of eight goes back to the place of a member's word: bit 1 is 16 columns and bit 2 one
-        k.line(format!("mul.lo.u32 {own}, {t}, {};", 4 * PART));
-        for (bit, bytes) in [(0, 4), (1, 16 * PART), (2, PART)] {
-            k.line(format!("bfe.u32 {tmp}, {g}, {bit}, 1;"));
-            k.line(format!("mad.lo.u32 {own}, {tmp}, {bytes}, {own};"));
-        }
-        k.line(format!("mad.lo.u32 {own}, {warp}, {}, {own};", ROWS / 2));
-        k.line(format!("add.u32 {own}, {own}, {at};"));
+        let own = [0, 2].map(|first| {
+            k.line(format!("mul.lo.u32 {column}, {t}, 4;"));
+            for (bit, columns) in [(1, 16), (2, 1)] {
+                k.line(format!("bfe.u32 {tmp}, {g}, {bit}, 1;"));
+                k.line(format!("mad.lo.u32 {column}, {tmp}, {columns}, {column};"));
+            }
+            k.line(format!("add.u32 {column}, {column}, {first};"));
+            let at = slot_of(k, column);
+            k.line(format!("and.b32 {tmp}, {g}, 1;"));
+            k.line(format!("mad.lo.u32 {at}, {tmp}, 4, {at};"));
+            k.line(format!("add.u32 {at}, {at}, {half};"));
+            at
+        });
         k.line(format!("and.b32 {rotation}, {g}, 3;"));
         k.line(format!("shl.b32 {rotation}, {rotation}, 2;"));
-        k.line(format!("mad.lo.u32 {scale}, {warp}, {ROWS}, {g};"));
-        k.line(format!("add.u32 {scale}, {scale}, {};", at + SPAN * PART));
+        k.line(format!("and.b32 {tmp}, {warp}, {};", WARPS - 1));
+        k.line(format!("mad.lo.u32 {scale}, {tmp}, {ROWS}, {g};"));
+        k.line(format!("add.u32 {scale}, {scale}, {group};"));
+        k.line(format!("add.u32 {scale}, {scale}, {};", SPAN * PART));
         Self {
             turn,
             own,
@@ -94,15 +146,23 @@ impl TurnedReader {
 
     /// Turn the warp's part of the stage at `buffer`.
     pub(super) fn turn(&self, k: &mut KernelBuilder, buffer: Reg) {
-        let [at] = regs(k);
-        k.line(format!("add.u32 {at}, {buffer}, {};", self.turn));
-        let read = MEMBERS.map(|column| {
+        let at = self.turn.map(|turn| {
+            let [at] = regs(k);
+            k.line(format!("add.u32 {at}, {buffer}, {turn};"));
+            at
+        });
+        // the four columns of a register: the first, the one sixteen behind it, and those beside both
+        let members = [
+            (at[0], 0),
+            (at[0], 16 * SLOT),
+            (at[1], 0),
+            (at[1], 16 * SLOT),
+        ];
+        let read = members.map(|(at, behind)| {
             let two: [Reg; 2] = regs(k);
             k.line(format!(
-                "ld.shared.v2.b32 {{{}, {}}}, [{at}+{}];",
-                two[0],
-                two[1],
-                column * PART
+                "ld.shared.v2.b32 {{{}, {}}}, [{at}+{behind}];",
+                two[0], two[1],
             ));
             two
         });
@@ -131,27 +191,22 @@ impl TurnedReader {
             ]
         });
         let words = turned.as_flattened();
-        for (two, column) in words.as_chunks::<2>().0.iter().zip([0, 16, 1, 17]) {
+        for (two, (at, behind)) in words.as_chunks::<2>().0.iter().zip(members) {
             k.line(format!(
-                "st.shared.v2.b32 [{at}+{}], {{{}, {}}};",
-                column * PART,
-                two[0],
-                two[1]
+                "st.shared.v2.b32 [{at}+{behind}], {{{}, {}}};",
+                two[0], two[1]
             ));
         }
     }
 
     /// Block `b` of the stage at `buffer`, which the warp has turned.
     pub(super) fn block(&self, k: &mut KernelBuilder, buffer: Reg, b: u32) -> Block {
-        let [own, scale] = regs(k);
-        k.line(format!("add.u32 {own}, {buffer}, {};", self.own));
+        let [scale] = regs(k);
         k.line(format!("add.u32 {scale}, {buffer}, {};", self.scale));
-        let [first, last] = [0, 2].map(|column| {
-            let [word] = regs(k);
-            k.line(format!(
-                "ld.shared.b32 {word}, [{own}+{}];",
-                (32 * b + column) * PART
-            ));
+        let [first, last] = self.own.map(|own| {
+            let [at, word] = regs(k);
+            k.line(format!("add.u32 {at}, {buffer}, {own};"));
+            k.line(format!("ld.shared.b32 {word}, [{at}+{}];", 32 * b * SLOT));
             k.line(format!(
                 "shf.r.wrap.b32 {word}, {word}, {word}, {};",
                 self.rotation
@@ -181,67 +236,78 @@ impl TurnedReader {
     }
 }
 
+/// The codes and the scales of a block's rows in the first line of its run: `first` is the block's first row.
+fn begin(k: &mut KernelBuilder, [weights, first]: [Reg; 2], columns: u32) -> [Reg; 2] {
+    let [tile, part] = regs(k);
+    let [codes, scales] = [0; 2].map(|_| k.reg(RegClass::B64));
+    k.line(format!("div.u32 {tile}, {first}, {TILE_ROWS};"));
+    k.line(format!("rem.u32 {part}, {first}, {TILE_ROWS};"));
+    k.line(format!(
+        "mad.wide.u32 {codes}, {tile}, {}, {weights};",
+        TILE_ROWS * columns / 32 * 17
+    ));
+    k.line(format!("mad.wide.u32 {scales}, {part}, 1, {codes};"));
+    k.line(format!("add.u64 {scales}, {scales}, {};", columns * LINE));
+    k.line(format!("shr.u32 {part}, {part}, 1;"));
+    k.line(format!("mad.wide.u32 {codes}, {part}, 1, {codes};"));
+    [codes, scales]
+}
+
 /// The copies of a stage of a matrix of `columns`: four lanes side by side take the 64 bytes of a column, so that one
-/// instruction reads both of its sectors whole, and the first sixteen lanes the scales. `first` is the block's first row, `thread` the lane's number in the block and `at` the stage's place.
+/// instruction reads both of its sectors whole, and the first sixteen lanes the scales. `first` is the block's first row,
+/// `thread` the lane's number in the block and `at` the stage's place.
 pub(super) fn copies(
     k: &mut KernelBuilder,
     [weights, first, thread]: [Reg; 3],
     columns: u32,
     at: u32,
 ) -> Vec<Copy> {
-    let [tile, part, tmp, to, scales_to] = regs(k);
-    let [from, scales] = [0; 2].map(|_| k.reg(RegClass::B64));
-    k.line(format!("div.u32 {tile}, {first}, {TILE_ROWS};"));
-    k.line(format!("rem.u32 {part}, {first}, {TILE_ROWS};"));
-    k.line(format!(
-        "mad.wide.u32 {from}, {tile}, {}, {weights};",
-        TILE_ROWS * columns / 32 * 17
-    ));
-    k.line(format!("mad.wide.u32 {scales}, {part}, 1, {from};"));
-    k.line(format!("shr.u32 {part}, {part}, 1;"));
-    k.line(format!("mad.wide.u32 {from}, {part}, 1, {from};"));
+    let [tmp, to, scales_to] = regs(k);
+    let [from, scales] = begin(k, [weights, first], columns);
     let [column, piece] = regs(k);
-    // lane 4 c + i of warp w: piece i of column 32 w + c, and of those eight, sixteen and 24 behind it
-    k.line(format!("shr.u32 {column}, {thread}, 5;"));
+    // lane 4 c + i of warp w of a group: piece i of column 32 w + c, or 16 behind it for the second group, and of the one
+    // eight behind that
+    k.line(format!("bfe.u32 {column}, {thread}, 5, {};", WARPS.ilog2()));
     k.line(format!("shl.b32 {column}, {column}, 5;"));
+    k.line(format!(
+        "shr.u32 {tmp}, {thread}, {};",
+        (32 * WARPS).ilog2()
+    ));
+    k.line(format!("mad.lo.u32 {column}, {tmp}, 16, {column};"));
     k.line(format!("bfe.u32 {tmp}, {thread}, 2, 3;"));
     k.line(format!("add.u32 {column}, {column}, {tmp};"));
     k.line(format!("and.b32 {piece}, {thread}, 3;"));
     k.line(format!("mad.wide.u32 {from}, {column}, {LINE}, {from};"));
     k.line(format!("mad.wide.u32 {from}, {piece}, 16, {from};"));
-    k.line(format!("mad.lo.u32 {to}, {column}, {PART}, {at};"));
+    let place = slot_of(k, column);
+    k.line(format!("add.u32 {to}, {place}, {at};"));
     k.line(format!("bfe.u32 {tmp}, {piece}, 1, 1;"));
-    k.line(format!(
-        "mad.lo.u32 {to}, {tmp}, {}, {to};",
-        ROWS * WARPS * PITCH
-    ));
+    k.line(format!("mad.lo.u32 {to}, {tmp}, {GROUP_BYTES}, {to};"));
     k.line(format!("bfe.u32 {tmp}, {piece}, 0, 1;"));
-    k.line(format!("mad.lo.u32 {to}, {tmp}, 16, {to};"));
+    k.line(format!("mad.lo.u32 {to}, {tmp}, {RUN}, {to};"));
     k.line(format!("shr.u32 {tmp}, {thread}, 2;"));
     k.line(format!(
         "mad.wide.u32 {scales}, {tmp}, {TILE_ROWS}, {scales};"
     ));
     k.line(format!("and.b32 {tmp}, {thread}, 3;"));
     k.line(format!("mad.wide.u32 {scales}, {tmp}, 16, {scales};"));
-    k.line(format!("add.u64 {scales}, {scales}, {};", columns * LINE));
     k.line(format!(
         "mad.lo.u32 {scales_to}, {thread}, 16, {};",
         at + SPAN * PART
     ));
     let asks = k.reg(RegClass::Pred);
     k.line(format!("setp.lt.u32 {asks}, {thread}, 16;"));
-    let next = i64::from(ROWS * WARPS);
     vec![
         Copy {
             from,
             to,
             asks: None,
             spare: None,
-            behind: (0..4)
-                .map(|eight| [eight * 8 * LINE, eight * 8 * PART])
+            behind: (0..32 / (8 * GROUPS))
+                .map(|eight| [eight * 8 * LINE, slot(8 * eight) * SLOT])
                 .collect(),
             step: [SPAN * LINE; 2],
-            back: next / 2 - i64::from(columns * LINE),
+            back: 0,
             ahead: None,
         },
         Copy {
@@ -249,17 +315,17 @@ pub(super) fn copies(
             to: scales_to,
             asks: Some(asks),
             spare: None,
-            behind: (0..HEIGHTS)
-                .map(|own| [own * ROWS * WARPS, own * ROWS * WARPS * PITCH])
+            behind: (0..GROUPS)
+                .map(|own| [own * GROUP, own * GROUP_BYTES])
                 .collect(),
             step: [SPAN / 32 * TILE_ROWS; 2],
-            back: next - i64::from(columns / 32 * TILE_ROWS),
+            back: 0,
             ahead: None,
         },
     ]
 }
 
-/// Where a lane asks the second cache for its share of a tile's codes: 64 bytes of a stage, `first` the block's first row and
+/// Where a lane asks the second cache for its share of a tile's codes: a sector of a stage, `first` the block's first row and
 /// `thread` the lane's number in the block. Every block of a tile reads other rows of the same lines, so the blocks divide the
 /// lines between them. What one of them asks for is what all of them wait for.
 pub(super) fn ahead(
@@ -267,6 +333,7 @@ pub(super) fn ahead(
     [weights, first, thread]: [Reg; 3],
     columns: u32,
 ) -> Reg {
+    const SECTORS: u32 = LINE / 32;
     let far = k.reg(RegClass::B64);
     let [tile, share, tmp] = regs(k);
     k.line(format!("div.u32 {tile}, {first}, {TILE_ROWS};"));
@@ -276,24 +343,19 @@ pub(super) fn ahead(
     ));
     k.line(format!("rem.u32 {share}, {first}, {TILE_ROWS};"));
     k.line(format!("div.u32 {share}, {share}, {BLOCK};"));
-    k.line(format!("mad.lo.u32 {share}, {share}, {SPAN}, {thread};"));
-    k.line(format!("div.u32 {tmp}, {share}, {SHARES};"));
+    k.line(format!("mad.lo.u32 {share}, {share}, {LANES}, {thread};"));
+    k.line(format!("div.u32 {tmp}, {share}, {SECTORS};"));
     k.line(format!("mad.wide.u32 {far}, {tmp}, {LINE}, {far};"));
-    k.line(format!("rem.u32 {tmp}, {share}, {SHARES};"));
-    k.line(format!(
-        "mad.wide.u32 {far}, {tmp}, {}, {far};",
-        HEIGHTS * PART
-    ));
+    k.line(format!("rem.u32 {tmp}, {share}, {SECTORS};"));
+    k.line(format!("mad.wide.u32 {far}, {tmp}, 32, {far};"));
     far
 }
 
 /// Ask the second cache for so many `stages` from the lane's place on, where `asks` holds, and go behind them.
 pub(super) fn burst(k: &mut KernelBuilder, asks: Reg, far: Reg, stages: u32) {
     for stage in 0..stages {
-        for sector in 0..HEIGHTS * PART / 32 {
-            let at = stage * SPAN * LINE + 32 * sector;
-            k.line(format!("@{asks} prefetch.global.L2 [{far}+{at}];"));
-        }
+        let at = stage * SPAN * LINE;
+        k.line(format!("@{asks} prefetch.global.L2 [{far}+{at}];"));
     }
     k.line(format!("add.u64 {far}, {far}, {};", stages * SPAN * LINE));
 }

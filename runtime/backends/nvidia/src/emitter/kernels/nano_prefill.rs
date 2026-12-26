@@ -43,6 +43,7 @@
 //! same rows and share them in L2, or the same tokens where a launch has more of those than rows. The program asks for one resident block, or for two of the narrow ones, which
 //! leaves a lane 255 registers, and allows no local memory, so a load refuses a build that spills.
 
+use super::nemochonk::block::{quotient, reciprocal};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_ngram::IQ4_NL_VALUES;
@@ -715,7 +716,8 @@ fn finish_sums(k: &mut KernelBuilder, mut sums: Vec<[Reg; 2]>, pair: Reg) -> Vec
         .collect()
 }
 
-// The bounded squared ReLU of `nano_up`, instruction for instruction.
+// The bounded squared ReLU of `nano_up`, bit for bit: its divisor lies between one and two, where no division needs its
+// slow road.
 pub(super) fn activated(k: &mut KernelBuilder, sum: Reg) {
     let [a, b, z] = std::array::from_fn(|_| k.reg(RegClass::F32));
     let p = k.reg(RegClass::Pred);
@@ -732,7 +734,8 @@ pub(super) fn activated(k: &mut KernelBuilder, sum: Reg) {
     k.line(format!("ex2.approx.f32 {b}, {b};"));
     k.line(format!("sub.rn.f32 {z}, 0f3f800000, {b};"));
     k.line(format!("add.rn.f32 {b}, 0f3f800000, {b};"));
-    k.line(format!("div.rn.f32 {b}, {z}, {b};"));
+    let turn = reciprocal(k, b);
+    let b = quotient(k, z, b, turn);
     k.line(format!("selp.f32 {sum}, {a}, {b}, {p};"));
     k.line(format!("mul.rn.f32 {sum}, {sum}, 0f41800000;"));
     k.line(format!("mul.rn.f32 {sum}, {sum}, {sum};"));

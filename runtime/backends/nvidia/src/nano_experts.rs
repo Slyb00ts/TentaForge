@@ -111,7 +111,7 @@ struct Bank {
 /// A program over rows of codes, the weights that it reads and what it stores.
 struct Coded {
     program: Arc<LoadedKernel>,
-    weights: Int8Weights,
+    matrix: Int8Matrix,
     out: Int8Out,
 }
 
@@ -152,7 +152,7 @@ impl Bank {
         let bytes = self.bytes as u64;
         if let Some(coded) = &self.coded {
             int8_descriptors(
-                (coded.weights, [columns, rows]),
+                (coded.matrix, [columns, rows]),
                 bytes,
                 jobs,
                 coded.out,
@@ -235,7 +235,10 @@ impl Bank {
             Arg::View(&output),
             Arg::U32(extent),
         ];
-        let tabled = self.coded.as_ref().is_none_or(|c| c.weights.tabled());
+        let tabled = self
+            .coded
+            .as_ref()
+            .is_none_or(|c| c.matrix.weights.tabled());
         let table = self.table.as_ref().filter(|_| tabled);
         let table = table.map(LaneTable::view).transpose()?;
         if let Some(table) = &table {
@@ -698,10 +701,9 @@ impl NanoExperts {
                             Int8Weights::of(code)
                         };
                         let weights = weights.ok_or("no Nano expert codes")?;
-                        let form = Int8Form::Routed;
                         let matrix = Int8Matrix {
                             weights,
-                            form,
+                            form: Int8Form::Routed,
                             codes,
                         };
                         let image = int8_product(target, matrix, cols as u32, out)
@@ -709,7 +711,7 @@ impl NanoExperts {
                         let loaded = modules.load(card, &image.descriptor, &image.image);
                         Ok(Coded {
                             program: loaded.map_err(super::error)?,
-                            weights,
+                            matrix,
                             out,
                         })
                     };
@@ -876,7 +878,10 @@ impl NanoExperts {
         let bytes = banks.each_ref().map(|bank| bank.bytes as u64);
         let [up, down] = banks;
         let (strides, grids) = if let Some([first, second]) = coded {
-            let shapes = [(first.weights, bytes[0]), (second.weights, bytes[1])];
+            let shapes = [
+                (first.matrix.weights, bytes[0]),
+                (second.matrix.weights, bytes[1]),
+            ];
             nano_coded_launches(TURNS, shapes, rows)
         } else if shares {
             let shapes = [(up.code, bytes[0]), (down.code, bytes[1])];
@@ -951,7 +956,7 @@ impl NanoExperts {
                 let mut args = [&weights, input, output].map(Arg::View).to_vec();
                 args.push(Arg::U32(extent));
                 let tabled = bank.turns.as_ref().filter(|_| coded.is_some());
-                let tabled = tabled.is_none_or(|codes| codes.weights.tabled());
+                let tabled = tabled.is_none_or(|codes| codes.matrix.weights.tabled());
                 let table = bank.table.as_ref().filter(|_| tabled);
                 let table = table.map(LaneTable::view).transpose()?;
                 args.extend(table.as_ref().map(Arg::View));

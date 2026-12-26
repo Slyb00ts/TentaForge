@@ -12,7 +12,7 @@
 //! has the same bits alone and inside any block.
 
 use super::block::MOST_TOKENS;
-use super::int8::{Int8Codes, code_block, place};
+use super::int8::{Int8Codes, code_block, largest, place};
 use super::serial::{Add, Real, emit_serial_sum};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -204,7 +204,7 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
         k.line(format!("mad.wide.u32 {p}, {lane}, {size}, {p};"));
     }
     let codes = coded
-        .then(|| coded_places(&mut k, lane, token))
+        .then(|| coded_places(&mut k, shared, lane, token))
         .transpose()?;
     k.line(format!("setp.eq.u32 {none}, {terms}, 0;"));
     k.line(format!("setp.eq.u32 {both}, {terms}, 2;"));
@@ -329,7 +329,8 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
     k.line(format!("setp.eq.u32 {good}, {lane}, {lane};"));
     for (r, (columns, out)) in rows.iter().zip([row, kept]).enumerate() {
         if r == 1 {
-            k.line(format!("@{single} bra check_rows;"));
+            let behind = if coded { "code_rows" } else { "check_rows" };
+            k.line(format!("@{single} bra {behind};"));
         }
         k.line(format!("ld.shared.f32 {scale}, [{shared}+{}];", 12288 * r));
         for (i, v) in columns.iter().enumerate() {
@@ -353,8 +354,26 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
                 k.line(format!("cvt.rn.f16.f32 {half}, {v};"));
                 k.line(format!("st.global.b16 [{out}+{}], {half};", 1024 * i));
             }
-            // The 32 lanes of a warp have a block of columns.
-            code_block(&mut k, *v, codes.rows[r], [512 * i, 64 * i], leads);
+            // The 32 lanes of a warp have a block of columns, and four warps the span that shares a scale. The lines of
+            // squares are summed, so their places take the blocks' largest magnitudes.
+            let most = largest(&mut k, *v);
+            let at = magnitude(r, i);
+            k.line(format!("@{leads} st.shared.f32 [{line}+{at}], {most};"));
+        }
+    }
+    if let Some(codes) = &codes {
+        k.label("code_rows")?;
+        k.line("bar.sync 0;");
+        for (r, columns) in rows.iter().enumerate() {
+            if r == 1 {
+                k.line(format!("@{single} bra check_rows;"));
+            }
+            for (i, v) in columns.iter().enumerate() {
+                let (most, at) = (k.reg(RegClass::F32), magnitude(r, i));
+                k.line(format!("ld.shared.f32 {most}, [{}+{at}];", codes.theirs));
+                let ahead = [512 * i, 64 * i];
+                code_block(&mut k, [*v, most], codes.rows[r], ahead, leads);
+            }
         }
     }
     k.label("check_rows")?;
@@ -381,19 +400,32 @@ pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, Emit
 struct CodedPlaces {
     /// Of either row: the lane's first code, and its warp's first scale.
     rows: [[Reg; 2]; 2],
+    /// Where the largest magnitude of the block of the warp lies that is the lane's number, of the four of a span.
+    theirs: Reg,
     /// The word of the token.
     raised: Reg,
     /// Whether the first row is left in FP32 too.
     whole: Reg,
 }
 
-fn coded_places(k: &mut KernelBuilder, lane: Reg, token: Reg) -> Result<CodedPlaces, EmitError> {
+fn coded_places(
+    k: &mut KernelBuilder,
+    shared: Reg,
+    lane: Reg,
+    token: Reg,
+) -> Result<CodedPlaces, EmitError> {
     let raised = k.ld_param("raised")?;
     let asked = k.ld_param("whole")?;
     let whole = k.reg(RegClass::Pred);
     let block = k.reg(RegClass::B32);
     k.line(format!("setp.ne.u32 {whole}, {asked}, 0;"));
+    let [other, theirs] = [k.reg(RegClass::B32), k.reg(RegClass::B64)];
     k.line(format!("shr.u32 {block}, {lane}, 5;"));
+    let own = k.reg(RegClass::B32);
+    k.line(format!("and.b32 {other}, {block}, 0xfffffffc;"));
+    k.line(format!("and.b32 {own}, {lane}, 3;"));
+    k.line(format!("or.b32 {other}, {other}, {own};"));
+    k.line(format!("mad.wide.u32 {theirs}, {other}, 4, {shared};"));
     k.line(format!("mad.wide.u32 {raised}, {token}, 4, {raised};"));
     let at = place(k, lane);
     let mut row = |name: &str| -> Result<[Reg; 2], EmitError> {
@@ -410,6 +442,7 @@ fn coded_places(k: &mut KernelBuilder, lane: Reg, token: Reg) -> Result<CodedPla
     let rows = [row("codes")?, row("kept_codes")?];
     Ok(CodedPlaces {
         rows,
+        theirs,
         raised,
         whole,
     })
@@ -420,6 +453,11 @@ const PARTS: u32 = Real::F32.table();
 /// Where [`nano_residual`] leaves the sums of the lines of 32 squares of its two rows, and their bytes a row.
 pub(super) const LINES_AT: u32 = 2 * (4 * HIDDEN + PARTS);
 pub(super) const LINES: u32 = 4 * HIDDEN / 32;
+
+/// Where the first warp leaves the largest magnitude of its block of the columns `512 i` on of the `r`th row.
+const fn magnitude(r: usize, i: usize) -> usize {
+    LINES_AT as usize + LINES as usize * r + 64 * i
+}
 
 /// Replace the first word of each of `rows` shared rows of `width` squares by 1 / sqrt(sum / width + 1e-5), all in
 /// FP32 as the host norm does. The sum is the host's, which adds the squares in index order and rounds every step. A

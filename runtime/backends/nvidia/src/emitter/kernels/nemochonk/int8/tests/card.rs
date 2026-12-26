@@ -35,7 +35,7 @@ impl Bench {
         let loaded = self
             .modules
             .load(&self.card, &kernel.descriptor, &kernel.image);
-        loaded.unwrap()
+        loaded.unwrap_or_else(|e| panic!("{}: {e:?}", kernel.descriptor.name))
     }
 
     fn buffer(&self, bytes: &[u8]) -> DeviceBuffer {
@@ -70,14 +70,14 @@ fn some(n: usize) -> [usize; 6] {
 fn holds_some(
     line: &[u8],
     out: Int8Out,
-    (bank, first): (&[Vec<Group>], usize),
-    n: usize,
+    (weights, bank): (Int8Weights, &[Vec<Group>]),
     token: &[f32],
     case: &str,
 ) {
     let token = blocks(token);
+    let n = bank.len();
     for r in some(n) {
-        let sum = answer(&bank[first + r], &token);
+        let sum = answer(weights, &bank[r], &token);
         if out == Int8Out::Plain {
             let own = f32::from_le_bytes(line.as_chunks::<4>().0[r]);
             assert_eq!(own.to_bits(), sum.to_bits(), "{case} row {r}");
@@ -125,11 +125,11 @@ fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
                 // A tile may read behind the last token, where nothing is a number.
                 let mut rows = coded(&x, k);
                 let step = int8_row_bytes(k);
-                rows.resize(rows.len() + 128 * step, 0xff);
+                rows.resize(rows.len() + 192 * step, 0xff);
                 let input = bench.buffer(&rows);
                 let line = out.line(Int8Codes::Eight, n);
                 let run = |(tiles, ahead): (u32, bool), first: usize, count: usize| {
-                    let matrix = dense(weights, tiles, ahead);
+                    let matrix = dense((weights, out), tiles, ahead);
                     let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
                     let module = bench.load(&kernel);
                     let grid = int8_dense_grid(matrix, out, [n as u32, count as u32]);
@@ -153,9 +153,15 @@ fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
                 let first = run((2, false), 0, tokens);
                 for (t, line) in first.chunks_exact(line).enumerate() {
                     let token = &x[t * k..][..k];
-                    holds_some(line, out, (&own, 0), n, token, &format!("{case} token {t}"));
+                    holds_some(
+                        line,
+                        out,
+                        (weights, &own),
+                        token,
+                        &format!("{case} token {t}"),
+                    );
                 }
-                let widest = weights.widest(bench.target);
+                let widest = weights.widest(bench.target, out);
                 for tile in [2, 4, 8, widest].map(|n| [(n, false), (n, true)]).concat() {
                     assert!(run(tile, 0, tokens) == first, "{case} {tile:?}");
                 }
@@ -269,8 +275,9 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
     for (weights, file) in files.chain([(Int8Weights::Mxfp4Columns, Int8Weights::Mxfp4)]) {
         let table = tabled(&bench, weights);
         for (k, n, out) in [(768, 4096, Int8Out::Activated), (4096, 768, Int8Out::Plain)] {
+            // the engine turns a bank of down matrices alone
             if weights != file && out != Int8Out::Plain {
-                continue; // the engine turns a bank of down matrices alone
+                continue;
             }
             let experts = 5;
             let mut stored = bench.noise.matrix(file, [experts * n, k]);
@@ -284,7 +291,8 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
             let x = bench.noise.row(tokens * k);
             let rows = coded(&x, k);
             let line = out.line(Int8Codes::Eight, n);
-            let kernel = int8_product(bench.target, routed(weights), k as u32, out).unwrap();
+            let matrix = routed(weights);
+            let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
             let module = bench.load(&kernel);
             let run = |jobs: &[(usize, usize)], gap: usize| {
                 let header = int8_header(jobs);
@@ -293,7 +301,7 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
                 let sizes = [rows.len(), jobs.len() * line];
                 let (at, size) = (header + gap, bank.len() as u64);
                 let to = &mut packet[..header];
-                let grid = int8_descriptors((weights, shape), size, jobs, out, at, sizes, to);
+                let grid = int8_descriptors((matrix, shape), size, jobs, out, at, sizes, to);
                 packet.extend(&rows);
                 let packet = bench.buffer(&packet);
                 bench.answer(sizes[1], |to| {
@@ -318,7 +326,8 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
             for (i, &(id, t)) in jobs.iter().enumerate() {
                 let line = &together[i * line..][..line];
                 let case = format!("{weights:?} expert {id} token {t}");
-                holds_some(line, out, (&own, id * n), n, &x[t * k..][..k], &case);
+                let rows = &own[id * n..][..n];
+                holds_some(line, out, (file, rows), &x[t * k..][..k], &case);
                 if i % 7 == 0 {
                     assert!(line == run(&[(id, t)], 0), "{case} alone");
                 }
@@ -635,14 +644,14 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
         let x = bench.noise.row(most * k);
         let input = bench.buffer(&coded(&x, k));
         let out = bench.card.alloc(4 * n * most).unwrap();
-        let widest = weights.widest(bench.target);
+        let widest = weights.widest(bench.target, Int8Out::Plain);
         // short blocks in the tile that holds them, a long one in every tile
         let short = [(1, 2), (16, 2), (32, 4), (39, 8), (64, 8), (128, widest)];
         let long = TILES.into_iter().filter(|&tiles| tiles <= widest);
         let blocks = short.into_iter().chain(long.map(|tiles| (most, tiles)));
         for (tokens, tiles, ahead) in blocks.flat_map(|(n, t)| [(n, t, false), (n, t, true)]) {
             let [rows, count] = [n, tokens].map(|n| n as u32);
-            let matrix = dense(weights, tiles, ahead);
+            let matrix = dense((weights, Int8Out::Plain), tiles, ahead);
             let kernel = int8_product(bench.target, matrix, k as u32, Int8Out::Plain).unwrap();
             let module = bench.load(&kernel);
             let grid = int8_dense_grid(matrix, Int8Out::Plain, [rows, count]).unwrap();
@@ -699,6 +708,7 @@ fn picks_are_timed_beside_the_exact_product() {
     let mut bench = Bench::open();
     let (experts, tokens, runs) = (512, 1024, 3);
     for weights in [
+        Int8Weights::Q8_0,
         Int8Weights::Mxfp4,
         Int8Weights::Iq3S,
         Int8Weights::Iq3Xxs,
@@ -735,10 +745,11 @@ fn picks_are_timed_beside_the_exact_product() {
                 [input.len(), jobs.len() * out.line(Int8Codes::Eight, n)],
             );
             let size = bank.len() as u64;
-            let grid = int8_descriptors((weights, shape), size, &jobs, out, at, sizes, &mut packet);
+            let matrix = routed(weights);
+            let grid = int8_descriptors((matrix, shape), size, &jobs, out, at, sizes, &mut packet);
             packet.extend(&input);
             let packet = bench.buffer(&packet);
-            let kernel = int8_product(bench.target, routed(weights), k as u32, out).unwrap();
+            let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
             let module = bench.load(&kernel);
             let mut args = vec![
                 Arg::Ptr(&bank),
@@ -757,9 +768,13 @@ fn picks_are_timed_beside_the_exact_product() {
                 "{case}: {ms:.3} ms, {rate:.1} TOP/s, the bank at {read:.0} GB/s, {registers} registers"
             );
 
+            let (code, up) = (definition::code(weights), out == Int8Out::Activated);
+            let Ok(exact) = expert_tiles(bench.target, code, k as u32, up) else {
+                continue;
+            };
             let mut packet = vec![0; tile_header(&jobs)];
             let from = Matrices {
-                ggml: definition::code(weights),
+                ggml: code,
                 columns: k as u32,
                 rows: n as u32,
                 bytes: size,
@@ -768,8 +783,7 @@ fn picks_are_timed_beside_the_exact_product() {
             let grid = tile_descriptors(from, &jobs, sizes, &mut packet).unwrap();
             packet.extend(x.iter().flat_map(|v| v.to_le_bytes()));
             let packet = bench.buffer(&packet);
-            let (code, up) = (definition::code(weights), out == Int8Out::Activated);
-            let module = bench.load(&expert_tiles(bench.target, code, k as u32, up).unwrap());
+            let module = bench.load(&exact);
             args[1] = Arg::Ptr(&packet);
             let ms = time(&bench, 1, &|_| module.launch(&grid, &args, None).unwrap());
             eprintln!("{case} exact: {ms:.3} ms, {:.1} TOP/s", products / ms);

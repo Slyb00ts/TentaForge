@@ -302,7 +302,7 @@ const MOST_MIX: f32 = (1_u64 << 30) as f32;
 /// `1 / d` rounded to the nearest number, for `d` between `2^-20` and `2^100`. The square of the card's estimate is two
 /// units off, so it takes two steps of Newton's rule. They leave one mantissa wrong, that with every bit set, where a
 /// step meets a tie. Its reciprocal is the number behind a power of two.
-fn reciprocal(k: &mut KernelBuilder, d: Reg) -> Reg {
+pub(in super::super) fn reciprocal(k: &mut KernelBuilder, d: Reg) -> Reg {
     let [r, e, below] = std::array::from_fn(|_| k.reg(RegClass::F32));
     let [bits, behind] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let full = k.reg(RegClass::Pred);
@@ -323,7 +323,7 @@ fn reciprocal(k: &mut KernelBuilder, d: Reg) -> Reg {
 
 /// `x / d` rounded to the nearest number, from the [`reciprocal`] of `d`: the steps that `div.rn.f32` takes where no
 /// remainder leaves the range.
-fn quotient(k: &mut KernelBuilder, x: Reg, d: Reg, r: Reg) -> Reg {
+pub(in super::super) fn quotient(k: &mut KernelBuilder, x: Reg, d: Reg, r: Reg) -> Reg {
     let [q, rest] = std::array::from_fn(|_| k.reg(RegClass::F32));
     k.line(format!("mul.rn.f32 {q}, {x}, {r};"));
     k.line(format!("neg.f32 {rest}, {q};"));

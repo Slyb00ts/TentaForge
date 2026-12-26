@@ -1241,7 +1241,8 @@ mod tests {
                     assert!(
                         after.find("0f41800000").unwrap() < after.find("st.global.f32").unwrap()
                     );
-                    assert!(after.contains("div.rn.f32"));
+                    let divides = ["div.rn.f32", "rsqrt.approx.ftz.f32"];
+                    assert_eq!(divides.iter().filter(|by| after.contains(**by)).count(), 1);
                     assert_eq!(text.matches("st.global.f32").count(), 1);
                 }
             }

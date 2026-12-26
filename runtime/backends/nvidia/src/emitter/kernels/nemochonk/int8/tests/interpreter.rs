@@ -5,7 +5,8 @@
 // =============================================================================
 
 //! A queued copy lands when its warp waits for it, never sooner, and shared memory starts as noise. So a stage that is
-//! read before its wait answers wrong. An access must lie whole in one buffer and on its own alignment.
+//! read before its wait answers wrong. An access must lie whole in one buffer and on its own alignment. The blocks of a
+//! launch run in no order on a card, so no two of them may store the same byte.
 
 use crate::emitter::PtxKernel;
 use crate::kernel::LaunchConfig;
@@ -15,9 +16,9 @@ type Lanes = [u64; 32];
 
 /// The device's memory: buffers at addresses of their own, each with its length. Behind it a buffer is noise up to the
 /// next multiple of sixteen bytes, because a copy takes whole pieces. Beside them the addresses that a program has asked the
-/// second cache for.
+/// second cache for, and the block that runs with every byte that the launch has stored and the block that did.
 #[derive(Default)]
-pub(super) struct Memory(Vec<(u64, Vec<u8>, usize)>, Vec<u64>);
+pub(super) struct Memory(Vec<(u64, Vec<u8>, usize)>, Vec<u64>, u32, HashMap<u64, u32>);
 
 impl Memory {
     pub(super) fn add(&mut self, mut data: Vec<u8>) -> u64 {
@@ -39,6 +40,14 @@ impl Memory {
 
     pub(super) fn asked(&self) -> &[u64] {
         &self.1
+    }
+
+    fn store(&mut self, address: u64, data: &[u8]) {
+        for byte in address..address + data.len() as u64 {
+            let first = *self.3.entry(byte).or_insert(self.2);
+            assert_eq!(first, self.2, "two blocks store the byte at {byte:#x}");
+        }
+        self.at(address, data.len()).copy_from_slice(data);
     }
 
     fn at(&mut self, address: u64, bytes: usize) -> &mut [u8] {
@@ -228,6 +237,7 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
         "max.NaN.f32" => bits(larger(float(0), float(1))),
         // a stand-in for the card's approximation
         "ex2.approx.f32" => bits(float(0).exp2()),
+        "rsqrt.approx.ftz.f32" => bits(float(0).sqrt().recip()),
         "setp.eq.u32" => u64::from(low(0) == low(1)),
         "setp.ne.u32" => u64::from(low(0) != low(1)),
         "setp.lt.u32" => u64::from(low(0) < low(1)),
@@ -382,7 +392,7 @@ impl Warp {
                     if op.starts_with("st.shared") {
                         shared(room, to[lane], data.len()).copy_from_slice(&data);
                     } else {
-                        memory.at(to[lane], data.len()).copy_from_slice(&data);
+                        memory.store(to[lane], &data);
                     }
                 }
             } else if op == "mov.b32" && names.len() == 3 {
@@ -417,18 +427,21 @@ pub(super) fn run(kernel: &PtxKernel, launch: &LaunchConfig, args: &[u64], memor
     assert_eq!(names.len(), args.len());
     let args: HashMap<&str, u64> = names.zip(args.iter().copied()).collect();
     let mut program = Program::read(kernel.image.text(), &args);
-    let special = ["%tid.x", "%tid.y", "%ctaid.x", "%ctaid.y"].map(|name| program.register(name));
+    let special =
+        ["%tid.x", "%tid.y", "%ctaid.x", "%ctaid.y", "%ctaid.z"].map(|name| program.register(name));
     let registers = program.registers.len();
     let bounds = kernel.descriptor.bounds;
     let room = (bounds.static_shared_bytes + launch.dynamic_shared_bytes) as usize;
     let [across, down, _] = launch.grid;
+    memory.3.clear();
     for (y, x) in (0..down).flat_map(|y| (0..across).map(move |x| (y, x))) {
+        memory.2 = y * across + x;
         let mut room = vec![0xa5; room];
         let mut warps: Vec<Warp> = (0..launch.block[1])
             .map(|warp| {
                 let mut held = vec![[0xdead_beef; 32]; registers];
                 held[special[0]] = std::array::from_fn(|lane| lane as u64);
-                for (at, value) in special[1..].iter().zip([warp, x, y]) {
+                for (at, value) in special[1..].iter().zip([warp, x, y, 0]) {
                     held[*at] = [u64::from(value); 32];
                 }
                 Warp {

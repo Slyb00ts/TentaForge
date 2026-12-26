@@ -71,7 +71,10 @@ impl Grids {
     ) -> Self {
         let bytes = weights.grid()[0];
         let share = bytes / 128;
-        let [grid, masks, side, shift, to] = regs(k);
+        let [grid, masks, side, shift, to, own] = regs(k);
+        // a second group of warps writes the same bytes again
+        k.line(format!("and.b32 {own}, {thread}, 127;"));
+        let thread = own;
         let source = k.reg(RegClass::B64);
         k.line(format!("mov.u32 {grid}, smem;"));
         k.line(format!("add.u32 {grid}, {grid}, {at};"));

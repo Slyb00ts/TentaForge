@@ -18,7 +18,7 @@ pub(in super::super) mod definition;
 mod interpreter;
 
 const TARGETS: [Target; 3] = [Target::Sm86, Target::Sm89, Target::Sm121a];
-const TILES: [u32; 4] = [2, 4, 8, 16];
+const TILES: [u32; 5] = [2, 4, 8, 16, 24];
 const ALL: [Int8Weights; 12] = [
     Int8Weights::Q8_0,
     Int8Weights::Mxfp4,
@@ -34,10 +34,13 @@ const ALL: [Int8Weights; 12] = [
     Int8Weights::Iq1S,
 ];
 
-fn dense(weights: Int8Weights, tiles: u32, ahead: bool) -> Int8Matrix {
+/// A tile that stores `out` as a prompt's block takes it.
+fn dense((weights, out): (Int8Weights, Int8Out), tiles: u32, ahead: bool) -> Int8Matrix {
+    let small = matches!(weights, Int8Weights::Q8_0 | Int8Weights::Mxfp4);
+    let tall = out == Int8Out::Activated || tiles >= 16 && small;
     Int8Matrix {
         weights,
-        form: Int8Form::Dense { tiles, ahead },
+        form: Int8Form::Dense { tiles, ahead, tall },
         codes: Int8Codes::Eight,
     }
 }
@@ -45,8 +48,13 @@ fn dense(weights: Int8Weights, tiles: u32, ahead: bool) -> Int8Matrix {
 /// The same over sixteen-bit codes.
 fn wide(weights: Int8Weights, tiles: u32, ahead: bool) -> Int8Matrix {
     Int8Matrix {
+        weights,
+        form: Int8Form::Dense {
+            tiles,
+            ahead,
+            tall: false,
+        },
         codes: Int8Codes::Sixteen,
-        ..dense(weights, tiles, ahead)
     }
 }
 
@@ -193,9 +201,18 @@ fn int16_answers(weights: Int8Weights, bank: &[u8], token: &[f32]) -> Vec<f32> {
 
 /// Hold a line to the definition: every plain output to its bits, any NaN for a NaN, and a stored activation to a code
 /// and the device's exponential around the activation of the definition's sum.
-fn holds(line: &[u8], out: Int8Out, rows: &[Vec<Group>], token: &[f32], case: &str) {
+fn holds(
+    line: &[u8],
+    (weights, out): (Int8Weights, Int8Out),
+    rows: &[Vec<Group>],
+    token: &[f32],
+    case: &str,
+) {
     let token = blocks(token);
-    let sums: Vec<_> = rows.iter().map(|row| answer(row, &token)).collect();
+    let sums: Vec<_> = rows
+        .iter()
+        .map(|row| answer(weights, row, &token))
+        .collect();
     holds_sums(line, out, Int8Codes::Eight, &sums, case);
 }
 
@@ -297,7 +314,7 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
     for target in TARGETS {
         for weights in ALL {
             let forms = [false, true];
-            let matrices = forms.map(|ahead| TILES.map(|n| (dense(weights, n, ahead), 3072)));
+            let outs = [Int8Out::Plain, Int8Out::Activated];
             let pairs = forms.map(|ahead| [1, 2, 4, 8].map(|n| (wide(weights, n, ahead), 3072)));
             let codes = [Int8Codes::Eight, Int8Codes::Sixteen];
             let banks = codes.map(|codes| {
@@ -310,30 +327,34 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
             let banks = banks.into_iter().flatten();
             let rows = [1, 2, MOST_PARTS].map(|parts| (lone(weights, parts), 3072));
             let wide = [(lone(weights, 1), 12288)];
-            let dense = matrices.into_iter().chain(pairs).flatten();
-            let dense = dense.chain(rows).chain(wide);
-            for (matrix, columns) in dense.chain(banks) {
-                if matrix.tiles() > weights.widest(target) {
-                    assert!(int8_product(target, matrix, columns, Int8Out::Plain).is_err());
+            let others = pairs.into_iter().flatten().chain(rows).chain(wide);
+            let others = others.chain(banks);
+            let others =
+                others.flat_map(|(matrix, columns)| outs.map(|out| (matrix, columns, out)));
+            let tiles = outs.into_iter().flat_map(|out| {
+                let of = |ahead| TILES.map(|n| (dense((weights, out), n, ahead), 3072, out));
+                forms.map(of).into_iter().flatten()
+            });
+            for (matrix, columns, out) in tiles.chain(others) {
+                if matrix.tiles() > weights.widest(target, out) {
+                    assert!(int8_product(target, matrix, columns, out).is_err());
                     continue;
                 }
-                for out in [Int8Out::Plain, Int8Out::Activated] {
-                    let kernel = int8_product(target, matrix, columns, out).unwrap();
-                    let bounds = kernel.descriptor.bounds;
-                    assert_eq!(bounds.max_local_bytes, 0);
-                    let shared = [bounds.static_shared_bytes, bounds.max_dynamic_shared_bytes];
-                    assert_eq!(shared, matrix.shared(columns));
-                    assert!(shared[0] + shared[1] <= 96 << 10, "{matrix:?} {shared:?}");
-                    let text = kernel.image.text();
-                    assert!(text.contains(".row.col.s32.s8.s8.s32"));
-                    let asks = match matrix.form {
-                        Int8Form::Dense { ahead, .. } => ahead,
-                        Int8Form::Routed => matrix.codes == Int8Codes::Eight,
-                        Int8Form::Lone { .. } => target == Target::Sm121a,
-                        Int8Form::Walk { .. } => false,
-                    };
-                    assert_eq!(text.contains("prefetch.global.L2"), asks, "{matrix:?}");
-                }
+                let kernel = int8_product(target, matrix, columns, out).unwrap();
+                let bounds = kernel.descriptor.bounds;
+                assert_eq!(bounds.max_local_bytes, 0);
+                let shared = [bounds.static_shared_bytes, bounds.max_dynamic_shared_bytes];
+                assert_eq!(shared, matrix.shared(columns, out));
+                assert!(shared[0] + shared[1] <= 96 << 10, "{matrix:?} {shared:?}");
+                let text = kernel.image.text();
+                assert!(text.contains(".row.col.s32.s8.s8.s32"));
+                let asks = match matrix.form {
+                    Int8Form::Dense { ahead, .. } => ahead,
+                    Int8Form::Routed => matrix.codes == Int8Codes::Eight,
+                    Int8Form::Lone { .. } => target == Target::Sm121a,
+                    Int8Form::Walk { .. } => false,
+                };
+                assert_eq!(text.contains("prefetch.global.L2"), asks, "{matrix:?}");
             }
         }
         for codes in [Int8Codes::Eight, Int8Codes::Sixteen] {
@@ -344,7 +365,7 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
         for weights in ALL {
             let program = int8_product(
                 Target::Sm121a,
-                dense(weights, 2, false),
+                dense((weights, Int8Out::Plain), 2, false),
                 columns,
                 Int8Out::Plain,
             );
@@ -355,13 +376,21 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
 
 #[test]
 fn a_launch_covers_every_row_and_token_once() {
-    let weights = Int8Weights::Q6K;
-    for tiles in TILES {
-        let matrix = dense(weights, tiles, false);
+    let cases = TILES.map(|tiles| {
+        [
+            (Int8Weights::Q6K, tiles, 64),
+            (Int8Weights::Q8_0, tiles, 64),
+        ]
+    });
+    for (weights, tiles, mut height) in cases.into_iter().flatten() {
+        let matrix = dense((weights, Int8Out::Plain), tiles, false);
+        if weights == Int8Weights::Q8_0 && tiles >= 16 {
+            height = 128;
+        }
         for (rows, tokens) in [(16, 1), (72, 17), (4608, 1024), (3072, 65)] {
             let grid = int8_dense_grid(matrix, Int8Out::Plain, [rows, tokens]);
             let grid = grid.unwrap().grid;
-            assert_eq!(grid, [tokens.div_ceil(8 * tiles), rows.div_ceil(64), 1]);
+            assert_eq!(grid, [tokens.div_ceil(8 * tiles), rows.div_ceil(height), 1]);
         }
         assert!(int8_dense_grid(matrix, Int8Out::Plain, [15, 4]).is_none());
         assert!(int8_dense_grid(matrix, Int8Out::Plain, [16, 0]).is_none());
@@ -383,16 +412,17 @@ fn a_launch_covers_every_row_and_token_once() {
 fn a_tile_names_its_matrix_its_rows_and_its_lines() {
     let weights = Int8Weights::Mxfp4;
     let (shape, matrix) = ([768, 4096], 768 / 32 * 17 * 4096);
-    let jobs: Vec<_> = (0..40).map(|i| (3, i)).chain([(1, 7)]).collect();
+    let jobs: Vec<_> = (0..72).map(|i| (3, i)).chain([(1, 7)]).collect();
     let header = int8_header(&jobs);
     assert_eq!(header, 3 * INT8_TILE);
-    let (input, output) = (40 * 864, jobs.len() * 4608);
+    let (input, output) = (72 * 864, jobs.len() * 4608);
     let mut bytes = vec![0; header];
     let at = header + 4096;
     let bank = 4 * matrix as u64;
     let up = Int8Out::Activated;
     let sizes = [input, output];
-    let launch = int8_descriptors((weights, shape), bank, &jobs, up, at, sizes, &mut bytes);
+    let read = routed(weights);
+    let launch = int8_descriptors((read, shape), bank, &jobs, up, at, sizes, &mut bytes);
     assert_eq!(launch.unwrap().grid, [8, 3, 1]);
     let words: Vec<_> = bytes
         .as_chunks::<4>()
@@ -407,20 +437,20 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
         .collect();
     assert_eq!(
         heads,
-        [[3 * matrix, 32, 0], [3 * matrix, 8, 32], [matrix, 1, 40]]
+        [[3 * matrix, 64, 0], [3 * matrix, 8, 64], [matrix, 1, 72]]
     );
-    assert_eq!(tiles[1][4..6], [at + 32 * 864, at + 33 * 864]);
+    assert_eq!(tiles[1][4..6], [at + 64 * 864, at + 65 * 864]);
     // A lane past the last token reads the last one.
     assert!(tiles[2][4..].iter().all(|&row| row == at + 7 * 864));
     let mut refuse = |jobs: &[(usize, usize)], at, sizes| {
-        int8_descriptors((weights, shape), bank, jobs, up, at, sizes, &mut bytes).is_none()
+        int8_descriptors((read, shape), bank, jobs, up, at, sizes, &mut bytes).is_none()
     };
     assert!(refuse(&jobs, header - 16, [input, output]));
     assert!(refuse(&jobs, at + 8, [input, output]));
     assert!(refuse(&jobs, at, [input, output - 2]));
     assert!(refuse(&jobs, at, [input - 864 * 8, output]));
     let mut far = jobs.clone();
-    far[40].0 = 4;
+    far[72].0 = 4;
     assert!(refuse(&far, at, [input, output]));
 }
 
@@ -437,7 +467,7 @@ fn dense_answer(
     };
     let weights = matrix.weights;
     let codes = matrix.codes;
-    let target = if tiles > weights.widest(Target::Sm121a) {
+    let target = if tiles > weights.widest(Target::Sm121a, out) {
         Target::Sm86
     } else {
         Target::Sm121a
@@ -488,7 +518,7 @@ fn a_dense_program_answers_the_definition_in_every_tile() {
                 x[3 * columns + 100] = f32::NEG_INFINITY;
             }
             let run = |tiles, ahead, x: &[f32]| {
-                let matrix = dense(weights, tiles, ahead);
+                let matrix = dense((weights, out), tiles, ahead);
                 dense_answer(matrix, out, &bank, [rows, columns], x)
             };
             let case = format!("{weights:?} [{rows}, {columns}]");
@@ -498,10 +528,13 @@ fn a_dense_program_answers_the_definition_in_every_tile() {
                 .enumerate()
             {
                 let token = &x[t * columns..][..columns];
-                holds(line, out, &own, token, &format!("{case} token {t}"));
+                let case = format!("{case} token {t}");
+                holds(line, (weights, out), &own, token, &case);
             }
-            let widest = weights.widest(Target::Sm86);
-            for (tiles, ahead) in [(4, false), (widest, false), (2, true), (widest, true)] {
+            // a narrow tile without the activation is half as tall
+            let widest = [Target::Sm86, Target::Sm121a].map(|target| weights.widest(target, out));
+            let tiles = [4, widest[0], widest[1]].map(|tiles| (tiles, false));
+            for (tiles, ahead) in tiles.into_iter().chain([(2, true), (widest[1], true)]) {
                 let same = run(tiles, ahead, &x) == first;
                 assert!(same, "{case} in tiles of {tiles}, ahead {ahead}");
             }
@@ -686,23 +719,16 @@ fn a_routed_program_answers_the_definition_in_every_tile() {
             let own = all_groups(weights, &bank, columns);
             let x = noise.row(11 * columns);
             let input = coded(&x, columns);
-            let kernel = int8_product(Target::Sm121a, routed(weights), columns as u32, out);
-            let kernel = kernel.unwrap();
+            let matrix = routed(weights);
+            let kernel = int8_product(Target::Sm121a, matrix, columns as u32, out).unwrap();
             let run = |jobs: &[(usize, usize)]| {
                 let header = int8_header(jobs);
                 let mut packet = vec![0; header];
                 let shape = [columns, rows].map(|n| n as u32);
                 let sizes = [input.len(), jobs.len() * out.line(Int8Codes::Eight, rows)];
                 let size = bank.len() as u64;
-                let grid = int8_descriptors(
-                    (weights, shape),
-                    size,
-                    jobs,
-                    out,
-                    header,
-                    sizes,
-                    &mut packet,
-                );
+                let grid =
+                    int8_descriptors((matrix, shape), size, jobs, out, header, sizes, &mut packet);
                 packet.extend(&input);
                 let mut memory = Memory::default();
                 let data = [bank.clone(), packet, vec![0xa5; sizes[1]]];
@@ -720,7 +746,13 @@ fn a_routed_program_answers_the_definition_in_every_tile() {
             for (&(id, t), line) in jobs.iter().zip(lines) {
                 let case = format!("{weights:?} of {columns}, expert {id} token {t}");
                 let token = &x[t * columns..][..columns];
-                holds(line, out, &own[id * rows..][..rows], token, &case);
+                holds(
+                    line,
+                    (weights, out),
+                    &own[id * rows..][..rows],
+                    token,
+                    &case,
+                );
             }
             let line = out.line(Int8Codes::Eight, rows);
             assert!(
@@ -751,13 +783,14 @@ fn a_turned_bank_answers_what_the_files_rows_do() {
     let input = coded(&x, columns);
     let out = Int8Out::Plain;
     let weights = Int8Weights::Mxfp4Columns;
-    let kernel = int8_product(Target::Sm121a, routed(weights), columns as u32, out).unwrap();
+    let matrix = routed(weights);
+    let kernel = int8_product(Target::Sm121a, matrix, columns as u32, out).unwrap();
     let jobs: Vec<_> = (0..11).map(|t| (1, t)).chain([(0, 4)]).collect();
     let header = int8_header(&jobs);
     let mut packet = vec![0; header];
     let sizes = [input.len(), jobs.len() * 4 * rows];
     let bytes = bank.len() as u64;
-    let from = (weights, [columns, rows].map(|n| n as u32));
+    let from = (matrix, [columns, rows].map(|n| n as u32));
     let grid = int8_descriptors(from, bytes, &jobs, out, header, sizes, &mut packet);
     packet.extend(&input);
     let mut memory = Memory::default();
@@ -770,7 +803,8 @@ fn a_turned_bank_answers_what_the_files_rows_do() {
     {
         let token = &x[t * columns..][..columns];
         let case = format!("expert {id} token {t}");
-        holds(line, out, &own[id * rows..][..rows], token, &case);
+        let stored = (Int8Weights::Mxfp4, out);
+        holds(line, stored, &own[id * rows..][..rows], token, &case);
     }
     let mut asked: Vec<u64> = memory.asked().iter().map(|at| at - data[0]).collect();
     asked.sort_unstable();

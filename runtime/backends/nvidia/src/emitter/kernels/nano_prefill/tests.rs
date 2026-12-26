@@ -194,6 +194,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         }),
         // Both kernels share this stand-in for the card's approximation.
         "ex2.approx.f32" => bits(float(0).exp2()),
+        "rsqrt.approx.ftz.f32" => bits(float(0).sqrt().recip()),
         "setp.eq.u32" => u64::from(low(0) == low(1)),
         "setp.ne.u32" => u64::from(low(0) != low(1)),
         "setp.lt.u32" => u64::from(low(0) < low(1)),
@@ -831,25 +832,55 @@ fn views_need_their_alignment_and_a_separate_output() {
     assert!(!prefill_views(39, [(0, 0); 3]));
 }
 
-/// The words of the 17 lines from every `max.NaN.f32` on, with registers named in the order they appear.
+/// The words of every activation from its `max.NaN.f32` on, with registers named in the order they appear. The short
+/// division of [`reciprocal`] and [`quotient`] counts as the one that it stands for, whose bits it has.
+///
+/// [`reciprocal`]: super::super::nemochonk::block::reciprocal
+/// [`quotient`]: super::super::nemochonk::block::quotient
 fn activations(text: &str) -> Vec<Vec<String>> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let starts = (0..lines.len()).filter(|&at| lines[at].starts_with("max.NaN.f32"));
+    let operand = |at: usize, n: usize| {
+        let word = lines[at].split(' ').nth(n).unwrap();
+        word.trim_end_matches([',', ';'])
+    };
     starts
         .map(|start| {
-            let mut seen = Vec::new();
-            lines[start..start + 17]
+            let (division, short) = (start + 13, 16);
+            let mut own: Vec<String> = lines[start..division]
                 .iter()
+                .map(ToString::to_string)
+                .collect();
+            if lines[division].starts_with("div.rn.f32") {
+                own.extend(
+                    lines[division..division + 4]
+                        .iter()
+                        .map(ToString::to_string),
+                );
+            } else {
+                assert!(lines[division].starts_with("rsqrt.approx.ftz.f32"));
+                let end = division + short;
+                let [over, by] = [operand(division + 12, 2), operand(division, 2)];
+                let [answer, own_by] = [operand(end - 1, 1), by].map(|name| format!("{name},"));
+                own.push(format!("div.rn.f32 {by}, {over}, {by};"));
+                own.extend(
+                    lines[end..end + 3]
+                        .iter()
+                        .map(|line| line.replace(&answer, &own_by)),
+                );
+            }
+            let mut seen = Vec::new();
+            own.iter()
                 .flat_map(|line| line.trim_end_matches(';').split(' '))
                 .map(|word| {
                     let name = word.trim_end_matches(',');
                     if !name.starts_with('%') {
                         return name.to_string();
                     }
-                    let known = seen.iter().position(|&other| other == name);
+                    let known = seen.iter().position(|other| other == name);
                     let at = known.unwrap_or(seen.len());
                     if known.is_none() {
-                        seen.push(name);
+                        seen.push(name.to_string());
                     }
                     format!("%{at}")
                 })

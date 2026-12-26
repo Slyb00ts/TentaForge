@@ -8,7 +8,7 @@
 //! unit is so long that two of its halves with the codes of 128 tokens would pass a block's shared memory. The fields of
 //! a half lie apart in the unit, so each is copied by itself.
 
-use super::SPAN;
+use super::{Int8Out, SPAN};
 use crate::kernel::Target;
 
 /// How the file stores a matrix that the INT8 programs read.
@@ -115,12 +115,15 @@ impl Int8Weights {
         }
     }
 
-    /// Most eights of tokens of a dense tile. Beside the sums of a wider one a lane has no registers for what it reads of a
-    /// stage, and no program may spill. The grid of `IQ1_S` leaves no shared memory for one.
+    /// Most eights of tokens of a dense tile that stores `out`. Beside the sums of a wider one a lane has no registers for
+    /// what it reads of a stage, and no program may spill. The grid of `IQ1_S` leaves no shared memory for one, nor does any
+    /// grid beside the [`SPAN`] rows that are activated together. The widest is the fastest as the GB10 ran it.
     #[must_use]
-    pub const fn widest(self, target: Target) -> u32 {
+    pub const fn widest(self, target: Target, out: Int8Out) -> u32 {
         match (self, target) {
+            (Self::Q8_0, Target::Sm121a) => 24,
             (Self::Q5K | Self::Q4K | Self::Iq1S, _) | (Self::Q6K | Self::Iq2S, Target::Sm121a) => 8,
+            _ if self.tabled() && matches!(out, Int8Out::Activated) => 8,
             _ => 16,
         }
     }
@@ -160,6 +163,11 @@ impl Int8Weights {
             | Self::Iq4Xs => SPAN,
             _ => 2 * SPAN,
         }
+    }
+
+    /// Whether a stage is the four blocks of a span, each under one scale and with no minimum.
+    pub(super) const fn stage_is_a_span(self) -> bool {
+        matches!(self, Self::Q8_0 | Self::Mxfp4 | Self::Mxfp4Columns)
     }
 
     /// Whether a unit is two stages.

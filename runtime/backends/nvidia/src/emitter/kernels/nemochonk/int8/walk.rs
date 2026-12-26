@@ -764,7 +764,7 @@ pub(super) fn program(
     let k = &mut builder;
     k.exact_block([32, walk.warps(), 1])?;
     k.min_ctas(walk.resident);
-    let [fixed, asked] = matrix.shared(columns);
+    let [fixed, asked] = matrix.shared(columns, out);
     k.shared(fixed, asked);
     for name in ["weights", "input", "out"] {
         k.param(name, ArgKind::Ptr)?;

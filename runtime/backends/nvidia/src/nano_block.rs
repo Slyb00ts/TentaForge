@@ -124,7 +124,15 @@ pub(super) struct CodedPrograms {
 }
 /// Eights of rows of codes of those programs' tiles, and whether a block of the entry is one of them. Such a block has one
 /// reader of each byte of a matrix and waits for memory, so its programs read ahead. Two readers already lose by that.
-const WIDE: [(u32, bool); 5] = [(16, false), (16, true), (8, true), (4, true), (2, true)];
+const WIDE: [(u32, bool); 7] = [
+    (24, false),
+    (16, false),
+    (24, true),
+    (16, true),
+    (8, true),
+    (4, true),
+    (2, true),
+];
 /// The same for decode rows, two rows of codes each.
 const ROWS_WIDE: [(u32, bool); 4] = [(8, true), (4, true), (2, true), (1, true)];
 
@@ -135,32 +143,40 @@ const fn entries(codes: Int8Codes) -> &'static [(u32, bool)] {
     }
 }
 
-/// The dense form of an entry of [`entries`] for weights whose widest tile on the target is `widest`. Where the entry's tile
-/// is wider, its blocks are several. The programs of decode rows read ahead on the GB10 alone: the asks are a tenth to a
+/// The dense form of an entry of [`entries`] for `weights` and what is stored. Where the entry is wider than their widest
+/// tile, its blocks are several. A wide tile of rows that take little shared memory is tall too, and any that activates its
+/// rows into a prompt's codes. The programs of decode rows read ahead on the GB10 alone: the asks are a tenth to a
 /// half of a launch of theirs on the RTX 3090, whose memory answers the copies as fast without them.
 const fn dense_form(
     target: Target,
-    codes: Int8Codes,
+    (weights, codes, out): (Int8Weights, Int8Codes, Int8Out),
     (tiles, one): (u32, bool),
-    widest: u32,
 ) -> Int8Form {
+    let widest = weights.widest(target, out);
     let whole = tiles <= widest;
     let asks = matches!((codes, target), (Int8Codes::Eight, _) | (_, Target::Sm121a));
+    let tiles = if whole { tiles } else { widest };
+    let small = matches!(weights, Int8Weights::Q8_0 | Int8Weights::Mxfp4);
     Int8Form::Dense {
-        tiles: if whole { tiles } else { widest },
+        tiles,
         ahead: one && whole && asks,
+        tall: matches!((codes, out), (Int8Codes::Eight, Int8Out::Activated))
+            || tiles >= 16 && small,
     }
 }
 
 /// The entry of [`entries`] for a block of `tokens`: the first tile that holds them, because every tile reads the whole
-/// matrix again and the reads bound the product. A tile past the block's end multiplies rows that nobody stores. The
-/// bits of a row are the same in every tile.
+/// matrix again and the reads bound the product. A tile past the block's end multiplies rows that nobody stores, and one of
+/// 192 tokens takes a fifth longer than one of 128, so two of these are the faster ones for up to 256. The bits of a row are
+/// the same in every tile.
 const fn wide(codes: Int8Codes, tokens: usize) -> usize {
     match (codes, tokens) {
-        (Int8Codes::Eight, 0..=16) => 4,
-        (Int8Codes::Eight, 17..=32) | (Int8Codes::Sixteen, 0..=4) => 3,
-        (Int8Codes::Eight, 33..=64) | (Int8Codes::Sixteen, 5..=8) => 2,
-        (Int8Codes::Eight, 65..=128) | (Int8Codes::Sixteen, 9..=16) => 1,
+        (Int8Codes::Eight, 0..=16) => 6,
+        (Int8Codes::Eight, 17..=32) => 5,
+        (Int8Codes::Eight, 33..=64) => 4,
+        (Int8Codes::Eight, 65..=128) | (Int8Codes::Sixteen, 0..=4) => 3,
+        (Int8Codes::Eight, 129..=192) | (Int8Codes::Sixteen, 5..=8) => 2,
+        (Int8Codes::Eight, 193..=256) | (Int8Codes::Sixteen, 9..=16) => 1,
         _ => 0,
     }
 }
@@ -217,13 +233,22 @@ const fn code_bytes(codes: Int8Codes) -> usize {
 }
 const _: () = assert!(4096 >= WIDTH && 4096 >= GDP_ROWS[5] as usize);
 
+/// Rows of codes that a block of `rows` has room for: the widest tile reads whole tiles, of which 192 tokens end behind a block
+/// of the most rows.
+const fn code_rows(codes: Int8Codes, rows: usize) -> usize {
+    match codes {
+        Int8Codes::Eight => rows.next_multiple_of(192),
+        Int8Codes::Sixteen => rows,
+    }
+}
+
 /// Scratch bytes of a block of `shape`.
 pub(in crate::nano_arena) const fn work(shape: PromptShape) -> usize {
     let codes = match shape.codes {
-        Some(codes) => code_bytes(codes),
+        Some(codes) => code_rows(codes, shape.rows) * code_bytes(codes),
         None => 0,
     };
-    shape.rows * (TOKEN + codes)
+    shape.rows * TOKEN + codes
 }
 
 /// Bytes of the scores of every row of a pass of decode rows, where they lie in its scratch, and all of it with the words
@@ -318,7 +343,7 @@ pub(super) fn coded_programs(
     let load = |entry: &(u32, bool)| {
         let matrix = Int8Matrix {
             weights,
-            form: dense_form(target, codes, *entry, weights.widest(target)),
+            form: dense_form(target, (weights, codes, out), *entry),
             codes,
         };
         let tiles = matrix.tiles();
@@ -1608,11 +1633,24 @@ mod tests {
         for (codes, tokens) in prompts.chain(passes) {
             let entry = wide(codes, tokens);
             let most = tile_tokens(codes, entry);
-            for (target, widest) in [(Target::Sm121a, 16), (Target::Sm86, 16), (Target::Sm86, 8)] {
-                let form = dense_form(target, codes, entries(codes)[entry], widest);
-                let Int8Form::Dense { tiles, ahead } = form else {
+            for (target, weights, widest) in [
+                (Target::Sm121a, Int8Weights::Q8_0, 24),
+                (Target::Sm121a, Int8Weights::Mxfp4, 16),
+                (Target::Sm86, Int8Weights::Q8_0, 16),
+                (Target::Sm86, Int8Weights::Q4K, 8),
+            ] {
+                let out = Int8Out::Plain;
+                let form = dense_form(target, (weights, codes, out), entries(codes)[entry]);
+                let Int8Form::Dense { tiles, ahead, tall } = form else {
                     unreachable!()
                 };
+                assert_eq!(tall, tiles >= 16);
+                let up = (weights, codes, Int8Out::Activated);
+                let up = dense_form(target, up, entries(codes)[entry]);
+                let Int8Form::Dense { tall, .. } = up else {
+                    unreachable!()
+                };
+                assert_eq!(tall, codes == Int8Codes::Eight);
                 let whole = tiles == entries(codes)[entry].0;
                 assert_eq!(whole, entries(codes)[entry].0 <= widest);
                 let asks = codes == Int8Codes::Eight || target == Target::Sm121a;
@@ -1630,7 +1668,7 @@ mod tests {
     #[test]
     fn every_block_layout_ends_inside_the_scratch() {
         let shapes = [PromptShape::EXACT, PromptShape::CODED];
-        assert_eq!(shapes.map(work), [50_266_112, 411_566_080]);
+        assert_eq!(shapes.map(work), [50_266_112, 411_860_992]);
         assert_eq!(
             [GATED_AT, RATES_AT, KEPT_AT, ROUTED_AT, STREAMS_AT, TOKEN],
             [12_288, 141_696, 142_080, 154_368, 159_488, 196_352]
