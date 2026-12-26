@@ -29,6 +29,7 @@
 mod ahead;
 mod drafts;
 mod picks;
+mod short;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -40,19 +41,22 @@ use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows};
 use crate::device::{
     BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut,
 };
-use crate::engine::picks::{PickBuffers, StagedPicks, SuppressedList, encode_picks, stage_picks};
+use crate::engine::picks::{
+    PickBuffers, StagedPicks, SuppressedList, encode_picks, greedy_steps, stage_picks,
+};
 use crate::error::MetalError;
 use crate::kernels::{NanoDeltaWaits, PickKernels};
 use crate::nano_price::{
     BLOCKS, CHANNELS, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NORM_BYTES, PROMPT_ROWS,
-    RECURRENT_BLOCKS, RECURRENT_HEADS, ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS,
-    TILE_JOBS, VOCABULARY, coded_type, extents, wide, wide_bytes,
+    RECURRENT_BLOCKS, RECURRENT_HEADS, ROUTE_PICKS, SHARED_JOBS, SHORT_CODE, SPARSE_BLOCKS,
+    STEP_ROWS, TILE_JOBS, VOCABULARY, coded_type, extents, wide, wide_bytes,
 };
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::PICK_RECORD_BYTES;
 
 use ahead::Riding;
+use short::{NanoShort, ShortSlots};
 
 use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::pass::{
@@ -291,6 +295,8 @@ struct Kernels {
     turns: NanoTurns,
     /// The products of a decode pass's rows over 16-bit codes, where the plan asks them.
     coded: Option<NanoCoded>,
+    /// The greedy picks of a few decode rows out of a copy of the output matrix, where its type has one.
+    short: Option<NanoShort>,
     /// The gain, then the bias, of every sparse block's index query norm.
     norms: MetalBuffer,
 }
@@ -1465,6 +1471,7 @@ impl NanoOnDevice {
                 units,
                 turns: NanoTurns::compile(device)?,
                 coded: None,
+                short: None,
                 norms,
             },
             picks: RowPicks::compile(device)?,
@@ -1490,6 +1497,25 @@ impl NanoOnDevice {
         Ok(())
     }
 
+    /// **Takes the greedy picks of a few decode rows out of a copy of the output matrix**, where those rows are multiplied over 16-bit
+    /// codes and the matrix is of the type the copy is made of.
+    ///
+    /// # Errors
+    ///
+    /// A device without the room for it.
+    pub(super) fn take_short(
+        &mut self,
+        device: &MetalDevice,
+        own: &Parts,
+        arena: &MetalBuffer,
+    ) -> Result<(), MetalError> {
+        let output = own.plan.output;
+        if self.reads_codes() && output.code == SHORT_CODE {
+            self.kernels.short = Some(NanoShort::compile(device, output, arena)?);
+        }
+        Ok(())
+    }
+
     pub(super) const fn reads_codes(&self) -> bool {
         self.kernels.coded.is_some()
     }
@@ -1505,7 +1531,10 @@ impl NanoOnDevice {
     }
 
     /// The tokens no pick of its rows answers.
-    pub(super) fn suppress(&mut self, list: Option<SuppressedList>) {
+    pub(super) fn suppress(&mut self, tokens: &[u32], list: Option<SuppressedList>) {
+        if let Some(short) = &mut self.kernels.short {
+            short.hush(tokens);
+        }
         self.picks.suppressed = list;
     }
 
@@ -1643,6 +1672,12 @@ impl NanoOnDevice {
         let riding = ahead.as_mut().map(|own| own.lend(room, behind + 1));
         let head = ahead.as_ref().map(|own| &*own.head);
         let riding_with = riding.as_ref().zip(head);
+        // the greedy picks of a few decode rows need no score of the other tokens
+        let greedy = picks.len() == asked && picks.iter().all(|own| own.is_greedy());
+        let short = kernels.short.as_mut();
+        let short = short.filter(|own| greedy && kind == RowKind::Decode && own.answers(asked));
+        let short = short.map(|own| own.lend(room));
+        let kernels = &*kernels;
         let (ended, mut sites) = watched(room, wide::STATUS, |room| {
             room[wide::COUNTS].as_bytes_mut().fill(0);
             let pass = Pass {
@@ -1656,9 +1691,12 @@ impl NanoOnDevice {
                 kind,
                 heads: &heads_of,
             };
-            let behind = (picking.as_ref(), riding_with);
+            let behind = (picking.as_ref().zip(Some(short)), riding_with);
             walk(device, pass, (room, asked), behind, stretch.from, clock)
         });
+        if let Some((own, at)) = self.kernels.short.as_mut().zip(short) {
+            own.take_back(room, at);
+        }
         let drafted = ahead
             .zip(riding)
             .map(|(own, riding)| own.take_back(room, &riding, ended.is_ok(), &mut sites));
@@ -1711,13 +1749,16 @@ fn encode<'s>(
         .try_for_each(|(at, dispatch)| batch.encode_beside(at > 0 && !apart, dispatch))
 }
 
+/// The greedy picks of a pass, and where its short codes keep what they left open: none for a pass that reads the whole matrix.
+type Greedy<'s> = (&'s Picking<'s>, Option<ShortSlots>);
+
 /// The blocks of a pass from `from` on, and its logits behind the last one. Answers the device's seconds and the block the
 /// pass goes on from. An early return drops the batch, which commits and waits.
 fn walk<'s>(
     device: &'s MetalDevice,
     pass: Pass<'s>,
     (room, asked): (&'s mut [MetalBuffer], usize),
-    (picking, riding): (Option<&'s Picking<'s>>, Option<(&Riding, &'s NanoHead)>),
+    (picking, riding): (Option<Greedy<'s>>, Option<(&Riding, &'s NanoHead)>),
     from: usize,
     mut clock: Option<Clock<'_>>,
 ) -> AppleResult<(f64, usize)> {
@@ -1770,18 +1811,34 @@ fn walk<'s>(
         }
     }
     if next == BLOCKS && asked > 0 {
-        let mut steps = pass.logits(plan, asked).into_iter();
-        steps.try_for_each(|step| encode(&mut batch, step))?;
-        if let Some(own) = picking {
-            encode_picks(
-                &mut batch,
-                &own.own.kernels,
-                &own.staged,
-                VOCABULARY,
-                own.params,
-                (wide::LOGITS, own.slots[0], own.slots[1]),
-                (asked, own.own.suppressed.as_ref()),
-            )?;
+        let logits = pass.logits(plan, asked).into_iter();
+        let slots = |own: &Picking<'_>| (wide::LOGITS, own.slots[0], own.slots[1]);
+        let short = picking.and_then(|(own, at)| Some((own, at?, pass.own.short.as_ref()?)));
+        if let Some((own, at, short)) = short {
+            let lies = (wide::INPUT_HALF, own.slots[1]);
+            let mut steps = short.steps(pass.arena, at, lies, asked).into_iter();
+            steps.try_for_each(|step| encode(&mut batch, step))?;
+            // the road over the whole matrix, which the steps above take back where they answered
+            let rows = (asked, own.own.suppressed.as_ref());
+            let picks = greedy_steps(&own.own.kernels, asked, VOCABULARY, slots(own), rows)?;
+            let whole = logits.chain(picks.into_iter().map(|own| vec![own]));
+            for (launch, dispatch) in whole.flatten().enumerate() {
+                batch.encode_gated(false, at.gate(launch)?, dispatch)?;
+            }
+        } else {
+            let mut logits = logits;
+            logits.try_for_each(|step| encode(&mut batch, step))?;
+            if let Some((own, _)) = picking {
+                encode_picks(
+                    &mut batch,
+                    &own.own.kernels,
+                    &own.staged,
+                    VOCABULARY,
+                    own.params,
+                    slots(own),
+                    (asked, own.own.suppressed.as_ref()),
+                )?;
+            }
         }
         if let Some((own, head)) = riding {
             batch.flush()?;

@@ -53,6 +53,59 @@ pub(crate) const STEP_ROWS: usize = 32;
 /// written in a copy, so that a pass given up has moved no seat.
 pub(crate) const CUT_SEATS: usize = 4;
 
+/// **The output matrix whose greedy picks come out of its codes' high five bits** (`nano::on_device::short`), a GGUF type, and the most rows
+/// of a pass that do: past them the whole matrix is as fast.
+pub(crate) const SHORT_CODE: u32 = 8;
+pub(crate) const SHORT_INPUTS: usize = 6;
+/// The rows of the matrix that may stay before the whole of it is multiplied: an eighth of them.
+pub(crate) const SHORT_MOST: usize = VOCABULARY / 8;
+/// The grids of the launches of both roads.
+const SHORT_GRID_BYTES: usize = 256;
+
+/// **Where such a pick keeps what**, bytes of its room in the order of the kernels' `NanoShort`, for a matrix of `rows` rows of `width`
+/// columns, and its end: the inputs in half precision, a block's sums, the 16-bit codes and their scales, the inputs' lengths, every
+/// score's upper bound, two marks for every 64 rows, the whole products and the tokens they are of.
+pub(crate) const fn short_places(rows: usize, width: usize) -> [usize; 10] {
+    let each = [
+        width * 2,
+        width / 32 * 4,
+        width * 2,
+        width / 32 * 4,
+        8,
+        rows * 4,
+        rows / 64 * 8,
+        SHORT_MOST * 4,
+        SHORT_MOST * 4 + 4,
+    ];
+    let mut places = [0; 10];
+    let mut at = 0;
+    while at < each.len() {
+        places[at + 1] = (places[at] + SHORT_INPUTS * each[at]).next_multiple_of(256);
+        at += 1;
+    }
+    places
+}
+
+/// **What such picks hold**: the copy of 22 bytes a block, a bound a row, a pass's room and its grids.
+pub(crate) const fn short_buffers(rows: usize, width: usize) -> [usize; 4] {
+    [
+        rows * width / 32 * 22,
+        rows * 4,
+        short_places(rows, width)[9],
+        SHORT_GRID_BYTES,
+    ]
+}
+
+/// Whether a decode row over 16-bit codes picks out of such a copy, by the type `manifest` stores the output matrix in.
+pub(crate) fn short_read(manifest: &tenta_execution_artifact::ExecutionManifest) -> bool {
+    let output = manifest
+        .tensors
+        .iter()
+        .find(|own| own.name == "output.weight");
+    let code = output.and_then(|own| own.nano_row_geometry().ok());
+    code.is_some_and(|own| own.ggml_type == SHORT_CODE)
+}
+
 /// **How a load's prompts are multiplied** (plan role `prompt-activation`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PromptUnits {
@@ -61,6 +114,8 @@ pub(crate) enum PromptUnits {
     Exact,
     /// FP16 inputs on the matrix units.
     Half,
+    /// The same, and the greedy picks of decode rows out of a copy of the output matrix ([`SHORT_CODE`]).
+    HalfAndShort,
 }
 
 /// **What a plan asks of NemoChonk Nano beside its exact passes**, each with whether it is required.
@@ -533,12 +588,15 @@ pub(crate) fn kv_block_bytes(
 pub(crate) fn pass_buffers(prompt: PromptUnits) -> Vec<usize> {
     match prompt {
         PromptUnits::Exact => (0..slot::COUNT).map(|slot| slot_words(slot) * 4).collect(),
-        PromptUnits::Half => {
+        PromptUnits::Half | PromptUnits::HalfAndShort => {
             let walked = [MATRIX_BYTES, HISTORY_BYTES].repeat(CUT_SEATS * RECURRENT_BLOCKS);
             // the list of the rows a pass picks, and their records
             let picked = pick_buffers(STEP_ROWS as u64).into_iter().flatten();
             let slots = (0..wide::COUNT).map(wide_bytes).chain(walked);
-            slots.chain(picked.map(|bytes| bytes as usize)).collect()
+            let short = (prompt == PromptUnits::HalfAndShort)
+                .then_some(short_buffers(VOCABULARY, MODEL_WIDTH));
+            let slots = slots.chain(picked.map(|bytes| bytes as usize));
+            slots.chain(short.into_iter().flatten()).collect()
         }
     }
 }
@@ -568,7 +626,7 @@ pub(crate) fn working_set(
         code: BOOKED
             .iter()
             .map(|&(_, size)| size as u64)
-            .chain((prompt == PromptUnits::Half).then_some(NORM_BYTES as u64))
+            .chain((prompt != PromptUnits::Exact).then_some(NORM_BYTES as u64))
             .collect(),
         tables: vec![table],
         pass_scratch: pass_buffers(prompt)
@@ -596,15 +654,15 @@ pub(crate) fn working_set(
     Ok((priced, parts))
 }
 
-/// What the passes beside prompts on the matrix units take past the exact working set, at `page`'s grain.
+/// What the passes beside prompts by `units` take past the exact working set, at `page`'s grain.
 ///
 /// # Errors
 ///
 /// As [`working_set`].
-pub(crate) fn units_extra(page: u64) -> AppleResult<u64> {
+pub(crate) fn units_extra(page: u64, units: PromptUnits) -> AppleResult<u64> {
     let price = |prompt| working_set(PoolMode::OneBudget, 1, page, prompt);
-    let (half, exact) = (price(PromptUnits::Half)?.0, price(PromptUnits::Exact)?.0);
-    Ok(half.budgeted.saturating_sub(exact.budgeted))
+    let (own, exact) = (price(units)?.0, price(PromptUnits::Exact)?.0);
+    Ok(own.budgeted.saturating_sub(exact.budgeted))
 }
 
 /// **The blocks of a pool of seats that `room` bytes hold** beside the working set, in whole extents.
@@ -658,6 +716,10 @@ mod tests {
         assert!(exact < 136 << 20, "{exact}");
         let half = scratch(PromptUnits::Half);
         assert!((900 << 20..960 << 20).contains(&half), "{half}");
+        // 22 bytes for every 34 of the output matrix, a bound a row, and a room under 10 MB
+        let short = scratch(PromptUnits::HalfAndShort) - half;
+        let copy = VOCABULARY * (MODEL_WIDTH / 32 * 22 + 4);
+        assert!((copy..copy + 10_000_000).contains(&short), "{short}");
     }
 
     #[test]

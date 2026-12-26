@@ -1192,7 +1192,16 @@ impl AppleBackend {
                 .figures(self.record(device)?)
                 .page
                 .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
-            let units = crate::nano_price::PromptUnits::Half;
+            let short = precision.nano_asked().codes.is_some()
+                && model.is_some_and(|(manifest, _)| {
+                    tenta_execution_artifact::ExecutionManifest::decode(manifest)
+                        .is_ok_and(|manifest| crate::nano_price::short_read(&manifest))
+                });
+            let units = if short {
+                crate::nano_price::PromptUnits::HalfAndShort
+            } else {
+                crate::nano_price::PromptUnits::Half
+            };
             (working, _) =
                 crate::nano_price::working_set(precision.pool_mode(), seats, page, units)?;
         }
@@ -3804,7 +3813,7 @@ fn cut_engine(
         // a pool of seats is fitted beside the prompt pass's rows too
         let asked = model.precision.nano_asked();
         let extra = match asked.units {
-            Some(_) => crate::nano_price::units_extra(fit.page)?,
+            Some(_) => crate::nano_price::units_extra(fit.page, model.nano_units())?,
             None => 0,
         };
         let mut seats = placement::seat_plan(

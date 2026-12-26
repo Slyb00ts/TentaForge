@@ -1077,6 +1077,22 @@ fn in_arena(start: u64, offset: u64) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+impl SealedModel<crate::platform::PlatformBuffer> {
+    /// How the passes of a NemoChonk Nano on the matrix units are priced: with a copy of the output matrix where decode rows pick out of
+    /// one.
+    pub(crate) fn nano_units(&self) -> crate::nano_price::PromptUnits {
+        let mut sources = self.metadata.sources.iter().zip(&self.nano_geometry);
+        let short = sources.any(|(source, own)| {
+            source.name == "output.weight" && own.ggml_type == crate::nano_price::SHORT_CODE
+        });
+        if short && self.precision.nano_asked().codes.is_some() {
+            crate::nano_price::PromptUnits::HalfAndShort
+        } else {
+            crate::nano_price::PromptUnits::Half
+        }
+    }
+}
+
 impl SealedDrafter<crate::platform::PlatformBuffer> {
     /// **Puts the expert banks of NemoChonk Nano's prediction head in the order its products read them** (`crate::nano_order`),
     /// before anything is lent the image. The model's own take it as they are written ([`ModelLoad::write_behind`]).

@@ -17,7 +17,8 @@
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 
 use super::narrow;
-use crate::device::{MetalBatch, MetalBuffer, MetalDevice};
+use crate::device::{BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch};
+use crate::error::MetalError;
 use crate::kernels::PickKernels;
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -213,15 +214,20 @@ impl SuppressedList {
     }
 }
 
-pub(crate) fn encode_picks<'s>(
-    batch: &mut MetalBatch<'s>,
+/// One dispatch of the picks, built as it is encoded.
+pub(crate) type PickStep<'s> =
+    Box<dyn for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's>;
+
+/// **The steps that pick the greatest of `greedy` rows**, one behind another: the suppressed tokens leave every one of the `rows` rows the
+/// head answered, and the rows the list names are picked. The first runs for sampled rows too.
+pub(crate) fn greedy_steps<'s>(
     kernels: &'s PickKernels,
-    picks: &StagedPicks,
+    greedy: usize,
     vocabulary: usize,
-    params_offset: usize,
     (logits, indices, records): (usize, usize, usize),
     (rows, suppressed): (usize, Option<&'s SuppressedList>),
-) -> AppleResult<()> {
+) -> AppleResult<Vec<PickStep<'s>>> {
+    let mut steps = Vec::<PickStep<'s>>::new();
     // **the model's suppressed tokens leave every row the head answered first** (ABI 85, ADR-0013 amendment of
     // 2026-12-17): each listed logit becomes negative infinity (a NaN stays), so every pick below and every row the host
     // reads sees them as llama.cpp's sampler does
@@ -233,26 +239,42 @@ pub(crate) fn encode_picks<'s>(
             narrow(vocabulary, "vocabulary")?,
             list.count,
         );
-        batch.encode(move |set| {
+        steps.push(Box::new(move |set| {
             let ([], [logits]) = set.slots([], [logits])?;
             kernels.dflash_mask_words_f32(launch, &list.words, logits)
-        })?;
+        }));
     }
-    let (greedy, sampled) = (picks.greedy.len(), picks.sampled.len());
-    let capped = picks
-        .sampled
-        .iter()
-        .any(|(_, params)| params.soft_cap.to_bits() != 0);
     if greedy > 0 {
         let shape = PickShape::new(
             narrow(greedy, "picks")?,
             narrow(vocabulary, "vocabulary")?,
             PickRecord::Whole,
         )?;
-        batch.encode(move |set| {
+        steps.push(Box::new(move |set| {
             let ([logits, indices], [records]) = set.slots([logits, indices], [records])?;
             kernels.pick_rows_f32(shape, logits, indices, records)
-        })?;
+        }));
+    }
+    Ok(steps)
+}
+
+pub(crate) fn encode_picks<'s>(
+    batch: &mut MetalBatch<'s>,
+    kernels: &'s PickKernels,
+    picks: &StagedPicks,
+    vocabulary: usize,
+    params_offset: usize,
+    (logits, indices, records): (usize, usize, usize),
+    (rows, suppressed): (usize, Option<&'s SuppressedList>),
+) -> AppleResult<()> {
+    let (greedy, sampled) = (picks.greedy.len(), picks.sampled.len());
+    let capped = picks
+        .sampled
+        .iter()
+        .any(|(_, params)| params.soft_cap.to_bits() != 0);
+    let slots = (logits, indices, records);
+    for step in greedy_steps(kernels, greedy, vocabulary, slots, (rows, suppressed))? {
+        batch.encode(step)?;
     }
     if sampled > 0 {
         let shape = SampleShape::new(

@@ -563,6 +563,7 @@ impl NanoEngine {
                     ),
                     taken => taken?,
                 }
+                own.take_short(device, &parts, arena)?;
                 Some(own)
             }
             (own, _) => own,
@@ -697,7 +698,7 @@ impl NanoEngine {
 
     pub(crate) fn set_suppressed(&mut self, tokens: &[u32], list: Option<SuppressedList>) {
         if let Passes::OnDevice(own) = &mut self.passes {
-            own.suppress(list);
+            own.suppress(tokens, list);
         }
         self.suppressed = tokens.to_vec();
     }
