@@ -1104,11 +1104,15 @@ impl SessionInner {
         word: crate::plugin::overlap::StepWord<'_, '_>,
     ) -> PluginResult<u64> {
         let function = word.function();
-        let crossing = self.call(function, |adapter| adapter.begin_step(word))?;
-        match crossing.cross().into_answered() {
-            Ok(answer) => answer,
-            Err(crossed) => self.call(function, |adapter| adapter.settle_step(crossed)),
-        }
+        crate::hot_gap::begins(function);
+        let answer = self
+            .call(function, |adapter| adapter.begin_step(word))
+            .and_then(|crossing| match crossing.cross().into_answered() {
+                Ok(answer) => answer,
+                Err(crossed) => self.call(function, |adapter| adapter.settle_step(crossed)),
+            });
+        crate::hot_gap::ended(function, answer.is_ok());
+        answer
     }
 
     pub(crate) fn retained_callback_panic(
@@ -1158,6 +1162,7 @@ impl SessionInner {
                 status: crate::plugin::status::Status::BUSY,
             });
         }
+        crate::hot_gap::begins(function);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.adapter
                 .try_borrow_mut()
@@ -1171,6 +1176,8 @@ impl SessionInner {
                     (result, terminal)
                 })
         }));
+        let answered = matches!(&outcome, Ok(Ok((Ok(_), _))));
+        crate::hot_gap::ended(function, answered);
         match outcome {
             Ok(Ok((result, lower_terminal))) => {
                 if lower_terminal || result.as_ref().is_err_and(is_uncertain) {

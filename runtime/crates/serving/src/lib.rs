@@ -223,6 +223,8 @@ pub mod wire;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 
+pub use tenta_device::hot_gap;
+
 /// **The diagnostic critical-path instrument**, re-exported for the reason every other
 /// `tenta-device` name here is: the direct executor lives in `runtime/tools/tenta`, which may not
 /// name `tenta-device`, and the two paths have to be timed by one clock and reported in one table

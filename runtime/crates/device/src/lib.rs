@@ -59,6 +59,7 @@ pub mod concurrency;
 pub mod descriptor;
 pub mod device;
 pub mod error;
+pub mod hot_gap;
 pub mod hot_trace;
 pub mod identity;
 pub mod interop;

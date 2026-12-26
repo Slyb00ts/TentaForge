@@ -311,6 +311,12 @@ pub enum Point {
     /// **The host scan of the greedy picks of a batched step** on a model that answers rows only
     /// (`GreedyPickRepr::of_row` over each row).
     AmdPickScan,
+    /// The rules at a round boundary that give another model or a waiting request room, before anything new is seated.
+    DriverRules,
+    /// The tier moves of a round boundary, and the swapped answers brought back.
+    DriverTiers,
+    /// Closing one finished seat: its answer, and its memory given back.
+    DriverClose,
 }
 
 /// **Which step the thread is inside**, and the reason the inner points have one.
@@ -358,7 +364,7 @@ impl Drop for LegGuard {
 
 impl Point {
     /// Every point, in report order, with the name a report prints.
-    pub const ALL: [(Point, &'static str); 119] = [
+    pub const ALL: [(Point, &'static str); 122] = [
         (Point::AbiDecodeTotal, "abi.decode.total"),
         (Point::AbiDecodePayload, "abi.decode.payload"),
         (Point::AbiDecodeIdentity, "abi.decode.identity"),
@@ -484,6 +490,9 @@ impl Point {
         (Point::AsyncCollectWait, "async.collect_wait"),
         (Point::EngineBatchRowsRead, "engine.batch.rows_read"),
         (Point::AmdPickScan, "amd.pick_scan"),
+        (Point::DriverRules, "driver.rules"),
+        (Point::DriverTiers, "driver.tiers"),
+        (Point::DriverClose, "driver.close"),
     ];
 
     /// The name this point prints under.
@@ -611,12 +620,15 @@ impl Point {
             Point::AsyncCollectWait => "async.collect_wait",
             Point::EngineBatchRowsRead => "engine.batch.rows_read",
             Point::AmdPickScan => "amd.pick_scan",
+            Point::DriverRules => "driver.rules",
+            Point::DriverTiers => "driver.tiers",
+            Point::DriverClose => "driver.close",
         }
     }
 }
 
 /// How many counters the table holds. One more than the largest discriminant.
-const POINTS: usize = 119;
+const POINTS: usize = 122;
 
 static NANOS: [AtomicU64; POINTS] = [const { AtomicU64::new(0) }; POINTS];
 static COUNTS: [AtomicU64; POINTS] = [const { AtomicU64::new(0) }; POINTS];
@@ -692,6 +704,13 @@ fn install_reporter() {
                 }
             }
         });
+}
+
+/// The nanoseconds `point` holds now.
+pub(crate) fn nanos_of(point: Point) -> u64 {
+    NANOS
+        .get(point as usize)
+        .map_or(0, |nanos| nanos.load(Ordering::Relaxed))
 }
 
 /// Adds one observation of `nanoseconds` to `point`.

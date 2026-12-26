@@ -2026,6 +2026,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             self.round_stepped.clear();
             // **Another model of the device short of room takes this one's oldest idle context** (the memory plan's A12,
             // point 2), at the same safe point
+            let rules = tenta_device::hot_trace::Span::start();
             runtime.note_live_order(&self.live_by_last_use());
             runtime.give_device_room()?;
             // **A backend short of records gets them back from the least recently used warm idle seat** (the memory
@@ -2033,6 +2034,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if runtime.give_records_back()? {
                 self.retire_cold_seats(runtime);
             }
+            rules.stop(tenta_device::hot_trace::Point::DriverRules);
+            let tiers = tenta_device::hot_trace::Span::start();
             // **The tier moves in flight are collected and the watermark's demotions enqueued** (ABI 54, H1): nothing
             // waits for a move, so this is every boundary's; the demotions nothing waits for start none while a prompt
             // is being written
@@ -2045,6 +2048,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **a prompt chunk the card cannot hold waits for another model's give on its way** (road B), before the
             // slice chooses its seats
             self.release_held_chunks(runtime);
+            tiers.stop(tenta_device::hot_trace::Point::DriverTiers);
             let slice = tenta_device::hot_trace::Span::start();
             // **A picture's window where one is due** (ABI 91): the first part of its seat's prompt, it takes the
             // boundary's slice. Else **a mixed round where the backend is declared for one** (TF-P02-128); declined, the
@@ -5338,7 +5342,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         };
         let request = seat.flight.request();
         let slot = seat.flight.slot();
-        Ok(if self.close_seat(index, runtime, clock, audit)? {
+        let close = tenta_device::hot_trace::Span::start();
+        let answered = self.close_seat(index, runtime, clock, audit);
+        close.stop(tenta_device::hot_trace::Point::DriverClose);
+        Ok(if answered? {
             Turn::Finished { request, slot }
         } else {
             Turn::Failed { request, slot }

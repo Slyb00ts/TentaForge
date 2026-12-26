@@ -8826,7 +8826,11 @@ impl ServingHost {
                     // The diagnostic trace (`--diagnostics hot-trace`) is printed and cleared whenever every
                     // model's seats have drained, so each round of clients is attributed on its own.
                     if tenta_serving::hot_trace::enabled() {
-                        for line in tenta_serving::hot_trace::report_lines() {
+                        let gaps = tenta_serving::hot_gap::take_lines();
+                        for line in tenta_serving::hot_trace::report_lines()
+                            .into_iter()
+                            .chain(gaps)
+                        {
                             eprintln!("{line} drained");
                         }
                         tenta_serving::hot_trace::reset();
