@@ -5116,6 +5116,8 @@ struct Idle {
     /// The model's last short reservation named the device's live room (group 39's `need=room`): memory held outside
     /// this server, which a wait may see given back; never read as never fits.
     room_outside: bool,
+    /// The blocks of the model's whole pool, whatever holds them, where the backend says it.
+    pool_blocks: Option<u64>,
 }
 
 /// **The refusal a request is answered with once its wait for room ends.** A pool short while requests of its model are in
@@ -5124,7 +5126,8 @@ struct Idle {
 /// at 3 GiB: every request on the idle server was answered 429 "it fits when a request in flight finishes" with none in
 /// flight, a wait that never clears): the room the pool shows then is all it can give, so a request it cannot promise is
 /// refused at once by name, with the blocks it needs and the pool's room, the never-fits rule's own sentence. A short pool
-/// that names no figure (the backend's word carried none) keeps its own refusal. **Never fits is the pool's and the
+/// that names no figure (the backend's word carried none) keeps its own refusal. A request no larger than the whole pool
+/// is told what it really lacks, room for records ([`ServingRefusal::KvPoolShortOfRecords`]). **Never fits is the pool's and the
 /// budget's arithmetic alone** (the coordinator's ruling of 2026-12-05, the Mac's 12B at 120K: a reservation short of the
 /// device's live room, which another process held, was answered 400 "at most 96 blocks" with prefixes cached): a short
 /// that named the device's room (`need=room`) and outlived the drain's bound is a `503`, the room held outside.
@@ -5147,11 +5150,25 @@ fn ended_wait_refusal(
         ServingRefusal::KvPoolExhausted {
             wanted_blocks,
             room_blocks,
-        } if idle.device && wanted_blocks > room_blocks => ServingRefusal::KvPoolNeverFits {
-            needed_blocks: wanted_blocks,
-            pool_blocks: room_blocks,
-            ring_blocks: 0,
-        },
+        } if idle.device && wanted_blocks > room_blocks => {
+            let pool = idle
+                .pool_blocks
+                .and_then(|blocks| usize::try_from(blocks).ok());
+            match pool {
+                Some(pool_blocks) if wanted_blocks <= pool_blocks => {
+                    ServingRefusal::KvPoolShortOfRecords {
+                        needed_blocks: wanted_blocks,
+                        room_blocks,
+                        pool_blocks,
+                    }
+                }
+                _ => ServingRefusal::KvPoolNeverFits {
+                    needed_blocks: wanted_blocks,
+                    pool_blocks: room_blocks,
+                    ring_blocks: 0,
+                },
+            }
+        }
         ServingRefusal::KvPoolExhausted { .. } if !idle.model => ServingRefusal::KvPoolDrainBound {
             waited_secs: waited.as_secs(),
             expected_secs: expected().map(|left| left.as_secs()),
@@ -8411,11 +8428,14 @@ impl ServingHost {
                             refusal: ServingRefusal::KvPoolExhausted { .. },
                             transport,
                         }) if open[index].is_empty()
-                            && ((runtime.device_room_can_give()
+                            && (((runtime.device_room_can_give()
+                                || runtime.own_room_on_its_way())
                                 && since.elapsed() < tenta_serving::drain::limits().stall)
                                 || (runtime.tier_moves_in_flight()
                                     && since.elapsed() < tenta_serving::drain::limits().hard)) =>
                         {
+                            // **The model's own idle seats are giving theirs** (their moves land, their retires are owed): the
+                            // request waits for it as below
                             // **Another model of the card holds idle room it gives back** (the memory plan's A12, point
                             // 2): the request goes back to the head of its queue and the idle models give room below,
                             // then it is seated again in the next pass; once nobody has anything to give it is
@@ -8576,6 +8596,7 @@ impl ServingHost {
                                     && !runtime.tier_moves_in_flight()
                                     && !runtime.own_room_on_its_way(),
                                 room_outside: runtime.room_held_outside(&refusal),
+                                pool_blocks: runtime.kv_pool_figures().map(|(blocks, _)| blocks),
                             };
                             // **a never-fits answered below the pool says so beside the wait's lines** (the 3090's cell of
                             // 2026-11-25: `pool_blocks: 16` of a pool of 1,926, the room held by promises a waiting
@@ -18708,7 +18729,47 @@ mod ended_wait_tests {
             model: true,
             device: true,
             room_outside: false,
+            pool_blocks: Some(34),
         };
+        // **a request the whole pool holds is short of room for records, and is told so** (one RTX 3090, 2026-12-26)
+        let records = ended_wait_refusal(
+            short(),
+            Idle {
+                pool_blocks: Some(1_976),
+                ..idle
+            },
+            waited,
+            || None,
+        );
+        assert_eq!(
+            records,
+            ServingRefusal::KvPoolShortOfRecords {
+                needed_blocks: 35,
+                room_blocks: 32,
+                pool_blocks: 1_976,
+            }
+        );
+        assert_eq!(records.http_status(), 400);
+        let sentence = records
+            .pool_message()
+            .expect("the client is told the pool's refusal");
+        assert!(
+            sentence.contains("short of memory for records, not for key and value blocks")
+                && sentence.contains("35 of the pool's 1976 blocks")
+                && !sentence.contains("never"),
+            "{sentence}"
+        );
+        // (a backend that states no pool is answered as before)
+        let never = ended_wait_refusal(
+            short(),
+            Idle {
+                pool_blocks: None,
+                ..idle
+            },
+            waited,
+            || None,
+        );
+        assert!(matches!(never, ServingRefusal::KvPoolNeverFits { .. }));
         let never = ended_wait_refusal(short(), idle, waited, || None);
         assert_eq!(
             never,
@@ -18745,6 +18806,7 @@ mod ended_wait_tests {
             model: false,
             device: false,
             room_outside: false,
+            pool_blocks: None,
         };
         assert!(matches!(
             ended_wait_refusal(short(), busy, waited, || Some(
@@ -18759,6 +18821,7 @@ mod ended_wait_tests {
             model: true,
             device: false,
             room_outside: false,
+            pool_blocks: None,
         };
         assert_eq!(
             ended_wait_refusal(short(), another_model, waited, || None),

@@ -2944,6 +2944,10 @@ struct ScriptedSteps {
     /// **The records every acquired seat holds out of `budget`** (state pages, rings: a one-budget backend's records of
     /// `P`), given back only at the seat's retire; zero for none.
     records_per_seat: usize,
+    /// Whether `pool_blocks` answers the whole budget, whatever the seats' records take of it (NVIDIA's one budget).
+    states_the_whole_pool: bool,
+    /// Records of the budget that no seat gives back.
+    withheld_records: usize,
     /// Whether `kv_pool_figures` answers the pool's blocks and free blocks (the budget and what it leaves).
     reports_pool: bool,
     /// **How many times a cached handle's holding was asked** (`prefix_holding` naming a handle): what a room road's
@@ -3552,6 +3556,8 @@ impl ScriptedSteps {
             wrote: Vec::new(),
             budget: None,
             records_per_seat: 0,
+            states_the_whole_pool: false,
+            withheld_records: 0,
             reports_pool: false,
             holding_asks: std::cell::Cell::new(0),
             moves_async: false,
@@ -4164,6 +4170,19 @@ impl ScriptedSteps {
             })
             .map(|seat| self.mapped_shared(seat))
             .fold(live, usize::max)
+    }
+
+    /// What the acquired seats' records leave of the budget.
+    fn beside_the_records(&self) -> Option<usize> {
+        let taken = self
+            .lifecycle
+            .as_ref()
+            .map_or(0, |script| script.taken.len());
+        let records = self
+            .records_per_seat
+            .saturating_mul(taken)
+            .saturating_add(self.withheld_records);
+        self.budget.map(|budget| budget.saturating_sub(records))
     }
 
     /// **The positions the pool spends**: every seat's own past its shared beginning, and every
@@ -5540,7 +5559,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.seat_log.push(("reserve", slot.get(), positions));
         self.seats_modelled();
         if positions > 0
-            && let Some(budget) = self.pool_blocks()
+            && let Some(budget) = self.beside_the_records()
         {
             let holding: usize = self.pool_used();
             let promised_elsewhere: usize = self
@@ -6515,12 +6534,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     }
 
     fn pool_blocks(&self) -> Option<usize> {
-        let taken = self
-            .lifecycle
-            .as_ref()
-            .map_or(0, |script| script.taken.len());
-        self.budget
-            .map(|budget| budget.saturating_sub(self.records_per_seat.saturating_mul(taken)))
+        if self.states_the_whole_pool {
+            return self.budget;
+        }
+        self.beside_the_records()
     }
 
     fn minimum_prefill_chunk(&self) -> usize {
@@ -36138,6 +36155,141 @@ fn a_request_refused_for_idle_seats_records_is_seated_once_they_are_retired() {
             .any(|(word, _)| *word == "retire"),
         "the idle seat was retired: {:?}",
         words_after(&world, before)
+    );
+}
+
+/// **An idle server never tells a request that fits its pool that it never will** (one RTX 3090, 2026-12-26: Qwen4-35B-A3B behind a
+/// burst of eight clients, five of the next eight requests answered 400, "may need 290 blocks and the pool can give it at most
+/// 200" of 1,976). The backend states its whole pool there, so the request is no larger than it, and the idle seats' blocks
+/// close no gap: what they hold is records. They go one at a time, the oldest first, until the request is seated.
+///
+/// **Mutations.** Drop the give from the refusal of the room plan: refused. Give every idle seat at once: the youngest is
+/// retired too.
+#[test]
+fn an_idle_servers_idle_seats_give_their_records_to_a_request_the_pool_holds() {
+    // the records of three seats leave next to nothing: room for the prompt stands beside two seats, then beside one
+    for (budget, gives) in [(150_000, 1), (100_000, 2)] {
+        let mut world = three_idle_seats_of_records(budget, 0);
+        let before = seat_words(&world).len();
+        world
+            .seat(&long_generation())
+            .expect("a request the pool holds is seated on an idle server");
+        assert_eq!(retired_since(&world, before), gives, "a pool of {budget}");
+    }
+}
+
+/// A server at rest whose three idle seats hold 49,995 positions of records each, `withheld` more held by nobody that gives,
+/// out of a pool of `budget` that the backend states whole.
+fn three_idle_seats_of_records(budget: usize, withheld: usize) -> ConcurrentWorld {
+    let mut world = ConcurrentWorld::over(
+        ScriptedSteps::new(Vec::new())
+            .holding(
+                [[0, 1, 6], [3, 4, 6], [7, 8, 6]]
+                    .map(|answer| answer.repeat(5))
+                    .to_vec(),
+            )
+            .handing_seats_out(),
+    )
+    .expect("a three-id world");
+    for _ in 0..3 {
+        world.seat(&generation()).expect("a request of the burst");
+    }
+    assert_eq!(run_all(&mut world, 64).len(), 3, "all were answered");
+    assert_eq!(world.serving.acquired_seats(), 3, "their seats stay warm");
+    {
+        let mut steps = world.steps.borrow_mut();
+        steps.budget = Some(budget);
+        steps.records_per_seat = 49_995;
+        steps.withheld_records = withheld;
+        steps.states_the_whole_pool = true;
+    }
+    world
+}
+
+/// The seats retired after the first `from` seat words.
+fn retired_since(world: &ConcurrentWorld, from: usize) -> usize {
+    words_after(world, from)
+        .iter()
+        .filter(|(word, _)| *word == "retire")
+        .count()
+}
+
+/// **Requests that arrive together where records are short are all answered, in the order they came**: the pool holds one
+/// seat's records beside a prompt, so one runs at a time; the head of the queue is told to wait while another runs, and is
+/// seated at once when none does.
+///
+/// **Mutation.** Drop the give from the refusal of the room plan: the head is refused on an idle server.
+#[test]
+fn requests_that_arrive_together_short_of_records_are_seated_in_their_order() {
+    let mut world = three_idle_seats_of_records(100_000, 0);
+    let prompts: Vec<ServingRequest> = ["Witaj ", "Dzien ", "Dobry "]
+        .iter()
+        .map(|word| {
+            ServingRequest::generation(
+                credential(),
+                MODEL,
+                vec![PromptTurn::of("user", &word.repeat(80))],
+            )
+        })
+        .collect();
+    let mut waits = 0;
+    let mut answered = 0;
+    let mut head = 0;
+    for _ in 0..512 {
+        if head < prompts.len() {
+            let alone = world.serving.in_flight() == 0;
+            match world.seat(&prompts[head]) {
+                Ok(_) => head += 1,
+                Err(ServingRefusal::KvPoolExhausted { .. }) if !alone => waits += 1,
+                Err(refusal) => {
+                    panic!("request {head} was refused, the server at rest: {alone}: {refusal}")
+                }
+            }
+        }
+        world.advance().expect("a turn");
+        answered += world.serving.take_answers().len();
+        assert!(world.serving.take_failures().is_empty(), "a request failed");
+        if answered == prompts.len() {
+            break;
+        }
+    }
+    assert_eq!((head, answered), (3, 3));
+    assert!(
+        waits > 0,
+        "the pool held them all at once, so nothing waited"
+    );
+}
+
+/// **Idle seats whose records do not make the room end the wait**: the pool lacks the prompt's room whatever they give, so each
+/// gives once, nothing stands as on its way, and the request is answered; asked again, no seat is asked again.
+///
+/// **Mutation.** Count a give as on its way when no seat is left: `own_room_on_its_way` stays true and the serve loop waits.
+#[test]
+fn idle_seats_that_free_too_little_end_the_wait() {
+    let mut world = three_idle_seats_of_records(200_000, 199_990);
+    let before = seat_words(&world).len();
+    for ask in 0..2 {
+        let refused = world
+            .seat(&long_generation())
+            .expect_err("no give makes this room");
+        assert!(
+            matches!(
+                refused,
+                ServingRefusal::KvPoolExhausted { wanted_blocks, room_blocks }
+                    if wanted_blocks > room_blocks && wanted_blocks < 200_000
+            ),
+            "ask {ask}: {refused:?}"
+        );
+        assert!(
+            !world.runtime.own_room_on_its_way(),
+            "ask {ask}: a give stands that will never land"
+        );
+        assert_eq!(world.serving.in_flight(), 0);
+    }
+    let words = words_after(&world, before);
+    assert!(
+        words.len() <= 8,
+        "the seats were asked over and over: {words:?}"
     );
 }
 

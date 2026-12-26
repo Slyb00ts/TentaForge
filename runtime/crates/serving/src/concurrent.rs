@@ -1622,13 +1622,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // 4090's cell of 2026-11-17): the runtime took those seats back for it, their records come back only at their
         // retire, so the driver retires them now and seats the request again, rather than answer it 429 with nothing in
         // flight to wait for
-        if matches!(admitted, Err(ServingRefusal::KvPoolExhausted { .. })) {
+        // (one seat an ask may give, so once more for each seat there is)
+        for _ in 0..self.acquired_seats().max(1) {
+            if !matches!(admitted, Err(ServingRefusal::KvPoolExhausted { .. })) {
+                break;
+            }
             match runtime.give_records_back() {
                 Ok(true) => {
                     self.retire_cold_seats(runtime);
                     admitted = self.admit_to_a_seat(request, ports, runtime, clock, audit);
                 }
-                Ok(false) => {}
+                Ok(false) => break,
                 // a lost device is the request's answer, never a capacity stop (the review of 1b9daa525)
                 Err(refusal) => admitted = Err(refusal),
             }

@@ -31107,6 +31107,90 @@ impl ExecutorFlowRuntime {
         Ok(())
     }
 
+    /// **The idle seats of `idle` (least recently used first) give the records they hold** (state pages, rings, a drafter's
+    /// contexts), at most `most` of them, and answers whether room is on its way: the request then waits, and is told neither
+    /// that it never fits nor that the pool is full. What such a seat holds beside its key and value blocks is not a figure the
+    /// host has, so it is in no gap the room plan closes.
+    fn idle_records_give(
+        &self,
+        idle: &[(RequestSlotId, usize)],
+        most: usize,
+    ) -> ServingResult<bool> {
+        // (a give on its way is waited for before the next seat is asked)
+        if most == 1 && (self.record_gives_stand() || self.demotions_coming() > 0) {
+            self.own_give_on_its_way.set(true);
+            return Ok(true);
+        }
+        // **through the ladder's rungs, not a road of its own** (the review of ce8c968ee: every idle seat,
+        // the anchor included, was parked on the loop, a synchronous export each on a backend that moves
+        // asynchronously): the anchor stays (its record is the workspace's, nothing of it comes back); a
+        // seat is moved whole where a move takes it; where the backend moves nothing asynchronously it is
+        // parked as before; a seat whose move was refused for good is dropped; one whose move may still
+        // come is left. Every such seat, since how many records the request's pool is short of is not a
+        // figure the host has.
+        let anchor = self
+            .executor
+            .try_borrow()
+            .ok()
+            .and_then(|executor| executor.anchor_seat());
+        let asynchronous = self
+            .executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.moves_asynchronously());
+        let givers: Vec<RequestSlotId> = idle
+            .iter()
+            .map(|(seat, _)| *seat)
+            .filter(|seat| Some(*seat) != anchor)
+            .collect();
+        let mut given = 0_usize;
+        // a giver whose move was refused for a reason that may pass (the engine busy, a refused word):
+        // nothing is on its way, yet the next boundary may move it
+        let mut may_give = false;
+        for seat in givers {
+            if given >= most {
+                break;
+            }
+            if !asynchronous {
+                // (a ring seat no park took is dropped, its park refused: R4; a seat that was not cut gave nothing)
+                given += usize::from(self.take_idle_seat_back(seat, RingPark::Room)?);
+            } else if self.enqueue_seat_spill(seat, crate::tier_moves::MoveClass::Request)? {
+                // retired when its move lands: only then is its record back
+                self.note_record_give(seat, false);
+                given += 1;
+            } else if self
+                .refusal_may_pass(seat, self.seat_export_refused.get().unwrap_or("unnamed"))
+            {
+                may_give = true;
+            } else if self.drop_idle_seat_for_a_give(seat)? {
+                self.note_record_give(seat, true);
+                given += 1;
+            } else {
+                // its cut was refused: the seat still stands
+                may_give = true;
+            }
+        }
+        if given > 0 {
+            self.records_wanted.set(true);
+        }
+        // **"never fits" is answered only by arithmetic no give can change** (the review of 1b9daa525:
+        // the arm enqueued the idle seats' moves, the driver asked again in the same call, the moving
+        // seats were no longer idle, and the request was answered 400 with its room on its way; the
+        // same after the moves landed, the seats cold and not yet retired): while a seat of the model is
+        // moving for a record, a retire is owed, or a move's blocks are coming, the answer is the wait;
+        // and while a giver stands whose refusal may pass (the review of c0ccd85d1: a live seat in a
+        // chained round refuses the export word, every giver gave nothing, nothing was in flight, and
+        // the request was told 400 where the next boundary would have moved them)
+        let coming = given > 0
+            || may_give
+            || self.records_wanted.get()
+            || self.record_gives_stand()
+            || self.demotions_coming() > 0;
+        if coming {
+            self.own_give_on_its_way.set(true);
+        }
+        Ok(coming)
+    }
+
     /// **Promise `slot` its worst case, taking back idle seats' blocks until it fits, or refuse.**
     ///
     /// An idle seat keeps its region for the next turn of its conversation (`ADR-0009`), which is
@@ -31277,73 +31361,7 @@ impl ExecutorFlowRuntime {
                     // blocks, and a 33K prompt that had been served was refused 400 "never fits"): they are taken back, the
                     // driver retires them at the next boundary so their records go back, and the request waits to be
                     // asked again rather than be told it never fits
-                    // **through the ladder's rungs, not a road of its own** (the review of ce8c968ee: every idle seat,
-                    // the anchor included, was parked on the loop, a synchronous export each on a backend that moves
-                    // asynchronously): the anchor stays (its record is the workspace's, nothing of it comes back); a
-                    // seat is moved whole where a move takes it; where the backend moves nothing asynchronously it is
-                    // parked as before; a seat whose move was refused for good is dropped; one whose move may still
-                    // come is left. Every such seat, since how many records the request's pool is short of is not a
-                    // figure the host has.
-                    let anchor = self
-                        .executor
-                        .try_borrow()
-                        .ok()
-                        .and_then(|executor| executor.anchor_seat());
-                    let asynchronous = self
-                        .executor
-                        .try_borrow()
-                        .is_ok_and(|executor| executor.moves_asynchronously());
-                    let givers: Vec<RequestSlotId> = idle
-                        .iter()
-                        .map(|(seat, _)| *seat)
-                        .filter(|seat| Some(*seat) != anchor)
-                        .collect();
-                    let mut given = false;
-                    // a giver whose move was refused for a reason that may pass (the engine busy, a refused word):
-                    // nothing is on its way, yet the next boundary may move it
-                    let mut may_give = false;
-                    for seat in givers {
-                        if !asynchronous {
-                            // (a ring seat no park took is dropped, its park refused: R4)
-                            let _cut = self.take_idle_seat_back(seat, RingPark::Room)?;
-                            given = true;
-                        } else if self
-                            .enqueue_seat_spill(seat, crate::tier_moves::MoveClass::Request)?
-                        {
-                            // retired when its move lands: only then is its record back
-                            self.note_record_give(seat, false);
-                            given = true;
-                        } else if self.refusal_may_pass(
-                            seat,
-                            self.seat_export_refused.get().unwrap_or("unnamed"),
-                        ) {
-                            may_give = true;
-                        } else if self.drop_idle_seat_for_a_give(seat)? {
-                            self.note_record_give(seat, true);
-                            given = true;
-                        } else {
-                            // its cut was refused: the seat still stands
-                            may_give = true;
-                        }
-                    }
-                    if given {
-                        self.records_wanted.set(true);
-                    }
-                    // **"never fits" is answered only by arithmetic no give can change** (the review of 1b9daa525:
-                    // the arm enqueued the idle seats' moves, the driver asked again in the same call, the moving
-                    // seats were no longer idle, and the request was answered 400 with its room on its way; the
-                    // same after the moves landed, the seats cold and not yet retired): while a seat of the model is
-                    // moving for a record, a retire is owed, or a move's blocks are coming, the answer is the wait;
-                    // and while a giver stands whose refusal may pass (the review of c0ccd85d1: a live seat in a
-                    // chained round refuses the export word, every giver gave nothing, nothing was in flight, and
-                    // the request was told 400 where the next boundary would have moved them)
-                    if given
-                        || may_give
-                        || self.records_wanted.get()
-                        || self.record_gives_stand()
-                        || self.demotions_coming() > 0
-                    {
-                        self.own_give_on_its_way.set(true);
+                    if self.idle_records_give(&idle, usize::MAX)? {
                         return Err(ServingRefusal::KvPoolExhausted {
                             wanted_blocks: needed,
                             room_blocks: room,
@@ -31437,6 +31455,17 @@ impl ExecutorFlowRuntime {
                     if cut {
                         continue;
                     }
+                    // **Nobody is live, so nothing but the idle seats can make this room**: what they hold beside their blocks
+                    // goes too, the oldest first, one an ask
+                    if room_for == RoomFor::Request
+                        && !self.another_is_active(slot)
+                        && self.idle_records_give(&idle, 1)?
+                    {
+                        return Err(ServingRefusal::KvPoolExhausted {
+                            wanted_blocks: wanted,
+                            room_blocks: room,
+                        });
+                    }
                     // **The other models of the device give their oldest idle room back** at their next safe point
                     // ([`Self::give_room_to_the_device`]); this request asks again when it is retried
                     self.want_device_room(Some(gap as u64));
@@ -31507,10 +31536,19 @@ impl ExecutorFlowRuntime {
                 }
                 RoomPlan::Seats => {}
             }
-            // **Taken back only if it then fits.** Otherwise refused with every warm seat intact.
+            // **Taken back only if it then fits.** Otherwise refused, every warm seat intact while a request is live.
             let Some(victims) =
                 seats_to_evict(wanted, room, &idle).filter(|victims| !victims.is_empty())
             else {
+                if room_for == RoomFor::Request
+                    && !self.another_is_active(slot)
+                    && self.idle_records_give(&idle, 1)?
+                {
+                    return Err(ServingRefusal::KvPoolExhausted {
+                        wanted_blocks: wanted,
+                        room_blocks: room,
+                    });
+                }
                 self.want_device_room(Some(wanted.saturating_sub(room) as u64));
                 return Err(ServingRefusal::KvPoolExhausted {
                     wanted_blocks: wanted,

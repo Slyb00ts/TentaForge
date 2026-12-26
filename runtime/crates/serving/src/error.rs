@@ -223,6 +223,16 @@ pub enum ServingRefusal {
         ring_blocks: usize,
     },
 
+    /// **The pool holds the request's blocks, and records hold their room** (one RTX 3090, 2026-12-26: "may need 290 blocks
+    /// and the pool can give it at most 200" of a pool of 1,976 sent every reader to the blocks): nobody runs, every idle
+    /// seat gave what it holds, and the budget the blocks share with recurrent state, rings and a drafter's contexts still
+    /// lacks room beside them. A `400`, as [`Self::KvPoolNeverFits`], which is the request larger than the pool.
+    KvPoolShortOfRecords {
+        needed_blocks: usize,
+        room_blocks: usize,
+        pool_blocks: usize,
+    },
+
     /// **A request's pictures need more rows than the vision tower's whole pool holds**: refused by name where no other
     /// request's pictures hold any of it, so waiting changes nothing. A `400`, as [`Self::KvPoolNeverFits`].
     PicturesNeverFit {
@@ -810,6 +820,17 @@ impl fmt::Display for ServingRefusal {
                  it at most {pool_blocks}; a shorter prompt or a smaller max_tokens lowers only the \
                  request's own blocks and a larger pool holds the rings; this one never will"
             ),
+            Self::KvPoolShortOfRecords {
+                needed_blocks,
+                room_blocks,
+                pool_blocks,
+            } => write!(
+                formatter,
+                "this server is short of memory for records, not for key and value blocks: the request may need \
+                 {needed_blocks} of the pool's {pool_blocks} blocks, and records (recurrent state, rings, a drafter's \
+                 contexts) leave room for {room_blocks}, every idle seat's given back; a shorter prompt or a smaller \
+                 max_tokens lowers the blocks alone, a larger --vram holds both"
+            ),
             Self::PicturesNeverFit {
                 wanted_rows,
                 pool_rows,
@@ -1377,6 +1398,7 @@ impl ServingRefusal {
             // A request larger than the whole pool is changed and it works, and waiting does
             // nothing — the one pool refusal that is the request's, not the moment's.
             | Self::KvPoolNeverFits { .. }
+            | Self::KvPoolShortOfRecords { .. }
             | Self::PicturesNeverFit { .. }
             | Self::UnknownServiceClass { .. }
             | Self::TextModelRequired
@@ -1506,6 +1528,7 @@ impl ServingRefusal {
             | Self::KvPoolDrainBound { .. }
             | Self::KvPoolRoomHeldOutside { .. }
             | Self::KvPoolNeverFits { .. }
+            | Self::KvPoolShortOfRecords { .. }
             | Self::PicturesNeverFit { .. } => Some(self.to_string()),
             // the backend's own record stays in the log: the client is told the fact and what to do
             Self::StepCutForRoom { .. }
