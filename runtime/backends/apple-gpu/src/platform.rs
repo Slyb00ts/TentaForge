@@ -2699,10 +2699,7 @@ mod imp {
                 ));
             }
             match self {
-                Self::Dense(engine) => {
-                    engine.drop_cut_of(seat);
-                    engine.seats_mut().truncate(seat, positions)
-                }
+                Self::Dense(engine) => engine.truncate(device.metal(), seat, positions),
                 Self::Hybrid(engine) => engine.truncate(device.metal(), seat, positions),
                 Self::Encoder(engine) => engine.seat_pool_mut().truncate(seat, positions),
                 Self::PostNorm(engine) => engine.seat_pool_mut().truncate(seat, positions),

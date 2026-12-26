@@ -2247,6 +2247,112 @@ fn a_seat_the_gate_let_go_is_drafted_no_more() {
     assert!(!again.is_empty(), "the next request proposes nothing");
 }
 
+/// **A seat whose last step the host discards drafts on from where it was cut** (2026-12-26): two seats step together, a
+/// step more runs, and one seat is cut back over it, as the host cuts a chained step when the seat beside it ends. The
+/// seat's drafter context stands where the seat stands, its next draft and the context after its next step are bit for
+/// bit those of a seat that never took the discarded step, and the seat that kept the step drafts on.
+///
+/// **Mutation.** Cut the cache alone (drop `dflash_hold_at_most` from `DenseEngine::truncate`): the context stands a
+/// position past the seat, its draft is refused, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_seat_cut_back_over_a_discarded_step_drafts_on() {
+    use crate::hybrid::DflashDrive as _;
+    const SEATS: usize = 2;
+    const CUT: usize = 1;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.hidden();
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let length = 26;
+    let window =
+        (length + 64_usize).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let run = |discarded: bool| {
+        let (mut engine, weights) = load(device, image, SEATS, window);
+        let arena = arena(&weights);
+        engine
+            .attach_dflash_image(
+                device,
+                crate::hybrid::DflashImage::Bytes(&drafter_image),
+                &drafter_shape,
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
+            )
+            .expect("the drafter attached");
+        for seat in 0..SEATS {
+            prompt_from(
+                &mut engine,
+                device,
+                &arena,
+                seat,
+                0,
+                &prompt(97 + seat as u32, length),
+                PASS,
+                Pick::Logits,
+            )
+            .expect("the prompt");
+        }
+        let step = |engine: &mut DenseEngine, position: usize, salt: u32| {
+            let steps: Vec<(usize, usize, u32)> = (0..SEATS)
+                .map(|seat| (seat, position, prompt(salt + seat as u32, 1)[0]))
+                .collect();
+            engine
+                .step_batch(device, &arena, &steps, PASS, &[Pick::Logits; SEATS])
+                .expect("a step of both seats");
+        };
+        step(&mut engine, length, 200);
+        if discarded {
+            step(&mut engine, length + 1, 210);
+            engine
+                .truncate(device, CUT, length + 1)
+                .expect("the step given back");
+        }
+        let held = engine
+            .dflash_slot()
+            .as_ref()
+            .and_then(|state| state.held_at(CUT));
+        assert_eq!(
+            (held, engine.seats().held(CUT)),
+            (Some(length + 1), length + 1),
+            "the drafter's context and the seat stand apart (a step discarded: {discarded})"
+        );
+        let first = engine
+            .dflash_draft_one(device, &arena, CUT, prompt(300, 1)[0], 7)
+            .expect("the seat's draft");
+        assert!(!first.is_empty(), "the seat proposes nothing");
+        engine
+            .step_batch(
+                device,
+                &arena,
+                &[(CUT, length + 1, prompt(300, 1)[0])],
+                PASS,
+                &[Pick::Logits],
+            )
+            .expect("the seat's next step");
+        let context = engine.dflash_context_of(device, CUT);
+        assert!(context.is_some(), "the seat holds no context");
+        if discarded {
+            let other = engine
+                .dflash_draft_one(device, &arena, 0, prompt(310, 1)[0], 7)
+                .expect("the other seat's draft");
+            assert!(
+                !other.is_empty(),
+                "the seat that kept the step proposes nothing"
+            );
+        }
+        (first, context)
+    };
+    let (never, cut) = (run(false), run(true));
+    assert_eq!(cut.0, never.0, "the draft behind a discarded step moved");
+    assert!(
+        cut.1 == never.1,
+        "the context behind a discarded step moved"
+    );
+}
+
 fn prompt_pass_cut_answers_the_uncut_bits(drafted: bool) {
     use crate::hybrid::DflashDrive as _;
     const CUT: usize = 0;

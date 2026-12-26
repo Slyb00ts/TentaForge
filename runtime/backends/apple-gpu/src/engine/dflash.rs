@@ -269,6 +269,30 @@ impl DenseEngine {
         }
     }
 
+    /// **Gives back what `seat` holds above `positions`, and its drafter's context with it**: a chained step the host
+    /// discards (the seat beside it ended, or its own request did) is cut off the cache here, and a context that kept the
+    /// step's position stands past the seat, where no draft begins, so the seat would draft nothing for the rest of its
+    /// answer.
+    pub(crate) fn truncate(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+        positions: usize,
+    ) -> AppleResult<usize> {
+        self.drop_cut_of(seat);
+        let returned = self.pool.truncate(seat, positions)?;
+        let held = self.pool.held(seat);
+        // (the planned follows run and the one on the device settles only where the context is the longer one)
+        if self
+            .dflash
+            .as_ref()
+            .is_some_and(|state| state.held_at(seat).is_some_and(|context| context > held))
+        {
+            self.dflash_hold_at_most(device, seat, held);
+        }
+        Ok(returned)
+    }
+
     /// Takes the drafter away.
     pub(crate) fn detach_dflash(&mut self) {
         self.dflash = None;
