@@ -14,7 +14,7 @@
 //! context synchronize before it answers, so the event the executor hands back is truthfully
 //! complete and `async_copy` stays false.
 
-use crate::driver::{Card, CardInfo, DeviceBuffer, Driver, DriverError};
+use crate::driver::{Card, CardInfo, DeviceBuffer, Driver, DriverError, host_available_memory};
 use crate::plugin::error::NvidiaRefusal;
 use crate::plugin::error::NvidiaResult;
 use std::sync::Arc;
@@ -137,6 +137,29 @@ pub(crate) trait CardPort {
     ) -> Option<&tenta_cache::device_ledger::Account>;
 }
 
+/// **What an operator reads where the driver has no memory for a card's own state.** The word the plugin answers says busy, and what
+/// is short may be neither the card's memory nor the host's: the driver's kernel side needs whole pieces, and a host in use for
+/// days has its free memory in small ones. `host` is what the host has available, and its `/proc/buddyinfo`.
+fn no_room_to_open(ordinal: u32, call: &str, host: (Option<u64>, Option<&str>)) -> String {
+    let available = host.0.map_or_else(String::new, |bytes| {
+        format!("; the host has {bytes} B available")
+    });
+    let pieces = host.1.map_or_else(String::new, |text| {
+        let (mut large, mut small) = (0_u64, 0_u64);
+        for line in text.lines() {
+            // "Node 0, zone   Normal" and how many free pieces of 1, 2, 4, ... pages there are
+            let counts = line.split_whitespace().skip(4).enumerate();
+            for (order, count) in counts.filter_map(|(at, n)| Some((at, n.parse::<u64>().ok()?))) {
+                *(if order < 9 { &mut small } else { &mut large }) += count;
+            }
+        }
+        format!(", in {large} free pieces of 512 pages and more and {small} smaller ones")
+    });
+    format!(
+        "tenta-backend-nvidia open refused: the driver answered out of memory for card {ordinal} ({call}){available}{pieces}"
+    )
+}
+
 /// The cards of this process, through the CUDA driver.
 #[derive(Default)]
 pub(crate) struct DriverCards {
@@ -184,7 +207,13 @@ impl CardPort for DriverCards {
     }
 
     fn open(&mut self, ordinal: u32) -> NvidiaResult<Self::Card> {
-        let card = self.driver()?.open(ordinal)?;
+        let card = self.driver()?.open(ordinal).inspect_err(|error| {
+            if error.is_out_of_memory() {
+                let pieces = std::fs::read_to_string("/proc/buddyinfo").ok();
+                let host = (host_available_memory(), pieces.as_deref());
+                eprintln!("{}", no_room_to_open(ordinal, error.call, host));
+            }
+        })?;
         // the stream wait the disk tier is listed on is probed once at the open, its verdict kept on the card and said on stderr; any refusal
         // leaves the disk tier unlisted, but a wait still queued holds every later host copy and free of the card
         if card
@@ -289,7 +318,7 @@ pub(crate) fn test_cards_or_skip(default: &[u32], least: usize) -> Option<Vec<u3
 /// **A probe of the stream wait at the card's open, through the plugin's opener**, with the probe's faults.
 #[cfg(test)]
 mod stream_wait_open_tests {
-    use super::{CardPort, DriverCards};
+    use super::{CardPort, DriverCards, no_room_to_open};
     use crate::driver::ffi::{PROBE_FAULT, ProbeFault, STREAM_WAIT_NOT_RELEASED};
     use crate::plugin::error::NvidiaRefusal;
     use crate::plugin::precision::listed_rows;
@@ -334,5 +363,18 @@ mod stream_wait_open_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_open_without_memory_names_the_driver_and_the_hosts_pieces() {
+        let pieces = "Node 0, zone      DMA      1      0      2      0      0      0      0      0      0      3      1\n\
+                      Node 0, zone   Normal 152841      0      0      0      0      0      0      0      0      0      4\n";
+        assert_eq!(
+            no_room_to_open(0, "cuDevicePrimaryCtxRetain", (Some(115), Some(pieces))),
+            "tenta-backend-nvidia open refused: the driver answered out of memory for card 0 (cuDevicePrimaryCtxRetain); the host \
+             has 115 B available, in 8 free pieces of 512 pages and more and 152844 smaller ones"
+        );
+        let bare = no_room_to_open(1, "cuInit", (None, None));
+        assert!(bare.ends_with("for card 1 (cuInit)"), "{bare}");
     }
 }

@@ -59,7 +59,7 @@ fn read_head(
     );
     let header = GgufHeader::read(&mut read)
         .map_err(|_| named(format!("the header is unreadable: {:?}", read.refusal())))?;
-    tenta_model_formats::validate_nemochonk_directory("mtp", &[&header]).map_err(&named)?;
+    tenta_model_formats::validate_nemochonk_directory("mtp", &[&header]).map_err(named)?;
     let mut types = Vec::with_capacity(NANO_MTP_TENSORS.len());
     let mut starts = Vec::with_capacity(NANO_MTP_TENSORS.len());
     for (name, _) in NANO_MTP_TENSORS {
