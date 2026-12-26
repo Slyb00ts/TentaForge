@@ -61,6 +61,7 @@ numeric_module!(affine);
 numeric_module!(token_int8);
 numeric_module!(block_int16);
 numeric_module!(coarse_rows);
+numeric_module!(short_codes);
 
 pub use contract::{
     BackendId, BatchingStrategy, DeterminismDeclaration, ErrorTolerance, ExecutionFingerprint,
