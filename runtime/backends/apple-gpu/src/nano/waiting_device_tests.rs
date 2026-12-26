@@ -1,7 +1,8 @@
 // =============================================================================
 // File: nano/waiting_device_tests.rs
 // Description: A recurrent block of NemoChonk Nano whose rows wait for a commit, held on the device to the same rows run one
-//              behind another, bit for bit: what every row answers, the matrix and the history.
+//              behind another, bit for bit: what every row answers, the matrix and the history; and the recurrence of a few
+//              rows in one step held to its four steps.
 // Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu nano::waiting_device_tests -- --ignored
 // =============================================================================
 
@@ -12,7 +13,8 @@ use crate::nano_price::{
     CHANNELS, HISTORY_BYTES, MATRIX_BYTES, RECURRENT_HEADS, WAITING_BYTES, WAITING_ROWS,
 };
 
-use super::rows::{NanoRows, RUN, Waits, rows_at, rows_at_mut};
+use super::rows::{NanoRows, RUN, Recurring, WALKED, Waits, rows_at, rows_at_mut};
+use super::turns_device_tests::{coded_slot, coder};
 use super::units::{Draw, held};
 use super::words;
 
@@ -210,4 +212,156 @@ fn a_verifys_rows_wait_and_the_kept_ones_are_stored_by_the_next_pass() {
         }
     }
     eprintln!("waiting rows: {checks} checks");
+}
+
+/// **A few rows' recurrence in one step answers what its four steps answer**, the convolution, the rates, the delta rule and
+/// the gate: the gated rows, the matrix, the history and the rows left waiting, for every number of rows that wait, run and
+/// are stored; and the codes of the gated rows, as the quantizer lays them.
+///
+/// **Mutation caught:** a history taken behind the pass's rows and not behind the stored ones, a waiting row overwritten
+/// before another set of channels has read it, the rates' two planes changed over.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_step_of_the_recurrence_answers_as_its_four_steps() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let rows = NanoRows::compile(device).expect("the rows' kernels");
+    let delta = NanoDelta::compile(device).expect("the delta's");
+    let mut draw = Draw::new();
+    const HEADS: usize = RECURRENT_HEADS;
+    // a pass's rows begin behind another seat's
+    const BEFORE: usize = 2;
+    const ROWS: usize = BEFORE + WALKED;
+    // within one, so that no decay grows a matrix past the numbers
+    let mut random = |count: usize| {
+        floats_of(
+            device,
+            draw.halves(count).into_iter().map(|own| own / 4096.),
+        )
+    };
+    let sides = [3072, 9216, 4608, HEADS, 3 * HEADS, ANSWER].map(|width| random(ROWS * width));
+    let own = [CHANNELS * 4, HEADS, HEADS, ANSWER].map(&mut random);
+    let start = [HISTORY_BYTES, MATRIX_BYTES, WAITING_BYTES].map(|bytes| random(bytes / 4));
+    let copied = |from: &MetalBuffer| held(device, from.as_bytes()).expect("a buffer");
+    let whole = |own: &'_ MetalBuffer| own.byte_len();
+    let coder = coder(device, ANSWER, ROWS);
+    // their codes lie behind the rows, and all of the pass's have theirs
+    const TO: usize = ROWS * ANSWER * 4;
+    let mut checks = 0;
+    let mut ways = (1..=WALKED).map(|count| (count, None)).collect::<Vec<_>>();
+    for waiting in 0..=WAITING_ROWS {
+        for count in 0..=WALKED - waiting {
+            let walked = waiting + count;
+            for stored in walked.saturating_sub(WAITING_ROWS)..=walked {
+                let side = (waiting + stored) % 2;
+                let waits = Waits {
+                    waiting,
+                    stored,
+                    side,
+                };
+                if walked > 0 {
+                    ways.push((count, Some(waits)));
+                }
+            }
+        }
+    }
+    for (count, waits) in ways {
+        // the last part of the room
+        let at = 31;
+        let span = BEFORE..BEFORE + count;
+        let view = |own| MetalView::new(own, 0, whole(own)).expect("a view");
+        let inputs = [0, 1, 2, 3, 4, 5].map(|side| &sides[side]);
+        let [q, k, v, alpha, beta, gate] = inputs;
+        let empty = |bytes| device.allocate(bytes).expect("a buffer");
+
+        let [mut history, mut matrix, mut kept] = [0, 1, 2].map(|part| copied(&start[part]));
+        let mut out = empty(ROWS * ANSWER * 4);
+        let walked = count + waits.map_or(0, |own| own.waiting);
+        let mut mixed = empty(walked * CHANNELS * 4);
+        let mut rates = empty(ROWS * RATES * 4);
+        let mut corrected = empty(ROWS * ANSWER * 4);
+        let room = waits.map(|own| (own, Waits::channels(&mut kept, at).expect("the room")));
+        let to = (&mut mixed, 0);
+        let job = rows.convolution(
+            span.clone(),
+            [q, k, v],
+            view(&own[0]),
+            &mut history,
+            to,
+            room,
+        );
+        device.run(&[job.expect("a dispatch")]).expect("it runs");
+        let job = rows.rates(
+            ROWS,
+            [alpha, beta],
+            [&own[1], &own[2]].map(view),
+            &mut rates,
+        );
+        device.run(&[job.expect("a dispatch")]).expect("it runs");
+        let named = BEFORE..BEFORE + count.max(1);
+        let read = rows_at(&rates, named.clone(), RATES * 4).expect("the rates");
+        let to = rows_at_mut(&mut corrected, named, ANSWER * 4).expect("the answers");
+        let (heads, tokens) = (HEADS as u32, count as u32);
+        let job = match waits {
+            None => delta.nano_delta_f32(tokens, heads, view(&mixed), read, &mut matrix, to),
+            Some(own) => {
+                let own = NanoDeltaWaits {
+                    waiting: own.waiting as u32,
+                    stored: own.stored as u32,
+                    side: own.side as u32,
+                    kept: Waits::rates(&mut kept, at).expect("the room"),
+                };
+                delta.nano_delta_waiting((tokens, heads), view(&mixed), read, &mut matrix, to, own)
+            }
+        };
+        device.run(&[job.expect("a dispatch")]).expect("it runs");
+        let job = rows.gate(ROWS, [&corrected, gate], view(&own[3]), &mut out, None);
+        device.run(&[job.expect("a dispatch")]).expect("it runs");
+
+        let [mut one_history, mut one_matrix, mut one_kept] =
+            [0, 1, 2].map(|part| copied(&start[part]));
+        let mut one = empty(TO + coder.1.bytes());
+        let codes = (checks % 2 == 0).then_some((coder.1, TO));
+        let room = waits.map(|own| (own, Waits::block(&mut one_kept, at).expect("the room")));
+        let [convolution, bias, decay, norm] = [0, 1, 2, 3].map(|part| view(&own[part]));
+        let reads = Recurring {
+            convolution,
+            bias,
+            decay,
+            norm,
+        };
+        let state = [&mut one_matrix, &mut one_history];
+        let job = rows.recurrence(span.clone(), inputs, reads, state, (&mut one, codes), room);
+        device.run(&[job.expect("a dispatch")]).expect("it runs");
+
+        let gated = |own: &MetalBuffer| {
+            own.as_bytes()[span.start * ANSWER * 4..span.end * ANSWER * 4].to_vec()
+        };
+        let finite = |own: &[u8]| {
+            let words = own.as_chunks::<4>().0.iter();
+            words.copied().map(f32::from_le_bytes).all(f32::is_finite)
+        };
+        let way = format!("{count} rows, {waits:?}");
+        assert!(
+            finite(&gated(&out)) && finite(matrix.as_bytes()),
+            "{way}: no numbers"
+        );
+        assert!(gated(&out) == gated(&one), "{way}: the rows");
+        assert!(
+            matrix.as_bytes() == one_matrix.as_bytes(),
+            "{way}: the matrix"
+        );
+        assert!(
+            history.as_bytes() == one_history.as_bytes(),
+            "{way}: the history"
+        );
+        assert!(kept.as_bytes() == one_kept.as_bytes(), "{way}: what waits");
+        if codes.is_some() && count > 0 {
+            let coded = coded_slot(device, &coder, &one, (0, TO), span.end);
+            // the rows before the seat's hold nothing, and nothing is what their codes are
+            assert!(one.as_bytes()[TO..] == coded[TO..], "{way}: the codes");
+        }
+        checks += 1;
+    }
+    eprintln!("one step of the recurrence: {checks} ways");
 }

@@ -197,7 +197,7 @@ pub(super) fn blocks(row: &[f32]) -> Vec<([i32; 32], f32)> {
 }
 
 /// FP32 rows of `columns` as rows of codes.
-pub(super) fn coded(rows: &[f32], columns: usize) -> Vec<u8> {
+pub(in crate::emitter::kernels::nemochonk) fn coded(rows: &[f32], columns: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
     for row in rows.chunks_exact(columns) {
         let blocks = blocks(row);

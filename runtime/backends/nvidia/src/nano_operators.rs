@@ -311,7 +311,12 @@ impl NanoOperators {
         let tables = tables.collect::<Result<Vec<_>, _>>()?;
         let (experts, mut left) = NanoExperts::bind(weights.clone(), m, &left, &tables)?;
         let recurrence = Recurrence::bind(&weights, m, &gains, &mut left[0])?;
-        let residual = Residual::bind(recurrence.residual_room()?, &gains, weights.layers())?;
+        let residual = Residual::bind(
+            recurrence.residual_room()?,
+            &gains,
+            weights.layers(),
+            weights.prompt().codes.is_some(),
+        )?;
         let lookup = if weights.part.first() {
             Some(Lookup::bind(&weights, m, &mut left[0], &tables[0])?)
         } else {

@@ -112,8 +112,9 @@ impl NanoSession {
             .copied()
             .partition(|kept| kept.rows == runs[kept.run].tokens.len());
         let ended = self.guarded(|session| {
-            session.open(runs, &inside)?;
-            match session.prompt_turn(rows_of(runs)) {
+            let pass = session.prompt_turn(rows_of(runs));
+            session.open(runs, session.prompt_order(pass), &inside)?;
+            match pass {
                 NanoTurn::Block(_) => session.walk_layers(runs, (scored, &inside), until),
                 pass => session
                     .decode(runs, pass, !scored.is_empty(), false)

@@ -72,3 +72,42 @@ inline float nano_clip(float sum) {
     a *= 16.0f;
     return a * a;
 }
+
+// ---- the quantizer: a row's INT16 codes ------------------------------------------
+
+// A unit's codes lie in bands of eight rows: the band's upper halves, then its lower ones. The unit gives a thread the
+// answers of tokens t and t + 8 for the same matrix rows, so a thread joins its own halves.
+constant constexpr uint NANO_BAND = 8;
+
+inline uint nano_upper(uint row) { return row / NANO_BAND * (2 * NANO_BAND) + row % NANO_BAND; }
+
+// A block of a row: its scale, and what a column is multiplied by before it is rounded to its code. Below 2^-100 a block
+// is zero; one that holds no number has a scale that is none, and codes of zero.
+struct NanoCodedBlock {
+    float scale;
+    float back;
+};
+
+inline uint4 nano_magnitudes(float4 v) { return as_type<uint4>(v) & 0x7fffffffu; }
+
+inline uint nano_greatest(uint4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
+
+// `bits` are the greatest magnitude's.
+inline NanoCodedBlock nano_coded_block(uint bits) {
+    const float most = as_type<float>(bits);
+    const bool number = bits < 0x7f800000u;
+    const bool some = number && bits >= 0x0d800000u;
+    return {some ? most / 32639.0f : number ? 0.0f : as_type<float>(0x7fc00000u), some ? 32639.0f / most : 0.0f};
+}
+
+// A zero factor leaves codes of zero, also of a column that holds no number.
+inline float4 nano_coded_four(float4 v, float back) { return back == 0.0f ? float4(0.0f) : rint(v * back); }
+
+// Four columns of a row's codes in halves, signed bytes for the matrix units: `own` is their place among the upper halves of
+// a row of `blocks` blocks, whose band's lower ones lie behind them.
+inline void nano_halve(device char4 *own, float4 codes, uint blocks) {
+    const int4 code = int4(codes);
+    const int4 high = (code + 128) >> 8;
+    own[0] = char4(high);
+    own[NANO_BAND * blocks * 8] = char4(code - 256 * high);
+}

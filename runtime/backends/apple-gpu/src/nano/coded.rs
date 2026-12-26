@@ -94,6 +94,28 @@ impl CodedRows {
     pub(super) const fn bytes(self) -> usize {
         self.sizes() + self.rows * self.width / BLOCK * 4
     }
+
+    /// **Where a step that writes `rows` rows of `width` leaves these codes of them, and where their scales**, for a slot that
+    /// keeps them from the byte `to` on, counted from its byte `from`.
+    ///
+    /// # Errors
+    ///
+    /// Codes such a step does not write, or a range past the slot.
+    pub(super) fn beside(
+        self,
+        (rows, width): (usize, usize),
+        (from, to): (usize, usize),
+        slot: usize,
+    ) -> Result<[u32; 2], MetalError> {
+        let own = self.code == Code::Bytes && self.width == width && rows <= self.rows;
+        let end = to + self.bytes();
+        if !own || from + rows * width * 4 > to || end > slot || u32::try_from(end).is_err() {
+            return Err(refused(format!(
+                "{self:?} behind {rows} rows of {width}, from {from} to {to} of {slot} bytes"
+            )));
+        }
+        Ok([to - from, to - from + self.sizes()].map(|at| at as u32))
+    }
 }
 
 /// **A form of the product.**

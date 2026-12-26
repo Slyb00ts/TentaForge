@@ -16,6 +16,7 @@ pub(crate) mod join;
 pub mod residual;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub mod route;
+pub mod router;
 mod serial;
 pub mod sparse;
 

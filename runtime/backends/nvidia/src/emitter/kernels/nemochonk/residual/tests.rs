@@ -4,6 +4,7 @@
 // Example: cargo test -p tenta-backend-nvidia --features nvidia --lib nemochonk::residual
 // =============================================================================
 
+use super::super::int8::tests::definition::coded;
 use super::*;
 use std::collections::HashMap;
 use tenta_schedule::nemochonk as schedule;
@@ -76,7 +77,7 @@ fn residual_and_latent_views_are_exact() {
 fn residual_and_latent_keep_the_host_operations() {
     for target in TARGETS {
         for (module, lanes, stores) in [
-            (nano_residual(target).unwrap(), 512, 31),
+            (nano_residual(target, TurnRows::Whole).unwrap(), 512, 31),
             (nano_latent(target).unwrap(), 256, 3),
         ] {
             let text = module.image.text();
@@ -165,6 +166,16 @@ fn compute(op: &str, a: [u64; 3]) -> u64 {
         "setp.ge.u32" => u64::from(p >= q),
         "and.pred" => a[0] & a[1],
         "testp.finite.f32" => u64::from(x.is_finite()),
+        "setp.lt.f32" => u64::from(x < y),
+        "setp.lt.f32.and" => u64::from(x < y) & a[2],
+        "setp.geu.f32" => u64::from(x >= y || x.is_nan() || y.is_nan()),
+        "max.NaN.f32" if x.is_nan() || y.is_nan() => bits(f32::NAN),
+        "max.NaN.f32" => bits(x.max(y)),
+        "abs.f32" => bits(x.abs()),
+        "fma.rn.f32" => bits(x.mul_add(y, f32::from_bits(a[2] as u32))),
+        "cvt.rn.f16.f32" => u64::from(tenta_quant::f32_to_fp16(x)),
+        "bfe.u32" => p >> q & ((1 << a[2]) - 1),
+        "mad.lo.u32" => (p * q + a[2]) & 0xffff_ffff,
         "add.rn.f32" => bits(x + y),
         "sub.rn.f32" => bits(x - y),
         "mul.rn.f32" => bits(x * y),
@@ -246,7 +257,13 @@ impl<'a> Lane<'a> {
                 let words = words
                     .iter()
                     .flat_map(|name| (self.value(name) as u32).to_le_bytes());
-                let words: Vec<u8> = words.collect();
+                let mut words: Vec<u8> = words.collect();
+                // A narrow store takes the low bits of its register.
+                words.truncate(match op.rsplit('.').next() {
+                    Some("b8") => 1,
+                    Some("b16") => 2,
+                    _ => words.len(),
+                });
                 memory.at(to, words.len() as u64).copy_from_slice(&words);
             } else if op.starts_with("ld.") {
                 let (&from, to) = names.split_last().unwrap();
@@ -442,7 +459,7 @@ impl Turn {
         let [terms, reads] = [self.args[7], self.args[8]].map(|n| n as u32);
         let views = residual_views(self.tokens, reads);
         let grid = nano_residual_grid(views, terms, reads).unwrap();
-        let kernel = nano_residual(target).unwrap();
+        let kernel = nano_residual(target, TurnRows::Whole).unwrap();
         interpret(&kernel, &grid, &self.args, &mut self.memory, backwards);
     }
 }
@@ -547,6 +564,110 @@ fn a_residual_turn_has_the_schedules_bits() {
                 let found = stage.memory.row(at, row.len());
                 assert_same(&found, row, &format!("row of the next stage {case}"));
             }
+        }
+    }
+}
+
+/// A turn that leaves codes has the streams and the first row of the other one, codes of either row as `int8_rows` makes them
+/// of its FP32 values, and the second row rounded to FP16. A value that no code or no FP16 stands for raises its token's word.
+#[test]
+fn a_coded_turn_has_the_codes_of_its_rows() {
+    let mut noise = Noise(143);
+    for (case, (tokens, terms, reads, whole, range)) in [
+        (1, 0, 1, 1, 3.),
+        (2, 1, 2, 1, 3.),
+        (3, 2, 2, 0, 1e-39),
+        (2, 1, 1, 0, 1e12),
+        (2, NANO_KEEP, 2, 1, 3.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let old = noise.row(tokens * 3 * WIDTH, range);
+        let write = [noise.row(9, 0.75), noise.row(3, 0.75)].concat();
+        let mut records: Vec<_> = (0..reads)
+            .map(|_| (noise.row(3, 0.75), noise.row(WIDTH, 0.75)))
+            .collect();
+        // A block of zeros, and in one case a second row that FP16 cannot hold in one of its tokens.
+        records[0].1[64..96].fill(0.);
+        let wide = case == 4;
+        if wide {
+            records[1].1[700] = 1e9;
+        }
+        let reads_of = read_records(&records);
+        let places = [16_384; 2];
+        let update = noise.row(tokens * WIDTH, range);
+        let turn = || {
+            let mut turn = Turn::new(&old, [&write, &reads_of], places, [terms, reads]);
+            turn.memory.write(turn.args[1], &update);
+            turn
+        };
+        for backwards in [false, true] {
+            let target = TARGETS[case % 3];
+            let mut plain = turn();
+            plain.run(target, backwards);
+            let mut own = turn();
+            let blank = |bytes: usize| vec![0xaa; tokens * bytes];
+            let [halves, codes, kept_codes] =
+                [HALF_ROW, CODE_ROW, CODE_ROW].map(|bytes| own.memory.add(blank(bytes)));
+            let raised = own.memory.add(vec![0; 4 * tokens]);
+            let views = residual_views(tokens, reads);
+            let views = views[..6].to_vec();
+            let behind = [HALF_ROW, CODE_ROW, CODE_ROW, 4].map(|bytes| tokens * bytes);
+            let views: [usize; 10] = [views, behind.to_vec()].concat().try_into().unwrap();
+            let grid = nano_coded_residual_grid(views, terms, reads).unwrap();
+            for i in 0..views.len() {
+                let mut short = views;
+                short[i] -= 1;
+                assert!(nano_coded_residual_grid(short, terms, reads).is_none());
+            }
+            let mut args = own.args.to_vec();
+            args[6] = halves;
+            args.splice(7..7, [codes, kept_codes, raised]);
+            args.push(whole);
+            let kernel = nano_residual(target, TurnRows::Coded).unwrap();
+            interpret(&kernel, &grid, &args, &mut own.memory, backwards);
+
+            let raw = |memory: &mut Memory, at: u64, bytes: usize| -> Vec<u8> {
+                (0..bytes as u64).map(|i| memory.at(at + i, 1)[0]).collect()
+            };
+            let streams = [&mut plain, &mut own].map(|turn| {
+                let at = turn.args[0];
+                raw(&mut turn.memory, at, tokens * 3 * ROW)
+            });
+            let refused = raw(&mut own.memory, raised, 4 * tokens);
+            let refused: Vec<_> = refused
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| w[0] != 0)
+                .collect();
+            assert_eq!(refused, vec![wide; tokens]);
+            assert_eq!(streams[0] == streams[1], !wide, "streams {case}");
+            let first = plain.memory.row(plain.args[5], tokens * WIDTH);
+            if whole == 1 {
+                assert_same(&own.memory.row(own.args[5], tokens * WIDTH), &first, "row");
+            } else {
+                let left = raw(&mut own.memory, own.args[5], 64);
+                assert!(
+                    left == raw(&mut turn().memory, turn().args[5], 64),
+                    "row {case}"
+                );
+            }
+            let found = raw(&mut own.memory, codes, tokens * CODE_ROW);
+            assert!(found == coded(&first, WIDTH), "codes {case}");
+            if reads == 1 {
+                let untouched = raw(&mut own.memory, kept_codes, 64);
+                assert_eq!(untouched, [0xaa; 64], "one read writes one row");
+                continue;
+            }
+            let second = plain.memory.row(plain.args[6], tokens * WIDTH);
+            let found = raw(&mut own.memory, kept_codes, tokens * CODE_ROW);
+            assert!(found == coded(&second, WIDTH), "kept codes {case}");
+            let found = raw(&mut own.memory, halves, tokens * HALF_ROW);
+            let half = |v: &f32| tenta_quant::f32_to_fp16(*v).to_le_bytes();
+            let expected: Vec<u8> = second.iter().flat_map(half).collect();
+            assert!(found == expected, "halves {case}");
         }
     }
 }

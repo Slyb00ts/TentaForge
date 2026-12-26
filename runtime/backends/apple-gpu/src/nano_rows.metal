@@ -150,8 +150,7 @@ struct NanoLane {
 
 // One token of a lane's channels, `now`, over the last three, which move on.
 // A query or key head is normalized over its 128 channels.
-inline void nano_convolve(thread NanoLane &own, thread const float (&now)[4], bool normed, device float *mixed) {
-    float z[4];
+inline void nano_convolve(thread NanoLane &own, thread const float (&now)[4], bool normed, thread float (&z)[4]) {
     float energy = 0.0f;
     NANO_EVERY for (uint i = 0; i < 4; ++i) {
         const float4 w = own.weights[i];
@@ -167,7 +166,7 @@ inline void nano_convolve(thread NanoLane &own, thread const float (&now)[4], bo
     }
     energy = nano_total(energy);
     const float scale = normed ? nano_root(energy + 1e-6f) : 1.0f;
-    NANO_EVERY for (uint i = 0; i < 4; ++i) mixed[i * 32] = z[i] / scale;
+    NANO_EVERY for (uint i = 0; i < 4; ++i) z[i] = z[i] / scale;
 }
 
 // The projected channel `at` of a token.
@@ -222,7 +221,9 @@ kernel void nano_convolution_rows(device const float *q [[buffer(0)]],
             now[i] = nano_waits && t < waiting ? held[t][i] : nano_projected(q, k, v, t - waiting, at);
             if (nano_waits && t >= args.stored) kept[(t - args.stored) * planes + at] = now[i];
         }
-        nano_convolve(own, now, group < 96, mixed + t * planes + base);
+        float z[4];
+        nano_convolve(own, now, group < 96, z);
+        NANO_EVERY for (uint i = 0; i < 4; ++i) mixed[t * planes + base + i * 32] = z[i];
         if (t + 1 != args.stored) continue;
         NANO_EVERY for (uint i = 0; i < 4; ++i) {
             NANO_EVERY for (uint j = 0; j < 3; ++j) history[base + i * 32 + j * planes] = own.before[j][i];
@@ -267,8 +268,19 @@ kernel void nano_convolution_runs(device const float *q [[buffer(0)]],
     for (uint t = first; t < min(args.tokens, first + 8); ++t) {
         float now[4];
         NANO_EVERY for (uint i = 0; i < 4; ++i) now[i] = nano_projected(q, k, v, t, base + i * 32);
-        nano_convolve(own, now, group < 96, mixed + t * planes + base);
+        float z[4];
+        nano_convolve(own, now, group < 96, z);
+        NANO_EVERY for (uint i = 0; i < 4; ++i) mixed[t * planes + base + i * 32] = z[i];
     }
+}
+
+// The logarithm of a head's decay, and how far one of its three gates is open.
+inline float nano_logarithm(float alpha, float bias, float decay) {
+    return decay * nano_softplus(alpha + bias);
+}
+
+inline float nano_opening(float beta) {
+    return 1.0f / (1.0f + precise::exp(-beta));
 }
 
 // The 24 decays, then the 72 gates of each token, 96 lanes a token.
@@ -280,11 +292,7 @@ kernel void nano_rates_rows(device const float *alpha [[buffer(0)]],
                             uint at [[thread_position_in_grid]]) {
     const uint t = at / 96;
     const uint i = at % 96;
-    if (i < 24) {
-        rates[at] = decay[i] * nano_softplus(alpha[24 * t + i] + bias[i]);
-    } else {
-        rates[at] = 1.0f / (1.0f + precise::exp(-beta[72 * t + i - 24]));
-    }
+    rates[at] = i < 24 ? nano_logarithm(alpha[24 * t + i], bias[i], decay[i]) : nano_opening(beta[72 * t + i - 24]);
 }
 
 // The gated row of each token normalized a head of 64 at a time, 24 groups a
@@ -320,6 +328,176 @@ kernel void nano_gate_rows(device const float *row [[buffer(0)]],
         }
     }
     if (nano_narrows && !finite) nano_report(status + group / 24, site);
+}
+
+// **The recurrence of a few tokens of a seat in one step**: nano_convolution_rows, nano_rates_rows, nano_delta_f32 and
+// nano_gate_rows behind one another, bit for bit, with no barrier of the pass between them. A decode round runs 32 such
+// blocks, and each of those steps keeps the device waiting for the last thread of the one before.
+//
+// A threadgroup is a head. Its 32 SIMD groups first lay the head's channels and rates of every token, four sets of seven
+// beside one another; then each takes two rows of the state through all of them; then one a token gates the answers.
+struct NanoRecurrence {
+    uint tokens;
+    // the rows that wait, and behind how many rows the state and the history are stored
+    uint waiting;
+    uint stored;
+    // where the rates of the waiting rows begin in `kept`, and where those of the rows left waiting go
+    uint from;
+    uint to;
+    // the row of the pass that `out` begins its first token at, and where the codes and their scales begin there
+    uint first;
+    uint codes;
+    uint sizes;
+};
+constant uint NANO_WALKED = 10;
+// Whether the gated rows are left in codes too, for the matrix units.
+constant uint nano_coding [[function_constant(2)]];
+constant bool nano_codings = is_function_constant_defined(nano_coding) && nano_coding != 0;
+
+kernel void nano_recurrent_rows(device const float *q [[buffer(0)]],
+                                device const float *k [[buffer(1)]],
+                                device const float *v [[buffer(2)]],
+                                device const float *weights [[buffer(3)]],
+                                device float *history [[buffer(4)]],
+                                device const float *alpha [[buffer(5)]],
+                                device const float *beta [[buffer(6)]],
+                                device const float *bias [[buffer(7)]],
+                                device const float *decay [[buffer(8)]],
+                                device float *state [[buffer(9)]],
+                                device const float *gate [[buffer(10)]],
+                                device const float *gain [[buffer(11)]],
+                                device float *out [[buffer(12)]],
+                                constant NanoRecurrence &args [[buffer(13)]],
+                                device float *kept [[buffer(14), function_constant(nano_waits)]],
+                                uint h [[threadgroup_position_in_grid]],
+                                uint part [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint planes = 16896;
+    // the head's channels of a token: the query and the keys of 128, then the values of 64
+    threadgroup float mixed[NANO_WALKED][704];
+    threadgroup float rates[NANO_WALKED][4];
+    threadgroup float answers[NANO_WALKED][64];
+    const int waiting = nano_waits ? args.waiting : 0;
+    const int stored = nano_waits ? args.stored : args.tokens;
+    const int walked = waiting + args.tokens;
+
+    // ---- the channels, the history behind the stored rows, and the rates
+    const uint own = part % 7;
+    const uint set = part / 7;
+    const uint channels = own < 4 ? 4 : 2;
+    const uint place = own < 4 ? own * 128 : 512 + (own - 4) * 64;
+    const uint first = own == 0 ? h * 128 : own < 4 ? 3072 + ((own - 1) * 24 + h) * 128 : 12288 + ((own - 4) * 24 + h) * 64;
+    // what goes over a row that another set reads waits here until all have read
+    float moved[3][4];
+    const uint left = 3 + (nano_waits ? walked - stored : 0);
+    if (set < 4) {
+        // a token before the first is the history's, one that waits lies in `kept`
+        auto projected = [&](int t, uint at) {
+            if (t < 0) return history[at + uint(-t - 1) * planes];
+            if (nano_waits && t < waiting) return kept[uint(t) * planes + at];
+            return nano_projected(q, k, v, uint(t - waiting), at);
+        };
+        NanoLane lanes;
+        const int run = (walked + 3) / 4;
+        const int begin = run * int(set);
+        NANO_EVERY for (uint i = 0; i < 4; ++i) {
+            const uint at = first + lane + i * 32;
+            const bool has = i < channels;
+            lanes.weights[i] = has ? float4(*(device const packed_float4 *)(weights + at * 4)) : float4(0.0f);
+            NANO_EVERY for (int j = 0; j < 3; ++j) lanes.before[j][i] = has && begin < walked ? projected(begin - 1 - j, at) : 0.0f;
+            // the history's three rows, newest first, then the rows left waiting
+            NANO_EVERY for (uint j = 0; j < 3; ++j) {
+                const uint item = set + 4 * j;
+                if (!has || item >= left) continue;
+                moved[j][i] = projected(item < 3 ? stored - 1 - int(item) : stored + int(item) - 3, at);
+            }
+        }
+        for (int t = begin; t < min(begin + run, walked); ++t) {
+            float now[4];
+            float z[4];
+            NANO_EVERY for (uint i = 0; i < 4; ++i) now[i] = i < channels ? projected(t, first + lane + i * 32) : 0.0f;
+            nano_convolve(lanes, now, own < 4, z);
+            NANO_EVERY for (uint i = 0; i < 4; ++i) {
+                if (i < channels) mixed[t][place + lane + i * 32] = z[i];
+            }
+        }
+    } else {
+        for (int item = int((part - 28) * 32 + lane); item < 4 * walked; item += 128) {
+            const int t = item / 4;
+            const uint which = item % 4;
+            const uint at = which * 24 + h;
+            const uint token = uint(t - waiting);
+            const float rate = nano_waits && t < waiting ? kept[args.from + uint(t) * 96 + at]
+                               : which == 0              ? nano_logarithm(alpha[24 * token + h], bias[h], decay[h])
+                                                         : nano_opening(beta[72 * token + at - 24]);
+            rates[t][which] = rate;
+            if (nano_waits && t >= stored) kept[args.to + uint(t - stored) * 96 + at] = rate;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (set < 4) {
+        NANO_EVERY for (uint i = 0; i < 4; ++i) {
+            const uint at = first + lane + i * 32;
+            NANO_EVERY for (uint j = 0; j < 3; ++j) {
+                const uint item = set + 4 * j;
+                if (i >= channels || item >= left) continue;
+                if (item < 3) {
+                    if (stored > 0) history[at + item * planes] = moved[j][i];
+                } else if (nano_waits) {
+                    kept[(item - 3) * planes + at] = moved[j][i];
+                }
+            }
+        }
+    }
+
+    // ---- the delta rule
+    const uint row = 2 * part;
+    device float4 *cells[2] = {(device float4 *)(state + (h * 64 + row) * 128) + lane,
+                               (device float4 *)(state + (h * 64 + row + 1) * 128) + lane};
+    float4 s[2] = {*cells[0], *cells[1]};
+    for (int t = 0; t < walked; ++t) {
+        nano_decay(s, rates[t][0]);
+        NANO_EVERY for (uint i = 0; i < 3; ++i) {
+            threadgroup const float *key = mixed[t] + 128 + i * 128 + 4 * lane;
+            threadgroup const float *value = mixed[t] + 512 + i * 64 + row;
+            nano_correct(s, float4(key[0], key[1], key[2], key[3]), float2(value[0], value[1]), rates[t][1 + i]);
+        }
+        if (t + 1 == stored) {
+            *cells[0] = s[0];
+            *cells[1] = s[1];
+        }
+        if (t < waiting) continue;
+        threadgroup const float *query = mixed[t] + 4 * lane;
+        const float2 y = nano_ask(s, float4(query[0], query[1], query[2], query[3]));
+        if (lane < 2) answers[t - waiting][row + lane] = y[lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- the gate
+    if (part >= args.tokens) return;
+    const uint at = part * 1536 + h * 64 + lane;
+    float z[2];
+    float energy = 0.0f;
+    NANO_EVERY for (uint i = 0; i < 2; ++i) {
+        z[i] = answers[part][lane + i * 32] * nano_silu(gate[at + i * 32]);
+        energy = fma(z[i], z[i], energy);
+    }
+    energy = nano_total(energy);
+    const float scale = nano_root(energy / 64.0f + 1e-5f);
+    const uint token = args.first + part;
+    NANO_EVERY for (uint i = 0; i < 2; ++i) {
+        const float value = z[i] / scale * gain[h * 64 + lane + i * 32];
+        out[token * 1536 + h * 64 + lane + i * 32] = value;
+        if (!nano_codings) continue;
+        const NanoCodedBlock coded = nano_coded_block(simd_max(as_type<uint>(value) & 0x7fffffffu));
+        const uint block = 2 * h + i;
+        if (lane == 0) ((device float *)((device uchar *)out + args.sizes))[token * 48 + block] = coded.scale;
+        const int code = int(nano_coded_four(float4(value), coded.back).x);
+        const int high = (code + 128) >> 8;
+        device char *own = (device char *)out + args.codes + (nano_upper(token) * 48 + block) * 32 + lane;
+        own[0] = char(high);
+        own[NANO_BAND * 48 * 32] = char(code - 256 * high);
+    }
 }
 
 // ---- experts ----------------------------------------------------------------------

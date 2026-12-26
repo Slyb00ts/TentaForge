@@ -30,7 +30,7 @@ use crate::engine::target_of;
 use crate::nano_arena::products::{ROW_AT, ROWS_WORK, block_work};
 use crate::nano_arena::{HEAD_LAYER, NanoArenas, STREAMS, routed, tables};
 use crate::nano_attention::{
-    self, AttentionShape, CachePlanes, LAYER_BLOCK, PICKS, POSITIONS, SeatRun,
+    self, AttentionShape, CachePlanes, LAYER_BLOCK, PICKS, POSITIONS, RowOrder, SeatRun,
 };
 use crate::row_staging::{RowStaging, Uploads};
 use proposals::Proposals;
@@ -188,6 +188,7 @@ const SHAPE: AttentionShape = AttentionShape {
     rows: HEAD_ROWS,
     lanes: PromptShape::HEAD.lanes,
     ring: true,
+    units: false,
 };
 
 /// The coefficients that let the programs of three streams carry one: a write leaves the update on the first stream alone, and
@@ -319,8 +320,12 @@ impl NanoPredictionHead {
                 rows: run.rows.len(),
             })
             .collect();
-        self.sparse
-            .open(&seats, RINGS * RING_BLOCKS, &mut self.uploads)?;
+        self.sparse.open(
+            &seats,
+            RowOrder::Tiles,
+            RINGS * RING_BLOCKS,
+            &mut self.uploads,
+        )?;
         let before: Vec<_> = rows
             .iter()
             .flat_map(|row| row.before.to_le_bytes())

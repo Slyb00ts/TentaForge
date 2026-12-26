@@ -5,13 +5,14 @@
 // =============================================================================
 
 use super::super::error;
-use super::super::products::{NanoTurn, ROW_AT, shortcut_at};
+use super::super::products::{CodedTurn, NanoTurn, ROW_AT, shortcut_at};
 use super::branches;
 use super::{Gains, MODEL, NanoOperators, RowToken, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH as LATENT, NANO_KEEP, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES,
-    nano_latent, nano_latent_grid, nano_residual, nano_residual_grid,
+    TurnRows, nano_coded_residual_grid, nano_latent, nano_latent_grid, nano_residual,
+    nano_residual_grid,
 };
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
@@ -124,6 +125,8 @@ pub(super) struct Residual {
     /// Where a routed layer's gain lies, and behind it the correction of every expert.
     gains: [Option<usize>; MODEL.layers + 1],
     turn: Arc<LoadedKernel>,
+    /// The turn that leaves its rows in codes, where a prompt's products read those.
+    coded: Option<Arc<LoadedKernel>>,
     latent: Arc<LoadedKernel>,
     work: DeviceBuffer,
     /// Whether the last turn leaves the row of the head.
@@ -163,6 +166,7 @@ impl Residual {
         work: DeviceBuffer,
         vectors: &Gains,
         layers: Range<usize>,
+        codes: bool,
     ) -> Result<Self, EngineError> {
         let mut constants = Vec::with_capacity(WORK - CONSTANTS);
         let mut steps = Vec::with_capacity(TURNS);
@@ -222,13 +226,15 @@ impl Residual {
                 .load(card, &kernel.descriptor, &kernel.image)
                 .map_err(error)
         };
-        let turn = load(nano_residual(target))?;
+        let turn = load(nano_residual(target, TurnRows::Whole))?;
+        let coded = codes.then(|| load(nano_residual(target, TurnRows::Coded)));
         let latent = load(nano_latent(target))?;
         work.view(CONSTANTS, constants.len())?.write(&constants)?;
         Ok(Self {
             steps,
             gains,
             turn,
+            coded: coded.transpose()?,
             latent,
             work,
             head: layers.end == MODEL.layers,
@@ -246,20 +252,35 @@ impl Residual {
     }
 
     /// Queue one turn of every row that the views hold. A row's updates may lie
-    /// where its own first row goes.
+    /// where its own first row goes. With `coded` the rows go there, and the second one nowhere else.
     fn queue(
         &self,
         index: usize,
         streams: &DeviceView<'_>,
         [update, extra]: [&DeviceView<'_>; 2],
         [row, kept]: [&DeviceView<'_>; 2],
+        coded: Option<&CodedTurn<'_>>,
         terms: u32,
     ) -> Result<(), EngineError> {
         let step = self.steps.get(index).ok_or_else(invalid)?;
         let write = self.work.view(step.write, NANO_WRITE_BYTES)?;
         let read = self.work.view(step.read, step.reads * NANO_READ_BYTES)?;
-        let views = [streams, update, extra, &write, &read, row, kept];
         let reads = step.reads as u32;
+        if let Some(coded) = coded {
+            let [own, others] = &coded.codes;
+            let kept = &coded.kept;
+            let raised = &coded.raised;
+            let views = [
+                streams, update, extra, &write, &read, row, kept, own, others, raised,
+            ];
+            let grid = nano_coded_residual_grid(views.map(|v| v.len()), terms, reads);
+            let mut args = views.map(Arg::View).to_vec();
+            args.extend([terms, reads, u32::from(coded.whole)].map(Arg::U32));
+            let program = self.coded.as_ref().ok_or_else(invalid)?;
+            let grid = grid.ok_or_else(invalid)?;
+            return program.launch(&grid, &args, None).map_err(error);
+        }
+        let views = [streams, update, extra, &write, &read, row, kept];
         let grid = nano_residual_grid(views.map(|v| v.len()), terms, reads).ok_or_else(invalid)?;
         let mut args = views.map(Arg::View).to_vec();
         args.extend([Arg::U32(terms), Arg::U32(reads)]);
@@ -448,8 +469,19 @@ impl NanoOperators {
             NanoTurn::Row => self.residual.streams()?,
             NanoTurn::Rows(_) | NanoTurn::Block(_) => self.products.streams(pass)?,
         };
-        self.residual
-            .queue(index, &streams, updates, [&row, &kept], terms)
+        // The operator that waits for the turn says how it reads its rows.
+        let next = self.residual.steps.get(index + 1);
+        let next = next.and_then(|step| step.source);
+        let coded = next.map(|next| self.products.coded_rows(next, pass));
+        let coded = coded.transpose()?.flatten();
+        self.residual.queue(
+            index,
+            &streams,
+            updates,
+            [&row, &kept],
+            coded.as_ref(),
+            terms,
+        )
     }
 
     /// The operators of a pass in the order that [`Self::advance`] takes them.
@@ -834,7 +866,14 @@ mod tests {
                 };
             }
             residual
-                .queue(index, &streams, [&first, &second], [&row, &kept], terms)
+                .queue(
+                    index,
+                    &streams,
+                    [&first, &second],
+                    [&row, &kept],
+                    None,
+                    terms,
+                )
                 .unwrap();
             let now = old.as_flattened().as_flattened();
             assert!(same(&read(&streams), now), "streams {index} of {tokens}");
@@ -901,7 +940,7 @@ mod tests {
         let mut noise = Noise(142);
         let gains = vectors(&mut noise);
         let work = card.alloc(WORK).unwrap();
-        let residual = Residual::bind(work, &gains, 0..MODEL.layers).unwrap();
+        let residual = Residual::bind(work, &gains, 0..MODEL.layers, false).unwrap();
         for tokens in [1, 2, 7, 64] {
             check_pass(&residual, &gains, &mut noise, tokens);
         }
@@ -916,14 +955,14 @@ mod tests {
         let mut noise = Noise(7);
         let gains = vectors(&mut noise);
         let work = card.alloc(WORK).unwrap();
-        let residual = Residual::bind(work, &gains, 0..MODEL.layers).unwrap();
+        let residual = Residual::bind(work, &gains, 0..MODEL.layers, false).unwrap();
         let streams = residual.streams().unwrap();
         let scratch = card.alloc(shortcut_at(NanoTurn::Row) + ROW).unwrap();
         let row = scratch.view(ROW_AT, ROW).unwrap();
         let kept = scratch.view(shortcut_at(NanoTurn::Row), ROW).unwrap();
         let turn = |index: usize, terms: u32| {
             residual
-                .queue(index, &streams, [&row; 2], [&row, &kept], terms)
+                .queue(index, &streams, [&row; 2], [&row, &kept], None, terms)
                 .unwrap();
         };
         for bad in [1e30, f32::MAX, f32::INFINITY, f32::NAN] {

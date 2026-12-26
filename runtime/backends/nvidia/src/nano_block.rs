@@ -42,7 +42,8 @@ use crate::emitter::kernels::nemochonk::int8::{
     int8_product, int8_rows, int8_rows_grid, int8_views,
 };
 use crate::emitter::kernels::nemochonk::join::NANO_JOINED;
-use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_BYTES;
+use crate::emitter::kernels::nemochonk::residual::{CODE_ROW, HALF_ROW, NANO_PACKET_BYTES};
+use crate::emitter::kernels::nemochonk::router::{ROUTER_TOKENS, nano_router_rows_grid};
 use crate::engine::EngineError;
 use crate::kernel::{LaunchConfig, Target};
 use std::ops::Range;
@@ -247,9 +248,22 @@ const _: () = assert!(
         && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 24
 );
 
-/// Scratch offset of the router's rows of a block.
+/// Scratch offset of the router's rows of a block. In FP16 the codes of them lie behind.
 pub(super) const fn kept_at(tokens: usize) -> usize {
     tokens * KEPT_AT
+}
+const _: () = assert!(HALF_ROW + CODE_ROW <= ROW_BYTES);
+
+/// Where a turn leaves the rows of a block that its products read in codes.
+pub(in crate::nano_arena) struct CodedTurn<'a> {
+    /// The router's rows in FP16.
+    pub(in crate::nano_arena) kept: DeviceView<'a>,
+    /// The codes of the operator's rows, and those of the router's.
+    pub(in crate::nano_arena) codes: [DeviceView<'a>; 2],
+    /// The words of the rows.
+    pub(in crate::nano_arena) raised: DeviceView<'a>,
+    /// Whether the operator reads its rows in FP32 too.
+    pub(in crate::nano_arena) whole: bool,
 }
 
 // Behind the rows of one token: both dense planes, and the sparse planes up to the update.
@@ -292,17 +306,15 @@ pub(super) fn programs(
     Ok([load(a)?, load(b)?, load(c)?, load(d)?, load(e)?])
 }
 
-/// Load the block programs of a matrix of these weights and columns that reads rows of codes. `up` stores its activation
-/// in codes, where the down projection reads it.
+/// Load the block programs of a matrix of these weights and columns that reads rows of codes and stores `out`.
 pub(super) fn coded_programs(
     card: &Arc<Card>,
     target: Target,
     modules: &ModuleMap,
     (weights, columns): (Int8Weights, u32),
     codes: Int8Codes,
-    up: bool,
+    out: Int8Out,
 ) -> Result<CodedPrograms, EngineError> {
-    let out = coded_out(up);
     let load = |entry: &(u32, bool)| {
         let matrix = Int8Matrix {
             weights,
@@ -349,14 +361,14 @@ impl LoneLaunch {
 }
 
 /// Load the launch in `form` of a few decode rows over `rows` of each matrix of `columns` that stores its weights so, and
-/// the block that each starts at. `up` stores the activation, which the down projection codes itself.
+/// the block that each starts at. The activation that one stores is coded by the down projection itself.
 pub(super) fn lone_program(
     card: &Arc<Card>,
     target: Target,
     modules: &ModuleMap,
     ((weights, columns), form): ((Int8Weights, u32), Int8Form),
     rows: &[u32],
-    up: bool,
+    out: Int8Out,
 ) -> Result<LoneLaunch, EngineError> {
     let named = |e: String| {
         EngineError(format!(
@@ -368,7 +380,7 @@ pub(super) fn lone_program(
         form,
         codes: Int8Codes::Sixteen,
     };
-    let kernel = int8_product(target, matrix, columns, coded_out(up))
+    let kernel = int8_product(target, matrix, columns, coded_out(out, matrix.codes))
         .map_err(|e| named(format!("{e:?}")))?;
     let function = modules
         .load(card, &kernel.descriptor, &kernel.image)
@@ -393,11 +405,11 @@ const fn tile_tokens(codes: Int8Codes, entry: usize) -> usize {
     }
 }
 
-const fn coded_out(up: bool) -> Int8Out {
-    if up {
-        Int8Out::Activated
-    } else {
-        Int8Out::Plain
+/// What a matrix's programs over such codes store. Decode rows leave FP32 planes, those of the exact order.
+pub(super) const fn coded_out(out: Int8Out, codes: Int8Codes) -> Int8Out {
+    match (out, codes) {
+        (Int8Out::Halves, Int8Codes::Sixteen) => Int8Out::Plain,
+        _ => out,
     }
 }
 
@@ -504,12 +516,14 @@ impl Block {
         })
     }
 
-    /// Queue the queries and the cache planes of a sparse layer, and its index weights where it selects.
+    /// Queue the queries and the cache planes of a sparse layer, and its index weights where it selects. `left` is whether the
+    /// turn before left the codes of the rows.
     pub(super) fn queue_sparse(
         &self,
         arena: &DeviceBuffer,
         sparse: &Matrices,
         weights: Option<&Matrices>,
+        left: bool,
         tokens: usize,
     ) -> Result<(), EngineError> {
         let planes = |matrices, input: Input, at: usize| {
@@ -517,10 +531,15 @@ impl Block {
         };
         // the cache planes lie behind the queries
         const { assert!(KEY_AT == QUERY_AT + QUERY_BYTES) };
-        let sparse = planes(sparse, Input::Rows(ROW_AT), QUERY_AT)?;
+        let input = if left {
+            Input::Coded(ROW_AT)
+        } else {
+            Input::Rows(ROW_AT)
+        };
+        let sparse = planes(sparse, input, QUERY_AT)?;
         let input = match sparse.coding {
             Some(_) => Input::Coded(ROW_AT),
-            None => Input::Rows(ROW_AT),
+            None => input,
         };
         let weights = weights.map(|weights| planes(weights, input, WEIGHTS_AT));
         let weights = weights.transpose()?;
@@ -569,6 +588,15 @@ impl Block {
         }
     }
 
+    /// Whether the planes of a GDP layer's queries, keys and values are in FP16.
+    fn halved(&self, matrices: &Matrices) -> bool {
+        let halved = |matrix: &Product| {
+            let out = self.shape.codes.map(|codes| coded_out(matrix.out, codes));
+            self.coded(matrix).is_some() && out == Some(Int8Out::Halves)
+        };
+        matrices.list[..3].iter().all(halved)
+    }
+
     /// Where the codes of the input that the block's products read last lie. The place ends behind the widest
     /// block, so a tile that reads past the last token still reads scratch.
     const fn coded_at(tokens: usize) -> usize {
@@ -579,6 +607,8 @@ impl Block {
 /// Device views of one staged GDP block, whose projections are planes and whose other rows are contiguous.
 /// The caller queues the rates, the mixed rows, the result and the gated rows in that order.
 pub(in crate::nano_arena) struct GdpBlock<'a> {
+    /// Whether `qkv` is in FP16.
+    pub(in crate::nano_arena) halved: bool,
     pub(in crate::nano_arena) qkv: DeviceView<'a>,
     pub(in crate::nano_arena) projected: DeviceView<'a>,
     pub(in crate::nano_arena) gate: DeviceView<'a>,
@@ -620,10 +650,20 @@ enum Input {
     Some(usize, usize),
     /// Those of the experts' branch of a pass of decode rows, whose codes have a place of their own.
     Beside(usize),
-    /// FP32 rows whose codes the group before left behind.
+    /// FP32 rows whose codes the turn or the group before left behind.
     Coded(usize),
+    /// Rows in FP16 with their codes behind them.
+    Halved(usize),
     /// The codes of an activation.
     Activated(usize),
+}
+
+/// Which form of the rows a launch reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Floats,
+    Codes,
+    Halves,
 }
 
 struct Job<'a> {
@@ -632,8 +672,7 @@ struct Job<'a> {
     program: &'a LoadedKernel,
     launch: LaunchConfig,
     weights: DeviceView<'a>,
-    /// Whether it reads the rows of codes.
-    coded: bool,
+    reads: Reads,
     output: DeviceView<'a>,
     /// The words behind the views, and the lane map of a one-row program.
     words: Vec<u32>,
@@ -647,8 +686,10 @@ struct Job<'a> {
 /// Matrices that read one input block and write consecutive planes.
 pub(super) struct Planes<'a> {
     jobs: Vec<Job<'a>>,
-    /// The FP32 rows, unless the input is an activation's.
+    /// The FP32 rows, where there are any.
     input: Option<DeviceView<'a>>,
+    /// The rows in FP16, with what a tile reads behind them.
+    halves: Option<DeviceView<'a>>,
     /// The rows of codes, where a matrix reads them, with what a tile reads behind them.
     codes: Option<DeviceView<'a>>,
     /// What codes them first, the columns of a row, and their own place.
@@ -681,11 +722,20 @@ impl<'a> Planes<'a> {
             Input::Some(at, pass) => (Some(at), Block::coded_at(pass), block.coding.as_ref()),
             Input::Beside(at) => (Some(at), BESIDE_CODES_AT, block.coding.as_ref()),
             Input::Coded(at) => (Some(at), Block::coded_at(tokens), None),
+            Input::Halved(at) => (None, at + tokens * HALF_ROW, None),
             Input::Activated(at) => (None, at, None),
         };
-        let input = rows
+        let floats = rows
             .map(|at| scratch.view(at, 4 * row * tokens))
             .transpose()?;
+        let halves = match input {
+            Input::Halved(at) if row == WIDTH => {
+                let read = tokens.next_multiple_of(ROUTER_TOKENS) * HALF_ROW;
+                Some(scratch.view(at, read)?)
+            }
+            Input::Halved(_) => return Err(invalid()),
+            _ => None,
+        };
         let launch_of = |i: usize| {
             let places = few.iter().find_map(|launch| {
                 let at = launch.members.iter().position(|m| m.matrix == i)?;
@@ -712,7 +762,7 @@ impl<'a> Planes<'a> {
                 return Err(invalid());
             }
             let weights = arena.view(matrix.start, matrix.bytes)?;
-            let out = coded_out(matrix.up);
+            let out = coded_out(matrix.out, form);
             let launch = launch_of(member);
             let programs = block.coded(matrix).filter(|_| launch.is_none());
             let len = match programs {
@@ -738,7 +788,7 @@ impl<'a> Planes<'a> {
                     program: &launch.function,
                     launch: launch.grid,
                     weights,
-                    coded: false,
+                    reads: Reads::Floats,
                     output,
                     words: vec![matrix.rows],
                     table: None,
@@ -753,7 +803,7 @@ impl<'a> Planes<'a> {
                 program: &matrix.function,
                 launch: matrix.grid,
                 weights,
-                coded: false,
+                reads: Reads::Floats,
                 output,
                 words: vec![matrix.rows, count],
                 table: None,
@@ -770,16 +820,22 @@ impl<'a> Planes<'a> {
                 job.program = program;
                 let table = matrix.table.as_ref().filter(|_| form.weights.tabled());
                 job.table = table.map(LaneTable::view).transpose()?;
-                job.coded = true;
+                job.reads = Reads::Codes;
+            } else if let (Some(from), Some(program)) = (&halves, &matrix.halves) {
+                let views = [&job.weights, from, &job.output].map(DeviceView::len);
+                job.launch = nano_router_rows_grid(tokens, views).ok_or_else(invalid)?;
+                job.program = program;
+                job.words = vec![count];
+                job.reads = Reads::Halves;
             } else if tokens == 1 {
                 // The decode program, whose bits the block programs repeat.
-                if input.is_none() {
+                if floats.is_none() {
                     return Err(invalid());
                 }
                 job.words = vec![columns];
                 job.table = matrix.table.as_ref().map(LaneTable::view).transpose()?;
             } else {
-                let from = input.as_ref().ok_or_else(invalid)?;
+                let from = floats.as_ref().ok_or_else(invalid)?;
                 let tile = BLOCKS
                     .iter()
                     .position(|&t| t <= count)
@@ -800,7 +856,8 @@ impl<'a> Planes<'a> {
         }
         Ok(Self {
             jobs,
-            input,
+            input: floats,
+            halves,
             codes,
             coding,
             output: scratch.view(start, end - start)?,
@@ -862,12 +919,12 @@ impl<'a> Planes<'a> {
         chosen: impl Fn(&[usize]) -> bool,
     ) -> Result<(), EngineError> {
         for job in self.jobs.iter().filter(|job| chosen(&job.members)) {
-            let input = if job.coded {
-                self.codes.as_ref()
-            } else {
-                self.input.as_ref()
+            let input = match job.reads {
+                Reads::Floats => &self.input,
+                Reads::Codes => &self.codes,
+                Reads::Halves => &self.halves,
             };
-            let input = input.ok_or("missing Nano block input")?;
+            let input = input.as_ref().ok_or("missing Nano block input")?;
             let mut args = vec![
                 Arg::View(&job.weights),
                 Arg::View(input),
@@ -900,6 +957,62 @@ impl NanoFeedForward {
         !self.failed && (least..=shape.rows).contains(&pass.tokens())
     }
 
+    /// The form of the rows that the turn before an operator, a layer's mixer or the feed-forward behind it, leaves for it:
+    /// whether FP32 rows lie beside the codes, and nothing where there are no codes, as in every pass of decode rows. A
+    /// router's rows that no program reads in FP16 keep every row of their turn in FP32. The index queries of a sparse layer
+    /// read FP32 rows, and so does its index key, a matrix of the same group that never reads codes.
+    fn coded(&self, (layer, feeds): (usize, bool), pass: NanoTurn) -> Option<bool> {
+        let prompt = matches!(pass, NanoTurn::Block(_));
+        let eight = prompt && self.several[pass.place()].shape.codes == Some(Int8Codes::Eight);
+        let coded = |m: &Product| m.coded.is_some();
+        let own = if feeds {
+            self.blocks.get(&layer).map(|[up, _]| up)
+        } else {
+            self.projections.get(&(layer, Projection::Attention))
+        };
+        let own = own.filter(|own| eight && own.list.iter().any(coded))?;
+        let kept = self.projections.get(&(layer, Projection::Router));
+        let kept = kept.filter(|_| !feeds);
+        let ready = |kept: &Matrices| kept.list.iter().all(|m| coded(m) || m.halves.is_some());
+        let whole = !own.list.iter().all(coded);
+        kept.is_none_or(ready).then_some(whole)
+    }
+
+    /// The rows of an operator as [`Self::coded`] says they lie.
+    fn input(&self, operator: (usize, bool), pass: NanoTurn) -> Input {
+        match self.coded(operator, pass) {
+            Some(_) => Input::Coded(ROW_AT),
+            None => Input::Rows(ROW_AT),
+        }
+    }
+
+    /// Where the turn before an operator leaves codes, if it does.
+    pub(in crate::nano_arena) fn coded_rows(
+        &self,
+        operator: (usize, bool),
+        pass: NanoTurn,
+    ) -> Result<Option<CodedTurn<'_>>, EngineError> {
+        let Some(whole) = self.coded(operator, pass) else {
+            return Ok(None);
+        };
+        let tokens = pass.tokens();
+        let block = &self.several[pass.place()];
+        let raised = block
+            .coding
+            .as_ref()
+            .and_then(|coding| coding.raised.as_ref());
+        let raised = raised.ok_or("Nano rows to code without their fault words")?;
+        let kept = kept_at(tokens);
+        let codes = [Block::coded_at(tokens), kept + tokens * HALF_ROW];
+        let [own, others] = codes.map(|at| block.scratch.view(at, tokens * CODE_ROW));
+        Ok(Some(CodedTurn {
+            kept: block.scratch.view(kept, tokens * HALF_ROW)?,
+            codes: [own?, others?],
+            raised: raised.view(0, 4 * tokens)?,
+            whole,
+        }))
+    }
+
     /// `dense` for a block. Every operator of a block starts from the rows at the scratch start.
     pub(in crate::nano_arena) fn dense_rows(
         &mut self,
@@ -916,7 +1029,8 @@ impl NanoFeedForward {
         let block = &self.several[pass.place()];
         let mid = tokens * ROW_BYTES;
         let last = mid + 4 * up.list[0].rows as usize * tokens;
-        let [up, down] = pair([up, down], arena, block, [mid, last], tokens)?;
+        let input = self.input((layer, true), pass);
+        let [up, down] = pair([up, down], arena, block, input, [mid, last], tokens)?;
         self.failed = true;
         up.submit()?;
         down.submit()?;
@@ -941,7 +1055,11 @@ impl NanoFeedForward {
             .ok_or("invalid Nano routed block")?;
         let arena = &self.arenas.buffers[0];
         let block = &self.several[pass.place()];
-        let (kept, at) = (Input::Rows(kept_at(tokens)), tokens * ROUTED_AT);
+        let kept = match self.coded((layer, false), pass) {
+            Some(_) => Input::Halved(kept_at(tokens)),
+            None => Input::Rows(kept_at(tokens)),
+        };
+        let at = tokens * ROUTED_AT;
         let router = Planes::resolve(router, arena, block, kept, at, tokens)?;
         self.failed = true;
         router.submit()?;
@@ -974,10 +1092,12 @@ impl NanoFeedForward {
             .filter(|[up, _]| self.admits(pass) && up.list[0].rows == SHARED_ROWS)
             .ok_or("invalid Nano routed block")?;
         let [mid, last, ..] = routed_places(tokens);
+        let input = self.input((layer, true), pass);
         let [up, down] = pair(
             [up, down],
             &self.arenas.buffers[0],
             &self.several[pass.place()],
+            input,
             [mid, last],
             tokens,
         )?;
@@ -1047,6 +1167,7 @@ impl NanoFeedForward {
             [up, down],
             &self.arenas.buffers[0],
             block,
+            Input::Rows(ROW_AT),
             [mid, last],
             tokens,
         )?;
@@ -1223,7 +1344,7 @@ impl NanoFeedForward {
             .ok_or("invalid Nano GDP block")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.several[pass.place()].scratch;
-        let input = Input::Rows(ROW_AT);
+        let input = self.input((layer, false), pass);
         let planes = Planes::resolve(
             matrices,
             arena,
@@ -1233,10 +1354,13 @@ impl NanoFeedForward {
             tokens,
         )?;
         let rows = |at: usize, bytes: usize| scratch.view(tokens * at, tokens * bytes);
+        let halved = self.several[pass.place()].halved(matrices);
+        let qkv = if halved { MIXED / 2 } else { MIXED };
         let views = GdpBlock {
-            qkv: rows(QKV_AT, MIXED)?,
-            projected: rows(QKV_AT + MIXED, RATES)?,
-            gate: rows(QKV_AT + MIXED + RATES, RESULT)?,
+            halved,
+            qkv: rows(QKV_AT, qkv)?,
+            projected: rows(QKV_AT + qkv, RATES)?,
+            gate: rows(QKV_AT + qkv + RATES, RESULT)?,
             mixed: rows(ROW_AT, MIXED)?,
             rates: rows(RATES_AT, RATES)?,
             result: rows(QKV_AT, RESULT)?,
@@ -1370,6 +1494,7 @@ fn pair<'a>(
     [up, down]: [&'a Matrices; 2],
     arena: &'a DeviceBuffer,
     block: &'a Block,
+    input: Input,
     [mid, last]: [usize; 2],
     tokens: usize,
 ) -> Result<[Planes<'a>; 2], EngineError> {
@@ -1382,10 +1507,7 @@ fn pair<'a>(
         _ => return Err("a Nano feed-forward pair in two formats".into()),
     };
     let resolve = |matrices, input, at| Planes::resolve(matrices, arena, block, input, at, tokens);
-    Ok([
-        resolve(up, Input::Rows(ROW_AT), mid)?,
-        resolve(down, between, last)?,
-    ])
+    Ok([resolve(up, input, mid)?, resolve(down, between, last)?])
 }
 
 /// Answer `count` rows in row order, over at most `threads` host threads. `answer` sees one row, so no bit of

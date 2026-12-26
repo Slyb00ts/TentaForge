@@ -166,10 +166,12 @@ pub struct Int8Matrix {
 }
 
 /// What a program stores of a finished sum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Int8Out {
     /// The FP32 sum.
     Plain,
+    /// The sum in FP16, an infinity where it is past the range.
+    Halves,
     /// `nano_up`'s activation of it, in codes as the program reads them.
     Activated,
 }
@@ -180,13 +182,23 @@ impl Int8Out {
     pub const fn line(self, codes: Int8Codes, rows: usize) -> usize {
         match self {
             Self::Plain => 4 * rows,
+            Self::Halves => 2 * rows,
             Self::Activated => codes.row_bytes(rows),
         }
     }
 
     /// Whether a line of `rows` has this form.
     const fn holds(self, rows: u32) -> bool {
-        matches!(self, Self::Plain) || rows.is_multiple_of(128)
+        !matches!(self, Self::Activated) || rows.is_multiple_of(128)
+    }
+
+    /// What the name of a program says of it.
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::Halves => "_halves",
+            Self::Activated => "_up",
+        }
     }
 }
 
@@ -531,7 +543,11 @@ pub fn int8_picks_grid(
 pub fn int8_views(out: Int8Out, [weights, input, to]: [u64; 3]) -> bool {
     weights.is_multiple_of(16)
         && input.is_multiple_of(16)
-        && to.is_multiple_of(if matches!(out, Int8Out::Plain) { 4 } else { 16 })
+        && to.is_multiple_of(match out {
+            Int8Out::Plain => 4,
+            Int8Out::Halves => 2,
+            Int8Out::Activated => 16,
+        })
 }
 
 /// A block of 32 columns as the `mma`s take it: the codes and the scales of rows `g` and `g + 8`. Under one pair of
@@ -570,7 +586,7 @@ pub const fn int8_place(column: usize) -> usize {
 }
 
 /// `int8_place` of a register, in another.
-fn place(k: &mut KernelBuilder, column: Reg) -> Reg {
+pub(super) fn place(k: &mut KernelBuilder, column: Reg) -> Reg {
     let [part, at] = [0; 2].map(|_| k.reg(RegClass::B32));
     k.line(format!("and.b32 {at}, {column}, 0xffffffc0;"));
     for (from, bits, by) in [(5, 1, 32), (4, 1, 1), (2, 2, 4), (1, 1, 16), (0, 1, 2)] {
@@ -758,6 +774,29 @@ fn lane_codes(
         (0..).zip([0x40, 0x51]).take(halves).map(word).collect()
     });
     ([most, scale], words)
+}
+
+/// Code the values of a warp, a block of 32 columns, into a row of [`Int8Codes::Eight`]. `codes` is where the lane's column
+/// lies in the row ([`place`]), `scales` where the scale of the block does, both so many bytes `ahead`. The lane that `leads`
+/// stores the scale.
+pub(super) fn code_block(
+    k: &mut KernelBuilder,
+    value: Reg,
+    [codes, scales]: [Reg; 2],
+    ahead: [usize; 2],
+    leads: Reg,
+) {
+    let most = k.reg(RegClass::F32);
+    k.line(format!("abs.f32 {most}, {value};"));
+    larger(k, most, &[1, 2, 4, 8, 16]);
+    let [scale, by] = block_scale(k, Int8Codes::Eight, most);
+    for bits in code(k, Int8Codes::Eight, value, by) {
+        k.line(format!("st.global.b8 [{codes}+{}], {bits};", ahead[0]));
+    }
+    k.line(format!(
+        "@{leads} st.global.f32 [{scales}+{}], {scale};",
+        ahead[1]
+    ));
 }
 
 /// Code the FP32 row at `input` of so many `columns` into the block's shared memory at `at`: its codes, a span's rows
@@ -1710,7 +1749,7 @@ pub fn int8_product(
             format!("nano_int{bits}_{}_row_{parts}", own.name())
         }
     };
-    let up = if out == Int8Out::Activated { "_up" } else { "" };
+    let up = out.suffix();
     let mut builder = KernelBuilder::new(target, &format!("{family}{up}_{columns}"))?;
     let k = &mut builder;
     k.exact_block([32, WARPS, 1])?;
@@ -2238,14 +2277,15 @@ fn store(
 ) {
     let p = k.reg(RegClass::Pred);
     let pitch = k.reg(RegClass::B32);
-    k.line(format!("mul.lo.u32 {pitch}, {rows}, 4;"));
+    let wide = if out == Int8Out::Halves { 2 } else { 4 };
+    k.line(format!("mul.lo.u32 {pitch}, {rows}, {wide};"));
     if out == Int8Out::Activated {
         k.line(format!("shr.u32 {pitch}, {rows}, 3;"));
         k.line(format!("add.u32 {pitch}, {pitch}, {rows};"));
         k.line(format!("mul.lo.u32 {pitch}, {pitch}, {};", codes.halves()));
     }
     let blocks = match out {
-        Int8Out::Plain => Vec::new(),
+        Int8Out::Plain | Int8Out::Halves => Vec::new(),
         Int8Out::Activated => coded(k, codes, sums, [g, t], room),
     };
     let own_tokens = 2 / codes.halves();
@@ -2264,9 +2304,15 @@ fn store(
             k.line(format!("setp.ge.and.u32 {p}, {at_row}, {own}, {p};"));
             k.line(format!("add.u32 {token}, {token}, {line};"));
             k.line(format!("mad.wide.u32 {at}, {token}, {pitch}, {to};"));
-            if out == Int8Out::Plain {
-                k.line(format!("mad.wide.u32 {at}, {at_row}, 4, {at};"));
-                k.line(format!("@{p} st.global.f32 [{at}], {sum};"));
+            if out != Int8Out::Activated {
+                k.line(format!("mad.wide.u32 {at}, {at_row}, {wide}, {at};"));
+                if out == Int8Out::Halves {
+                    let half = k.reg(RegClass::B16);
+                    k.line(format!("cvt.rn.f16.f32 {half}, {sum};"));
+                    k.line(format!("@{p} st.global.b16 [{at}], {half};"));
+                } else {
+                    k.line(format!("@{p} st.global.f32 [{at}], {sum};"));
+                }
                 continue;
             }
             let [scale, by] = blocks[j as usize][of as usize];
@@ -2295,4 +2341,4 @@ fn store(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

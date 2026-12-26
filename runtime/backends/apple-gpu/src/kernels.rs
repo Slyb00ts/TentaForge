@@ -7894,7 +7894,11 @@ pub(crate) struct NanoDeltaWaits<'a> {
 impl NanoDelta {
     /// Compile the isolated Nano GDP library on this device.
     pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
-        let library = device.compile(include_str!("nano_delta.metal"))?;
+        let library = device.compile(concat!(
+            include_str!("nano_correct.metal"),
+            "\n",
+            include_str!("nano_delta.metal")
+        ))?;
         Ok(Self {
             pipelines: [
                 device.pipeline_with(&library, "nano_delta_f32", &[0])?,

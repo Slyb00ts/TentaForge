@@ -46,8 +46,12 @@ fn a_launch_needs_the_exact_block() {
             let (table, views) = (RUN * runs, runs as u32);
             let bytes = [planes, 270336, table, rates, row];
             refused_unless_exact(nano_recurrence_rows_grid, t, bytes, [48, views, 1], 8);
+            let bytes = [planes / 2, 270336, table, rates, row];
+            refused_unless_exact(nano_recurrence_halves_grid, t, bytes, [48, views, 1], 8);
             let bytes = [planes, table];
             refused_unless_exact(nano_history_rows_grid, t, bytes, [132, views, 1], 1);
+            let bytes = [planes / 2, table];
+            refused_unless_exact(nano_history_halves_grid, t, bytes, [132, views, 1], 1);
         }
         refused_unless_exact(nano_rates_rows_grid, t, [rates, 192, rates], [3, n, 1], 1);
         let views = [row, row, 6144, row];
@@ -122,6 +126,30 @@ fn a_row_that_may_be_taken_back_stores_no_state() {
             steps.matches("st.global").count()
         };
         assert_eq!([&sure, &unsure].map(stores), [10, 2]);
+    }
+}
+
+/// The programs over planes in FP16 widen each value as it comes and have the others' arithmetic.
+#[test]
+fn a_plane_in_fp16_is_widened_and_nothing_else_changes() {
+    for target in TARGETS {
+        let pairs = [
+            (
+                nano_recurrence_rows(target),
+                nano_recurrence_halves(target),
+                2 * 40,
+            ),
+            (nano_history_rows(target), nano_history_halves(target), 12),
+        ];
+        for (whole, halved, values) in pairs {
+            let [whole, halved] = [whole, halved].map(Result::unwrap);
+            let loads = |kernel: &PtxKernel| count(kernel.image.text(), ["ld.global.b16"]);
+            assert_eq!([&whole, &halved].map(loads), [[0], [values]]);
+            let mut found = arithmetic(&halved);
+            let all = found.len();
+            found.retain(|line| !line.contains("cvt.f32.f16"));
+            assert_eq!((all - found.len(), found), (values, arithmetic(&whole)));
+        }
     }
 }
 
@@ -604,6 +632,72 @@ mod card {
             for ((name, rows), one) in names.iter().zip(&block).zip(&one) {
                 let case = format!("{name} of {t} tokens of {runs} seats in {range}");
                 same(rows, one, &case);
+            }
+        }
+    }
+
+    /// Planes in FP16 leave the states, the histories and the results that their values leave in FP32.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn planes_in_fp16_have_the_bits_of_their_values_in_binary32_on_a_card() {
+        let (mut bench, target) = bench();
+        let state = [nano_recurrence_rows(target), nano_recurrence_halves(target)];
+        let history = [nano_history_rows(target), nano_history_halves(target)];
+        let [state, history] = [state, history].map(|both| both.map(|kernel| bench.load(kernel)));
+        const RECORD: usize = 786_432 + 202_752;
+        for (t, runs) in [
+            (1, 1),
+            (2, 1),
+            (9, 2),
+            (40, 3),
+            (255, 1),
+            (MOST_TOKENS, 1),
+            (MOST_TOKENS, 8),
+        ] {
+            let values = bench.noise(16896 * t, 6.);
+            let halves: Vec<u8> = { values.iter() }
+                .flat_map(|&v| tenta_quant::f32_to_fp16(v).to_le_bytes())
+                .collect();
+            let widened: Vec<f32> = { halves.as_chunks::<2>().0.iter() }
+                .map(|v| tenta_quant::fp16_to_f32(u16::from_le_bytes(*v)))
+                .collect();
+            let whole = bench.buffer(&widened);
+            let narrow = bench.card.alloc(halves.len()).unwrap();
+            narrow.write(&halves).unwrap();
+            let filter = bench.noise(16896 * 4, 0.7);
+            let rates: Vec<f32> = bench.noise(96 * t, 4.).iter().map(|v| -v.abs()).collect();
+            let start = bench.noise(RECORD / 4 * runs, 0.5);
+            let [filter, rates] = [filter, rates].map(|v| bench.buffer(&v));
+            let count = Arg::U32(t as u32);
+            let forms = [&whole, &narrow];
+            let arms = forms.iter().zip([0, 1]).map(|(planes, arm)| {
+                let records = bench.buffer(&start);
+                let entries: Vec<_> = (0..runs)
+                    .map(|seat| {
+                        let [first, end] = [seat, seat + 1].map(|i| t * i / runs);
+                        let record = records.view(RECORD * seat, 16).unwrap().address();
+                        nano_run(record, [first, end - first].map(|n| n as u32))
+                    })
+                    .collect();
+                let table = bench.card.alloc(RUN * runs).unwrap();
+                table.write(entries.as_flattened()).unwrap();
+                let results = bench.buffer(&vec![0.; 1536 * t]);
+                let views = [*planes, &filter, &table, &rates, &results];
+                let grid = [nano_recurrence_rows_grid, nano_recurrence_halves_grid][arm];
+                let grid = grid(t, views.map(DeviceBuffer::len)).unwrap();
+                let places = [count, Arg::U64(0), Arg::U64(786_432)];
+                let args = [views.map(Arg::Ptr).as_slice(), &places].concat();
+                state[arm].launch(&grid, &args, None).unwrap();
+                let grid = [nano_history_rows_grid, nano_history_halves_grid][arm];
+                let grid = grid(t, [planes.len(), table.len()]).unwrap();
+                let args = [Arg::Ptr(planes), Arg::Ptr(&table), count, Arg::U64(786_432)];
+                history[arm].launch(&grid, &args, None).unwrap();
+                [records, results]
+            });
+            let [whole, narrow] = arms.collect::<Vec<_>>().try_into().ok().unwrap();
+            for (name, (one, other)) in ["records", "results"].iter().zip(whole.iter().zip(&narrow))
+            {
+                same(other, one, &format!("{name} of {t} tokens of {runs} seats"));
             }
         }
     }

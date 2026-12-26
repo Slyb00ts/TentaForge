@@ -1,10 +1,8 @@
 // =============================================================================
 // File: nano_delta.metal
 // Description: Nano GDP recurrence after normalization and rate preparation.
-// Example: compiled by NanoDelta::compile for the selected Metal device.
+// Example: compiled behind nano_correct.metal by NanoDelta::compile for the selected Metal device.
 // =============================================================================
-#include <metal_stdlib>
-using namespace metal;
 
 // Whether rows of the seat that no state holds yet run before the pass's own: a verify's, whose kept ones the state takes.
 constant uint nano_waited [[function_constant(0)]];
@@ -49,16 +47,12 @@ kernel void nano_delta_f32(device const float *mixed [[buffer(0)]],
         device const float *x = mixed + t * heads * 704;
         device const float *r = nano_waits && t < waiting ? kept + args.from + t * heads * 4
                                                           : rates + (t - waiting) * heads * 4;
-        const float decay = exp(r[h]);
-        s[0] *= decay;
-        s[1] *= decay;
+        nano_decay(s, r[h]);
         for (uint i = 0; i < 3; ++i) {
             const uint head = i * heads + h;
             const float4 key = *(device const float4 *)(x + (heads + head) * 128 + k);
             device const float *value = x + heads * 512 + head * 64 + col;
-            const float read[2] = {simd_sum(dot(s[0], key)), simd_sum(dot(s[1], key))};
-            s[0] += (r[heads + head] * (value[0] - read[0])) * key;
-            s[1] += (r[heads + head] * (value[1] - read[1])) * key;
+            nano_correct(s, key, float2(value[0], value[1]), r[heads + head]);
         }
         if (nano_waits) {
             if (t + 1 == args.stored) {
@@ -71,7 +65,7 @@ kernel void nano_delta_f32(device const float *mixed [[buffer(0)]],
             if (t < waiting) continue;
         }
         const float4 q = *(device const float4 *)(x + h * 128 + k);
-        const float y[2] = {simd_sum(dot(s[0], q)) * 0.08838834764831845f, simd_sum(dot(s[1], q)) * 0.08838834764831845f};
+        const float2 y = nano_ask(s, q);
         if (lane < 2) output[(t - waiting) * heads * 64 + row + lane] = y[lane];
     }
     if (!nano_waits) {

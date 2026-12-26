@@ -14,7 +14,8 @@ use crate::driver::{
 };
 use crate::emitter::kernels::nemochonk::block::{
     MOST_RUNS, RUN, nano_gate_rows, nano_gate_rows_grid, nano_gate_single, nano_gate_single_grid,
-    nano_history_rows, nano_history_rows_grid, nano_rates_rows, nano_rates_rows_grid,
+    nano_history_halves, nano_history_halves_grid, nano_history_rows, nano_history_rows_grid,
+    nano_rates_rows, nano_rates_rows_grid, nano_recurrence_halves, nano_recurrence_halves_grid,
     nano_recurrence_rows, nano_recurrence_rows_grid, nano_run,
 };
 use crate::emitter::kernels::nemochonk::{
@@ -76,6 +77,8 @@ pub(super) struct Recurrence {
     gate_rows: Arc<LoadedKernel>,
     /// The gate of a prompt block in binary32, where the plan coded the prompt.
     gate_single: Option<Arc<LoadedKernel>>,
+    /// The state and the history of a prompt block whose planes lie in FP16.
+    halves: Option<[Arc<LoadedKernel>; 2]>,
     work: DeviceBuffer,
     /// The runs that the tables on the card name: those of the pass, and what of them follows a kept state.
     runs: [Vec<[u8; RUN]>; 2],
@@ -156,6 +159,13 @@ impl Recurrence {
         let gate_rows = load(nano_gate_rows(target))?;
         let coded = weights.prompt().codes.is_some();
         let gate_single = coded.then(|| load(nano_gate_single(target))).transpose()?;
+        let halves = || -> Result<_, EngineError> {
+            Ok([
+                load(nano_recurrence_halves(target))?,
+                load(nano_history_halves(target))?,
+            ])
+        };
+        let halves = coded.then(halves).transpose()?;
         let work = card.alloc(WORK)?;
         let head = weights.part.is_head();
         if !head {
@@ -174,6 +184,7 @@ impl Recurrence {
             history_rows,
             gate_rows,
             gate_single,
+            halves,
             work,
             runs: [const { Vec::new() }; 2],
             given: [0; 2],
@@ -188,40 +199,53 @@ impl Recurrence {
     }
 
     /// Take the rows of a pass into the states of their seats. Bind the planes of the queries, keys and values, the filters,
-    /// the runs, the rates and the results.
+    /// the runs, the rates and the results. `halved` planes are in FP16.
     fn queue_state(
         &self,
+        halved: bool,
         views: [&DeviceView<'_>; 5],
         [matrix, history]: [Arg<'_>; 2],
         rows: usize,
     ) -> Result<(), EngineError> {
         let invalid = || EngineError::from("invalid Nano recurrence");
-        let grid = nano_recurrence_rows_grid(rows, views.map(DeviceView::len));
+        let bytes = views.map(DeviceView::len);
+        let (program, grid) = if halved {
+            let [program, _] = self.halves.as_ref().ok_or_else(invalid)?;
+            (program, nano_recurrence_halves_grid(rows, bytes))
+        } else {
+            (&self.state_rows, nano_recurrence_rows_grid(rows, bytes))
+        };
         let grid = grid.ok_or_else(invalid)?;
         let [planes, filters, runs, rates, results] = views.map(Arg::View);
         let count = Arg::U32(rows as u32);
         let args = [
             planes, filters, runs, rates, results, count, matrix, history,
         ];
-        self.state_rows.launch(&grid, &args, None).map_err(error)
+        program.launch(&grid, &args, None).map_err(error)
     }
 
     /// Take the planes and the runs of [`Self::queue_state`] into the histories behind it. The planes stay as they are until
     /// this has read them.
     fn queue_history(
         &self,
+        halved: bool,
         [planes, runs]: [&DeviceView<'_>; 2],
         history: Arg<'_>,
         rows: usize,
         stream: Option<&Stream>,
     ) -> Result<(), EngineError> {
-        let grid = nano_history_rows_grid(rows, [planes.len(), runs.len()]);
-        let grid = grid.ok_or_else(|| EngineError::from("invalid Nano history"))?;
+        let invalid = || EngineError::from("invalid Nano history");
+        let bytes = [planes, runs].map(DeviceView::len);
+        let (program, grid) = if halved {
+            let [_, program] = self.halves.as_ref().ok_or_else(invalid)?;
+            (program, nano_history_halves_grid(rows, bytes))
+        } else {
+            (&self.history_rows, nano_history_rows_grid(rows, bytes))
+        };
+        let grid = grid.ok_or_else(invalid)?;
         let count = Arg::U32(rows as u32);
         let args = [Arg::View(planes), Arg::View(runs), count, history];
-        self.history_rows
-            .launch(&grid, &args, stream)
-            .map_err(error)
+        program.launch(&grid, &args, stream).map_err(error)
     }
 
     /// The room behind the GDP work. It must not outlive this value.
@@ -309,9 +333,11 @@ impl NanoOperators {
         r.side.end()?;
         r.side.join()?;
         let [_, history] = places;
-        r.queue_state([&row.qkv, &w, &runs, &rates, &result], places, 1)?;
+        r.queue_state(false, [&row.qkv, &w, &runs, &rates, &result], places, 1)?;
         r.side.fork()?;
-        r.queue_history([&row.qkv, &runs], history, 1, r.side.stream()?.as_deref())?;
+        let on = r.side.stream()?;
+        r.queue_history(false, [&row.qkv, &runs], history, 1, on.as_deref())?;
+        drop(on);
         r.side.end()?;
         let views = [&result, &row.gate, &row.opening, &norm, &row.gated];
         let grid = nano_gate_grid(views.map(DeviceView::len)).ok_or_else(invalid)?;
@@ -379,12 +405,12 @@ impl NanoOperators {
         let [_, history] = places;
         let views = [&b.qkv, &w, &runs, &b.rates, &result];
         if !r.queue_unsure(id, views, places, tokens)? {
-            r.queue_state(views, places, tokens)?;
+            r.queue_state(b.halved, views, places, tokens)?;
             if let Some(side) = side {
                 side.fork()?;
             }
             let on = side.map(SideRoad::stream).transpose()?.flatten();
-            r.queue_history([&b.qkv, &runs], history, tokens, on.as_deref())?;
+            r.queue_history(b.halved, [&b.qkv, &runs], history, tokens, on.as_deref())?;
             drop(on);
             if let Some(side) = side {
                 side.end()?;
@@ -394,8 +420,13 @@ impl NanoOperators {
             // the rows behind the kept states go on from them, as those of another pass would
             keep()?;
             let rests = r.work.view(RESTS_AT, r.given[1] * RUN)?;
-            r.queue_state([&b.qkv, &w, &rests, &b.rates, &result], places, tokens)?;
-            r.queue_history([&b.qkv, &rests], history, tokens, None)?;
+            r.queue_state(
+                b.halved,
+                [&b.qkv, &w, &rests, &b.rates, &result],
+                places,
+                tokens,
+            )?;
+            r.queue_history(b.halved, [&b.qkv, &rests], history, tokens, None)?;
         }
         let mut args = [&result, &b.gate, &norm, &b.gated].map(Arg::View).to_vec();
         args.extend(single.map(|_| count));

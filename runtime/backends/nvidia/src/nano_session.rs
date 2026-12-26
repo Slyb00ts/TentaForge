@@ -20,7 +20,7 @@ mod recorded;
 #[path = "nano_stops.rs"]
 mod stops;
 use crate::engine::EngineError;
-use crate::nano_attention::{self, AnswerRoom, AttentionShape, POSITIONS, SeatRun};
+use crate::nano_attention::{self, AnswerRoom, AttentionShape, POSITIONS, RowOrder, SeatRun};
 use crate::nano_seats::{NanoSeatPlaces, NanoSeats, SeatMaps, fixed_bytes};
 use crate::row_staging::Uploads;
 pub(in crate::nano_arena) use head::HEAD_TOKENS;
@@ -129,6 +129,7 @@ fn attention(places: &NanoSeatPlaces, prompt: PromptShape) -> AttentionShape {
         rows: prompt.rows.max(PromptShape::ROWS.rows),
         lanes: prompt.lanes,
         ring: false,
+        units: prompt.codes.is_some(),
     }
 }
 
@@ -539,7 +540,7 @@ impl NanoSession {
         pass: impl FnOnce(&mut Self) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         self.guarded(|session| {
-            session.open(runs, &[])?;
+            session.open(runs, RowOrder::Tiles, &[])?;
             pass(session)
         })?;
         for run in runs {
@@ -551,7 +552,12 @@ impl NanoSession {
     /// Tell the card which seats the next pass has and where they stand, and lower the words that the last one may have
     /// raised. The default stream lowers them: it waits for the stream that copies them to the host, and that of the uploads
     /// does not. The pass keeps the states of `inside` before the last rows of their runs.
-    fn open(&mut self, runs: &[SeatRows<'_>], inside: &[StateKept]) -> Result<(), EngineError> {
+    fn open(
+        &mut self,
+        runs: &[SeatRows<'_>],
+        order: RowOrder,
+        inside: &[StateKept],
+    ) -> Result<(), EngineError> {
         self.scored = 0;
         self.uploads.begin()?;
         self.sparse.faults(self.rows.max(1))?.fill(0)?;
@@ -563,7 +569,7 @@ impl NanoSession {
         });
         let seats: Vec<_> = seats.collect();
         let blocks = self.seats.places().blocks;
-        self.sparse.open(&seats, blocks, &mut self.uploads)?;
+        self.sparse.open(&seats, order, blocks, &mut self.uploads)?;
         self.put_leaves()?;
         let records = seats
             .iter()
@@ -638,6 +644,14 @@ impl NanoSession {
             NanoTurn::Row
         } else {
             NanoTurn::Block(tokens)
+        }
+    }
+
+    /// How the rows of such a cut attend: a block whose products read codes has an order of its own.
+    pub(super) fn prompt_order(&self, pass: NanoTurn) -> RowOrder {
+        match (pass, self.ops.weights.prompt().codes) {
+            (NanoTurn::Block(_), Some(_)) => RowOrder::Units,
+            _ => RowOrder::Tiles,
         }
     }
 

@@ -1,10 +1,13 @@
 // =============================================================================
 // File: nano_attention.rs
 // Description: Nano's sparse attention over the seats of one card, whose cache rows lie in blocks of a shared pool.
-// Example: attention.stage(&runs, blocks)?; attention.store(&planes, &cache)?; attention.run(places, index, &cache)?;
+// Example: attention.stage(&runs, order, blocks, uploads)?; attention.store(&planes, &cache)?; attention.run(places, index, &cache)?;
 // =============================================================================
 
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::emitter::kernels::nemochonk::sparse::partial::units::{
+    nano_row_attend, nano_row_attend_grid,
+};
 use crate::emitter::kernels::nemochonk::sparse::partial::whole::{
     TILE_PEAKS, TILE_SCORES, nano_row_grids, nano_row_scores, nano_row_sums,
 };
@@ -144,12 +147,31 @@ struct Group {
     scans: Vec<Scan>,
 }
 
+/// How the rows of a pass attend. A row's bits are those of its order, whatever pass it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowOrder {
+    /// As a decode row does, and a prompt row under the exact plan.
+    Tiles,
+    /// As a prompt row under the coded plan does, on the FP16 matrix units. It leaves no scores behind.
+    Units,
+}
+
+impl RowOrder {
+    /// The bytes that a tile of a row leaves in the room of the answers.
+    const fn leaves(self) -> usize {
+        match self {
+            Self::Tiles => TILE_SCORES + TILE_PEAKS,
+            Self::Units => 0,
+        }
+    }
+}
+
 /// How many of the rows that see `visible` positions share one group, whose lists and scores take at most `room` bytes. One
 /// row always fits. The groups of a pass share its work evenly, and one of many rows is a multiple of the `blocks` that run
 /// side by side. The last group keeps all of its rows, even if they are no such multiple. The cut never moves a row's bits.
-fn gathered(visible: &[usize], room: usize, blocks: usize) -> usize {
+fn gathered(visible: &[usize], room: usize, blocks: usize, order: RowOrder) -> usize {
     let list = |n: usize| if n > PICKS { LIST } else { 0 };
-    let work = |n: usize| tiles(n) * (TILE_SCORES + TILE_PEAKS) + list(n);
+    let work = |n: usize| tiles(n) * order.leaves() + list(n);
     let rest: usize = visible.iter().copied().map(work).sum();
     let share = rest.div_ceil(rest.div_ceil(room).max(1));
     let [mut used, mut lists, mut closed, mut count] = [0; 4];
@@ -168,7 +190,7 @@ fn gathered(visible: &[usize], room: usize, blocks: usize) -> usize {
         let scored = lists + picks * LIST + 4 * (before + rows * n);
         let needs = (used + work(n)).max(scored);
         // A group stops at its share on a full launch, so that no rows of the share are cut off again.
-        let shared = used >= share && (blocks == 0 || count % blocks == 0);
+        let shared = used > 0 && used >= share && (blocks == 0 || count % blocks == 0);
         if count > 0 && (shared || needs > room) {
             break;
         }
@@ -230,11 +252,11 @@ struct Laid {
 
 /// Lay out a group of rows, each a seat and the positions that it sees: the rows of a seat lie as far apart as the last of
 /// them sees.
-fn laid(group: &[(usize, usize)]) -> Laid {
+fn laid(group: &[(usize, usize)], order: RowOrder) -> Laid {
     let mut scans: Vec<Scan> = Vec::new();
     let [mut lists, mut used] = [0; 2];
     for (row, &(seat, visible)) in group.iter().enumerate() {
-        used += tiles(visible) * (TILE_SCORES + TILE_PEAKS);
+        used += tiles(visible) * order.leaves();
         if visible <= PICKS {
             continue;
         }
@@ -270,9 +292,14 @@ fn laid(group: &[(usize, usize)]) -> Laid {
 
 /// The first `count` of `rows` as one group, or fewer where they do not fit in `room` bytes. `None` where one row does not.
 /// [`gathered`] counts so that all of them do, and a count that is wrong costs a pass some width and no request its answer.
-fn group_of(rows: &[(usize, usize)], mut count: usize, room: usize) -> Option<(usize, Laid)> {
+fn group_of(
+    rows: &[(usize, usize)],
+    mut count: usize,
+    room: usize,
+    order: RowOrder,
+) -> Option<(usize, Laid)> {
     loop {
-        let laid = laid(&rows[..count]);
+        let laid = laid(&rows[..count], order);
         if laid.bytes <= room {
             return Some((count, laid));
         }
@@ -296,6 +323,8 @@ pub(crate) struct AttentionShape {
     /// Whether the rows of a seat begin again from its first position behind the last one. Then a row sees every position,
     /// those behind its own with what stood there before.
     pub(crate) ring: bool,
+    /// Whether a pass may ask for [`RowOrder::Units`].
+    pub(crate) units: bool,
 }
 
 /// Where each part of the work starts. A list names cache rows, and every list lies in the work: the first positions of
@@ -357,6 +386,8 @@ struct Programs {
     few: [Arc<LoadedKernel>; 2],
     /// More rows, for the same bits: their scores, and their sums.
     rows: [Arc<LoadedKernel>; 2],
+    /// Any rows in the order of the units.
+    units: Option<Arc<LoadedKernel>>,
 }
 
 /// The attention of a card that holds every position of its seats. No row crosses to the host.
@@ -369,8 +400,9 @@ pub(crate) struct SeatAttention {
     tables: Vec<Vec<u32>>,
     /// Blocks that the card runs side by side at the least, one on each of its processors.
     side_by_side: usize,
-    /// The rows of the staged pass, its groups, and the runs of its rows that pick.
+    /// The rows of the staged pass, how they attend, its groups, and the runs of its rows that pick.
     rows: usize,
+    order: RowOrder,
     groups: Vec<Group>,
     picking: Vec<Range<usize>>,
 }
@@ -397,6 +429,7 @@ impl SeatAttention {
                 pick: load(index_pick)?,
                 few: [load(|target| nano_partial(target, false))?, load(fold)?],
                 rows: [load(nano_row_scores)?, load(nano_row_sums)?],
+                units: shape.units.then(|| load(nano_row_attend)).transpose()?,
             },
             work,
             shape,
@@ -404,6 +437,7 @@ impl SeatAttention {
             tables: vec![Vec::new(); shape.seats],
             side_by_side: card.info().multiprocessors as usize,
             rows: 0,
+            order: RowOrder::Tiles,
             groups: Vec::new(),
             picking: Vec::new(),
         })
@@ -464,9 +498,13 @@ impl SeatAttention {
     pub(crate) fn stage(
         &mut self,
         runs: &[SeatRun],
+        order: RowOrder,
         blocks: usize,
         uploads: &mut Uploads,
     ) -> Result<(), EngineError> {
+        if order == RowOrder::Units && self.programs.units.is_none() {
+            return Err(invalid());
+        }
         let mut rows = Vec::new();
         let mut cached = Vec::new();
         for run in runs {
@@ -496,8 +534,9 @@ impl SeatAttention {
         let mut reach = Vec::with_capacity(rows.len());
         let mut done = 0;
         while done < rows.len() {
-            let count = gathered(&seen[done..], self.at.room, self.side_by_side);
-            let (count, laid) = group_of(&rows[done..], count, self.at.room).ok_or_else(invalid)?;
+            let count = gathered(&seen[done..], self.at.room, self.side_by_side, order);
+            let group = group_of(&rows[done..], count, self.at.room, order);
+            let (count, laid) = group.ok_or_else(invalid)?;
             let mut lanes = Vec::with_capacity(count);
             let [mut records, mut picks] = [0; 2];
             for (&(seat, visible), start) in rows[done..done + count].iter().zip(laid.starts) {
@@ -536,6 +575,7 @@ impl SeatAttention {
             }
         }
         self.rows = rows.len();
+        self.order = order;
         self.groups = groups;
         Ok(())
     }
@@ -607,6 +647,9 @@ impl SeatAttention {
             if group.picks > 0 {
                 self.pick(group, index.ok_or_else(invalid)?, cache)?;
             }
+            if self.order == RowOrder::Units {
+                return self.attend(group, places, cache);
+            }
             // The room holds the records of as many rows as the shape names.
             if group.lanes.len() > SIDE_BY_SIDE.min(self.shape.lanes) {
                 self.finish(group, places, cache)
@@ -672,6 +715,27 @@ impl SeatAttention {
         let args = [&scores, &lanes, &lists, &reach, &faults].map(Arg::View);
         let grid = index_pick_grid(rows as u32).ok_or_else(invalid)?;
         self.programs.pick.launch(&grid, &args, None).map_err(error)
+    }
+
+    /// Queue the rows of a group in the order of the units.
+    fn attend(
+        &self,
+        group: &Group,
+        [queries, out]: [&DeviceView<'_>; 2],
+        cache: &CachePlanes<'_>,
+    ) -> Result<(), EngineError> {
+        let program = self.programs.units.as_ref().ok_or_else(invalid)?;
+        let lists = self.work.view(0, self.listed(group))?;
+        let lanes = self.lanes(group)?;
+        let faults = self.faults(group.rows.clone())?;
+        let [k, v, _] = &cache.planes;
+        let views = [k, v, queries, &lists, &lanes, out];
+        let [first, block] = [group.rows.start, cache.block].map(|n| n as u32);
+        let grid = nano_row_attend_grid(&group.lanes, [first, block], views.map(DeviceView::len));
+        let grid = grid.ok_or_else(invalid)?;
+        let views = views.map(Arg::View).into_iter().chain([Arg::View(&faults)]);
+        let args: Vec<_> = views.chain([first, block].map(Arg::U32)).collect();
+        program.launch(&grid, &args, None).map_err(error)
     }
 
     /// Queue the scores and then the sums of a group. The scores lie where the index scores were, which the lists have read.
@@ -770,6 +834,7 @@ mod tests {
             rows,
             lanes: 16,
             ring: false,
+            units: true,
         }
     }
 
@@ -782,28 +847,41 @@ mod tests {
     /// them: none of them has to be shortened.
     #[test]
     fn a_pass_is_a_few_groups_that_fit() {
-        let cut = |rows: &[(usize, usize)], window: usize, blocks| {
+        let ordered = |rows: &[(usize, usize)], window: usize, blocks, order| {
             let room = Places::of(shape(1, window, rows.len())).room;
             let seen: Vec<_> = rows.iter().map(|(_, visible)| *visible).collect();
             let mut done = 0;
             let mut groups = Vec::new();
             while done < rows.len() {
-                let count = gathered(&seen[done..], room, blocks);
+                let count = gathered(&seen[done..], room, blocks, order);
                 assert!(count > 0);
-                let fits = laid(&rows[done..done + count]).bytes <= room;
+                let fits = laid(&rows[done..done + count], order).bytes <= room;
                 assert!(fits, "{count} rows from {}", seen[done]);
                 groups.push(count);
                 done += count;
             }
             groups
         };
+        let cut = |rows: &[(usize, usize)], window: usize, blocks| {
+            let _ = ordered(rows, window, blocks, RowOrder::Units);
+            ordered(rows, window, blocks, RowOrder::Tiles)
+        };
         let run = |first, rows| run(0, first, rows);
         assert_eq!(cut(&run(0, 1024), 8192, 1).len(), 3);
+        // The order of the units needs room for the lists and the index scores alone.
+        let room = Places::of(shape(1, 8192, 2048)).room;
+        let units = |first: usize| {
+            let seen: Vec<_> = (first + 1..=first + 2048).collect();
+            gathered(&seen, room, 48, RowOrder::Units)
+        };
+        assert_eq!([units(0), units(6144)], [2048, 480]);
         assert_eq!(
             cut(&run(7168, 1024), 8192, 48),
             [vec![96; 10], vec![64]].concat()
         );
         // Seats at every depth in one pass of decode rows.
+        // A second chunk whose rows fit one by one, but not as far apart as the last of them needs.
+        assert!(ordered(&run(2048, 953), 16384, 48, RowOrder::Units).len() > 1);
         let mixed: Vec<_> = (0..32).map(|seat| (seat, 1 + seat * 1000)).collect();
         assert_eq!(cut(&mixed, 1 << 15, 48), [32]);
         let deep: Vec<_> = (0..32).map(|seat| (seat, 1 << 20)).collect();
@@ -866,15 +944,20 @@ mod tests {
             // The room of a card, and one that the widest row fills alone.
             for bytes in [at.room, alone(first + 2048)] {
                 assert!(room(bytes).takes(first, 2048));
-                let mut done = 0;
-                while done < rows.len() {
-                    let (count, group) = group_of(&rows[done..], rows.len() - done, bytes).unwrap();
-                    assert!((1..=rows.len() - done).contains(&count) && group.bytes <= bytes);
-                    done += count;
+                for order in [RowOrder::Tiles, RowOrder::Units] {
+                    let mut rest = &rows[..];
+                    while !rest.is_empty() {
+                        let (count, group) = group_of(rest, rest.len(), bytes, order).unwrap();
+                        assert!((1..=rest.len()).contains(&count) && group.bytes <= bytes);
+                        rest = &rest[count..];
+                    }
                 }
             }
             let short = 4 * (first + 2048).max(PICKS);
-            assert!(!room(short).takes(first, 2048) && group_of(&rows[..1], 1, 4).is_none());
+            assert!(
+                !room(short).takes(first, 2048)
+                    && group_of(&rows[..1], 1, 4, RowOrder::Tiles).is_none()
+            );
         }
         assert!(!room(at.room).takes(window - 1, 2) && !room(at.room).takes(0, 0));
         assert!(!room(at.room).takes(usize::MAX, 1));
@@ -1022,9 +1105,9 @@ mod tests {
             }
         }
         // The finished rows and the fault words of a pass over some of the inputs.
-        let mut answer = |runs: &[SeatRun], from: usize| {
+        let mut answer = |order: RowOrder, runs: &[SeatRun], from: usize| {
             uploads.begin().unwrap();
-            attention.stage(runs, BLOCKS, &mut uploads).unwrap();
+            attention.stage(runs, order, BLOCKS, &mut uploads).unwrap();
             let rows = attention.rows();
             let place = |buffer: &'_ DeviceBuffer, width: usize| {
                 buffer.alias(from * width, rows * width).unwrap()
@@ -1051,7 +1134,7 @@ mod tests {
             faults.fill(0).unwrap();
             let found = floats(out);
             // What the definition makes of the records of a row alone, at the positions that it read.
-            let defined = (rows == 1).then(|| {
+            let defined = (rows == 1 && order == RowOrder::Tiles).then(|| {
                 let group = &attention.groups[0];
                 let [selected, _, list, _] = group.lanes[0].map(|n| n as usize);
                 let read =
@@ -1090,14 +1173,27 @@ mod tests {
             vec![run(0, 4000, 1), run(1, 0, 1), run(2, 2047, 1)],
             vec![run(1, 2046, SIDE_BY_SIDE + 1)],
         ];
-        for runs in passes {
-            let (block, raised, _) = answer(&runs, 0);
+        for runs in &passes {
+            let (block, raised, _) = answer(RowOrder::Tiles, runs, 0);
             assert!(raised.iter().all(|word| *word == 0));
+            // In the order of the units a row has bits of its own, near those of the other order.
+            let (units, raised, _) = answer(RowOrder::Units, runs, 0);
+            assert!(raised.iter().all(|word| *word == 0));
+            let off = |square: fn(f32, f32) -> f64| {
+                let pairs = units.iter().zip(&block);
+                pairs.map(|(a, b)| square(*a, *b)).sum::<f64>()
+            };
+            let far = off(|a, b| f64::from(a - b).powi(2)) / off(|_, b| f64::from(b).powi(2));
+            assert!(far.sqrt() < 2e-3, "the orders differ by {}", far.sqrt());
             let rows = runs
                 .iter()
                 .flat_map(|r| (0..r.rows).map(|i| run(r.seat, r.first + i, 1)));
             for (i, own) in rows.enumerate() {
-                let (alone, raised, defined) = answer(&[own], i);
+                let (alone, raised, _) = answer(RowOrder::Units, &[own], i);
+                assert_eq!(raised, [0]);
+                let found = &units[i * QUERY / 4..][..QUERY / 4];
+                assert!(bits(found) == bits(&alone), "unit row {i}");
+                let (alone, raised, defined) = answer(RowOrder::Tiles, &[own], i);
                 assert_eq!(raised, [0]);
                 let found = &block[i * QUERY / 4..][..QUERY / 4];
                 assert!(alone.iter().any(|v| *v != 0.));
@@ -1108,12 +1204,15 @@ mod tests {
         }
         // A query of the index that is no number, which only the rows that pick read.
         let runs = [run(0, 2046, 4), run(1, 2060, 3)];
-        let (healthy, ..) = answer(&runs, 0);
-        for bad in [1, 3, 5] {
+        for (order, bad) in [RowOrder::Tiles, RowOrder::Units]
+            .into_iter()
+            .flat_map(|order| [1, 3, 5].map(|bad| (order, bad)))
+        {
+            let (healthy, ..) = answer(order, &runs, 0);
             let place = inputs[1].view(bad * INDEX_QUERY + 77 * 4, 4).unwrap();
             let before = floats(&place);
             place.write(&f32::NAN.to_le_bytes()).unwrap();
-            let (found, raised, _) = answer(&runs, 0);
+            let (found, raised, _) = answer(order, &runs, 0);
             place.write(&bytes(&before)).unwrap();
             let read = |row: usize| bad == row && row >= 2;
             for (row, word) in raised.iter().enumerate() {

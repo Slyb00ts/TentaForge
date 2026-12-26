@@ -114,6 +114,16 @@ pub(super) struct NanoFeed {
     pub(super) write: StreamsWrite,
 }
 
+impl NanoFeed {
+    /// The first matrix its rows go through.
+    pub(super) const fn up(&self) -> NanoPlace {
+        match &self.branch {
+            NanoBranch::Dense([up, _]) => *up,
+            NanoBranch::Routed(own) => own.shared[0],
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PlannedBlock {
     pub(super) read: StreamsRead,

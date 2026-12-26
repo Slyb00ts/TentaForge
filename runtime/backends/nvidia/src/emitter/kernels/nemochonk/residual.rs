@@ -12,6 +12,7 @@
 //! has the same bits alone and inside any block.
 
 use super::block::MOST_TOKENS;
+use super::int8::{Int8Codes, code_block, place};
 use super::serial::{Add, Real, emit_serial_sum};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -25,6 +26,9 @@ const LATENT: u32 = EXPERT_WIDTH as u32;
 /// coefficients and then three update gains.
 pub const NANO_READ_BYTES: usize = 16 + 4 * HIDDEN as usize;
 pub const NANO_WRITE_BYTES: usize = 48;
+/// Bytes of a hidden row in FP16, and of one in codes.
+pub const HALF_ROW: usize = 2 * HIDDEN as usize;
+pub const CODE_ROW: usize = Int8Codes::Eight.row_bytes(HIDDEN as usize);
 /// Bytes of one token in the packet of [`nano_latent`]: ten gate weights, ten
 /// row indices and room for ten peer rows. The weights and indices of every
 /// token come before the first peer row.
@@ -71,6 +75,48 @@ pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<L
     (turns && bytes == needs).then_some(shape)
 }
 
+/// [`nano_residual_grid`] of the turn that leaves its rows in codes: the same views, the second row in FP16, and behind them
+/// the codes of either row and a word a token.
+pub fn nano_coded_residual_grid(
+    bytes: [usize; 10],
+    terms: u32,
+    reads: u32,
+) -> Option<LaunchConfig> {
+    let [
+        streams,
+        update,
+        extra,
+        write,
+        read,
+        row,
+        kept,
+        codes,
+        kept_codes,
+        raised,
+    ] = bytes;
+    let grid = nano_residual_grid(
+        [streams, update, extra, write, read, row, row],
+        terms,
+        reads,
+    )?;
+    let tokens = grid.grid[0] as usize;
+    let rows =
+        [kept, codes, kept_codes, raised] == [HALF_ROW, CODE_ROW, CODE_ROW, 4].map(|n| n * tokens);
+    (rows && reads > 0).then_some(grid)
+}
+
+/// What the program of a turn leaves of the rows that it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnRows {
+    /// Both in FP32.
+    Whole,
+    /// What a prompt's products read: the first in codes, and in FP32 where the turn is asked to, the second in codes and in
+    /// FP16. The codes are those of `int8_rows` over the FP32 row, bit for bit. Bind the codes of the first row, those of the
+    /// second and the words of the tokens behind the other views, and behind the counts whether to leave the first row in FP32.
+    /// A token whose rows the host would refuse, or whose second row FP16 cannot hold, raises its word too.
+    Coded,
+}
+
 /// Apply one operator update to the three residual streams of every token and
 /// read the rows that the next operators start from. Bind the streams as
 /// [tokens,3,3072] and the updates and rows as [tokens,3072]. The records are
@@ -89,14 +135,27 @@ pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<L
 /// read for two terms only and the second row is written for two reads only.
 /// # Errors
 /// Invalid PTX or unsupported target.
-pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_residual")?;
+pub fn nano_residual(target: Target, leaves: TurnRows) -> Result<PtxKernel, EmitError> {
+    let coded = leaves == TurnRows::Coded;
+    let name = if coded {
+        "nano_residual_coded"
+    } else {
+        "nano_residual"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([512, 1, 1])?;
     k.shared(LINES_AT + 2 * LINES, 0);
-    for name in ["streams", "update", "extra", "write", "read", "row", "kept"] {
+    let views = ["streams", "update", "extra", "write", "read", "row", "kept"];
+    let more = ["codes", "kept_codes", "raised"]
+        .into_iter()
+        .filter(|_| coded);
+    for name in views.into_iter().chain(more) {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["terms", "reads"] {
+    for name in ["terms", "reads", "whole"]
+        .into_iter()
+        .take(if coded { 3 } else { 2 })
+    {
         k.param(name, ArgKind::U32)?;
     }
     let streams = k.ld_param("streams")?;
@@ -131,11 +190,22 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.eq.u32 {leads}, {token}, 0;"));
     k.line(format!("mad.wide.u32 {gains}, {lane}, 4, {read};"));
     k.line(format!("mov.u32 {token}, %ctaid.x;"));
-    for (p, rows) in [(streams, 3), (update, 1), (extra, 1), (row, 1), (kept, 1)] {
-        let pitch = 4 * HIDDEN * rows;
+    // Bytes of a value of the second row.
+    let size = if coded { 2 } else { 4 };
+    for (p, rows, size) in [
+        (streams, 3, 4),
+        (update, 1, 4),
+        (extra, 1, 4),
+        (row, 1, 4),
+        (kept, 1, size),
+    ] {
+        let pitch = size * HIDDEN * rows;
         k.line(format!("mad.wide.u32 {p}, {token}, {pitch}, {p};"));
-        k.line(format!("mad.wide.u32 {p}, {lane}, 4, {p};"));
+        k.line(format!("mad.wide.u32 {p}, {lane}, {size}, {p};"));
     }
+    let codes = coded
+        .then(|| coded_places(&mut k, lane, token))
+        .transpose()?;
     k.line(format!("setp.eq.u32 {none}, {terms}, 0;"));
     k.line(format!("setp.eq.u32 {both}, {terms}, 2;"));
     k.line(format!("setp.eq.u32 {keeps}, {terms}, {NANO_KEEP};"));
@@ -267,12 +337,36 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("mul.rn.f32 {v}, {v}, {};", norms[r][i]));
             k.line(format!("testp.finite.f32 {test}, {v};"));
             k.line(format!("and.pred {good}, {good}, {test};"));
-            k.line(format!("st.global.f32 [{out}+{}], {v};", 2048 * i));
+            let Some(codes) = &codes else {
+                k.line(format!("st.global.f32 [{out}+{}], {v};", 2048 * i));
+                continue;
+            };
+            if r == 0 {
+                let whole = codes.whole;
+                k.line(format!("@{whole} st.global.f32 [{out}+{}], {v};", 2048 * i));
+            } else {
+                let half = k.reg(RegClass::B16);
+                k.line(format!("abs.f32 {part}, {v};"));
+                k.line(format!(
+                    "setp.lt.f32.and {good}, {part}, 0f477ff000, {good};"
+                ));
+                k.line(format!("cvt.rn.f16.f32 {half}, {v};"));
+                k.line(format!("st.global.b16 [{out}+{}], {half};", 1024 * i));
+            }
+            // The 32 lanes of a warp have a block of columns.
+            code_block(&mut k, *v, codes.rows[r], [512 * i, 64 * i], leads);
         }
     }
     k.label("check_rows")?;
     k.line(format!("mov.f32 {part}, 0f7fc00000;"));
     k.line(format!("@!{good} st.global.f32 [{streams}], {part};"));
+    if let Some(codes) = &codes {
+        k.line(format!("mov.u32 {token}, 1;"));
+        k.line(format!(
+            "@!{good} st.global.b32 [{}], {token};",
+            codes.raised
+        ));
+    }
     k.label("left_streams")?;
     k.line("ret;");
     k.label("keep_streams")?;
@@ -281,6 +375,44 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.line("bra read_streams;");
     k.finish()
+}
+
+/// Where a lane of [`TurnRows::Coded`] leaves its codes.
+struct CodedPlaces {
+    /// Of either row: the lane's first code, and its warp's first scale.
+    rows: [[Reg; 2]; 2],
+    /// The word of the token.
+    raised: Reg,
+    /// Whether the first row is left in FP32 too.
+    whole: Reg,
+}
+
+fn coded_places(k: &mut KernelBuilder, lane: Reg, token: Reg) -> Result<CodedPlaces, EmitError> {
+    let raised = k.ld_param("raised")?;
+    let asked = k.ld_param("whole")?;
+    let whole = k.reg(RegClass::Pred);
+    let block = k.reg(RegClass::B32);
+    k.line(format!("setp.ne.u32 {whole}, {asked}, 0;"));
+    k.line(format!("shr.u32 {block}, {lane}, 5;"));
+    k.line(format!("mad.wide.u32 {raised}, {token}, 4, {raised};"));
+    let at = place(k, lane);
+    let mut row = |name: &str| -> Result<[Reg; 2], EmitError> {
+        let codes = k.ld_param(name)?;
+        let scales = k.reg(RegClass::B64);
+        k.line(format!(
+            "mad.wide.u32 {codes}, {token}, {CODE_ROW}, {codes};"
+        ));
+        k.line(format!("mad.wide.u32 {scales}, {block}, 4, {codes};"));
+        k.line(format!("add.u64 {scales}, {scales}, {HIDDEN};"));
+        k.line(format!("mad.wide.u32 {codes}, {at}, 1, {codes};"));
+        Ok([codes, scales])
+    };
+    let rows = [row("codes")?, row("kept_codes")?];
+    Ok(CodedPlaces {
+        rows,
+        raised,
+        whole,
+    })
 }
 
 /// Shared bytes that the lanes of one warp hand over in [`emit_serial_scale`].

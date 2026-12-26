@@ -25,6 +25,7 @@ use crate::emitter::kernels::elementwise::emit_exp_of_number;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+pub mod units;
 pub mod whole;
 
 /// Heads of one warp, and warps of one block.

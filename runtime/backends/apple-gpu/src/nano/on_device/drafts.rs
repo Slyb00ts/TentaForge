@@ -246,11 +246,10 @@ impl<'s> Pass<'s> {
             ..own.write
         };
         let joined = wrote(begins, vec![wide::UPDATE], ATTENTION_READ);
-        let reads = Self::asks(own, DRAFTING);
+        let reads = self.asks(own, DRAFTING);
         lane.push_back(vec![self.advance(all, Some(joined), reads, self.kind)]);
         let begins = lane.len();
         let [q, k, v, _] = sparse.project;
-        ready(&mut lane, self.codes(wide::INPUT_HALF, [q, k, v], all));
         let mut project = Vec::new();
         for (part, out) in [(q, wide::QUERY_ROWS), (k, wide::KEY), (v, wide::VALUE)] {
             // no row that only joins a ring asks it
@@ -306,14 +305,16 @@ impl<'s> Pass<'s> {
         let slots = [wide::ATTENDED_HALF, wide::UPDATE];
         ready(&mut lane, own.codes(slots[0], [sparse.output], own.rows()));
         lane.push_back(own.through(sparse.output, slots, UnitAnswer::Sums, own.rows()));
-        let read = |reading, slot, at| Asking {
+        let read = |reading, slot, at, codes| Asking {
             reading,
             slot,
             at: 0,
             site: at,
+            codes,
         };
         let attended = wrote(plan.block.write, vec![wide::UPDATE], ATTENTION_WRITE);
-        let reading = read(feed.read, wide::FEED_HALF, site(DRAFTING, FEED_READ));
+        let codes = own.left([feed.up()], asked);
+        let reading = read(feed.read, wide::FEED_HALF, site(DRAFTING, FEED_READ), codes);
         let rows = own.rows();
         lane.push_back(vec![own.advance(
             rows,
@@ -323,7 +324,12 @@ impl<'s> Pass<'s> {
         )]);
         let slots = own.feed(&mut lane, feed, asked);
         let fed = wrote(feed.write, slots, FEED_WRITE);
-        let reading = read(plan.readout, wide::INPUT_HALF, site(DRAFTING, FEED_WRITE));
+        let reading = read(
+            plan.readout,
+            wide::INPUT_HALF,
+            site(DRAFTING, FEED_WRITE),
+            None,
+        );
         let last = own.advance(rows, Some(fed), vec![reading], own.kind);
         ([lane, beside], vec![last])
     }

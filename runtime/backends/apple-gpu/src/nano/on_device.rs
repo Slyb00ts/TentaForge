@@ -44,9 +44,9 @@ use crate::engine::picks::{PickBuffers, StagedPicks, SuppressedList, encode_pick
 use crate::error::MetalError;
 use crate::kernels::{NanoDeltaWaits, PickKernels};
 use crate::nano_price::{
-    BLOCKS, CHANNELS, LIMIT, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS,
-    ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, VOCABULARY, coded_type, extents,
-    wide, wide_bytes,
+    BLOCKS, CHANNELS, LIMIT, MODEL_WIDTH, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS,
+    RECURRENT_HEADS, ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, VOCABULARY,
+    coded_type, extents, wide, wide_bytes,
 };
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -64,7 +64,7 @@ use super::plan::{
     Sparse, StreamsRead, StreamsWrite,
 };
 use super::products::{Inputs, NanoTiles, Run};
-use super::rows::{Waits, rows_at, rows_at_mut};
+use super::rows::{Recurring, WALKED, Waits, rows_at, rows_at_mut};
 use super::turns::{
     Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, Stated, coder_grid, listed,
     shared_grid, tallest,
@@ -435,6 +435,8 @@ struct Asking {
     slot: usize,
     at: usize,
     site: u32,
+    /// The codes the products of these rows read, where they read any.
+    codes: Option<CodedRows>,
 }
 
 impl<'s> Pass<'s> {
@@ -553,20 +555,33 @@ impl<'s> Pass<'s> {
         })]
     }
 
-    /// The codes of some rows of a slot, for the products of [`Self::through`] by `parts`: nothing where none of them reads
-    /// codes, or for one row, which its products code themselves.
+    /// The matrix of `parts` whose products of `count` rows read codes, and what codes them: none where none of them does, or
+    /// for few rows, which their products code themselves.
+    fn coding<const N: usize>(
+        self,
+        parts: [NanoPlace; N],
+        count: usize,
+    ) -> Option<(&'s NanoCoded, NanoPlace)> {
+        let units = |part: &NanoPlace| !CodedForm::of_rows(*part, count).on_vectors();
+        let mut own = parts.into_iter().filter(units);
+        own.find_map(|part| Some((self.coded_by(part)?, part)))
+    }
+
+    /// The codes a step that writes `count` rows leaves beside them for the products by `parts`.
+    fn left<const N: usize>(self, parts: [NanoPlace; N], count: usize) -> Option<CodedRows> {
+        let (_, part) = self.coding(parts, count)?;
+        Some(CodedRows::halves(part, count))
+    }
+
+    /// The codes of some rows of a slot, for the products of [`Self::through`] by `parts`, where the step that wrote the rows
+    /// did not leave them ([`Self::left`]).
     fn codes<const N: usize>(
         self,
         slot: usize,
         parts: [NanoPlace; N],
         rows: Rows,
     ) -> Vec<Build<'s>> {
-        let units = |part: &NanoPlace| !CodedForm::of_rows(*part, rows.count).on_vectors();
-        let part = parts.into_iter().filter(units);
-        let own = part
-            .filter_map(|part| Some((self.coded_by(part)?, part)))
-            .next();
-        let code = own.map(|(own, part)| {
+        let code = self.coding(parts, rows.count).map(|(own, part)| {
             build(move |set| {
                 let ([], [room]) = set.slots([], [slot])?;
                 let lie = (rows.first * part.width * 4, codes_at(part.width, 1));
@@ -623,6 +638,7 @@ impl<'s> Pass<'s> {
                     out,
                     at: own.at,
                     site: own.site,
+                    codes: own.codes.map(|own| (own, codes_at(MODEL_WIDTH, 1))),
                 })
             });
             let advanced = wrote.map(|own| Advanced {
@@ -642,18 +658,30 @@ impl<'s> Pass<'s> {
         })
     }
 
-    /// What a block reads before its two lanes.
-    fn asks(own: &PlannedBlock, block: usize) -> Vec<Asking> {
-        let reads = |reading, slot, operation| Asking {
+    /// What a block reads before its two lanes, every row of the pass.
+    fn asks(self, own: &PlannedBlock, block: usize) -> Vec<Asking> {
+        let reads = |reading, slot, operation, codes| Asking {
             reading,
             slot,
             at: 0,
             site: site(block, operation),
+            codes,
         };
-        let mut asked = vec![reads(own.read, wide::INPUT_HALF, ATTENTION_READ)];
+        let codes = match &own.attention {
+            NanoAttention::Recurrent(own) => {
+                let [q, k, v, _, _, gate] = own.project;
+                self.left([q, k, v, gate], self.count)
+            }
+            NanoAttention::Sparse(own) => {
+                let [q, k, v, _] = own.project;
+                self.left([q, k, v], self.count)
+            }
+        };
+        let mut asked = vec![reads(own.read, wide::INPUT_HALF, ATTENTION_READ, codes)];
         if let Some(routed) = own.routed() {
             // the experts read the streams before the attention's update reaches them
-            asked.push(reads(routed.read, wide::SHORTCUT_HALF, EXPERT_READ));
+            let codes = self.left([routed.reduce], self.count);
+            asked.push(reads(routed.read, wide::SHORTCUT_HALF, EXPERT_READ, codes));
         }
         asked
     }
@@ -662,7 +690,7 @@ impl<'s> Pass<'s> {
     /// head multiplies, as `f32`.
     fn leaves(self, plan: &NanoPlan, block: usize, asked: Rows, wrote: Wrote) -> Vec<Build<'s>> {
         if let Some(next) = plan.blocks.get(block + 1) {
-            let behind = Self::asks(next, block + 1);
+            let behind = self.asks(next, block + 1);
             return vec![self.advance(asked, Some(wrote), behind, self.kind)];
         }
         let own = |&Heads { rows, at }: &Heads| {
@@ -673,6 +701,7 @@ impl<'s> Pass<'s> {
                 slot: wide::INPUT_HALF,
                 at,
                 site: site(BLOCKS, 0),
+                codes: None,
             };
             self.advance(rows, Some(wrote), vec![head], RowKind::Decode)
         };
@@ -691,10 +720,6 @@ impl<'s> Pass<'s> {
     ) {
         let rows = self.count;
         let [q, k, v, beta, alpha, gate] = own.project;
-        ready(
-            lane,
-            self.codes(wide::INPUT_HALF, [q, k, v, gate], self.rows()),
-        );
         let mut project = Vec::new();
         // the few rows of the rates' matrices go first: behind the others the device would wait for them alone
         for (part, out) in [(beta, wide::BETA), (alpha, wide::ALPHA)] {
@@ -710,6 +735,22 @@ impl<'s> Pass<'s> {
             project.extend(self.through(part, slots, UnitAnswer::Sums, self.rows()));
         }
         lane.push_back(project);
+        let slots = [wide::ATTENDED_HALF, wide::UPDATE];
+        // a decode round waits for each of its steps, so the few rows of its seats take theirs in one
+        let few = |seat: &SeatRows| seat.walked().len() <= WALKED;
+        if self.kind == RowKind::Decode && self.seats.iter().all(few) {
+            // the codes of a slot's rows begin with the first one a product reads
+            let asked_first = asked.is_some_and(|own| own.first == 0);
+            let codes = asked.filter(|_| asked_first);
+            let codes = codes.and_then(|asked| self.left([own.output], asked.count));
+            lane.push_back(self.a_seat(|seat| self.recurrence(seat, own, at, codes)));
+            let Some(asked) = asked else { return };
+            if codes.is_none() {
+                ready(lane, self.codes(slots[0], [own.output], asked));
+            }
+            lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
+            return;
+        }
         let mut mix = self.a_seat(|seat| self.convolution(seat, own, at));
         mix.push(build(move |set| {
             let (inputs, [rates]) = set.slots([wide::ALPHA, wide::BETA], [wide::RATES])?;
@@ -728,7 +769,6 @@ impl<'s> Pass<'s> {
             let watch = (self.kind == RowKind::Prompt).then_some((status, site));
             self.parts.rows.gate(rows, inputs, norm, out, watch)
         })]);
-        let slots = [wide::ATTENDED_HALF, wide::UPDATE];
         ready(lane, self.codes(slots[0], [own.output], asked));
         lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
     }
@@ -755,6 +795,53 @@ impl<'s> Pass<'s> {
                 set.slots(INPUTS, [history, wide::MIXED, kept])?;
             let waits = Some((waits, Waits::channels(kept, at)?));
             rows.convolution(placed, inputs, weights, history, (mixed, seat.mixed), waits)
+        })
+    }
+
+    /// A seat's few rows through the whole recurrence of its `at`th recurrent block, from their projections to the gated row,
+    /// which it leaves in `codes` too.
+    fn recurrence(
+        self,
+        seat: SeatRows,
+        own: &'s Recurrent,
+        at: usize,
+        codes: Option<CodedRows>,
+    ) -> Build<'s> {
+        let [matrix, history] = seat.state(at);
+        let codes = codes.map(|own| (own, codes_at(RECURRENT_HEADS * 64, 1)));
+        build(move |set| {
+            const INPUTS: [usize; 6] = [
+                wide::QUERY_ROWS,
+                wide::KEY,
+                wide::VALUE,
+                wide::ALPHA,
+                wide::BETA,
+                wide::GATE,
+            ];
+            let reads = Recurring {
+                convolution: own.convolution.view(self.arena)?,
+                bias: own.bias.view(self.arena)?,
+                decay: own.decay.view(self.arena)?,
+                norm: own.norm.view(self.arena)?,
+            };
+            let (rows, placed) = (&self.parts.rows, seat.span.placed());
+            let Some((waits, kept)) = seat.waiting() else {
+                let (inputs, [matrix, history, out]) =
+                    set.slots(INPUTS, [matrix, history, wide::ATTENDED_HALF])?;
+                let state = [matrix, history];
+                return rows.recurrence(placed, inputs, reads, state, (out, codes), None);
+            };
+            let (inputs, [matrix, history, out, kept]) =
+                set.slots(INPUTS, [matrix, history, wide::ATTENDED_HALF, kept])?;
+            let waits = Some((waits, Waits::block(kept, at)?));
+            rows.recurrence(
+                placed,
+                inputs,
+                reads,
+                [matrix, history],
+                (out, codes),
+                waits,
+            )
         })
     }
 
@@ -798,7 +885,6 @@ impl<'s> Pass<'s> {
     fn sparse(self, lane: &mut Lane<'s>, own: &'s Sparse, at: usize, site: u32) {
         let listed = self.seats.iter().any(|seat| seat.listed());
         let [q, k, v, index] = own.project;
-        ready(lane, self.codes(wide::INPUT_HALF, [q, k, v], self.rows()));
         let mut project = Vec::new();
         // a prompt's queries go to the matrix units
         let asks = match self.kind {
@@ -1119,10 +1205,6 @@ impl<'s> Pass<'s> {
     /// **The routed experts, from SHORTCUT_HALF to EXPANDED.**
     fn experts(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
         let rows = self.count;
-        ready(
-            lane,
-            self.codes(wide::SHORTCUT_HALF, [own.reduce], self.rows()),
-        );
         let slots = [wide::SHORTCUT_HALF, wide::LATENT];
         let mut asked = self.through(own.reduce, slots, UnitAnswer::Sums, self.rows());
         let slots = [wide::SHORTCUT_HALF, wide::ROUTER];
@@ -1223,6 +1305,7 @@ impl<'s> Pass<'s> {
             slot: wide::FEED_HALF,
             at: 0,
             site: site(block, FEED_READ),
+            codes: self.left([feed.up()], asked.count),
         };
         lane.push_back(vec![self.advance(
             asked,
@@ -1253,7 +1336,6 @@ impl<'s> Pass<'s> {
         };
         let rows = Rows { first: 0, count };
         let sides = [wide::FEED_HALF, between];
-        ready(lane, self.codes(sides[0], [up], rows));
         lane.push_back(self.through(up, sides, UnitAnswer::Activations, rows));
         let sides = [between, wide::SHARED];
         ready(lane, self.codes(sides[0], [down], rows));
@@ -1551,7 +1633,7 @@ fn walk<'s>(
 ) -> AppleResult<(f64, usize)> {
     let plan = &pass.parts.plan;
     let mut batch = device.batch_with(room, true)?;
-    let reads = Pass::asks(&plan.blocks[from], from).into_iter();
+    let reads = pass.asks(&plan.blocks[from], from).into_iter();
     encode(
         &mut batch,
         reads.map(|own| pass.advance(pass.rows(), None, vec![own], pass.kind)),

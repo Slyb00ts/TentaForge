@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano/rows.rs
 // Description: The NemoChonk Nano kernels between products, a dispatch a call: the residual streams, the recurrent
-//              block's convolution, rates and gate, and the experts' sum.
+//              block's convolution, rates and gate, or its whole recurrence, and the experts' sum.
 // Example: let job = rows.read(count, streams, reading.mix, gain, site, [out, status])?;
 // =============================================================================
 
@@ -16,6 +16,7 @@ use crate::nano_price::{
     ROUTE_PICKS, STREAMS, WAITING_BLOCK_BYTES, WAITING_RATES_AT, WAITING_ROWS,
 };
 
+use super::coded::CodedRows;
 use super::plan::StreamsWrite;
 use super::words;
 
@@ -112,10 +113,25 @@ impl Waits {
         let first = at * WAITING_BLOCK_BYTES + WAITING_RATES_AT;
         MetalViewMut::new(room, first, WAITING_BLOCK_BYTES - WAITING_RATES_AT)
     }
+
+    /// Both of them.
+    pub(super) fn block(room: &mut MetalBuffer, at: usize) -> Result<MetalViewMut<'_>, MetalError> {
+        MetalViewMut::new(room, at * WAITING_BLOCK_BYTES, WAITING_BLOCK_BYTES)
+    }
 }
 
 /// The rows a SIMD group of the convolution takes one behind another in a pass of more; to the same bits however many.
 pub(super) const RUN: usize = 8;
+/// The most rows, those that wait among them, that [`NanoRows::recurrence`] takes: it walks them one behind another.
+pub(super) const WALKED: usize = 10;
+
+/// What a recurrent block reads beside its rows, in the arena.
+pub(super) struct Recurring<'a> {
+    pub(super) convolution: MetalView<'a>,
+    pub(super) bias: MetalView<'a>,
+    pub(super) decay: MetalView<'a>,
+    pub(super) norm: MetalView<'a>,
+}
 
 pub(super) struct NanoRows {
     read: MetalPipeline,
@@ -126,6 +142,9 @@ pub(super) struct NanoRows {
     /// A pass of more than [`RUN`] rows, none of which waits.
     convolution_runs: MetalPipeline,
     rates: MetalPipeline,
+    /// The convolution, the rates, the delta rule and the gate of a few rows, without rows that wait and with them.
+    /// Then without the codes of the gated rows, and with them.
+    recurrence: [[MetalPipeline; 2]; 2],
     /// In `f32`, or in FP16.
     gate: [MetalPipeline; 2],
     latent: MetalPipeline,
@@ -137,6 +156,8 @@ impl NanoRows {
     /// A device that compiles no such kernel, or not at the threads its groups have.
     pub(super) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
         let library = device.compile(concat!(
+            include_str!("../nano_correct.metal"),
+            "\n",
             include_str!("../nano_math.metal"),
             "\n",
             include_str!("../nano_rows.metal")
@@ -153,6 +174,10 @@ impl NanoRows {
             }
             Ok(pipeline)
         };
+        let recurrence = |waits| {
+            let own = |codes| kernel("nano_recurrent_rows", &[0, waits, codes], 1024);
+            Ok::<_, MetalError>([own(0)?, own(1)?])
+        };
         Ok(Self {
             read: kernel("nano_read_rows", &[], 256)?,
             write: kernel("nano_write_rows", &[], 32)?,
@@ -163,6 +188,7 @@ impl NanoRows {
             ],
             convolution_runs: kernel("nano_convolution_runs", &[], 128)?,
             rates: kernel("nano_rates_rows", &[], 32)?,
+            recurrence: [recurrence(0)?, recurrence(1)?],
             gate: [
                 kernel("nano_gate_rows", &[0], 32)?,
                 kernel("nano_gate_rows", &[1], 32)?,
@@ -343,6 +369,106 @@ impl NanoRows {
             ],
             [rows * 4 * RECURRENT_HEADS / 32, 1, 1],
             [32, 1, 1],
+        ))
+    }
+
+    /// **[`Self::convolution`], [`Self::rates`], the delta rule and [`Self::gate`] over a few `rows` of a seat in one step**, in
+    /// `f32` and bit for bit: `inputs` are the rows' `q`, `k`, `v`, `alpha`, `beta` and gate, `state` the seat's matrix and its
+    /// history.
+    pub(super) fn recurrence<'a>(
+        &'a self,
+        rows: Range<usize>,
+        inputs: [&'a MetalBuffer; 6],
+        own: Recurring<'a>,
+        [matrix, history]: [&'a mut MetalBuffer; 2],
+        (out, codes): (&'a mut MetalBuffer, Option<(CodedRows, usize)>),
+        waits: Option<(Waits, MetalViewMut<'a>)>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_recurrent_rows";
+        const HEADS: usize = RECURRENT_HEADS;
+        const PLANE: usize = WAITING_ROWS * 4 * HEADS;
+        let Waits {
+            waiting,
+            stored,
+            side,
+        } = waits.as_ref().map_or(
+            Waits {
+                stored: rows.len(),
+                ..Waits::default()
+            },
+            |own| own.0,
+        );
+        let walked = waiting + rows.len();
+        if !(1..=WALKED).contains(&walked) {
+            return Err(MetalError::InvalidShape {
+                kernel: NAME,
+                reason: format!("{walked} rows, a step takes 1 to {WALKED}"),
+            });
+        }
+        hold(
+            NAME,
+            &[
+                ("weights", own.convolution.byte_len(), CHANNELS * 16),
+                ("bias", own.bias.byte_len(), HEADS * 4),
+                ("decay", own.decay.byte_len(), HEADS * 4),
+                ("gain", own.norm.byte_len(), HEADS * 64 * 4),
+                ("history", history.byte_len(), HISTORY_BYTES),
+                ("state", matrix.byte_len(), HEADS * 64 * 128 * 4),
+                ("out", out.byte_len(), rows.end * HEADS * 64 * 4),
+            ],
+        )?;
+        let coded = codes.map(|(own, to)| {
+            own.beside((rows.end, HEADS * 64), (0, to), out.byte_len())
+                .map(|places| places.map(|at| at as usize))
+        });
+        let [codes, sizes] = coded.transpose()?.unwrap_or_default();
+        // a pass of no row of its own names one it does not read
+        let read = rows.start..rows.end.max(rows.start + 1);
+        let widths = [3072, 9216, 4608, HEADS, 3 * HEADS, HEADS * 64];
+        let mut views = Vec::with_capacity(6);
+        for (side, width) in inputs.into_iter().zip(widths) {
+            views.push(MetalBinding::ReadAt(rows_at(
+                side,
+                read.clone(),
+                width * 4,
+            )?));
+        }
+        let gate = views.pop();
+        let rates = views.split_off(3);
+        let first = WAITING_RATES_AT / 4;
+        let args = [
+            rows.len(),
+            waiting,
+            stored,
+            first + side * PLANE,
+            first + (1 - side) * PLANE,
+            rows.start,
+            codes,
+            sizes,
+        ];
+        let mut bindings = views;
+        bindings.push(MetalBinding::ReadAt(own.convolution));
+        bindings.push(MetalBinding::Write(history));
+        bindings.extend(rates);
+        bindings.push(MetalBinding::ReadAt(own.bias));
+        bindings.push(MetalBinding::ReadAt(own.decay));
+        bindings.push(MetalBinding::Write(matrix));
+        bindings.extend(gate);
+        bindings.push(MetalBinding::ReadAt(own.norm));
+        // the pass's rows, for their codes lie behind all of them
+        bindings.push(MetalBinding::Write(out));
+        bindings.push(MetalBinding::Inline(words(args.map(|word| word as u32))));
+        let pipeline = &self.recurrence[usize::from(waits.is_some())][usize::from(codes > 0)];
+        if let Some((own, kept)) = waits {
+            own.admit(NAME, rows.len())?;
+            hold(NAME, &[("kept", kept.byte_len(), WAITING_BLOCK_BYTES)])?;
+            bindings.push(MetalBinding::WriteAt(kept));
+        }
+        Ok(MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [HEADS, 1, 1],
+            [1024, 1, 1],
         ))
     }
 

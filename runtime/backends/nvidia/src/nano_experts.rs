@@ -781,12 +781,19 @@ impl NanoExperts {
         route: &[usize; ROUTES],
         latent: &[f32; EXPERT_WIDTH],
     ) -> Result<[[f32; EXPERT_WIDTH]; ROUTES], EngineError> {
+        if !latent.iter().all(|v| v.is_finite()) {
+            return Err("invalid Nano expert pass".into());
+        }
         let jobs = self.submit(layer, route, latent)?;
         let result = (|| -> Result<_, EngineError> {
             let mut rows = [[0f32; EXPERT_WIDTH]; ROUTES];
             for (rank, list) in jobs.iter().enumerate() {
                 let mut bytes = vec![0; list.len() * 4 * EXPERT_WIDTH];
                 self.read_into(rank, &mut bytes)?;
+                let words = bytes.as_chunks::<4>().0;
+                if !words.iter().all(|w| f32::from_le_bytes(*w).is_finite()) {
+                    return Err("nonfinite Nano expert result".into());
+                }
                 for (job, row) in list.iter().zip(bytes.as_chunks::<{ 4 * EXPERT_WIDTH }>().0) {
                     for (dst, word) in rows[job.destination].iter_mut().zip(row.as_chunks::<4>().0)
                     {
@@ -993,7 +1000,7 @@ impl NanoExperts {
     /// gate weights of each row and the place of every gate slot's expert row,
     /// then the peers' expert rows, which this waits for. The coordinator's own
     /// stay in its work buffer, where the reduction on the same stream reads
-    /// them. A nonfinite value there stays nonfinite through the reduction.
+    /// them. A nonfinite value, there or of a peer, stays nonfinite through the reduction: it ends its own row.
     fn packet(
         &self,
         jobs: &[Vec<ExpertJob>],
@@ -1077,7 +1084,7 @@ impl NanoExperts {
         route: &[usize; ROUTES],
         latent: &[f32; EXPERT_WIDTH],
     ) -> Result<Vec<Vec<ExpertJob>>, EngineError> {
-        if self.failed || !latent.iter().all(|v| v.is_finite()) {
+        if self.failed {
             return Err("invalid Nano expert pass".into());
         }
         let jobs =
@@ -1170,17 +1177,13 @@ impl NanoExperts {
         result.map(|()| jobs)
     }
 
-    /// Wait for one rank's rows and refuse a nonfinite value.
+    /// Wait for one rank's rows.
     fn read_into(&self, rank: usize, bytes: &mut [u8]) -> Result<(), EngineError> {
         if !bytes.is_empty() {
             self.ranks[rank]
                 .work
                 .view(self.results(), bytes.len())?
                 .read(bytes)?;
-        }
-        let words = bytes.as_chunks::<4>().0;
-        if !words.iter().all(|w| f32::from_le_bytes(*w).is_finite()) {
-            return Err("nonfinite Nano expert result".into());
         }
         Ok(())
     }

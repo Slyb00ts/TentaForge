@@ -744,10 +744,13 @@ pub(super) fn program(
     let Some(walk) = Walk::of(weights, columns, tokens).filter(|_| reads(weights)) else {
         return Err(refused);
     };
-    if !(1..=MOST_PARTS as u32).contains(&parts) || !(1..=MOST_WALKED).contains(&tokens) {
+    if !(1..=MOST_PARTS as u32).contains(&parts)
+        || !(1..=MOST_WALKED).contains(&tokens)
+        || out == Int8Out::Halves
+    {
         return Err(refused);
     }
-    let up = if out == Int8Out::Activated { "_up" } else { "" };
+    let up = out.suffix();
     let several = if tokens > 1 {
         format!("_{tokens}rows")
     } else {

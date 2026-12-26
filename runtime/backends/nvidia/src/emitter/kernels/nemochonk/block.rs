@@ -116,6 +116,13 @@ pub fn nano_recurrence_rows_grid(tokens: usize, bytes: [usize; 5]) -> Option<Lau
     (bytes == needs).then_some(shape)
 }
 
+/// [`nano_recurrence_rows_grid`] of [`nano_recurrence_halves`], whose planes have half of the bytes.
+pub fn nano_recurrence_halves_grid(tokens: usize, bytes: [usize; 5]) -> Option<LaunchConfig> {
+    let [planes, filters, runs, rates, results] = bytes;
+    let planes = planes.checked_mul(2)?;
+    nano_recurrence_rows_grid(tokens, [planes, filters, runs, rates, results])
+}
+
 /// The rows of a table that a pass of `tokens` may have.
 fn table_rows(tokens: usize, runs: usize) -> Option<u32> {
     (1..=MOST_RUNS.min(tokens))
@@ -141,7 +148,15 @@ const STEPS: usize = 4;
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
-    recurrence(target, false)
+    recurrence(target, Planes::Kept)
+}
+
+/// [`nano_recurrence_rows`] over planes in FP16. A finite value past its range is an infinity there, so its row has no
+/// number and no token.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_recurrence_halves(target: Target) -> Result<PtxKernel, EmitError> {
+    recurrence(target, Planes::Halves)
 }
 
 /// The byte size of the room that [`nano_recurrence_unsure`] leaves the planes and the rates of `tokens` rows of a layer in.
@@ -157,15 +172,38 @@ pub const fn nano_unsure_room(tokens: usize) -> usize {
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_recurrence_unsure(target: Target) -> Result<PtxKernel, EmitError> {
-    recurrence(target, true)
+    recurrence(target, Planes::Unsure)
 }
 
-fn recurrence(target: Target, unsure: bool) -> Result<PtxKernel, EmitError> {
-    let name = if unsure {
-        "nano_recurrence_unsure"
-    } else {
-        "nano_recurrence_rows"
+/// What a recurrence reads and leaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Planes {
+    /// FP32 planes, and the states of their rows.
+    Kept,
+    /// The same planes in FP16.
+    Halves,
+    /// FP32 planes, which go to the pass's room, and no states.
+    Unsure,
+}
+
+/// Load a value of a plane into an FP32 register: an FP32 value, or one in FP16 where the plane is `halved`.
+fn load_plane(k: &mut KernelBuilder, halved: bool, guard: &str, value: Reg, from: &str) {
+    if !halved {
+        k.line(format!("{guard}ld.global.f32 {value}, [{from}];"));
+        return;
+    }
+    let half = k.reg(RegClass::B16);
+    k.line(format!("{guard}ld.global.b16 {half}, [{from}];"));
+    k.line(format!("{guard}cvt.f32.f16 {value}, {half};"));
+}
+
+fn recurrence(target: Target, planes: Planes) -> Result<PtxKernel, EmitError> {
+    let name = match planes {
+        Planes::Kept => "nano_recurrence_rows",
+        Planes::Halves => "nano_recurrence_halves",
+        Planes::Unsure => "nano_recurrence_unsure",
     };
+    let unsure = planes == Planes::Unsure;
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32, STEP_WARPS + PLANE_WARPS, 1])?;
     k.shared(2 * TILE * HELD, 0);
@@ -218,6 +256,7 @@ fn recurrence(target: Target, unsure: bool) -> Result<PtxKernel, EmitError> {
         tokens: n,
         before,
         all,
+        halved: planes == Planes::Halves,
     };
     mix_tiles(&mut k, &place, [x, w, h, r], room)?;
     k.label("step_state")?;
@@ -239,7 +278,7 @@ fn room_of(k: &mut KernelBuilder, from: [Reg; 2], all: Reg) -> Result<[Reg; 2], 
 
 /// Where a thread of [`nano_recurrence_rows`] stands: its lane, its warp among those of its side, the head and the
 /// half of its rows, the block's tiles, the next of them, the shared memory, the tokens of its run, those of the pass
-/// before them and those of the whole pass.
+/// before them and those of the whole pass, and whether the planes are in FP16.
 struct Place {
     lane: Reg,
     warp: Reg,
@@ -251,6 +290,7 @@ struct Place {
     tokens: Reg,
     before: Reg,
     all: Reg,
+    halved: bool,
 }
 
 /// Between these a mixed value and its norm divide with quotients and remainders that binary32 holds: the smallest
@@ -368,6 +408,8 @@ fn mix_tiles(
     let [column, first, end] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [query, valued, test, last] = std::array::from_fn(|_| k.reg(RegClass::Pred));
     let (lane, warp, n) = (at.lane, at.warp, at.tokens);
+    // bytes of a value of the planes
+    let cell: u32 = if at.halved { 2 } else { 4 };
     let wide = |k: &mut KernelBuilder, index: Reg, bytes: u32, from: Reg| {
         let to = k.reg(RegClass::B64);
         k.line(format!("mad.wide.u32 {to}, {index}, {bytes}, {from};"));
@@ -379,7 +421,7 @@ fn mix_tiles(
         let place = k.reg(RegClass::B32);
         k.line(format!("sub.u32 {place}, {column}, {start};"));
         k.line(format!("mad.lo.u32 {place}, {start}, {}, {place};", at.all));
-        let from = wide(k, place, 4, x);
+        let from = wide(k, place, cell, x);
         k.line(format!(
             "mad.wide.u32 {from}, {}, {pitch}, {from};",
             at.before
@@ -396,8 +438,8 @@ fn mix_tiles(
     k.line(format!("selp.b32 {start}, 0, {}, {query};", PLANES[0]));
     k.line(format!(
         "selp.b32 {pitch}, {}, {}, {query};",
-        4 * PLANES[0],
-        4 * PLANES[1]
+        cell * PLANES[0],
+        cell * PLANES[1]
     ));
     let normal = plane(k, column, start, &pitch.to_string());
     let [normal_taps, normal_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
@@ -415,18 +457,20 @@ fn mix_tiles(
         PLANES[0] + PLANES[1]
     ));
     k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
-    let value = plane(k, column, start, &(4 * PLANES[2]).to_string());
+    let value = plane(k, column, start, &(cell * PLANES[2]).to_string());
     let [value_taps, value_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
 
     let four = |k: &mut KernelBuilder| -> [Reg; STEPS + 1] {
         std::array::from_fn(|_| k.reg(RegClass::F32))
     };
-    let read = |k: &mut KernelBuilder, [normal, value]: [Reg; 2], row: &[Reg; STEPS + 1]| {
-        for (step, cell) in row.iter().enumerate().take(STEPS) {
-            k.line(format!("ld.global.f32 {cell}, [{normal}+{}];", 128 * step));
-        }
-        k.line(format!("ld.global.f32 {}, [{value}];", row[STEPS]));
-    };
+    let read =
+        |k: &mut KernelBuilder, halved: bool, [normal, value]: [Reg; 2], row: &[Reg; STEPS + 1]| {
+            let lanes = if halved { 64 } else { 128 };
+            for (step, &cell) in row.iter().enumerate().take(STEPS) {
+                load_plane(k, halved, "", cell, &format!("{normal}+{}", lanes * step));
+            }
+            load_plane(k, halved, "", row[STEPS], &value.to_string());
+        };
     let taps: [[Reg; 4]; STEPS + 1] = std::array::from_fn(|step| {
         let from = if step < STEPS {
             normal_taps
@@ -447,7 +491,7 @@ fn mix_tiles(
             k.line(format!("add.u64 {to}, {from}, {};", MIXED as usize * i));
             to
         });
-        read(k, planes, row);
+        read(k, false, planes, row);
     }
     let asked: [[Reg; STEPS + 1]; TILE as usize] = std::array::from_fn(|_| four(k));
     let held: [[Reg; STEPS + 1]; TILE as usize] = std::array::from_fn(|_| four(k));
@@ -476,9 +520,9 @@ fn mix_tiles(
             k.line(format!(
                 "mad.wide.u32 {}, {row}, {}, {value};",
                 to[1],
-                4 * PLANES[2]
+                cell * PLANES[2]
             ));
-            read(k, to, cells);
+            read(k, at.halved, to, cells);
         }
         k.line(format!("add.u32 {row}, {first}, {token};"));
         k.line(format!("min.u32 {row}, {row}, {end};"));
@@ -893,13 +937,34 @@ pub fn nano_history_rows_grid(tokens: usize, bytes: [usize; 2]) -> Option<Launch
     (bytes == [67584 * tokens, RUN * runs]).then_some(shape)
 }
 
+/// [`nano_history_rows_grid`] of [`nano_history_halves`], whose planes have half of the bytes.
+pub fn nano_history_halves_grid(tokens: usize, [planes, runs]: [usize; 2]) -> Option<LaunchConfig> {
+    nano_history_rows_grid(tokens, [planes.checked_mul(2)?, runs])
+}
+
 /// Leave the last three rows of every run as the history of the layer in its seat, newest first. Bind the planes and the
 /// runs of [`nano_recurrence_rows`], then the token count and where the layer's history lies in the record of a seat, and
 /// launch it behind that program.
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_history_rows(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_history_rows")?;
+    history(target, false)
+}
+
+/// [`nano_history_rows`] over planes in FP16. The history keeps their values in FP32.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_history_halves(target: Target) -> Result<PtxKernel, EmitError> {
+    history(target, true)
+}
+
+fn history(target: Target, halved: bool) -> Result<PtxKernel, EmitError> {
+    let (name, cell) = if halved {
+        ("nano_history_halves", 2)
+    } else {
+        ("nano_history_rows", 4)
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32, 1, 1])?;
     for name in ["planes", "runs"] {
         k.param(name, ArgKind::Ptr)?;
@@ -919,18 +984,18 @@ pub fn nano_history_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {index}, {group}, 128, {index};"));
     // The first column of the warp's plane and the bytes of a token there.
     k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
-    k.line(format!("mov.u32 {pitch}, {};", 4 * PLANES[2]));
+    k.line(format!("mov.u32 {pitch}, {};", cell * PLANES[2]));
     for (warps, before, columns) in [
         (KEY_WARPS, PLANES[0], PLANES[1]),
         (QUERY_WARPS, 0, PLANES[0]),
     ] {
         k.line(format!("setp.lt.u32 {inside}, {group}, {warps};"));
         k.line(format!("@{inside} mov.u32 {start}, {before};"));
-        k.line(format!("@{inside} mov.u32 {pitch}, {};", 4 * columns));
+        k.line(format!("@{inside} mov.u32 {pitch}, {};", cell * columns));
     }
     k.line(format!("sub.u32 {at}, {index}, {start};"));
     k.line(format!("mad.lo.u32 {at}, {start}, {all}, {at};"));
-    k.line(format!("mad.wide.u32 {x}, {at}, 4, {x};"));
+    k.line(format!("mad.wide.u32 {x}, {at}, {cell}, {x};"));
     k.line(format!("mad.wide.u32 {x}, {before}, {pitch}, {x};"));
     k.line(format!("mad.wide.u32 {h}, {index}, 4, {h};"));
     // A block of one or two tokens keeps some old planes, so every read comes before the first store.
@@ -942,10 +1007,24 @@ pub fn nano_history_rows(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("not.b32 {back}, {token};"));
         k.line(format!("mad.wide.u32 {old}, {back}, {MIXED}, {h};"));
         k.line(format!("mad.wide.u32 {from}, {token}, {pitch}, {x};"));
-        k.line(format!("selp.b64 {from}, {from}, {old}, {inside};"));
+        let [new, kept] = ["@", "@!"].map(|on| format!("{on}{inside} "));
+        if !halved {
+            k.line(format!("selp.b64 {from}, {from}, {old}, {inside};"));
+        }
         std::array::from_fn(|step| {
             let value = k.reg(RegClass::F32);
-            k.line(format!("ld.global.f32 {value}, [{from}+{}];", 128 * step));
+            if halved {
+                load_plane(&mut k, true, &new, value, &format!("{from}+{}", 64 * step));
+                load_plane(
+                    &mut k,
+                    false,
+                    &kept,
+                    value,
+                    &format!("{old}+{}", 128 * step),
+                );
+            } else {
+                load_plane(&mut k, false, "", value, &format!("{from}+{}", 128 * step));
+            }
             value
         })
     });

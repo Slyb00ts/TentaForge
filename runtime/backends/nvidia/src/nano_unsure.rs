@@ -170,8 +170,13 @@ impl NanoOperators {
             let rates = unsure.room.view(part + rows * MIXED, rows * RATES)?;
             let places = r.places(id)?.map(Arg::U64);
             let [_, history] = places;
-            r.queue_state([&planes, &filters, &table, &rates, &results], places, rows)?;
-            r.queue_history([&planes, &table], history, rows, None)?;
+            r.queue_state(
+                false,
+                [&planes, &filters, &table, &rates, &results],
+                places,
+                rows,
+            )?;
+            r.queue_history(false, [&planes, &table], history, rows, None)?;
         }
         Ok(())
     }

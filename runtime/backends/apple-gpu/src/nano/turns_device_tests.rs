@@ -14,7 +14,7 @@ use crate::nano_price::{
     TILE_JOBS, TILE_WORDS, WAVE, WIDE, index_at, plane_at, unit_types,
 };
 
-use super::coded::{CodedForm, NanoCoded};
+use super::coded::{CodedAnswer, CodedForm, CodedRows, NanoCoded};
 use super::floats;
 use super::plan::{NanoPlace, StreamsWrite};
 use super::products::{Inputs, NanoTiles, Run, chained, pack};
@@ -25,7 +25,7 @@ use super::turns::{
 };
 use super::units::{
     Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, clipped, exponential, half_bytes,
-    held, nibble, tiles_of,
+    held, nibble, stride, tiles_of,
 };
 
 const CLEAN: [u8; 4] = u32::MAX.to_le_bytes();
@@ -49,6 +49,39 @@ fn floats_of(device: &MetalDevice, values: &[f32]) -> MetalBuffer {
 
 fn empty(device: &MetalDevice, bytes: usize) -> MetalBuffer {
     device.allocate(bytes).expect("a buffer")
+}
+
+/// The quantizer alone, and how it lays `rows` rows of `width` for the units: behind the byte `to` of a slot whose rows begin
+/// at `from`.
+pub(super) fn coder(device: &MetalDevice, width: usize, rows: usize) -> (NanoCoded, CodedRows) {
+    let part = NanoPlace {
+        at: 0,
+        code: 8,
+        width,
+        rows: 4096,
+        stride: stride(8, width),
+    };
+    let form = CodedForm::of_rows(part, 4);
+    let books = NanoTiles::compile(device, &[(part, false)]).expect("the books");
+    let parts = [(part, false, form, CodedAnswer::Sums)];
+    let own = NanoCoded::compile_forms(device, parts, &books).expect("the quantizer");
+    (own, CodedRows::halves(part, rows))
+}
+
+/// `slot` with the codes of `rows` of its `f32` rows from the byte `from` on, laid by the quantizer from the byte `to` on.
+pub(super) fn coded_slot(
+    device: &MetalDevice,
+    (coder, coded): &(NanoCoded, CodedRows),
+    slot: &MetalBuffer,
+    (from, to): (usize, usize),
+    rows: usize,
+) -> Vec<u8> {
+    let mut own = slot.as_bytes().to_vec();
+    own[to..].fill(0);
+    let mut own = held(device, &own).expect("a slot");
+    let job = coder.codes(&mut own, (from, to), (rows, *coded));
+    run(device, job);
+    own.as_bytes().to_vec()
 }
 
 /// A word for each of `rows` rows, with nothing reported.
@@ -1293,7 +1326,12 @@ fn the_streams_advance_and_are_read_as_defined() {
     let rows = 9;
     let streams = draw.halves(rows * STREAMS * MODEL_WIDTH);
     let updates = [(); 2].map(|()| draw.halves(rows * MODEL_WIDTH));
-    let gains = [(); 2].map(|()| draw.halves(MODEL_WIDTH));
+    let mut gains = [(); 2].map(|()| draw.halves(MODEL_WIDTH));
+    // a block of nothing has no scale, and one of its first values alone has theirs
+    gains[0][64..96].fill(0.);
+    gains[1][33..64].fill(0.);
+    let coder = coder(device, MODEL_WIDTH, rows);
+    let to = (rows + 1) * ROW;
     let mut few = |count| draw.halves(count);
     let residual = StreamsWrite {
         mix: few(9).try_into().expect("nine"),
@@ -1328,10 +1366,12 @@ fn the_streams_advance_and_are_read_as_defined() {
             }
         });
         let advanced = advanced.collect::<Vec<_>>();
-        for kind in [RowKind::Prompt, RowKind::Decode] {
+        let decode = [[false; 2], [true, false], [false, true], [true; 2]];
+        let decode = decode.map(|codes| (RowKind::Decode, codes));
+        for (kind, codes) in [(RowKind::Prompt, [false; 2])].into_iter().chain(decode) {
             let mut own = floats_of(device, &streams);
-            // the rows read lie behind one that is another's
-            let mut out = [(); 2].map(|()| empty(device, (some + 1) * ROW));
+            // the rows read lie behind one that is another's, and their codes behind them all
+            let mut out = [(); 2].map(|()| empty(device, to + coder.1.bytes()));
             let readings = out.iter_mut().zip(&held_gains).zip(mixes).take(reads);
             let readings = readings
                 .enumerate()
@@ -1341,6 +1381,7 @@ fn the_streams_advance_and_are_read_as_defined() {
                     out,
                     at: 1,
                     site: 5 + at as u32,
+                    codes: codes[at].then_some((coder.1, to)),
                 });
             let readings = readings.collect();
             let write = (count > 0).then(|| Advanced {
@@ -1356,11 +1397,18 @@ fn the_streams_advance_and_are_read_as_defined() {
             let place = first * STREAMS * MODEL_WIDTH;
             wanted[place..][..some * STREAMS * MODEL_WIDTH].copy_from_slice(&advanced.concat());
             assert_eq!(apart(&words_of(&own), &bits(&wanted)), 0, "{count} updates");
+            for (out, _) in out.iter().zip(codes).take(reads).filter(|own| own.1) {
+                let coded = coded_slot(device, &coder, out, (ROW, to), some);
+                let way = format!("{count} updates, {reads} reads, {some} rows");
+                assert!(out.as_bytes() == coded, "{way}: the codes");
+                assert!(coded[to..].iter().any(|&own| own != 0));
+            }
             for ((out, gain), mix) in out.iter().zip(&gains).zip(mixes).take(reads) {
                 let wanted = advanced.iter().flat_map(|own| reading(own, mix, gain));
                 let wanted = wanted.collect::<Vec<_>>();
                 let missed = if kind == RowKind::Decode {
-                    apart(&words_of(out)[MODEL_WIDTH..], &bits(&wanted))
+                    let own = &words_of(out)[MODEL_WIDTH..];
+                    apart(&own[..wanted.len()], &bits(&wanted))
                 } else {
                     let own = &halves_of(out)[MODEL_WIDTH..];
                     apart(&own[..wanted.len()], &halves(&wanted))
@@ -1385,6 +1433,7 @@ fn the_streams_advance_and_are_read_as_defined() {
             out: &mut out,
             at: 0,
             site: 5,
+            codes: None,
         };
         let job = turns.advance((0, 3), &mut own, &mut status, None, vec![reading], kind);
         run(device, job);

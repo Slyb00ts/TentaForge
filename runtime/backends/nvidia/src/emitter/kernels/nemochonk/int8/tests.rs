@@ -14,7 +14,7 @@ use tenta_execution_artifact::{LineOrder, TURNED_ROWS, turn_mxfp4_tiles};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod card;
-mod definition;
+pub(in super::super) mod definition;
 mod interpreter;
 
 const TARGETS: [Target; 3] = [Target::Sm86, Target::Sm89, Target::Sm121a];
@@ -206,6 +206,13 @@ fn holds_sums(line: &[u8], out: Int8Out, codes: Int8Codes, sums: &[f32], case: &
             let own = f32::from_le_bytes(line.as_chunks::<4>().0[r]);
             let same = own.to_bits() == sum.to_bits() || own.is_nan() && sum.is_nan();
             assert!(same, "{case} row {r}: {own} for {sum}");
+            continue;
+        }
+        if out == Int8Out::Halves {
+            let own = u16::from_le_bytes(line.as_chunks::<2>().0[r]);
+            let same =
+                own == tenta_quant::f32_to_fp16(sum) || own & 0x7fff > 0x7c00 && sum.is_nan();
+            assert!(same, "{case} row {r}: {own:#x} for {sum}");
             continue;
         }
         let scale = f32::from_le_bytes(line[n..].as_chunks::<4>().0[r / 32]);
@@ -467,6 +474,7 @@ fn a_dense_program_answers_the_definition_in_every_tile() {
         for ([rows, columns], out) in [
             ([72, 256], Int8Out::Plain),
             ([30, 768], Int8Out::Plain),
+            ([72, 256], Int8Out::Halves),
             ([128, 512], Int8Out::Activated),
         ] {
             let bank = noise.matrix(weights, [rows, columns]);
@@ -475,7 +483,7 @@ fn a_dense_program_answers_the_definition_in_every_tile() {
             let mut x = noise.row(tokens * columns);
             x[..32].fill(0.);
             x[columns + 32..columns + 64].fill(1e-38);
-            if out == Int8Out::Plain {
+            if out != Int8Out::Activated {
                 x[2 * columns + 40] = f32::NAN;
                 x[3 * columns + 100] = f32::NEG_INFINITY;
             }

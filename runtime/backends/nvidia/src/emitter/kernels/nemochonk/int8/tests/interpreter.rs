@@ -216,6 +216,7 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
         }
         "selp.b32" | "selp.f32" => a[usize::from(a[2] == 0)],
         "cvt.f32.f16" => bits(tenta_quant::fp16_to_f32(a[0] as u16)),
+        "cvt.rn.f16.f32" => u64::from(tenta_quant::f32_to_fp16(float(0))),
         "abs.f32" => a[0] & 0x7fff_ffff,
         "neg.f32" => a[0] ^ 0x8000_0000,
         "add.rn.f32" => bits(float(0) + float(1)),

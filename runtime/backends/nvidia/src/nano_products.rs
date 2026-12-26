@@ -12,8 +12,9 @@ use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
 use crate::emitter::kernels::nemochonk::int8::{
-    self, Int8Codes, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form,
+    self, Int8Codes, Int8Out, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form,
 };
+use crate::emitter::kernels::nemochonk::router::nano_router_rows;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use crate::nano_attention::normalize;
@@ -31,7 +32,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{PromptShape, ROWS_WORK, RowCoding, work as block_work};
+pub(super) use block::{CodedTurn, PromptShape, ROWS_WORK, RowCoding, work as block_work};
 #[path = "nano_handoff.rs"]
 mod handoff;
 use handoff::RouterHandoff;
@@ -49,14 +50,17 @@ struct Product {
     bytes: usize,
     columns: u32,
     code: u32,
-    /// Whether it is an up projection, whose activation is stored.
-    up: bool,
+    /// What its programs store. Only a prompt's over rows of codes stores [`Int8Out::Halves`].
+    out: Int8Out,
     /// The programs over several rows, for the bits of the one-row program, where any pass has those.
     block: Option<block::Programs>,
     /// The prompt-block programs over rows of codes, where the plan asks for them and the matrix has them.
     coded: Option<block::CodedPrograms>,
     /// The programs of a pass of decode rows, likewise.
     turns: Option<block::CodedPrograms>,
+    /// The router's program over rows in FP16, where the plan lets a prompt's products read codes and the file's router is
+    /// BF16.
+    halves: Option<Arc<LoadedKernel>>,
 }
 
 /// Matrices that read one input and write one behind another.
@@ -537,89 +541,101 @@ impl NanoFeedForward {
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
         let mut largest = BRANCH_END;
+        let router = nano_router_rows(target).map_err(|e| EngineError(format!("{e:?}")))?;
         // `codes` is whether the plan lets the matrix read rows of codes in a prompt block, and in a decode row.
-        let mut product =
-            |name: String, up: bool, codes: [bool; 2]| -> Result<Product, EngineError> {
-                let t = tensors
-                    .iter()
-                    .find(|t| t.name == name)
-                    .ok_or("missing Nano projection")?;
-                let g = layout
-                    .geometry(t.span, t.offset)
-                    .map_err(|e| EngineError(e.to_string()))?;
-                let cols = host_size(g.columns)?;
-                let rows = host_size(g.rows)?;
-                if g != t
-                    .nano_row_geometry()
-                    .map_err(|e| EngineError(e.to_string()))?
-                    || cols > u32::MAX as usize
-                    || rows > u32::MAX as usize
-                {
-                    return Err("invalid Nano projection shape".into());
-                }
-                let (rank, start, bytes) = arenas.resident(t.span, t.offset, g.rows)?;
-                if rank != 0
-                    || bytes != t.length
-                    || start
-                        .checked_add(bytes)
-                        .is_none_or(|end| end > arena_bytes as u64)
-                {
-                    return Err("invalid Nano projection placement".into());
-                }
-                // A release's F32 matrix may hold BF16 values, and then half of its bytes say everything.
-                let (code, bytes) = if g.ggml_type == FLOAT32 && arenas.narrow(start, bytes)? {
-                    (BF16, bytes / 2)
-                } else {
-                    (g.ggml_type, bytes)
-                };
-                let (kernel, grid) =
-                    coordinator_product(target, code, cols as u32, rows as u32, bytes, up)
-                        .map_err(|e| EngineError(format!("{e:?}")))?;
-                let function = modules
-                    .load(card, &kernel.descriptor, &kernel.image)
-                    .map_err(|e| EngineError(e.to_string()))?;
-                let shape = [code, cols as u32, rows as u32];
-                let mut of = |codes: Int8Codes| -> Result<_, EngineError> {
-                    let Some(weights) = Int8Weights::of(code) else {
-                        return Ok(None);
-                    };
-                    let class = (weights, cols, up, codes == Int8Codes::Eight);
-                    if let Entry::Vacant(slot) = coded.entry(class) {
-                        let shape = (weights, cols as u32);
-                        slot.insert(block::coded_programs(
-                            card, target, &modules, shape, codes, up,
-                        )?);
-                    }
-                    Ok(coded.get(&class).cloned())
-                };
-                let [prompt, turns] = codes;
-                let coded = { prompt.then(|| of(Int8Codes::Eight)).transpose()? }.flatten();
-                let turns = { turns.then(|| of(Int8Codes::Sixteen)).transpose()? }.flatten();
-                // A program's text depends on the row count only below eight rows.
-                let class = (code, cols, rows.min(8), up);
-                let block = match programs.entry(class) {
-                    _ if coded.is_some() && turns.is_some() => None,
-                    Entry::Occupied(known) => Some(known.get().clone()),
-                    Entry::Vacant(slot) => {
-                        let loaded = block::programs(card, target, &modules, shape, bytes, up)?;
-                        Some(slot.insert(loaded).clone())
-                    }
-                };
-                Ok(Product {
-                    function,
-                    grid,
-                    rows: rows as u32,
-                    table: tables.of(code)?,
-                    start: host_size(start)?,
-                    bytes: host_size(bytes)?,
-                    columns: cols as u32,
-                    code,
-                    up,
-                    block,
-                    coded,
-                    turns,
-                })
+        let mut product = |name: String,
+                           out: Int8Out,
+                           codes: [bool; 2]|
+         -> Result<Product, EngineError> {
+            let up = out == Int8Out::Activated;
+            let t = tensors
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or("missing Nano projection")?;
+            let g = layout
+                .geometry(t.span, t.offset)
+                .map_err(|e| EngineError(e.to_string()))?;
+            let cols = host_size(g.columns)?;
+            let rows = host_size(g.rows)?;
+            if g != t
+                .nano_row_geometry()
+                .map_err(|e| EngineError(e.to_string()))?
+                || cols > u32::MAX as usize
+                || rows > u32::MAX as usize
+            {
+                return Err("invalid Nano projection shape".into());
+            }
+            let (rank, start, bytes) = arenas.resident(t.span, t.offset, g.rows)?;
+            if rank != 0
+                || bytes != t.length
+                || start
+                    .checked_add(bytes)
+                    .is_none_or(|end| end > arena_bytes as u64)
+            {
+                return Err("invalid Nano projection placement".into());
+            }
+            // A release's F32 matrix may hold BF16 values, and then half of its bytes say everything.
+            let (code, bytes) = if g.ggml_type == FLOAT32 && arenas.narrow(start, bytes)? {
+                (BF16, bytes / 2)
+            } else {
+                (g.ggml_type, bytes)
             };
+            let (kernel, grid) =
+                coordinator_product(target, code, cols as u32, rows as u32, bytes, up)
+                    .map_err(|e| EngineError(format!("{e:?}")))?;
+            let function = modules
+                .load(card, &kernel.descriptor, &kernel.image)
+                .map_err(|e| EngineError(e.to_string()))?;
+            let shape = [code, cols as u32, rows as u32];
+            let mut of = |codes: Int8Codes| -> Result<_, EngineError> {
+                let Some(weights) = Int8Weights::of(code) else {
+                    return Ok(None);
+                };
+                let out = block::coded_out(out, codes);
+                let class = (weights, cols, out, codes == Int8Codes::Eight);
+                if let Entry::Vacant(slot) = coded.entry(class) {
+                    let shape = (weights, cols as u32);
+                    slot.insert(block::coded_programs(
+                        card, target, &modules, shape, codes, out,
+                    )?);
+                }
+                Ok(coded.get(&class).cloned())
+            };
+            let [prompt, turns] = codes;
+            let coded = { prompt.then(|| of(Int8Codes::Eight)).transpose()? }.flatten();
+            let turns = { turns.then(|| of(Int8Codes::Sixteen)).transpose()? }.flatten();
+            // A program's text depends on the row count only below eight rows.
+            let class = (code, cols, rows.min(8), up);
+            let block = match programs.entry(class) {
+                _ if coded.is_some() && turns.is_some() => None,
+                Entry::Occupied(known) => Some(known.get().clone()),
+                Entry::Vacant(slot) => {
+                    let loaded = block::programs(card, target, &modules, shape, bytes, up)?;
+                    Some(slot.insert(loaded).clone())
+                }
+            };
+            let scores = name.ends_with("ffn_gate_inp.weight") && arenas.prompt().codes.is_some();
+            let halves = [code, cols as u32, rows as u32] == [BF16, WIDTH as u32, ROUTER_ROWS[0]];
+            let halves = (scores && halves)
+                .then(|| modules.load(card, &router.descriptor, &router.image))
+                .transpose()
+                .map_err(|e| EngineError(e.to_string()))?;
+            Ok(Product {
+                halves,
+                function,
+                grid,
+                rows: rows as u32,
+                table: tables.of(code)?,
+                start: host_size(start)?,
+                bytes: host_size(bytes)?,
+                columns: cols as u32,
+                code,
+                out,
+                block,
+                coded,
+                turns,
+            })
+        };
 
         let merge = |list: Vec<Product>| -> Result<Matrices, EngineError> {
             let kinds: Vec<_> = list.iter().map(|m| (m.code, m.rows)).collect();
@@ -640,14 +656,14 @@ impl NanoFeedForward {
                                 &modules,
                                 (shape, form),
                                 &rows,
-                                of.up,
+                                of.out,
                             )?;
                             own.push(launch.over(members.clone()));
                         }
                     }
                     let form = int8_lone_form(target, weights, of.columns, &rows);
                     let shape = (shape, form);
-                    let launch = block::lone_program(card, target, &modules, shape, &rows, of.up)?;
+                    let launch = block::lone_program(card, target, &modules, shape, &rows, of.out)?;
                     merged.push(launch.over(members));
                     continue;
                 }
@@ -675,11 +691,23 @@ impl NanoFeedForward {
         };
         let layers = super::every_layer().end;
         let scores = arenas.part.last().then_some(None);
+        // whether a prompt block may multiply a matrix by rows of codes
+        let integer = |name: &str| {
+            let tensor = tensors.iter().find(|t| t.name == name);
+            let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
+            prompt.codes.is_some() && shape.is_some_and(|g| Int8Weights::of(g.ggml_type).is_some())
+        };
         for layer in arenas.layers().map(Some).chain(scores) {
             let id = layer.unwrap_or(layers);
             let mut add = |role: Projection, names: &[&str]| -> Result<(), EngineError> {
                 let mut matrices = Vec::new();
                 let mut count = 0usize;
+                // The recurrence reads its three planes in one format.
+                let planes = ["attn_q", "attn_k", "attn_v"];
+                let halved = names.contains(&"ssm_beta")
+                    && planes
+                        .iter()
+                        .all(|name| integer(&format!("blk.{id}.{name}.weight")));
                 for name in names {
                     let key = match layer {
                         None => format!("{name}.weight"),
@@ -691,7 +719,12 @@ impl NanoFeedForward {
                         prompt.codes.is_some() && block::codes(name),
                         turns.is_some() && coded,
                     ];
-                    let m = product(key, false, codes)?;
+                    let out = if halved && planes.contains(name) {
+                        Int8Out::Halves
+                    } else {
+                        Int8Out::Plain
+                    };
+                    let m = product(key, out, codes)?;
                     count = count
                         .checked_add(m.rows as usize)
                         .ok_or("Nano output overflow")?;
@@ -751,15 +784,11 @@ impl NanoFeedForward {
             };
             let names = ["up", "down"].map(|way| format!("blk.{id}.ffn_{way}{suffix}.weight"));
             // The activation between them has one format, so both read codes or neither does.
-            let coded = names.iter().all(|name| {
-                let tensor = tensors.iter().find(|t| &t.name == name);
-                let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
-                shape.is_some_and(|g| Int8Weights::of(g.ggml_type).is_some())
-            });
+            let coded = names.iter().all(|name| integer(name));
             let codes = [prompt.codes.is_some() && coded, turns.is_some() && coded];
             let [up, down] = names;
-            let up = product(up, true, codes)?;
-            let down = product(down, false, codes)?;
+            let up = product(up, Int8Out::Activated, codes)?;
+            let down = product(down, Int8Out::Plain, codes)?;
             if [up.columns, up.rows, down.columns, down.rows]
                 != [WIDTH as u32, mid, mid, WIDTH as u32]
             {
@@ -947,6 +976,7 @@ impl NanoFeedForward {
         if self.failed {
             return Err("invalid Nano product input".into());
         }
+        let left = self.coded_rows((layer, false), pass)?.is_some();
         self.failed = true;
         let arena = &self.arenas.buffers[0];
         let weights = selects.then_some(weights);
@@ -958,7 +988,7 @@ impl NanoFeedForward {
                 }
             }
             NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
-                self.several[pass.place()].queue_sparse(arena, sparse, weights, tokens)?;
+                self.several[pass.place()].queue_sparse(arena, sparse, weights, left, tokens)?;
             }
         }
         let (scratch, tokens) = (self.scratch(pass), pass.tokens());
@@ -1034,9 +1064,11 @@ impl NanoFeedForward {
                     .iter()
                     .map(|b| f32::from_le_bytes(*b))
                     .collect();
-                let row = normalize(&row, gains[0], gains[1])?;
-                if !row.iter().all(|v| v.is_finite()) {
-                    return Err("nonfinite Nano index query".into());
+                let mut row = normalize(&row, gains[0], gains[1])?;
+                // Such a row ends in no token, and the pass goes on for whoever comes behind it.
+                if !is_finite(&row) {
+                    raised.write(&1u32.to_le_bytes())?;
+                    row.fill(0.);
                 }
                 group.input.write(&row_bytes(&row))?;
                 group.submit()?;
@@ -1094,8 +1126,8 @@ impl NanoFeedForward {
 
     /// Score the shortcut row for the host, which picks the experts under
     /// `bias`, and queue the shared branch of the row at the scratch start
-    /// meanwhile. Return the route, the latent row and the scratch offset of
-    /// the shared row, unread and unchecked.
+    /// meanwhile. Return the route, the latent row, which may hold no numbers, and
+    /// the scratch offset of the shared row, unread and unchecked.
     pub(super) fn route(
         &mut self,
         layer: usize,
@@ -1108,13 +1140,14 @@ impl NanoFeedForward {
         self.failed = false;
         let shared = self.queue_shared(layer)?;
         self.failed = true;
-        let words = values_of(self.handoff.take(bytes)?);
-        if !is_finite(&words) {
-            return Err("nonfinite Nano projection".into());
-        }
+        let mut words = values_of(self.handoff.take(bytes)?);
         let (scores, latent) = words
-            .split_at_checked(ROUTER_ROWS[0] as usize)
+            .split_at_mut_checked(ROUTER_ROWS[0] as usize)
             .ok_or("missing Nano scores")?;
+        // A row that met no number takes the route of zeros, as in a block. Its streams carry it to its own scores.
+        if !is_finite(scores) {
+            scores.fill(0.);
+        }
         let route = expert_route(scores, bias).ok_or("invalid Nano route")?;
         self.failed = false;
         Ok((route, latent.to_vec(), shared))

@@ -21,7 +21,7 @@ use crate::nano_price::{
     STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at, wide, wide_bytes,
 };
 
-use super::coded::{CodedForm, NanoCoded};
+use super::coded::{CodedForm, CodedRows, NanoCoded};
 use super::plan::{NanoPlace, StreamsWrite};
 use super::products::Run;
 use super::rows::{admit_rows, fault_words, hold, rows_at, rows_at_mut};
@@ -31,7 +31,7 @@ use super::words;
 pub(super) mod picked;
 
 /// Threads of a row's streams, and of its experts' sum: four channels each.
-const STREAMED: usize = 128;
+const STREAMED: usize = MODEL_WIDTH / 4;
 const MERGED: usize = 64;
 /// What a pick's sigmoid is scaled by over the sum of its row's ten.
 const SCALE: f32 = tenta_execution_artifact::NEMOCHONK_EXPERT_SCALE;
@@ -134,12 +134,15 @@ pub(super) struct ResidualReading<'a> {
     pub(super) out: &'a mut MetalBuffer,
     pub(super) at: usize,
     pub(super) site: u32,
+    /// The codes a decode pass's units read of these rows, and the byte of `out` they begin at.
+    pub(super) codes: Option<(CodedRows, usize)>,
 }
 
 /// The compiled kernels of one load. A pair is by [`RowKind`] where nothing else is said.
 pub(super) struct NanoTurns {
-    /// By the updates that advance the streams, then the rows read from them less one, then [`RowKind`].
-    advance: [[[MetalPipeline; 2]; 2]; 3],
+    /// By the updates that advance the streams, then the rows read from them less one: a prompt's, then a decode pass's by a
+    /// bit a read whose codes are written beside it.
+    advance: [[Vec<MetalPipeline>; 2]; 3],
     route: [MetalPipeline; 2],
     share: MetalPipeline,
     start: MetalPipeline,
@@ -324,14 +327,22 @@ impl NanoTurns {
             }
             Ok(pipeline)
         };
-        let both = |name: &str, threads: usize, [updates, reads]: [u32; 2]| {
+        let both = |name: &str, threads: usize| {
             Ok::<_, MetalError>([
-                kernel(name, threads, &[0, 0, updates, reads])?,
-                kernel(name, threads, &[0, 1, updates, reads])?,
+                kernel(name, threads, &[0, 0, 0, 0])?,
+                kernel(name, threads, &[0, 1, 0, 0])?,
             ])
         };
         let advance = |updates: u32| {
-            let own = |reads: u32| both("nano_advance_rows", STREAMED, [updates, reads]);
+            let own = |reads: u32| {
+                let decode = (0..1 << reads).map(|codes| [1, codes]);
+                let ways = [[0, 0]].into_iter().chain(decode);
+                let way = |[kind, codes]: [u32; 2]| {
+                    let constants = [0, kind, updates, reads, 0, 0, codes];
+                    kernel("nano_advance_rows", STREAMED, &constants)
+                };
+                ways.map(way).collect::<Result<Vec<_>, _>>()
+            };
             Ok::<_, MetalError>([own(1)?, own(2)?])
         };
         let own = Self {
@@ -346,12 +357,12 @@ impl NanoTurns {
                 kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 0])?,
                 kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 1])?,
             ],
-            merge: both("nano_merge_rows", MERGED, [0; 2])?,
+            merge: both("nano_merge_rows", MERGED)?,
             cache: [
                 kernel("nano_cache_rows", 32, &[0])?,
                 kernel("nano_cache_rows", 32, &[1])?,
             ],
-            norm: both("nano_norm_rows", 32, [0; 2])?,
+            norm: both("nano_norm_rows", 32)?,
             score: [
                 kernel("nano_score_tiles", TURN_THREADS, &[])?,
                 kernel("nano_score_rows", SCORED, &[])?,
@@ -406,7 +417,8 @@ impl NanoTurns {
                 reason: format!("{} rows read behind {updates} updates", readings.len()),
             });
         };
-        let mut words = [0u32; 21];
+        let mut words = [0u32; 23];
+        let mut coded = 0;
         let mut bindings = vec![
             MetalBinding::WriteAt(MetalViewMut::new(
                 streams,
@@ -433,7 +445,21 @@ impl NanoTurns {
         for (at, reading) in readings.into_iter().enumerate() {
             hold(NAME, &[("gain", reading.gain.byte_len(), ROW)])?;
             let read = MODEL_WIDTH * kind.bytes();
-            let out = MetalViewMut::new(reading.out, reading.at * read, rows * read)?;
+            let (from, slot) = (reading.at * read, reading.out.byte_len());
+            let mut bytes = rows * read;
+            if let Some((own, to)) = reading.codes.filter(|_| kind == RowKind::Decode) {
+                let places = own.beside((rows, MODEL_WIDTH), (from, to), slot)?;
+                if coded != 0 && words[21..] != places {
+                    return Err(MetalError::InvalidShape {
+                        kernel: NAME,
+                        reason: "codes of two reads that lie apart".to_owned(),
+                    });
+                }
+                words[21..].copy_from_slice(&places);
+                bytes = slot - from;
+                coded |= 1 << at;
+            }
+            let out = MetalViewMut::new(reading.out, from, bytes)?;
             for (word, value) in words[12 + STREAMS * at..].iter_mut().zip(reading.mix) {
                 *word = value.to_bits();
             }
@@ -449,7 +475,7 @@ impl NanoTurns {
         bindings.push(MetalBinding::Inline(super::words(words)));
         bindings.extend(own);
         Ok(MetalDispatch::checked(
-            &pipeline[kind as usize],
+            &pipeline[kind as usize + coded],
             bindings,
             [rows, 1, 1],
             [STREAMED, 1, 1],

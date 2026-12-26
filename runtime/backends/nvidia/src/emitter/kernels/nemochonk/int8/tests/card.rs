@@ -83,6 +83,11 @@ fn holds_some(
             assert_eq!(own.to_bits(), sum.to_bits(), "{case} row {r}");
             continue;
         }
+        if out == Int8Out::Halves {
+            let own = u16::from_le_bytes(line.as_chunks::<2>().0[r]);
+            assert_eq!(own, tenta_quant::f32_to_fp16(sum), "{case} row {r}");
+            continue;
+        }
         let scale = f32::from_le_bytes(line[n..].as_chunks::<4>().0[r / 32]);
         let own = f32::from(line[int8_place(r)].cast_signed()) * scale;
         let up = (16. * (sum.max(0.) / 16.).tanh()).powi(2);
@@ -110,6 +115,7 @@ fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
             for (tokens, out) in [
                 (17, Int8Out::Plain),
                 (130, Int8Out::Plain),
+                (130, Int8Out::Halves),
                 (200, Int8Out::Activated),
             ] {
                 if out == Int8Out::Activated && n % 128 != 0 {

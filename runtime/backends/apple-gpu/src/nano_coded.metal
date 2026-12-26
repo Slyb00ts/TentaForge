@@ -55,35 +55,7 @@ constant bool nano_leaves_codes = nano_leaving != 0;
 constant uint nano_books [[function_constant(2)]];
 constant bool nano_booked = nano_books != 0;
 
-// A unit's codes lie in bands of eight rows: the band's upper halves, then its lower ones. The unit gives a thread the
-// answers of tokens t and t + 8 for the same matrix rows, so a thread joins its own halves.
-constant constexpr uint NANO_BAND = 8;
-
-inline uint nano_upper(uint row) { return row / NANO_BAND * (2 * NANO_BAND) + row % NANO_BAND; }
-
-// ---- the quantizer -------------------------------------------------------------
-
-// A block of a row: its scale, and what a column is multiplied by before it is rounded to its code. Below 2^-100 a block
-// is zero; one that holds no number has a scale that is none, and codes of zero.
-struct NanoCodedBlock {
-    float scale;
-    float back;
-};
-
-inline uint4 nano_magnitudes(float4 v) { return as_type<uint4>(v) & 0x7fffffffu; }
-
-inline uint nano_greatest(uint4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
-
-// `bits` are the greatest magnitude's.
-inline NanoCodedBlock nano_coded_block(uint bits) {
-    const float most = as_type<float>(bits);
-    const bool number = bits < 0x7f800000u;
-    const bool some = number && bits >= 0x0d800000u;
-    return {some ? most / 32639.0f : number ? 0.0f : as_type<float>(0x7fc00000u), some ? 32639.0f / most : 0.0f};
-}
-
-// A zero factor leaves codes of zero, also of a column that holds no number.
-inline float4 nano_coded_four(float4 v, float back) { return back == 0.0f ? float4(0.0f) : rint(v * back); }
+// ---- the quantizer's kernels ----------------------------------------------------
 
 // The codes of one or more rows' block of 32 answers, which lie in threadgroup memory row after row, a thread four of
 // them: `row` is the block's in the codes it leaves and `block` its place in that row, of `blocks`.
@@ -552,7 +524,7 @@ kernel void nano_coded_lines(device const uchar *matrix [[buffer(0)]],
                 const ushort4 bits = (digits & ushort4(0x8000)) | ((digits >> 3) & ushort4(0x0e00));
                 const float4 whole = float4(as_type<half4>(bits) * 32768.0h);
                 NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
-                    sum[j] = fma(whole, some_of[i] * float(simd_shuffle(own[j], at[i])), sum[j]);
+                    sum[j] = fma(whole, some_of[i] * float(simd_broadcast(own[j], ushort(at[i]))), sum[j]);
                 }
             }
         }
