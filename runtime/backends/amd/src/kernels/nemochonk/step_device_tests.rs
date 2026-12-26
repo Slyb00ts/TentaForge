@@ -747,6 +747,7 @@ fn a_visit_of_a_step_has_the_bits_of_the_host() {
                 &tiles,
                 &rows,
                 STREAM_WORDS,
+                CodeWidth::Int16,
             );
         }
         if alone {
@@ -866,7 +867,13 @@ fn a_reduction_of_a_step_has_the_bits_of_the_host() {
         runner.submit(&[packet]).unwrap();
         let rows = floats(&read(&mut runner, &output, count * LATENT_WORDS * 4));
         let tiles = read(&mut runner, &tiles, tile_bytes);
-        assert_tiled(&format!("case {case}"), &tiles, &rows, LATENT_WORDS);
+        assert_tiled(
+            &format!("case {case}"),
+            &tiles,
+            &rows,
+            LATENT_WORDS,
+            CodeWidth::Int16,
+        );
         let faults = words(&read(&mut runner, &fault, 4 * (count + 1)));
         let card = floats(&read(&mut runner, &output, (count * LATENT_WORDS + 4) * 4));
         for row in 0..count {
@@ -1003,7 +1010,13 @@ fn a_normed_head_has_the_bits_of_the_gate_and_the_norm() {
         assert!(none.iter().all(|v| v.is_nan()));
         for tiles in &tiles {
             let tiles = read(&mut runner, tiles, count.div_ceil(TILE_ROWS) * tile);
-            assert_tiled(&format!("case {case}"), &tiles, &mine, stride);
+            assert_tiled(
+                &format!("case {case}"),
+                &tiles,
+                &mine,
+                stride,
+                CodeWidth::Int16,
+            );
         }
     }
 }

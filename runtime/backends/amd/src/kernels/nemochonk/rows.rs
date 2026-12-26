@@ -9,7 +9,7 @@
 
 #[cfg(doc)]
 use super::matrix::NO_ROW;
-use super::matrix::low_high;
+use super::matrix::{TILE_ROWS, low_high};
 use super::sparse::HEADS;
 use super::{LATENT_WORDS, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, Program};
@@ -64,9 +64,14 @@ pub(super) const POWERS: [u64; 32] = [
     0x3fef_d076_5b6e_4540,
 ];
 
-/// Bytes of the three streams of `rows`.
+/// Bytes of the three streams of `rows` of a step, in FP32.
 pub(super) const fn stream_bytes(rows: usize) -> usize {
     rows * 3 * STREAM_WORDS * 4
+}
+
+/// Bytes of the three streams of `rows` of a prompt block, in BF16.
+pub(super) const fn prompt_stream_bytes(rows: usize) -> usize {
+    rows * 3 * STREAM_WORDS * 2
 }
 
 fn packet(
@@ -112,7 +117,10 @@ pub(super) struct ReadCopies {
     pub(super) shortcut: u64,
 }
 
-/// One visit of the residual streams of a block: rows of 3,072 words by address.
+/// One visit of the residual streams: rows of 3,072 words by address. A step holds its streams in FP32 and has the bits of
+/// `tenta_schedule::nemochonk`. **A prompt block holds them in BF16**, as the release computes them: a stream is
+/// `fma(gain, update, mix)` in FP32, `mix` one fused chain over the three stored streams; the reads take it before it is
+/// rounded to the nearest BF16 for the next visit (`rows_device_tests::HeldRow` is the definition in full).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Visit {
     pub(super) streams: u64,
@@ -128,13 +136,21 @@ pub(super) struct Visit {
 }
 
 impl Visit {
-    pub(super) fn packet(&self) -> io::Result<Dispatch> {
-        let groups = self.rows.div_ceil(WAVE_ROWS);
-        packet(Program::NanoRowsVisit, groups, self.arguments()?)
+    /// The visit of a prompt block's rows. It leaves the token tiles of eight-bit codes of the read and of the shortcut at
+    /// `tiles`, and a read's FP32 rows, each where the address is not zero.
+    pub(super) fn packet(&self, tiles: [u64; 2]) -> io::Result<Dispatch> {
+        // Two workgroups fill a tile, whose slots behind the last row hold zeros.
+        let groups = if tiles == [0; 2] {
+            self.rows.div_ceil(WAVE_ROWS)
+        } else {
+            self.rows.div_ceil(TILE_ROWS) * (TILE_ROWS / WAVE_ROWS)
+        };
+        let mut arguments = self.arguments()?;
+        arguments.extend([(0x50, tiles[0]), (0x58, tiles[1])]);
+        packet(Program::NanoRowsVisit, groups, arguments)
     }
 
-    /// The visit of a step, a workgroup a row. It has the bits of [`Self::packet`]. `third` is one more row to add to the
-    /// update and its second one, or zero.
+    /// The visit of a step, a workgroup a row. `third` is one more row to add to the update and its second one, or zero.
     pub(super) fn stepped(&self, copies: ReadCopies, third: u64) -> io::Result<Dispatch> {
         let mut arguments = self.arguments()?;
         arguments.extend([

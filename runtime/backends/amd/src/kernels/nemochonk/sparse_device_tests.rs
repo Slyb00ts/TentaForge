@@ -12,7 +12,7 @@ use super::seats::{BLOCK_POSITIONS, CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
     NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORE_TILE, SCORED_POSITIONS,
-    SeatsSeen, Sought, normed, scored_words, turned,
+    SeatsSeen, Sought, WEIGHT_BYTES, WeighedAttention, normed, scored_words, turned,
 };
 use super::sparse_tests::{self, COLUMNS, codes, wide};
 use super::{NANO, QUERY_WORDS, STREAM_WORDS};
@@ -554,10 +554,13 @@ fn an_attended_row_has_the_bits_of_the_host() {
         let rows = lengths.len();
         let queries = wide(&mut noise, rows * QUERY_WORDS);
         // peaks that stand out make weights that vanish
-        let queries = queries
-            .iter()
-            .enumerate()
-            .map(|(i, q)| if i / 256 % 5 == 0 { q * 400. } else { *q });
+        let queries = queries.iter().enumerate().map(|(i, q)| {
+            if (i / 256).is_multiple_of(5) {
+                q * 400.
+            } else {
+                *q
+            }
+        });
         let queries = queries.collect::<Vec<_>>();
         let turned = queries
             .chunks(QUERY_WORDS)
@@ -669,6 +672,145 @@ fn an_attended_row_has_the_bits_of_the_host() {
     }
 }
 
+/// Rows of a prompt over lists of no positions, of a few and of the most, by themselves and as one shared list: each within the
+/// bound of its definition, and with the same bits alone and in any crowd.
+#[test]
+#[ignore = "runs on a card"]
+fn a_weighed_row_lies_by_its_definition_and_keeps_its_bits() {
+    let mut runner = runner();
+    let mut noise = Noise(0x3e16);
+    let room = 5000;
+    let (keys, values) = (
+        codes(&mut noise, room * COLUMNS),
+        codes(&mut noise, room * COLUMNS),
+    );
+    // the cache ends with its last position
+    let home = [&keys, &values].map(|codes| {
+        let mut buffer = runner.allocate_device(codes.len() as u64).unwrap();
+        buffer.write(0, codes).unwrap();
+        buffer
+    });
+    let own = [
+        1, 0, 2048, 15, 16, 17, 31, 33, 127, 128, 129, 1023, 1024, 1025, 1500, 2047,
+    ];
+    for (lengths, shared) in [(&own[..], false), (&own[3..], true)] {
+        let rows = lengths.len();
+        // Dots as a model has them, of a few units, and peaks that stand out, whose other weights vanish.
+        let queries = wide(&mut noise, rows * QUERY_WORDS);
+        let queries = { queries.iter().enumerate() }.map(|(i, q)| {
+            q * if (i / COLUMNS).is_multiple_of(5) {
+                0.4
+            } else {
+                0.01
+            }
+        });
+        let queries = queries.collect::<Vec<_>>();
+        let lists = lengths.iter().map(|&count| {
+            if shared {
+                return (0..count as u32).collect::<Vec<_>>();
+            }
+            let mut all = (0..room as u32).collect::<Vec<_>>();
+            for i in 0..count {
+                all.swap(i, i + noise.next() as usize % (room - i));
+            }
+            all.truncate(count);
+            all.sort_unstable();
+            all
+        });
+        let lists = lists.collect::<Vec<_>>();
+        // what lies behind a list names nothing
+        let tables = if shared { 1 } else { rows };
+        let mut table = vec![u32::MAX; tables * NANO_CHOSEN_POSITIONS];
+        for (row, list) in lists.iter().enumerate() {
+            let at = row % tables * NANO_CHOSEN_POSITIONS;
+            table[at..at + list.len()].copy_from_slice(list);
+        }
+        let counts = lengths.iter().map(|&count| count as u32);
+        let on = [
+            on_card(&runner, &bytes_of(&queries)),
+            on_card(&runner, &words_of(&table)),
+            on_card(&runner, &words_of(&counts.collect::<Vec<_>>())),
+        ];
+        let left = [
+            rows * WEIGHT_BYTES,
+            rows * ExpertSums::ROW_BYTES,
+            rows * ExpertSums::MARK_BYTES,
+        ]
+        .map(|bytes| plane(&runner, bytes));
+        let attention = WeighedAttention {
+            asked: on[0].va(),
+            home: (home[0].va(), home[1].va()),
+            listed: Listed {
+                lists: on[1].va(),
+                stride: if shared { 0 } else { LIST_BYTES },
+                counts: on[2].va(),
+            },
+            weights: left[0].va(),
+            to: ExpertSums {
+                values: left[1].va(),
+                marks: left[2].va(),
+            },
+            rows,
+        };
+        let mut run = |attention: &WeighedAttention, rows: usize| {
+            runner.submit(&attention.packets().unwrap()).unwrap();
+            [
+                floats(&read(&mut runner, &left[1], rows * ExpertSums::ROW_BYTES)),
+                floats(&read(&mut runner, &left[2], rows * ExpertSums::MARK_BYTES)),
+            ]
+        };
+        let [sums, marks] = run(&attention, rows);
+        let mut worst = 0f64;
+        for (row, list) in lists.iter().enumerate() {
+            let query = &queries[row * QUERY_WORDS..][..QUERY_WORDS];
+            let (host, host_marks) = sparse_tests::weighed(query, &keys, &values, list);
+            let card = { marks[row * 2 * HEADS..][..2 * HEADS].iter() }
+                .chain(&sums[row * QUERY_WORDS..][..QUERY_WORDS]);
+            for (at, (&card, host)) in card.zip(host_marks.iter().chain(&host)).enumerate() {
+                assert!(
+                    host.holds(card),
+                    "word {at} of a list of {}: {card} is not {host:?}",
+                    list.len()
+                );
+                if host.bound > 0. && host.exact.is_finite() {
+                    worst = worst.max((f64::from(card) - host.exact).abs() / host.bound);
+                }
+            }
+        }
+        println!("diagnostic: {rows} rows, shared {shared}: at most {worst:.3} of the bound");
+        for row in 0..rows {
+            let alone = WeighedAttention {
+                asked: past(attention.asked, row * QUERY_WORDS),
+                listed: attention.listed.behind(row),
+                rows: 1,
+                ..attention
+            };
+            let [own, own_marks] = run(&alone, 1);
+            let what = format!("a list of {} alone", lengths[row]);
+            same(&what, &own_marks, &marks[row * 2 * HEADS..][..2 * HEADS]);
+            same(&what, &own, &sums[row * QUERY_WORDS..][..QUERY_WORDS]);
+        }
+        // a query that is no number leaves no mass, in its own head and row alone
+        let mut poisoned = queries.clone();
+        let (row, head) = (rows - 1, 5);
+        poisoned[row * QUERY_WORDS + head * COLUMNS + 77] = f32::NAN;
+        let poisoned = on_card(&runner, &bytes_of(&poisoned));
+        let ill = WeighedAttention {
+            asked: poisoned.va(),
+            ..attention
+        };
+        runner.submit(&ill.packets().unwrap()).unwrap();
+        let ill = floats(&read(&mut runner, &left[2], rows * ExpertSums::MARK_BYTES));
+        for (at, (ill, well)) in ill.chunks(2).zip(marks.chunks(2)).enumerate() {
+            if at == row * HEADS + head {
+                assert!(ill[1].is_nan(), "a head without a number has a mass");
+            } else {
+                same("beside a head without a number", ill, well);
+            }
+        }
+    }
+}
+
 fn time(runner: &mut DispatchRunner, name: &str, plan: &[Dispatch]) {
     let best = (0..8).map(|_| runner.submit(plan).unwrap()).min();
     println!("{name}: {:.3} ms", best.unwrap().as_secs_f64() * 1e3);
@@ -772,6 +914,26 @@ fn rates_of_the_sparse_attention() {
             longest: NANO_CHOSEN_POSITIONS,
             runs: (rows == 1).then(|| runs.va()),
         };
+        let on_unit = WeighedAttention {
+            asked: attention.queries,
+            home: attention.home,
+            listed: attention.listed,
+            weights: attention.dots,
+            to: attention.to,
+            rows,
+        };
+        let on_unit = on_unit.packets().unwrap();
+        for (name, part) in [
+            ("weights", &on_unit[..1]),
+            ("sums", &on_unit[1..]),
+            ("all", &on_unit[..]),
+        ] {
+            time(
+                &mut runner,
+                &format!("  the unit's {name} of {rows} rows"),
+                part,
+            );
+        }
         let plan = attention.stages().unwrap();
         for (name, part) in [
             ("dots", &plan[..1]),

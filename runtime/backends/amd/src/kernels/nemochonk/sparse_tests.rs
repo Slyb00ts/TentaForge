@@ -228,6 +228,88 @@ fn listed<'a>(plane: &'a [u8], list: &'a [u32]) -> impl Iterator<Item = &'a [u8]
         .map(|&at| &plane[at as usize * COLUMNS..][..COLUMNS])
 }
 
+/// A value the matrix unit has rounded beside the exact one: how far it may lie from it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Within {
+    pub(super) exact: f64,
+    pub(super) bound: f64,
+}
+
+impl Within {
+    pub(super) fn holds(self, card: f32) -> bool {
+        let card = f64::from(card);
+        card == self.exact || (card - self.exact).abs() <= self.bound
+    }
+}
+
+/// The nearest BF16 value, the larger one of two that are as near.
+pub(super) fn bf16(value: f32) -> f32 {
+    f32::from_bits(value.to_bits().wrapping_add(0x8000) & 0xffff_0000)
+}
+
+/// What `NanoSparseWeigh` and `NanoSparseGather` leave of a row over a card's listed positions, in exact numbers over the BF16
+/// query, and how far those of a card may lie from them: a head's sums, its peak and its mass. The rounding of the unit's
+/// sums is the card's own, at most two of them for each product, and that of a weight is half of the last of BF16's eight places.
+pub(super) fn weighed(
+    query: &[f32],
+    keys: &[u8],
+    values: &[u8],
+    list: &[u32],
+) -> (Vec<Within>, Vec<Within>) {
+    let last = f64::from(f32::EPSILON);
+    let (mut sums, mut marks) = (Vec::new(), Vec::new());
+    for query in query.chunks(COLUMNS) {
+        let dots = listed(keys, list).map(|key| {
+            let products = query.iter().zip(key);
+            let products =
+                products.map(|(&q, &k)| f64::from(bf16(q)) * f64::from(e4m3_value(k)) / 16.);
+            products.fold((0., 0.), |(dot, all): (f64, f64), p| {
+                (dot + p, all + p.abs())
+            })
+        });
+        let dots = dots.collect::<Vec<_>>();
+        let peak = { dots.iter() }.fold(f64::NEG_INFINITY, |peak, dot| peak.max(dot.0));
+        let off = dots.iter().fold(0f64, |off, dot| off.max(dot.1)) * 16. * last;
+        // Both a dot and the peak may lie so far away, and a difference of them is rounded twice before the power.
+        let share = |dot: f64| {
+            let away = (dot - peak).abs();
+            let weight = (dot - peak).exp();
+            (
+                weight,
+                weight * ((2. * off + 4. * last * (1. + away)).exp_m1()),
+            )
+        };
+        let shares = dots.iter().map(|dot| share(dot.0)).collect::<Vec<_>>();
+        let mass = shares.iter().map(|share| share.0).sum::<f64>();
+        let loose = shares.iter().map(|share| share.1).sum::<f64>();
+        marks.push(Within {
+            exact: peak,
+            bound: off,
+        });
+        marks.push(Within {
+            exact: mass,
+            bound: loose + mass * 128. * last,
+        });
+        let mut own = vec![
+            Within {
+                exact: 0.,
+                bound: 0.
+            };
+            COLUMNS
+        ];
+        for (codes, (weight, loose)) in listed(values, list).zip(shares) {
+            for (sum, &code) in own.iter_mut().zip(codes) {
+                let value = f64::from(e4m3_value(code));
+                sum.exact += weight * value;
+                // A weight this small is no BF16 number any more, or is none of the card's.
+                sum.bound += (loose + weight * (1. / 256. + 32. * last) + 1e-37) * value.abs();
+            }
+        }
+        sums.extend(own);
+    }
+    (sums, marks)
+}
+
 /// What the three programs leave of a row over a card's listed positions: a head's sums, its peak and its mass.
 pub(super) fn attended(
     query: &[f32],

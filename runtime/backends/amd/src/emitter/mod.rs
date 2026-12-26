@@ -403,6 +403,7 @@ mod nano_rows_join;
 mod nano_rows_mix;
 mod nano_rows_visit;
 mod nano_sparse_dots;
+mod nano_sparse_gather;
 mod nano_sparse_join;
 mod nano_sparse_match;
 mod nano_sparse_norm;
@@ -412,6 +413,7 @@ mod nano_sparse_select;
 mod nano_sparse_shares;
 mod nano_sparse_sums;
 mod nano_sparse_turn;
+mod nano_sparse_weigh;
 mod nano_step_combine;
 mod nano_step_delta;
 mod nano_step_embed_q4k;
@@ -1008,6 +1010,8 @@ pub enum Instruction {
     NanoBf16ProductProgram,
     NanoSparseSeekProgram,
     NanoSparseMatchProgram,
+    NanoSparseWeighProgram,
+    NanoSparseGatherProgram,
     NanoSparseSelectProgram,
     NanoSparseDotsProgram,
     NanoSparseSharesProgram,
@@ -9936,6 +9940,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_sparse_match::program());
                 return Ok(());
             }
+            Instruction::NanoSparseWeighProgram => {
+                output.extend_from_slice(&nano_sparse_weigh::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseGatherProgram => {
+                output.extend_from_slice(&nano_sparse_gather::program());
+                return Ok(());
+            }
             Instruction::NanoSparseSelectProgram => {
                 output.extend_from_slice(&nano_sparse_select::program());
                 return Ok(());
@@ -12489,6 +12501,12 @@ impl Emitter {
     pub fn emit_nano_sparse_match(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_match(self)
     }
+    pub fn emit_nano_sparse_weigh(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_weigh(self)
+    }
+    pub fn emit_nano_sparse_gather(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_gather(self)
+    }
     pub fn emit_nano_sparse_select(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_select(self)
     }
@@ -14676,6 +14694,12 @@ fn nano_sparse_seek_program() -> [Instruction; 1] {
 }
 fn nano_sparse_match_program() -> [Instruction; 1] {
     [Instruction::NanoSparseMatchProgram]
+}
+fn nano_sparse_weigh_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseWeighProgram]
+}
+fn nano_sparse_gather_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseGatherProgram]
 }
 fn nano_sparse_select_program() -> [Instruction; 1] {
     [Instruction::NanoSparseSelectProgram]

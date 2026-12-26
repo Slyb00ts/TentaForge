@@ -16,7 +16,7 @@ use super::plan_tests::Noise;
 use super::price::TAPS;
 use super::rows::{
     Change, ExpertJoin, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, ReadCopies,
-    VISIT_WORDS, Visit, folded, stream_bytes,
+    VISIT_WORDS, Visit, folded, prompt_stream_bytes, stream_bytes,
 };
 use super::sparse::HEADS;
 use super::step::StepNorm;
@@ -63,17 +63,11 @@ fn stream_word(row: usize, stream: usize, column: usize) -> usize {
 
 #[test]
 #[ignore = "runs on a card"]
-fn a_visit_has_the_bits_of_the_hosts_rows() {
+fn a_steps_visit_has_the_bits_of_the_hosts_rows() {
     let mut runner = runner();
     let mut noise = Noise(0x51ab);
-    for (rows, stepped) in [(1, true), (32, true), (1, false), (37, false), (64, false)] {
-        let packet = |visit: &Visit| {
-            if stepped {
-                visit.stepped(ReadCopies::default(), 0)
-            } else {
-                visit.packet()
-            }
-        };
+    for rows in [1, 32, 37, 64] {
+        let packet = |visit: &Visit| visit.stepped(ReadCopies::default(), 0);
         let first = small(&mut noise, rows * STREAM_WORDS);
         let updates = [(); 2].map(|()| small(&mut noise, rows * STREAM_WORDS));
         let words = small(&mut noise, VISIT_WORDS);
@@ -159,6 +153,205 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
         let poisoned = on_card(&runner, &poisoned);
         let visit = visit(&poisoned, Change::Update { second: None }, None);
         runner.submit(&[packet(&visit).unwrap()]).unwrap();
+        let faults = read(&mut runner, &fault, 256);
+        let ill = (0..64).flat_map(|at| u32::from(at + 1 == rows).to_le_bytes());
+        assert_eq!(faults, ill.collect::<Vec<_>>(), "{rows} rows");
+    }
+}
+
+/// **A row's three residual streams in a prompt block**: BF16 values, and the definition of what a visit does with them.
+struct HeldRow([Vec<f32>; 3]);
+
+/// The nearest BF16 value, and of two that are as near the one whose last bit is zero.
+fn halved(value: f32) -> f32 {
+    let bits = value.to_bits();
+    f32::from_bits(bits.wrapping_add(0x7fff + (bits >> 16 & 1)) & 0xffff_0000)
+}
+
+/// The energy of a row: each of 64 lanes sums the squares of its columns by fused steps in ascending order, eight columns of
+/// every 256 of its half of the row, and the lanes join at the distances 1, 2, 8, 4 and 16, then the halves.
+fn energy(row: &[f32]) -> f32 {
+    let halves = row.chunks(STREAM_WORDS / 2).map(|half| {
+        let mut lanes = [0_f32; 32];
+        for sweep in half.chunks(256) {
+            for (sum, own) in lanes.iter_mut().zip(sweep.chunks(8)) {
+                *sum = own.iter().fold(*sum, |sum, x| x.mul_add(*x, sum));
+            }
+        }
+        for far in [1, 2, 8, 4, 16] {
+            lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ far]);
+        }
+        lanes[0]
+    });
+    halves.sum()
+}
+
+impl HeldRow {
+    /// The streams behind the update, and before they are rounded.
+    fn updated(&self, words: &[f32], update: &[f32]) -> [Vec<f32>; 3] {
+        let [a, b, c] = &self.0;
+        std::array::from_fn(|stream| {
+            let mix = &words[3 * stream..][..3];
+            let gain = words[9 + stream];
+            let columns = a.iter().zip(b).zip(c).zip(update);
+            columns
+                .map(|(((a, b), c), update)| {
+                    let mixed = c.mul_add(mix[2], b.mul_add(mix[1], mix[0] * a));
+                    update.mul_add(gain, mixed)
+                })
+                .collect()
+        })
+    }
+
+    /// A normalized read of streams that are not rounded yet.
+    fn read([a, b, c]: &[Vec<f32>; 3], by: &[f32], gain: &[f32]) -> Vec<f32> {
+        let mixed = a.iter().zip(b).zip(c);
+        let mixed = mixed.map(|((a, b), c)| c.mul_add(by[2], b.mul_add(by[1], by[0] * a)));
+        let mixed = mixed.collect::<Vec<_>>();
+        let scale = 1. / (energy(&mixed) / STREAM_WORDS as f32 + 1e-5).sqrt();
+        let normed = mixed.iter().zip(gain);
+        normed.map(|(x, gain)| x * scale * gain).collect()
+    }
+}
+
+/// A visit of a prompt block leaves the definition's streams, reads and codes, whatever it is asked to leave and wherever a row
+/// lies in its block, and the places of a tile behind the last row hold zeros.
+#[test]
+#[ignore = "runs on a card"]
+fn a_prompts_visit_has_the_bits_of_its_definition() {
+    let mut runner = runner();
+    let mut noise = Noise(0x7b16);
+    for rows in [1, 8, 9, 37, 64] {
+        let updates = [(); 3].map(|()| small(&mut noise, rows * STREAM_WORDS));
+        let words = small(&mut noise, VISIT_WORDS);
+        let gains = [(); 2].map(|()| small(&mut noise, STREAM_WORDS));
+        let streams = plane(&runner, prompt_stream_bytes(rows));
+        let update = updates.each_ref().map(|row| on_card(&runner, row));
+        let constants = on_card(&runner, &words);
+        let gain = gains.each_ref().map(|gain| on_card(&runner, gain));
+        let tile_bytes = rows.div_ceil(TILE_ROWS) * CodeWidth::Int8.tile_bytes(STREAM_WORDS);
+        let mut reads = [(); 2].map(|()| plane(&runner, rows * STREAM_WORDS * 4));
+        let mut tiles = [(); 2].map(|()| plane(&runner, tile_bytes));
+        let mut fault = runner.allocate_device(4096).unwrap();
+        fault.write(0, &[0; 256]).unwrap();
+        let mut held = (0..rows)
+            .map(|_| HeldRow([(); 3].map(|()| Vec::new())))
+            .collect::<Vec<_>>();
+        // what each visit adds, whether it has a shortcut, and whether it leaves rows and codes
+        let steps = [
+            (Change::Start, 0, true, (true, true)),
+            (Change::Update { second: None }, 1, false, (false, true)),
+            (
+                Change::Update {
+                    second: Some(update[2].va()),
+                },
+                1,
+                true,
+                (true, true),
+            ),
+            (Change::Update { second: None }, 2, true, (true, false)),
+        ];
+        for (step, (change, added, both, (row, codes))) in steps.into_iter().enumerate() {
+            let used = 1 + usize::from(both);
+            for buffer in reads.iter_mut() {
+                buffer
+                    .write(0, &vec![0x55; rows * STREAM_WORDS * 4])
+                    .unwrap();
+            }
+            for buffer in &mut tiles {
+                buffer.write(0, &vec![0x55; tile_bytes]).unwrap();
+            }
+            let [x, y] = [0, 1].map(|i| Read {
+                to: if row { reads[i].va() } else { 0 },
+                gain: gain[i].va(),
+            });
+            let visit = Visit {
+                streams: streams.va(),
+                update: update[added].va(),
+                change,
+                read: x,
+                shortcut: both.then_some(y),
+                constants: constants.va(),
+                fault: fault.va(),
+                rows,
+            };
+            let places = [0, 1].map(|i| if codes && i < used { tiles[i].va() } else { 0 });
+            runner.submit(&[visit.packet(places).unwrap()]).unwrap();
+            let bytes = rows * STREAM_WORDS * 4;
+            let rows_left = [0, 1].map(|i| floats(&read(&mut runner, &reads[i], bytes)));
+            let kept = read(&mut runner, &streams, prompt_stream_bytes(rows));
+            let mut wanted = [Vec::new(), Vec::new()];
+            for (at, held) in held.iter_mut().enumerate() {
+                let own = at * STREAM_WORDS..(at + 1) * STREAM_WORDS;
+                let mut add = updates[added][own.clone()].to_vec();
+                if let Change::Update { second: Some(_) } = change {
+                    let second = &updates[2][own.clone()];
+                    add.iter_mut().zip(second).for_each(|(a, b)| *a += b);
+                }
+                let new = match change {
+                    Change::Start => [(); 3].map(|()| add.clone()),
+                    Change::Update { .. } => held.updated(&words, &add),
+                };
+                for (i, wanted) in wanted.iter_mut().enumerate().take(used) {
+                    let host = HeldRow::read(&new, &words[12 + 3 * i..][..3], &gains[i]);
+                    if row {
+                        let what = format!("read {i} of step {step}, row {at} of {rows}");
+                        same(&what, &rows_left[i][own.clone()], &host);
+                    }
+                    wanted.extend(host);
+                }
+                *held = HeldRow(new.map(|new| new.into_iter().map(halved).collect()));
+                for (stream, held) in held.0.iter().enumerate() {
+                    for (column, value) in held.iter().enumerate() {
+                        let word = at * 3 * STREAM_WORDS
+                            + (column / 256 * 3 + stream) * 256
+                            + column % 256;
+                        let word = kept[2 * word..][..2].try_into().unwrap();
+                        assert_eq!(
+                            u32::from(u16::from_le_bytes(word)) << 16,
+                            value.to_bits(),
+                            "stream {stream}, column {column} of row {at} of {rows}, step {step}"
+                        );
+                    }
+                }
+            }
+            for i in 0..2 {
+                let left = read(&mut runner, &tiles[i], tile_bytes);
+                if codes && i < used {
+                    let what = format!("codes {i} of step {step}, {rows} rows");
+                    assert_tiled(&what, &left, &wanted[i], STREAM_WORDS, CodeWidth::Int8);
+                } else {
+                    assert!(
+                        left.iter().all(|&byte| byte == 0x55),
+                        "codes {i} of step {step}"
+                    );
+                }
+                if !row || i >= used {
+                    assert!(rows_left[i].iter().all(|x| x.to_bits() == 0x5555_5555));
+                }
+            }
+            assert_eq!(read(&mut runner, &fault, 256), [0; 256]);
+        }
+        // one word that is no number, and only the fault of its row says so
+        let mut poisoned = updates[0].clone();
+        poisoned[rows * STREAM_WORDS - 1] = f32::INFINITY;
+        let poisoned = on_card(&runner, &poisoned);
+        let visit = Visit {
+            streams: streams.va(),
+            update: poisoned.va(),
+            change: Change::Update { second: None },
+            read: Read {
+                to: reads[0].va(),
+                gain: gain[0].va(),
+            },
+            shortcut: None,
+            constants: constants.va(),
+            fault: fault.va(),
+            rows,
+        };
+        runner
+            .submit(&[visit.packet([tiles[0].va(), 0]).unwrap()])
+            .unwrap();
         let faults = read(&mut runner, &fault, 256);
         let ill = (0..64).flat_map(|at| u32::from(at + 1 == rows).to_le_bytes());
         assert_eq!(faults, ill.collect::<Vec<_>>(), "{rows} rows");
@@ -384,7 +577,13 @@ fn a_folded_row_has_the_bits_of_the_hosts_fold() {
         runner.submit(&[packet]).unwrap();
         let card = floats(&read(&mut runner, &heads, rows * ExpertSums::ROW_BYTES));
         let tiles = read(&mut runner, &tiles, tile_bytes);
-        assert_tiled(&format!("{rows} folded rows"), &tiles, &card, QUERY_WORDS);
+        assert_tiled(
+            &format!("{rows} folded rows"),
+            &tiles,
+            &card,
+            QUERY_WORDS,
+            CodeWidth::Int16,
+        );
         for (row, card) in card.chunks(QUERY_WORDS).enumerate() {
             let parts = left.iter().map(|(values, marks)| {
                 let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
@@ -759,32 +958,36 @@ fn rates_of_the_rows() {
         buffer
     };
     let planes = [(); 4].map(|()| zeros(&runner, rows * QUERY_WORDS * 4));
-    let streams = zeros(&runner, stream_bytes(rows));
+    let streams = zeros(&runner, prompt_stream_bytes(rows));
     let words = on_card(&runner, &small(&mut noise, STREAM_WORDS));
     let fault = zeros(&runner, rows * 4);
     let to = |i: usize| Read {
         to: planes[i].va(),
         gain: words.va(),
     };
-    for (name, second, shortcut) in [
-        ("a visit with one read", None, None),
+    let codes = [planes[3].va(), planes[3].va() + (4 << 20)];
+    let hidden = Read { to: 0, ..to(0) };
+    for (name, second, read, shortcut, tiles) in [
+        ("a visit for a pair", None, hidden, None, [codes[0], 0]),
         (
-            "a visit with two addends and two reads",
+            "a visit with two addends for a mixer",
             Some(wide.va()),
+            to(0),
             Some(to(1)),
+            codes,
         ),
     ] {
         let visit = Visit {
             streams: streams.va(),
             update: planes[2].va(),
             change: Change::Update { second },
-            read: to(0),
+            read,
             shortcut,
             constants: words.va(),
             fault: fault.va(),
             rows,
         };
-        time(&mut runner, name, vec![visit.packet().unwrap()]);
+        time(&mut runner, name, vec![visit.packet(tiles).unwrap()]);
     }
     let slots = rows * GATES;
     let picks = zeros(&runner, slots * LATENT_WORDS * 4);

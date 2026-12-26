@@ -141,8 +141,13 @@ fn tiled(rows: &[Codes], width: CodeWidth) -> Vec<u8> {
 
 /// Whether the tiles a program left beside its rows are the definition's of the rows it left. A block with no number has
 /// a scale that is none, of any sign and payload.
-pub(super) fn assert_tiled(what: &str, tiles: &[u8], rows: &[f32], columns: usize) {
-    let width = CodeWidth::Int16;
+pub(super) fn assert_tiled(
+    what: &str,
+    tiles: &[u8],
+    rows: &[f32],
+    columns: usize,
+    width: CodeWidth,
+) {
     let rows = rows.chunks(columns).map(|row| codes(row, width));
     let want = tiled(&rows.collect::<Vec<_>>(), width);
     assert_eq!(tiles.len(), want.len(), "{what}");

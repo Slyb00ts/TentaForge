@@ -6806,6 +6806,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoBf16Product
         | Program::NanoSparseSeek
         | Program::NanoSparseMatch
+        | Program::NanoSparseWeigh
+        | Program::NanoSparseGather
         | Program::NanoSparseSelect
         | Program::NanoSparseDots
         | Program::NanoSparseShares

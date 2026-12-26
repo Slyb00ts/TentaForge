@@ -20,7 +20,7 @@
 use super::nano_product::ops;
 use super::nano_rows::{LOG2_E, sqrt_f32};
 use super::sampling::divide_f32;
-use crate::asm::Source;
+use crate::asm::{LoadQueue, Source};
 
 /// Columns of a residual row, of a head of the index and of a head of the attention.
 const WIDTH: usize = 3072;
@@ -2181,6 +2181,628 @@ v_add_nc_u32 v1, s19, v1",
             "global_store_dwordx4 v1, v[4:7], s[12:13] offset:{}",
             head * 1024
         ));
+    }
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// Positions a wave of [`weighed`] takes, and their tiles of sixteen.
+pub const NANO_WEIGHED_POSITIONS: usize = 128;
+const WEIGHED_TILES: usize = NANO_WEIGHED_POSITIONS / 16;
+/// Waves of a workgroup of [`weighed`], and its local memory: a word a head and wave, once of peaks and once of masses.
+pub const WEIGHED_WAVES: usize = NANO_CHOSEN_POSITIONS / NANO_WEIGHED_POSITIONS;
+pub const NANO_SPARSE_WEIGH_SEGMENT: usize = 2 * 16 * WEIGHED_WAVES * 4;
+/// Columns a lane reads of a key at once, in two steps of the unit.
+const STEP: usize = 8;
+
+/// Eight FP32 values from `at` on, rounded to BF16 in the first four of their registers. `s61` is half of the last place and
+/// `s60` the choice of the two upper halves.
+fn halved(out: &mut Source, at: usize) {
+    for v in at..at + 8 {
+        out.line(&format!("v_add_nc_u32 v{v}, s61, v{v}"));
+    }
+    paired(out, at, at);
+}
+
+/// The upper halves of the eight registers from `from` on, two by two, in the four from `to` on.
+fn paired(out: &mut Source, to: usize, from: usize) {
+    for v in 0..4 {
+        out.line(&format!(
+            "v_perm_b32 v{}, v{}, v{}, s60",
+            to + v,
+            from + 2 * v + 1,
+            from + 2 * v
+        ));
+    }
+}
+
+/// **The weights of a row's listed positions for its sixteen heads, on the matrix unit.** Arguments: `0x00` the queries,
+/// `[rows][16][256]` in FP32, `0x08` the layer's keys in the first block, 256 codes a position, `0x10` the lists and `0x18`
+/// their lengths, `0x20` the weights, `[rows][128][16][16]` in BF16: tiles of sixteen positions, the heads of a tile, the
+/// positions of a head, `0x28` each head's peak and mass, `[rows][16][2]`, `0x30` the bytes from one row's list to the
+/// next. A workgroup is a row, a wave [`NANO_WEIGHED_POSITIONS`] of its positions.
+///
+/// A query is rounded to BF16, which holds every code. A dot is sixteen sums of sixteen products behind one another, columns
+/// `8 i` to `8 i + 8` and `128 + 8 i` to `136 + 8 i` in the `i`th, over 16. A weight is `2^((dot - peak) log2 e)`, rounded to BF16
+/// behind the mass, which is the sum of the others. A dot that is no number leaves a mass that is none. The places behind
+/// the last position up to the end of its wave weigh nothing.
+pub fn weighed() -> String {
+    let mut out = Source::new(
+        "nano_sparse_weigh_gfx1201_v1.s",
+        "The weights of 128 listed positions a wave for sixteen Nano heads, on the BF16 matrix unit.",
+    );
+    const SPREAD: usize = 8;
+    const DOTS: usize = 32;
+    const QUERY: usize = 96;
+    const ALL: usize = 8 * WEIGHED_TILES;
+    // Loads in flight, sixteen registers each.
+    const LOADS: [usize; 3] = [16, 160, 176];
+    let place = |tile: usize| DOTS + 8 * tile;
+    ops(
+        &mut out,
+        &format!(
+            "s_load_dwordx8 s[4:11], s[0:1], 0x0
+s_load_dwordx4 s[12:15], s[0:1], 0x20
+s_load_dword s16, s[0:1], 0x30
+v_and_b32 v0, 0x3ff, v0
+v_lshrrev_b32 v1, 5, v0
+v_readfirstlane_b32 s29, v1
+v_and_b32 v1, 15, v0
+v_bfe_u32 v2, v0, 4, 1
+s_mov_b32 s60, 0x07060302
+s_mov_b32 s61, 0x8000
+s_mov_b32 s27, 0xff800000
+s_lshl_b32 s30, ttmp9, 2
+s_waitcnt lgkmcnt(0)
+s_load_dword s18, s[10:11], s30
+s_mul_i32 s30, ttmp9, s16
+s_add_u32 s8, s8, s30
+s_addc_u32 s9, s9, 0
+s_lshl_b32 s30, ttmp9, 14
+s_add_u32 s4, s4, s30
+s_addc_u32 s5, s5, 0
+s_lshl_b32 s30, ttmp9, 16
+s_add_u32 s12, s12, s30
+s_addc_u32 s13, s13, 0
+s_lshl_b32 s30, ttmp9, 7
+s_add_u32 s14, s14, s30
+s_addc_u32 s15, s15, 0
+s_lshl_b32 s20, s29, {}",
+            NANO_WEIGHED_POSITIONS.trailing_zeros()
+        ),
+    );
+    lanes(&mut out, 24);
+    out.comment("s18 the row's positions, s20 the wave's first one, s21 how many it has, s22 the waves that have some");
+    ops(
+        &mut out,
+        &format!(
+            "s_waitcnt lgkmcnt(0)
+s_cmp_eq_u32 s18, 0
+s_cbranch_scc1 .Lnone
+s_add_u32 s22, s18, {}
+s_lshr_b32 s22, s22, {}
+s_mov_b32 s21, 0
+s_cmp_le_u32 s18, s20
+s_cbranch_scc1 .Lempty
+s_sub_u32 s21, s18, s20
+s_min_u32 s21, s21, {NANO_WEIGHED_POSITIONS}",
+            NANO_WEIGHED_POSITIONS - 1,
+            NANO_WEIGHED_POSITIONS.trailing_zeros()
+        ),
+    );
+    out.comment("the lane's half of the key of its position in every tile");
+    for tile in 0..WEIGHED_TILES {
+        ops(
+            &mut out,
+            &format!(
+                "v_add_nc_u32 v3, {}, v1
+v_cmp_gt_u32 vcc_lo, s21, v3
+v_add_nc_u32 v3, s20, v3
+v_cndmask_b32 v3, 0, v3, vcc_lo
+v_lshlrev_b32 v3, 2, v3
+global_load_dword v{}, v3, s[8:9]",
+                16 * tile,
+                place(tile)
+            ),
+        );
+    }
+    ops(
+        &mut out,
+        "v_lshlrev_b32 v3, 7, v2
+v_add_co_u32 v4, vcc_lo, s6, v3
+v_add_co_ci_u32_e64 v5, vcc_lo, s7, 0, vcc_lo
+v_lshlrev_b32 v3, 10, v1
+v_lshl_add_u32 v3, v2, 9, v3
+s_waitcnt vmcnt(0)",
+    );
+    for tile in 0..WEIGHED_TILES {
+        let at = place(tile);
+        out.line(&format!("v_mov_b32 v6, v{at}"));
+        out.line(&format!(
+            "v_mad_co_u64_u32 v[{at}:{}], null, v6, 0x100, v[4:5]",
+            at + 1
+        ));
+    }
+    let mut queue = LoadQueue::default();
+    out.comment("the query in halves, four registers for eight columns");
+    let sets = ATTENDED_COLUMNS / 2 / (2 * STEP);
+    let ask = |out: &mut Source, queue: &mut LoadQueue, set: usize| {
+        for quad in 0..4 {
+            let to = LOADS[set % LOADS.len()] + 4 * quad;
+            out.line(&format!(
+                "global_load_dwordx4 v[{to}:{}], v3, s[4:5] offset:{}",
+                to + 3,
+                64 * set + 16 * quad
+            ));
+        }
+        queue.issue(&format!("q{set}"), 4);
+    };
+    for set in 0..LOADS.len() {
+        ask(&mut out, &mut queue, set);
+    }
+    for set in 0..sets {
+        queue.wait(&mut out, &format!("q{set}"));
+        for step in 0..2 {
+            let from = LOADS[set % LOADS.len()] + 8 * step;
+            for v in from..from + 8 {
+                out.line(&format!("v_add_nc_u32 v{v}, s61, v{v}"));
+            }
+            paired(&mut out, QUERY + 4 * (2 * set + step), from);
+        }
+        if set + LOADS.len() < sets {
+            ask(&mut out, &mut queue, set + LOADS.len());
+        }
+    }
+    out.comment("a tile after the other, so that a line of the keys is read as one");
+    let halves = 2 * WEIGHED_TILES;
+    let ask = |out: &mut Source, queue: &mut LoadQueue, half: usize| {
+        let at = place(half / 2);
+        for set in 0..sets / 2 {
+            let to = LOADS[half % LOADS.len()] + 4 * set;
+            out.line(&format!(
+                "global_load_dwordx4 v[{to}:{}], v[{at}:{}], off offset:{}",
+                to + 3,
+                at + 1,
+                2 * STEP * (half % 2 * sets / 2 + set)
+            ));
+        }
+        queue.issue(&format!("k{half}"), sets / 2);
+    };
+    for half in 0..LOADS.len() {
+        ask(&mut out, &mut queue, half);
+    }
+    for half in 0..halves {
+        let dot = place(half / 2);
+        if half % 2 == 0 {
+            // Both loads of the tile have taken its address from here.
+            for v in (dot..dot + 8).step_by(2) {
+                out.line(&format!(
+                    "v_dual_mov_b32 v{v}, 0 :: v_dual_mov_b32 v{}, 0",
+                    v + 1
+                ));
+            }
+        }
+        queue.wait(&mut out, &format!("k{half}"));
+        for step in 0..sets {
+            let key = LOADS[half % LOADS.len()] + 2 * step;
+            let query = QUERY + 4 * (half % 2 * sets + step);
+            for part in 0..4 {
+                out.line(&format!(
+                    "v_cvt_pk_f32_fp8 v[{}:{}], v{} op_sel:[{},0]",
+                    SPREAD + 2 * part,
+                    SPREAD + 2 * part + 1,
+                    key + part / 2,
+                    part % 2
+                ));
+            }
+            paired(&mut out, SPREAD, SPREAD);
+            out.line(&format!(
+                "v_wmma_f32_16x16x16_bf16 v[{dot}:{}], v[{SPREAD}:{}], v[{query}:{}], v[{dot}:{}]",
+                dot + 7,
+                SPREAD + 3,
+                query + 3,
+                dot + 7
+            ));
+        }
+        if half + LOADS.len() < halves {
+            ask(&mut out, &mut queue, half + LOADS.len());
+        }
+    }
+    out.comment(
+        "a place behind the last position weighs nothing: v4 the lane's first place in a tile",
+    );
+    out.line("v_lshlrev_b32 v4, 3, v2");
+    for tile in (0..WEIGHED_TILES).rev() {
+        out.line(&format!("s_cmp_ge_u32 s21, {}", 16 * (tile + 1)));
+        out.line("s_cbranch_scc1 .Lpeak");
+        for e in 0..8 {
+            let dot = DOTS + 8 * tile + e;
+            ops(
+                &mut out,
+                &format!(
+                    "v_add_nc_u32 v5, {}, v4
+v_cmp_gt_u32 vcc_lo, s21, v5
+v_cndmask_b32 v{dot}, s27, v{dot}, vcc_lo",
+                    16 * tile + e
+                ),
+            );
+        }
+    }
+    out.line("s_branch .Lpeak");
+    out.label(".Lempty");
+    for v in (DOTS..DOTS + ALL).step_by(2) {
+        out.line(&format!(
+            "v_dual_mov_b32 v{v}, s27 :: v_dual_mov_b32 v{}, s27",
+            v + 1
+        ));
+    }
+    out.label(".Lpeak");
+    // `v96` of every lane in the head's place of all waves, and what they leave together in it
+    let joined = |out: &mut Source, area: usize, none: &str, both: &str| {
+        ops(
+            out,
+            &format!(
+                "v_lshlrev_b32 v5, 6, v1
+v_lshl_add_u32 v6, s29, 2, v5
+s_mov_b32 exec_lo, 0xffff
+ds_store_b32 v6, v96 offset:{area}
+s_mov_b32 exec_lo, -1"
+            ),
+        );
+        barrier(out);
+        ops(
+            out,
+            &format!(
+                "v_lshl_add_u32 v5, v2, 5, v5
+ds_load_b128 v[104:107], v5 offset:{area}
+ds_load_b128 v[108:111], v5 offset:{}
+v_lshlrev_b32 v6, 3, v2
+s_wait_dscnt 0x0",
+                area + 16
+            ),
+        );
+        for e in 0..8 {
+            ops(
+                out,
+                &format!(
+                    "v_add_nc_u32 v5, {e}, v6
+v_cmp_gt_u32 vcc_lo, s22, v5
+v_cndmask_b32 v{0}, {none}, v{0}, vcc_lo",
+                    104 + e
+                ),
+            );
+        }
+        for (step, count) in [(4, 4), (2, 2), (1, 1)] {
+            for e in 0..count {
+                out.line(&format!("{both} v{0}, v{0}, v{1}", 104 + e, 104 + e + step));
+            }
+        }
+        out.line("v_permlanex16_b32 v96, v104, s24, s25");
+        // The two halves meet in one order, so that both hold the same.
+        out.line(&format!("{both} v96, v96, v104"));
+    };
+    ops(
+        &mut out,
+        &format!("v_maximum_f32 v96, v{DOTS}, v{}", DOTS + 1),
+    );
+    for v in (DOTS + 2..DOTS + ALL).step_by(2) {
+        out.line(&format!("v_maximum3_f32 v96, v96, v{v}, v{}", v + 1));
+    }
+    out.line("v_permlanex16_b32 v97, v96, s24, s25");
+    out.line("v_maximum_f32 v96, v96, v97");
+    joined(&mut out, 0, "s27", "v_maximum_f32");
+    out.line("v_mov_b32 v98, v96");
+    out.line(&format!(
+        "s_mov_b32 s26, {:#x}",
+        (std::f32::consts::LOG2_E / 16.).to_bits()
+    ));
+    for v in (DOTS..DOTS + ALL).step_by(2) {
+        out.line(&format!(
+            "v_dual_sub_f32 v{v}, v{v}, v98 :: v_dual_sub_f32 v{0}, v{0}, v98",
+            v + 1
+        ));
+    }
+    for v in (DOTS..DOTS + ALL).step_by(2) {
+        out.line(&format!(
+            "v_dual_mul_f32 v{v}, s26, v{v} :: v_dual_mul_f32 v{0}, s26, v{0}",
+            v + 1
+        ));
+    }
+    for v in DOTS..DOTS + ALL {
+        out.line(&format!("v_exp_f32 v{v}, v{v}"));
+    }
+    out.line("v_dual_mov_b32 v96, 0 :: v_dual_mov_b32 v97, 0");
+    for v in (DOTS..DOTS + ALL).step_by(2) {
+        out.line(&format!(
+            "v_dual_add_f32 v96, v96, v{v} :: v_dual_add_f32 v97, v97, v{}",
+            v + 1
+        ));
+    }
+    ops(
+        &mut out,
+        "v_add_f32 v96, v96, v97
+v_permlanex16_b32 v97, v96, s24, s25
+v_add_f32 v96, v96, v97",
+    );
+    joined(&mut out, 16 * WEIGHED_WAVES * 4, "0", "v_add_f32");
+    ops(
+        &mut out,
+        "s_cmp_ge_u32 s29, s22
+s_cbranch_scc1 .Ldone
+s_lshl_b32 s30, s20, 5
+v_lshlrev_b32 v5, 5, v1
+v_lshl_add_u32 v5, v2, 4, v5
+v_add_nc_u32 v5, s30, v5",
+    );
+    for tile in 0..WEIGHED_TILES {
+        let from = DOTS + 8 * tile;
+        halved(&mut out, from);
+        out.line(&format!(
+            "global_store_dwordx4 v5, v[{from}:{}], s[12:13] offset:{}",
+            from + 3,
+            512 * tile
+        ));
+    }
+    ops(
+        &mut out,
+        "s_cmp_eq_u32 s29, 0
+s_cbranch_scc0 .Ldone
+v_mul_f32 v98, 0x3d800000, v98
+v_mov_b32 v99, v96
+s_branch .Lmarks",
+    );
+    out.label(".Lnone");
+    ops(
+        &mut out,
+        "s_cmp_eq_u32 s29, 0
+s_cbranch_scc0 .Ldone
+v_mov_b32 v98, s27
+v_mov_b32 v99, 0",
+    );
+    out.label(".Lmarks");
+    ops(
+        &mut out,
+        "v_lshlrev_b32 v5, 3, v1
+s_mov_b32 exec_lo, 0xffff
+global_store_dwordx2 v5, v[98:99], s[14:15]",
+    );
+    out.label(".Ldone");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// Tiles of sixteen positions a turn of [`gathered`] takes.
+const GATHERED_TILES: usize = 2;
+
+/// **The weighted sums of a row's listed values, on the matrix unit.** Arguments: `0x00` the layer's values in the first block,
+/// 256 codes a position, `0x08` the lists and `0x10` their lengths, `0x18` the weights as [`weighed`] leaves them, `0x20` the
+/// sums, `[rows][16][256]`, `0x28` the bytes from one row's list to the next. Workgroup `row * 2 + half` is 128 columns of
+/// a row's sixteen heads. A sum takes sixteen positions at a time in the order of the list, inside the unit.
+pub fn gathered() -> String {
+    let mut out = Source::new(
+        "nano_sparse_gather_gfx1201_v1.s",
+        "The sums of a Nano row's listed values by the weights of sixteen heads, 128 columns a wave, on the BF16 matrix unit.",
+    );
+    const TURN: usize = 16 * GATHERED_TILES;
+    const SPREAD: usize = 8;
+    const PAIR: usize = 24;
+    const SUMS: usize = 32;
+    const SLOTS: usize = 96;
+    const WEIGHTS: usize = 112;
+    const VALUES: usize = 128;
+    let weights = |set: usize, tile: usize| WEIGHTS + 4 * (set * GATHERED_TILES + tile);
+    let values = |set: usize, tile: usize| VALUES + 16 * (set * GATHERED_TILES + tile);
+    ops(
+        &mut out,
+        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+s_load_dwordx4 s[12:15], s[0:1], 0x20
+v_and_b32 v0, 31, v0
+v_and_b32 v1, 15, v0
+v_lshrrev_b32 v2, 4, v0
+s_mov_b32 s60, 0x07060302
+s_lshr_b32 s16, ttmp9, 1
+s_and_b32 s17, ttmp9, 1
+s_lshl_b32 s19, s16, 2
+s_waitcnt lgkmcnt(0)
+s_load_dword s18, s[8:9], s19
+s_mul_i32 s19, s16, s14
+s_add_u32 s6, s6, s19
+s_addc_u32 s7, s7, 0
+s_lshl_b32 s19, s16, 16
+s_add_u32 s10, s10, s19
+s_addc_u32 s11, s11, 0
+s_lshl_b32 s19, s16, 14
+s_lshl_b32 s20, s17, 9
+s_add_u32 s19, s19, s20
+s_add_u32 s12, s12, s19
+s_addc_u32 s13, s13, 0
+s_lshl_b32 s19, s17, 7
+v_lshlrev_b32 v3, 3, v1
+v_add_nc_u32 v3, s19, v3
+v_add_co_u32 v4, vcc_lo, s4, v3
+v_add_co_ci_u32_e64 v5, vcc_lo, s5, 0, vcc_lo",
+    );
+    for v in (SUMS..SUMS + 64).step_by(2) {
+        out.line(&format!(
+            "v_dual_mov_b32 v{v}, 0 :: v_dual_mov_b32 v{}, 0",
+            v + 1
+        ));
+    }
+    let listed = |out: &mut Source, offset: usize| {
+        for tile in 0..GATHERED_TILES {
+            for half in 0..2 {
+                let to = SLOTS + 8 * tile + 4 * half;
+                out.line(&format!(
+                    "global_load_dwordx4 v[{to}:{}], v3, s[6:7] offset:{}",
+                    to + 3,
+                    offset + 64 * tile + 16 * half
+                ));
+            }
+        }
+    };
+    // The values and weights of the turn whose slots are there and of which `s21` positions are left.
+    let ask = |out: &mut Source, name: &str, set: usize| {
+        out.line(&format!("s_cmp_ge_u32 s21, {TURN}"));
+        out.line(&format!("s_cbranch_scc1 .Lwhole_{name}"));
+        for tile in 0..GATHERED_TILES {
+            for e in 0..8 {
+                let slot = SLOTS + 8 * tile + e;
+                ops(
+                    out,
+                    &format!(
+                        "v_lshlrev_b32 v6, 3, v2
+v_add_nc_u32 v6, {}, v6
+v_cmp_gt_u32 vcc_lo, s21, v6
+v_cndmask_b32 v{slot}, s22, v{slot}, vcc_lo",
+                        16 * tile + e
+                    ),
+                );
+            }
+        }
+        out.label(&format!(".Lwhole_{name}"));
+        for tile in 0..GATHERED_TILES {
+            for e in 0..8 {
+                let to = values(set, tile) + 2 * e;
+                ops(
+                    out,
+                    &format!(
+                        "v_mad_co_u64_u32 v[6:7], null, v{}, 0x100, v[4:5]
+global_load_dwordx2 v[{to}:{}], v[6:7], off",
+                        SLOTS + 8 * tile + e,
+                        to + 1
+                    ),
+                );
+            }
+            let to = weights(set, tile);
+            out.line(&format!(
+                "global_load_dwordx4 v[{to}:{}], v0, s[10:11] offset:{}",
+                to + 3,
+                512 * tile
+            ));
+        }
+        ops(
+            out,
+            &format!(
+                "s_add_u32 s10, s10, {}
+s_addc_u32 s11, s11, 0
+s_cmp_le_u32 s21, {TURN}
+s_cbranch_scc1 .Llisted_{name}",
+                512 * GATHERED_TILES
+            ),
+        );
+        listed(out, 4 * TURN);
+        out.label(&format!(".Llisted_{name}"));
+        ops(
+            out,
+            &format!(
+                "s_add_u32 s6, s6, {}
+s_addc_u32 s7, s7, 0",
+                4 * TURN
+            ),
+        );
+    };
+    out.comment(
+        "v3 the lane's part of a tile's list, v0 its part of a tile's weights, s22 a slot there is",
+    );
+    ops(
+        &mut out,
+        "v_lshlrev_b32 v3, 5, v2
+v_lshlrev_b32 v0, 5, v1
+v_lshl_add_u32 v0, v2, 4, v0
+s_waitcnt lgkmcnt(0)
+s_cmp_eq_u32 s18, 0
+s_cbranch_scc1 .Lstore
+s_load_dword s22, s[6:7], 0x0
+s_mov_b32 s21, s18",
+    );
+    listed(&mut out, 0);
+    out.line("s_waitcnt vmcnt(0) lgkmcnt(0)");
+    ask(&mut out, "first", 0);
+    out.comment("s18 the positions left from the turn on");
+    out.label(".Lturns");
+    for set in 0..2 {
+        ops(
+            &mut out,
+            &format!(
+                "s_waitcnt vmcnt(0)
+s_cmp_le_u32 s18, {TURN}
+s_cbranch_scc1 .Lasked{set}
+s_sub_u32 s21, s18, {TURN}"
+            ),
+        );
+        ask(&mut out, &format!("next{set}"), 1 - set);
+        out.label(&format!(".Lasked{set}"));
+        for tile in 0..GATHERED_TILES {
+            for pair in 0..4 {
+                for e in 0..8 {
+                    // The columns `2 pair` and `2 pair + 1` of position `e`, beside those of its neighbour.
+                    let to = SPREAD + 2 * e;
+                    out.line(&format!(
+                        "v_cvt_pk_f32_fp8 v[{to}:{}], v{} op_sel:[{},0]",
+                        to + 1,
+                        values(set, tile) + 2 * e + pair / 2,
+                        pair % 2
+                    ));
+                }
+                for column in 0..2 {
+                    let to = PAIR + 4 * column;
+                    for two in 0..4 {
+                        let from = SPREAD + 4 * two + column;
+                        out.line(&format!(
+                            "v_perm_b32 v{}, v{}, v{from}, s60",
+                            to + two,
+                            from + 2
+                        ));
+                    }
+                    let (sum, weight) = (SUMS + 8 * (2 * pair + column), weights(set, tile));
+                    out.line(&format!(
+                        "v_wmma_f32_16x16x16_bf16 v[{sum}:{}], v[{weight}:{}], v[{to}:{}], v[{sum}:{}]",
+                        sum + 7,
+                        weight + 3,
+                        to + 3,
+                        sum + 7
+                    ));
+                }
+            }
+        }
+        ops(
+            &mut out,
+            &format!(
+                "s_cmp_le_u32 s18, {TURN}
+s_cbranch_scc1 .Lstore
+s_sub_u32 s18, s18, {TURN}"
+            ),
+        );
+    }
+    out.line("s_branch .Lturns");
+    out.label(".Lstore");
+    out.comment("a lane has eight neighbouring columns of eight heads");
+    ops(
+        &mut out,
+        "v_lshlrev_b32 v3, 13, v2
+v_lshl_add_u32 v3, v1, 5, v3",
+    );
+    for head in 0..8 {
+        for column in (0..8).step_by(2) {
+            out.line(&format!(
+                "v_mov_b32 v{}, v{}",
+                SPREAD + column,
+                SUMS + 8 * column + head
+            ));
+            out.line(&format!(
+                "v_mov_b32 v{}, v{}",
+                SPREAD + column + 1,
+                SUMS + 8 * (column + 1) + head
+            ));
+        }
+        for half in 0..2 {
+            let from = SPREAD + 4 * half;
+            out.line(&format!(
+                "global_store_dwordx4 v3, v[{from}:{}], s[12:13] offset:{}",
+                from + 3,
+                1024 * head + 16 * half
+            ));
+        }
     }
     out.line("s_endpgm");
     out.finish()

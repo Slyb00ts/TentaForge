@@ -68,9 +68,15 @@ pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
 /// tiles that they read.
 pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
 pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 17_552;
+/// A workgroup of `NanoSparseWeigh` is a row, and its memory a peak and a mass a head and wave.
+pub const NANO_SPARSE_WEIGH_THREADS: u16 = 512;
+pub const NANO_SPARSE_WEIGH_GROUP_SEGMENT: u32 = 2048;
 /// Local memory of `nano_step_visit`, the two residual rows it reads, and of `nano_step_combine`, the sum of a row.
 pub const NANO_STEP_VISIT_SEGMENT: u32 = 24_576;
 pub const NANO_STEP_COMBINE_SEGMENT: u32 = 3_072;
+/// Threads and local memory of `nano_rows_visit`: eight rows of two waves, which tell each other two energies.
+pub const NANO_ROWS_VISIT_THREADS: u16 = 512;
+pub const NANO_ROWS_VISIT_SEGMENT: u32 = 128;
 /// Threads and local memory of `nano_lone_visit` and `nano_lone_combine`, which have many waves a row.
 pub const NANO_LONE_VISIT_THREADS: u16 = 768;
 pub const NANO_LONE_COMBINE_THREADS: u16 = 192;
@@ -225,7 +231,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 246 * 65_536; // Includes the Nano programs and the 48-token products, 436 slots.
+pub const CODE_BYTES: u64 = 247 * 65_536; // Includes the Nano programs and the 48-token products, 438 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1275,6 +1281,8 @@ pub enum Program {
     /// 32 rows a wave.
     NanoSparseSeek,
     NanoSparseMatch,
+    NanoSparseWeigh,
+    NanoSparseGather,
     /// The 2,048 visible positions of a row with the largest scores, as a list for each of two cards.
     NanoSparseSelect,
     /// The dots of a row's sixteen heads with 64 listed positions a wave.
@@ -1300,7 +1308,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 436;
+    pub const COUNT: usize = 438;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1728,6 +1736,8 @@ impl Program {
         Self::NanoBf16Product,
         Self::NanoSparseSeek,
         Self::NanoSparseMatch,
+        Self::NanoSparseWeigh,
+        Self::NanoSparseGather,
         Self::NanoSparseSelect,
         Self::NanoSparseDots,
         Self::NanoSparseShares,
@@ -1991,6 +2001,8 @@ impl Program {
             Self::NanoBf16Product => "emit_nano_bf16_product",
             Self::NanoSparseSeek => "emit_nano_sparse_seek",
             Self::NanoSparseMatch => "emit_nano_sparse_match",
+            Self::NanoSparseWeigh => "emit_nano_sparse_weigh",
+            Self::NanoSparseGather => "emit_nano_sparse_gather",
             Self::NanoSparseSelect => "emit_nano_sparse_select",
             Self::NanoSparseDots => "emit_nano_sparse_dots",
             Self::NanoSparseShares => "emit_nano_sparse_shares",
@@ -2481,6 +2493,8 @@ impl Program {
             Self::NanoBf16Product => emitter.emit_nano_bf16_product(),
             Self::NanoSparseSeek => emitter.emit_nano_sparse_seek(),
             Self::NanoSparseMatch => emitter.emit_nano_sparse_match(),
+            Self::NanoSparseWeigh => emitter.emit_nano_sparse_weigh(),
+            Self::NanoSparseGather => emitter.emit_nano_sparse_gather(),
             Self::NanoSparseSelect => emitter.emit_nano_sparse_select(),
             Self::NanoSparseDots => emitter.emit_nano_sparse_dots(),
             Self::NanoSparseShares => emitter.emit_nano_sparse_shares(),
@@ -2981,6 +2995,8 @@ impl Program {
             Self::NanoBf16Product => Some("nano_bf16_product_gfx1201_v1.s"),
             Self::NanoSparseSeek => Some("nano_sparse_seek_gfx1201_v1.s"),
             Self::NanoSparseMatch => Some("nano_sparse_match_gfx1201_v1.s"),
+            Self::NanoSparseWeigh => Some("nano_sparse_weigh_gfx1201_v1.s"),
+            Self::NanoSparseGather => Some("nano_sparse_gather_gfx1201_v1.s"),
             Self::NanoSparseSelect => Some("nano_sparse_select_gfx1201_v1.s"),
             Self::NanoSparseDots => Some("nano_sparse_dots_gfx1201_v1.s"),
             Self::NanoSparseShares => Some("nano_sparse_shares_gfx1201_v1.s"),
@@ -3455,7 +3471,7 @@ impl Program {
             Self::NanoInt16Iq2xxs => 32,
             Self::NanoInt16Iq2xxsUp => 32,
             Self::NanoInt16Iq1s => 32,
-            Self::NanoRowsVisit => 32,
+            Self::NanoRowsVisit => NANO_ROWS_VISIT_THREADS,
             Self::NanoRowsCombine => 32,
             Self::NanoRowsJoin => 32,
             Self::NanoRowsMix => 32,
@@ -3482,6 +3498,8 @@ impl Program {
             Self::NanoBf16Product => 32,
             Self::NanoSparseSeek => 32,
             Self::NanoSparseMatch => 32,
+            Self::NanoSparseWeigh => NANO_SPARSE_WEIGH_THREADS,
+            Self::NanoSparseGather => 32,
             Self::NanoSparseSelect => NANO_SPARSE_SELECT_THREADS,
             Self::NanoSparseDots => 32,
             Self::NanoSparseShares => 32,
@@ -3908,7 +3926,7 @@ impl Program {
             Self::NanoInt16Iq2xxs => NANO_INT8_TABLE_BYTES,
             Self::NanoInt16Iq2xxsUp => NANO_INT8_TABLE_BYTES,
             Self::NanoInt16Iq1s => NANO_INT8_TABLE_BYTES,
-            Self::NanoRowsVisit => 0,
+            Self::NanoRowsVisit => NANO_ROWS_VISIT_SEGMENT,
             Self::NanoRowsCombine => 0,
             Self::NanoRowsJoin => 0,
             Self::NanoRowsMix => 0,
@@ -3935,6 +3953,8 @@ impl Program {
             Self::NanoBf16Product => 0,
             Self::NanoSparseSeek => 0,
             Self::NanoSparseMatch => 0,
+            Self::NanoSparseWeigh => NANO_SPARSE_WEIGH_GROUP_SEGMENT,
+            Self::NanoSparseGather => 0,
             Self::NanoSparseSelect => NANO_SPARSE_SELECT_GROUP_SEGMENT,
             Self::NanoSparseDots => 0,
             Self::NanoSparseShares => 0,

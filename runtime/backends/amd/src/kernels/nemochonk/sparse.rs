@@ -45,6 +45,8 @@ pub(super) const NANO_MATCHED_ROWS: usize = 32;
 pub(super) const SCORE_TILE: usize = 16;
 /// Listed positions of one chain of a sum.
 pub(super) const NANO_SUM_RUN: usize = 128;
+/// Bytes of one row's weights as [`WeighedAttention`] leaves them, sixteen heads in BF16.
+pub(super) const WEIGHT_BYTES: usize = NANO_CHOSEN_POSITIONS * HEADS * 2;
 /// Positions of a list one wave of the dots takes.
 const DOT_POSITIONS: usize = 64;
 /// Words a wave of [`turned`] moves.
@@ -376,6 +378,62 @@ impl ListedAttention {
                         0x28,
                         low_high(listed.stride, parts.trailing_zeros() as usize)?,
                     ),
+                ],
+            )?,
+        ])
+    }
+}
+
+/// The attention of a prompt's rows over their lists of one card's stored positions, on the matrix unit: the query and the
+/// weights in BF16, which holds every stored code. What it leaves is read as [`ListedAttention`]'s.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WeighedAttention {
+    /// The queries as their product leaves them, `[rows][16][256]`.
+    pub(super) asked: u64,
+    /// The layer's keys and values on the card in the first block of the pool, 256 codes a position.
+    pub(super) home: (u64, u64),
+    pub(super) listed: Listed,
+    /// [`WEIGHT_BYTES`] a row, which nothing reads behind the packets.
+    pub(super) weights: u64,
+    pub(super) to: ExpertSums,
+    pub(super) rows: usize,
+}
+
+impl WeighedAttention {
+    /// The weights, and the sums, which wait for them.
+    pub(super) fn packets(&self) -> io::Result<[Dispatch; 2]> {
+        let Self {
+            listed,
+            weights,
+            to,
+            rows,
+            ..
+        } = *self;
+        let stride = listed.stride as u64;
+        Ok([
+            packet(
+                Program::NanoSparseWeigh,
+                rows,
+                vec![
+                    (0x00, self.asked),
+                    (0x08, self.home.0),
+                    (0x10, listed.lists),
+                    (0x18, listed.counts),
+                    (0x20, weights),
+                    (0x28, to.marks),
+                    (0x30, stride),
+                ],
+            )?,
+            packet(
+                Program::NanoSparseGather,
+                rows * 2,
+                vec![
+                    (0x00, self.home.1),
+                    (0x08, listed.lists),
+                    (0x10, listed.counts),
+                    (0x18, weights),
+                    (0x20, to.values),
+                    (0x28, stride),
                 ],
             )?,
         ])

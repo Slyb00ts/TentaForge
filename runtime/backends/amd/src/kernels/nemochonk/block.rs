@@ -5,7 +5,8 @@
 // =============================================================================
 
 //! The linear products read activations of eight bits, one scale for 128 columns, on the integer matrix unit
-//! ([`super::matrix`]), and everything between them runs on the cards too ([`super::rows`], [`super::sparse`]). A router runs
+//! ([`super::matrix`]), and everything between them runs on the cards too ([`super::rows`], [`super::sparse`]). The residual
+//! streams are stored in BF16, and a visit of them leaves the next products' codes with the rows it normalizes. A router runs
 //! in BF16 on the matrix unit. The strengths and the decays of a recurrent layer keep the exact FP32 tiles ([`super::plan`]),
 //! and so do the four weights of a sparse layer's index. The host computes two things from what a card leaves in its memory:
 //! the exponents of a recurrent layer, and the experts of each row. Each card gets one submission for the whole block, or for
@@ -40,14 +41,14 @@ use super::plan::{
 };
 use super::price::index_room;
 use super::rows::{
-    Change, ExpertJoin, ExpertReduction, ExpertSums, POWERS, Read, Visit, folded, stream_bytes,
+    Change, ExpertJoin, ExpertReduction, ExpertSums, POWERS, Read, Visit, folded,
+    prompt_stream_bytes,
 };
 use super::script::{Room, Script, Shelf, signal_at};
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::sparse::{
-    Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
-    NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, NANO_MATCHED_ROWS, SeatsSeen, Sought, normed,
-    scored_words, turned,
+    Choice, INDEX_WORDS, LIST_BYTES, Listed, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS,
+    NANO_MATCHED_ROWS, SeatsSeen, Sought, WEIGHT_BYTES, WeighedAttention, normed, scored_words,
 };
 use super::step::{StepStore, ordered};
 use super::tables::{CardTables, VisitPlace};
@@ -101,8 +102,8 @@ pub(super) const POSITION_WORDS: [usize; 3] = [256, 256, 128];
 const ONES_BYTES: u64 = (ONES * 4) as u64;
 /// The most columns of an activated pair: the dense one.
 const DENSE_WORDS: usize = NANO.feed_forward;
-/// Rows of one launch of the attention, by the room for their dots.
-const ATTENDED_ROWS: usize = 256;
+/// Rows of one launch of the attention, by the room for their weights.
+const ATTENDED_ROWS: usize = 512;
 /// The bytes of the scores of one choice: a launch of them over the model's window. A shorter one has more rows. The plane
 /// does not follow the window, so what a host is told of the model's window holds for a shorter seat too, and it leaves
 /// the second card with less than the first one opens: a host takes the busier card's figure off both cards' room.
@@ -133,12 +134,10 @@ pub(super) struct PromptPlanes {
     picks: u64,
     /// Which neurons of the experts are live, for a block whose codes have two bytes.
     neurons: u64,
-    /// Turned queries of the attention, and the dots of [`ATTENDED_ROWS`].
-    queries: u64,
-    dots: u64,
-    /// The queries as their product leaves them, and the keys, the values and the index rows before they are coded. The dots
-    /// come behind them.
+    /// The queries of the attention as their product leaves them, and the weights of [`ATTENDED_ROWS`].
     asked: u64,
+    weights: u64,
+    /// The keys, the values and the index rows before they are coded. The weights come behind them.
     stored: [u64; 3],
     /// Where the programs store what the card does not keep of a position.
     pub(super) scrap: u64,
@@ -230,12 +229,11 @@ impl CardPlanes {
         // to the next layer only once this one is done with them. So all three lie in one place, behind the ones in front.
         let front = scratch.take(HeadPlanes::stepped(heads, UNIT_ROWS).words() * 4);
         let mut seen = Shelf(front + ONES_BYTES);
-        let queries = seen.take(rows(QUERY_WORDS));
+        let asked = seen.take(rows(QUERY_WORDS));
         let mut raw = Shelf(seen.0);
-        let asked = raw.take(rows(QUERY_WORDS));
         let stored = POSITION_WORDS.map(|words| raw.take(rows(words)));
         let scrap = raw.take(CacheBlock::SCRAP_BYTES);
-        let dots = seen.take(ATTENDED_ROWS * DOT_BYTES);
+        let weights = seen.take(ATTENDED_ROWS * WEIGHT_BYTES);
         let chooses = rank == 1 && window > NANO_CHOSEN_POSITIONS;
         let mut choice = chooses.then(|| {
             let stride = index_room(window);
@@ -245,15 +243,15 @@ impl CardPlanes {
                     factors: 0,
                 },
                 visible: 0,
-                // The choice is done before the first dot.
-                scores: dots,
+                // The choice is done before the first weight.
+                scores: weights,
                 stride,
                 at_once: chosen_at_once(stride),
             }
         });
         if chooses {
-            seen = Shelf(dots);
-            seen.take(SCORE_BYTES.max(ATTENDED_ROWS * DOT_BYTES));
+            seen = Shelf(weights);
+            seen.take(SCORE_BYTES.max(ATTENDED_ROWS * WEIGHT_BYTES));
         }
         let mut experts = Shelf(front + ONES_BYTES);
         let gathered = experts.take(tiles(LATENT_WORDS, EXPERT_TILES));
@@ -274,16 +272,16 @@ impl CardPlanes {
         scratch.0 = scratch.0.max(attended.0);
         let all = PromptPlanes {
             heads: front,
-            queries,
-            dots,
             asked,
+            weights,
             stored,
             scrap,
             gathered,
             hidden,
             picks,
             neurons,
-            tiles: scratch.take(tiles(STREAM_WORDS, block)),
+            // The last visit of a layer codes the rows of the next one.
+            tiles: kept.take(tiles(STREAM_WORDS, block)),
             narrow: scratch.take(rows(LATENT_WORDS)),
             lists: kept.take(UNIT_ROWS * LIST_BYTES),
             counts: kept.take(rows(1)),
@@ -295,12 +293,12 @@ impl CardPlanes {
             powers: kept.take(size_of_val(&POWERS)),
         };
         let own = OwnPlanes {
-            streams: kept.take(stream_bytes(CARD_ROWS)),
-            // The last visit of a layer leaves these two for the next one.
+            streams: kept.take(prompt_stream_bytes(CARD_ROWS)),
+            // The last visit of a layer leaves these three for the next one.
             read: kept.take(mine(STREAM_WORDS)),
             shortcut: kept.take(mine(STREAM_WORDS)),
+            shortcut_tiles: kept.take(tiles(STREAM_WORDS, half)),
             sheets: kept.take(NANO.layers * SHEET_WORDS * 4),
-            shortcut_tiles: scratch.take(tiles(STREAM_WORDS, half)),
             update: scratch.take(mine(STREAM_WORDS)),
             wide: scratch.take(mine(STREAM_WORDS)),
             pair,
@@ -665,6 +663,18 @@ impl RowMatrices {
     }
 }
 
+/// What reads the streams behind a visit, and so in which form it leaves its reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reader {
+    /// The token mixer of the next layer, and the router and the experts' input rows of it: codes, and FP32 rows for the
+    /// products that have no codes.
+    Mixer,
+    /// A dense or a shared pair: codes alone.
+    Pair,
+    /// The vocabulary and the prediction head: FP32 rows alone.
+    Hidden,
+}
+
 /// Everything the packets of a block are made from.
 pub(super) struct Bench<'a> {
     pub(super) layers: &'a [TargetLayer],
@@ -805,20 +815,57 @@ impl Bench<'_> {
         self.choice.is_none().then(list).transpose()
     }
 
+    /// The token tiles of a card's own rows for the other card.
+    fn tiles_over(&self, desk: &Desk) -> io::Result<Dispatch> {
+        let rows = &desk.rows;
+        let [to, from] =
+            [other(desk.rank), desk.rank].map(|rank| self.own_tiles(self.cards[rank].tiles, rows));
+        if self.width == CodeWidth::Int16 {
+            return self.coded(self.own[desk.rank].read, rows.len(), STREAM_WORDS, to);
+        }
+        let bytes = rows.len().div_ceil(TILE_ROWS) * self.width.tile_bytes(STREAM_WORDS);
+        copied_quads(to, from, bytes / 16)
+    }
+
+    /// The token tiles that a visit does not leave: codes of two bytes, of a card's own rows and of the experts' input.
+    fn wide_tiles(&self, desk: &Desk, shortcut: bool) -> io::Result<Vec<Dispatch>> {
+        let (own, count) = (&self.own[desk.rank], desk.rows.len());
+        if self.width == CodeWidth::Int8 {
+            return Ok(Vec::new());
+        }
+        let to = self.own_tiles(self.cards[desk.rank].tiles, &desk.rows);
+        let mut stage = vec![self.coded(own.read, count, STREAM_WORDS, to)?];
+        if shortcut {
+            let (from, to) = (own.shortcut, own.shortcut_tiles);
+            stage.push(self.coded(from, count, STREAM_WORDS, to)?);
+        }
+        Ok(stage)
+    }
+
     /// The visit of a card's own rows. A card without any copies a quad of its own table onto itself, for a layer may not
     /// start or end with a turn.
-    fn visit(&self, desk: &mut Desk, place: VisitPlace, change: Change) -> io::Result<()> {
+    fn visit(
+        &self,
+        desk: &mut Desk,
+        place: VisitPlace,
+        change: Change,
+        reader: Reader,
+    ) -> io::Result<()> {
         let own = &self.own[desk.rank];
         let packet = if desk.rows.is_empty() {
             let table = self.cards[desk.rank].powers;
             copied_quads(table, table, 1)?
         } else {
+            let codes = self.width == CodeWidth::Int8 && reader != Reader::Hidden;
+            let row = !codes || reader == Reader::Mixer;
+            let tiles = self.own_tiles(self.cards[desk.rank].tiles, &desk.rows);
+            let experts = place.shortcut.map_or(0, |_| own.shortcut_tiles);
             let visit = Visit {
                 streams: own.streams,
                 update: own.update,
                 change,
                 read: Read {
-                    to: own.read,
+                    to: if row { own.read } else { 0 },
                     gain: place.gain,
                 },
                 shortcut: place.shortcut.map(|gain| Read {
@@ -829,7 +876,7 @@ impl Bench<'_> {
                 fault: self.fault(desk.rows.start),
                 rows: desk.rows.len(),
             };
-            visit.packet()?
+            visit.packet(if codes { [tiles, experts] } else { [0; 2] })?
         };
         desk.script.stage([packet]);
         Ok(())
@@ -853,7 +900,7 @@ impl Bench<'_> {
         let visits = visits.ok_or_else(|| refused("a card without the constants of its visits"))?;
         let mut visits = visits.iter().copied();
         let mut next = || visits.next().ok_or_else(|| refused("a branch of no visit"));
-        self.visit(&mut desk, next()?, Change::Start)?;
+        self.visit(&mut desk, next()?, Change::Start, Reader::Mixer)?;
         desk.script.stage(self.in_order(rank)?);
         for (id, (layer, matrices)) in self.layers.iter().zip(&self.matrices[rank]).enumerate() {
             desk.sheet = sheet(id);
@@ -871,7 +918,16 @@ impl Bench<'_> {
                 return Err(refused("a layer of too many tiles"));
             }
             records.push((past(self.own[rank].sheets, id * SHEET_WORDS), bytes));
-            self.visit(&mut desk, next()?, Change::Update { second: None })?;
+            let behind = if id + 1 == self.layers.len() {
+                Reader::Hidden
+            } else {
+                Reader::Mixer
+            };
+            let reader = match layer.forward {
+                Forward::None => behind,
+                _ => Reader::Pair,
+            };
+            self.visit(&mut desk, next()?, Change::Update { second: None }, reader)?;
             // Behind a layer without a second branch that visit has read the next layer's row.
             let second = match (&layer.forward, &matrices.forward) {
                 (Forward::None, ForwardMatrices::None) => {
@@ -892,7 +948,7 @@ impl Bench<'_> {
                 }
                 _ => return Err(refused("the matrices of another layer")),
             };
-            self.visit(&mut desk, next()?, Change::Update { second })?;
+            self.visit(&mut desk, next()?, Change::Update { second }, behind)?;
             desk.script.end_layer()?;
         }
         let last = self.seats(rank).into_iter().enumerate();
@@ -962,22 +1018,14 @@ impl Bench<'_> {
         let (rank, own, rows) = (desk.rank, &self.own[desk.rank], desk.rows.clone());
         let choosing = matrices.choosing();
         if !rows.is_empty() {
-            let coded = |rank: usize| {
-                let to = self.own_tiles(self.cards[rank].tiles, &rows);
-                self.coded(own.read, rows.len(), STREAM_WORDS, to)
-            };
-            let mut stage = vec![coded(rank)?];
-            if choosing.is_some() {
-                let (from, to) = (own.shortcut, own.shortcut_tiles);
-                stage.push(self.coded(from, rows.len(), STREAM_WORDS, to)?);
-            }
-            desk.script.stage(stage);
+            desk.script
+                .stage(self.wide_tiles(desk, choosing.is_some())?);
             let from = close(own.read, STREAM_WORDS);
             let dots = past(self.host(self.host.0.dots), rows.start * decays.rows);
             let dots = close(dots, decays.rows);
             // The way to the other card is the slowest one, and only its heads read those tiles. What goes there or to the host
             // says so by itself, while the router's scores are still under way.
-            let mut outward = vec![coded(other(rank))?];
+            let mut outward = vec![self.tiles_over(desk)?];
             let mut beside = Vec::with_capacity(3);
             outward.extend(over_rows(
                 &mut desk.sheet,
@@ -1139,15 +1187,7 @@ impl Bench<'_> {
         let (coded, plain): (Vec<_>, Vec<_>) = { stored.into_iter().zip(0..) }
             .partition(|(matrix, _)| self.width.programs(matrix.storage.code).is_some());
         if count > 0 {
-            let tiles = |rank: usize| {
-                let to = self.own_tiles(self.cards[rank].tiles, &rows);
-                self.coded(own.read, count, STREAM_WORDS, to)
-            };
-            let mut stage = vec![tiles(rank)?];
-            if choosing.is_some() {
-                let (from, to) = (own.shortcut, own.shortcut_tiles);
-                stage.push(self.coded(from, count, STREAM_WORDS, to)?);
-            }
+            let mut stage = self.wide_tiles(desk, choosing.is_some())?;
             if self.choice.is_some() {
                 // The planes of the experts' sums and of the output are free until the attention is done.
                 let asking = self.tables.layers[id].asking.get(rank).copied();
@@ -1156,7 +1196,7 @@ impl Bench<'_> {
             }
             desk.script.stage(stage);
             // As the tiles of a recurrent layer.
-            let mut outward = vec![tiles(other(rank))?];
+            let mut outward = vec![self.tiles_over(desk)?];
             let mut beside = Vec::with_capacity(6);
             let from = close(own.read, STREAM_WORDS);
             for (matrix, which) in plain {
@@ -1215,7 +1255,6 @@ impl Bench<'_> {
             desk.script
                 .post(self.signal(id, BlockEvent::Scored(rank)))?;
         }
-        let shape = (HEADS, QUERY_WORDS / HEADS);
         let norm = self.tables.layers[id].stored.get(rank).copied();
         let store = StepStore {
             codes: planes.stored,
@@ -1226,10 +1265,7 @@ impl Bench<'_> {
             fault: self.fault(0),
             rows: self.rows,
         };
-        let mut stage = vec![
-            store.packet()?,
-            turned(planes.asked, planes.queries, shape, self.rows)?,
-        ];
+        let mut stage = vec![store.packet()?];
         if let Some(choice) = self.choice.filter(|_| seeks) {
             let to = choice.sought.behind(rows.start);
             stage.push(to.packet(own.latents, own.update, count)?);
@@ -1305,13 +1341,8 @@ impl Bench<'_> {
         let home = home.ok_or_else(|| refused("an attention on a card without positions"))?;
         let own = &self.cards[rank];
         let [first, second] = shares(self.rows, self.width);
-        let longest = if self.choice.is_some() {
-            NANO_CHOSEN_POSITIONS
-        } else {
-            NANO_CHOSEN_POSITIONS / PAIR_CARDS
-        };
-        // Pieces run beside each other as long as there is room for the dots of all their rows.
-        let mut beside = [const { Vec::new() }; 3];
+        // Pieces run beside each other as long as there is room for the weights of all their rows.
+        let mut beside = [const { Vec::new() }; 2];
         let mut taken = 0;
         for (start, piece) in self.pieces(rank, ATTENDED_ROWS) {
             let rows = piece.rows.len();
@@ -1337,18 +1368,16 @@ impl Bench<'_> {
                 (1, second.start)
             };
             let (to, row) = (self.own[owner].sums[rank], start - base);
-            let attention = ListedAttention {
-                queries: past(own.queries, start * QUERY_WORDS),
+            let attention = WeighedAttention {
+                asked: past(own.asked, start * QUERY_WORDS),
                 home: (home.keys, home.values),
                 listed,
-                dots: own.dots + (taken * DOT_BYTES) as u64,
+                weights: own.weights + (taken * WEIGHT_BYTES) as u64,
                 to: ExpertSums {
                     values: to.values + (row * ExpertSums::ROW_BYTES) as u64,
                     marks: to.marks + (row * ExpertSums::MARK_BYTES) as u64,
                 },
                 rows,
-                longest,
-                runs: None,
             };
             for (stage, packet) in beside.iter_mut().zip(attention.packets()?) {
                 stage.push(packet);
@@ -1385,7 +1414,7 @@ impl Bench<'_> {
         let tiles = self.own_tiles(self.cards[desk.rank].tiles, &desk.rows);
         let to = close(own.update, STREAM_WORDS);
         Ok([
-            Some(self.coded(own.read, rows, STREAM_WORDS, tiles)?),
+            self.wide_tiles(desk, false)?.pop(),
             desk.parts.activated(pair.up, tiles, rows, own.pair)?,
             desk.parts.over(&[pair.down], own.pair, rows, to)?,
         ])

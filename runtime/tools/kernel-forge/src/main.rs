@@ -607,6 +607,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::nano_sparse::matched(),
             "nano_sparse_match_gfx1201_v1.s",
         ),
+        "nano-sparse-weigh" => (
+            kernels::nano_sparse::weighed(),
+            "nano_sparse_weigh_gfx1201_v1.s",
+        ),
+        "nano-sparse-gather" => (
+            kernels::nano_sparse::gathered(),
+            "nano_sparse_gather_gfx1201_v1.s",
+        ),
         "nano-sparse-select" => (
             kernels::nano_sparse::select(),
             "nano_sparse_select_gfx1201_v1.s",
@@ -1960,6 +1968,8 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-bf16-product", "nano_bf16_product"),
     ("nano-sparse-seek", "nano_sparse_seek"),
     ("nano-sparse-match", "nano_sparse_match"),
+    ("nano-sparse-weigh", "nano_sparse_weigh"),
+    ("nano-sparse-gather", "nano_sparse_gather"),
     ("nano-sparse-select", "nano_sparse_select"),
     ("nano-sparse-dots", "nano_sparse_dots"),
     ("nano-sparse-shares", "nano_sparse_shares"),
@@ -4406,6 +4416,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "NANO_SPARSE_SELECT_GROUP_SEGMENT",
         },
         HostConstant {
+            generated: kernels::nano_sparse::NANO_SPARSE_WEIGH_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_SPARSE_WEIGH_GROUP_SEGMENT",
+        },
+        HostConstant {
             generated: kernels::nano_step::NANO_LONE_VISIT_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "NANO_LONE_VISIT_SEGMENT",
@@ -4459,6 +4474,16 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::nano_staged::NANO_LARGEST_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "NANO_LARGEST_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_rows::NANO_ROWS_VISIT_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_ROWS_VISIT_THREADS",
+        },
+        HostConstant {
+            generated: kernels::nano_rows::NANO_ROWS_VISIT_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_ROWS_VISIT_SEGMENT",
         },
         HostConstant {
             generated: kernels::nano_bf16_product::NANO_BF16_ROWS as u64,
