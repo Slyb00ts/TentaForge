@@ -125,11 +125,10 @@ impl DflashWeights {
         if declared.model_dim != widths.hidden
             || declared.vocabulary as usize != widths.vocabulary
             || declared.kv_width() > 4096
-            // the drafter's attention reads heads of at most 128 and groups of at most eight query heads
+            // the drafter's attention reads heads of at most 128
             || declared.head_dim > crate::kernels::DFLASH_WIDTH_MOST as usize
             || declared.kv_heads == 0
             || !declared.heads.is_multiple_of(declared.kv_heads)
-            || declared.heads / declared.kv_heads > crate::kernels::DFLASH_GROUP_MOST as usize
             || declared.block_size < 2
             || !declared.block_size.is_power_of_two()
         {
@@ -318,6 +317,9 @@ pub(crate) struct DflashState {
     /// asked or made ahead, alone or in another seat's pass, until its next request starts (a run from position zero, a
     /// reset).
     let_go: Vec<bool>,
+    /// **How many of each seat's last tokens lie in the vocabulary's part in a row**
+    /// ([`tenta_pool_runtime::draft_vocabulary`], [`DflashDrive::dflash_note_text`]).
+    inside: Vec<usize>,
     /// The rows short passes captured for the planned follows ([`DFLASH_STASH_ROWS`] a target
     /// layer), cut at the first such pass; `None` before it and while a pass holds it.
     stash: Option<MetalBuffer>,
@@ -711,15 +713,19 @@ pub(crate) trait DrafterHost {
         half: usize,
         convert: bool,
     ) -> AppleResult<()>;
-    /// The target's head over `rows` rows of `input` into `output`.
+    /// The target's head over `rows` rows of `input` into `output`: the vocabulary's `words` (`(first, count)`, `None`
+    /// every one), `convert` where the product makes the rows' half copy.
+    #[allow(clippy::too_many_arguments)]
     fn drafter_head<'s>(
         &'s self,
         batch: &mut MetalBatch<'s>,
         arena: &ArenaView<'s>,
         rows: u32,
+        words: Option<(u32, u32)>,
         input: usize,
         output: usize,
         half: usize,
+        convert: bool,
     ) -> AppleResult<()>;
     /// The target's embedding gather for `rows` rows and the table it reads.
     fn drafter_embedding<'a>(
@@ -834,6 +840,19 @@ pub(crate) trait DflashDrive: DrafterHost {
         }
         if let Some(state) = self.dflash_slot_mut().as_mut() {
             state.behind = on;
+        }
+    }
+
+    /// **A pass is to run `tokens` at the end of `seat`'s text**: the count of its last tokens inside the vocabulary's part
+    /// moves with them. The rows a verify gives back were counted too, which only sends a seat back to the whole head for a
+    /// while; the picks a chained round makes on the device are not, which only costs a draft the words it could not name.
+    fn dflash_note_text(&mut self, seat: usize, tokens: &[u32]) {
+        let vocabulary = self.drafter_widths().vocabulary;
+        if let Some(state) = self.dflash_slot_mut().as_mut()
+            && let Some(part) = crate::dspine::dflash_part(&state.weights.shape, vocabulary)
+            && let Some(inside) = state.inside.get_mut(seat)
+        {
+            *inside = part.inside_after(*inside, tokens);
         }
     }
 
@@ -1149,6 +1168,7 @@ pub(crate) trait DflashDrive: DrafterHost {
             pending: DflashPending::for_seats(seats),
             feed: vec![(false, false, 0); seats],
             let_go: vec![false; seats],
+            inside: vec![0; seats],
             stash,
             stash_off: false,
             follow_flight: None,
@@ -1292,6 +1312,9 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
             if let Some(record) = state.selected.get_mut(seat) {
                 record.clear();
+            }
+            if let Some(inside) = state.inside.get_mut(seat) {
+                *inside = 0;
             }
             if let Some(slot) = state.prefetched.get_mut(seat) {
                 *slot = None;
@@ -1505,6 +1528,12 @@ pub(crate) trait DflashDrive: DrafterHost {
     fn take_rings(&mut self) -> AppleResult<Vec<MetalBuffer>> {
         // a follow still on the device holds them
         self.dflash_settle();
+        self.lend_rings()
+    }
+
+    /// [`Self::take_rings`] with a follow still on the device: for a set only the device writes, given back
+    /// ([`Self::return_rings`]) before the follow is settled.
+    fn lend_rings(&mut self) -> AppleResult<Vec<MetalBuffer>> {
         let state = self
             .dflash_slot_mut()
             .as_mut()
@@ -1862,6 +1891,21 @@ pub(crate) trait DflashDrive: DrafterHost {
                     *held = None;
                 }
             }
+        }
+    }
+
+    /// [`Self::dflash_flush`], the follow left on the device (`follow_flight`; one there already is settled first).
+    fn dflash_flush_behind(&mut self, device: &MetalDevice) {
+        let Some(behind) = self
+            .dflash_slot_mut()
+            .as_mut()
+            .map(|state| std::mem::replace(&mut state.behind, true))
+        else {
+            return;
+        };
+        self.dflash_flush(device);
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            state.behind = behind;
         }
     }
 
@@ -2361,10 +2405,10 @@ pub(crate) trait DflashDrive: DrafterHost {
                 })
                 .collect());
         }
-        // A draft reads the rings: the planned follows run first, and every follow is settled before the seats' eligibility
-        // and ring placement are read (a failed one forgets its seats).
-        self.dflash_flush(device);
-        self.dflash_settle();
+        // A draft reads the rings: the planned follows run first, on the device ahead of the draft's own command buffer (the
+        // rings' hazard tracking orders the two), and the draft is waited for alone. A follow that failed forgets its seats
+        // behind the draft, whose proposals go with it
+        self.dflash_flush_behind(device);
         let (shape, layers, window) = {
             let state = self
                 .dflash_slot()
@@ -2462,7 +2506,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         }
         let (gather, embedding) = self.drafter_embedding(arena, rows_total)?;
         self.drafter_set_rows_mode(true);
-        let mut set = self.take_rings()?;
+        let mut set = self.lend_rings()?;
         let ring_slots = set.len();
         let stage_slot = ring_slots - 1;
         let slot = |role: usize| ring_slots + role;
@@ -2486,12 +2530,32 @@ pub(crate) trait DflashDrive: DrafterHost {
         const HALF: usize = 17;
         const COMPACT: usize = 18;
         const LOGITS: usize = 19;
-        const TOKENS: usize = 20;
-        const SELECTED: usize = 21;
+        // (LOGITS, LOGITS + 1 and LOGITS + 2: a range of the head's words each)
+        const TOKENS: usize = 22;
+        const SELECTED: usize = 23;
         // The rows the picks read: every compact row of the head's logits, in order.
-        const PICKED_ROWS: usize = 22;
+        const PICKED_ROWS: usize = 24;
         // The words a draft never proposes (profile 4), where the shape names any.
-        const NEVER_PROPOSED: usize = 23;
+        const NEVER_PROPOSED: usize = 25;
+        // **The words of the head this pass reads**: a seat whose text lies in the vocabulary's part proposes from it alone,
+        // whatever the seats beside it read
+        let part = crate::dspine::dflash_part(&shape, widths.vocabulary);
+        let narrow_seats: Vec<bool> = requests
+            .iter()
+            .map(|request| {
+                part.is_some_and(|part| {
+                    self.dflash_slot().as_ref().is_some_and(|state| {
+                        let inside = state.inside.get(request.seat).copied().unwrap_or(0);
+                        part.serves(inside, request.anchor)
+                    })
+                })
+            })
+            .collect();
+        let ranges = tenta_pool_runtime::draft_vocabulary::head_ranges(
+            narrow(widths.vocabulary, "vocabulary")?,
+            part,
+            narrow_seats.iter().any(|narrow| !narrow),
+        );
         let built = (|| -> AppleResult<()> {
             // the pass's own buffers are the priced list's (`crate::dspine::dflash_draft_buffer_bytes`)
             let list = crate::dspine::dflash_draft_buffer_bytes(
@@ -2860,14 +2924,18 @@ pub(crate) trait DflashDrive: DrafterHost {
                     )
                 })?;
             }
-            this.drafter_head(
-                &mut batch,
-                arena,
-                narrow(compact_rows, "proposal rows")?,
-                slot(COMPACT),
-                slot(LOGITS),
-                slot(HALF),
-            )?;
+            for (index, (words, _)) in ranges.iter().enumerate() {
+                this.drafter_head(
+                    &mut batch,
+                    arena,
+                    narrow(compact_rows, "proposal rows")?,
+                    part.map(|_| *words),
+                    slot(COMPACT),
+                    slot(LOGITS) + index,
+                    slot(HALF),
+                    index == 0,
+                )?;
+            }
             if shape.selector.is_some() {
                 // The selector's hidden projection shares the head's half copy of the rows.
                 let projection = weights.matrix(DFlashMatrix::SelectorProjection, 0)?;
@@ -2906,18 +2974,48 @@ pub(crate) trait DflashDrive: DrafterHost {
                     kernels.picks.pick_rows_f32(pick, logits, indices, out)
                 })?;
             }
+            // (where each range's candidates stand among the answers)
+            let mut answers: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            if shape.selector.is_some() {
+                let mut at = 0;
+                for (index, ((_, count), _)) in ranges.iter().enumerate() {
+                    let bytes = crate::dspine::top_candidate_bytes(compact_rows, *count as usize);
+                    let rows_of = (narrow(compact_rows, "proposal rows")?, *count);
+                    batch.encode_beside(index > 0, move |set| {
+                        let ([logits], [out]) =
+                            set.slots([slot(LOGITS) + index], [slot(TOKENS)])?;
+                        kernels.picks.top_candidates_f32(
+                            rows_of,
+                            logits,
+                            MetalViewMut::new(out, at, bytes)?,
+                        )
+                    })?;
+                    answers.push((at, bytes / compact_rows));
+                    at += bytes;
+                }
+            }
             batch.finish()?;
             if let Some(selector) = shape.selector {
-                // a selector drafter's proposals are its walk's: without the codebooks it has none (never the pick slot,
-                // which a selector pass does not write)
+                // a selector drafter's proposals are its walk's: without the codebooks it has none
                 let (predecessor, successor) =
                     weights.codebooks().ok_or(AppleRefusal::OutOfRange)?;
-                let logits = f32s(
-                    set[slot(LOGITS)].as_bytes(),
-                    compact_rows * widths.vocabulary,
-                );
                 let hidden = f32s(set[slot(SELECTED)].as_bytes(), compact_rows * selector.rank);
-                let (indices, values) = top_candidates(&logits, widths.vocabulary, compact_rows);
+                let answered = set[slot(TOKENS)].as_bytes();
+                let mut indices = Vec::with_capacity(compact_rows * SELECTOR_TOP_K);
+                let mut values = Vec::with_capacity(compact_rows * SELECTOR_TOP_K);
+                for row in 0..compact_rows {
+                    let own = ranges
+                        .iter()
+                        .zip(&answers)
+                        .filter(|((_, in_part), _)| *in_part || !narrow_seats[row / want])
+                        .filter_map(|(((first, _), _), (at, bytes))| {
+                            Some((*first, answered.get(at + row * bytes..)?.get(..*bytes)?))
+                        });
+                    for (word, value) in crate::kernels::merged_candidates(own) {
+                        indices.push(word);
+                        values.push(value);
+                    }
+                }
                 let anchors: Vec<u32> = requests.iter().map(|request| request.anchor).collect();
                 return Ok(walk_paths(
                     &anchors,
@@ -2937,6 +3035,16 @@ pub(crate) trait DflashDrive: DrafterHost {
         let own = set.split_off(ring_slots.min(set.len()));
         self.keep_pass_buffers(1, own.into_iter());
         self.return_rings(set);
+        // (complete with the draft behind it: the one queue runs them in order)
+        self.dflash_settle();
+        let outcome = outcome.map(|mut drafts| {
+            for (request, draft) in requests.iter().zip(&mut drafts) {
+                if !self.dflash_can_draft(request.seat) {
+                    draft.clear();
+                }
+            }
+            drafts
+        });
         if outcome.is_err() {
             for request in requests {
                 if let Some(state) = self.dflash_slot_mut().as_mut() {
@@ -3104,20 +3212,29 @@ impl DrafterHost for HybridEngine {
         batch: &mut MetalBatch<'s>,
         arena: &ArenaView<'s>,
         rows: u32,
+        words: Option<(u32, u32)>,
         input: usize,
         output: usize,
         half: usize,
+        convert: bool,
     ) -> AppleResult<()> {
+        let (head, answered) = match words {
+            Some((first, count)) => (
+                crate::engine::plane_rows(self.plan.head, first, count)?,
+                count as usize,
+            ),
+            None => (self.plan.head, self.widths.vocabulary),
+        };
         self.encode_product(
             batch,
             (arena, crate::engine::LayerSource::Arena),
-            self.plan.head,
-            self.widths.vocabulary,
+            head,
+            answered,
             rows,
             input,
             output,
             half,
-            true,
+            convert,
         )
     }
 
@@ -3539,43 +3656,10 @@ fn f32s(bytes: &[u8], count: usize) -> Vec<f32> {
         .collect()
 }
 
-/// **Each row's [`SELECTOR_TOP_K`] largest logits** and the vocabulary indices they name, largest
-/// first, the lower index first among equals; rows are scanned side by side.
-fn top_candidates(logits: &[f32], vocabulary: usize, rows: usize) -> (Vec<u32>, Vec<f32>) {
-    let mut indices = vec![0_u32; rows * SELECTOR_TOP_K];
-    let mut values = vec![0.0_f32; rows * SELECTOR_TOP_K];
-    std::thread::scope(|scope| {
-        for ((row, index_row), value_row) in logits
-            .chunks_exact(vocabulary)
-            .zip(indices.as_chunks_mut::<SELECTOR_TOP_K>().0.iter_mut())
-            .zip(values.as_chunks_mut::<SELECTOR_TOP_K>().0.iter_mut())
-        {
-            scope.spawn(move || {
-                let mut best: [(f32, u32); SELECTOR_TOP_K] =
-                    [(f32::NEG_INFINITY, 0); SELECTOR_TOP_K];
-                for (index, value) in row.iter().enumerate() {
-                    if *value > best[SELECTOR_TOP_K - 1].0 {
-                        let mut at = SELECTOR_TOP_K - 1;
-                        while at > 0 && *value > best[at - 1].0 {
-                            best[at] = best[at - 1];
-                            at -= 1;
-                        }
-                        best[at] = (*value, index as u32);
-                    }
-                }
-                for (k, (value, index)) in best.iter().enumerate() {
-                    value_row[k] = *value;
-                    index_row[k] = *index;
-                }
-            });
-        }
-    });
-    (indices, values)
-}
-
 #[cfg(test)]
 mod selector_tests {
     use super::*;
+    use crate::test_support::top_candidates;
 
     /// **A DFlash request's proposals end at its first row that names no token** (a row of nothing but NaN picks
     /// `GreedyPickRepr::NONE_TOKEN`) **or has no word above negative infinity** (word 0 masked beside nothing but NaN or

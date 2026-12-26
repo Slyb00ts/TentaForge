@@ -759,6 +759,9 @@ impl HybridEngine {
             })
             .collect();
         let picked: Vec<Pick> = runs.iter().map(|run| run.3).collect();
+        for run in &pass_runs {
+            self.dflash_note_text(run.seat, run.tokens);
+        }
         match self.stream_pass(
             device,
             arena,
@@ -821,7 +824,8 @@ impl HybridEngine {
     /// order, each marked whether it is an attention layer's ring (of which only the open block's slots are read: a
     /// slot of a closed block is written again before it is read).
     #[cfg(test)]
-    pub(crate) fn stream_record_bytes(&self, seat: usize) -> Vec<(bool, Vec<u8>)> {
+    pub(crate) fn stream_record_bytes(&mut self, seat: usize) -> Vec<(bool, Vec<u8>)> {
+        self.settle_replays().expect("the replays before it");
         let rings = self
             .program
             .as_deref()
@@ -899,6 +903,15 @@ impl HybridEngine {
             table: 0,
         }])?;
         Ok(Some(rows.bytes()))
+    }
+
+    /// **The pass scratch a replay's convolved and delta rows are written to**, and their two roles in it: the Stream
+    /// program's own, else the engine's.
+    pub(super) fn replay_scratch(&mut self) -> (&mut crate::pass_scratch::PassScratch, [usize; 2]) {
+        match self.program.as_deref_mut() {
+            Some(program) => (&mut program.scratch, [CONVOLVED, DELTA]),
+            None => (&mut self.scratch, [super::CONVOLVED, super::DELTA]),
+        }
     }
 
     /// **The Stream program's part of a verify's replay** ([`HybridEngine::replay`], the seat brought and its record
@@ -1013,6 +1026,7 @@ impl HybridEngine {
     ) -> AppleResult<(PassOutcome, f64)> {
         // before any refusal: a refused pass encoded nothing, and the callers read the flag to keep the seats' positions
         self.pass_encoded = false;
+        self.settle_replays()?;
         // **The layers this pass runs** (ABI 80): every one, or a cut prompt pass's segment: a lone one is its active seat's,
         // a packed one (ABI 82) every run's own seat's, each walking a record
         let cuts = !verify
@@ -3743,7 +3757,7 @@ impl HybridEngine {
                 // no prompt chunk, not only a lone decode row (role 23): a one-row verify, a one-row decode under
                 // `--decode-precision exact` and a one-row pass of a seat beside none take it too. It moves no bit on any
                 // of them: its words are those the one-row launches it replaces write on that pass
-                // (`stream_route_order_one_row`, `stream_expert_gate_up_one_row_affine`, `stream_expert_down_affine`,
+                // (`stream_route_order_one_row`, `stream_expert_gate_up_affine`, `stream_expert_down_affine`,
                 // the combine), held word for word by `a_one_rows_routed_block_in_three_launches_is_its_launches_words`
                 let routed_fused = one_row
                     && !prompt_pass
@@ -3960,38 +3974,6 @@ impl HybridEngine {
                             down_view,
                             (activated, ids, weights, shared, gates),
                             combined,
-                        )
-                    })?;
-                } else if one_row
-                    && gate_stack.pairs_with(up_stack)
-                    && matches!(gate_stack.format, BlockFormat::Affine(setting) if sk.gate_up_one_row_serves(setting))
-                {
-                    // a pass of one row: each work item one slot, the gate's and the up's partial sums on SIMD groups
-                    // of their own (`stream_expert_gate_up_one_row_affine`, the grouped kernel's words)
-                    batch.encode(move |set| {
-                        let ([input, order, work, items], [activated]) =
-                            set.slots([x, order_slot, work, items], [activated])?;
-                        sk.gate_up_one_row(
-                            routed_shape,
-                            gate_stack,
-                            up_stack,
-                            (gate_view, up_view),
-                            input,
-                            (order, work, items),
-                            activated,
-                        )
-                    })?;
-                    batch.encode(move |set| {
-                        let ([activated, work, items], [outputs]) =
-                            set.slots([activated, work, items], [outputs])?;
-                        sk.down(
-                            routed_shape,
-                            down_stack,
-                            down_view,
-                            activated,
-                            work,
-                            items,
-                            outputs,
                         )
                     })?;
                 } else {

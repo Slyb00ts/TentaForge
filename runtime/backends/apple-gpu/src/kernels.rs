@@ -76,7 +76,7 @@ const SHORT_TILE_SOURCE: &str = include_str!("short_tile_probe.metal");
 // The token-int8 products (Muse Glimmer's int8 activations against one-run `Q4_K` planes), compiled after [`MPP_SOURCE`].
 mod picks;
 mod token_int8;
-pub(crate) use picks::{PICK_THREADS, PickKernels};
+pub(crate) use picks::{PICK_THREADS, PickKernels, merged_candidates};
 pub use token_int8::{TOKEN_INT8_SOURCE, TokenInt8Kernel};
 
 /// **The weight rows a SIMD group of the lone-row `Q4_0` product answers** (`LONE_ROW_WEIGHT_ROWS` of
@@ -157,8 +157,9 @@ pub(crate) const fn causal_prompt_rows(history: u32, tokens: u32) -> u32 {
     if causal < tokens { causal } else { tokens }
 }
 
-/// The most query heads a key/value head serves in the DFlash drafter's attention (`dflash_attention_f16`).
-pub const DFLASH_GROUP_MOST: u32 = 8;
+/// The most query heads one threadgroup of the DFlash drafter's attention answers (`dflash_attention_f16`), a key head's
+/// others in the next.
+const DFLASH_GROUP_MOST: u32 = 4;
 /// The widest head the DFlash drafter's attention reads.
 pub const DFLASH_WIDTH_MOST: u32 = 128;
 
@@ -3123,7 +3124,6 @@ impl KernelSet {
         if heads == 0
             || kv_heads == 0
             || !heads.is_multiple_of(kv_heads)
-            || heads / kv_heads > DFLASH_GROUP_MOST
             || width == 0
             || width > DFLASH_WIDTH_MOST
             || block == 0
@@ -3142,8 +3142,9 @@ impl KernelSet {
         let needed = (first + block - base) as usize * kv_heads as usize * width as usize * 2;
         at_least("keys", keys.byte_len(), needed)?;
         at_least("values", values.byte_len(), needed)?;
-        let threads = fixed_threads(&self.dflash_attention_f16, 4 * SIMD_WIDTH)?;
-        let kv_groups = kv_heads as usize;
+        let threads = fixed_threads(&self.dflash_attention_f16, 8 * SIMD_WIDTH)?;
+        let head_groups =
+            kv_heads as usize * (heads / kv_heads).div_ceil(DFLASH_GROUP_MOST) as usize;
         Ok(MetalDispatch::checked(
             &self.dflash_attention_f16,
             vec![
@@ -3163,7 +3164,7 @@ impl KernelSet {
                     (width as f32).sqrt().recip().to_bits(),
                 ])),
             ],
-            [kv_groups, block as usize, 1],
+            [head_groups, block as usize, 1],
             [threads, 1, 1],
         ))
     }

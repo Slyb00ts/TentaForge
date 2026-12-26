@@ -740,11 +740,12 @@ fn the_control_room_saturates_and_refuses_overflow() {
 /// items are contracts in `device.rs`: `MetalDispatch::unchecked`, whose single test caller in
 /// `device_tests.rs` is one `SAFETY:`-commented block, and `MetalBatch::detach` (ABI 67, a batch
 /// committed without a wait), whose body forwards its contract to `ffi.rs` in one block and whose
-/// single caller is one block in `graph_engine.rs`, the enqueued graph call. Every block in
-/// `ffi.rs` carries a `SAFETY:` comment.
+/// callers here are one block in `graph_engine.rs`, the enqueued graph call, and one in `hybrid.rs`, the
+/// replay a verify leaves on the device. Every block in `ffi.rs` carries a `SAFETY:` comment. The walk
+/// reads the files of `src` itself; the engines' own folders detach their chained rounds and follows.
 ///
 /// **Mutation.** Add an `unsafe` block in any other file, a second one in `device_tests.rs`,
-/// `graph_engine.rs` or `device.rs`, or one without its `SAFETY:` comment in `ffi.rs`: this fails.
+/// `graph_engine.rs`, `hybrid.rs` or `device.rs`, or one without its `SAFETY:` comment in `ffi.rs`: this fails.
 #[test]
 fn unsafe_lives_in_ffi_and_one_contract() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -781,6 +782,10 @@ fn unsafe_lives_in_ffi_and_one_contract() {
             }
             "graph_engine.rs" => {
                 assert_eq!(blocks, 1, "graph_engine.rs: the one call of the detach");
+                assert_eq!(allowances, 1);
+            }
+            "hybrid.rs" => {
+                assert_eq!(blocks, 1, "hybrid.rs: the replay left on the device");
                 assert_eq!(allowances, 1);
             }
             "device_tests.rs" => {

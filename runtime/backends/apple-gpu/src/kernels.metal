@@ -2041,16 +2041,15 @@ kernel void dflash_append_f16(device const float *source [[buffer(0)]],
 // every key j (logical) with base <= j < first + block, q - j <= behind and j - q <= ahead, the
 // block's own keys included: an earlier drafter's non-causal radius is behind = ahead = radius, a
 // causal sliding layer's window ahead = 0, a layer with no mask both 0xffffffff. Scale
-// 1/sqrt(width). One threadgroup per (key-value head, row) answers every query head of its group
-// (h / (heads / kv_heads) == the key-value head), so a key and a value are read once for all of
-// them: its SIMD groups take positions in turn and merge through threadgroup memory, each SIMD
-// group combining the heads `h % simd_groups == simd_group`. At most DFLASH_GROUP_MOST query heads
-// a group and DFLASH_WIDTH_MOST a head.
+// 1/sqrt(width). One threadgroup answers at most DFLASH_GROUP_MOST query heads of one row and one
+// key-value head (h / (heads / kv_heads) == the key-value head), so a key and a value are read once
+// for all of them: its DFLASH_SIMD_GROUPS SIMD groups take positions in turn and merge through
+// threadgroup memory, a SIMD group a head. At most DFLASH_WIDTH_MOST a head.
 // ---------------------------------------------------------------------------------------------
 
-constant uint DFLASH_GROUP_MOST = 8;
+constant uint DFLASH_GROUP_MOST = 4;
 constant uint DFLASH_WIDTH_MOST = 128;
-constant uint DFLASH_SIMD_GROUPS = 4;
+constant uint DFLASH_SIMD_GROUPS = 8;
 
 struct DflashAttentionParams {
     uint heads;
@@ -2076,11 +2075,14 @@ kernel void dflash_attention_f16(device const float *query [[buffer(0)]],
     threadgroup float partial_sums[DFLASH_SIMD_GROUPS * DFLASH_GROUP_MOST * DFLASH_WIDTH_MOST];
     threadgroup float partial_maxima[DFLASH_SIMD_GROUPS * DFLASH_GROUP_MOST];
     threadgroup float partial_denominators[DFLASH_SIMD_GROUPS * DFLASH_GROUP_MOST];
-    const uint kv_head = group.x;
     const uint row_index = group.y;
     const uint width = params.width;
     const uint per_lane = (width + 31) / 32;
-    const uint heads_a_group = params.heads / params.kv_heads;
+    const uint heads_a_key = params.heads / params.kv_heads;
+    const uint parts = (heads_a_key + DFLASH_GROUP_MOST - 1) / DFLASH_GROUP_MOST;
+    const uint kv_head = group.x / parts;
+    const uint first_head = kv_head * heads_a_key + (group.x % parts) * DFLASH_GROUP_MOST;
+    const uint heads_a_group = min(DFLASH_GROUP_MOST, heads_a_key - (group.x % parts) * DFLASH_GROUP_MOST);
     const ulong stride = ulong(params.kv_heads) * width;
     const uint logical = params.first + row_index;
     const uint last = params.first + params.block - 1;
@@ -2094,7 +2096,7 @@ kernel void dflash_attention_f16(device const float *query [[buffer(0)]],
     float maximum[DFLASH_GROUP_MOST];
     float denominator[DFLASH_GROUP_MOST];
     for (uint g = 0; g < DFLASH_GROUP_MOST; ++g) {
-        const uint head = kv_head * heads_a_group + g;
+        const uint head = first_head + g;
         device const float *q = query + (ulong(row_index) * params.heads + head) * width;
         for (uint e = 0; e < 4; ++e) {
             uint column = lane + 32 * e;
@@ -2159,7 +2161,7 @@ kernel void dflash_attention_f16(device const float *query [[buffer(0)]],
             factors[s] = exp(partial_maxima[s * DFLASH_GROUP_MOST + g] - overall);
             total += partial_denominators[s * DFLASH_GROUP_MOST + g] * factors[s];
         }
-        const uint head = kv_head * heads_a_group + g;
+        const uint head = first_head + g;
         device float *destination = output + (ulong(row_index) * params.heads + head) * width;
         for (uint e = 0; e < per_lane; ++e) {
             uint column = lane + 32 * e;

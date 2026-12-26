@@ -1,7 +1,8 @@
 // =============================================================================
 // File: kernels/picks.rs
 // Description: The host side of the picks of a pass's rows of logits (`picks.metal`): the tokens no pick answers, the greedy
-//              pick, the soft-cap of a sampled row and its draw, compiled with a kernel set or alone.
+//              pick, the soft-cap of a sampled row, its draw and a drafter's sixteen best words a row,
+//              compiled with a kernel set or alone.
 // Example: let picks = PickKernels::compile(&device)?; batch.encode(|set| picks.pick_rows_f32(shape, &logits, &rows, &mut records))?;
 // =============================================================================
 
@@ -9,7 +10,9 @@ use super::{
     KernelInput, KernelOutput, MetalBinding, MetalDevice, MetalDispatch, MetalError, MetalPipeline,
     at_least, fixed_threads, words,
 };
+use crate::dspine::{TOP_SLICE, top_candidate_bytes};
 use crate::shape::{PickShape, SampleShape};
+use tenta_pool_runtime::selector::SELECTOR_TOP_K;
 
 /// The source of the picks, which [`super::KERNEL_SOURCE`] begins with.
 pub(super) const PICK_SOURCE: &str = include_str!("../picks.metal");
@@ -20,12 +23,50 @@ pub(crate) const PICK_THREADS: usize = 1024;
 /// `SAMPLED_DRAW_LANES` (256) lanes; a lane's weight is the sum of its four threads'.
 const SAMPLE_THREADS: usize = 1024;
 
+/// **A row's [`SELECTOR_TOP_K`] best words out of its slices'**: `slices` holds the answers of `top_candidates_f32` for the
+/// ranges of the vocabulary the row may name, each with the word its range begins at. The largest first, the lower word
+/// first among equals; a slot nothing fills is word 0 at negative infinity.
+pub(crate) fn merged_candidates<'a>(
+    slices: impl IntoIterator<Item = (u32, &'a [u8])>,
+) -> [(u32, f32); SELECTOR_TOP_K] {
+    let mut best = [(0_u32, f32::NEG_INFINITY); SELECTOR_TOP_K];
+    for (first, answers) in slices {
+        for slice in answers.as_chunks::<{ SELECTOR_TOP_K * 8 }>().0 {
+            let (words, values) = slice.split_at(SELECTOR_TOP_K * 4);
+            for (word, value) in words
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(values.as_chunks::<4>().0)
+            {
+                let (word, value) = (
+                    first + u32::from_le_bytes(*word),
+                    f32::from_le_bytes(*value),
+                );
+                let ahead = |held: &(u32, f32)| {
+                    held.1 > value
+                        || (held.1 == value && (held.0 < word || value == f32::NEG_INFINITY))
+                };
+                let at = best.partition_point(ahead);
+                if at == SELECTOR_TOP_K {
+                    // the slice's words only fall from here
+                    break;
+                }
+                best[at..].rotate_right(1);
+                best[at] = (word, value);
+            }
+        }
+    }
+    best
+}
+
 /// **The compiled picks**, which every engine that answers a decoder's rows reads.
 pub(crate) struct PickKernels {
     mask: MetalPipeline,
     pick: MetalPipeline,
     sample: MetalPipeline,
     soft_cap: MetalPipeline,
+    top_candidates: MetalPipeline,
 }
 
 impl PickKernels {
@@ -38,6 +79,7 @@ impl PickKernels {
             pick: pipeline("pick_rows_f32")?,
             sample: pipeline("sample_rows_f32")?,
             soft_cap: pipeline("soft_cap_rows_f32")?,
+            top_candidates: pipeline("top_candidates_f32")?,
         })
     }
 
@@ -243,6 +285,50 @@ impl PickKernels {
             ],
             [shape.picks() as usize, 1, 1],
             [SAMPLE_THREADS, 1, 1],
+        ))
+    }
+
+    /// **The [`SELECTOR_TOP_K`] largest logits of each slice of [`TOP_SLICE`] elements of each of `rows` rows of `width`**
+    /// (`top_candidates_f32`, the DFlash 2 selector's candidates, NVIDIA's rule): the largest first, the lower index first
+    /// among equals, a NaN and negative infinity never chosen, a slot nothing fills index 0 and negative infinity.
+    /// `answers` takes [`top_candidate_bytes`]: a slice's indices (`u32`), then its values, slice after slice of row after
+    /// row ([`merged_candidates`] makes a row of them). One threadgroup of [`PICK_THREADS`] threads a slice.
+    pub(crate) fn top_candidates_f32<'a>(
+        &'a self,
+        (rows, width): (u32, u32),
+        logits: impl KernelInput<'a>,
+        answers: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "top_candidates_f32",
+            reason,
+        };
+        let logits_bytes = (rows as usize)
+            .checked_mul(width as usize)
+            .and_then(|elements| elements.checked_mul(4))
+            .filter(|bytes| *bytes != 0)
+            .ok_or_else(|| refused(format!("{rows} rows of {width} logits")))?;
+        at_least("logits", logits.byte_len(), logits_bytes)?;
+        at_least(
+            "answers",
+            answers.byte_len(),
+            top_candidate_bytes(rows as usize, width as usize),
+        )?;
+        let threads = self.top_candidates.max_threads_per_threadgroup();
+        if threads < PICK_THREADS {
+            return Err(refused(format!(
+                "the pipeline allows {threads} threads and a slice needs {PICK_THREADS}"
+            )));
+        }
+        Ok(MetalDispatch::checked(
+            &self.top_candidates,
+            vec![
+                logits.bind(),
+                answers.bind(),
+                MetalBinding::Inline(words(&[rows, width])),
+            ],
+            [(width as usize).div_ceil(TOP_SLICE), rows as usize, 1],
+            [PICK_THREADS, 1, 1],
         ))
     }
 

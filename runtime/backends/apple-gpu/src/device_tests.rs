@@ -1476,6 +1476,216 @@ fn pick_rows_answer_the_greedy_pick_rule_bit_for_bit() {
     assert_eq!(checked, 2_010);
 }
 
+/// **`dflash_attention_f16` is its definition at every count of heads a key head**: 1 to 16 query heads a key head (under,
+/// at and past a threadgroup's four, whole and not), widths of 32 to 128, windows inside, at and past the ring's rows,
+/// causal and not, a ring that begins past zero; each value against the definition in `f64`, within 2e-5 of the row's
+/// largest value. The kernel's order is one for every pass, so its own words are no golden here.
+///
+/// **Mutation.** Answer a key head's fifth query head from its first four, give the last threadgroup of an uneven key head
+/// four heads, or drop a SIMD group's part from the merge: this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn the_dflash_attention_is_its_definition_at_every_head_count() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x6466_6c61);
+    for (heads, kv_heads, width) in [
+        (16_usize, 2_usize, 128_usize),
+        (8, 8, 64),
+        (12, 2, 96),
+        (5, 1, 32),
+        (16, 1, 128),
+        (12, 4, 128),
+    ] {
+        for (first, block, base, behind, ahead) in [
+            (0_usize, 8_usize, 0_usize, u32::MAX, u32::MAX),
+            (300, 8, 0, 250, 0),
+            (777, 16, 700, 40, 40),
+            (2_047, 1, 0, u32::MAX, 0),
+        ] {
+            let rows = first + block - base;
+            let query: Vec<f32> = (0..block * heads * width)
+                .map(|_| 3.0 * numbers.signed_unit())
+                .collect();
+            let mut halves = || -> Vec<f32> {
+                (0..rows * kv_heads * width)
+                    .map(|_| fp16_to_f32(tenta_quant::f32_to_fp16(2.0 * numbers.signed_unit())))
+                    .collect()
+            };
+            let (keys, values) = (halves(), halves());
+            let bytes = |list: &[f32]| -> Vec<u8> {
+                list.iter()
+                    .flat_map(|value| tenta_quant::f32_to_fp16(*value).to_le_bytes())
+                    .collect()
+            };
+            let mut output = device
+                .allocate(block * heads * width * 4)
+                .expect("the output");
+            let (q, k, v) = (
+                filled(device, &f32_bytes(&query)),
+                filled(device, &bytes(&keys)),
+                filled(device, &bytes(&values)),
+            );
+            device
+                .run(&[kernels
+                    .dflash_attention_f16(
+                        (heads as u32, kv_heads as u32, width as u32),
+                        (first as u32, block as u32, base as u32),
+                        (behind, ahead),
+                        &q,
+                        &k,
+                        &v,
+                        &mut output,
+                    )
+                    .expect("a dispatch")])
+                .expect("it runs");
+            let got: Vec<f32> = output.as_bytes()[..block * heads * width * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect();
+            for row in 0..block {
+                for head in 0..heads {
+                    let key_head = head / (heads / kv_heads);
+                    let at = |physical: usize| (physical * kv_heads + key_head) * width;
+                    let own = &query[(row * heads + head) * width..][..width];
+                    let logical = first + row;
+                    let seen: Vec<(usize, f64)> = (0..rows)
+                        .filter(|physical| {
+                            let position = physical + base;
+                            logical.saturating_sub(position) <= behind as usize
+                                && position.saturating_sub(logical) <= ahead as usize
+                        })
+                        .map(|physical| {
+                            let score: f64 = own
+                                .iter()
+                                .zip(&keys[at(physical)..])
+                                .map(|(q, k)| f64::from(*q) * f64::from(*k))
+                                .sum();
+                            (physical, score / (width as f64).sqrt())
+                        })
+                        .collect();
+                    let most = seen.iter().map(|one| one.1).fold(f64::MIN, f64::max);
+                    let total: f64 = seen.iter().map(|one| (one.1 - most).exp()).sum();
+                    let want: Vec<f64> = (0..width)
+                        .map(|column| {
+                            seen.iter()
+                                .map(|(physical, score)| {
+                                    (score - most).exp() / total
+                                        * f64::from(values[at(*physical) + column])
+                                })
+                                .sum()
+                        })
+                        .collect();
+                    let largest = want
+                        .iter()
+                        .fold(0.0_f64, |most, value| most.max(value.abs()));
+                    let answered = &got[(row * heads + head) * width..][..width];
+                    for (column, (got, want)) in answered.iter().zip(&want).enumerate() {
+                        assert!(
+                            (f64::from(*got) - want).abs() <= 2e-5 * largest,
+                            "{heads}/{kv_heads}x{width} at {first} from {base}: row {row} head {head} column {column}: \
+                             {got} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// **`top_candidates_f32` and the host's merge of its slices answer the selector's sixteen candidates bit for bit**
+/// (`test_support::top_candidates`, the definition): 420 seeded rows of `pick_case`'s fourteen kinds (ties, both zeros, NaN
+/// anywhere or everywhere, runs and rows of negative infinity, subnormals, the maximum last) and 60 rows whose best words
+/// all fall in one thread's stride or stand side by side, at widths under sixteen, at the threadgroup's and the slice's
+/// edges and at the served vocabularies; every word and every value's bits compared, a row alone and among seven others,
+/// read whole and as two ranges of its words.
+///
+/// **Mutation.** Take a NaN or negative infinity, keep the later of equal words, offer a taken word again, read again
+/// another stride than the taken word's, end a stride at its first 32 elements, or merge a range's words without its first:
+/// this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn top_candidates_are_the_sixteen_best_of_the_rule_bit_for_bit() {
+    use crate::{dspine::top_candidate_bytes, kernels::merged_candidates};
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let answers_of = |rows: &[&[f32]]| -> Vec<Vec<u8>> {
+        let (count, width) = (rows.len(), rows[0].len());
+        let bytes: Vec<u8> = rows.iter().flat_map(|row| f32_bytes(row)).collect();
+        let logits = filled(device, &bytes);
+        let mut answers = device
+            .allocate(top_candidate_bytes(count, width))
+            .expect("the answers");
+        device
+            .run(&[kernels
+                .picks
+                .top_candidates_f32((count as u32, width as u32), &logits, &mut answers)
+                .expect("a dispatch")])
+            .expect("it runs");
+        answers.as_bytes()[..top_candidate_bytes(count, width)]
+            .chunks_exact(top_candidate_bytes(1, width))
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let bits = |row: [(u32, f32); 16]| row.map(|(word, value)| (word, value.to_bits())).to_vec();
+    let mut numbers = Numbers(0x7069_636b);
+    let widths = [
+        1_usize, 7, 15, 16, 17, 33, 1_023, 1_025, 2_049, 32_768, 32_769, 33_000, 151_936, 248_320,
+        262_144,
+    ];
+    for (case, width) in widths.into_iter().cycle().take(60).enumerate() {
+        let mut rows: Vec<Vec<f32>> = (0..7)
+            .map(|offset| pick_case(&mut numbers, width, (case as u64 * 7 + offset) % 14))
+            .collect();
+        // the best twenty in one thread's slice, then side by side
+        let step = if case % 2 == 0 { 1_024 } else { 1 };
+        let mut row: Vec<f32> = (0..width).map(|_| numbers.signed_unit()).collect();
+        let first = (numbers.next() % width as u64) as usize % 1_024;
+        for (k, value) in row
+            .iter_mut()
+            .skip(first)
+            .step_by(step)
+            .take(20)
+            .enumerate()
+        {
+            *value = 2.0 + (k % 5) as f32;
+        }
+        rows.push(row);
+        let all: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+        let together = answers_of(&all);
+        let cut = width / 3;
+        let parts = (cut > 0).then(|| {
+            let of = |range: std::ops::Range<usize>| {
+                let own: Vec<&[f32]> = rows.iter().map(|row| &row[range.clone()]).collect();
+                answers_of(&own)
+            };
+            (of(cut..width), of(0..cut))
+        });
+        for (index, row) in rows.iter().enumerate() {
+            let (words, values) = crate::test_support::top_candidates(row, width, 1);
+            let want: Vec<(u32, u32)> = words
+                .into_iter()
+                .zip(values.iter().map(|value| value.to_bits()))
+                .collect();
+            let named = format!("width {width} case {case} row {index}");
+            assert_eq!(
+                bits(merged_candidates([(0, &together[index][..])])),
+                want,
+                "{named}"
+            );
+            assert_eq!(answers_of(&[row])[0], together[index], "{named}: alone");
+            if let Some((behind, ahead)) = &parts {
+                let ranges = [(cut as u32, &behind[index][..]), (0, &ahead[index][..])];
+                assert_eq!(bits(merged_candidates(ranges)), want, "{named}: two ranges");
+            }
+        }
+    }
+}
+
 /// The 32 bytes of one `SampleParams` record of `params`, as `sample_rows_f32` reads it.
 fn sample_params_bytes(params: &tenta_device::plugin::repr::SamplingParamsRepr) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(32);

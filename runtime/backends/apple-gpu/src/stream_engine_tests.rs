@@ -3697,7 +3697,7 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
             .expect("the commit");
         side.commit_kept(seat as u32, kept);
     };
-    let check = |engine: &HybridEngine,
+    let check = |engine: &mut HybridEngine,
                  seat: usize,
                  prompt: usize,
                  which: usize,
@@ -3730,7 +3730,7 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
             );
         }
         commit(&mut engine, &mut side, seat, kept);
-        check(&engine, seat, long.len(), 0, kept, "alone");
+        check(&mut engine, seat, long.len(), 0, kept, "alone");
         if kept < ROWS {
             let next = plain_step(
                 device,
@@ -3771,8 +3771,15 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
         }
         commit(&mut engine, &mut side, first, kept);
         commit(&mut engine, &mut side, second, ROWS - kept);
-        check(&engine, first, long.len(), 0, kept, "batch");
-        check(&engine, second, short.len(), 1, ROWS - kept, "batch beside");
+        check(&mut engine, first, long.len(), 0, kept, "batch");
+        check(
+            &mut engine,
+            second,
+            short.len(),
+            1,
+            ROWS - kept,
+            "batch beside",
+        );
         give_back(&mut engine, &mut side, first);
         give_back(&mut engine, &mut side, second);
         eprintln!("kept {kept}: rows and records are the plain steps', alone and in a batch");
@@ -3787,7 +3794,14 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
         "alone with role 23 on: the verify rows are not the plain steps'"
     );
     commit(&mut engine, &mut side, seat, ROWS);
-    check(&engine, seat, long.len(), 0, ROWS, "alone with role 23 on");
+    check(
+        &mut engine,
+        seat,
+        long.len(),
+        0,
+        ROWS,
+        "alone with role 23 on",
+    );
     give_back(&mut engine, &mut side, seat);
     let (first, second) = (
         seat_of(&mut engine, &mut side, long),
@@ -3807,9 +3821,16 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
     );
     commit(&mut engine, &mut side, first, ROWS);
     commit(&mut engine, &mut side, second, ROWS);
-    check(&engine, first, long.len(), 0, ROWS, "batch with role 23 on");
     check(
-        &engine,
+        &mut engine,
+        first,
+        long.len(),
+        0,
+        ROWS,
+        "batch with role 23 on",
+    );
+    check(
+        &mut engine,
         second,
         short.len(),
         1,

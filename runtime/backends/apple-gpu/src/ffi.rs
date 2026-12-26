@@ -197,6 +197,38 @@ mod metal {
         unsafe { arguments.send(receiver, selector(name)) }
     }
 
+    /// **The selectors a dispatch is encoded with, looked up once a process**: the runtime finds a name in its tables at
+    /// every ask, five or more a dispatch, an eighth of the host's time encoding a decode pass.
+    struct EncodeSelectors {
+        barrier: RawSel,
+        pipeline: RawSel,
+        buffer: RawSel,
+        bytes: RawSel,
+        used: RawSel,
+        groups: RawSel,
+        groups_from: RawSel,
+    }
+
+    // SAFETY: a registered selector is an address valid for the life of the process, the same on every thread.
+    unsafe impl Send for EncodeSelectors {}
+    // SAFETY: as above; nothing is written through it.
+    unsafe impl Sync for EncodeSelectors {}
+
+    fn encode_selectors() -> &'static EncodeSelectors {
+        static NAMES: std::sync::OnceLock<EncodeSelectors> = std::sync::OnceLock::new();
+        NAMES.get_or_init(|| EncodeSelectors {
+            barrier: selector(c"memoryBarrierWithScope:"),
+            pipeline: selector(c"setComputePipelineState:"),
+            buffer: selector(c"setBuffer:offset:atIndex:"),
+            bytes: selector(c"setBytes:length:atIndex:"),
+            used: selector(c"useResource:usage:"),
+            groups: selector(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+            groups_from: selector(
+                c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+            ),
+        })
+    }
+
     /// An autorelease pool for the duration of one operation.
     pub(crate) struct Pool(*mut c_void);
 
@@ -1471,53 +1503,38 @@ mod metal {
         /// finished and its writes are visible; without, it may run beside the dispatches encoded
         /// since the last barrier, and must read and write nothing they write.
         pub(crate) fn encode(&mut self, dispatch: &Encoded<'_>, barrier: bool) {
+            let names = encode_selectors();
+            let encoder = self.encoder.raw();
             // SAFETY: every message below matches its documented signature; the safe layer
             // checked argument count, inline byte length and threadgroup size beforehand.
             // `setBytes:length:atIndex:` copies the bytes before it returns.
             unsafe {
                 if barrier && self.concurrent {
                     // MTLBarrierScopeBuffers
-                    send::<_, ()>(self.encoder.raw(), c"memoryBarrierWithScope:", (1_usize,));
+                    (1_usize,).send::<()>(encoder, names.barrier);
                 }
-                send::<_, ()>(
-                    self.encoder.raw(),
-                    c"setComputePipelineState:",
-                    (dispatch.pipeline.0.raw(),),
-                );
+                (dispatch.pipeline.0.raw(),).send::<()>(encoder, names.pipeline);
                 for (index, argument) in dispatch.arguments.iter().enumerate() {
                     match argument {
-                        Argument::Buffer(buffer, offset) => send::<_, ()>(
-                            self.encoder.raw(),
-                            c"setBuffer:offset:atIndex:",
-                            (buffer.0.raw(), *offset, index),
-                        ),
-                        Argument::Bytes(bytes) => send::<_, ()>(
-                            self.encoder.raw(),
-                            c"setBytes:length:atIndex:",
-                            (bytes.as_ptr().cast::<c_void>(), bytes.len(), index),
-                        ),
+                        Argument::Buffer(buffer, offset) => {
+                            (buffer.0.raw(), *offset, index).send::<()>(encoder, names.buffer);
+                        }
+                        Argument::Bytes(bytes) => {
+                            (bytes.as_ptr().cast::<c_void>(), bytes.len(), index)
+                                .send::<()>(encoder, names.bytes);
+                        }
                     }
                 }
                 for (buffer, writes) in &dispatch.used {
                     // MTLResourceUsageRead (1), with MTLResourceUsageWrite (2)
                     let usage: usize = if *writes { 3 } else { 1 };
-                    send::<_, ()>(
-                        self.encoder.raw(),
-                        c"useResource:usage:",
-                        (buffer.0.raw(), usage),
-                    );
+                    (buffer.0.raw(), usage).send::<()>(encoder, names.used);
                 }
                 match dispatch.grid {
-                    None => send::<_, ()>(
-                        self.encoder.raw(),
-                        c"dispatchThreadgroups:threadsPerThreadgroup:",
-                        (dispatch.threadgroups, dispatch.threads_per_threadgroup),
-                    ),
-                    Some((buffer, at)) => send::<_, ()>(
-                        self.encoder.raw(),
-                        c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
-                        (buffer.0.raw(), at, dispatch.threads_per_threadgroup),
-                    ),
+                    None => (dispatch.threadgroups, dispatch.threads_per_threadgroup)
+                        .send::<()>(encoder, names.groups),
+                    Some((buffer, at)) => (buffer.0.raw(), at, dispatch.threads_per_threadgroup)
+                        .send::<()>(encoder, names.groups_from),
                 }
             }
         }

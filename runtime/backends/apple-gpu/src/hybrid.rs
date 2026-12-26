@@ -441,6 +441,11 @@ enum Seat {
 
 /// **The seats of a hybrid model on the Metal device.**
 pub(crate) struct HybridEngine {
+    /// **The replays left on the device** (first of the fields: a drop waits for them before any buffer goes).
+    replaying: Vec<ReplayFlight>,
+    /// The row buffers of the replays waited for, taken by the next ones: a buffer made for a replay is one more change of
+    /// the device's residency set to commit before it, 0.1 ms a round.
+    replay_rows: Vec<MetalBuffer>,
     kernels: KernelSet,
     /// The tokens no pick of the model's rows answers (ABI 85), masked out of every row the head answers; `None` for
     /// a model that names none.
@@ -770,6 +775,29 @@ const APPLE_GIVE_BACK_ORDER: tenta_pool_runtime::GiveBackOrder =
 /// are charged.
 type ReplaySet = (Vec<MetalBuffer>, u64);
 
+/// **A commit's replay left on the device** ([`HybridEngine::replay`]): its buffers are the engine's own (the seat's state,
+/// the checkpoint, the call's replay rows), moved between their holders as handles while it runs, and its scratch, kept here.
+/// What the next command buffers read of them the device orders by its own hazard tracking; the host neither reads, writes
+/// nor drops one before the replay is waited for ([`HybridEngine::settle_replays`], [`StateRecords`]'s unmap).
+struct ReplayFlight {
+    /// `None` once waited for.
+    flight: Option<crate::device::MetalInFlight>,
+    failed: bool,
+    /// The seat whose state it rebuilds.
+    seat: usize,
+    /// The kept run's rows as the Stream program's kernels read them, written by the host: the next replay's once this
+    /// one is waited for ([`HybridEngine::replay_rows`]).
+    rows: Option<MetalBuffer>,
+}
+
+impl ReplayFlight {
+    fn wait(&mut self) {
+        if let Some(flight) = self.flight.take() {
+            self.failed = flight.finish().is_err();
+        }
+    }
+}
+
 /// **The hybrid engine's records as the shared table's device** (`tenta_pool_runtime::RecordDevice`, ADR-0069 step 4):
 /// a State or a Shadow record (a seat's state, a verify checkpoint: one shape) is a set of recurrent buffers, a Replay
 /// record a verify call's replay rows, each charged in whole pages to the pool's budget. A map is held to what the
@@ -777,6 +805,8 @@ type ReplaySet = (Vec<MetalBuffer>, u64);
 /// `NeedsRoom`; an unmap credits the record and drops the buffers behind its slot. A zero clears a state on the device;
 /// a checkpoint and replay rows are written whole by the pass before they are read, so their zero does nothing.
 struct StateRecords<'a> {
+    /// The replays on the device, waited for before a record's buffers are dropped.
+    replaying: &'a mut Vec<ReplayFlight>,
     sets: &'a mut Vec<Option<Vec<MetalBuffer>>>,
     replays: &'a mut Vec<Option<ReplaySet>>,
     pool: &'a mut crate::seats::SeatPool,
@@ -909,6 +939,7 @@ impl tenta_pool_runtime::RecordDevice for StateRecords<'_> {
     }
 
     fn unmap_record(&mut self, slot: tenta_pool_runtime::RecordSlot) -> AppleResult<u64> {
+        self.replaying.iter_mut().for_each(ReplayFlight::wait);
         // the charge first: a refused release leaves the buffers behind their slot, still a spare
         if slot.table == tenta_pool_runtime::RecordTable::Replay {
             let charged = self.replay_mut(slot.slot).as_ref().map_or(0, |set| set.1);
@@ -1407,6 +1438,8 @@ impl HybridEngine {
             i8: None,
             i8_ready: std::cell::Cell::new(false),
             i8_slots: std::cell::Cell::new((0, 0, 0)),
+            replaying: Vec::new(),
+            replay_rows: Vec::new(),
             records: tenta_pool_runtime::PoolRecords::new(
                 pool.seats(),
                 tenta_pool_runtime::RecordCaps::ONE_BUDGET,
@@ -1780,6 +1813,7 @@ impl HybridEngine {
             .collect();
         let replay_shape = (self.replay_row_bytes(), replay_rows);
         let Self {
+            replaying,
             records,
             record_sets,
             replay_sets,
@@ -1788,6 +1822,7 @@ impl HybridEngine {
             ..
         } = self;
         let mut device_records = StateRecords {
+            replaying,
             sets: record_sets,
             replays: replay_sets,
             pool,
@@ -2341,8 +2376,44 @@ impl HybridEngine {
     }
 
     /// **Puts `seat`'s recurrent buffers into the persistent set**, the active seat's back beside
-    /// it: handles move, bytes do not.
+    /// it: handles move, bytes do not. The replays on the device are waited for first: whoever brings a seat reads or
+    /// writes its state (a commit, whose replay the device orders behind them, asks [`Self::bring_handles`]).
     fn bring(&mut self, seat: usize) -> AppleResult<()> {
+        self.settle_replays()?;
+        self.bring_handles(seat)
+    }
+
+    /// **Waits for the replays left on the device.** A seat whose replay failed holds no state: it starts again, and this
+    /// answers the failure once.
+    fn settle_replays(&mut self) -> AppleResult<()> {
+        let mut failed = false;
+        for mut replay in std::mem::take(&mut self.replaying) {
+            replay.wait();
+            self.replay_rows.extend(replay.rows.take());
+            if replay.failed {
+                failed = true;
+                self.lost_state(replay.seat);
+            }
+        }
+        if failed {
+            return Err(AppleRefusal::NotComputed(
+                "a commit's replay failed on the device".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A state that could not be rebuilt is no state: `seat` starts again.
+    fn lost_state(&mut self, seat: usize) {
+        self.pool.set_held(seat, 0);
+        self.mtp_reset(seat);
+        self.dflash_reset(seat);
+        self.dspine_reset(seat);
+        self.forget_dump(seat);
+    }
+
+    /// [`Self::bring`]'s move alone.
+    fn bring_handles(&mut self, seat: usize) -> AppleResult<()> {
         self.pool.admit(seat)?;
         if seat == self.active {
             return Ok(());
@@ -3483,16 +3554,11 @@ impl HybridEngine {
             }
             return Ok(());
         }
-        self.bring(seat)?;
+        self.bring_handles(seat)?;
         let replayed = self.replay(device, seat, kept);
         self.end_pending(seat)?;
         if replayed.is_err() {
-            // A state that could not be rebuilt is no state: the seat starts again.
-            self.pool.set_held(seat, 0);
-            self.mtp_reset(seat);
-            self.dflash_reset(seat);
-            self.dspine_reset(seat);
-            self.forget_dump(seat);
+            self.lost_state(seat);
             return replayed;
         }
         self.pool.truncate(seat, pending.first + kept)?;
@@ -3649,11 +3715,15 @@ impl HybridEngine {
     }
 
     /// **Rebuilds `seat`'s recurrent state after `kept` of the rows its verify ran**: every state
-    /// and window is restored from the checkpoint, then each recurrent layer takes the kept rows of
+    /// and window is the checkpoint's again (the two sets are of one shape, so their buffers change places and nothing is
+    /// copied; what the verify left is the checkpoint's place to write over), then each recurrent layer takes the kept rows of
     /// the convolution, the L2 norm and the delta rule again from the inputs the pass saved. On the Stream program the
     /// rings and the n-gram history are restored with them and the kept rows' raw index keys and normed n-gram rows
     /// written again by the pass's own kernels ([`Self::stream_replay`]), so the record is the one `kept` plain steps
     /// leave.
+    ///
+    /// **The replay is left on the device** ([`ReplayFlight`]): the drafter's follow and draft are encoded while it runs, and
+    /// the next pass, or whoever touches the state before it, waits for it.
     #[allow(clippy::too_many_lines)]
     fn replay(&mut self, device: &MetalDevice, seat: usize, kept: usize) -> AppleResult<()> {
         let first = self
@@ -3670,7 +3740,6 @@ impl HybridEngine {
             ));
         };
         let widths = self.widths;
-        let places = self.recurrent.len();
         // the seat's rows among its call's replay rows, lent to the replay and given back after it
         let rows = self
             .verify_rows_at
@@ -3685,19 +3754,63 @@ impl HybridEngine {
             });
         let Some((call, row_at, mut lent)) = rows else {
             // the checkpoint taken above goes with this answer: its record is unmapped, as a failed replay's
+            self.replaying.iter_mut().for_each(ReplayFlight::wait);
             drop(own);
             let _ = self.lose_checkpoint(seat);
             return Err(AppleRefusal::NotComputed(
                 "a replay with no saved rows".to_owned(),
             ));
         };
+        // The seat's places, the restored state in its own; then the call's replay rows, then the scratch of the replayed
+        // rows (never read after).
+        for (place, restored) in self.recurrent.iter().zip(&mut own.checkpoint) {
+            if let Some(state) = self.seat.get_mut(*place) {
+                std::mem::swap(state, restored);
+            }
+        }
+        let mut set = std::mem::take(&mut self.seat);
+        let base = set.len();
+        set.append(&mut lent);
+        let scratch_at = set.len();
         let result = (|| -> AppleResult<()> {
-            let mut set = std::mem::take(&mut self.seat);
-            let base = set.len();
+            if kept == 0 {
+                return Ok(());
+            }
             let channels = widths.channels();
-            // The restored state, then the call's replay rows, then the scratch of the replayed rows (never read after).
-            set.append(&mut own.checkpoint);
-            set.append(&mut lent);
+            // each layer of a group has rows of its own in the two scratch buffers
+            let recurring = |kind: &&Seat| matches!(kind, Seat::Recurrence { .. });
+            let lanes = self
+                .seats
+                .iter()
+                .filter(recurring)
+                .count()
+                .min(REPLAY_LANES);
+            let (convolved_slot, delta_slot) = (set.len(), set.len() + 1);
+            let stream_rows_slot = set.len() + 2;
+            let (channel_row, gate_row) = (channels * 4, widths.value_heads * 4);
+            let (convolved_lane, delta_lane) = (kept * channel_row, kept * widths.inner() * 4);
+            // the pass's own buffers of the same roles, which no pass on the device reads after them: a wider need drops the
+            // narrower, once no replay on the device writes it
+            let needs = [lanes * convolved_lane, lanes * delta_lane];
+            let (scratch, roles) = self.replay_scratch();
+            let widens = |(role, need): (&usize, &usize)| {
+                scratch.role_bytes(*role).is_none_or(|kept| kept < *need)
+            };
+            if roles.iter().zip(&needs).any(widens) {
+                self.replaying.iter_mut().for_each(ReplayFlight::wait);
+            }
+            let (scratch, _) = self.replay_scratch();
+            for (role, need) in roles.into_iter().zip(needs) {
+                set.push(scratch.take(device, role, need)?);
+            }
+            if let Some(rows) = self.stream_replay_rows(first, kept)? {
+                let mut buffer = match self.replay_rows.pop() {
+                    Some(buffer) if buffer.byte_len() >= rows.len() => buffer,
+                    _ => device.allocate(rows.len() / kept * VERIFY_MAX_ROWS)?,
+                };
+                buffer.as_bytes_mut()[..rows.len()].copy_from_slice(&rows);
+                set.push(buffer);
+            }
             let layers: Vec<(&tenta_schedule::mixed::Layer, usize, usize)> = self
                 .plan
                 .layers
@@ -3708,35 +3821,12 @@ impl HybridEngine {
                     Seat::Attention { .. } => None,
                 })
                 .collect();
-            // each layer of a group has rows of its own in the two scratch buffers
-            let lanes = layers.len().min(REPLAY_LANES);
-            let (convolved_slot, delta_slot) = (set.len(), set.len() + 1);
-            let stream_rows_slot = set.len() + 2;
-            let (channel_row, gate_row) = (channels * 4, widths.value_heads * 4);
-            let (convolved_lane, delta_lane) = (kept * channel_row, kept * widths.inner() * 4);
-            if kept > 0 {
-                set.push(device.allocate((lanes * convolved_lane).max(4))?);
-                set.push(device.allocate((lanes * delta_lane).max(4))?);
-                if let Some(rows) = self.stream_replay_rows(first, kept)? {
-                    let mut buffer = device.allocate(rows.len().max(4))?;
-                    buffer.as_bytes_mut()[..rows.len()].copy_from_slice(&rows);
-                    set.push(buffer);
-                }
-            }
             let this: &Self = self;
             let kernels = &this.kernels;
             let vectors = &this.vectors;
-            // **the places are restored behind one barrier, and the layers replayed in groups**: no launch of a group reads
-            // or writes what another of it writes
+            // **the layers are replayed in groups**: no launch of a group reads or writes what another of it writes
             let mut batch = device.batch_with(&mut set, true)?;
-            for (index, place) in this.recurrent.iter().enumerate().take(places) {
-                let (place, source) = (*place, base + index);
-                batch.encode_beside(index > 0, move |set| {
-                    let ([source], [destination]) = set.slots([source], [place])?;
-                    kernels.copy_f32((source.byte_len() / 4) as u32, source, destination)
-                })?;
-            }
-            if kept > 0 {
+            {
                 let rows = narrow(kept, "tokens")?;
                 let state = narrow(widths.state, "state width")?;
                 let key_heads = narrow(widths.key_heads, "key heads")?;
@@ -3759,7 +3849,7 @@ impl HybridEngine {
                     (state as f32).sqrt().recip(),
                 )?
                 .with_order(this.delta_order())?;
-                let saves_of = |ordinal: usize| base + places + 3 * ordinal;
+                let saves_of = |ordinal: usize| base + 3 * ordinal;
                 // the Stream program's rings and history, from the saves past the recurrent layers'
                 this.stream_replay(
                     &mut batch,
@@ -3823,23 +3913,38 @@ impl HybridEngine {
                     }
                 }
             }
-            batch.finish()?;
-            // Hand the buffers back: scratch dropped, the checkpoint to its seat, the replay rows to their call.
-            set.truncate(convolved_slot);
-            let mut extras = set.split_off(base).into_iter();
-            own.checkpoint = extras.by_ref().take(places).collect();
-            lent.extend(extras);
-            self.seat = set;
+            // SAFETY: the set's buffers go back to the engine (the seat's state, the call's rows, the pass's scratch) and to
+            // the flight (the kept run's rows), and the checkpoint's are the engine's too. The host drops, reads or writes none
+            // of them before the flight is waited for: a pass waits first, and so does a record's unmap ([`ReplayFlight`])
+            #[allow(unsafe_code)]
+            let flight = unsafe { batch.detach() };
+            self.replaying.push(ReplayFlight {
+                flight: Some(flight),
+                failed: false,
+                seat,
+                rows: None,
+            });
             Ok(())
         })();
+        // A replay that was not committed leaves its buffers to those before it on the device: waited for before one drops.
+        if result.is_err() {
+            self.replaying.iter_mut().for_each(ReplayFlight::wait);
+        }
+        // Every buffer back to its holder: the scratch, the kept run's rows to the flight, the replay rows to their call.
+        let mut scratch = set.split_off(scratch_at.min(set.len())).into_iter();
+        let (kept_scratch, roles) = self.replay_scratch();
+        for (role, buffer) in roles.into_iter().zip(scratch.by_ref()) {
+            kept_scratch.keep(role, buffer);
+        }
+        if let Some(replay) = self.replaying.last_mut().filter(|_| result.is_ok()) {
+            replay.rows = scratch.next().or(replay.rows.take());
+        }
+        lent.extend(set.split_off(base));
+        self.seat = set;
         if let Some(saves) = self.verify_saves.get_mut(call).and_then(Option::as_mut) {
             saves.buffers = std::mem::take(&mut lent);
         }
-        // A replay that failed part way has moved buffers it cannot return: its checkpoint's record is unmapped, and the
-        // next verify maps it again.
-        if result.is_err() {
-            let _ = self.lose_checkpoint(seat);
-        } else if let Some(slot) = self.verify.get_mut(seat) {
+        if let Some(slot) = self.verify.get_mut(seat) {
             *slot = Some(own);
         }
         result
@@ -4207,6 +4312,10 @@ impl HybridEngine {
         all_rows: bool,
         picked: &[Pick],
     ) -> AppleResult<(PassAnswers, f64)> {
+        self.settle_replays()?;
+        for run in runs {
+            self.dflash_note_text(run.seat, run.tokens);
+        }
         if self.program.is_some() {
             let answered = if all_rows {
                 stream::PassAnswered::All

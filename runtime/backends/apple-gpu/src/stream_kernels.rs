@@ -119,10 +119,6 @@ pub(crate) struct StreamKernels {
     /// [`crate::kernels::KernelSet::expert_gate_up_prompt`]).
     affine_gate_up: ByHeader,
     affine_down: ByHeader,
-    /// A pass of one row's MLX affine gate and up products, the gate's and the up's partial sums on SIMD groups of
-    /// their own ([`StreamKernels::gate_up_one_row`]), in [`affine_expert_index`]'s order; `None` where the pipeline
-    /// cannot run its [`ONE_ROW_GATE_UP_THREADS`] (the grouped kernel runs the pass).
-    affine_gate_up_one_row: ByHeader,
     qsa_prep: MetalPipeline,
     qsa_ring: MetalPipeline,
     qsa_scores: MetalPipeline,
@@ -227,7 +223,7 @@ const CONV_TAPS: std::ops::RangeInclusive<u32> = 2..=crate::shape::MAX_CONV_KERN
 /// The threads of a threadgroup of `stream_lone_gated_affine`: [`LONE_SPLIT`] SIMD groups for each of the two planes.
 const LONE_GATED_THREADS: usize = 2 * LONE_SPLIT * SIMD_WIDTH;
 
-/// The threads of a threadgroup of `stream_expert_gate_up_one_row_affine`: `EXPERT_AFFINE_SPLIT` (eight) SIMD groups
+/// The threads of a threadgroup of a lone decode row's joined expert products: `EXPERT_AFFINE_SPLIT` (eight) SIMD groups
 /// for each of the two planes.
 const ONE_ROW_GATE_UP_THREADS: usize = 2 * 8 * SIMD_WIDTH;
 
@@ -528,12 +524,6 @@ impl StreamKernels {
         }
         let affine_gate_up = affine_family(device, &library, "expert_gate_up_affine", None)?;
         let affine_down = affine_family(device, &library, "expert_down_affine", None)?;
-        let affine_gate_up_one_row = affine_family(
-            device,
-            &library,
-            "expert_gate_up_one_row_affine",
-            Some(ONE_ROW_GATE_UP_THREADS),
-        )?;
         let lone_rows = affine_family(
             device,
             &library,
@@ -640,7 +630,6 @@ impl StreamKernels {
             down,
             affine_gate_up,
             affine_down,
-            affine_gate_up_one_row,
             qsa_prep: pipeline("stream_qsa_prep_f32")?,
             qsa_ring: pipeline("stream_qsa_ring_f32")?,
             qsa_scores: pipeline("stream_qsa_scores_f32")?,
@@ -1142,16 +1131,6 @@ impl StreamKernels {
         let held =
             |pipelines: &ByHeader| at.and_then(|index| pipelines.of(index, setting)).is_some();
         (held(&self.lone_rows), held(&self.lone_gated))
-    }
-
-    /// Whether [`Self::gate_up_one_row`] runs `setting` on this device (else the grouped kernel runs the pass).
-    pub(crate) fn gate_up_one_row_serves(
-        &self,
-        setting: tenta_execution_artifact::AffineResident,
-    ) -> bool {
-        affine_expert_index(setting.bits(), setting.group())
-            .and_then(|index| self.affine_gate_up_one_row.of(index, setting))
-            .is_some()
     }
 
     /// **Four planes over one lone decode row in one launch** (`lone-decode-row`): `outputs[p] = input · planes[p]ᵀ`,
@@ -2603,73 +2582,6 @@ impl StreamKernels {
         ))
     }
 
-    /// **A pass of one row's grouped MLX affine gate and up products** (`stream_expert_gate_up_one_row_affine`): every
-    /// work item holds one slot, and the gate's and the up's partial sums run on SIMD groups of their own; each
-    /// activated word is [`Self::gate_up`]'s (a device test holds them so). An affine pair of stacks alone.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gate_up_one_row<'a>(
-        &'a self,
-        shape: RoutedShape,
-        gate: ExpertStack,
-        up: ExpertStack,
-        (gate_planes, up_planes): (impl KernelInput<'a>, impl KernelInput<'a>),
-        input: impl KernelInput<'a>,
-        (order, work, items): (
-            impl KernelInput<'a>,
-            impl KernelInput<'a>,
-            impl KernelInput<'a>,
-        ),
-        activated: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let refused = |reason: String| MetalError::InvalidShape {
-            kernel: "stream_expert_gate_up_one_row",
-            reason,
-        };
-        if shape.rows() != 1 || !gate.pairs_with(up) {
-            return Err(refused(format!(
-                "a pass of {} rows, or stacks that do not pair",
-                shape.rows()
-            )));
-        }
-        let BlockFormat::Affine(setting) = gate.format else {
-            return Err(refused(format!("a stack of {:?}", gate.format)));
-        };
-        let pipeline = affine_expert_index(setting.bits(), setting.group())
-            .and_then(|index| self.affine_gate_up_one_row.of(index, setting))
-            .ok_or_else(|| refused(format!("no product of {setting:?} runs on this device")))?;
-        let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
-        at_least(
-            "gate_planes",
-            gate_planes.byte_len(),
-            gate.stack_bytes(shape.experts()),
-        )?;
-        at_least(
-            "up_planes",
-            up_planes.byte_len(),
-            up.stack_bytes(shape.experts()),
-        )?;
-        at_least("input", input.byte_len(), shape.hidden_bytes())?;
-        at_least("order", order.byte_len(), shape.slot_bytes())?;
-        at_least("work", work.byte_len(), shape.work_bytes())?;
-        at_least("items", items.byte_len(), 4)?;
-        at_least("activated", activated.byte_len(), shape.activated_bytes())?;
-        Ok(MetalDispatch::checked(
-            pipeline,
-            vec![
-                gate_planes.bind(),
-                up_planes.bind(),
-                input.bind(),
-                order.bind(),
-                work.bind(),
-                items.bind(),
-                activated.bind(),
-                MetalBinding::Inline(words),
-            ],
-            shape.expert_groups(gate, shape.width()),
-            [ONE_ROW_GATE_UP_THREADS, 1, 1],
-        ))
-    }
-
     /// **Whether a pass of one row's routed block runs in fewer launches** ([`Self::route_gate_up_one_row`],
     /// [`Self::down_combine_one_row`]) over these stacks on this device: one row, MLX affine stacks of 32-row groups, the
     /// gate and up a pair, at most [`ROUTE_MOST_TOP_K`] ranks.
@@ -2692,7 +2604,7 @@ impl StreamKernels {
     }
 
     /// **A pass of one row's route with its routed gate and up products** (`stream_route_gate_up_one_row_affine`): what
-    /// [`Self::route_order_one_row`] writes, word for word, and the activated rows [`Self::gate_up_one_row`] writes
+    /// [`Self::route_order_one_row`] writes, word for word, and the activated rows [`Self::gate_up`] writes
     /// after it (a device test holds them so): every threadgroup works out the route from the logits, one writes it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn route_gate_up_one_row<'a>(

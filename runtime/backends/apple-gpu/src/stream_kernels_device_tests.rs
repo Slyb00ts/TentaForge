@@ -3022,7 +3022,7 @@ fn lone_recurrent_mixer_speed() {
 }
 
 /// **A pass of one row's routed block in three launches is its launches' words**: `stream_route_gate_up_one_row_affine`
-/// against `stream_route_order_one_row` then `stream_expert_gate_up_one_row_affine` (the route's every word and the
+/// against `stream_route_order_one_row` then `stream_expert_gate_up_affine` (the route's every word and the
 /// activated rows), and `stream_down_combine_one_row_affine` against `stream_expert_down_affine` then
 /// `stream_combine_f32` (the block's output), at Qwen4-35B-A3B's expert shape (2,048 by 512, eight ranks) over sixteen
 /// experts, 4-bit at group 64 with `f32` pairs and 8-bit at group 32 with `BF16` ones, under logits of every size, ties,
@@ -3129,13 +3129,16 @@ fn a_one_rows_routed_block_in_three_launches_is_its_launches_words() {
                 .expect("ran");
             device
                 .run(&[stream
-                    .gate_up_one_row(
+                    .gate_up(
                         shape,
                         gate,
                         up,
-                        (&gate_planes, &up_planes),
+                        &gate_planes,
+                        &up_planes,
                         &x,
-                        (&order, &work, &items),
+                        &order,
+                        &work,
+                        &items,
                         &mut activated,
                     )
                     .expect("the gate and up")])
@@ -4034,14 +4037,14 @@ fn a_one_row_route_and_order_in_one_launch_is_the_two_kernels_words() {
     }
 }
 
-/// **A pass of one row's grouped gate and up products on SIMD groups of their own are the grouped kernel's words**:
-/// `stream_expert_gate_up_one_row_affine` against `stream_expert_gate_up_affine` over the same route and order, at
-/// Qwen4-35B-A3B's expert shape (256 experts, eight a row, 512 by 2,048, 4-bit groups of 64) and at the fixture's (eight,
-/// two a row, 256 by 256, 8-bit groups of 32, whose single step leaves SIMD groups idle), under inputs of every size, the
-/// planes' pairs `f32` and `BF16`.
+/// **The grouped expert products of any pass are each row's own, word for word**: `stream_expert_gate_up_affine` over one,
+/// two, three, six and thirteen rows whose routes share experts (items of one slot up to eight) against
+/// `stream_route_gate_up_one_row_affine` over each row alone, which folds a slot by itself (where the device runs it), and
+/// `stream_expert_down_affine` behind it against the host's lone row. At Qwen4-35B-A3B's expert shape (512 by 2,048) over
+/// sixteen experts, eight a row, for every width of code and group, the planes' pairs `f32` and `BF16`.
 #[test]
 #[ignore = "runs on the Metal device"]
-fn a_one_row_gate_and_up_on_their_own_groups_are_the_grouped_kernels_words() {
+fn a_passes_expert_products_are_each_rows_own_words() {
     let opened = match open() {
         Some(opened) => opened,
         None => return,
@@ -4049,102 +4052,222 @@ fn a_one_row_gate_and_up_on_their_own_groups_are_the_grouped_kernels_words() {
     let stream = compile(&opened);
     let device = &opened.device;
     let mut numbers = Numbers(0x5eed_9a7e);
-    for ((experts, top_k, hidden, width, bits_, group), header) in [
-        (256_usize, 8_usize, 2_048_usize, 512_usize, 4_u32, 64_usize),
-        (8, 2, 256, 256, 8, 32),
-    ]
-    .into_iter()
-    .flat_map(|case| {
-        [AffineScaleEncoding::F32, AffineScaleEncoding::Bf16].map(|header| (case, header))
-    }) {
-        let setting = AffineResident::new(bits_, group)
-            .expect("a setting")
-            .with_header(header);
-        let format = BlockFormat::Affine(setting);
-        let shape = RoutedShape::new(1, hidden, experts, top_k, width).expect("a routed block");
-        let stack = ExpertStack::of(&expert_plane(format, width, hidden), format).expect("a stack");
-        let plane = super::LonePlane {
-            setting,
-            rows: (width * experts) as u32,
-            columns: hidden as u32,
+    let (hidden, experts, top_k, width) = (2_048_usize, 16_usize, 8_usize, 512_usize);
+    let one = RoutedShape::new(1, hidden, experts, top_k, width).expect("a row's routed block");
+    let mut held = [0_usize; EXPERT_TOKENS + 1];
+    for (bits_, group) in [2_u32, 3, 4, 5, 6, 8]
+        .into_iter()
+        .flat_map(|bits_| [32_usize, 64, 128].map(|group| (bits_, group)))
+    {
+        // (a half-width header is kept only at groups of at most 64)
+        let headers: &[AffineScaleEncoding] = if group <= 64 {
+            &[AffineScaleEncoding::F32, AffineScaleEncoding::Bf16]
+        } else {
+            &[AffineScaleEncoding::F32]
         };
-        // every expert's plane in turn: the stack is the experts' planes back to back
-        let (gate, up) = (
-            upload(device, &lone_plane(&mut numbers, plane)),
-            upload(device, &lone_plane(&mut numbers, plane)),
-        );
-        assert!(gate.byte_len() >= stack.stack_bytes(experts));
-        for size in [1e-3_f32, 1.0, 30.0] {
-            let logits = upload(device, &bytes(&numbers.values(experts + 1, 3.0)));
-            let input = upload(device, &bytes(&numbers.values(hidden, size)));
-            let mut routed = [
-                shape.slot_bytes(),
-                shape.slot_bytes(),
-                shape.gate_bytes(),
-                shape.slot_bytes(),
-                shape.slot_bytes(),
-                shape.offset_bytes(),
-                shape.work_bytes(),
-                4,
-            ]
-            .map(|bytes| zeroed(device, bytes));
-            {
-                let [ids, weights, gates, order, slot_of, offsets, work, items] = &mut routed;
+        for &header in headers {
+            let setting = AffineResident::new(bits_, group)
+                .expect("a setting")
+                .with_header(header);
+            let format = BlockFormat::Affine(setting);
+            let stack =
+                ExpertStack::of(&expert_plane(format, width, hidden), format).expect("a stack");
+            let plane = super::LonePlane {
+                setting,
+                rows: (width * experts) as u32,
+                columns: hidden as u32,
+            };
+            // every expert's plane in turn: the stack is the experts' planes back to back
+            let (gate, up) = (
+                upload(device, &lone_plane(&mut numbers, plane)),
+                upload(device, &lone_plane(&mut numbers, plane)),
+            );
+            let down_stack =
+                ExpertStack::of(&expert_plane(format, hidden, width), format).expect("a stack");
+            let down_planes = lone_plane(
+                &mut numbers,
+                super::LonePlane {
+                    setting,
+                    rows: (hidden * experts) as u32,
+                    columns: width as u32,
+                },
+            );
+            let down_plane = down_planes.len() / experts;
+            let down = upload(device, &down_planes);
+            for rows in [1_usize, 2, 3, 6, 13] {
+                let shape =
+                    RoutedShape::new(rows, hidden, experts, top_k, width).expect("a routed block");
+                let logits = numbers.values(rows * (experts + 1), 3.0);
+                let mut input = numbers.values(rows * hidden, 4.0);
+                input[0] = -0.0;
+                // each row alone
+                let mut want = Vec::new();
+                let mut chosen = Vec::new();
+                for row in 0..rows {
+                    let own_logits = upload(
+                        device,
+                        &bytes(&logits[row * (experts + 1)..][..experts + 1]),
+                    );
+                    let x = upload(device, &bytes(&input[row * hidden..][..hidden]));
+                    let mut routed = [
+                        one.slot_bytes(),
+                        one.slot_bytes(),
+                        one.gate_bytes(),
+                        one.slot_bytes(),
+                        one.slot_bytes(),
+                        one.offset_bytes(),
+                        one.work_bytes(),
+                        4,
+                    ]
+                    .map(|bytes| zeroed(device, bytes));
+                    let mut activated = zeroed(device, one.activated_bytes());
+                    {
+                        let [ids, weights, gates, order, slot_of, offsets, work, items] =
+                            &mut routed;
+                        if stream.routed_one_row_serves(one, (stack, stack, down_stack)) {
+                            device
+                                .run(&[stream
+                                    .route_gate_up_one_row(
+                                        one,
+                                        (stack, stack),
+                                        (&gate, &up),
+                                        (&own_logits, &x),
+                                        (ids, weights, gates),
+                                        (order, slot_of, offsets, work, items),
+                                        &mut activated,
+                                    )
+                                    .expect("a row's route, gate and up")])
+                                .expect("ran");
+                        } else {
+                            // (a width this device's joined launch does not run: the row alone through the same kernel,
+                            // whose walk the down product below holds to the host's)
+                            device
+                                .run(&[stream
+                                    .route_order_one_row(
+                                        one,
+                                        &own_logits,
+                                        (ids, weights, gates),
+                                        order,
+                                        slot_of,
+                                        offsets,
+                                        work,
+                                        items,
+                                    )
+                                    .expect("a row's route")])
+                                .expect("ran");
+                            let [_, _, _, order, _, _, work, items] = &routed;
+                            device
+                                .run(&[stream
+                                    .gate_up(
+                                        one,
+                                        stack,
+                                        stack,
+                                        &gate,
+                                        &up,
+                                        &x,
+                                        order,
+                                        work,
+                                        items,
+                                        &mut activated,
+                                    )
+                                    .expect("a row's gate and up")])
+                                .expect("ran");
+                        }
+                    }
+                    let ids = words(&routed[0], top_k);
+                    let order = words(&routed[3], top_k);
+                    let activated = floats(&activated, top_k * width);
+                    let mut own = vec![Vec::new(); top_k];
+                    for (position, rank) in order.iter().enumerate() {
+                        own[*rank as usize] = activated[position * width..][..width].to_vec();
+                    }
+                    chosen.extend(ids);
+                    want.extend(own);
+                }
+                // the pass
+                let ids = upload(
+                    device,
+                    &chosen
+                        .iter()
+                        .flat_map(|id| id.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                );
+                let x = upload(device, &bytes(&input));
+                let mut listed = [
+                    shape.slot_bytes(),
+                    shape.slot_bytes(),
+                    shape.offset_bytes(),
+                    shape.work_bytes(),
+                    4,
+                ]
+                .map(|bytes| zeroed(device, bytes));
+                run_order(device, &stream, shape, &ids, listed.each_mut());
+                let [order, _, _, work, items] = &listed;
+                for item in 0..words(items, 1)[0] as usize {
+                    held[words(work, 3 * (item + 1))[3 * item + 2] as usize] += 1;
+                }
+                let mut activated = upload(device, &vec![0xee_u8; shape.activated_bytes()]);
                 device
                     .run(&[stream
-                        .route_order_one_row(
+                        .gate_up(
                             shape,
-                            &logits,
-                            (ids, weights, gates),
+                            stack,
+                            stack,
+                            &gate,
+                            &up,
+                            &x,
                             order,
-                            slot_of,
-                            offsets,
                             work,
                             items,
+                            &mut activated,
                         )
-                        .expect("the route")])
+                        .expect("the pass's gate and up")])
                     .expect("ran");
+                let got = floats(&activated, shape.slots() * width);
+                for (position, slot) in words(order, shape.slots()).iter().enumerate() {
+                    assert_eq!(
+                        bits(&got[position * width..][..width]),
+                        bits(&want[*slot as usize]),
+                        "{setting:?}, {rows} rows, slot {slot}"
+                    );
+                }
+                // the down product: each slot's is a lone row's affine product of its expert's plane
+                let mut outputs = upload(device, &vec![0xee_u8; shape.output_bytes()]);
+                device
+                    .run(&[stream
+                        .down(
+                            shape,
+                            down_stack,
+                            &down,
+                            &activated,
+                            work,
+                            items,
+                            &mut outputs,
+                        )
+                        .expect("the pass's down")])
+                    .expect("ran");
+                let outputs = floats(&outputs, shape.slots() * hidden);
+                for (position, slot) in words(order, shape.slots()).iter().enumerate() {
+                    let expert = chosen[*slot as usize] as usize;
+                    assert_eq!(
+                        bits(&outputs[position * hidden..][..hidden]),
+                        bits(&crate::test_support::lone_row_affine_oracle(
+                            &down_planes[expert * down_plane..][..down_plane],
+                            hidden,
+                            width,
+                            setting,
+                            &got[position * width..][..width],
+                        )),
+                        "{setting:?}, {rows} rows, slot {slot}'s down product"
+                    );
+                }
             }
-            let (order, work, items) = (&routed[3], &routed[6], &routed[7]);
-            let mut grouped = upload(device, &vec![0xee_u8; shape.activated_bytes()]);
-            let mut own = upload(device, &vec![0xee_u8; shape.activated_bytes()]);
-            device
-                .run(&[stream
-                    .gate_up(
-                        shape,
-                        stack,
-                        stack,
-                        &gate,
-                        &up,
-                        &input,
-                        order,
-                        work,
-                        items,
-                        &mut grouped,
-                    )
-                    .expect("the grouped kernel")])
-                .expect("ran");
-            device
-                .run(&[stream
-                    .gate_up_one_row(
-                        shape,
-                        stack,
-                        stack,
-                        (&gate, &up),
-                        &input,
-                        (order, work, items),
-                        &mut own,
-                    )
-                    .expect("the one-row kernel")])
-                .expect("ran");
-            let count = top_k * width;
-            assert_eq!(
-                bits(&floats(&own, count)),
-                bits(&floats(&grouped, count)),
-                "{experts} experts of {width} by {hidden}, {bits_}-bit groups of {group}, size {size}"
-            );
         }
     }
+    assert!(
+        held[1..].iter().all(|items| *items > 0),
+        "every number of slots an item holds was run: {held:?}"
+    );
 }
 
 /// **A prompt pass's expert tiles over the block input's bf16 copy are the tiles over the `f32` rows, word for word**, at

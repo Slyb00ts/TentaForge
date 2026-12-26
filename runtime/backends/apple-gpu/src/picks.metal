@@ -1,7 +1,7 @@
 // =============================================================================
 // File: picks.metal
 // Description: The picks of a pass's rows of logits on the Apple GPU: the tokens no pick answers taken out, the greedy pick,
-//              the soft-cap of a sampled row and its draw.
+//              the soft-cap of a sampled row and its draw, and the sixteen best words of a drafter's row.
 // Example: compiled at run time by MetalDevice::compile(PICK_SOURCE), and in front of kernels.metal
 // =============================================================================
 // Every kernel assumes 32-lane SIMD groups; the host refuses a pipeline of another width.
@@ -615,5 +615,119 @@ kernel void dflash_mask_words_f32(device float *logits [[buffer(0)]],
         if (!isnan(*logit)) {
             *logit = -INFINITY;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// top_candidates_f32: the sixteen largest logits of each slice of TOP_SLICE elements of each of `rows` rows (the DFlash 2
+// selector's candidates, NVIDIA's `top_candidates_f32`; the slices are Splash's idea, one threadgroup alone reads a row
+// from one core): the largest first, the lower index first among equals, a NaN and negative infinity never chosen; a slot
+// nothing fills answers index 0 and negative infinity. `answers` holds, slice after slice of row after row, the sixteen
+// indices and then their sixteen values; the host merges a row's slices. One threadgroup of PICK_THREADS threads a slice.
+//
+// Sixteen rounds over the order of `pick_rows_beats`, which is total, so no reduction order changes an answer: every
+// thread offers the best element of its strided slice below the last word taken, and only the slice that word came from
+// is read again, by its thread's whole SIMD group.
+// ---------------------------------------------------------------------------------------------
+constant uint TOP_CANDIDATES = 16;
+constant uint TOP_SLICE = 32768;
+
+struct TopCandidatesParams {
+    uint rows;
+    uint width;
+};
+
+// The best (key, index) of a SIMD group's lanes, on every lane.
+inline void top_candidates_reduce(thread int &key, thread uint &at) {
+    for (uint offset = 16; offset > 0; offset >>= 1) {
+        const int other_key = simd_shuffle_xor(key, offset);
+        const uint other_at = simd_shuffle_xor(at, offset);
+        if (pick_rows_beats(other_key, other_at, key, at)) {
+            key = other_key;
+            at = other_at;
+        }
+    }
+}
+
+// Whether an element's bits may be chosen: a number above negative infinity.
+inline bool top_candidates_number(uint bits) {
+    return bits != PICK_NEGATIVE_INFINITY && (bits & 0x7fffffffu) <= 0x7f800000u;
+}
+
+kernel void top_candidates_f32(device const uint *values [[buffer(0)]],
+                               device uint *answers [[buffer(1)]],
+                               constant TopCandidatesParams &params [[buffer(2)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup int staged_keys[PICK_THREADS / 32];
+    threadgroup uint staged_at[PICK_THREADS / 32];
+    threadgroup int taken_key;
+    threadgroup uint taken_at;
+    const uint slices = (params.width + TOP_SLICE - 1) / TOP_SLICE;
+    if (group.y >= params.rows || group.x >= slices) {
+        return;
+    }
+    const uint begin = group.x * TOP_SLICE;
+    const uint width = min(TOP_SLICE, params.width - begin);
+    device const uint *row = values + ulong(group.y) * params.width + begin;
+    device uint *indices = answers + (group.y * slices + group.x) * 2 * TOP_CANDIDATES;
+    device uint *bits = indices + TOP_CANDIDATES;
+    int key = 0;
+    uint at = PICK_NONE;
+    for (uint i = simd_group * 32 + lane; i < width; i += PICK_THREADS) {
+        const uint element = row[i];
+        const int element_key = pick_rows_key(element);
+        if (top_candidates_number(element) && (at == PICK_NONE || element_key > key)) {
+            key = element_key;
+            at = i;
+        }
+    }
+    int best_key = key;
+    uint best_at = at;
+    top_candidates_reduce(best_key, best_at);
+    for (uint round = 0; round < TOP_CANDIDATES; ++round) {
+        if (lane == 0) {
+            staged_keys[simd_group] = best_key;
+            staged_at[simd_group] = best_at;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_group == 0) {
+            int top_key = staged_keys[lane];
+            uint top_at = staged_at[lane];
+            top_candidates_reduce(top_key, top_at);
+            if (lane == 0) {
+                taken_key = top_key;
+                taken_at = top_at;
+                indices[round] = top_at == PICK_NONE ? 0u : begin + top_at;
+                bits[round] = top_at == PICK_NONE ? PICK_NEGATIVE_INFINITY : row[top_at];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint last = taken_at;
+        const uint slice = last % PICK_THREADS;
+        if (last == PICK_NONE || slice / 32 != simd_group) {
+            continue;
+        }
+        const int last_key = taken_key;
+        int next_key = 0;
+        uint next_at = PICK_NONE;
+        for (uint i = slice + lane * PICK_THREADS; i < width; i += 32 * PICK_THREADS) {
+            const uint element = row[i];
+            const int element_key = pick_rows_key(element);
+            const bool below = element_key < last_key || (element_key == last_key && i > last);
+            if (top_candidates_number(element) && below && (next_at == PICK_NONE || element_key > next_key)) {
+                next_key = element_key;
+                next_at = i;
+            }
+        }
+        top_candidates_reduce(next_key, next_at);
+        if (lane == slice % 32) {
+            key = next_key;
+            at = next_at;
+        }
+        best_key = key;
+        best_at = at;
+        top_candidates_reduce(best_key, best_at);
     }
 }

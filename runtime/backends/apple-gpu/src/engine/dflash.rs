@@ -489,9 +489,11 @@ impl DrafterHost for DenseEngine {
         batch: &mut MetalBatch<'s>,
         arena: &ArenaView<'s>,
         rows: u32,
+        words: Option<(u32, u32)>,
         input: usize,
         output: usize,
         half: usize,
+        convert: bool,
     ) -> AppleResult<()> {
         // Gemma 4's head is its tied embedding (the drafter's soft cap changes no greedy proposal); Muse Glimmer's drafter
         // reads its untied head's `W h` before the logit scale, as Meta's assistant was trained (the selector adds its paths'
@@ -500,6 +502,10 @@ impl DrafterHost for DenseEngine {
         let head = match &self.program {
             EngineProgram::Dense(plan) => plan.head,
             EngineProgram::Gemma4(program) => program.head_plane(),
+        };
+        let head = match words {
+            Some((first, count)) => crate::engine::plane_rows(head, first, count)?,
+            None => head,
         };
         // tests: the head left out of the draft pass, its cost the pass's without it (`muse_glimmer_draft_split`)
         #[cfg(test)]
@@ -518,7 +524,7 @@ impl DrafterHost for DenseEngine {
             rows,
             input,
             output,
-            (half, true),
+            (half, convert),
         );
         self.no_int8_scratch.set(false);
         encoded

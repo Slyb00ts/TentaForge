@@ -12142,8 +12142,14 @@ fn qwen35_a_dflash_drafter_makes_what_its_price_lists() {
                 &shape,
                 seats as usize,
                 PROMPT_PASS.load(std::sync::atomic::Ordering::Relaxed) as usize,
+            )
+            // the second capture, which a prompt pass cut by its layers writes its taps into
+            + crate::dspine::dflash_cut_capture_bytes(
+                &shape,
+                PROMPT_PASS.load(std::sync::atomic::Ordering::Relaxed) as usize,
+                0,
             ),
-        "the attach allocates the image, the stage, one ring, the stash and the passes' buffers"
+        "the attach allocates the image, the stage, one ring, the stash, the passes' buffers and the cut pass's capture"
     );
 
     // a whole prompt pass on the first seat: its follow and the rows the pass captured

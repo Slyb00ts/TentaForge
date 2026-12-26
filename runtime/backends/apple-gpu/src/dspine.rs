@@ -16,6 +16,8 @@
 use std::io;
 
 use tenta_execution_artifact::{DFlashShape, DSpineLayout, DSpineShape};
+use tenta_pool_runtime::draft_vocabulary::{DraftVocabulary, head_ranges};
+use tenta_pool_runtime::selector::SELECTOR_TOP_K;
 
 /// The ring, its slide and its pool are every backend's (`tenta_execution_artifact`): a seat past the
 /// pool is served without proposals (no answer changes).
@@ -29,6 +31,14 @@ pub const DSPINE_SPLIT_POSITIONS: usize = 1024;
 /// **The slices a row of the DSpine candidates is cut into**, a fixed count whatever the rows: each answers its sixteen
 /// best, and the host merges them in slice order.
 pub const DSPINE_TOP_SLICES: usize = 32;
+/// `TOP_SLICE` in the Metal source: the elements of a row one threadgroup of `top_candidates_f32` reads.
+pub(crate) const TOP_SLICE: usize = 32_768;
+
+/// The bytes `top_candidates_f32` answers for `rows` rows of `width` logits.
+pub(crate) const fn top_candidate_bytes(rows: usize, width: usize) -> usize {
+    rows * width.div_ceil(TOP_SLICE) * SELECTOR_TOP_K * 8
+}
+
 /// The page a Metal buffer is cut in on Apple Silicon: every buffer of the lists below is charged in whole pages.
 const BUFFER_PAGE: usize = 16 << 10;
 /// **The rows of the planned appends' stash, a target layer** (TF-P02-104, 2026-11-13): short passes
@@ -455,10 +465,36 @@ pub fn dflash_follow_buffer_bytes(shape: &DFlashShape, rows: usize) -> Vec<usize
     ]
 }
 
+/// **The part of the vocabulary a drafter's head reads alone** while a seat's text stays in it
+/// ([`tenta_pool_runtime::draft_vocabulary`]): a selector drafter's, whose candidates name their own words. One with a
+/// list of words it never proposes reads the whole head, whose rows the list names.
+#[must_use]
+pub(crate) fn dflash_part(shape: &DFlashShape, vocabulary: usize) -> Option<DraftVocabulary> {
+    (shape.selector.is_some() && shape.never_proposed.is_empty())
+        .then(|| DraftVocabulary::of(vocabulary))
+        .flatten()
+}
+
+/// The words of the head each of the draft pass's three rows of logits holds: the ranges of
+/// [`tenta_pool_runtime::draft_vocabulary::head_ranges`] over the whole vocabulary, in their order, zero for a range the
+/// vocabulary has not.
+pub(crate) fn dflash_head_words(shape: &DFlashShape, vocabulary: usize) -> [u32; 3] {
+    let mut words = [0; 3];
+    let ranges = head_ranges(
+        u32::try_from(vocabulary).unwrap_or(u32::MAX),
+        dflash_part(shape, vocabulary),
+        true,
+    );
+    for (own, ((_, count), _)) in words.iter_mut().zip(ranges) {
+        *own = count;
+    }
+    words
+}
+
 /// **The draft pass's buffers, in bytes, in the order the engine holds them**, for `requests` seats drafting `want`
 /// tokens each over a head of `vocabulary` rows (`crate::hybrid::dflash` `dflash_draft`, which takes exactly this list
 /// and keeps it for the next draft pass): the ids and the rotary table of the `requests x block` rows, fifteen `f32`
-/// roles and the half rows over them, then the compact proposal rows, their logits, tokens, selector scores and row
+/// roles and the half rows over them, then the compact proposal rows, their logits (three ranges of words), tokens, selector scores and row
 /// indices.
 #[must_use]
 pub fn dflash_draft_buffer_bytes(
@@ -476,6 +512,7 @@ pub fn dflash_draft_buffer_bytes(
         shape.hidden_dim,
     );
     let rank = shape.selector.map_or(0, |selector| selector.rank);
+    let head = dflash_head_words(shape, vocabulary);
     let mut list = vec![rows * 4, rows * (shape.head_dim / 2) * 2 * 4];
     list.extend(
         [
@@ -500,9 +537,19 @@ pub fn dflash_draft_buffer_bytes(
     list.extend([
         hidden.max(qw) * rows * 2,
         d * compact * 4,
-        vocabulary * compact * 4,
-        // the picks' whole records (token, words above negative infinity, bits, zero)
-        compact * 16,
+        head[0] as usize * compact * 4,
+        head[1] as usize * compact * 4,
+        head[2] as usize * compact * 4,
+        // a selector's sixteen best words of each slice of each row (their indices, then their values), else the picks' whole records
+        // (token, words above negative infinity, bits, zero)
+        compact
+            * if shape.selector.is_some() {
+                head.iter()
+                    .map(|words| top_candidate_bytes(1, *words as usize))
+                    .sum()
+            } else {
+                16
+            },
         compact * rank * 4,
         compact * 4,
     ]);

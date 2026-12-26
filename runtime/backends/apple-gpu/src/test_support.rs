@@ -9,6 +9,7 @@ use crate::device::{KernelInput, KernelOutput, MetalDevice};
 use crate::error::MetalError;
 use crate::kernels::{KernelSet, MPP_MIN_TOKENS};
 use crate::shape::{GemmShape, GemvShape};
+use tenta_pool_runtime::selector::SELECTOR_TOP_K;
 use tenta_quant::{f32_to_fp16, fp16_to_f32};
 
 /// The values the matrix units read of `values`: each rounded to half.
@@ -630,4 +631,32 @@ pub(crate) fn i8_block_product(
         }
     }
     output
+}
+
+/// **The definition `top_candidates_f32` answers bit for bit**: each row's [`SELECTOR_TOP_K`] largest logits and the
+/// vocabulary indices they name, largest first, the lower index first among equals, a NaN and negative infinity never
+/// chosen, a slot nothing fills index 0 and negative infinity.
+pub(crate) fn top_candidates(
+    logits: &[f32],
+    vocabulary: usize,
+    rows: usize,
+) -> (Vec<u32>, Vec<f32>) {
+    let mut indices = Vec::with_capacity(rows * SELECTOR_TOP_K);
+    let mut values = Vec::with_capacity(rows * SELECTOR_TOP_K);
+    for row in logits.chunks_exact(vocabulary).take(rows) {
+        let mut best = [(f32::NEG_INFINITY, 0_u32); SELECTOR_TOP_K];
+        for (index, value) in row.iter().enumerate() {
+            let mut at = SELECTOR_TOP_K;
+            while at > 0 && *value > best[at - 1].0 {
+                at -= 1;
+            }
+            if at < SELECTOR_TOP_K {
+                best[at..].rotate_right(1);
+                best[at] = (*value, index as u32);
+            }
+        }
+        indices.extend(best.map(|(_, index)| index));
+        values.extend(best.map(|(value, _)| value));
+    }
+    (indices, values)
 }

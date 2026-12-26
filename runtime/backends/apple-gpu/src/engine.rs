@@ -394,6 +394,35 @@ const fn kept_bound(role: usize, partials: u64, capture: u64) -> u64 {
 
 use crate::placement::VERIFY_MAX_ROWS;
 
+/// **The plane of `count` rows of `plane` from row `first`**, both whole groups of its interleave: the rows' own bytes,
+/// so a product over them answers those rows' words of the whole plane's.
+pub(crate) fn plane_rows(plane: Plane, first: u32, count: u32) -> AppleResult<Plane> {
+    let group = 1_u32 << plane.group_shift;
+    if !first.is_multiple_of(group) || !count.is_multiple_of(group) || count == 0 {
+        return Err(AppleRefusal::OutOfRange);
+    }
+    let columns = narrow(plane.columns, "plane columns")?;
+    let bytes_of = |rows: u32| -> AppleResult<usize> {
+        if rows == 0 {
+            return Ok(0);
+        }
+        Ok(GemvShape::new(format_of(plane.kind)?, rows, columns)?
+            .with_group_shift(plane.group_shift)?
+            .weight_bytes())
+    };
+    let (before, bytes) = (bytes_of(first)?, bytes_of(count)?);
+    if before + bytes > plane.bytes {
+        return Err(AppleRefusal::OutOfRange);
+    }
+    Ok(Plane {
+        offset: plane.offset + before as u64,
+        bytes,
+        rows: count as usize,
+        groups: (count as usize).div_ceil(32),
+        ..plane
+    })
+}
+
 impl DenseEngine {
     #[cfg(test)]
     pub(crate) fn report_host_backings(&self) {
