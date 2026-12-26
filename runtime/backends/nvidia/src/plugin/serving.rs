@@ -2839,6 +2839,8 @@ pub(crate) struct ServedModel<E: StepEngine> {
     warm_up_seat: Option<usize>,
     /// The card's free memory as last read for a placement report ([`Self::card_free_reported`]).
     card_free_read: std::cell::Cell<Option<u64>>,
+    /// The blocks that `get_seat_capacity` last answered while no seat held a promise.
+    lone_pool_blocks: std::cell::Cell<u64>,
     /// The requests this workspace took in, the host's warm-up counted as the first ([`Self::card_free_reported`]).
     seatings: u64,
     /// **The seat whose fresh promise `promise_room` is making**: every `reserve_backed` of it weighs it as a new live
@@ -2935,6 +2937,7 @@ impl<E: StepEngine> ServedModel<E> {
             prompt_cut: None,
             warm_up_seat: None,
             card_free_read: std::cell::Cell::new(None),
+            lone_pool_blocks: std::cell::Cell::new(0),
             seatings: 0,
             fresh_promise: None,
         })
@@ -5203,6 +5206,16 @@ impl<E: StepEngine> ServedModel<E> {
                 0
             };
             capacity.pool_blocks = (limit + store) as u64;
+            // **Beside live seats the answer is no less than what a lone seat was answered**: their records, and the pages
+            // that the ended ones have not given back yet, leave `P` when they end, and a request past this figure is told
+            // that it never fits (a 27K prompt that an idle server answers was refused beside eight that wrote). The seat that
+            // asks counts as one of them: the last writer asks for itself, and its figure is no lone seat's. With the last of
+            // them gone the figure is the moment's again.
+            if (0..self.taken.len()).any(|seat| self.seats.promised_blocks(seat) != 0) {
+                capacity.pool_blocks = capacity.pool_blocks.max(self.lone_pool_blocks.get());
+            } else {
+                self.lone_pool_blocks.set(capacity.pool_blocks);
+            }
         }
         // A seat that rewinds (the dense engine) is parked on the pool's block grid: one block's bytes and
         // positions, and how many more whole-window copies the store could take. A seat that cannot rewind is
@@ -11913,6 +11926,48 @@ mod tests {
             "nothing opened"
         );
         assert!(!served.seats.table_mut().store_is_the_tier());
+    }
+
+    /// **What a request may ever hold does not shrink while others write**: under an account of 9,000 bytes a seat that read its
+    /// figure alone reads the same beside a live seat and its record of 3,000 bytes. When that seat has ended the figure is
+    /// the moment's again, so a record that stays is told. Before, the host refused a prompt for good that it answered once
+    /// the others had ended.
+    ///
+    /// **Mutation.** Answer the moment's figure beside a live seat, leave the asker out of the live ones, or keep the greatest
+    /// figure for good: a row fails.
+    #[test]
+    fn a_live_seats_record_does_not_make_a_request_one_that_never_fits() {
+        let policy = WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind: WorkspacePolicyRepr::POOL_POSITIONS,
+            pool_reserved: 0,
+            pool_value: 192,
+            weights_on_card_kind: 0,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats: 3,
+            seats_reserved: 0,
+            selected_context: 64,
+            prefill_chunk_tokens: 16,
+        };
+        let mut served = served(3, 12, 16);
+        served.engine.ledger = Some(tenta_cache::device_ledger::DeviceLedger::new());
+        served
+            .hold_in_scripted_extents(1 << 30, Some(9_000))
+            .expect("a budget");
+        let blocks = |served: &ServedModel<FakeEngine>, slot| {
+            let (capacity, _) = served.seat_capacity(slot, &policy).expect("figures");
+            capacity.pool_blocks
+        };
+        let alone = blocks(&served, 0);
+        assert_eq!(served.reserve_seat(1, 16).expect("asked").granted, 1);
+        served.engine.seat_records = vec![0, 3_000, 0];
+        assert_eq!(blocks(&served, 0), alone, "beside a live seat");
+        assert_eq!(blocks(&served, 1), alone, "the live seat asks for itself");
+        assert_eq!(blocks(&served, 0), alone, "after the live seat asked");
+        served.release_seat(1).expect("the live seat ended");
+        served.engine.seat_records = vec![3_000, 0, 0];
+        assert!(blocks(&served, 0) < alone, "a record that stays is told");
     }
 
     /// **The real lender answers the pool's staging**: the pool reads `SpillQueue::tier_staging` through the served

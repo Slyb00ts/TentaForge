@@ -3011,6 +3011,10 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **Gives up the export in flight of `handle`** (a copy ahead of need whose card blocks a request needs): it completes
+    /// failed once what was submitted has drained, and nothing of its image is kept. Nothing by default.
+    fn give_up_copy(&mut self, _handle: u64) {}
+
     /// Whether `handle` is being moved (a move in flight holds it).
     fn moving_prefix(&self, _handle: u64) -> bool {
         false
@@ -3069,6 +3073,12 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// **The move pool's free bytes now**: its free chunks, whole. Zero by default.
     fn free_move_bytes(&self) -> u64 {
         0
+    }
+
+    /// **The bytes of whole chunks a lend of `bytes` is short of now** (a chunk one image holds a grain of is no writer's).
+    fn lend_short_of(&self, bytes: u64) -> u64 {
+        let chunk = crate::tier_moves::MOVE_CHUNK_BYTES;
+        (bytes.div_ceil(chunk).saturating_mul(chunk)).saturating_sub(self.free_move_bytes())
     }
 
     /// **[`Self::lend_chunks`] where `leave` more chunks stay free after the image's** (an export's lend: the imports'
@@ -9832,30 +9842,35 @@ impl AdapterModelStepExecutor {
     fn image_in_regions(
         &mut self,
         workspace: &SeatContextRepr,
-        chunks: &[u64],
+        pieces: &[tenta_device::plugin::repr::TransferSegmentRepr],
         image_bytes: u64,
     ) -> ServingResult<Option<std::sync::Arc<crate::prefix_cache::TierBytes>>> {
-        let mut regions = Vec::with_capacity(chunks.len());
-        for id in chunks {
+        let mut regions = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            // the grains whole, the last one's unused tail with them: what the image holds of the pool
+            let range = (
+                piece.offset,
+                crate::tier_moves::held_in_grains(piece.length),
+            );
             match self
                 .resources
                 .execution()
-                .share_transfer_region(workspace, *id)
+                .share_transfer_region(workspace, piece.region, range)
             {
-                Ok(region) => regions.push((*id, region)),
+                Ok(part) => regions.push(((piece.region, piece.offset), part)),
                 Err(refusal) if plugin_device_lost(&refusal) => {
                     return Err(plugin_refused("collecting a prefix's move", &refusal));
                 }
-                // the shares taken so far go back as they are dropped here: a share is an `Arc` of the region and
-                // the pool knows a chunk's readers by a `Weak` of it, which no chunk was given yet
+                // the shares taken so far go back as they are dropped here: the pool knows a chunk's readers by a `Weak`
+                // of the part, which no chunk was given yet
                 Err(_) => return Ok(None),
             }
         }
         let regions: Vec<_> = regions
             .into_iter()
-            .map(|(id, region)| {
-                self.tier_moves.note_reader(id, &region);
-                region
+            .map(|((id, offset), part)| {
+                self.tier_moves.note_reader(id, offset, &part);
+                part
             })
             .collect();
         Ok(crate::prefix_cache::TierBytes::in_regions(
@@ -10907,12 +10922,12 @@ fn enqueue_prefix_import(
     {
         return Ok(false);
     }
-    // the image's own chunks, read in place: every one must be this pool's
-    let Some(ids) = image
+    // the image's own parts, read in place: every one must be this pool's
+    let Some(places) = image
         .regions()
         .iter()
-        .map(|region| executor.tier_moves.id_of(region))
-        .collect::<Option<Vec<u64>>>()
+        .map(|part| executor.tier_moves.place_of(part))
+        .collect::<Option<Vec<(u64, u64)>>>()
     else {
         return Ok(false);
     };
@@ -10935,7 +10950,7 @@ fn enqueue_prefix_import(
         crate::tier_moves::MoveClass::Request
     };
     if !executor.tier_moves.admits(class, limits.max_in_flight)
-        || ids.len() as u64 > limits.max_segments
+        || places.len() as u64 > limits.max_segments
     {
         return Ok(false);
     }
@@ -10955,14 +10970,14 @@ fn enqueue_prefix_import(
     let segments: Vec<TransferSegmentRepr> = image
         .regions()
         .iter()
-        .zip(&ids)
-        .map(|(region, id)| {
-            let part = left.min(region.len());
-            left -= part;
+        .zip(&places)
+        .map(|(part, (region, offset))| {
+            let length = left.min(part.len());
+            left -= length;
             TransferSegmentRepr {
-                region: *id,
-                offset: 0,
-                length: part,
+                region: *region,
+                offset: *offset,
+                length,
             }
         })
         .collect();
@@ -10981,7 +10996,6 @@ fn enqueue_prefix_import(
                 ticket,
                 (slot.get(), class),
                 (positions, image_bytes, window),
-                ids,
                 image.regions().to_vec(),
             );
             Ok(true)
@@ -11007,7 +11021,7 @@ fn enqueue_prefix_export(
     class: crate::tier_moves::MoveClass,
     decide: &mut dyn FnMut(u64) -> Option<(u64, u64)>,
 ) -> ServingResult<Option<(u64, u64)>> {
-    use crate::tier_moves::{MOVE_CHUNK_BYTES, TierMoves};
+    use crate::tier_moves::{MOVE_CHUNK_BYTES, MOVE_GRAIN_BYTES};
     use tenta_device::plugin::repr::PrefixTransferRepr;
     // said only by this ask's own query
     executor.export_found_no_image = false;
@@ -11030,7 +11044,7 @@ fn enqueue_prefix_export(
     // a chunk the backend cannot take as one segment, or one move past its in-flight bound: no move now
     if !executor.tier_moves.admits(class, limits.max_in_flight)
         || MOVE_CHUNK_BYTES > limits.max_segment_bytes
-        || !MOVE_CHUNK_BYTES.is_multiple_of(limits.alignment)
+        || !MOVE_GRAIN_BYTES.is_multiple_of(limits.alignment)
     {
         return Ok(None);
     }
@@ -11061,13 +11075,12 @@ fn enqueue_prefix_export(
     {
         return Ok(None);
     }
-    // too few free chunks now: no move now (the tier makes room, the request waits)
-    let Some(chunks) = executor.tier_moves.take(length, limits.max_segments) else {
+    // too little of the pool free now: no move now (the tier makes room, the request waits)
+    let Some(segments) = executor.tier_moves.take(length, limits.max_segments) else {
         return Ok(None);
     };
     transfer.image_bytes = total;
     transfer.offset = offset;
-    let segments = TierMoves::segments_for(&chunks, length);
     let ticket = executor.tier_moves.ticket();
     match executor
         .resources
@@ -11077,15 +11090,15 @@ fn enqueue_prefix_export(
         Ok(()) => {
             executor
                 .tier_moves
-                .start(ticket, handle, positions, length, chunks, class);
+                .start(ticket, handle, positions, length, segments, class);
             Ok(Some((total, length)))
         }
         Err(refusal) if refusal.status() == tenta_device::plugin::status::Status::BUSY => {
-            executor.tier_moves.untake(&chunks);
+            executor.tier_moves.untake(&segments);
             Ok(None)
         }
         Err(refusal) => {
-            executor.tier_moves.untake(&chunks);
+            executor.tier_moves.untake(&segments);
             Err(refused(refusal))
         }
     }
@@ -12792,7 +12805,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             .map_err(refused)?;
         // a chunk the backend cannot take as one segment: no pool, and every move the synchronous road
         if crate::tier_moves::MOVE_CHUNK_BYTES > limits.max_segment_bytes
-            || !crate::tier_moves::MOVE_CHUNK_BYTES.is_multiple_of(limits.alignment.max(1))
+            || !crate::tier_moves::MOVE_GRAIN_BYTES.is_multiple_of(limits.alignment.max(1))
         {
             return Ok(None);
         }
@@ -12824,6 +12837,16 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn move_pool_bytes(&self) -> u64 {
         self.tier_moves.registered()
+    }
+
+    fn give_up_copy(&mut self, handle: u64) {
+        let Some(ticket) = self.tier_moves.export_of(handle) else {
+            return;
+        };
+        // (a refused cancel changes nothing: the copy lands whole, and its handle is given back then)
+        if let Ok(workspace) = self.seat_context(RequestSlotId::new(0)) {
+            let _asked = (self.resources.execution()).cancel_transfer(&workspace, ticket);
+        }
     }
 
     fn moving_prefix(&self, handle: u64) -> bool {
@@ -12861,17 +12884,16 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             return Ok(None);
         }
         // too few free chunks now: nothing is lent and nothing registered (the caller waits)
-        let Some(chunks) = self.tier_moves.take(bytes, limits.max_segments) else {
+        let Some(chunks) = (self.tier_moves).whole_chunks_for(bytes, limits.max_segments) else {
             return Ok(None);
         };
-        // each chunk lent: no longer moving, held by its writer (and the reader it becomes) until it lets go
-        self.tier_moves.untake(&chunks);
+        // each chunk lent whole, held by its writer (and the reader it becomes) until it lets go
         let mut writers = Vec::with_capacity(chunks.len());
         for id in &chunks {
             match self.resources.execution().region_writer(&workspace, *id) {
                 Ok(writer) => {
                     if let Some(region) = writer.region() {
-                        self.tier_moves.note_reader(*id, region);
+                        self.tier_moves.note_writer(*id, region);
                     }
                     writers.push(writer);
                 }
@@ -12925,7 +12947,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         class: crate::tier_moves::MoveClass,
         accept: &mut dyn FnMut(u64) -> bool,
     ) -> ServingResult<bool> {
-        use crate::tier_moves::{MOVE_CHUNK_BYTES, TierMoves};
+        use crate::tier_moves::{MOVE_CHUNK_BYTES, MOVE_GRAIN_BYTES};
         use tenta_device::plugin::repr::SeatImageRepr;
         // reset at entry: a seat asked after another never inherits its reason (the review of b45468a00)
         self.seat_export_why.set(None);
@@ -12950,7 +12972,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             .get_transfer_async_limits(&workspace)
             .map_err(refused)?;
         if MOVE_CHUNK_BYTES > limits.max_segment_bytes
-            || !MOVE_CHUNK_BYTES.is_multiple_of(limits.alignment)
+            || !MOVE_GRAIN_BYTES.is_multiple_of(limits.alignment)
         {
             self.seat_export_why.set(Some("segment-unfit"));
             return Ok(false);
@@ -12998,14 +13020,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if !accept(total) {
             return Ok(false);
         }
-        // too few free chunks now: no move now (nothing is registered for it)
-        let Some(chunks) = self.tier_moves.take(total, limits.max_segments) else {
-            // too few free chunks now: transient by its nature
+        // too little of the pool free now: no move now (nothing is registered for it)
+        let Some(segments) = self.tier_moves.take(total, limits.max_segments) else {
+            // transient by its nature
             self.seat_export_why.set(Some("engine-busy"));
             return Ok(false);
         };
         image.image_bytes = total;
-        let segments = TierMoves::segments_for(&chunks, total);
         let ticket = self.tier_moves.ticket();
         match self
             .resources
@@ -13018,19 +13039,19 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     slot.get(),
                     positions,
                     total,
-                    chunks,
+                    segments,
                     class,
                 );
                 Ok(true)
             }
             Err(refusal) if refusal.status() == tenta_device::plugin::status::Status::BUSY => {
-                self.tier_moves.untake(&chunks);
+                self.tier_moves.untake(&segments);
                 // the enqueue word's own `BUSY`: the copy engine is saturated now
                 self.seat_export_why.set(Some("engine-busy"));
                 Ok(false)
             }
             Err(refusal) => {
-                self.tier_moves.untake(&chunks);
+                self.tier_moves.untake(&segments);
                 Err(refused(refusal))
             }
         }
@@ -13206,7 +13227,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             }
             if let Some(slot) = ended.seat_export {
                 let image = if landed {
-                    self.image_in_regions(&workspace, &ended.chunks, ended.image_bytes)?
+                    self.image_in_regions(&workspace, &ended.pieces, ended.image_bytes)?
                 } else {
                     None
                 };
@@ -13244,15 +13265,15 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 continue;
             }
             let class = ended.class;
-            let (handle, positions, image_bytes, chunks, took) = (
+            let (handle, positions, image_bytes, pieces, took) = (
                 ended.handle,
                 ended.positions,
                 ended.image_bytes,
-                ended.chunks,
+                ended.pieces,
                 ended.took,
             );
             let image = if landed {
-                self.image_in_regions(&workspace, &chunks, image_bytes)?
+                self.image_in_regions(&workspace, &pieces, image_bytes)?
             } else {
                 None
             };
@@ -19920,9 +19941,20 @@ const IMPORT_SEAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs
 /// is there while the first one's successor is on its way.
 const PAGES_COPIED_AHEAD: usize = 2;
 
-/// **The longest prefix copied below for its page while a prompt is being written**, in positions: about 1.2 GB of Qwen3.8
-/// 27B with its page. A longer one's copy waits for a boundary at which nobody's prompt is written.
+/// **The longest prefix copied below while a prompt is being written**, in positions: about 1.2 GB of Qwen3.8 27B with its
+/// page. A longer one's copy waits for a boundary at which nobody's prompt is written.
 const COPIED_BESIDE_A_PROMPT: usize = 16_384;
+
+/// **How a copy ahead of need stands in the tier below** ([`ExecutorFlowRuntime::ask_a_copy_below`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Copying {
+    /// How many copies the tier has to go on holding beside it.
+    beside: usize,
+    /// **A prompt nobody came back for yet**: it takes a place that pushes nothing out but its like
+    /// ([`crate::prefix_cache::PrefixBlockTier::place_for_a_first_turn`]). For any other the tier's least recently used
+    /// images go.
+    first_turn: bool,
+}
 
 /// **How long past its timer an idle session's demotion from the device yields to a prompt being written** (the
 /// coordinator's decision of 2026-11-19 on the owner's order of 2026-11-17, a prefix idle 30 minutes leaves the card for
@@ -22837,6 +22869,16 @@ pub struct ExecutorFlowRuntime {
     /// **The images' lengths of the pages that go next**, by handle, once a copy was asked and declined
     /// ([`Self::copy_a_page_below`]).
     page_images: RefCell<std::collections::BTreeMap<u64, u64>>,
+    /// [`COPIED_BESIDE_A_PROMPT`] unless a test shrinks it.
+    beside_a_prompt: usize,
+    /// **The cached prefixes whose copy was asked within the gap and declined** ([`Self::copy_within_the_gap`]): the image's
+    /// length where the ask read it, and when it was asked.
+    priced_images: RefCell<std::collections::BTreeMap<u64, (Option<u64>, std::time::Instant)>>,
+    /// What the decode gap leaves beside a round ([`FlowRuntime::note_gap_left`]).
+    gap_left: Cell<Option<std::time::Duration>>,
+    /// **What asking for a first turn's copy costs the serve loop**, the last ask's time or three quarters of the figure
+    /// before it, whichever is more.
+    copy_ask_cost: Cell<std::time::Duration>,
     /// **A test's word that every cached prefix was come back for** ([`Self::treat_prefixes_as_come_back_for_test`]): the
     /// tests of decision 9's ladder run it over prefixes it still governs.
     #[cfg(test)]
@@ -23797,6 +23839,10 @@ impl ExecutorFlowRuntime {
             copies_below: RefCell::new(std::collections::BTreeMap::new()),
             copied: RefCell::new(std::collections::BTreeMap::new()),
             page_images: RefCell::new(std::collections::BTreeMap::new()),
+            beside_a_prompt: COPIED_BESIDE_A_PROMPT,
+            priced_images: RefCell::new(std::collections::BTreeMap::new()),
+            gap_left: Cell::new(None),
+            copy_ask_cost: Cell::new(std::time::Duration::ZERO),
             #[cfg(test)]
             prefixes_come_back: Cell::new(false),
             cache_reclaims: RefCell::new(std::collections::BTreeMap::new()),
@@ -23964,6 +24010,14 @@ impl ExecutorFlowRuntime {
         for waiting in self.images_waiting.borrow_mut().values_mut() {
             waiting.short = false;
         }
+    }
+
+    /// Shrinks the longest prefix copied below beside a prompt being written ([`COPIED_BESIDE_A_PROMPT`]).
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn copying_beside_a_prompt(mut self, positions: usize) -> Self {
+        self.beside_a_prompt = positions;
+        self
     }
 
     /// Shrinks the top-up quantum and the margin a seat keeps promised ahead of its next write.
@@ -24714,6 +24768,7 @@ impl ExecutorFlowRuntime {
                 .ok()
                 .and_then(|mut executor| executor.lend_chunks(bytes).ok())
         });
+        let short_of = self.lend_short_of(wanted.unwrap_or(0));
         let Ok(mut shared) = self.shared.try_borrow_mut() else {
             return TierImage::Gone;
         };
@@ -24724,7 +24779,7 @@ impl ExecutorFlowRuntime {
             }
             // **no move now**: room is made for it, and the request waits for free chunks
             (Some(None), Some(bytes)) => {
-                below.chunks_short(entry, bytes);
+                below.chunks_short(entry, bytes, short_of);
                 below.note_prefetch_wait();
                 drop(shared);
                 self.note_import_wait(slot, entry, "chunks");
@@ -25342,10 +25397,13 @@ impl ExecutorFlowRuntime {
                 // too few free chunks now: a chain holding no more than the backend's windows makes the tier give room and
                 // waits for it; past that it reads only into chunks nobody else needs
                 let holding = held + (lent.len() + chain.in_flight) as u64;
+                let short_of = self.lend_short_of(bytes);
                 if holding <= windows
                     && let Ok(mut shared) = self.shared.try_borrow_mut()
                 {
-                    shared.below_mut().chunks_short(chain.entry, bytes);
+                    shared
+                        .below_mut()
+                        .chunks_short(chain.entry, bytes, short_of);
                 }
                 short = true;
                 break;
@@ -25587,6 +25645,11 @@ impl ExecutorFlowRuntime {
                     .count()
             });
         (chains.len() + opening) as u64
+    }
+
+    /// [`ModelStepExecutor::lend_short_of`]; nothing while the executor is held.
+    fn lend_short_of(&self, bytes: u64) -> u64 {
+        (self.executor.try_borrow()).map_or(0, |executor| executor.lend_short_of(bytes))
     }
 
     /// **What an export may take of the move pool now** ([`ExportRoom`]): with an import chain open or about to open, the
@@ -26004,11 +26067,15 @@ impl ExecutorFlowRuntime {
             let positions = { self.shared.try_borrow().ok() }
                 .and_then(|shared| shared.positions_of(handle))
                 .unwrap_or(0);
-            if writing && positions > COPIED_BESIDE_A_PROMPT {
+            if writing && positions > self.beside_a_prompt {
                 continue;
             }
             let _cause = LoopCause::of("snapshot-page");
             if !self.copy_a_page_below(handle, ready)? {
+                // (a prompt nobody came back for with no place below keeps no other from its copy)
+                if self.never_come_back(handle) {
+                    continue;
+                }
                 break;
             }
             ready += 1;
@@ -26308,9 +26375,14 @@ impl ExecutorFlowRuntime {
             let (Some(image), Some((entry, freed))) = (image, pending) else {
                 continue;
             };
+            let first_turn = copy && self.never_come_back(handle);
             if let Ok(mut tree) = self.shared.try_borrow_mut() {
                 tree.below_mut().note_export(took);
+                let key = entry.key;
                 let _kept = tree.below_mut().demote_shared(entry, image);
+                if first_turn {
+                    tree.below_mut().kept_a_first_turn(&key);
+                }
                 if !copy {
                     tree.evict(handle, freed);
                 }
@@ -26557,10 +26629,9 @@ impl ExecutorFlowRuntime {
             std::time::Duration::ZERO
         };
         self.demote_idle_yielding(now, false, yields)?;
-        // the watermark's yields without a bound: the request road serves the same need on demand
-        if writing {
-            return Ok(());
-        }
+        // the watermark's yields to it too, but for the copies of short prefixes, one at a time ([`COPIED_BESIDE_A_PROMPT`]):
+        // under a steady load a prompt is always being written (770 of the 770 prompt calls of 40 people in chats had one
+        // decode round between them), so a yield without a bound copied two of 120 prompts, and no next turn was warm
         // the watermark: idle cached prefixes leave ahead of need, at any boundary, since nothing waits for them; a tier
         // that keeps nothing takes nothing (a cache that is off has no prefix to give, and its idle seats that rewind are
         // not cut for one)
@@ -26611,15 +26682,28 @@ impl ExecutorFlowRuntime {
         }
         let high = demotion_watermarks(blocks, self.cached_room(blocks, RoomFor::Request)).1;
         // **cached prefixes are copied below ahead of need, never moved** (the same amendment): each keeps its card blocks,
-        // so a hit still attaches on the card, and a seating short of room reclaims them at once. While a seat is live only
-        // a prefix somebody came back for is copied (a prompt seen once is dropped when its room is needed, as vLLM's
-        // evictor reuses it); with none live, every cached prefix past the mark is
+        // so a hit still attaches on the card, and a seating short of room reclaims them at once. While a seat is live the
+        // prefixes somebody came back for go first (a prompt seen once is dropped when its room is needed before its copy
+        // landed, as vLLM's evictor reuses it); with none live, every cached prefix past the mark is copied
         let cached = self.cached_room(high - free, RoomFor::Request);
         let any_cached = !cached.is_empty();
-        let copying: Vec<(u64, usize)> = cached
+        if let Ok(mut images) = self.priced_images.try_borrow_mut() {
+            images.retain(|handle, _| cached.iter().any(|(kept, _)| kept == handle));
+        }
+        let (mut copying, mut first_turns): (Vec<(u64, usize)>, Vec<_>) = cached
             .into_iter()
-            .filter(|(handle, _)| quiet || !self.never_come_back(*handle))
-            .collect();
+            .partition(|(handle, _)| quiet || !self.never_come_back(*handle));
+        if writing {
+            // (those somebody came back for first, priced as the others are)
+            copying.append(&mut first_turns);
+            if let Ok(shared) = self.shared.try_borrow() {
+                let short = |(handle, _): &(u64, usize)| {
+                    (shared.positions_of(*handle)).is_some_and(|held| held <= self.beside_a_prompt)
+                };
+                first_turns = copying.drain(..).filter(short).collect();
+            }
+            copying.clear();
+        }
         let mut copied_any = false;
         for (handle, freed) in copying {
             if self.copy_cached_below(handle, freed)? {
@@ -26630,8 +26714,23 @@ impl ExecutorFlowRuntime {
                 break;
             }
         }
-        // a cached prefix stands for the room either way: no idle seat is cut or spilled for it
-        if copied_any || any_cached {
+        // **prompts seen once come after them, one at a time, within what nobody misses** (the amendment of 2026-12-26)
+        if !copied_any {
+            for (handle, freed) in first_turns {
+                if self.copied_below(handle) {
+                    continue;
+                }
+                match self.copy_within_the_gap(handle, freed)? {
+                    Some(false) => {}
+                    taken => {
+                        copied_any = taken.is_some();
+                        break;
+                    }
+                }
+            }
+        }
+        // a cached prefix stands for the room either way: no idle seat is cut or spilled for it, nor beside a prompt
+        if copied_any || any_cached || writing {
             return Ok(());
         }
         let mut chosen = Vec::new();
@@ -27868,7 +27967,7 @@ impl ExecutorFlowRuntime {
             return Ok(leaving);
         };
         if let Ok(mut tree) = self.shared.try_borrow_mut() {
-            tree.below_mut().make_room_for(bytes);
+            (tree.below_mut()).make_room_for(crate::tier_moves::held_in_grains(bytes));
         }
         let (again, _) = self.enqueue_demotion_once(handle, freed, class, None)?;
         Ok(again)
@@ -27883,13 +27982,13 @@ impl ExecutorFlowRuntime {
 
     /// One ask of [`Self::enqueue_demotion`], with the image's length where the executor read it.
     /// `copy`: a copy ahead of need ([`Self::copy_cached_below`]), which never gives the handle back and never streams, and
-    /// how many copies the tier has to hold beside it ([`Self::copy_a_page_below`]).
+    /// how it stands in the tier ([`Copying`]).
     fn enqueue_demotion_once(
         &self,
         handle: u64,
         freed: usize,
         class: crate::tier_moves::MoveClass,
-        copy: Option<usize>,
+        copy: Option<Copying>,
     ) -> ServingResult<(Leaving, Option<u64>)> {
         let asynchronous = self
             .executor
@@ -27947,16 +28046,17 @@ impl ExecutorFlowRuntime {
         let mut accept = move |image_bytes: u64| {
             asking_bytes.set(Some(image_bytes));
             shared.try_borrow_mut().is_ok_and(|mut tree| {
-                // (an image holds whole chunks of the move pool)
-                let held = image_bytes.next_multiple_of(crate::tier_moves::MOVE_CHUNK_BYTES);
-                let beside = copy.filter(|copies| *copies > 0);
-                if beside.is_some_and(|copies| {
-                    held.saturating_mul(copies as u64 + 1) > tree.below_mut().memory_budget()
-                }) {
+                // (an image holds whole grains of the move pool)
+                let held = crate::tier_moves::held_in_grains(image_bytes);
+                let beside = copy.map_or(0, |copying| copying.beside as u64);
+                if beside > 0 && held.saturating_mul(beside + 1) > tree.below_mut().memory_budget()
+                {
                     return false;
                 }
                 if tree.below_mut().keeps_whole(&deciding, image_bytes) {
-                    return room.admits(image_bytes);
+                    return room.admits(image_bytes)
+                        && (!copy.is_some_and(|copying| copying.first_turn)
+                            || tree.below_mut().place_for_a_first_turn(held));
                 }
                 if tree.below_mut().streams_to_disk(&deciding, image_bytes) {
                     streaming.set(Some(image_bytes));
@@ -28098,6 +28198,12 @@ impl ExecutorFlowRuntime {
         chosen.len()
     }
 
+    /// Cuts the memory tier to `bytes` below the pool's chunks, for a test of a tier of few images.
+    #[cfg(test)]
+    pub(crate) fn cut_tier_memory_for_test(&self, bytes: u64) {
+        (self.shared.borrow_mut().below_mut()).cut_memory_budget(bytes);
+    }
+
     /// Treats every cached prefix as come back for, for a test of decision 9's ladder ([`Self::never_come_back`]).
     #[cfg(test)]
     pub(crate) fn treat_prefixes_as_come_back_for_test(&self) {
@@ -28147,23 +28253,23 @@ impl ExecutorFlowRuntime {
     /// image the tier keeps in memory: a stream to the disk gives its handle back, so it is no copy. Answers whether the
     /// copy is on its way.
     fn copy_cached_below(&self, handle: u64, freed: usize) -> ServingResult<bool> {
-        self.ask_a_copy_below(handle, freed, 0)
+        self.ask_a_copy_below(handle, freed, Copying::default())
             .map(|(moving, _)| moving)
     }
 
-    /// One ask of [`Self::copy_cached_below`] beside `copies` the tier has to go on holding, with the image's length where
-    /// the executor read it.
+    /// One ask of [`Self::copy_cached_below`], standing in the tier as `copying` says, with the image's length where the
+    /// executor read it.
     fn ask_a_copy_below(
         &self,
         handle: u64,
         freed: usize,
-        copies: usize,
+        copying: Copying,
     ) -> ServingResult<(bool, Option<u64>)> {
         if self.copied_below(handle) {
             return Ok((false, None));
         }
         let class = crate::tier_moves::MoveClass::Background;
-        let (leaving, asked) = self.enqueue_demotion_once(handle, 0, class, Some(copies))?;
+        let (leaving, asked) = self.enqueue_demotion_once(handle, 0, class, Some(copying))?;
         let moving = leaving == Leaving::Moving;
         if moving && let Ok(mut copies) = self.copies_below.try_borrow_mut() {
             copies.insert(handle, freed);
@@ -28180,33 +28286,126 @@ impl ExecutorFlowRuntime {
     ///
     /// **Asked again only where the tier can take it**: an ask waits for the round in flight to end, taken or not, so one
     /// declined at every boundary costs every round its overlap with the next (39 for 37 ms on that card).
+    ///
+    /// **For a prompt nobody came back for only the images of its like go** (ADR-0052 amendment of 2026-12-26): where they make
+    /// no place its page is taken with no copy below.
     fn copy_a_page_below(&self, handle: u64, ready: usize) -> ServingResult<bool> {
+        let copying = Copying {
+            beside: ready,
+            first_turn: self.never_come_back(handle),
+        };
         let told =
             (self.page_images.try_borrow().ok()).and_then(|images| images.get(&handle).copied());
         if let Some(bytes) = told {
             if self.tier_moves_in_flight() || self.tier_disk_busy() {
                 return Ok(false);
             }
-            let held = { bytes.next_multiple_of(crate::tier_moves::MOVE_CHUNK_BYTES) }
-                .saturating_mul(ready as u64 + 1);
+            let image = crate::tier_moves::held_in_grains(bytes);
+            let held = image.saturating_mul(ready as u64 + 1);
             let Ok(mut tree) = self.shared.try_borrow_mut() else {
                 return Ok(false);
             };
             if held > tree.below_mut().memory_budget() {
                 return Ok(false);
             }
-            tree.below_mut().make_room_for(bytes);
+            if !copying.first_turn {
+                tree.below_mut().make_room_for(image);
+            } else if !tree.below_mut().place_for_a_first_turn(image) {
+                return Ok(false);
+            }
         }
         let holding = (self.executor.try_borrow().ok())
             .and_then(|executor| executor.prefix_holding(RequestSlotId::new(0), Some(handle)));
         let freed = holding.map_or(0, |(freed, _)| freed);
-        let (moving, asked) = self.ask_a_copy_below(handle, freed, ready)?;
+        let (moving, asked) = self.ask_a_copy_below(handle, freed, copying)?;
         if let Some(bytes) = asked.filter(|_| !moving)
             && let Ok(mut images) = self.page_images.try_borrow_mut()
         {
             images.insert(handle, bytes);
         }
         Ok(moving)
+    }
+
+    /// **Copies a cached prefix below while requests run and prompts are written** (ADR-0052 amendment of 2026-12-26): one
+    /// nobody came back for yet at any boundary, one somebody came back for beside a prompt being written, so the
+    /// second turn finds it once a seating took its card blocks. Until then only a boundary with no seat live copied one:
+    /// of 40 people in chats on Qwen4-35B-A3B none found their context on one RTX 3090 (126 lookups, 77 prompts dropped).
+    ///
+    /// It takes nothing from anybody: one copy at a time and beside no other move, only where the time an ask takes the
+    /// serve loop fits into what the decode gap leaves, and a prompt nobody came back for only into a place in the tier that
+    /// pushes out nothing somebody came back for. A request that needs its blocks before it landed gives it up ([`Self::give_up_first_turns`]).
+    ///
+    /// **An ask waits for the round in flight to end, taken or not**, so a prefix whose place is known to be missing is not
+    /// asked for (`Some(false)`: the next one may be), and one declined is asked again only once a hundred times its cost
+    /// has passed: 1 % of the time at most. `None`: nothing is asked now.
+    fn copy_within_the_gap(&self, handle: u64, freed: usize) -> ServingResult<Option<bool>> {
+        let cost = self.copy_ask_cost.get();
+        if self.tier_moves_in_flight()
+            || self.tier_disk_busy()
+            || self.gap_left.get().is_some_and(|left| cost > left)
+        {
+            return Ok(None);
+        }
+        let first_turn = self.never_come_back(handle);
+        let told =
+            (self.priced_images.try_borrow().ok()).and_then(|images| images.get(&handle).copied());
+        if told.is_some_and(|(_, at)| at.elapsed() < cost * 100) {
+            return Ok(Some(false));
+        }
+        if let Some(bytes) = told.and_then(|(bytes, _)| bytes) {
+            let held = crate::tier_moves::held_in_grains(bytes);
+            let place = self.shared.try_borrow_mut().is_ok_and(|mut tree| {
+                let tier = tree.below_mut();
+                if first_turn {
+                    tier.place_for_a_first_turn(held)
+                } else {
+                    held <= tier.memory_budget()
+                }
+            });
+            if !place {
+                return Ok(Some(false));
+            }
+        }
+        let copying = Copying {
+            beside: 0,
+            first_turn,
+        };
+        let asked_at = std::time::Instant::now();
+        let (moving, asked) = self.ask_a_copy_below(handle, freed, copying)?;
+        self.copy_ask_cost.set(asked_at.elapsed().max(cost * 3 / 4));
+        if !moving && let Ok(mut images) = self.priced_images.try_borrow_mut() {
+            images.insert(handle, (asked, asked_at));
+        }
+        Ok(moving.then_some(true))
+    }
+
+    /// **The copies in flight of prompts nobody came back for**, each with the card blocks its prefix frees.
+    fn first_turns_copying(&self) -> Vec<(u64, usize)> {
+        (self.copies_below.try_borrow())
+            .map(|copies| {
+                (copies.iter())
+                    .filter(|(handle, _)| self.never_come_back(**handle))
+                    .map(|(handle, freed)| (*handle, *freed))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// **Gives up the first turns' copies in flight for a request short of `short` blocks past what else gives room**, where
+    /// the prefixes being copied close that: their blocks are pinned by the copy, so each is dropped whole (nothing half
+    /// written is ever found below) and its prefix goes as one never copied. Answers the blocks on their way.
+    fn give_up_first_turns(&self, short: usize) -> Option<usize> {
+        let copying = self.first_turns_copying();
+        let frees = copying.iter().map(|(_, freed)| *freed).sum::<usize>();
+        if copying.is_empty() || frees < short {
+            return None;
+        }
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            for (handle, _) in copying {
+                executor.give_up_copy(handle);
+            }
+        }
+        Some(frees)
     }
 
     /// **The card blocks the cached prefixes copied below would give back at once** ([`Self::copy_cached_below`]): those
@@ -32470,6 +32669,18 @@ impl ExecutorFlowRuntime {
             let cached_frees: usize = cached.iter().map(|(_, freed)| *freed).sum();
             match room_plan(gap.saturating_sub(coming), cached, &idle) {
                 RoomPlan::Refuse => {
+                    // **a copy ahead of need never keeps a request waiting for its blocks** (ADR-0052 amendment of
+                    // 2026-12-26): given up, it frees them once what was submitted has drained
+                    let others = idle.iter().map(|(_, frees)| *frees).sum::<usize>();
+                    if room_for == RoomFor::Request
+                        && let Some(copying) = self
+                            .give_up_first_turns(gap.saturating_sub(coming + cached_frees + others))
+                    {
+                        return Err(ServingRefusal::TierRoomComing {
+                            wanted_blocks: gap,
+                            coming_blocks: coming + copying,
+                        });
+                    }
                     // **Blocks an idle seat and a cached prefix hold together** (TF-P02-120b): a
                     // published prefix shares its blocks with the seat that wrote it, and while
                     // that seat is idle neither is their last holder, so neither count above has
@@ -34751,6 +34962,10 @@ impl FlowRuntime for ExecutorFlowRuntime {
             BusyRoom::Nothing if moving => BusyRoom::MayCome,
             room => room,
         }
+    }
+
+    fn note_gap_left(&self, left: Option<std::time::Duration>) {
+        self.gap_left.set(left);
     }
 
     fn note_prompts_writing(&self, writing: bool) {

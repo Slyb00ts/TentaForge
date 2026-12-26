@@ -158,7 +158,7 @@ pub struct TierHit {
 }
 
 /// **An image a tier below the device keeps** (ADR-0054; ABI 54): its bytes in this process's heap, or in host regions
-/// registered for asynchronous moves (group 44), whole chunks in order with the last one used in part. Every reader
+/// registered for asynchronous moves (group 44), parts of chunks in order with the last one used in part. Every reader
 /// (the serve loop's import, the disk worker's seal, the remote tier's worker) walks it in windows
 /// ([`Self::windows`]), so a region-backed image is never copied to be read; a window that would cross two regions is
 /// put together in a buffer of its own.
@@ -169,7 +169,7 @@ pub struct TierBytes {
 
 enum ImageParts {
     Heap(Vec<u8>),
-    Regions(Vec<Arc<tenta_device::plugin::ffi::TransferRegion>>),
+    Regions(Vec<Arc<tenta_device::plugin::ffi::RegionPart>>),
 }
 
 impl std::fmt::Debug for TierBytes {
@@ -200,7 +200,7 @@ impl TierBytes {
     /// none of it.
     #[must_use]
     pub fn in_regions(
-        regions: Vec<Arc<tenta_device::plugin::ffi::TransferRegion>>,
+        regions: Vec<Arc<tenta_device::plugin::ffi::RegionPart>>,
         len: usize,
     ) -> Option<Self> {
         let mut left = len;
@@ -229,7 +229,7 @@ impl TierBytes {
         self.len == 0
     }
 
-    /// **The host memory the image holds**: its length in the heap, every region it lives in whole (the last one's
+    /// **The host memory the image holds**: its length in the heap, every part of a region it lives in whole (the last one's
     /// unused tail included), which is what the memory tier charges under its budget.
     #[must_use]
     pub fn held_bytes(&self) -> usize {
@@ -250,7 +250,7 @@ impl TierBytes {
 
     /// The regions the image lives in, in order (none for a heap image).
     #[must_use]
-    pub fn regions(&self) -> &[Arc<tenta_device::plugin::ffi::TransferRegion>] {
+    pub fn regions(&self) -> &[Arc<tenta_device::plugin::ffi::RegionPart>] {
         match &self.parts {
             ImageParts::Heap(_) => &[],
             ImageParts::Regions(regions) => regions,
@@ -260,7 +260,7 @@ impl TierBytes {
     /// The image's contiguous pieces, in order.
     fn pieces(&self) -> impl Iterator<Item = &[u8]> {
         let mut left = self.len;
-        let regions: &[Arc<tenta_device::plugin::ffi::TransferRegion>] = match &self.parts {
+        let regions: &[Arc<tenta_device::plugin::ffi::RegionPart>] = match &self.parts {
             ImageParts::Heap(_) => &[],
             ImageParts::Regions(regions) => regions,
         };
@@ -559,8 +559,10 @@ pub trait PrefixBlockTier: std::fmt::Debug {
 
     /// **No move takes `entry`'s image of `bytes` now** ([`Self::load_wanted`], [`Self::restage_wanted`]): the move pool
     /// has too few free chunks, so the request waits, and the tier makes room for the image's chunks
-    /// ([`Self::make_room_for`]), keeping `entry`'s own image while it waits. The default makes the room.
-    fn chunks_short(&mut self, _entry: u64, bytes: u64) {
+    /// ([`Self::make_room_for`]), keeping `entry`'s own image while it waits. A lend takes whole chunks, which images share
+    /// (ADR-0052 amendment of 2026-12-26): `short` bytes of them are given too, those on their way to the disk counted. The
+    /// default makes the room.
+    fn chunks_short(&mut self, _entry: u64, bytes: u64, _short: u64) {
         self.make_room_for(bytes);
     }
 
@@ -569,9 +571,20 @@ pub trait PrefixBlockTier: std::fmt::Debug {
     /// default holds nothing.
     fn make_room_for(&mut self, _bytes: u64) {}
 
-    /// **Lets go of `bytes` of the move pool's chunks at once, for an image exported on the loop**: only images that
-    /// live in the pool's chunks are asked (an image in the heap frees no chunk, so it stays), least recently used
-    /// first, each leaving as [`Self::make_room_for`]'s do. What the tier cannot give at once (an image going down to
+    /// **Whether memory has a place of `bytes` for the image of a prompt nobody came back for yet** (ADR-0052 amendment of
+    /// 2026-12-26), made at once where it has none: only the images of other such prompts go for it, the least recently used
+    /// first, never one somebody came back for. Nothing goes where they do not make the place. The default has none.
+    fn place_for_a_first_turn(&mut self, _bytes: u64) -> bool {
+        false
+    }
+
+    /// **The image kept under `key` is one of a prompt nobody came back for** ([`Self::place_for_a_first_turn`]), until a
+    /// request reads it.
+    fn kept_a_first_turn(&mut self, _key: &BlockKey) {}
+
+    /// **Lets go of `bytes` of whole chunks of the move pool at once, for an image exported on the loop**: only images that
+    /// live in the pool's chunks are asked (an image in the heap frees no chunk, so it stays), every image of the chunk
+    /// used longest ago first, each leaving as [`Self::make_room_for`]'s do. What the tier cannot give at once (an image going down to
     /// the disk gives its chunks when its write lands) is not waited for. The default holds no chunk.
     fn give_chunks(&mut self, _bytes: u64) {}
 
@@ -2333,14 +2346,14 @@ mod tests {
     /// below moves.
     #[test]
     fn an_image_in_regions_reads_as_its_bytes_in_any_window() {
-        use tenta_device::plugin::ffi::TransferRegion;
+        use tenta_device::plugin::ffi::{RegionPart, TransferRegion};
         let bytes: Vec<u8> = (0..20_000_u32).map(|at| (at % 251) as u8).collect();
-        let regions: Vec<Arc<TransferRegion>> = bytes
+        let regions: Vec<Arc<RegionPart>> = bytes
             .chunks(8192)
             .map(|part| {
                 let mut region = TransferRegion::zeroed(8192).expect("a region");
                 region.bytes_mut()[..part.len()].copy_from_slice(part);
-                Arc::new(region)
+                Arc::new(RegionPart::whole(region))
             })
             .collect();
         let image = TierBytes::in_regions(regions.clone(), bytes.len()).expect("an image");

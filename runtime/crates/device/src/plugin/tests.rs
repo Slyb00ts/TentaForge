@@ -16815,8 +16815,9 @@ impl TrustedModelTransport for OwnerScriptedAdapter {
         &mut self,
         workspace: &SeatContextRepr,
         region: u64,
-    ) -> Result<std::sync::Arc<super::ffi::TransferRegion>, PluginRefusal> {
-        self.inner.share_transfer_region(workspace, region)
+        range: (u64, u64),
+    ) -> Result<std::sync::Arc<super::ffi::RegionPart>, PluginRefusal> {
+        self.inner.share_transfer_region(workspace, region, range)
     }
 
     fn enqueue_export_prefix(
@@ -30045,7 +30046,7 @@ fn a_lent_region_is_given_back_only_once_nothing_holds_it() {
         written[0] = 7;
     }
     let reader = adapter
-        .share_transfer_region(&seat, region)
+        .share_transfer_region(&seat, region, (0, bytes))
         .expect("a reader");
     assert!(reader.backend_memory());
     assert_eq!(reader.bytes()[0], 7);
@@ -30077,7 +30078,7 @@ fn a_lent_region_is_given_back_only_once_nothing_holds_it() {
     assert!(adapter.transfer_region(&seat, kept).is_ok());
     let model_key = (model.0.raw, model.0.generation);
     let reader = adapter
-        .share_transfer_region(&seat, kept)
+        .share_transfer_region(&seat, kept, (0, bytes))
         .expect("a reader");
     assert!(
         matches!(
@@ -30175,7 +30176,11 @@ fn a_lent_region_is_the_writers_alone() {
         .region_writer(&seat, region)
         .expect("a free region is lent");
     assert!(
-        busy(adapter.share_transfer_region(&seat, region).map(|_| ())),
+        busy(
+            adapter
+                .share_transfer_region(&seat, region, (0, page))
+                .map(|_| ())
+        ),
         "a lent region was shared"
     );
     assert!(
@@ -30209,7 +30214,6 @@ fn a_lent_region_is_the_writers_alone() {
     })
     .join()
     .expect("the writer's thread");
-    assert!(!shared.has_writer());
     assert!(
         shared
             .bytes()
@@ -30335,7 +30339,11 @@ fn a_prefix_moved_asynchronously_is_the_image_group_30_moves() {
         .expect("the export is collected");
     assert_eq!((exported.landed, exported.image_bytes), (1, length));
     let shared = adapter
-        .share_transfer_region(&workspace_seat, region)
+        .share_transfer_region(
+            &workspace_seat,
+            region,
+            (0, length.div_ceil(page) * page + page),
+        )
         .expect("a reader's handle");
     let bytes = shared.bytes();
     let mut moved = bytes[..first as usize].to_vec();
@@ -30507,7 +30515,7 @@ fn a_seat_image_moved_asynchronously_is_the_image_group_43_moves() {
     );
     // a reader holds the region: the bytes are the image, and while it holds them nothing writes the region
     let shared = adapter
-        .share_transfer_region(&seat(0), region)
+        .share_transfer_region(&seat(0), region, (0, region_bytes))
         .expect("a reader's handle");
     let bytes = shared.bytes();
     let mut moved = bytes[..first as usize].to_vec();
@@ -30527,6 +30535,50 @@ fn a_seat_image_moved_asynchronously_is_the_image_group_43_moves() {
         "an export was enqueued into a region a reader holds"
     );
     drop(shared);
+    // **images share a region** (2026-12-26): a reader of bytes the export does not write keeps it from nothing, and one
+    // byte of the export's in its range does; its own bytes stand while the export writes the others
+    let beside = adapter
+        .share_transfer_region(&seat(0), region, (page, page))
+        .expect("a reader of the page behind the first segment");
+    let kept = beside.bytes().to_vec();
+    assert_eq!(kept.len() as u64, page);
+    let last = segments.last().map_or(0, |segment| segment.offset);
+    let export = |adapter: &mut _| {
+        super::hosting::TrustedModelTransport::enqueue_export_seat(
+            adapter,
+            &seat_image(seat(0), (0, 32), (0, length)),
+            &segments,
+            4,
+        )
+    };
+    let over = adapter
+        .share_transfer_region(&seat(0), region, (last, 1))
+        .expect("a reader of one byte of a segment");
+    assert!(
+        busy(export(&mut adapter)),
+        "an export was enqueued over a byte a reader holds"
+    );
+    drop(over);
+    export(&mut adapter).expect("an export beside a reader of other bytes");
+    assert!(
+        busy(
+            adapter
+                .share_transfer_region(&seat(0), region, (0, 1))
+                .map(|_| ())
+        ),
+        "a byte an export writes was shared"
+    );
+    adapter
+        .collect_transfer(&seat(0), 4)
+        .expect("the export is collected");
+    assert_eq!(beside.bytes(), kept);
+    assert!(
+        adapter
+            .share_transfer_region(&seat(0), region, (0, region_bytes + 1))
+            .is_err(),
+        "a range past the region was shared"
+    );
+    drop(beside);
     assert!(adapter.transfer_region(&seat(0), region).is_ok());
 
     // back in, into the empty seat 1

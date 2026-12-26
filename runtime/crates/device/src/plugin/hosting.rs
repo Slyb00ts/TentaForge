@@ -1619,14 +1619,16 @@ pub trait TrustedModelTransport {
         region: u64,
     ) -> PluginResult<&mut [u8]>;
 
-    /// **A reader's handle to a region** (ABI 54): the bytes an export left there, shared (the memory tier keeps the image
-    /// in them, the disk worker reads them); refused `BUSY` while an export into the region is in flight. While a reader
-    /// holds it no export is enqueued into the region and the host cannot write it.
+    /// **A reader's handle to `length` bytes of a region from `offset`** (ABI 54): the bytes an export left there, shared
+    /// (the memory tier keeps the image in them, the disk worker reads them); refused `BUSY` while an export into that
+    /// range is in flight, `INVALID` for a range past the region. While a reader holds it no export is enqueued into the
+    /// range and the host cannot write the region.
     fn share_transfer_region(
         &mut self,
         workspace: &SeatContextRepr,
         region: u64,
-    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::TransferRegion>>;
+        range: (u64, u64),
+    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::RegionPart>>;
 
     /// **Lends a registered region to one writer** (ABI 54; the disk read-back into a move pool's chunks), refused `BUSY`
     /// while a move names it or a reader holds it; while the writer lives the region is shared with no reader, named in no
@@ -3457,7 +3459,7 @@ impl InProcessAdapter {
                             && segment.offset < other.offset + other.length
                     })
             });
-            // an export writes the region: never one a reader holds
+            // an export writes its range of the region: never one a reader holds a byte of
             let exports = matches!(
                 function,
                 GroupFunction::EnqueueExportPrefix | GroupFunction::EnqueueExportSeat
@@ -3466,7 +3468,10 @@ impl InProcessAdapter {
                 .transfers
                 .regions
                 .get(&(model.0, model.1, segment.region));
-            let read = held.is_some_and(|region| std::sync::Arc::strong_count(region) > 1);
+            let read = self.transfers.read_in(
+                (model.0, model.1, segment.region),
+                (segment.offset, segment.length),
+            );
             // a region lent to a writer is named in no move, export or import
             let lent = held.is_some_and(|region| region.has_writer());
             if overlaps || lent || (exports && read) {
@@ -6886,6 +6891,8 @@ pub const TRANSFER_WINDOW_OUT_OF_ORDER: &str = "transfer-window-out-of-order:";
 #[derive(Default)]
 struct Transfers {
     regions: HandleMap<(u64, u64, u64), std::sync::Arc<crate::plugin::ffi::TransferRegion>>,
+    /// The parts of each region its readers were handed, the ended ones too until the region is shared again.
+    parts: HandleMap<(u64, u64, u64), Vec<std::sync::Weak<crate::plugin::ffi::RegionPart>>>,
     tickets: HandleMap<(u64, u64, u64), TransferTicket>,
 }
 
@@ -6898,13 +6905,38 @@ impl Transfers {
         })
     }
 
-    /// Whether an export in flight writes the region `key`.
-    fn export_into(&self, key: (u64, u64, u64)) -> bool {
+    /// Whether an export in flight writes a byte of `[offset, offset + length)` of the region `key`.
+    fn export_into(&self, key: (u64, u64, u64), (offset, length): (u64, u64)) -> bool {
         self.tickets.iter().any(|(ticket, live)| {
             (ticket.0, ticket.1) == (key.0, key.1)
                 && live.kind == crate::plugin::repr::TRANSFER_KIND_EXPORT
-                && live.segments.iter().any(|segment| segment.region == key.2)
+                && live.segments.iter().any(|segment| {
+                    segment.region == key.2
+                        && segment.offset < offset.saturating_add(length)
+                        && offset < segment.offset + segment.length
+                })
         })
+    }
+
+    /// **Whether a reader holds a byte of `[offset, offset + length)` of the region `key`**: a part handed out that
+    /// overlaps it, or any handle this table does not know (the reader a writer became holds the region whole).
+    fn read_in(&self, key: (u64, u64, u64), (offset, length): (u64, u64)) -> bool {
+        let Some(region) = self.regions.get(&key) else {
+            return false;
+        };
+        // (held while the handles are counted: each part holds the region once)
+        let live: Vec<_> = self
+            .parts
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let read = live.iter().any(|part| part.overlaps(offset, length))
+            || std::sync::Arc::strong_count(region) > 1 + live.len();
+        // what an ended reader read happens before the write this answer allows
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        read
     }
 
     /// Whether a move in flight holds the seat `slot` of `workspace`.
@@ -6931,6 +6963,7 @@ impl Drop for Transfers {
             .filter(|key| self.region_in_use(*key))
             .collect();
         for key in in_use {
+            self.parts.remove(&key);
             if let Some(region) = self.regions.remove(&key) {
                 std::mem::forget(region);
             }
@@ -10197,6 +10230,7 @@ impl TrustedModelTransport for InProcessAdapter {
         match ffi::call(function, || unregister(workspace, region)) {
             Ok(()) => {
                 self.transfers.regions.remove(&key);
+                self.transfers.parts.remove(&key);
                 Ok(())
             }
             // an uncertain answer keeps the memory: the device may still hold it
@@ -10359,7 +10393,8 @@ impl TrustedModelTransport for InProcessAdapter {
         &mut self,
         workspace: &SeatContextRepr,
         region: u64,
-    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::TransferRegion>> {
+        (offset, length): (u64, u64),
+    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::RegionPart>> {
         let function = GroupFunction::PollTransfer;
         workspace.admit(function)?;
         self.admit_seat_owner(
@@ -10370,26 +10405,23 @@ impl TrustedModelTransport for InProcessAdapter {
             function,
         )?;
         let key = (workspace.model.0.raw, workspace.model.0.generation, region);
-        // a region lent to a writer is shared with no reader until the writer ends
-        let lent = self
+        let refused = |status| PluginRefusal::PluginRefused { function, status };
+        let held = self
             .transfers
             .regions
             .get(&key)
-            .is_some_and(|held| held.has_writer());
-        if lent || self.transfers.export_into(key) {
-            return Err(PluginRefusal::PluginRefused {
-                function,
-                status: crate::plugin::status::Status::BUSY,
-            });
+            .ok_or(refused(crate::plugin::status::Status::INVALID))?;
+        // a region lent to a writer is shared with no reader until the writer ends
+        if held.has_writer() || self.transfers.export_into(key, (offset, length)) {
+            return Err(refused(crate::plugin::status::Status::BUSY));
         }
-        self.transfers
-            .regions
-            .get(&key)
-            .cloned()
-            .ok_or(PluginRefusal::PluginRefused {
-                function,
-                status: crate::plugin::status::Status::INVALID,
-            })
+        let part = crate::plugin::ffi::RegionPart::of(held, offset, length)
+            .map(std::sync::Arc::new)
+            .ok_or(refused(crate::plugin::status::Status::INVALID))?;
+        let parts = self.transfers.parts.entry(key).or_default();
+        parts.retain(|part| part.strong_count() > 0);
+        parts.push(std::sync::Arc::downgrade(&part));
+        Ok(part)
     }
 
     fn region_writer(

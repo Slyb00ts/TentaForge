@@ -979,6 +979,12 @@ pub trait FlowRuntime {
     /// during a 155K prefill moved at 0.13-0.25 GB/s for 20 s, against 6 GB/s after it). Nothing by default.
     fn note_prompts_writing(&self, _writing: bool) {}
 
+    /// **What the decode gap leaves beside a round** (the driver's word before [`Self::move_tiers`]): the time the serve loop
+    /// may take at this boundary with no running client's wait past its gap, `None` where nobody waits to decode or the
+    /// backend states no gap. The copies made ahead of need for prompts nobody came back for stay within it. Nothing by
+    /// default.
+    fn note_gap_left(&self, _left: Option<std::time::Duration>) {}
+
     /// **Moves the imports coming back in windows on at any turn** (ABI 60, AMD's 226K disk restore of 2026-11-18):
     /// collects the moves that finished and moves every open chain on, so a chain is not held to the round boundaries of
     /// the other clients. The default moves nothing.

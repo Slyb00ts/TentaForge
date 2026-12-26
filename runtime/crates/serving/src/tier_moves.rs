@@ -1,6 +1,6 @@
 // Description: Asynchronous tier moves (ABI 54 group 44, H1 of AMD's tier-move design note of 2026-11-17): the chunks of host
 // memory a model's demotions land in, reserved and registered with its backend once at start, and the moves in flight.
-// Example: let segments = TierMoves::segments_for(&chunks, 600 << 20);
+// Example: let segments = moves.take(600 << 20, limits.max_segments);
 
 //! **A demotion that never stalls the serve loop.** An export of a cached prefix is enqueued at a round boundary over
 //! chunks of registered host memory ([`MOVE_CHUNK_BYTES`] each, the AMD agent's shape), polled at every boundary while the
@@ -13,17 +13,36 @@
 //! an export or an import only takes free chunks, and a move that finds too few is no move now (the request waits, the
 //! memory tier makes room). Nothing is registered or given back while serving: the chunks go with the executor.
 //!
-//! A chunk is free when no move writes it and no reader (the memory tier, the disk worker) holds it: the executor keeps
-//! only a weak reference to what it handed out, so a chunk comes back the moment the tier drops the image.
+//! **Images share a chunk** (ADR-0052 amendment of 2026-12-26): an export takes the grains ([`MOVE_GRAIN_BYTES`]) its image
+//! needs and no more, the gaps between other images first; a chunk lent to a writer (a disk read-back, a restage) is taken
+//! whole. A grain is free when no move writes it and no reader (the memory tier, the disk worker) holds it: the executor
+//! keeps only a weak reference to what it handed out, so an image's grains come back the moment the tier drops the image,
+//! whatever its neighbours in the chunk do.
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tenta_device::plugin::ffi::TransferRegion;
+use tenta_device::plugin::ffi::{RegionPart, TransferRegion};
 use tenta_device::plugin::repr::TransferSegmentRepr;
 
 /// **The size of one chunk of a model's move pool** (the AMD agent's shape of 2026-11-17): 256 MiB, registered once; a
 /// 7.7 GB image is 31 of them, and 64 segments a move cover images to 16 GiB.
 pub const MOVE_CHUNK_BYTES: u64 = 256 << 20;
+
+/// **The least piece of a chunk an image takes** (2026-12-26): 1 MiB, a multiple of every page a backend aligns its segments
+/// to. Images held whole chunks before it: the tier of Qwen4-35B-A3B on one RTX 3090 had places for 120 chats whatever
+/// their length, 256 MiB for a chat of 80.
+pub const MOVE_GRAIN_BYTES: u64 = 1 << 20;
+
+/// The grains of a chunk, one bit each in a [`Grains`].
+const CHUNK_GRAINS: u32 = (MOVE_CHUNK_BYTES / MOVE_GRAIN_BYTES) as u32;
+
+/// **The host memory an exported image of `bytes` holds in the pool**: whole grains.
+#[must_use]
+pub(crate) const fn held_in_grains(bytes: u64) -> u64 {
+    bytes
+        .div_ceil(MOVE_GRAIN_BYTES)
+        .saturating_mul(MOVE_GRAIN_BYTES)
+}
 
 /// **Why a reservation holds less than the tier's share.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,29 +293,103 @@ pub(crate) struct Ended {
     pub(crate) window: Option<u64>,
     pub(crate) positions: usize,
     pub(crate) image_bytes: u64,
-    pub(crate) chunks: Vec<u64>,
+    pub(crate) pieces: Vec<TransferSegmentRepr>,
     pub(crate) took: Duration,
     pub(crate) class: MoveClass,
+}
+
+/// **Grains of one chunk**, a bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Grains([u64; (CHUNK_GRAINS / 64) as usize]);
+
+impl Grains {
+    const ALL: Self = Self([u64::MAX; (CHUNK_GRAINS / 64) as usize]);
+
+    /// The grains `[offset, offset + length)` of a chunk touches.
+    fn of(offset: u64, length: u64) -> Self {
+        let first = (offset / MOVE_GRAIN_BYTES).min(u64::from(CHUNK_GRAINS)) as u32;
+        let end = offset
+            .saturating_add(length)
+            .div_ceil(MOVE_GRAIN_BYTES)
+            .min(u64::from(CHUNK_GRAINS)) as u32;
+        let mut grains = Self::default();
+        for (word, start) in grains.0.iter_mut().zip((0..CHUNK_GRAINS).step_by(64)) {
+            let (from, to) = (first.max(start) - start, end.max(start) - start);
+            let below = |bit: u32| 1_u64.checked_shl(bit).map_or(u64::MAX, |one| one - 1);
+            *word = below(to) & !below(from);
+        }
+        grains
+    }
+
+    fn with(mut self, other: Self) -> Self {
+        for (word, more) in self.0.iter_mut().zip(other.0) {
+            *word |= more;
+        }
+        self
+    }
+
+    fn without(mut self, other: Self) -> Self {
+        for (word, less) in self.0.iter_mut().zip(other.0) {
+            *word &= !less;
+        }
+        self
+    }
+
+    /// The runs of grains, `(first, count)`, in order.
+    fn runs(self) -> Vec<(u32, u32)> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let bits = (self.0.into_iter()).flat_map(|word| (0..64).map(move |bit| word >> bit & 1));
+        for (grain, bit) in (0..CHUNK_GRAINS).zip(bits) {
+            if bit == 0 {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count == grain => *count += 1,
+                _ => runs.push((grain, 1)),
+            }
+        }
+        runs
+    }
 }
 
 /// One registered chunk, [`MOVE_CHUNK_BYTES`] long.
 #[derive(Debug)]
 struct Chunk {
     id: u64,
-    /// A move in flight writes or reads it.
-    moving: bool,
-    /// What the executor handed a reader, to know when the reader let go.
-    readers: Option<Weak<TransferRegion>>,
+    /// The grains moves in flight write.
+    moving: Grains,
+    /// What the executor handed its readers and where each part starts, to know when a reader let go.
+    readers: Vec<(Grains, u64, Weak<RegionPart>)>,
+    /// The writer the whole chunk was lent to, until it ends.
+    writer: Option<Weak<TransferRegion>>,
 }
 
 impl Chunk {
-    /// No move holds it and no reader does (the backend's own reference is the one left).
-    fn free(&self) -> bool {
-        !self.moving
-            && self
-                .readers
-                .as_ref()
-                .is_none_or(|readers| readers.strong_count() <= 1)
+    const fn new(id: u64) -> Self {
+        Self {
+            id,
+            moving: Grains([0; (CHUNK_GRAINS / 64) as usize]),
+            readers: Vec::new(),
+            writer: None,
+        }
+    }
+
+    /// The grains no move writes and no reader or writer holds.
+    fn free(&self) -> Grains {
+        // (the backend's own reference is the one left once a writer and the reader it became let go)
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|region| region.strong_count() > 1)
+        {
+            return Grains::default();
+        }
+        self.readers
+            .iter()
+            .filter(|(_, _, part)| part.strong_count() > 0)
+            .fold(Grains::ALL.without(self.moving), |free, (held, _, _)| {
+                free.without(*held)
+            })
     }
 }
 
@@ -307,8 +400,8 @@ struct Live {
     handle: u64,
     positions: usize,
     image_bytes: u64,
-    /// The chunks it lands in, by their place in the pool, in image order.
-    chunks: Vec<u64>,
+    /// The pieces it lands in, in image order.
+    pieces: Vec<TransferSegmentRepr>,
     /// The seat an import writes.
     slot: Option<u32>,
     /// The seat a seat image's export reads.
@@ -318,7 +411,7 @@ struct Live {
     /// Why it is made.
     class: MoveClass,
     /// The regions an import reads, held so the tier giving the image up frees no chunk under the move.
-    _held: Vec<Arc<TransferRegion>>,
+    _held: Vec<Arc<RegionPart>>,
     started: Instant,
 }
 
@@ -386,11 +479,7 @@ impl TierMoves {
                 }
                 let registering = Instant::now();
                 match register_retrying(region, &mut register) {
-                    Ok(id) => self.chunks.push(Chunk {
-                        id,
-                        moving: false,
-                        readers: None,
-                    }),
+                    Ok(id) => self.chunks.push(Chunk::new(id)),
                     Err(text) => {
                         cut_by = Some(MovePoolCut::Refused);
                         refused = Some(text);
@@ -451,11 +540,7 @@ impl TierMoves {
                 answer = lend(MOVE_CHUNK_BYTES);
             }
             match answer {
-                Ok(id) => self.chunks.push(Chunk {
-                    id,
-                    moving: false,
-                    readers: None,
-                }),
+                Ok(id) => self.chunks.push(Chunk::new(id)),
                 Err(text) => {
                     cut_by = Some(MovePoolCut::Refused);
                     refused = Some(text);
@@ -506,14 +591,22 @@ impl TierMoves {
             .any(|live| live.slot.is_none() && live.seat_export.is_none() && live.handle == handle)
     }
 
-    /// Records a seat image's export the backend accepted from `slot` into `chunks`.
+    /// The ticket of the prefix export in flight of `handle`.
+    pub(crate) fn export_of(&self, handle: u64) -> Option<u64> {
+        self.live
+            .iter()
+            .find(|live| live.slot.is_none() && live.seat_export.is_none() && live.handle == handle)
+            .map(|live| live.ticket)
+    }
+
+    /// Records a seat image's export the backend accepted from `slot` into `pieces`.
     pub(crate) fn start_seat_export(
         &mut self,
         ticket: u64,
         slot: u32,
         positions: usize,
         image_bytes: u64,
-        chunks: Vec<u64>,
+        pieces: Vec<TransferSegmentRepr>,
         class: MoveClass,
     ) {
         self.live.push(Live {
@@ -521,7 +614,7 @@ impl TierMoves {
             handle: 0,
             positions,
             image_bytes,
-            chunks,
+            pieces,
             slot: None,
             seat_export: Some(slot),
             window: None,
@@ -548,60 +641,118 @@ impl TierMoves {
         self.chunks.len()
     }
 
-    /// The chunks free now.
+    /// The chunks nothing holds a grain of now.
     pub(crate) fn free_chunks(&self) -> usize {
-        self.chunks.iter().filter(|chunk| chunk.free()).count()
+        self.chunks
+            .iter()
+            .filter(|chunk| chunk.free() == Grains::ALL)
+            .count()
     }
 
-    /// **Takes free chunks for an image of `image_bytes`**, all or none: the ids (marked moving), or `None` for an image
-    /// larger than `most_segments` chunks or more than the pool has free now (a move short of chunks is no move now:
-    /// nothing is registered for it).
-    pub(crate) fn take(&mut self, image_bytes: u64, most_segments: u64) -> Option<Vec<u64>> {
-        let need = image_bytes.div_ceil(MOVE_CHUNK_BYTES);
-        if image_bytes == 0 || need > most_segments {
+    /// **Takes free grains for an image of `image_bytes`**, all or none: the pieces in image order (marked moving), every one
+    /// whole grains but the last, or `None` for an image in more than `most_segments` pieces or larger than what the pool has
+    /// free now (a move short of room is no move now: nothing is registered for it).
+    ///
+    /// Whole chunks for whole chunks of the image; what is left over goes into the gaps of chunks already in use, the
+    /// smallest that holds it or else the largest first, and only then into a fresh chunk, so the chunks a lend needs whole
+    /// stay whole.
+    pub(crate) fn take(
+        &mut self,
+        image_bytes: u64,
+        most_segments: u64,
+    ) -> Option<Vec<TransferSegmentRepr>> {
+        if image_bytes == 0 {
             return None;
         }
-        let need = usize::try_from(need).ok()?;
-        if self.free_chunks() < need {
+        let mut need = image_bytes.div_ceil(MOVE_GRAIN_BYTES);
+        let mut whole: Vec<usize> = Vec::new();
+        let mut gaps: Vec<(usize, u32, u32)> = Vec::new();
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let free = chunk.free();
+            if free == Grains::ALL {
+                whole.push(index);
+            } else {
+                gaps.extend(
+                    free.runs()
+                        .into_iter()
+                        .map(|(first, count)| (index, first, count)),
+                );
+            }
+        }
+        let mut taken: Vec<(usize, u32, u32)> = Vec::new();
+        let mut whole = whole.into_iter();
+        while need >= u64::from(CHUNK_GRAINS)
+            && let Some(index) = whole.next()
+        {
+            taken.push((index, 0, CHUNK_GRAINS));
+            need -= u64::from(CHUNK_GRAINS);
+        }
+        gaps.sort_by_key(|(_, _, count)| *count);
+        while need > 0 {
+            let at = gaps.partition_point(|(_, _, count)| u64::from(*count) < need);
+            let (index, first, count) = if at < gaps.len() {
+                gaps.remove(at)
+            } else if let Some(index) = whole.next() {
+                (index, 0, CHUNK_GRAINS)
+            } else {
+                gaps.pop()?
+            };
+            let used = u32::try_from(need).map_or(count, |need| need.min(count));
+            taken.push((index, first, used));
+            need -= u64::from(used);
+        }
+        if taken.len() as u64 > most_segments {
             return None;
         }
-        let mut taken = Vec::with_capacity(need);
-        for chunk in &mut self.chunks {
-            if taken.len() == need {
-                break;
-            }
-            if chunk.free() {
-                chunk.moving = true;
-                chunk.readers = None;
-                taken.push(chunk.id);
-            }
-        }
-        Some(taken)
-    }
-
-    /// Gives back chunks taken for a move that was not enqueued.
-    pub(crate) fn untake(&mut self, ids: &[u64]) {
-        for chunk in &mut self.chunks {
-            if ids.contains(&chunk.id) {
-                chunk.moving = false;
-            }
-        }
-    }
-
-    /// **The segments an image of `image_bytes` lands in over `ids`**, in order: every chunk whole but the last.
-    pub(crate) fn segments_for(ids: &[u64], image_bytes: u64) -> Vec<TransferSegmentRepr> {
         let mut left = image_bytes;
-        ids.iter()
-            .map(|id| {
-                let length = left.min(MOVE_CHUNK_BYTES);
-                left -= length;
-                TransferSegmentRepr {
-                    region: *id,
-                    offset: 0,
-                    length,
-                }
-            })
-            .collect()
+        let mut pieces = Vec::with_capacity(taken.len());
+        for (index, first, count) in taken {
+            let chunk = self.chunks.get_mut(index)?;
+            let (offset, held) = (
+                u64::from(first) * MOVE_GRAIN_BYTES,
+                u64::from(count) * MOVE_GRAIN_BYTES,
+            );
+            chunk.moving = chunk.moving.with(Grains::of(offset, held));
+            chunk.readers.retain(|(_, _, part)| part.strong_count() > 0);
+            // (a chunk with a free grain has no writer: the one it was lent to let go)
+            chunk.writer = None;
+            let length = left.min(held);
+            left -= length;
+            pieces.push(TransferSegmentRepr {
+                region: chunk.id,
+                offset,
+                length,
+            });
+        }
+        Some(pieces)
+    }
+
+    /// **The free chunks a lend of `bytes` takes**, each whole, all or none; `None` past `most` chunks. Held only once
+    /// [`Self::note_writer`] names their writers.
+    pub(crate) fn whole_chunks_for(&self, bytes: u64, most: u64) -> Option<Vec<u64>> {
+        let need = bytes.div_ceil(MOVE_CHUNK_BYTES);
+        if bytes == 0 || need > most {
+            return None;
+        }
+        let free: Vec<u64> = (self.chunks.iter())
+            .filter(|chunk| chunk.free() == Grains::ALL)
+            .map(|chunk| chunk.id)
+            .take(usize::try_from(need).ok()?)
+            .collect();
+        (free.len() as u64 == need).then_some(free)
+    }
+
+    /// Gives back pieces taken for a move that was not enqueued, or that ended.
+    pub(crate) fn untake(&mut self, pieces: &[TransferSegmentRepr]) {
+        for piece in pieces {
+            if let Some(chunk) = self
+                .chunks
+                .iter_mut()
+                .find(|chunk| chunk.id == piece.region)
+            {
+                chunk.moving = chunk.moving.without(Grains::of(piece.offset, piece.length));
+            }
+        }
     }
 
     /// The next ticket.
@@ -617,7 +768,7 @@ impl TierMoves {
         handle: u64,
         positions: usize,
         image_bytes: u64,
-        chunks: Vec<u64>,
+        pieces: Vec<TransferSegmentRepr>,
         class: MoveClass,
     ) {
         self.live.push(Live {
@@ -625,7 +776,7 @@ impl TierMoves {
             handle,
             positions,
             image_bytes,
-            chunks,
+            pieces,
             slot: None,
             seat_export: None,
             window: None,
@@ -635,23 +786,22 @@ impl TierMoves {
         });
     }
 
-    /// Records an import of `class` the backend accepted into `slot`, reading `held` (the image's own chunks, `chunks`
-    /// their ids); `window` is where an import window short of the image's end starts (ABI 60), `None` for a whole image
+    /// Records an import of `class` the backend accepted into `slot`, reading `held` (the image's own parts of the pool,
+    /// read in place: nothing here takes them); `window` is where an import window short of the image's end starts (ABI 60), `None` for a whole image
     /// or a chain's last window.
     pub(crate) fn start_import(
         &mut self,
         ticket: u64,
         (slot, class): (u32, MoveClass),
         (positions, image_bytes, window): (usize, u64, Option<u64>),
-        chunks: Vec<u64>,
-        held: Vec<Arc<TransferRegion>>,
+        held: Vec<Arc<RegionPart>>,
     ) {
         self.live.push(Live {
             ticket,
             handle: 0,
             positions,
             image_bytes,
-            chunks: Vec::new(),
+            pieces: Vec::new(),
             slot: Some(slot),
             seat_export: None,
             window,
@@ -659,21 +809,23 @@ impl TierMoves {
             _held: held,
             started: Instant::now(),
         });
-        // the import's chunks are the tier's, read in place: nothing here takes them
-        drop(chunks);
     }
 
-    /// **The pool's id of `region`**, a chunk this pool handed a reader; `None` for memory it never registered.
-    pub(crate) fn id_of(&self, region: &Arc<TransferRegion>) -> Option<u64> {
-        self.chunks
-            .iter()
-            .find(|chunk| {
-                chunk
-                    .readers
-                    .as_ref()
-                    .is_some_and(|readers| std::ptr::eq(readers.as_ptr(), Arc::as_ptr(region)))
-            })
-            .map(|chunk| chunk.id)
+    /// **Where `part` lies in the pool**, its chunk's id and its first byte there; `None` for memory it never handed out.
+    pub(crate) fn place_of(&self, part: &Arc<RegionPart>) -> Option<(u64, u64)> {
+        self.chunks.iter().find_map(|chunk| {
+            // (the reader a writer became holds its whole chunk)
+            let written = (chunk.writer.as_ref())
+                .is_some_and(|region| part.is_in(region))
+                .then_some(0);
+            chunk
+                .readers
+                .iter()
+                .find(|(_, _, held)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(part)))
+                .map(|(_, offset, _)| *offset)
+                .or(written)
+                .map(|offset| (chunk.id, offset))
+        })
     }
 
     /// Whether an import into `slot` is in flight.
@@ -711,7 +863,7 @@ impl TierMoves {
     pub(crate) fn finish(&mut self, ticket: u64) -> Option<Ended> {
         let at = self.live.iter().position(|live| live.ticket == ticket)?;
         let live = self.live.swap_remove(at);
-        self.untake(&live.chunks);
+        self.untake(&live.pieces);
         Some(Ended {
             handle: live.handle,
             slot: live.slot,
@@ -719,16 +871,24 @@ impl TierMoves {
             window: live.window,
             positions: live.positions,
             image_bytes: live.image_bytes,
-            chunks: live.chunks,
+            pieces: live.pieces,
             took: live.started.elapsed(),
             class: live.class,
         })
     }
 
-    /// Notes the reader a chunk was handed to.
-    pub(crate) fn note_reader(&mut self, id: u64, region: &Arc<TransferRegion>) {
+    /// Notes the reader `part`, from `offset` of the chunk `id`, was handed to.
+    pub(crate) fn note_reader(&mut self, id: u64, offset: u64, part: &Arc<RegionPart>) {
         if let Some(chunk) = self.chunks.iter_mut().find(|chunk| chunk.id == id) {
-            chunk.readers = Some(Arc::downgrade(region));
+            let grains = Grains::of(offset, part.len());
+            chunk.readers.push((grains, offset, Arc::downgrade(part)));
+        }
+    }
+
+    /// Notes the writer the whole chunk `id` was lent to.
+    pub(crate) fn note_writer(&mut self, id: u64, region: &Arc<TransferRegion>) {
+        if let Some(chunk) = self.chunks.iter_mut().find(|chunk| chunk.id == id) {
+            chunk.writer = Some(Arc::downgrade(region));
         }
     }
 }
@@ -742,57 +902,165 @@ mod tests {
     fn pool_of(count: u64) -> TierMoves {
         let mut moves = TierMoves::default();
         for id in 1..=count {
-            moves.chunks.push(Chunk {
-                id,
-                moving: false,
-                readers: None,
-            });
+            moves.chunks.push(Chunk::new(id));
         }
         moves
     }
 
-    /// **A chunk comes back when its reader lets go** (ABI 54): an image of 600 MiB takes three chunks (two whole, the last
-    /// in part); while a move or a reader holds a chunk it is not taken again; once the reader drops it, it is.
+    /// `(region, offset, length)` of each piece, in MiB.
+    fn places(pieces: &[TransferSegmentRepr]) -> Vec<(u64, u64, u64)> {
+        (pieces.iter())
+            .map(|piece| (piece.region, piece.offset >> 20, piece.length >> 20))
+            .collect()
+    }
+
+    /// A reader's part of `length` MiB, as the adapter shares it.
+    fn part_of(length: u64) -> Arc<RegionPart> {
+        let region = TransferRegion::zeroed(length << 20).expect("a region");
+        Arc::new(RegionPart::whole(region))
+    }
+
+    /// **Images of mixed sizes share the pool, and each gives back its own grains and no other's** (ADR-0052 amendment of
+    /// 2026-12-26): beside an image of 600 MiB (two chunks and 88 MiB of a third) one of 100 lies behind it in the third
+    /// chunk; one of 3 goes into the smallest gap; the first one's end frees its two chunks whole while its neighbours'
+    /// grains stay held; a move that ended (its reader not yet noted) frees what it wrote alone; an image larger than any one
+    /// gap takes several; nothing is taken twice, and the last image out leaves every chunk whole.
+    ///
+    /// **Mutation.** Free a chunk with its first image, take a gap a reader holds, or open a fresh chunk beside a gap that
+    /// fits: a row moves.
+    #[test]
+    fn images_share_chunks_and_give_back_their_own_grains() {
+        let mut moves = pool_of(4);
+        let note = |moves: &mut TierMoves, pieces: &[TransferSegmentRepr]| {
+            moves.untake(pieces);
+            (pieces.iter())
+                .map(|piece| {
+                    let part = part_of(held_in_grains(piece.length) >> 20);
+                    moves.note_reader(piece.region, piece.offset, &part);
+                    part
+                })
+                .collect::<Vec<_>>()
+        };
+        let large = moves.take(600 << 20, 64).expect("a large image");
+        assert_eq!(places(&large), vec![(1, 0, 256), (2, 0, 256), (3, 0, 88)]);
+        // (100 MiB and a byte: 101 grains, the last nearly empty)
+        let middle = moves.take((100 << 20) + 1, 64).expect("a middle image");
+        assert_eq!(places(&middle), vec![(3, 88, 100)]);
+        assert_eq!(middle[0].length, (100 << 20) + 1);
+        assert_eq!(moves.free_chunks(), 1);
+        let held_large = note(&mut moves, &large);
+        let held_middle = note(&mut moves, &middle);
+        assert_eq!(moves.place_of(&held_middle[0]), Some((3, 88 << 20)));
+        assert_eq!(moves.place_of(&part_of(1)), None);
+        // the smallest gap that fits, not the fresh chunk
+        let small = moves.take(3 << 20, 64).expect("a small image");
+        assert_eq!(places(&small), vec![(3, 189, 3)]);
+        // the first image goes: its two chunks whole, its 88 grains of the third, the neighbours' still held
+        drop(held_large);
+        assert_eq!(moves.free_chunks(), 3);
+        let again = moves.take(80 << 20, 64).expect("an image in the gap");
+        assert_eq!(places(&again), vec![(3, 0, 80)]);
+        // the small move ends in the middle of the chunk with its neighbours held: its grains alone come back
+        moves.untake(&small);
+        let next = moves.take(64 << 20, 64).expect("the chunk's end");
+        assert_eq!(places(&next), vec![(3, 189, 64)]);
+        moves.untake(&next);
+        // three whole chunks and the two gaps left of the third: 768 + 67 + 8 MiB
+        assert!(moves.take((843 << 20) + 1, 64).is_none());
+        assert!(
+            moves.take(843 << 20, 4).is_none(),
+            "more pieces than a move may name"
+        );
+        let all = moves.take(843 << 20, 5).expect("every free grain");
+        assert_eq!(
+            places(&all),
+            vec![
+                (1, 0, 256),
+                (2, 0, 256),
+                (4, 0, 256),
+                (3, 189, 67),
+                (3, 80, 8)
+            ]
+        );
+        assert!(moves.take(1, 64).is_none(), "a grain was taken twice");
+        moves.untake(&all);
+        moves.untake(&again);
+        assert_eq!(moves.free_chunks(), 3);
+        drop(held_middle);
+        assert_eq!(moves.free_chunks(), 4);
+    }
+
+    /// **A lend takes whole chunks alone, and a writer's chunk holds no image beside it**: with an image of 1 MiB in one of
+    /// two chunks a lend of two is refused and one of one takes the other; lent, it is no image's until the writer and the
+    /// reader it becomes let go, and the reader's place is the chunk's start.
+    ///
+    /// **Mutation.** Lend a chunk with a held grain, or put an image beside a writer: a row moves.
+    #[test]
+    fn a_lend_takes_whole_chunks_alone() {
+        let mut moves = pool_of(2);
+        let image = moves.take(1 << 20, 64).expect("a small image");
+        assert_eq!(moves.whole_chunks_for(MOVE_CHUNK_BYTES + 1, 64), None);
+        assert_eq!(moves.whole_chunks_for(MOVE_CHUNK_BYTES, 64), Some(vec![2]));
+        let mut backend = Arc::new(TransferRegion::zeroed(4096).expect("a region"));
+        let writer = tenta_device::plugin::ffi::RegionWriter::lend(&mut backend).expect("lent");
+        moves.note_writer(2, writer.region().expect("the writer's region"));
+        assert_eq!(moves.whole_chunks_for(1, 64), None);
+        assert!(moves.take(256 << 20, 64).is_none());
+        let reader = writer.into_shared();
+        assert_eq!(moves.place_of(&reader), Some((2, 0)));
+        assert_eq!(moves.free_chunks(), 0);
+        drop(reader);
+        assert_eq!(moves.whole_chunks_for(1, 64), Some(vec![2]));
+        moves.untake(&image);
+        assert_eq!(moves.whole_chunks_for(2 * MOVE_CHUNK_BYTES, 1), None);
+        assert_eq!(
+            moves.whole_chunks_for(2 * MOVE_CHUNK_BYTES, 2),
+            Some(vec![1, 2])
+        );
+    }
+
+    /// **A chunk comes back when its reader lets go** (ABI 54): an image of 600 MiB takes two chunks whole and a part of a
+    /// third; while a move or a reader holds a grain it is not taken again; once the reader drops it, it is.
     ///
     /// **Mutation.** Count a held chunk as free, or cut the last segment whole: a row below moves.
     #[test]
     fn a_chunk_comes_back_when_its_reader_lets_go() {
         let mut moves = pool_of(4);
         let taken = moves.take(600 << 20, 64).expect("an image that fits");
-        assert_eq!(taken, vec![1, 2, 3]);
-        let segments = TierMoves::segments_for(&taken, 600 << 20);
-        assert_eq!(
-            segments
-                .iter()
-                .map(|segment| segment.length)
-                .collect::<Vec<_>>(),
-            vec![256 << 20, 256 << 20, 88 << 20]
-        );
+        assert_eq!(places(&taken), vec![(1, 0, 256), (2, 0, 256), (3, 0, 88)]);
         let ticket = moves.ticket();
-        moves.start(ticket, 7, 1024, 600 << 20, taken, MoveClass::Request);
+        moves.start(
+            ticket,
+            7,
+            1024,
+            600 << 20,
+            taken.clone(),
+            MoveClass::Request,
+        );
         // a background move yields: never beside a request's move, never the last one free
         assert!(!moves.admits(MoveClass::Background, 4));
         assert!(moves.admits(MoveClass::Request, 4));
         assert!(moves.moving(7));
-        assert_eq!(moves.take(1, 64), Some(vec![4]), "a moving chunk was taken");
-        moves.untake(&[4]);
+        let beside = moves.take(256 << 20, 64).expect("the chunk left");
+        assert_eq!(
+            places(&beside),
+            vec![(4, 0, 256)],
+            "a moving grain was taken"
+        );
+        moves.untake(&beside);
         let ended = moves.finish(ticket).expect("the move");
-        assert_eq!((ended.handle, ended.chunks), (7, vec![1, 2, 3]));
-        // the reader holds chunk 1 (the backend's reference and the reader's)
-        let backend = Arc::new(TransferRegion::zeroed(4096).expect("a region"));
-        let reader = Arc::clone(&backend);
-        moves.note_reader(1, &reader);
+        assert_eq!((ended.handle, ended.pieces), (7, taken));
+        // the reader holds the first grain of chunk 1
+        let reader = part_of(1);
+        moves.note_reader(1, 0, &reader);
         let reused = moves.take(1, 64).expect("a small image");
-        assert_ne!(reused, vec![1], "a chunk a reader holds was taken");
+        assert_eq!((reused[0].region, reused[0].offset), (1, 1 << 20));
         moves.untake(&reused);
         drop(reader);
-        let reused = moves.take(1, 64).expect("a small image");
-        assert_eq!(reused, vec![1], "a chunk its reader let go was not taken");
-        moves.untake(&reused);
+        assert_eq!(moves.free_chunks(), 4);
         assert!(moves.take(65 * MOVE_CHUNK_BYTES, 64).is_none());
         assert!(moves.admits(MoveClass::Background, 2));
         assert!(!moves.admits(MoveClass::Background, 1));
-        drop(backend);
     }
 
     /// **A chain's window never takes the last move while a request's move that is none waits** (AMD's review of
@@ -813,8 +1081,8 @@ mod tests {
         let class = MoveClass::Window;
         let (export, first, second) = (moves.ticket(), moves.ticket(), moves.ticket());
         moves.start(export, 7, 64, 1, Vec::new(), class);
-        moves.start_import(first, (3, class), (0, 2, Some(0)), Vec::new(), Vec::new());
-        moves.start_import(second, (3, class), (64, 2, None), Vec::new(), Vec::new());
+        moves.start_import(first, (3, class), (0, 2, Some(0)), Vec::new());
+        moves.start_import(second, (3, class), (64, 2, None), Vec::new());
         assert_eq!(moves.tickets(), vec![export, first, second]);
         assert!(moves.finish(export).is_some());
         assert_eq!(
@@ -828,7 +1096,7 @@ mod tests {
         assert!(!moves.waits_for_an_earlier_window(second));
         // an import into another seat waits for nobody, nor does an export
         let (other, again) = (moves.ticket(), moves.ticket());
-        moves.start_import(other, (5, class), (64, 2, None), Vec::new(), Vec::new());
+        moves.start_import(other, (5, class), (64, 2, None), Vec::new());
         moves.start(again, 9, 64, 1, Vec::new(), class);
         assert!(!moves.waits_for_an_earlier_window(other));
         assert!(!moves.waits_for_an_earlier_window(again));
@@ -848,7 +1116,6 @@ mod tests {
                     ticket,
                     (1, MoveClass::Window),
                     (1024, 64 * MOVE_CHUNK_BYTES, Some(window * MOVE_CHUNK_BYTES)),
-                    Vec::new(),
                     Vec::new(),
                 );
             }
@@ -875,7 +1142,8 @@ mod tests {
         assert_eq!(moves.free_chunks(), 1, "the free chunk was taken");
         assert_eq!(moves.registered(), 4 * MOVE_CHUNK_BYTES);
         moves.untake(&three);
-        assert_eq!(moves.take(2 * MOVE_CHUNK_BYTES, 64), Some(vec![1, 2]));
+        let two = moves.take(2 * MOVE_CHUNK_BYTES, 64).expect("two chunks");
+        assert_eq!(places(&two), vec![(1, 0, 256), (2, 0, 256)]);
     }
 
     /// **A share asks for the whole chunks it holds, and a backend's bound cuts it, said by name**: 600 MiB is two chunks,
@@ -917,7 +1185,7 @@ mod tests {
             panic!("a pool already reserved registered again")
         });
         assert_eq!((again.reserved, again.chunks), (MOVE_CHUNK_BYTES, 1));
-        assert_eq!(moves.take(1, 64), Some(vec![1]));
+        assert_eq!(moves.whole_chunks_for(1, 64), Some(vec![1]));
         let mut refused = TierMoves::default();
         let pool = refused.reserve(MOVE_CHUNK_BYTES, u64::MAX, |_| Err("refused".to_owned()));
         assert_eq!(
@@ -962,7 +1230,7 @@ mod tests {
             panic!("a pool already reserved lent again")
         });
         assert_eq!((again.chunks, again.lent), (2, true));
-        assert_eq!(moves.take(1, 64), Some(vec![2]));
+        assert_eq!(moves.whole_chunks_for(1, 64), Some(vec![2]));
         let mut refused = TierMoves::default();
         let pool = refused.reserve_lent(MOVE_CHUNK_BYTES, u64::MAX, |_| Err("refused".to_owned()));
         assert_eq!(

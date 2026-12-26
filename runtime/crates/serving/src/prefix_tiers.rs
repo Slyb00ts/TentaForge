@@ -1649,6 +1649,8 @@ pub struct HostTiers {
     /// answers its entry and the image in the chunks, or `None`; and the entries whose copy failed, never copied again.
     restaged: (mpsc::Sender<Restaged>, mpsc::Receiver<Restaged>),
     no_restage: std::collections::BTreeSet<u64>,
+    /// The images of prompts nobody came back for yet ([`PrefixBlockTier::kept_a_first_turn`]).
+    first_turns: std::collections::BTreeSet<u64>,
     /// **The windows of images being read for an import in windows** (ABI 60), by (entry, offset): `None` while the read
     /// runs (the worker's for a file, a copying thread's for a heap image), then its bytes in the lent chunks or `None` for
     /// a read that failed, until the caller takes it ([`PrefixBlockTier::window_read`]).
@@ -1707,6 +1709,7 @@ impl HostTiers {
             chunk_streams: std::collections::BTreeSet::new(),
             restaged: mpsc::channel(),
             no_restage: std::collections::BTreeSet::new(),
+            first_turns: std::collections::BTreeSet::new(),
             windows: BTreeMap::new(),
             window_copies: mpsc::channel(),
             verifying: 0,
@@ -1956,6 +1959,14 @@ impl HostTiers {
         self.restored
     }
 
+    /// **A request reads `entry`**: a use, and somebody came back for it. The cache's own questions ([`PrefixBlockTier::holds`],
+    /// asked of an image every time its page may go) are uses alone: they made every first turn's image one that stays, and a
+    /// full tier took no other (found by `a_full_tier_gives_its_oldest_image_for_the_next_pages_copy`).
+    fn read(&mut self, entry: u64) {
+        self.first_turns.remove(&entry);
+        self.touch(entry);
+    }
+
     fn touch(&mut self, entry: u64) {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
@@ -2002,6 +2013,7 @@ impl HostTiers {
             return;
         };
         let _removed = self.index.remove(entry);
+        self.first_turns.remove(&entry);
         if self.by_key.get(&held.key) == Some(&entry) {
             self.by_key.remove(&held.key);
         }
@@ -2116,39 +2128,68 @@ impl HostTiers {
         Left::Gone
     }
 
-    /// **Lets go of `bytes` of a move pool's chunks at once, where the images that hold them can leave memory at once**
-    /// ([`PrefixBlockTier::give_chunks`]): the least recently used images that live in chunks, never one on its way to
-    /// the disk or awaited by a read, each asked to leave as the budget's own room-making asks it. An image that goes
-    /// down to the disk gives its chunks when the write lands, not now, so the next is asked; an image the disk holds
-    /// back ends the giving.
-    fn give_chunks_now(&mut self, bytes: u64) {
-        let mut given = 0_u64;
-        for _ in 0..=self.entries.len() {
-            if given >= bytes {
-                return;
+    /// **Lets go of `bytes` of a move pool's whole chunks, where the images that hold them can leave memory**
+    /// ([`PrefixBlockTier::give_chunks`]). Images share a chunk (ADR-0052 amendment of 2026-12-26), and one comes back whole
+    /// only with its last image: the chunk whose latest use lies furthest back gives all of its images, then the next one,
+    /// never a chunk with an image awaited by a read. Each image is asked to leave as the budget's own room-making asks it;
+    /// an image the disk holds back ends the giving. `coming` counts a chunk whose images are all on their way to the disk
+    /// as given (a read that waits); else it is not, since it comes when the writes land, and the next chunk is asked.
+    fn give_chunks_now(&mut self, bytes: u64, coming: bool) {
+        #[derive(Default)]
+        struct Chunk {
+            length: u64,
+            used: u64,
+            awaited: bool,
+            images: Vec<u64>,
+        }
+        let chunks = |tiers: &Self| {
+            let mut chunks: BTreeMap<usize, Chunk> = BTreeMap::new();
+            for (entry, held) in &tiers.entries {
+                let Some(image) = held.memory.as_ref() else {
+                    continue;
+                };
+                for part in image.regions() {
+                    let (key, length) = part.home();
+                    let chunk = chunks.entry(key).or_default();
+                    chunk.length = length;
+                    chunk.used = chunk.used.max(held.used);
+                    chunk.awaited |=
+                        (held.awaited).is_some_and(|since| since.elapsed() <= PREFETCH_PATIENCE);
+                    // (one on its way to the disk leaves with its write)
+                    if !held.spilling {
+                        chunk.images.push(*entry);
+                    }
+                }
             }
-            let Some((victim, held_bytes)) = self
-                .oldest(|held| {
-                    held.memory
-                        .as_ref()
-                        .is_some_and(|image| image.in_regions_held())
-                        && !held.spilling
-                        && held
-                            .awaited
-                            .is_none_or(|since| since.elapsed() > PREFETCH_PATIENCE)
-                })
-                .and_then(|victim| {
-                    let image = self.entries.get(&victim)?.memory.as_ref()?;
-                    Some((victim, image.held_bytes() as u64))
-                })
+            chunks
+        };
+        let staying = |chunks: &BTreeMap<usize, Chunk>| -> u64 {
+            (chunks.values())
+                .filter(|chunk| !coming || !chunk.images.is_empty())
+                .map(|chunk| chunk.length)
+                .fold(0, u64::saturating_add)
+        };
+        let mut held = chunks(self);
+        let target = if coming {
+            // what is on its way already is part of what was asked for
+            let all: u64 = held.values().map(|chunk| chunk.length).sum();
+            all.saturating_sub(bytes)
+        } else {
+            staying(&held).saturating_sub(bytes)
+        };
+        while staying(&held) > target {
+            let Some(chunk) = (held.values())
+                .filter(|chunk| !chunk.awaited && !chunk.images.is_empty())
+                .min_by_key(|chunk| chunk.used)
             else {
                 return;
             };
-            match self.leave_memory(victim) {
-                Left::Gone => given = given.saturating_add(held_bytes),
-                Left::OnItsWay => {}
-                Left::HeldBack | Left::Unknown => return,
+            for victim in chunk.images.clone() {
+                if matches!(self.leave_memory(victim), Left::HeldBack | Left::Unknown) {
+                    return;
+                }
             }
+            held = chunks(self);
         }
     }
 
@@ -2316,7 +2357,7 @@ impl HostTiers {
                     held.awaited = Some(Instant::now());
                     held.memory = Some(Arc::new(image));
                     self.counts.loaded = self.counts.loaded.saturating_add(1);
-                    self.touch(entry);
+                    self.read(entry);
                     // a persistent row learns of the use from the writer, whose manifest it is
                     if self.persistent
                         && let (Some(worker), Some(held)) = (&self.worker, self.entries.get(&entry))
@@ -2972,6 +3013,44 @@ impl PrefixBlockTier for HostTiers {
         moving
     }
 
+    fn place_for_a_first_turn(&mut self, bytes: u64) -> bool {
+        self.drain();
+        let over = (self.memory_staying().saturating_add(bytes)).saturating_sub(self.memory_budget);
+        if over == 0 {
+            return true;
+        }
+        let mut goes: Vec<(u64, u64, u64)> = (self.first_turns.iter())
+            .filter_map(|entry| {
+                let held = self.entries.get(entry)?;
+                let free = !held.spilling
+                    && (held.awaited).is_none_or(|since| since.elapsed() > PREFETCH_PATIENCE);
+                let image = held.memory.as_ref().filter(|_| free)?;
+                Some((held.used, *entry, image.held_bytes() as u64))
+            })
+            .collect();
+        if goes.iter().map(|(.., held)| held).sum::<u64>() < over {
+            return false;
+        }
+        goes.sort_unstable();
+        let mut given = 0_u64;
+        for (_, victim, held) in goes {
+            if given >= over {
+                break;
+            }
+            if matches!(self.leave_memory(victim), Left::HeldBack | Left::Unknown) {
+                return false;
+            }
+            given = given.saturating_add(held);
+        }
+        true
+    }
+
+    fn kept_a_first_turn(&mut self, key: &BlockKey) {
+        if let Some(entry) = self.by_key.get(key) {
+            self.first_turns.insert(*entry);
+        }
+    }
+
     fn keeps_whole(&mut self, entry: &TierEntry, image_bytes: u64) -> bool {
         self.drain();
         let positions = entry.positions();
@@ -2997,7 +3076,7 @@ impl PrefixBlockTier for HostTiers {
         self.make_memory_room();
     }
 
-    fn chunks_short(&mut self, entry: u64, bytes: u64) {
+    fn chunks_short(&mut self, entry: u64, bytes: u64, short: u64) {
         self.drain();
         // a heap image waiting for chunks is kept while it waits, and its own bytes need no room: they leave the heap once
         // copied into the chunks
@@ -3014,6 +3093,7 @@ impl PrefixBlockTier for HostTiers {
             _ => 0,
         };
         self.make_memory_room_under(self.memory_budget.saturating_sub(bytes).saturating_add(own));
+        self.give_chunks_now(short, true);
     }
 
     fn would_keep(&mut self, entry: &TierEntry, image_bytes: u64) -> bool {
@@ -3039,7 +3119,7 @@ impl PrefixBlockTier for HostTiers {
 
     fn give_chunks(&mut self, bytes: u64) {
         self.drain();
-        self.give_chunks_now(bytes);
+        self.give_chunks_now(bytes, false);
     }
 
     fn restage_wanted(&mut self, entry: u64) -> Option<u64> {
@@ -3275,7 +3355,7 @@ impl PrefixBlockTier for HostTiers {
                 if spawned.is_ok() {
                     held.loading = Some(Instant::now());
                     held.awaited = Some(Instant::now());
-                    self.touch(entry);
+                    self.read(entry);
                     return TierFetch::Pending;
                 }
                 self.no_restage.insert(entry);
@@ -3287,7 +3367,7 @@ impl PrefixBlockTier for HostTiers {
             // request waited
             held.awaited = Some(Instant::now());
             self.counts.memory_hits = self.counts.memory_hits.saturating_add(1);
-            self.touch(entry);
+            self.read(entry);
             return TierFetch::Ready(image);
         }
         // **a slow read is never given up with its entry** (AMD's lost-session cell of 2026-11-17: a read timed out behind
@@ -3425,7 +3505,7 @@ impl PrefixBlockTier for HostTiers {
             for offset in offsets {
                 self.windows.insert((entry, offset), None);
             }
-            self.touch(entry);
+            self.read(entry);
         }
         started
     }
@@ -3663,12 +3743,13 @@ mod tests {
     /// **Mutation.** Take the least recently used image whatever it lives in: the heap image is dropped.
     #[test]
     fn chunks_are_given_by_the_images_that_live_in_chunks() {
-        use tenta_device::plugin::ffi::TransferRegion;
+        use tenta_device::plugin::ffi::{RegionPart, TransferRegion};
         let mut tiers = HostTiers::open(TierBudgets::memory(20_000)).unwrap();
         let heap = entry(scope(1), &[1; 256], false);
         let chunked = entry(scope(1), &[2; 256], false);
         assert!(tiers.demote(heap.clone(), image(1, 4000)));
-        let region = Arc::new(TransferRegion::zeroed(4096).expect("a region"));
+        let region = TransferRegion::zeroed(4096).expect("a region");
+        let region = Arc::new(RegionPart::whole(region));
         let in_chunks =
             TierBytes::in_regions(vec![Arc::clone(&region)], 4000).expect("an image in it");
         assert!(tiers.demote_shared(chunked.clone(), Arc::new(in_chunks)));
@@ -4139,6 +4220,99 @@ mod tests {
         assert!(!chains.waiting() && chains.next_window().is_none());
     }
 
+    /// **A first turn's image takes a free place or one of its like, never one somebody came back for** (ADR-0052 amendment of
+    /// 2026-12-26): in a tier of 30,000 bytes beside an image come back for, two first turns of 10,000 fill it; a third pushes
+    /// the older of them out; once a request read one, only the other goes, and a place larger than what may go takes nothing.
+    ///
+    /// **Mutation.** Take the least recently used image whatever it is: the one come back for is dropped.
+    #[test]
+    fn a_first_turns_image_pushes_out_nothing_somebody_came_back_for() {
+        let mut tiers = HostTiers::open(TierBudgets::memory(30_000)).unwrap();
+        let entries: Vec<_> = (1..=4)
+            .map(|value: u32| entry(scope(1), &[value; 256], false))
+            .collect();
+        let held = |tiers: &mut HostTiers| -> Vec<u32> {
+            (1..=4_u32)
+                .filter(|value| {
+                    let entry = &entries[*value as usize - 1];
+                    tiers.lookup(key(entry), &[*value; 300], 256).is_some()
+                })
+                .collect()
+        };
+        assert!(tiers.demote(entries[0].clone(), image(1, 10_000)));
+        for value in [2_u8, 3] {
+            assert!(tiers.place_for_a_first_turn(10_000));
+            let entry = entries[usize::from(value) - 1].clone();
+            assert!(tiers.demote(entry.clone(), image(value, 10_000)));
+            tiers.kept_a_first_turn(&entry.key);
+        }
+        // the cache asks whether the images lie below, as at every boundary: nobody came back by that
+        for entry in &entries[1..3] {
+            assert!(tiers.holds(&entry.key));
+        }
+        assert_eq!(held(&mut tiers), vec![1, 2, 3]);
+        assert!(!tiers.place_for_a_first_turn(20_001));
+        assert_eq!(
+            held(&mut tiers),
+            vec![1, 2, 3],
+            "room no place came of was made"
+        );
+        assert!(tiers.place_for_a_first_turn(10_000));
+        assert_eq!(
+            held(&mut tiers),
+            vec![1, 3],
+            "not the first turn used longest ago"
+        );
+        assert!(tiers.demote(entries[3].clone(), image(4, 10_000)));
+        tiers.kept_a_first_turn(&entries[3].key);
+        // somebody comes back for the third: only the fourth may go
+        let hit = tiers
+            .lookup(key(&entries[2]), &[3; 300], 256)
+            .expect("kept");
+        assert!(matches!(tiers.fetch(hit.entry), TierFetch::Ready(_)));
+        assert!(!tiers.place_for_a_first_turn(10_001));
+        assert!(tiers.place_for_a_first_turn(10_000));
+        assert_eq!(held(&mut tiers), vec![1, 3]);
+    }
+
+    /// **Images that share a chunk give it back together, the chunk used longest ago first** (the same amendment): four
+    /// images in two chunks, the older chunk's second image used last of all: a lend short of one chunk takes the other
+    /// chunk's two images and no more, and one short of both takes all four.
+    ///
+    /// **Mutation.** Give the images used longest ago whatever chunk they lie in: three go for one chunk.
+    #[test]
+    fn a_shared_chunk_is_given_whole_and_the_one_used_longest_ago_first() {
+        use tenta_device::plugin::ffi::{RegionPart, RegionWriter, TransferRegion};
+        let mut tiers = HostTiers::open(TierBudgets::memory(1 << 20)).unwrap();
+        let entries: Vec<_> = (1..=4)
+            .map(|value: u32| entry(scope(1), &[value; 256], false))
+            .collect();
+        let mut chunks: Vec<Arc<TransferRegion>> = (0..2)
+            .map(|_| Arc::new(TransferRegion::zeroed(8192).expect("a chunk")))
+            .collect();
+        for (at, entry) in entries.iter().enumerate() {
+            let region = &chunks[at / 2];
+            let part = RegionPart::shared_for_test(region, (at as u64 % 2) * 4096, 4096);
+            let image = TierBytes::in_regions(vec![Arc::new(part)], 4000).expect("an image");
+            assert!(tiers.demote_shared(entry.clone(), Arc::new(image)));
+        }
+        let hit = tiers
+            .lookup(key(&entries[1]), &[2; 300], 256)
+            .expect("kept");
+        assert!(matches!(tiers.fetch(hit.entry), TierFetch::Ready(_)));
+        tiers.import_landed(hit.entry);
+        tiers.chunks_short(u64::MAX, 0, 8192);
+        assert_eq!(tiers.counts().memory_dropped, 2);
+        assert!(
+            RegionWriter::lend(&mut chunks[1]).is_some(),
+            "the chunk is held"
+        );
+        assert!(RegionWriter::lend(&mut chunks[0]).is_none());
+        tiers.give_chunks(8192);
+        assert_eq!(tiers.counts().memory_dropped, 4);
+        assert!(RegionWriter::lend(&mut chunks[0]).is_some());
+    }
+
     /// **An image no move takes for want of free chunks makes room, keeping a heap image that waits** (owner decision of
     /// 2026-11-18: the move pool is reserved at start, so a short restage or read waits for chunks the tier frees): the
     /// oldest heap image asked for chunks is kept, its own bytes needing no room, and a read of 12,000 bytes later short of
@@ -4154,13 +4328,13 @@ mod tests {
         assert!(tiers.demote(other.clone(), image(4, 10_000)));
         let hit = tiers.lookup(key(&waiting), &[1; 300], 256).expect("kept");
         assert_eq!(tiers.restage_wanted(hit.entry), Some(10_000));
-        tiers.chunks_short(hit.entry, 12_000);
+        tiers.chunks_short(hit.entry, 12_000, 0);
         assert_eq!(
             tiers.counts().memory_dropped,
             0,
             "room past the image was made"
         );
-        tiers.chunks_short(u64::MAX, 12_000);
+        tiers.chunks_short(u64::MAX, 12_000, 0);
         assert!(tiers.lookup(key(&waiting), &[1; 300], 256).is_some());
         assert!(tiers.lookup(key(&other), &[2; 300], 256).is_none());
         tiers.cut_memory_budget(5_000);

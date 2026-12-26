@@ -2037,6 +2037,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // waits for a move, so this is every boundary's; the demotions nothing waits for start none while a prompt
             // is being written
             runtime.note_prompts_writing(self.a_prompt_is_being_written());
+            runtime.note_gap_left(self.gap_left());
             runtime.move_tiers()?;
             // **Swapped requests come back first, the longest out first**, before any prompt takes a slice:
             // they were admitted before every seat still prefilling.
@@ -2116,6 +2117,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             let closed = self.close_completed(runtime, clock, audit)?;
             // an idle loop still collects the moves in flight (ABI 54, H1)
             runtime.note_prompts_writing(self.a_prompt_is_being_written());
+            runtime.note_gap_left(self.gap_left());
             runtime.move_tiers()?;
             if self.seated.is_empty() {
                 runtime.note_live_order(&self.live_by_last_use());
@@ -3299,6 +3301,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             written: self.gap_written,
             owed: self.gap_owed,
         })
+    }
+
+    /// **What the decode gap leaves beside a round** ([`FlowRuntime::note_gap_left`]): `None` with nobody waiting to decode.
+    fn gap_left(&self) -> Option<std::time::Duration> {
+        let gap = self.rules.decode_gap.filter(|_| self.a_decoder_waits())?;
+        Some(gap.saturating_sub(self.round_cost.unwrap_or_default()))
     }
 
     /// **The seats that wait to decode**: their prompts written and their next steps pending.

@@ -535,6 +535,118 @@ impl TransferRegion {
     }
 }
 
+/// **A reader's handle to a range of a region** (2026-12-26): images smaller than a region share it, each read through a
+/// part of its own, and a part names no byte outside its range.
+///
+/// **The other bytes may be written while a part lives.** Nothing outside the adapter holds a region but through a part or
+/// a writer, a part borrows its own range alone, and the adapter enqueues an export only into ranges no live part
+/// overlaps; a writer and a borrow of the whole region ask the region's only handle, which a part's own handle denies.
+pub struct RegionPart {
+    region: std::sync::Arc<TransferRegion>,
+    offset: usize,
+    length: usize,
+}
+
+impl RegionPart {
+    /// The whole of a region nobody else holds.
+    #[must_use]
+    pub fn whole(region: TransferRegion) -> Self {
+        Self::of_all(std::sync::Arc::new(region))
+    }
+
+    fn of_all(region: std::sync::Arc<TransferRegion>) -> Self {
+        let length = region.byte_length();
+        Self {
+            region,
+            offset: 0,
+            length,
+        }
+    }
+
+    /// `length` bytes of `region` from `offset`; `None` for no byte, or a range past the region's end.
+    pub(crate) fn of(
+        region: &std::sync::Arc<TransferRegion>,
+        offset: u64,
+        length: u64,
+    ) -> Option<Self> {
+        let (offset, length) = (usize::try_from(offset).ok()?, usize::try_from(length).ok()?);
+        (length > 0 && offset.checked_add(length)? <= region.byte_length()).then(|| Self {
+            region: std::sync::Arc::clone(region),
+            offset,
+            length,
+        })
+    }
+
+    /// [`Self::of`] with no adapter behind it, for a host test of images that share a region.
+    #[cfg(any(test, feature = "fixture"))]
+    #[must_use]
+    pub fn shared_for_test(
+        region: &std::sync::Arc<TransferRegion>,
+        offset: u64,
+        length: u64,
+    ) -> Self {
+        Self::of(region, offset, length).unwrap_or_else(|| unreachable!("a range past the region"))
+    }
+
+    /// The part's length in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.length as u64
+    }
+
+    /// Whether the part holds no byte (never).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// The region the part lies in: a key equal for the parts of one region while any of them lives, and its length.
+    #[must_use]
+    pub fn home(&self) -> (usize, u64) {
+        (
+            std::sync::Arc::as_ptr(&self.region).addr(),
+            self.region.len(),
+        )
+    }
+
+    /// Whether the part lies in `region`.
+    #[must_use]
+    pub fn is_in(&self, region: &std::sync::Weak<TransferRegion>) -> bool {
+        std::ptr::eq(region.as_ptr(), std::sync::Arc::as_ptr(&self.region))
+    }
+
+    /// Whether `[offset, offset + length)` of the region holds a byte of the part.
+    pub(crate) const fn overlaps(&self, offset: u64, length: u64) -> bool {
+        (self.offset as u64) < offset.saturating_add(length)
+            && offset < self.offset as u64 + self.length as u64
+    }
+
+    /// Whether the region is the backend's memory ([`TransferRegion::backend_memory`]).
+    #[must_use]
+    pub fn backend_memory(&self) -> bool {
+        self.region.backend_memory()
+    }
+
+    /// The part's bytes, to read.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the range lies inside the region's storage (checked where the part was made), initialised, and lives as
+        // long as the region this part holds; `u8` has alignment one. No one writes these bytes while the part lives (the
+        // type's doc), and the borrow names no byte outside the range.
+        unsafe { std::slice::from_raw_parts(self.region.base().add(self.offset), self.length) }
+    }
+}
+
+impl std::fmt::Debug for RegionPart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RegionPart")
+            .field("offset", &self.offset)
+            .field("len", &self.length)
+            .finish()
+    }
+}
+
 /// **A region lent to one writer** (ABI 54; the disk read-back into a move pool's chunks): the host's disk worker writes a
 /// file's bytes into the region on its own thread while the serve loop keeps serving, and gives it back as a reader's
 /// handle ([`Self::into_shared`]) or by dropping it.
@@ -596,16 +708,18 @@ impl RegionWriter {
     }
 
     /// **Gives the region back as a reader's handle**: the bytes written are the region's, the lease is ended (`writing`
-    /// cleared with a release) and the handle reads them.
+    /// cleared with a release) and the handle reads them, all of them.
     #[must_use]
-    pub fn into_shared(mut self) -> std::sync::Arc<TransferRegion> {
+    pub fn into_shared(mut self) -> std::sync::Arc<RegionPart> {
         let region = self.region.take();
         if let Some(region) = region.as_ref() {
             region
                 .writing
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        region.unwrap_or_else(|| unreachable!("a writer always holds its region until it ends"))
+        std::sync::Arc::new(RegionPart::of_all(region.unwrap_or_else(|| {
+            unreachable!("a writer always holds its region until it ends")
+        })))
     }
 
     /// The region the writer writes, to name it to a pool that tracks who holds it.

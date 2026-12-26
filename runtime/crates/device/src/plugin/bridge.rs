@@ -10002,7 +10002,8 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         &mut self,
         _workspace: &SeatContextRepr,
         _region: u64,
-    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::TransferRegion>> {
+        _range: (u64, u64),
+    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::RegionPart>> {
         // a lost worker answers as itself, an alive one that the group is absent
         self.admit_local(GroupFunction::PollTransfer)?;
         Err(transfer_async_absent(GroupFunction::PollTransfer))

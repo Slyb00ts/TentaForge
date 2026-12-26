@@ -2984,6 +2984,8 @@ struct ScriptedSteps {
     moves_async: bool,
     /// The moves in flight: handle, positions, image, polls before it is done.
     async_moves: Vec<(u64, usize, Vec<u8>, u32)>,
+    /// The handles whose export was given up ([`ModelStepExecutor::give_up_copy`]): each ends with no image.
+    given_up: std::collections::BTreeSet<u64>,
     /// **The move pool reserved at start** (owner decision of 2026-11-18): one slot a chunk of
     /// [`crate::tier_moves::MOVE_CHUNK_BYTES`], its stand-in region (one seal window, as the disk worker writes them) made at
     /// its first lend; free while nothing but the pool holds it. Every reservation is a `register` share word, one a chunk.
@@ -3616,6 +3618,7 @@ impl ScriptedSteps {
             holding_asks: std::cell::Cell::new(0),
             moves_async: false,
             async_moves: Vec::new(),
+            given_up: std::collections::BTreeSet::new(),
             move_pool: Vec::new(),
             move_pool_bound: u64::MAX,
             prices_rises: false,
@@ -6138,6 +6141,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.moves_async && (self.transfers_prefixes() || self.seat_image_limits().is_some())
     }
 
+    fn give_up_copy(&mut self, handle: u64) {
+        self.share_calls.push(("give-up", handle, 0, 0));
+        self.given_up.insert(handle);
+    }
+
     fn moving_prefix(&self, handle: u64) -> bool {
         self.async_moves
             .iter()
@@ -6440,7 +6448,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     fn collect_moves(
         &mut self,
     ) -> crate::error::ServingResult<Vec<crate::tier_moves::FinishedMove>> {
-        use tenta_device::plugin::ffi::TransferRegion;
+        use tenta_device::plugin::ffi::{RegionPart, TransferRegion};
         let mut finished = Vec::new();
         let mut waiting = Vec::new();
         for (slot, positions, entry, image, polls) in std::mem::take(&mut self.async_imports) {
@@ -6529,12 +6537,12 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 slot.get(),
                 positions,
             ));
-            let regions: Vec<std::sync::Arc<TransferRegion>> = image
+            let regions: Vec<std::sync::Arc<RegionPart>> = image
                 .chunks(4096)
                 .map(|part| {
                     let mut region = TransferRegion::zeroed(4096).expect("a region");
                     region.bytes_mut()[..part.len()].copy_from_slice(part);
-                    std::sync::Arc::new(region)
+                    std::sync::Arc::new(RegionPart::whole(region))
                 })
                 .collect();
             finished.push(crate::tier_moves::FinishedMove::SeatExported {
@@ -6556,15 +6564,16 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             self.share_calls
                 .push(("collect-export", handle, 0, positions));
             // the image in regions of one page each, whole but the last, as a move pool lays it
-            let regions: Vec<std::sync::Arc<TransferRegion>> = image
+            let regions: Vec<std::sync::Arc<RegionPart>> = image
                 .chunks(4096)
                 .map(|part| {
                     let mut region = TransferRegion::zeroed(4096).expect("a region");
                     region.bytes_mut()[..part.len()].copy_from_slice(part);
-                    std::sync::Arc::new(region)
+                    std::sync::Arc::new(RegionPart::whole(region))
                 })
                 .collect();
             let image = crate::prefix_cache::TierBytes::in_regions(regions, image.len())
+                .filter(|_| !self.given_up.remove(&handle))
                 .map(std::sync::Arc::new);
             finished.push(crate::tier_moves::FinishedMove::Demoted {
                 handle,
@@ -25444,13 +25453,17 @@ fn ask_until_answered(world: &mut ConcurrentWorld, prompt: &ServingRequest) -> S
 }
 
 /// **A full memory tier gives its oldest image for the next page's copy** (ADR-0053 amendment of 2026-12-25), and never one
-/// copied for the page before it. A tier of one chunk below a store of `pages`:
+/// copied for the page before it. A tier of `images` places below a store of `pages`:
 ///
-/// - one page, three prompts: each publication takes the page of the prompt before it, whose copy pushed the older image
-///   out, so the second prompt comes back from the tier;
-/// - two pages, two prompts: both go next and the tier holds one of them, so one copy is made, however many boundaries pass.
+/// - one page and two places, three prompts: each publication takes the page of the prompt before it, and the third one's
+///   copy pushes the first image out, so the second prompt comes back from the tier and the first is cold;
+/// - two pages and one place, two prompts: both go next and the tier holds one of them, so one copy is made, however many
+///   boundaries pass.
 ///
-/// **Mutation.** Copy with no room made (`copy_cached_below` in `copy_the_next_pages_below`): the second prompt is cold. Leave
+/// (The tier's budget is cut to the places. A copy is asked for as one grain of the pool, [`crate::tier_moves::MOVE_GRAIN_BYTES`],
+/// and a scripted image held as whole pages of 4 KiB.)
+///
+/// **Mutation.** Copy with no room made (`place_for_a_first_turn` answering `false`): two copies, not three. Leave
 /// out the weighing of the copies before it: one copy more at every boundary. Forget the image's length: one ask more.
 #[test]
 fn a_full_tier_gives_its_oldest_image_for_the_next_pages_copy() {
@@ -25471,20 +25484,35 @@ fn a_full_tier_gives_its_oldest_image_for_the_next_pages_copy() {
     let mut world = world_of(1);
     for prompt in [&long_generation(), &unrelated_generation(), &third] {
         let answer = ask_until_answered(&mut world, prompt);
+        if prompt.turns() == long_generation().turns() {
+            let (.., positions) = share_words(&world, "publish")[0];
+            let image = ScriptedSteps::transfer_image(positions).len();
+            let places = crate::tier_moves::MOVE_GRAIN_BYTES + image.next_multiple_of(4096) as u64;
+            world.runtime.cut_tier_memory_for_test(places);
+        }
         assert_eq!(
             answer.reused_prefix_tokens(),
             0,
             "three prompts of their own"
         );
     }
+    for _ in 0..20 {
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let copies = share_words(&world, "enqueue-export").len();
+    assert_eq!(copies, 3, "one of every prompt");
     assert_eq!(share_words(&world, "export").len(), 0, "none on the loop");
     let again = ask_until_answered(&mut world, &unrelated_generation());
     assert!(
         again.reused_prefix_tokens() > 0,
         "copied before its page went"
     );
+    let gone = ask_until_answered(&mut world, &long_generation());
+    assert_eq!(gone.reused_prefix_tokens(), 0, "the oldest image went");
 
     let mut world = world_of(2);
+    (world.runtime).cut_tier_memory_for_test(crate::tier_moves::MOVE_GRAIN_BYTES);
     for prompt in [&long_generation(), &unrelated_generation()] {
         let _answer = ask_until_answered(&mut world, prompt);
     }
@@ -25495,6 +25523,126 @@ fn a_full_tier_gives_its_oldest_image_for_the_next_pages_copy() {
     assert_eq!(share_words(&world, "enqueue-export").len(), 1);
     // an ask waits for the round in flight, so the page whose copy has no place beside the first's is asked for once
     assert_eq!(world.steps.borrow().export_asks, 2);
+}
+
+/// A world of two seats on an asynchronous device with a tier of one chunk below: `prompts` prompts seen once, published
+/// and no longer held by a seat, beside a live request, on a card with no block free past what they hold.
+fn first_turns_beside_a_live_request(prompts: usize) -> (ConcurrentWorld, Vec<u64>) {
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 64]; 2])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.reports_pool = true;
+    steps.moves_async = true;
+    let tiers = crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES);
+    let mut world = ConcurrentWorld::over(steps.transferring()).expect("a world of two seats");
+    (world.runtime.open_cache_tiers(tiers)).expect("the tiers open");
+    (world.runtime.reserve_move_pool(None)).expect("the move pool");
+    // (no boundary of these requests copies: their quiet moments are not the matter here)
+    world.steps.borrow_mut().moves_async = false;
+    for prompt in 0..prompts {
+        let content = format!("Ulica{prompt} ").repeat(80);
+        let turns = vec![PromptTurn::of("user", &content)];
+        run_one(
+            &mut world,
+            &ServingRequest::generation(credential(), MODEL, turns),
+        )
+        .expect("a prompt of its own is answered");
+    }
+    let published = share_words(&world, "publish");
+    world.seat(&generation()).expect("a live request");
+    let live = world.serving.in_flight_slots()[0].1;
+    let idle = tenta_executor::slot::RequestSlotId::new(1 - live.get());
+    crate::execute::ModelStepExecutor::truncate_seat(&mut *world.steps.borrow_mut(), idle, 0)
+        .expect("the idle seat is cut");
+    let mut steps = world.steps.borrow_mut();
+    steps.moves_async = true;
+    let used = steps.pool_used();
+    steps.card_blocks = Some(used);
+    drop(steps);
+    (
+        world,
+        published.iter().map(|(handle, ..)| *handle).collect(),
+    )
+}
+
+/// **Prompts nobody came back for are copied below beside a live request, one at a time and within what the decode gap
+/// leaves** (ADR-0052 amendment of 2026-12-26): the first boundary under the watermark enqueues one copy, the next none
+/// while it moves; landed, it keeps its card blocks; with nothing left of the gap the second waits, with room left it goes.
+/// All of it while a prompt is being written, as one always is under a steady load.
+///
+/// **Mutation.** Copy at the quiet pass alone, or never beside a prompt: nothing is enqueued. Leave out `gap_left`: the second
+/// copy goes with nothing left of the gap.
+#[test]
+fn first_turns_are_copied_beside_a_live_request_within_the_gap() {
+    // (so many that one copy's room leaves the card under its low watermark, an eighth of it)
+    let (world, published) = first_turns_beside_a_live_request(12);
+    assert_eq!(published.len(), 12);
+    crate::ports::FlowRuntime::note_prompts_writing(&world.runtime, true);
+    let boundary = |left: Option<std::time::Duration>| {
+        crate::ports::FlowRuntime::note_gap_left(&world.runtime, left);
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        share_words(&world, "enqueue-export").len()
+    };
+    assert_eq!(
+        boundary(None),
+        1,
+        "no first turn was copied beside a live request"
+    );
+    assert_eq!(boundary(None), 1, "a second copy beside the first");
+    for _ in 0..4 {
+        assert_eq!(
+            boundary(Some(std::time::Duration::ZERO)),
+            1,
+            "a copy past what the gap leaves"
+        );
+    }
+    assert_eq!(share_words(&world, "collect-export").len(), 1);
+    assert!(
+        share_words(&world, "drop").is_empty(),
+        "a copy gave its card blocks back"
+    );
+    assert_eq!(boundary(Some(std::time::Duration::from_secs(1))), 2);
+}
+
+/// **A request that needs a first turn's blocks before its copy landed gives the copy up** (the same amendment): it is told
+/// that room is coming, the copy ends with no image and the tier finds nothing of it, and asked again the request is
+/// answered, the prefix dropped as one never copied.
+///
+/// **Mutation.** Leave the copy running (`give_up_first_turns` answering `None`): the request waits as for a full pool.
+/// Keep a given-up image: the tier finds it.
+#[test]
+fn a_request_short_of_a_copying_first_turns_blocks_gives_the_copy_up() {
+    let (mut world, published) = first_turns_beside_a_live_request(1);
+    crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+    let copying = share_words(&world, "enqueue-export");
+    assert_eq!(copying.len(), 1);
+    {
+        // the pool holds not a block more, and the copy takes a while
+        let mut steps = world.steps.borrow_mut();
+        steps.budget = Some(steps.pool_used());
+        steps.async_moves[0].3 = 5;
+    }
+    let turns = vec![PromptTurn::of("user", &"Hej! ".repeat(30))];
+    let asking = ServingRequest::generation(credential(), MODEL, turns);
+    let refused = world.seat(&asking);
+    assert!(
+        matches!(refused, Err(ServingRefusal::TierRoomComing { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(share_words(&world, "give-up")[0].0, copying[0].0);
+    for _ in 0..8 {
+        crate::ports::FlowRuntime::move_imports(&world.runtime).expect("moves collected");
+    }
+    let tiers = world.runtime.prefix_tier_counts().expect("tiers below");
+    assert_eq!(tiers.demoted, 0, "half an image was kept: {tiers:?}");
+    world.seat(&asking).expect("the room came");
+    let dropped = share_words(&world, "drop");
+    assert!(
+        published
+            .iter()
+            .all(|handle| dropped.iter().any(|(gone, ..)| gone == handle))
+    );
 }
 
 // ---- the tiers below the device (ADR-0054) ----------------------------------------------------
@@ -30473,9 +30621,9 @@ fn a_request_short_of_room_waits_for_the_exports_that_make_it() {
 /// watermark demotion started during a 155K prefill moved its 4.45 GB at 0.13-0.25 GB/s behind the prompt passes, 20 s,
 /// against 2.1 s for the next one after the prefill): with the card under its low watermark and the driver saying a
 /// seated request still has prompt to write, a boundary enqueues no export; once it says none has, the next boundary
-/// enqueues it.
+/// enqueues it. (A short prefix's copy does not yield: `first_turns_are_copied_beside_a_live_request_within_the_gap`.)
 ///
-/// **Mutation.** Drop the `prompts_writing` check in `demote_at_the_watermark`: the first boundary enqueues the export.
+/// **Mutation.** Drop the length a prefix may have beside a prompt in `demote_at_the_watermark_at`: the first boundary enqueues the export.
 #[test]
 fn a_watermark_demotion_starts_none_while_a_prompt_is_being_written() {
     let mut steps = ScriptedSteps::new(vec![0; 64])
@@ -30489,6 +30637,8 @@ fn a_watermark_demotion_starts_none_while_a_prompt_is_being_written() {
         crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
     );
     let _first = run_one(&mut world, &long_generation()).expect("the first request is answered");
+    // (every prefix is one too long for it)
+    world.runtime = world.runtime.copying_beside_a_prompt(0);
     crate::ports::FlowRuntime::note_prompts_writing(&world.runtime, true);
     for _ in 0..3 {
         crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");

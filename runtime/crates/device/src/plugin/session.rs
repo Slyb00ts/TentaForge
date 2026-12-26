@@ -3987,15 +3987,16 @@ impl ExecutionFront {
         })
     }
 
-    /// **A reader's handle to a region's bytes** (ABI 54): `BUSY` while an export into it is in flight; while the handle
-    /// lives no export is enqueued into the region.
+    /// **A reader's handle to `length` bytes of a region from `offset`** (ABI 54): `BUSY` while an export into that range is
+    /// in flight; while the handle lives no export is enqueued into the range.
     pub fn share_transfer_region(
         &self,
         workspace: &crate::plugin::repr::SeatContextRepr,
         region: u64,
-    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::TransferRegion>> {
+        range: (u64, u64),
+    ) -> PluginResult<std::sync::Arc<crate::plugin::ffi::RegionPart>> {
         self.session.call(GroupFunction::PollTransfer, |adapter| {
-            adapter.share_transfer_region(workspace, region)
+            adapter.share_transfer_region(workspace, region, range)
         })
     }
 

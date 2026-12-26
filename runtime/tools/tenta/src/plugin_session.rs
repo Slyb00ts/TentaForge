@@ -10158,15 +10158,26 @@ impl PluginSession {
                 ),
                 Ok(None) => {}
                 Err(refusal) => {
-                    let message = io::Error::other(format!(
-                        "setting the recurrent snapshot store: {refusal}"
-                    ));
+                    let message = io::Error::other(snapshot_store_refusal(&refusal));
                     retirement.owner = Some(executor.into_resource_owner());
                     return Err(message);
                 }
             }
         }
         Ok(executor)
+    }
+}
+
+/// **Why a start's recurrent snapshot store could not be set.** Nothing is in flight at a start, so a store with no room is
+/// not told to wait for a request to finish (Qwen3.5 0.8B on one GB10 at `--vram 3983MiB`, 2026-12-26).
+fn snapshot_store_refusal(refusal: &ServingRefusal) -> String {
+    match refusal {
+        ServingRefusal::SeatPoolExhausted { pool } => format!(
+            "the memory of this start leaves no room for the recurrent snapshot store: the {} has nothing to give; write a \
+             larger --vram",
+            pool.name()
+        ),
+        other => format!("setting the recurrent snapshot store: {other}"),
     }
 }
 
@@ -13720,6 +13731,20 @@ mod tests {
             (3, 8 << 30, 2, 4096, 1 << 20, 2, 256, 512),
             "`--vram-budget`, `--weights-on-card`, `--kv-in-host` and the backend's own prompt pass \
              reach the backend as written"
+        );
+    }
+
+    /// A start tells nobody to wait for a request: none is in flight.
+    #[test]
+    fn a_snapshot_store_with_no_room_asks_for_more_memory() {
+        let said =
+            super::snapshot_store_refusal(&tenta_serving::ServingRefusal::SeatPoolExhausted {
+                pool: tenta_serving::ports::ExhaustedSeatPool::StatePages,
+            });
+        assert!(
+            said.contains("the state-pages has nothing to give; write a larger --vram")
+                && !said.contains("in flight"),
+            "{said}"
         );
     }
 
