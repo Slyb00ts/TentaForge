@@ -3627,7 +3627,11 @@ impl ServingPorts {
     /// which does not think says nothing, and the one that does says it once.
     #[must_use]
     pub fn declaring_reasoning(mut self, span: ReasoningSpan) -> Self {
-        self.reasoning = span;
+        // (each marker that is one token of this model is read as that token)
+        self.reasoning = match &self.vocabulary {
+            Some(vocabulary) => span.with_tokens(|marker| vocabulary.holds_marker(marker)),
+            None => span,
+        };
         self
     }
 
@@ -3792,7 +3796,7 @@ impl ServingPorts {
             },
             clock,
             secure_time,
-            reasoning,
+            reasoning: ReasoningSpan::none(),
             images: None,
             sharing: PrefixSharing::Disabled,
             cache_tiers: tenta_serving::prefix_tiers::TierBudgets::default(),
@@ -3846,7 +3850,8 @@ impl ServingPorts {
             } else {
                 None
             },
-        })
+        }
+        .declaring_reasoning(reasoning))
     }
 
     /// The four ports of one request, with step 5 chosen.

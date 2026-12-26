@@ -57,7 +57,6 @@ use tenta_templates::{
     Modality, ModalityInput, PromptOrigin, RenderOptions, RoleSet, TemplateData, TemplateDate,
     TemplateFormat, TemplateRefusal, TemplateVersion,
 };
-use tenta_tokenizer::TokenKind;
 
 /// The metadata key a GGUF file declares its conversation template under, and the name the template
 /// is covered by.
@@ -116,12 +115,9 @@ impl ModelDeclaredTemplate {
             Self::of_format(format, "", &bos, &eos, model.model_version())?
         };
         let vocabulary = model.tokenizer()?.vocabulary();
-        declared.calls = declared.calls.with_tokens(|marker| {
-            vocabulary
-                .token_for(marker.as_bytes())
-                .and_then(|token| vocabulary.kind(token).ok())
-                .is_some_and(|kind| matches!(kind, TokenKind::Control | TokenKind::UserDefined))
-        });
+        declared.calls = declared
+            .calls
+            .with_tokens(|marker| vocabulary.holds_marker(marker));
         Ok(declared)
     }
 

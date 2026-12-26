@@ -168,12 +168,9 @@ fn a_client_s_text_ending_with_the_opener_does_not_open_the_span() {
 
 /// The closing marker is found even when no single piece contains it.
 ///
-/// **Mutation, `reasoning.rs`: in `push`, emit the whole of `held` instead of the prefix
-/// `held_suffix_offset` allows.** `</th` goes out as thinking, the marker is never recognised, and
-/// the reply is never reached — the answer is entirely thinking and `content` is empty.
-///
-/// **Mutation, `core-types/src/marker.rs`: make `held_suffix_offset` return `text.len()`
-/// unconditionally.** The same failure, from the shared rule rather than from its caller.
+/// **Mutation, `reasoning.rs`: make `next_end` answer the whole of `held` where a marker has only begun.** `</th` goes out as
+/// thinking, the marker is never recognised, and the reply is never reached: the answer is entirely thinking and `content` is
+/// empty.
 #[test]
 fn a_marker_split_across_three_pieces_is_still_the_marker() {
     let span = thinking_span();
@@ -334,6 +331,186 @@ fn the_deliveries_and_the_answer_divide_the_run_the_same_way() {
             (answer.reasoning().to_owned(), answer.text().to_owned()),
             "the deliveries and the answer divided {entries:?} differently"
         );
+    }
+}
+
+// ---- markers that are tokens -------------------------------------------------------------------
+
+/// NemoChonk Nano's span over a vocabulary that holds its markers as `held`.
+fn nano_span(held: &[&str]) -> ReasoningSpan {
+    ReasoningSpan::declared("[THINK]", "[/THINK]")
+        .expect("a span")
+        .with_tokens(|marker| held.contains(&marker))
+}
+
+/// What each piece hands over, thinking and reply, and at last the end of the answer.
+fn piece_by_piece(span: &ReasoningSpan, opened: bool, pieces: &[&str]) -> Vec<(String, String)> {
+    let mut splitter = span.splitter(opened);
+    let divided = |pieces| {
+        let mut answer = crate::reasoning::SplitAnswer::default();
+        answer.take(pieces);
+        (answer.reasoning().to_owned(), answer.content().to_owned())
+    };
+    let mut said: Vec<_> = pieces.iter().map(|p| divided(splitter.push(p))).collect();
+    said.push(divided(splitter.finish()));
+    said
+}
+
+/// **A bracket the model writes waits for nothing where the marker is one token** (NemoChonk Nano on two R9700s, 32 clients,
+/// 2026-12-26: each `[` of the thinking stood back until the next token, 172 ms where every other gap was at most 91): `[`
+/// and `[/` go out with the piece that carries them, in the thinking, behind it and as an answer's first word; the token ends
+/// the thinking, and the marker spelled in ordinary tokens is text. Where the vocabulary holds no such token, the text is held
+/// and read as it was.
+///
+/// **Mutations caught:** the tokens left out of what is held; a token read by its text; a marker that is no token read as one.
+#[test]
+fn a_bracket_waits_for_nothing_where_the_marker_is_a_token() {
+    let tokens = nano_span(&["[THINK]", "[/THINK]"]);
+    let thought = [
+        "See ", "[", "session", " [/", "x", "[/", "TH", "INK", "]", "[/THINK]", "\n", "So ", "[",
+        "1]",
+    ];
+    let said = piece_by_piece(&tokens, true, &thought);
+    for (piece, said) in thought[..9].iter().zip(&said) {
+        assert_eq!(*said, ((*piece).to_owned(), String::new()), "{piece:?}");
+    }
+    let reply = ["", "", "So ", "[", "1]", ""];
+    for (piece, said) in reply.iter().zip(&said[9..]) {
+        assert_eq!(*said, (String::new(), (*piece).to_owned()), "{piece:?}");
+    }
+    // an answer whose prompt opened nothing: the token opens the thinking, a bracket or the marker spelled out does not
+    for (pieces, thinking, reply) in [
+        (&["\n", "[THINK]", "a", "[/THINK]", "b"][..], "a", "b"),
+        (&["[", "1]"], "", "[1]"),
+        (&["[TH", "INK]", "a"], "", "[THINK]a"),
+    ] {
+        let said = piece_by_piece(&tokens, false, pieces);
+        let whole = (
+            said.iter().map(|part| part.0.as_str()).collect::<String>(),
+            said.iter().map(|part| part.1.as_str()).collect::<String>(),
+        );
+        assert_eq!(whole, (thinking.to_owned(), reply.to_owned()), "{pieces:?}");
+    }
+    assert_eq!(piece_by_piece(&tokens, false, &["["])[0].1, "[");
+    // several tokens: held until what follows says what it is
+    let text = nano_span(&[]);
+    let said = piece_by_piece(&text, true, &["a", "[", "b", "[/", "THINK", "]c"]);
+    let said: Vec<_> = said.iter().map(|(t, r)| (t.as_str(), r.as_str())).collect();
+    assert_eq!(
+        said,
+        [
+            ("a", ""),
+            ("", ""),
+            ("[b", ""),
+            ("", ""),
+            ("", ""),
+            ("", "c"),
+            ("", "")
+        ]
+    );
+}
+
+/// **Gemma's and Muse Glimmer's channels are read by their tokens too**, the text around them by its spelling: a `<` of the
+/// thinking goes out at once, a newline that may end the thought waits, and a header's words wait for its token.
+///
+/// **Mutation caught:** a marker with a token inside it held as if its beginning could be spelled.
+#[test]
+fn channels_are_divided_by_their_tokens() {
+    let gemma = ReasoningSpan::gemma().with_tokens(|_| true);
+    let pieces = [
+        "<|channel>",
+        "thought",
+        "\n",
+        "a",
+        " <",
+        "b",
+        "\n",
+        "<channel|>",
+        "It ",
+        "<",
+        "is",
+    ];
+    let said = piece_by_piece(&gemma, false, &pieces);
+    let said: Vec<_> = said.iter().map(|(t, r)| (t.as_str(), r.as_str())).collect();
+    assert_eq!(
+        said[..7],
+        [
+            ("", ""),
+            ("", ""),
+            ("", ""),
+            ("a", ""),
+            (" <", ""),
+            ("b", ""),
+            ("", "")
+        ]
+    );
+    assert_eq!(
+        said[7..],
+        [("", ""), ("", "It "), ("", "<"), ("", "is"), ("", "")]
+    );
+
+    let muse = ReasoningSpan::muse_glimmer().with_tokens(|_| true);
+    let pieces = [
+        " to",
+        "=self",
+        "<|message|>",
+        "a",
+        "<",
+        "|eom",
+        "<|eom|>",
+        "<|start|>",
+        "assistant",
+        " to",
+        "=user",
+        "<|message|>",
+        "b",
+    ];
+    let said = piece_by_piece(&muse, false, &pieces);
+    let said: Vec<_> = said.iter().map(|(t, r)| (t.as_str(), r.as_str())).collect();
+    assert_eq!(
+        said[..6],
+        [
+            ("", ""),
+            ("", ""),
+            ("", ""),
+            ("a", ""),
+            ("<", ""),
+            ("|eom", "")
+        ]
+    );
+    assert_eq!(said[12], ("", "b"));
+    assert!(said[6..12].iter().all(|part| *part == ("", "")), "{said:?}");
+}
+
+/// **The stream and the single body divide a run at the marker's token alike, beside stop strings too**: a stop string that a
+/// marker's end could begin holds that end back, so the marker is read by its text there, and a stop string ends the answer
+/// where it did.
+///
+/// **Mutation caught:** the tokens kept beside such a stop string: the whole answer is thinking.
+#[test]
+fn a_token_marker_divides_the_stream_and_the_answer_alike() {
+    let entries = ["a [", "[/THINK]", "4 ]end", "<eos>"];
+    for (stop, reply) in [
+        (Vec::new(), "4 ]end"),
+        (vec!["end".to_owned()], "4 ]"),
+        (vec!["]end".to_owned()], "4 "),
+        (vec!["]4 ]e".to_owned()], ""),
+    ] {
+        let mut world = World::new().declaring_reasoning(nano_span(&["[THINK]", "[/THINK]"]));
+        world.runtime = FixtureRuntime::spelling(&entries, vec![0_u32, 1, 2, 3]);
+        world.template = FixtureTemplate::opening("[THINK]");
+        let request = opening_request().with_stop(stop.clone());
+        let (outcome, transport) = world.serve_collecting(&request);
+        let answer = generated(outcome.expect("the run is served"));
+        let divided = (answer.reasoning().to_owned(), answer.text().to_owned());
+        let streamed = (
+            transport.reasoning() + answer.reasoning_tail(),
+            transport.text() + answer.content_tail(),
+        );
+        assert_eq!(streamed, divided, "{stop:?}");
+        if !reply.is_empty() {
+            assert_eq!(divided, ("a [".to_owned(), reply.to_owned()), "{stop:?}");
+        }
     }
 }
 

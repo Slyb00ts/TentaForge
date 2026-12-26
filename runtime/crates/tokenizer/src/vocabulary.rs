@@ -370,6 +370,15 @@ impl Vocabulary {
         self.by_text.get(spelling).copied()
     }
 
+    /// **Whether `marker` is one token that marks and spells no text**: a control token or one the file adds of its own. Such a
+    /// token arrives whole, and no ordinary tokens are it, whatever they spell.
+    #[must_use]
+    pub fn holds_marker(&self, marker: &str) -> bool {
+        self.token_for(marker.as_bytes())
+            .and_then(|token| self.kind(token).ok())
+            .is_some_and(|kind| matches!(kind, TokenKind::Control | TokenKind::UserDefined))
+    }
+
     /// The SentencePiece score of a token, or `None` when the model declares no scores.
     #[must_use]
     pub fn score(&self, token: u32) -> Option<f32> {

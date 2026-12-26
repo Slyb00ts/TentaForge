@@ -2339,6 +2339,7 @@ impl ServingEntry {
             parameters,
             hold,
             reasoning_open,
+            reasoning: self.reasoning.beside_stops(request.stop()),
             stable_prefix_tokens,
             answer_opening,
             call_opening_tokens,
@@ -2402,7 +2403,7 @@ impl ServingEntry {
     /// prompt left it, and the functions the request declared.
     pub(crate) fn splitter_of(&self, prepared: &PreparedRequest) -> AnswerSplitter {
         AnswerSplitter::new(
-            self.reasoning.splitter(prepared.reasoning_open),
+            prepared.reasoning.splitter(prepared.reasoning_open),
             prepared.tool_schemas.reader(),
         )
         .behind(&prepared.answer_opening)
@@ -3462,6 +3463,8 @@ pub(crate) struct PreparedRequest {
     /// `false` for every encoder request and for every generation request of a deployment that
     /// declared no span.
     pub(crate) reasoning_open: bool,
+    /// The span this deployment declares, read beside the request's stop strings ([`ReasoningSpan::beside_stops`]).
+    reasoning: ReasoningSpan,
     /// How many of the prompt's first tokens a following turn's prompt begins with ([`stable_prefix_of`]);
     /// `None` where it was not measured (nothing reads it, images, an encoder request) or the framing writes no
     /// generation prompt.

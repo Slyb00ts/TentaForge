@@ -38,9 +38,14 @@
 //! ## Straddling
 //!
 //! A marker arrives across token boundaries: `</`, `think`, `>`. The rule for how much of a tail has
-//! to wait is [`tenta_core_types::held_suffix_offset`], the same function
-//! `tenta_request_runtime`'s streaming detokenizer holds back stop strings with. There is one
-//! definition of it in this tree and both callers reach it.
+//! to wait is the one stop strings are held back by ([`tenta_core_types::held_suffix_offset`]): all
+//! that what follows may still make a marker.
+//!
+//! **A marker the vocabulary holds as one token is that token** ([`ReasoningSpan::with_tokens`]), as a function call's is
+//! ([`crate::tool_calls::CallFormat::with_tokens`]): it arrives whole in one piece, so a `[` of the text waits for nothing (on
+//! two R9700s with 32 clients each `[` of NemoChonk Nano's thinking stood back until the next token, 172 ms where every other
+//! gap was at most 91), and a model that spells `[/THINK]` out in ordinary tokens to talk about it writes text. Where a marker
+//! is several tokens it is read by its text.
 //!
 //! ## A model of channels
 //!
@@ -61,7 +66,7 @@ use crate::error::{ServingRefusal, ServingResult};
 use crate::ports::PromptText;
 use crate::tool_calls::{ParsedToolCall, StreamPiece, ToolCallStream};
 use std::sync::Arc;
-use tenta_core_types::{first_marker_match, held_suffix_offset};
+use tenta_core_types::held_suffix_offset;
 
 /// Which half of a thinking model's answer a piece of text belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +91,8 @@ impl ReasoningChannel {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReasoningSpan {
     form: SpanForm,
+    /// The parts of its markers that are tokens of the vocabulary ([`Self::with_tokens`]).
+    tokens: Vec<String>,
 }
 
 /// How a model marks its thinking.
@@ -142,6 +149,7 @@ impl ReasoningSpan {
     pub const fn none() -> Self {
         Self {
             form: SpanForm::None,
+            tokens: Vec::new(),
         }
     }
 
@@ -150,6 +158,7 @@ impl ReasoningSpan {
     pub const fn gemma() -> Self {
         Self {
             form: SpanForm::Gemma,
+            tokens: Vec::new(),
         }
     }
 
@@ -158,6 +167,7 @@ impl ReasoningSpan {
     pub const fn muse_glimmer() -> Self {
         Self {
             form: SpanForm::MuseGlimmer,
+            tokens: Vec::new(),
         }
     }
 
@@ -183,7 +193,32 @@ impl ReasoningSpan {
                 open: open.to_owned(),
                 close: close.to_owned(),
             },
+            tokens: Vec::new(),
         })
+    }
+
+    /// The same, each part of its markers that `special` answers true for read as the vocabulary's token and never by its text.
+    #[must_use]
+    pub fn with_tokens(mut self, special: impl Fn(&str) -> bool) -> Self {
+        let parts: Vec<&str> = match &self.form {
+            SpanForm::None => Vec::new(),
+            SpanForm::Pair { open, close } => vec![open, close],
+            SpanForm::Gemma => vec![GEMMA_THINKING_MARKER, GEMMA_THINKING_ENDS[1]],
+            SpanForm::MuseGlimmer => vec!["<|start|>", "<|message|>", "<|eom|>"],
+        };
+        let parts = parts.into_iter().filter(|part| special(part));
+        self.tokens = parts.map(str::to_owned).collect();
+        self
+    }
+
+    /// The same for a request with the stop strings `stop`: text that could begin one is held back, so a token whose end could
+    /// begin one arrives in two pieces and is read by its text.
+    #[must_use]
+    pub fn beside_stops(&self, stop: &[String]) -> Self {
+        let mut span = self.clone();
+        span.tokens
+            .retain(|token| held_suffix_offset(token, stop) == token.len());
+        span
     }
 
     /// A declaration as an operator writes it: `none`, a form's name ([`REASONING_SPEC_GEMMA`],
@@ -336,8 +371,18 @@ impl ReasoningSpan {
             replied: false,
             trim_next: false,
             held: String::new(),
+            tokens: Vec::new(),
         }
     }
+}
+
+/// How much of a marker stands at a place of the text held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stands {
+    Whole,
+    /// All the text there is, which what follows may make the marker.
+    Begun,
+    No,
 }
 
 /// What a splitter's next text is.
@@ -368,19 +413,29 @@ pub struct ReasoningSplitter {
     trim_next: bool,
     /// Text that may still turn out to be the beginning of a marker.
     held: String,
+    /// Where one of the span's tokens stands in [`Self::held`], in order.
+    tokens: Vec<usize>,
 }
 
 impl ReasoningSplitter {
-    /// Adds emitted text and returns what may be handed over now, in order.
+    /// Adds emitted text, a token's a piece, and returns what may be handed over now, in order.
     ///
     /// An empty answer is an ordinary answer: the piece was the first half of a marker and the rest
     /// has not arrived. A caller writing one frame per committed step writes an empty one, which is
     /// what keeps the frame's sequence and the outbox's sequence the same number.
     pub fn push(&mut self, text: &str) -> Vec<(ReasoningChannel, String)> {
+        let span = Arc::clone(&self.span);
+        let (start, known) = (self.held.len(), self.tokens.len());
+        for token in &span.tokens {
+            let stands = text.match_indices(token.as_str());
+            self.tokens.extend(stands.map(|(at, _)| start + at));
+        }
+        if let Some(found) = self.tokens.get_mut(known..) {
+            found.sort_unstable();
+        }
         self.held.push_str(text);
         let mut out = Vec::new();
         loop {
-            let span = Arc::clone(&self.span);
             let ends = match self.reading {
                 Reading::Opening => {
                     if !self.open(&span) {
@@ -391,14 +446,12 @@ impl ReasoningSplitter {
                 Reading::Rest => Vec::new(),
                 reading => span.ends(reading),
             };
-            let Some((at, which)) = first_marker_match(&self.held, &ends) else {
-                let settled = held_suffix_offset(&self.held, &ends);
-                self.hand_over(settled, &mut out);
+            let (at, which) = self.next_end(&ends);
+            self.hand_over(at, &mut out);
+            let Some(which) = which else {
                 return out;
             };
-            self.hand_over(at, &mut out);
-            self.held
-                .drain(..ends.get(which).map_or(0, |end| end.len()));
+            let _ = self.take(ends.get(which).map_or(0, |end| end.len()));
             self.reading = match (&span.form, self.reading) {
                 (SpanForm::MuseGlimmer, _) => Reading::Opening,
                 (SpanForm::Gemma, Reading::Content) if which == 0 => Reading::Reasoning,
@@ -415,22 +468,74 @@ impl ReasoningSplitter {
         }
     }
 
+    /// How much of `marker` stands at `at`: its text, and each of its tokens where that token was written.
+    fn stands(&self, marker: &str, at: usize) -> Stands {
+        let text = self.held.get(at..).unwrap_or_default();
+        let whole = text.starts_with(marker);
+        if !whole && !marker.starts_with(text) {
+            return Stands::No;
+        }
+        let read = marker.len().min(text.len());
+        let mut tokens = self
+            .span
+            .tokens
+            .iter()
+            .flat_map(|token| marker.match_indices(token.as_str()));
+        if tokens.any(|(part, _)| part < read && self.tokens.binary_search(&(at + part)).is_err()) {
+            return Stands::No;
+        }
+        if whole { Stands::Whole } else { Stands::Begun }
+    }
+
+    /// Where the first whole marker of `ends` begins, and which it is; without one, how much of the text can begin none
+    /// whatever follows.
+    fn next_end(&self, ends: &[&str]) -> (usize, Option<usize>) {
+        let mut begun = None;
+        for (at, _) in self.held.char_indices() {
+            for (which, end) in ends.iter().enumerate() {
+                match self.stands(end, at) {
+                    Stands::Whole => return (at, Some(which)),
+                    Stands::Begun => begun = begun.or(Some(at)),
+                    Stands::No => {}
+                }
+            }
+        }
+        (begun.unwrap_or(self.held.len()), None)
+    }
+
+    /// Takes the text before `end` out.
+    fn take(&mut self, end: usize) -> String {
+        let rest = self.held.split_off(end);
+        self.tokens.retain_mut(|at| {
+            let stays = *at >= end;
+            *at = at.saturating_sub(end);
+            stays
+        });
+        std::mem::replace(&mut self.held, rest)
+    }
+
     /// Reads what opens the text held, and drops it where it is framing; false while it cannot be told yet.
     fn open(&mut self, span: &ReasoningSpan) -> bool {
-        let said = self.held.trim_start();
+        let blank = self.held.len() - self.held.trim_start().len();
+        let whole = |marker: &str| self.stands(marker, blank) == Stands::Whole;
+        let begun = |marker: &str| self.stands(marker, blank) == Stands::Begun;
         let open = span.open().unwrap_or_default();
         let replies: &[&str] = match span.form {
             SpanForm::MuseGlimmer => &MUSE_GLIMMER_REPLY_HEADERS,
             _ => &[],
         };
-        if let Some(after) = said.strip_prefix(open) {
-            self.held = after.to_owned();
+        if whole(open) {
+            let _ = self.take(blank + open.len());
             self.reading = Reading::Reasoning;
-        } else if let Some(after) = replies.iter().find_map(|reply| said.strip_prefix(reply)) {
+        } else if let Some(reply) = replies.iter().find(|reply| whole(reply)) {
             let paragraph = if self.replied { "\n\n" } else { "" };
-            self.held = format!("{paragraph}{after}");
+            let _ = self.take(blank + reply.len());
+            self.held.insert_str(0, paragraph);
+            for at in &mut self.tokens {
+                *at += paragraph.len();
+            }
             self.reading = Reading::Content;
-        } else if open.starts_with(said) || replies.iter().any(|reply| reply.starts_with(said)) {
+        } else if begun(open) || replies.iter().any(|reply| begun(reply)) {
             return false;
         } else {
             // no opener: reply, whole, as a message to a function is
@@ -444,8 +549,7 @@ impl ReasoningSplitter {
 
     /// Hands the held text before `end` over.
     fn hand_over(&mut self, end: usize, out: &mut Vec<(ReasoningChannel, String)>) {
-        let rest = self.held.split_off(end);
-        let mut text = std::mem::replace(&mut self.held, rest);
+        let mut text = self.take(end);
         if self.reading == Reading::Reasoning {
             if !text.is_empty() {
                 out.push((ReasoningChannel::Reasoning, text));

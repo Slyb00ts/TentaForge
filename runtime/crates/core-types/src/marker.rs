@@ -7,13 +7,12 @@
 
 //! **One definition of "a marker may straddle a boundary".**
 //!
-//! Two places in this tree hold text back because a suffix of it could still turn out to be the
-//! beginning of a marker: `tenta_request_runtime::detokenize::StreamingDetokenizer`, which holds
-//! back for a request's stop strings, and `tenta_serving::reasoning::ReasoningSplitter`, which holds
-//! back for the marker that closes a thinking model's reasoning span. The rule is the same rule and
-//! it is written once, here — the same reason
-//! [`crate::utf8::utf8_boundary`] exists, and for the same history: two copies of the UTF-8
-//! boundary rule disagreed with each other for as long as there were two.
+//! Text is held back because a suffix of it could still turn out to be the beginning of a marker:
+//! `tenta_request_runtime::detokenize::StreamingDetokenizer` holds back for a request's stop strings,
+//! `tenta_serving::tool_calls` for a function call's marker. The rule is written once, here, the same
+//! reason [`crate::utf8::utf8_boundary`] exists, and for the same history: two copies of the UTF-8
+//! boundary rule disagreed with each other for as long as there were two. The splitter of a model's
+//! thinking (`tenta_serving::reasoning`) reads markers of several tokens and has a rule of its own.
 //!
 //! Both functions take the markers as a slice and never assume there is exactly one, because a
 //! request may carry several stop strings and the earliest whole match decides.

@@ -78,6 +78,20 @@ fn vocabulary() -> Builder {
         .special_ids(BOS, EOS)
 }
 
+/// A marker is held where one control token or one the file adds spells it: a text piece that spells the same bytes is text,
+/// and so is a marker of several tokens.
+#[test]
+fn a_marker_is_held_only_as_a_token_that_spells_no_text() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    let vocabulary = tokenizer.vocabulary();
+    assert!(vocabulary.holds_marker("<eos>"), "a control token");
+    assert!(vocabulary.holds_marker("<|turn>"), "one the file adds");
+    assert!(!vocabulary.holds_marker("ab"), "a text piece");
+    assert!(!vocabulary.holds_marker("abc"), "two text pieces");
+    assert!(!vocabulary.holds_marker("<think>"), "no token at all");
+}
+
 fn ids(tokenizer: &Tokenizer, text: &[u8]) -> Vec<u32> {
     tokenizer
         .encode(text, EncodeOptions::without_framing())

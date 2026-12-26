@@ -147,7 +147,11 @@ pub fn unnamed_sampling() -> String {
 /// decision — who owns the vocabulary and for how long — and the constraint engine's contract is
 /// deliberately just the three questions below.
 #[derive(Clone)]
-pub struct SharedVocabulary(std::sync::Arc<dyn TokenVocabulary + Send + Sync>);
+pub struct SharedVocabulary {
+    tokens: std::sync::Arc<dyn TokenVocabulary + Send + Sync>,
+    /// The admitted model's own tokenizer, which alone knows what kind a token is; none over any other vocabulary.
+    model: Option<std::sync::Arc<tenta_tokenizer::Tokenizer>>,
+}
 
 impl SharedVocabulary {
     /// Wraps any vocabulary a composition root already owns.
@@ -158,7 +162,10 @@ impl SharedVocabulary {
     /// a run with a model file could answer.
     #[must_use]
     pub fn over(vocabulary: std::sync::Arc<dyn TokenVocabulary + Send + Sync>) -> Self {
-        Self(vocabulary)
+        Self {
+            tokens: vocabulary,
+            model: None,
+        }
     }
 
     /// The vocabulary of an admitted model.
@@ -167,7 +174,19 @@ impl SharedVocabulary {
     /// never has to name `tenta-tokenizer` to constrain against it. The clone is paid once, here,
     /// at composition time; every request after it shares this one table.
     pub fn of_model(model: &crate::model::AdmittedModel) -> crate::ServingResult<Self> {
-        Ok(Self(std::sync::Arc::new(model.tokenizer()?.clone())))
+        let model = std::sync::Arc::new(model.tokenizer()?.clone());
+        Ok(Self {
+            tokens: std::sync::Arc::clone(&model) as _,
+            model: Some(model),
+        })
+    }
+
+    /// Whether the model holds `marker` as one token that spells no text (`tenta_tokenizer::Vocabulary::holds_marker`).
+    #[must_use]
+    pub fn holds_marker(&self, marker: &str) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|model| model.vocabulary().holds_marker(marker))
     }
 }
 
@@ -176,15 +195,15 @@ impl TokenVocabulary for SharedVocabulary {
         &self,
         limits: &GrammarLimits,
     ) -> tenta_structured_output::ConstraintResult<VocabularySize> {
-        self.0.size(limits)
+        self.tokens.size(limits)
     }
 
     fn token_bytes(&self, token: TokenId) -> tenta_structured_output::ConstraintResult<Vec<u8>> {
-        TokenVocabulary::token_bytes(&*self.0, token)
+        TokenVocabulary::token_bytes(&*self.tokens, token)
     }
 
     fn end_of_sequence(&self) -> TokenId {
-        TokenVocabulary::end_of_sequence(&*self.0)
+        TokenVocabulary::end_of_sequence(&*self.tokens)
     }
 }
 
