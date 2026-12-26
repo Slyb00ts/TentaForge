@@ -470,29 +470,9 @@ impl NvidiaStreamEngine {
     /// # Errors
     /// A token past the word table, or a driver refusal.
     pub(super) fn put_rows(&self, rows: &[StepRow], table_bytes: &[u8]) -> R<()> {
-        let (hidden, branches) = (
-            self.shape.engine.hidden as usize,
-            self.shape.branches as usize,
-        );
-        // the stream's rows as the card reads them: each row's embedding in every branch
-        let mut stream = Vec::with_capacity(rows.len() * hidden * branches * 4);
-        let mut row_values = vec![0_f32; hidden];
-        let mut row_bytes = Vec::with_capacity(hidden * 4);
-        // a span's later stage reads its stream from the stage before (`stream::span`)
-        let embeds = !self.behind_rows.get() && self.shape.first_stage();
-        for row in rows.iter().filter(|_| embeds) {
-            self.embedding_row(row.token, &mut row_values)?;
-            row_bytes.clear();
-            row_bytes.extend(row_values.iter().flat_map(|v| v.to_le_bytes()));
-            for _ in 0..branches {
-                stream.extend_from_slice(&row_bytes);
-            }
-        }
         let b = &self.buffers;
         if !self.behind_rows.get() {
-            if embeds {
-                self.put(&b.stream, &stream)?;
-            }
+            self.put_embedded(rows)?;
             self.put(&b.table_rows, table_bytes)?;
             self.put(&b.ids, &le_words(rows.iter().map(|r| r.token)))?;
         }
@@ -685,11 +665,16 @@ impl NvidiaStreamEngine {
         let slices = k_slices::k_slices(self.target, w.k, w.n);
         let whole = Planes::whole(out, w.n, m);
         let [codes, scale] = x;
+        let narrow = q8_gemm::takes_narrow_blocks(self.target, w.n, m);
+        let launch_config = if narrow {
+            q8_gemm::tiled_narrow_launch_config
+        } else {
+            q8_gemm::tiled_stages_launch_config
+        };
         if m > WARP_PRODUCT_ROWS
-            && let Some(c) =
-                q8_gemm::tiled_stages_launch_config(w.k, w.n, m, self.kernels.q8_tiled_stages)
+            && let Some(c) = launch_config(w.k, w.n, m, self.kernels.q8_tiled_stages)
         {
-            self.kernels.q8_tiled.launch(
+            self.kernels.q8_tiled[usize::from(narrow)].launch(
                 c.grid,
                 c.block,
                 c.dynamic_shared_bytes,
@@ -975,7 +960,7 @@ impl NvidiaStreamEngine {
         let slices = k_slices::k_slices(self.target, k, n);
         let whole = Planes::whole(out, n, m);
         if let Some(rounded) = rounded {
-            let block = bf16_gemm::TiledBlock::of_rows(n);
+            let block = bf16_gemm::TiledBlock::of(self.target, n, m);
             let c = bf16_gemm::launch_config_tiled(k, n, m, block)
                 .map_err(|e| EngineError(format!("{e:?}")))?;
             let at = bf16_gemm::TiledBlock::ALL

@@ -714,6 +714,9 @@ pub(crate) enum TiledBlock {
     Rows32Tokens16,
     /// 32 weight rows by 32 tokens: a warp one tile by two groups.
     Rows32Tokens32,
+    /// 64 weight rows by 64 tokens: a warp two tiles by four groups, its rows swizzled, a ring of three chunks in 48 KB,
+    /// so two blocks fit a multiprocessor's shared memory.
+    Rows64Tokens64,
     /// 128 weight rows by 128 tokens: eight warps, each two tiles by eight groups, its rows swizzled
     /// ([`Self::pitch`]) so a ring of three chunks fits a block's shared memory.
     Rows128Tokens128,
@@ -721,23 +724,33 @@ pub(crate) enum TiledBlock {
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 impl TiledBlock {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::Rows32Tokens16,
         Self::Rows32Tokens32,
+        Self::Rows64Tokens64,
         Self::Rows128Tokens128,
     ];
 
-    /// The block a product of `n` weight rows takes (the measurements of the type's doc): the widest products (`n`
-    /// 2,048 or more: the gated residual's `up`, a Gemma 4 release's `BF16` attention) the 128 x 128 block, the narrowest (the recurrence gates, `n` 32 or 64) the
-    /// 32 x 16 block, every other the 32 x 32 block. A function of the matrix alone, never of the rows.
+    /// The block a product of `n` weight rows over `m` tokens takes (the measurements of the type's doc): the widest
+    /// matrices (`n` 2,048 or more: the gated residual's `up`, a Gemma 4 release's `BF16` attention) the 128 x 128
+    /// block, the narrowest (the recurrence gates, `n` 32 or 64) the 32 x 16 block, every other the 32 x 32 block, and on
+    /// sm_86 a larger one once the product's output fills the card with it: 64 x 64 from 2^17 values, 128 x 128 from 2^20.
+    /// The tokens choose the block, never a bit: every block answers the same bits
+    /// (`card::the_tiled_product_is_the_plain_products_bits_at_every_row_count`,
+    /// `k_slices`' `a_wide_passes_blocks_are_the_narrow_passes_bits`).
     #[must_use]
-    pub const fn of_rows(n: u32) -> Self {
+    pub const fn of(target: Target, n: u32, m: u32) -> Self {
+        let values = n as u64 * m as u64;
         if n >= 2048 {
             Self::Rows128Tokens128
         } else if n <= 64 {
             Self::Rows32Tokens16
-        } else {
+        } else if !matches!(target, Target::Sm86) || values < 1 << 17 {
             Self::Rows32Tokens32
+        } else if values < 1 << 20 {
+            Self::Rows64Tokens64
+        } else {
+            Self::Rows128Tokens128
         }
     }
 
@@ -746,6 +759,7 @@ impl TiledBlock {
         match self {
             Self::Rows32Tokens16 => (1, 1, 2, 2),
             Self::Rows32Tokens32 => (1, 2, 2, 2),
+            Self::Rows64Tokens64 => (2, 4, 2, 2),
             Self::Rows128Tokens128 => (2, 8, 4, 2),
         }
     }
@@ -776,7 +790,7 @@ impl TiledBlock {
     pub const fn stages(self) -> u32 {
         match self {
             Self::Rows32Tokens16 | Self::Rows32Tokens32 => TILED_STAGES,
-            Self::Rows128Tokens128 => 3,
+            Self::Rows64Tokens64 | Self::Rows128Tokens128 => 3,
         }
     }
 
@@ -791,7 +805,7 @@ impl TiledBlock {
     /// Whether the block's rows are placed by [`Self::pitch`]'s swizzle.
     #[must_use]
     pub const fn swizzled(self) -> bool {
-        matches!(self, Self::Rows128Tokens128)
+        matches!(self, Self::Rows64Tokens64 | Self::Rows128Tokens128)
     }
 
     /// The dynamic shared memory of a block: [`Self::stages`] chunks of its rows and tokens.
@@ -1355,11 +1369,32 @@ mod tests {
                 assert!(text.contains("cp.async.cg.shared.global"));
             }
         }
-        assert_eq!(TiledBlock::of_rows(272), TiledBlock::Rows32Tokens32);
-        assert_eq!(TiledBlock::of_rows(512), TiledBlock::Rows32Tokens32);
-        assert_eq!(TiledBlock::of_rows(128), TiledBlock::Rows32Tokens32);
-        assert_eq!(TiledBlock::of_rows(8192), TiledBlock::Rows128Tokens128);
-        assert_eq!(TiledBlock::of_rows(32), TiledBlock::Rows32Tokens16);
+        for m in [16, 128, 2048] {
+            for n in [128, 272, 512] {
+                assert_eq!(
+                    TiledBlock::of(Target::Sm121a, n, m),
+                    TiledBlock::Rows32Tokens32
+                );
+            }
+            for target in [Target::Sm86, Target::Sm121a] {
+                assert_eq!(
+                    TiledBlock::of(target, 8192, m),
+                    TiledBlock::Rows128Tokens128
+                );
+                assert_eq!(TiledBlock::of(target, 32, m), TiledBlock::Rows32Tokens16);
+            }
+        }
+        for (n, m, block) in [
+            (272, 128, TiledBlock::Rows32Tokens32),
+            (272, 512, TiledBlock::Rows64Tokens64),
+            (272, 2048, TiledBlock::Rows64Tokens64),
+            (128, 512, TiledBlock::Rows32Tokens32),
+            (128, 1024, TiledBlock::Rows64Tokens64),
+            (512, 256, TiledBlock::Rows64Tokens64),
+            (512, 2048, TiledBlock::Rows128Tokens128),
+        ] {
+            assert_eq!(TiledBlock::of(Target::Sm86, n, m), block, "{n} x {m}");
+        }
         let c = launch_config_tiled(2048, 512, 128, TiledBlock::Rows32Tokens32).unwrap();
         assert_eq!(c.grid, [4, 16, 1]);
         assert_eq!(c.block, [128, 1, 1]);
@@ -2041,6 +2076,7 @@ mod card {
     #[ignore = "opens card 0"]
     fn the_tiled_products_time_at_a_verify_pass() {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
         let mut keep = Vec::new();
         let ks = kernels(&card, &mut keep);
         let mut rng = Rng(0x7135_0000_0000_0011);
@@ -2087,7 +2123,7 @@ mod card {
                 let mut line = format!("k={k} n={n} m={m}: round {round:.1} us");
                 for block in TiledBlock::ALL {
                     let us = time(&|wb| ks.tiled(block, wb, &xh, &out, (k, n), m));
-                    let chosen = if TiledBlock::of_rows(n) == block {
+                    let chosen = if TiledBlock::of(target, n, m) == block {
                         " (chosen)"
                     } else {
                         ""
@@ -2110,6 +2146,7 @@ mod card {
     #[ignore = "opens card 0"]
     fn the_tiled_products_time_at_a_prompt_pass() {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
         let mut keep = Vec::new();
         let ks = kernels(&card, &mut keep);
         let mut rng = Rng(0x7135_0000_0000_0007);
@@ -2138,6 +2175,16 @@ mod card {
         let cells = SHAPES
             .iter()
             .map(|&shape| (shape, 128u32))
+            .chain([256, 512, 1024, 2048].into_iter().flat_map(|m| {
+                [
+                    (8192, 272),
+                    (2048, 512),
+                    (2048, 128),
+                    (2048, 1024),
+                    (256, 8192),
+                ]
+                .map(|shape| (shape, m))
+            }))
             .chain([128, 256, 512, 1024].map(|m| ((5376, 8192), m)))
             .chain(gemma.iter().map(|&shape| (shape, 2048u32)));
         for ((k, n), m) in cells {
@@ -2159,7 +2206,7 @@ mod card {
                 format!("k={k} n={n} m={m}: bf16_gemm {plain:.1} us, round {round:.1} us");
             for block in TiledBlock::ALL {
                 let us = time(&|| ks.tiled(block, &wb, &xh, &out, (k, n), m));
-                let chosen = if TiledBlock::of_rows(n) == block {
+                let chosen = if TiledBlock::of(target, n, m) == block {
                     " (chosen)"
                 } else {
                     ""

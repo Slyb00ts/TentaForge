@@ -117,8 +117,8 @@ const Q40_PROMPT_TILING: (u32, usize) = (4, 8);
 /// The `Q4_0` product's token count above which it takes [`Q40_PROMPT_TILING`].
 const Q40_PROMPT_ROWS: u32 = 512;
 
-/// Every tiling [`q40_tiling`] and [`q40_decode_tiling`] answer, the `Q4_0` tiles Gemma 4's program loads: the rules',
-/// [`GB10_Q40_DECODE_TILINGS`] and [`Q40_PROMPT_TILING`].
+/// Every tiling [`q40_tiling`] and [`q40_decode_tiling`] answer on every target and code width, the tiles Gemma 4's program
+/// loads: the rules', [`GB10_Q40_DECODE_TILINGS`] and [`Q40_PROMPT_TILING`] ([`q40_tilings`] adds the GB10's own).
 pub(crate) const Q40_TILINGS: [(u32, usize); 6] =
     [(1, 1), (2, 1), (2, 2), (4, 2), (4, 4), Q40_PROMPT_TILING];
 
@@ -129,6 +129,28 @@ pub(crate) const Q40_TILINGS: [(u32, usize); 6] =
 /// (`evidence/TF-P02-104/nvidia-gemma4-q4_0-decode-tiles-gb10-20261208.md`). Every tiling answers the same bits
 /// (`tests/q4_0_product.rs`).
 const GB10_Q40_DECODE_TILINGS: [(u32, (u32, usize)); 2] = [(16, (1, 1)), (32, (2, 2))];
+
+/// **The GB10's `Q4_0` prompt tiling**: eight row tiles and eight token groups a block, for a matrix of at least
+/// [`GB10_Q40_PROMPT_WIDTH`] rows at more than [`GB10_Q40_PROMPT_ROWS`] tokens
+/// (`evidence/TF-P02-104/nvidia-k-quant-three-operations-20261225.md`). Above [`Q40_PROMPT_ROWS`] tokens [`Q40_PROMPT_TILING`]
+/// is as fast. Every tiling answers the same bits (`tests/q4_0_product.rs`). An affine matrix keeps [`dense_tiling`]'s and
+/// [`Q40_PROMPT_TILING`]: an 8-bit one's stages do not fit the shared memory at this size.
+const GB10_Q40_PROMPT_TILING: (u32, usize) = (8, 8);
+
+/// The matrix rows from which the GB10 takes [`GB10_Q40_PROMPT_TILING`].
+const GB10_Q40_PROMPT_WIDTH: u32 = 1536;
+
+/// The tokens above which the GB10 takes [`GB10_Q40_PROMPT_TILING`]: its block holds 128, and one of four token groups 64.
+const GB10_Q40_PROMPT_ROWS: u32 = 192;
+
+/// **The tilings Gemma 4's program loads on `target` for matrices of `bits`-bit codes** (zero `Q4_0`): [`Q40_TILINGS`], and on the
+/// GB10 [`GB10_Q40_PROMPT_TILING`] for `Q4_0`.
+pub(crate) fn q40_tilings(target: Target, bits: u32) -> impl Iterator<Item = (u32, usize)> {
+    let wide = matches!(target, Target::Sm121a) && bits == 0;
+    Q40_TILINGS
+        .into_iter()
+        .chain(wide.then_some(GB10_Q40_PROMPT_TILING))
+}
 
 /// **From how many tokens a `Q4_0` product of eight tokens or fewer takes the tile product on a card** instead of the
 /// matrix-vector build ([`q40_decode_tiling`]): `short`, a product of at most `narrow_rows` rows or whose contraction is
@@ -177,12 +199,12 @@ pub const fn q40_decode_tiling(target: Target, k: u32, n: u32, m: u32) -> Option
     if m >= from { Some((2, 1)) } else { None }
 }
 
-/// **The tiling a `Q4_0` tile product of `n` rows for `m` tokens (more than eight) takes on `target`**: on the GB10
-/// [`GB10_Q40_DECODE_TILINGS`] up to 32 tokens; [`dense_tiling`]'s, and [`Q40_PROMPT_TILING`] above [`Q40_PROMPT_ROWS`]
-/// tokens. Gemma 4's program launches it, and the timing example marks
-/// it.
+/// **The tiling a tile product of `n` rows of `bits`-bit codes (zero `Q4_0`) for `m` tokens (more than eight) takes on
+/// `target`**: on the GB10 [`GB10_Q40_DECODE_TILINGS`] up to 32 tokens and [`GB10_Q40_PROMPT_TILING`] for a wide `Q4_0` matrix up to
+/// [`Q40_PROMPT_ROWS`]; [`dense_tiling`]'s, and [`Q40_PROMPT_TILING`] above [`Q40_PROMPT_ROWS`] tokens. Gemma 4's program launches it, and the
+/// timing example marks it.
 #[must_use]
-pub const fn q40_tiling(target: Target, n: u32, m: u32) -> (u32, usize) {
+pub const fn q40_tiling(target: Target, bits: u32, n: u32, m: u32) -> (u32, usize) {
     if matches!(target, Target::Sm121a) {
         let mut at = 0;
         while at < GB10_Q40_DECODE_TILINGS.len() {
@@ -190,6 +212,10 @@ pub const fn q40_tiling(target: Target, n: u32, m: u32) -> (u32, usize) {
                 return GB10_Q40_DECODE_TILINGS[at].1;
             }
             at += 1;
+        }
+        let wide = bits == 0 && n >= GB10_Q40_PROMPT_WIDTH;
+        if wide && m > GB10_Q40_PROMPT_ROWS && m <= Q40_PROMPT_ROWS {
+            return GB10_Q40_PROMPT_TILING;
         }
     }
     if m > Q40_PROMPT_ROWS {
@@ -5098,21 +5124,25 @@ mod tests {
     }
 
     /// **Every tiling a `Q4_0` tile product takes is one Gemma 4's program loads, and the program loads none it never
-    /// takes**: [`q40_tiling`] past eight tokens on E2B's product widths, on every target, answers only tilings of
-    /// [`Q40_TILINGS`] and every one of them; above [`Q40_PROMPT_ROWS`] tokens it answers [`Q40_PROMPT_TILING`].
+    /// takes**: [`q40_tiling`] past eight tokens on the served product widths, on every target and code width, answers only
+    /// tilings of [`q40_tilings`], and over the targets every one of them; above [`Q40_PROMPT_ROWS`] tokens it answers
+    /// [`Q40_PROMPT_TILING`].
     ///
-    /// **Mutation.** Leave a tiling out of [`Q40_TILINGS`], add one no rule takes, or answer the default tiling above 512
-    /// tokens: this fails.
+    /// **Mutation.** Leave a tiling out of [`Q40_TILINGS`], add one no rule takes, answer the default tiling above 512
+    /// tokens, or the GB10's prompt tiling for an affine matrix: this fails.
     #[test]
     fn every_q40_tiling_is_one_the_program_loads_and_none_is_loaded_unused() {
         let mut taken = std::collections::BTreeSet::new();
-        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-            for n in [256, 1536, 2048, 4096, 6144, 12_288] {
+        for (target, bits) in [Target::Sm86, Target::Sm89, Target::Sm121a]
+            .into_iter()
+            .flat_map(|target| [0, 4, 8].map(|bits| (target, bits)))
+        {
+            for n in [256, 1536, 2048, 4096, 6144, 12_288, 21_504] {
                 for m in 9..=2048 {
-                    let tiling = q40_tiling(target, n, m);
+                    let tiling = q40_tiling(target, bits, n, m);
                     assert!(
-                        Q40_TILINGS.contains(&tiling),
-                        "{target:?} n={n} m={m}: {tiling:?}"
+                        q40_tilings(target, bits).any(|loaded| loaded == tiling),
+                        "{target:?} bits={bits} n={n} m={m}: {tiling:?}"
                     );
                     taken.insert(tiling);
                 }
@@ -5127,12 +5157,24 @@ mod tests {
                 }
             }
         }
-        assert_eq!(taken, Q40_TILINGS.into_iter().collect());
-        assert_eq!(q40_tiling(Target::Sm86, 1536, 513), Q40_PROMPT_TILING);
-        assert_eq!(q40_tiling(Target::Sm86, 1536, 512), (4, 4));
+        assert_eq!(taken, q40_tilings(Target::Sm121a, 0).collect());
+        assert_eq!(q40_tiling(Target::Sm86, 0, 1536, 513), Q40_PROMPT_TILING);
+        assert_eq!(q40_tiling(Target::Sm86, 0, 1536, 512), (4, 4));
         assert_eq!(
-            [9, 16, 17, 32, 33].map(|m| q40_tiling(Target::Sm121a, 21_504, m)),
-            [(1, 1), (1, 1), (2, 2), (2, 2), (4, 4)]
+            [9, 16, 17, 32].map(|m| q40_tiling(Target::Sm121a, 0, 21_504, m)),
+            [(1, 1), (1, 1), (2, 2), (2, 2)]
+        );
+        for m in [GB10_Q40_PROMPT_ROWS + 1, Q40_PROMPT_ROWS] {
+            let of = |bits, n| q40_tiling(Target::Sm121a, bits, n, m);
+            assert_eq!(of(0, GB10_Q40_PROMPT_WIDTH), GB10_Q40_PROMPT_TILING);
+            assert_ne!(of(0, GB10_Q40_PROMPT_WIDTH - 16), GB10_Q40_PROMPT_TILING);
+            assert_ne!(of(4, 21_504), GB10_Q40_PROMPT_TILING);
+            assert_ne!(of(8, 21_504), GB10_Q40_PROMPT_TILING);
+        }
+        let around = [GB10_Q40_PROMPT_ROWS, Q40_PROMPT_ROWS + 1];
+        assert_eq!(
+            around.map(|m| q40_tiling(Target::Sm121a, 0, 21_504, m)),
+            [(4, 4), Q40_PROMPT_TILING]
         );
     }
 }

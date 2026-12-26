@@ -844,7 +844,9 @@ struct Kernels {
     fp8_wide: Option<[Function; 2]>,
     /// The FP8 product's 128-token tile fed by a producer warp over a tensor map of the activation codes, 128 codes of
     /// `k` a stage ([`q8_gemm::fp8_gemm_tiled_wide_tma`], [`FP8_MAP_STAGES`]): it takes every pass [`fp8_wide_for`]
-    /// gives a 128-token tile whose `k` has a map ([`Buffers::f8c_maps`]); loaded on sm_121a, where it was measured.
+    /// gives a 128-token tile whose `k` has a map ([`Buffers::f8c_maps`]); loaded on sm_121a, where it was measured, and
+    /// only for a file that holds an FP8 matrix: it is the engine's one kernel with a stack, for which the driver sets card
+    /// memory aside at its load (`runtime_overhead::kernel_stack_bytes`).
     fp8_wide_map: Option<Function>,
     /// The norm (with a residual add before it, second) and the E4M3 activation quantiser as one kernel, loaded with [`Self::fp8`].
     rms_fp8: Option<[Function; 2]>,
@@ -3291,7 +3293,7 @@ impl Engine {
                 shape.kv_heads,
             ));
         }
-        let kernels = Kernels {
+        let mut kernels = Kernels {
             kq_quant: load_kernel(
                 card,
                 e(kquant_gemm::kquant_quantize_activations(t))?,
@@ -3373,15 +3375,8 @@ impl Engine {
             } else {
                 None
             },
-            fp8_wide_map: if t == Target::Sm121a {
-                Some(load_kernel(
-                    card,
-                    e(q8_gemm::fp8_gemm_tiled_wide_tma(t, FP8_MAP_STAGES))?,
-                    &mut keep,
-                )?)
-            } else {
-                None
-            },
+            // (loaded behind the weights, for a file that holds an FP8 matrix)
+            fp8_wide_map: None,
             fp8: if t.supports_fp8_mma() {
                 Some((
                     load_kernel(card, e(q8_gemm::fp8_quantize_f32(t))?, &mut keep)?,
@@ -4120,6 +4115,17 @@ impl Engine {
                 ffn_down: weight_cut(card, file, &mut fill, &n("ffn_down.weight"), split_pieces)?,
                 mixer,
             });
+        }
+        if t == Target::Sm121a
+            && (matches!(head, Table::Fp8 { .. }) || layers.iter().any(Layer::has_fp8))
+        {
+            let mut module = Vec::new();
+            kernels.fp8_wide_map = Some(load_kernel(
+                card,
+                e(q8_gemm::fp8_gemm_tiled_wide_tma(t, FP8_MAP_STAGES))?,
+                &mut module,
+            )?);
+            kernels._modules.append(&mut module);
         }
         let max_positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let (cos, sin) = rotary::rotary_table(shape.rope_base, shape.rotary_dim, max_positions);
@@ -11337,7 +11343,8 @@ impl EngineShape {
     }
 
     /// **The page-locked buffers of [`Self::host_pinned_bytes`], one entry a registration**: the logits block, the two pick
-    /// staging buffers, the two row staging regions (a table row a lane of `lanes`) and each staging bank.
+    /// staging buffers, the two row staging regions (a table row a lane of `lanes`) and each staging bank, in the whole
+    /// host pages a registration takes ([`crate::driver::HOST_PAGE`]).
     #[must_use]
     pub fn host_pinned_pieces(&self, limits: &EngineLimits, lanes: usize) -> Vec<u64> {
         let logits = limits.logit_rows() as u64 * u64::from(self.vocabulary) * 4;
@@ -11351,6 +11358,7 @@ impl EngineShape {
                 bank,
                 tenta_pool_runtime::transfer::STREAM_BANKS,
             ))
+            .map(|bytes| bytes.next_multiple_of(crate::driver::HOST_PAGE as u64))
             .collect()
     }
 

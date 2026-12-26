@@ -287,7 +287,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let chosen = if m <= GEMV_MOST_TOKENS {
                 tenta_backend_nvidia::dense::q40_decode_tiling(target, k, n, m)
             } else {
-                Some(tenta_backend_nvidia::dense::q40_tiling(target, n, m))
+                Some(tenta_backend_nvidia::dense::q40_tiling(target, 0, n, m))
             };
             if m <= GEMV_MOST_TOKENS {
                 // every width and row count, the engine's choice marked

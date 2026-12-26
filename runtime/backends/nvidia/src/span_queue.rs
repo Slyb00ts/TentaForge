@@ -869,12 +869,31 @@ mod tests {
                 .ask(move |left| Ok(std::mem::replace(left, to)))
                 .unwrap()
         };
+        // a busy host runs a stage late, so each state is waited for, and both stages answer long before one is refused
+        let until = |done: &dyn Fn() -> bool| {
+            for _ in 0..10_000 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the stages took no steps in ten seconds");
+        };
+        let all = |holds: fn(i32) -> bool| {
+            let left = queues.ask(|left| Ok(*left)).unwrap();
+            left.into_iter().all(holds)
+        };
         set(900);
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(set(3).iter().all(|left| (1..900).contains(left)));
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(set(1003).iter().all(|left| *left < 0));
-        std::thread::sleep(Duration::from_millis(20));
+        until(&|| all(|left| left < 900));
+        set(3);
+        until(&|| all(|left| left < 0));
+        set(20_000);
+        until(&|| all(|left| left < 20_000));
+        let _ = queues.ask(|left| {
+            *left = 1003;
+            Ok(())
+        });
+        until(&|| queues.standing().is_err());
         assert!(queues.standing().unwrap_err().0.contains("refused"));
     }
 

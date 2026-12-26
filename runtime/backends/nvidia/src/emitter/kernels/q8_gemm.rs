@@ -984,6 +984,47 @@ pub fn q8_gemm_s8_tiled_sliced_f16_scales(
     )
 }
 
+/// Weight rows of a block of [`q8_gemm_s8_tiled_sliced_f16_scales_r64`].
+pub const S8_NARROW_ROWS: u32 = 64;
+/// Whether a tiled product of `n` weight rows over `m` tokens takes the blocks of [`S8_NARROW_ROWS`] rows: on sm_86 a
+/// matrix below 512 rows, or one whose output does not yet fill the card with the large blocks (2^19 values). Measured on
+/// an RTX 3090 (`card::the_narrow_tiles_time_at_a_prompt_pass`): 8192 x 272 at 2,048 tokens 177 us against 274, 2048 x 512
+/// at 512 tokens 19 against 31, and from 2^19 values within the runs' spread. Every other target keeps the large blocks.
+/// The tokens choose the block, never a bit (that test holds the bits equal, and `k_slices`'
+/// `a_wide_passes_blocks_are_the_narrow_passes_bits` the choice).
+#[must_use]
+pub const fn takes_narrow_blocks(target: Target, n: u32, m: u32) -> bool {
+    matches!(target, Target::Sm86) && (n < 512 || (n as u64 * m as u64) < 1 << 19)
+}
+
+const S8_NARROW: S8Shape = S8Shape {
+    rows: S8_NARROW_ROWS,
+    tokens: TILED_TOKENS,
+};
+
+/// Builds `q8_gemm_s8_tiled_sliced_f16_scales_r64`: [`q8_gemm_s8_tiled_sliced_f16_scales`] on blocks of
+/// [`S8_NARROW_ROWS`] weight rows, half the large block's (four warps), two of them in a multiprocessor's shared memory:
+/// a matrix of few rows and a long contraction fills its last block and gives every multiprocessor work. The same chain
+/// over the blocks in order and the same slices, so the same bits. Launch [`tiled_narrow_launch_config`].
+///
+/// # Errors
+/// Only a builder error, or [`EmitError::BadOperand`] for a tile of more tokens than two activation pieces a thread
+/// cover (no tile built here has them).
+pub fn q8_gemm_s8_tiled_sliced_f16_scales_r64(
+    target: Target,
+    stages: u32,
+) -> Result<PtxKernel, EmitError> {
+    q8_tiled(
+        target,
+        stages,
+        S8_NARROW,
+        Product::Q8,
+        "q8_gemm_s8_tiled_sliced_f16_scales_r64",
+        true,
+        Scales::F16,
+    )
+}
+
 /// What the tiled kernel multiplies: Q8_0 blocks (a scale a 32-element block, an `s32` dot a block) or E4M3 rows (one
 /// scale a weight row and one a token, every dot chained in the matrix unit's `f32` accumulators over the whole row).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2307,6 +2348,19 @@ pub fn tiled_stages_launch_config(k: u32, n: u32, m: u32, stages: u32) -> Option
     Some(config)
 }
 
+/// The launch of [`q8_gemm_s8_tiled_sliced_f16_scales_r64`] with `stages` stages: the shapes of [`tiled_launch_config`].
+#[must_use]
+pub fn tiled_narrow_launch_config(k: u32, n: u32, m: u32, stages: u32) -> Option<LaunchConfig> {
+    let mut config = tiled_launch_config(k, n, m)?;
+    config.grid[1] = n.div_ceil(S8_NARROW_ROWS);
+    config.block = [S8_NARROW_ROWS * 2, 1, 1];
+    let bytes = stages * tiled_stage_bytes(S8_NARROW, Product::Q8);
+    if bytes > 48 * 1024 {
+        config.dynamic_shared_bytes = bytes;
+    }
+    Some(config)
+}
+
 /// The launch of [`fp8_gemm_tiled_stages`]: [`tiled_launch_config`] with its ring's dynamic shared memory, an FP8
 /// stage's bytes (no scale words): the bytes its descriptor declares, so a checked launch takes it at every depth.
 #[must_use]
@@ -2750,6 +2804,129 @@ mod card {
                         "k {k} n {n} m {m}: the tiled product of {stages} stages differs from the grouped"
                     );
                 }
+            }
+        }
+    }
+
+    /// **Diagnostic**: a prompt pass's `Q8_0` product over the file's `f16` scales on the 128-row and the 64-row block,
+    /// three and four stages, over the Stream engine's narrow matrices; the median of alternated runs. Each cell's bits
+    /// are held equal first.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_narrow_tiles_time_at_a_prompt_pass() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let mut load = |k: PtxKernel| load_kernel(&card, k, &mut keep).expect("load");
+        let kernels = [
+            (
+                128,
+                3,
+                load(q8_gemm_s8_tiled_sliced_f16_scales(target, 3).unwrap()),
+            ),
+            (
+                128,
+                4,
+                load(q8_gemm_s8_tiled_sliced_f16_scales(target, 4).unwrap()),
+            ),
+            (
+                64,
+                3,
+                load(q8_gemm_s8_tiled_sliced_f16_scales_r64(target, 3).unwrap()),
+            ),
+            (
+                64,
+                4,
+                load(q8_gemm_s8_tiled_sliced_f16_scales_r64(target, 4).unwrap()),
+            ),
+        ];
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let mut seed = 0x6400_a5a5_0000_0001_u64;
+        for (k, n) in [
+            (8192_u32, 272_u32),
+            (2048, 512),
+            (2048, 256),
+            (2048, 1024),
+            (4096, 2048),
+        ] {
+            let codes: Vec<u8> = (0..k * n).map(|_| noise(&mut seed) as u8).collect();
+            // halves of 2^-6 .. 2^1
+            let halves: Vec<u8> = (0..n * k / 32)
+                .flat_map(|_| {
+                    let r = noise(&mut seed);
+                    (((9 + (r % 8) as u16) << 10) | (r >> 20) as u16 & 0x3ff).to_le_bytes()
+                })
+                .collect();
+            let (w_codes, w_scales) = (up(&codes), up(&halves));
+            let slices = super::super::k_slices::k_slices(target, k, n);
+            for m in [128_u32, 512, 1024, 2048] {
+                let x: Vec<u8> = (0..m * k).map(|_| noise(&mut seed) as u8).collect();
+                let xs: Vec<u8> = (0..m * k / 32)
+                    .flat_map(|_| ((noise(&mut seed) % 1000 + 1) as f32 / 997.0).to_le_bytes())
+                    .collect();
+                let (x, xs) = (up(&x), up(&xs));
+                let out = card.alloc((m * n * 4) as usize).expect("alloc");
+                let launch = |rows: u32, stages: u32, f: &crate::driver::Function| {
+                    let c = if rows == 64 {
+                        tiled_narrow_launch_config(k, n, m, stages)
+                    } else {
+                        tiled_stages_launch_config(k, n, m, stages)
+                    }
+                    .unwrap();
+                    f.launch(
+                        c.grid,
+                        c.block,
+                        c.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(&w_codes),
+                            Arg::Ptr(&w_scales),
+                            Arg::Ptr(&x),
+                            Arg::Ptr(&xs),
+                            Arg::Ptr(&out),
+                            Arg::U32(k),
+                            Arg::U32(n),
+                            Arg::U32(m),
+                            Arg::U32(k / 64 / slices),
+                        ],
+                        None,
+                    )
+                    .expect("launch");
+                };
+                let mut want = None;
+                for (rows, stages, f) in &kernels {
+                    out.fill(0x5a).unwrap();
+                    launch(*rows, *stages, f);
+                    card.synchronize().unwrap();
+                    let mut got = vec![0_u8; (m * n * 4) as usize];
+                    out.read(&mut got).expect("read");
+                    assert!(
+                        want.get_or_insert_with(|| got.clone()) == &got,
+                        "k {k} n {n} m {m}: {rows} rows, {stages} stages: other bits"
+                    );
+                }
+                let mut times = vec![Vec::new(); kernels.len()];
+                for _ in 0..7 {
+                    for ((rows, stages, f), t) in kernels.iter().zip(&mut times) {
+                        let start = std::time::Instant::now();
+                        for _ in 0..40 {
+                            launch(*rows, *stages, f);
+                        }
+                        card.synchronize().unwrap();
+                        t.push(start.elapsed().as_secs_f64() * 1e6 / 40.0);
+                    }
+                }
+                let mut line = format!("k={k} n={n} m={m} ({slices} slices):");
+                for ((rows, stages, _), t) in kernels.iter().zip(&mut times) {
+                    t.sort_by(f64::total_cmp);
+                    let us = t[t.len() / 2];
+                    let tops = 2.0 * f64::from(k) * f64::from(n) * f64::from(m) / us / 1e6;
+                    line += &format!("  r{rows} s{stages} {us:.1} us ({tops:.1} TOP/s)");
+                }
+                eprintln!("diagnostic: {line}");
             }
         }
     }

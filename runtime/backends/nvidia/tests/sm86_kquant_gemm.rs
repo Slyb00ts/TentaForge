@@ -213,8 +213,7 @@ fn reference(kq: Kq, row: &[u8], x: &Quantised) -> f32 {
                     .map(|e| values[16 * k + e] * i32::from(x.q[256 * b + 16 * k + e]))
                     .sum();
                 let da = x.da[8 * b + k / 2];
-                let w1 = (d * f32::from(block[192 + k] as i8)) * da;
-                acc = w1.mul_add(s as f32, acc);
+                acc = da.mul_add((d * f32::from(block[192 + k] as i8)) * s as f32, acc);
             }
         } else {
             let codes = if kq == Kq::Q5 {
@@ -230,10 +229,9 @@ fn reference(kq: Kq, row: &[u8], x: &Quantised) -> f32 {
                     .sum();
                 let (sc, m) = scale_min(&block[4..16], j);
                 let (da, a) = (x.da[8 * b + j], x.asum[8 * b + j]);
-                let w1 = (d * f32::from(sc)) * da;
-                let w2 = (dmin * f32::from(m)) * da;
-                acc = w1.mul_add(s as f32, acc);
-                acc = (-w2).mul_add(a as f32, acc);
+                let t = (d * f32::from(sc)) * s as f32;
+                let t = (-(dmin * f32::from(m))).mul_add(a as f32, t);
+                acc = da.mul_add(t, acc);
             }
         }
     }
@@ -841,7 +839,12 @@ fn the_split_products_are_each_matrixs_own_bits() {
             for m in [1usize, 9, 33, 100] {
                 let xs = &x[..m * k];
                 let quantised = quantise_on_card(&card, &map, xs, k);
-                for tiling in [(1u32, 1usize), (2, 1), (4, 2), (4, 4)] {
+                // the dense engine's prompt tile, of Q4_K only
+                let deep = matches!(kq, Kq::Q4).then_some((8, 8));
+                for tiling in [(1u32, 1usize), (2, 1), (4, 2), (4, 4)]
+                    .into_iter()
+                    .chain(deep)
+                {
                     let kernel = match kq {
                         Kq::Q4 => q4k_gemm_split(target(), tiling.0, tiling.1),
                         Kq::Q5 => q5k_gemm_split(target(), tiling.0, tiling.1),

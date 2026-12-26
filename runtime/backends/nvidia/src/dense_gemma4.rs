@@ -252,7 +252,7 @@ struct Gemma4Kernels {
     /// The `Q8_0` products of a program that reads a load-time copy (its layer matrices' or its head's).
     copy: Option<CopyKernels>,
     /// The matrix-vector products of up to eight tokens by `(bits, tokens, width, rows)`, and the tile products by
-    /// `(bits, row_tiles, groups)`: each of [`super::Q40_TILINGS`] for every code width the matrices take, `bits` zero
+    /// `(bits, row_tiles, groups)`: each of [`super::q40_tilings`] for every code width the matrices take, `bits` zero
     /// for `Q4_0` ([`q4_0_gemm::q4_0_gemv`], [`kquant_gemm::q40_gemm`]) and 4 or 8 for an affine matrix
     /// ([`q4_0_gemm::affine_gemv`], [`kquant_gemm::affine_gemm`]), on the card's target.
     gemv: BTreeMap<(u32, u32, u32, u32), Function>,
@@ -1420,7 +1420,7 @@ impl Gemma4Part {
         let rows = rows_view(x, row_bytes, span.from, m)?;
         let into = rows_view(out, out_row_bytes, span.from, m)?;
         if m > crate::stream::SLICED_DECODE_ROWS {
-            let block = bf16_gemm::TiledBlock::of_rows(n);
+            let block = bf16_gemm::TiledBlock::of(self.kernels.target, n, m);
             let at = bf16_gemm::TiledBlock::ALL
                 .iter()
                 .position(|each| *each == block)
@@ -1740,7 +1740,7 @@ impl Gemma4Part {
         let tiling = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
             super::q40_decode_tiling(target, k, whole, m)
         } else {
-            Some(super::q40_tiling(target, whole, span.pass))
+            Some(super::q40_tiling(target, bits, whole, span.pass))
         };
         let (function, config) = if let Some(tiling) = tiling {
             (
@@ -4648,7 +4648,7 @@ impl Gemma4Kernels {
             })?,
             tiles: widths
                 .iter()
-                .flat_map(|&bits| super::Q40_TILINGS.iter().map(move |&tiling| (bits, tiling)))
+                .flat_map(|&bits| super::q40_tilings(t, bits).map(move |tiling| (bits, tiling)))
                 .map(|(bits, (row_tiles, groups))| {
                     let kernel = if bits == 0 {
                         kquant_gemm::q40_gemm(t, row_tiles, groups)

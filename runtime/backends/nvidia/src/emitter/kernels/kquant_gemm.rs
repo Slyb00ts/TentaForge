@@ -18,15 +18,16 @@
 //!
 //! *Q4_K* (ggml `block_q4_K`): for an output `(row, token)`, `acc = 0`, then for every super-block in order and
 //! every sub-block `j = 0..8` of 32 in order: `S` the exact integer sum of the 32 products `q * qa` (`q` 0..15),
-//! `A` the activation block's `asum`, `w1 = (d * sc_j) * da`, `w2 = (dmin * m_j) * da` (f32 products rounded to
-//! nearest even; `d * sc_j` and `dmin * m_j` are exact), `acc = fma(w1, S, acc)`, `acc = fma(-w2, A, acc)`.
+//! `A` the activation block's `asum`, `t = (d * sc_j) * S`, `t = fma(-(dmin * m_j), A, t)`, `acc = fma(da, t, acc)`
+//! (f32, each rounded once to nearest even; `d * sc_j` and `dmin * m_j` are exact). The kernels form the first `t`
+//! as `fma(d * sc_j, bias + S, -(d * sc_j * bias))` from the integer accumulator's bits: the same one rounding.
 //!
 //! *Q5_K* (ggml `block_q5_K`): Q4_K's definition with `q` the five-bit code (0..31): the low nibble of sub-block
 //! `j` (as Q4_K's) and bit `j` of `qh[l]` for element `l` of the sub-block as its bit 4.
 //!
 //! *Q6_K* (ggml `block_q6_K`): for every super-block and sub-block `k = 0..16` of 16 in order: `S` the exact sum
-//! of the 16 products `(q - 32) * qa` (the activation block the 32-wide block holding them), `w1 = (d *
-//! scales[k]) * da`, `acc = fma(w1, S, acc)`.
+//! of the 16 products `(q - 32) * qa` (the activation block the 32-wide block holding them), `t = (d *
+//! scales[k]) * S`, `acc = fma(da, t, acc)`.
 //!
 //! *Q4_0* ([`q40_gemm`], Gemma 4's products): `q4_0_gemm`'s definition, the CPU Gemma 4 oracle's, over that module's
 //! activation codes and records: for every 32-element block in order `s` the exact integer `sum (q - 8) x`, and a step of
@@ -218,6 +219,11 @@ const fn q40_scale_row(groups: usize) -> u32 {
 }
 /// `prmt` source whose bytes 1..3 make `2^23 + byte` of byte 0.
 const KQ_EXP23: &str = "0x4b000000";
+/// The bits a Q4_K or Q5_K sub-block's sum is accumulated onto, those of `1.5 * 2^23`: with a sum below `2^22` in magnitude
+/// (`32 * 31 * 127` at most) they stay a number of that binade, whose last place is one, so the sum is its difference to it.
+const KQ_SUM_BIAS: &str = "0x4b400000";
+/// [`KQ_SUM_BIAS`] as an `f32` constant.
+const KQ_SUM_BIAS_F32: &str = "0f4B400000";
 /// The bits of `1.5 * 2^19`, a `Q4_0` block's accumulator before its `mma`: the unit in its last place is 1/16, so the
 /// integer `16 s` added to these bits is the f32 `1.5 * 2^19 + s` (`|16 s| <= 16 * 32 * 8 * 127 < 2^22`), and one exact
 /// subtraction of [`Q40_BIAS_F32`] gives `f32(s)`.
@@ -1031,6 +1037,22 @@ const fn stage_layout(target: Target, format: Format, row_tiles: u32, groups: us
     [0, codes, weights, size, depth]
 }
 
+/// **The row tiles a warp of a block multiplies at once**, by measurement: one, with all the block's token groups, or two, with
+/// half of them. The block, its shared memory and its bits are the same; a warp of two reads an activation fragment once for
+/// both tiles, a third less of the shared memory a lane. RTX 3090 at 250 W, 256 tokens, eight row tiles by eight token
+/// groups: Q4_K 17408 x 5120 671 -> 632 us; Q6_K 5120 x 17408 749 against 742 us and, short of the power limit, 474
+/// against 520 us, so it stays at one. GB10, Q4_K: eight by eight 571 -> 554 us at 17408 x 5120, four by four 591 -> 555 us
+/// there and 607 -> 573 us at 5120 x 17408, where it passes eight by eight (621 us); Q6_K 712 against 759 to 805 us, one.
+/// No other card has measured it.
+const fn warp_tiles(target: Target, fmt: Format, row_tiles: u32, groups: usize) -> u32 {
+    match (target, fmt, row_tiles, groups) {
+        (Target::Sm86, Format::Q4K, 8, 8)
+        | (Target::Sm121a, Format::Q4K, 4, 4)
+        | (Target::Sm121a, Format::Q4K, 8, 8) => 2,
+        _ => 1,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn product(
     target: Target,
@@ -1039,6 +1061,9 @@ fn product(
     groups: usize,
     kind: ProductKind,
 ) -> Result<PtxKernel, EmitError> {
+    let tall = warp_tiles(target, fmt, rt, groups);
+    // the token groups a warp computes, of the block's
+    let own = groups / tall as usize;
     let split = kind.splits();
     let window = kind == ProductKind::Window;
     let grouped = match kind {
@@ -1533,7 +1558,7 @@ fn product(
         reg
     };
     let exp23 = consts(&mut k, KQ_EXP23);
-    let zero = [0; 4].map(|_| consts(&mut k, "0"));
+    let magic = [0; 4].map(|_| consts(&mut k, KQ_SUM_BIAS));
     let magic6 = [0; 4].map(|_| consts(&mut k, "0x4a400000"));
     let nib_mask = consts(&mut k, "0x3c3c3c3c");
     let q40_bias = q40.then(|| [0; 4].map(|_| consts(&mut k, Q40_BIAS)));
@@ -1606,6 +1631,27 @@ fn product(
         scale_words
     };
     k.line(format!("mad.lo.u32 {s_rd}, {t}, {scale_row}, {scale_off};"));
+    if tall == 2 {
+        // the warp's tiles are its pair's, each copied and its factors decoded by one warp of the pair; its token groups the
+        // half of the block's that its place in the pair names
+        let (pair, part) = (r(&mut k), r(&mut k));
+        k.line(format!("and.b32 {pair}, {warp}, 0xfffffffe;"));
+        k.line(format!("and.b32 {part}, {warp}, 1;"));
+        k.line(format!("mad.lo.u32 {w_rd}, {pair}, {half0}, {w_off};"));
+        k.line(format!("mad.lo.u32 {w_rd}, {lane}, 16, {w_rd};"));
+        k.line(format!(
+            "mad.lo.u32 {fa_r}, {pair}, {KQ_FACTOR_BYTES}, {fact_base};"
+        ));
+        k.line(format!("add.u32 {fa_r}, {fa_r}, {sbase};"));
+        // a row's factors of a sub-block: Q4_K and Q5_K two of a scale and two of a minimum, Q6_K two of a scale
+        let row_factors = if q6 { 8 } else { 16 };
+        k.line(format!("mad.lo.u32 {fa_r}, {g}, {row_factors}, {fa_r};"));
+        k.line(format!("mad.lo.u32 {b_rd}, {part}, {}, {b_rd};", 512 * own));
+        k.line(format!(
+            "mad.lo.u32 {s_rd}, {part}, {}, {s_rd};",
+            4 * scale_words as usize * own
+        ));
+    }
     // what a lane keeps of a super-block's half 0 for its half 1: row rho's header (Q4_K) or d (Q6_K)
     let hdr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     let d16 = k.reg(RegClass::B16);
@@ -1678,6 +1724,9 @@ fn product(
                 hdr,
                 d16,
             );
+            if tall == 2 {
+                k.line("bar.sync 0;");
+            }
             q6_half(
                 &mut k,
                 wa,
@@ -1687,7 +1736,7 @@ fn product(
                 &mut Terms::Chain(&acc),
                 &magic6,
                 nib_mask,
-                tokens,
+                (tokens, own, half0),
             )?;
         } else {
             k.line("bar.warp.sync 0xffffffff;");
@@ -1700,6 +1749,9 @@ fn product(
                 hdr,
                 d16,
             );
+            if tall == 2 {
+                k.line("bar.sync 0;");
+            }
             // half 0 of a tile starts with the sixteen headers
             let wsel = r(&mut k);
             k.line(format!("selp.b32 {wsel}, 256, 0, {first};"));
@@ -1713,8 +1765,8 @@ fn product(
                     sa,
                     fa_r,
                     &mut Terms::Chain(&acc),
-                    &zero,
-                    tokens,
+                    &magic,
+                    (tokens, own, half0),
                 )?;
             } else {
                 q4_half(
@@ -1724,8 +1776,8 @@ fn product(
                     sa,
                     fa_r,
                     &mut Terms::Chain(&acc),
-                    &zero,
-                    tokens,
+                    &magic,
+                    (tokens, own, half0),
                 )?;
             }
         }
@@ -1745,48 +1797,67 @@ fn product(
         k.line(format!("@{more} bra STAGE;"));
     }
 
-    // out[token][row]: c0, c1 row g, tokens 2t, 2t + 1; c2, c3 row g + 8.
-    let (row0, row1, tok0, tok1, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
-    let (ok0, ok1) = (pr(&mut k), pr(&mut k));
-    let addr = rd(&mut k);
-    k.line(format!("mad.lo.u32 {row0}, {tile}, 16, {g};"));
-    let (out, n) = match split_outputs {
-        None => (out, n),
-        Some((out1, out2, n0, n1)) => {
-            // the warp's tile lies in one matrix (each a whole number of tiles): its buffer, width and first row
-            let (base, width, first, upto) = (rd(&mut k), r(&mut k), r(&mut k), r(&mut k));
-            let (past0, past1) = (pr(&mut k), pr(&mut k));
-            k.line(format!("mul.lo.u32 {tmp}, {tile}, 16;"));
-            k.line(format!("add.u32 {upto}, {n0}, {n1};"));
-            k.line(format!("setp.ge.u32 {past0}, {tmp}, {n0};"));
-            k.line(format!("setp.ge.u32 {past1}, {tmp}, {upto};"));
-            k.line(format!("selp.b64 {base}, {out1}, {out}, {past0};"));
-            k.line(format!("selp.b64 {base}, {out2}, {base}, {past1};"));
-            k.line(format!("selp.b32 {width}, {n1}, {n0}, {past0};"));
-            k.line(format!("sub.u32 {tmp2}, {n}, {upto};"));
-            k.line(format!("selp.b32 {width}, {tmp2}, {width}, {past1};"));
-            k.line(format!("selp.b32 {first}, {n0}, 0, {past0};"));
-            k.line(format!("selp.b32 {first}, {upto}, {first}, {past1};"));
-            k.line(format!("sub.u32 {row0}, {row0}, {first};"));
-            (base, width)
+    for of_warp in 0..tall as usize {
+        // out[token][row]: c0, c1 row g, tokens 2t, 2t + 1; c2, c3 row g + 8.
+        let (row0, row1, tok0, tok1, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        let (ok0, ok1) = (pr(&mut k), pr(&mut k));
+        let addr = rd(&mut k);
+        let at_tile = r(&mut k);
+        if tall == 2 {
+            // its second token groups, and its pair's tile `of_warp`
+            k.line(format!("and.b32 {tmp}, {warp}, 1;"));
+            if of_warp == 0 {
+                k.line(format!(
+                    "mad.lo.u32 {tok_base}, {tmp}, {}, {tok_base};",
+                    8 * own
+                ));
+            }
+            k.line(format!("sub.u32 {tmp2}, {tile}, {tmp};"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {of_warp};"));
+            k.line(format!("mov.u32 {at_tile}, {tmp2};"));
+            k.line(format!("setp.lt.u32 {live}, {at_tile}, {ntiles};"));
+        } else {
+            k.line(format!("mov.u32 {at_tile}, {tile};"));
         }
-    };
-    k.line(format!("add.u32 {row1}, {row0}, 8;"));
-    for (q, a) in acc.iter().enumerate() {
-        k.line(format!("add.u32 {tok0}, {tok_base}, {};", 8 * q));
-        k.line(format!("mad.lo.u32 {tok0}, {t}, 2, {tok0};"));
-        k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
-        k.line(format!("setp.lt.and.u32 {ok0}, {tok0}, {m}, {live};"));
-        k.line(format!("setp.lt.and.u32 {ok1}, {tok1}, {m}, {live};"));
-        for (value, token, row, ok) in [
-            (a[0], tok0, row0, ok0),
-            (a[1], tok1, row0, ok1),
-            (a[2], tok0, row1, ok0),
-            (a[3], tok1, row1, ok1),
-        ] {
-            k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-            k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-            k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+        k.line(format!("mad.lo.u32 {row0}, {at_tile}, 16, {g};"));
+        let (out, n) = match split_outputs {
+            None => (out, n),
+            Some((out1, out2, n0, n1)) => {
+                // the warp's tile lies in one matrix (each a whole number of tiles): its buffer, width and first row
+                let (base, width, first, upto) = (rd(&mut k), r(&mut k), r(&mut k), r(&mut k));
+                let (past0, past1) = (pr(&mut k), pr(&mut k));
+                k.line(format!("mul.lo.u32 {tmp}, {at_tile}, 16;"));
+                k.line(format!("add.u32 {upto}, {n0}, {n1};"));
+                k.line(format!("setp.ge.u32 {past0}, {tmp}, {n0};"));
+                k.line(format!("setp.ge.u32 {past1}, {tmp}, {upto};"));
+                k.line(format!("selp.b64 {base}, {out1}, {out}, {past0};"));
+                k.line(format!("selp.b64 {base}, {out2}, {base}, {past1};"));
+                k.line(format!("selp.b32 {width}, {n1}, {n0}, {past0};"));
+                k.line(format!("sub.u32 {tmp2}, {n}, {upto};"));
+                k.line(format!("selp.b32 {width}, {tmp2}, {width}, {past1};"));
+                k.line(format!("selp.b32 {first}, {n0}, 0, {past0};"));
+                k.line(format!("selp.b32 {first}, {upto}, {first}, {past1};"));
+                k.line(format!("sub.u32 {row0}, {row0}, {first};"));
+                (base, width)
+            }
+        };
+        k.line(format!("add.u32 {row1}, {row0}, 8;"));
+        for (q, a) in acc[of_warp * own..][..own].iter().enumerate() {
+            k.line(format!("add.u32 {tok0}, {tok_base}, {};", 8 * q));
+            k.line(format!("mad.lo.u32 {tok0}, {t}, 2, {tok0};"));
+            k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
+            k.line(format!("setp.lt.and.u32 {ok0}, {tok0}, {m}, {live};"));
+            k.line(format!("setp.lt.and.u32 {ok1}, {tok1}, {m}, {live};"));
+            for (value, token, row, ok) in [
+                (a[0], tok0, row0, ok0),
+                (a[1], tok1, row0, ok1),
+                (a[2], tok0, row1, ok0),
+                (a[3], tok1, row1, ok1),
+            ] {
+                k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
+                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+                k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+            }
         }
     }
     k.line("ret;");
@@ -2068,7 +2139,7 @@ fn chain_product(target: Target, fmt: Format, warps: u32) -> Result<PtxKernel, E
         reg
     };
     let exp23 = consts(&mut k, KQ_EXP23);
-    let zero = [0; 4].map(|_| consts(&mut k, "0"));
+    let magic = [0; 4].map(|_| consts(&mut k, KQ_SUM_BIAS));
     let magic6 = [0; 4].map(|_| consts(&mut k, "0x4a400000"));
     let nib_mask = consts(&mut k, "0x3c3c3c3c");
     // factor area (written by row rho = lane / 2, half s = lane % 2; read by row g) and accumulator slots
@@ -2174,15 +2245,42 @@ fn chain_product(target: Target, fmt: Format, warps: u32) -> Result<PtxKernel, E
     let mut terms = Terms::Collect(1, Vec::new());
     if q6 {
         q6_half(
-            &mut k, wa, ba, sa, fa_r, &mut terms, &magic6, nib_mask, tokens,
+            &mut k,
+            wa,
+            ba,
+            sa,
+            fa_r,
+            &mut terms,
+            &magic6,
+            nib_mask,
+            (tokens, 1, 0),
         )?;
     } else {
         let codes = r(&mut k);
         k.line(format!("add.u32 {codes}, {wa}, 256;"));
         if fmt == Format::Q5K {
-            q5_half(&mut k, codes, lane, ba, sa, fa_r, &mut terms, &zero, tokens)?;
+            q5_half(
+                &mut k,
+                codes,
+                lane,
+                ba,
+                sa,
+                fa_r,
+                &mut terms,
+                &magic,
+                (tokens, 1, 0),
+            )?;
         } else {
-            q4_half(&mut k, codes, ba, sa, fa_r, &mut terms, &zero, tokens)?;
+            q4_half(
+                &mut k,
+                codes,
+                ba,
+                sa,
+                fa_r,
+                &mut terms,
+                &magic,
+                (tokens, 1, 0),
+            )?;
         }
     }
     store_scales(&mut k, more, ib);
@@ -2354,12 +2452,23 @@ impl Terms<'_> {
     }
 }
 
-/// The f32 of the `mma` result `d` (the sum added to the bits of `magic`) minus `magic`: the sum exactly.
-fn exact_sum(k: &mut KernelBuilder, d: Reg, magic: &str) -> Reg {
-    let s = k.reg(RegClass::F32);
+/// `-(f * bias)` of a row's two block scales: exact, for a scale has at most 19 significant bits and `bias` two.
+fn less_bias(k: &mut KernelBuilder, f: [Reg; 2], bias: &str) -> [Reg; 2] {
+    f.map(|f| {
+        let less = k.reg(RegClass::F32);
+        k.line(format!("mul.rn.f32 {less}, {f}, {bias};"));
+        k.line(format!("neg.f32 {less}, {less};"));
+        less
+    })
+}
+
+/// `rn(f * S)` of the `mma` result `d`, whose bits are the f32 `bias + S`, in one operation: `f * (bias + S) - f * bias`
+/// is `f * S` before its one rounding, `less` ([`less_bias`]) being exact.
+fn scaled_sum(k: &mut KernelBuilder, d: Reg, f: Reg, less: Reg) -> Reg {
+    let (s, t) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
     k.line(format!("mov.b32 {s}, {d};"));
-    k.line(format!("sub.rn.f32 {s}, {s}, {magic};"));
-    s
+    k.line(format!("fma.rn.f32 {t}, {f}, {s}, {less};"));
+    t
 }
 
 /// A Q4_K stage (half a super-block): its two code chunks at `wa` (sub-blocks `0..3` of the half) for every
@@ -2372,47 +2481,56 @@ fn q4_half(
     sa: Reg,
     fa_r: Reg,
     terms: &mut Terms<'_>,
-    zero: &[Reg; 4],
-    tokens: u32,
+    magic: &[Reg; 4],
+    (tokens, own, half0): (u32, usize, u32),
 ) -> Result<(), EmitError> {
-    let groups = terms.groups();
+    let (groups, tiles) = (tokens / 8, terms.groups() / own as u32);
     for c in 0..2u32 {
-        let words = [0; 4].map(|_| k.reg(RegClass::B32));
-        k.line(format!(
-            "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
-            words[0],
-            words[1],
-            words[2],
-            words[3],
-            512 * c
-        ));
-        let lo = words.map(|w| {
-            let x = k.reg(RegClass::B32);
-            k.line(format!("and.b32 {x}, {w}, 0x0f0f0f0f;"));
-            x
-        });
-        let hi = words.map(|w| {
-            let x = k.reg(RegClass::B32);
-            k.line(format!("shr.u32 {x}, {w}, 4;"));
-            k.line(format!("and.b32 {x}, {x}, 0x0f0f0f0f;"));
-            x
-        });
-        // factors of the two sub-blocks: [d sc (g), d sc (g + 8), -dmin m (g), -dmin m (g + 8)]
-        let factors: Vec<[Reg; 4]> = (0..2)
-            .map(|e| {
-                let f = [0; 4].map(|_| k.reg(RegClass::F32));
-                k.line(format!(
-                    "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{fa_r}+{}];",
-                    f[0],
-                    f[1],
-                    f[2],
-                    f[3],
-                    128 * (2 * c + e)
-                ));
-                f
-            })
-            .collect();
-        for q in 0..groups as usize {
+        let mut of_tiles = Vec::new();
+        let mut biases: Vec<[[Reg; 2]; 2]> = Vec::new();
+        for tile in 0..tiles {
+            let words = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!(
+                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+                512 * c + tile * half0
+            ));
+            let lo = words.map(|w| {
+                let x = k.reg(RegClass::B32);
+                k.line(format!("and.b32 {x}, {w}, 0x0f0f0f0f;"));
+                x
+            });
+            let hi = words.map(|w| {
+                let x = k.reg(RegClass::B32);
+                k.line(format!("shr.u32 {x}, {w}, 4;"));
+                k.line(format!("and.b32 {x}, {x}, 0x0f0f0f0f;"));
+                x
+            });
+            // factors of the two sub-blocks: [d sc (g), d sc (g + 8), -dmin m (g), -dmin m (g + 8)]
+            let factors: Vec<[Reg; 4]> = (0..2)
+                .map(|e| {
+                    let f = [0; 4].map(|_| k.reg(RegClass::F32));
+                    k.line(format!(
+                        "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{fa_r}+{}];",
+                        f[0],
+                        f[1],
+                        f[2],
+                        f[3],
+                        128 * (2 * c + e) + tile * KQ_FACTOR_BYTES
+                    ));
+                    f
+                })
+                .collect();
+            biases.push(
+                [0, 1]
+                    .map(|e: usize| less_bias(k, [factors[e][0], factors[e][1]], KQ_SUM_BIAS_F32)),
+            );
+            of_tiles.push((lo, hi, factors));
+        }
+        for q in 0..own {
             let b = [0; 4].map(|_| k.reg(RegClass::B32));
             k.line(format!(
                 "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{ba}+{}];",
@@ -2424,14 +2542,6 @@ fn q4_half(
             ));
             for e in 0..2u32 {
                 let j = 2 * c + e;
-                let d = [0; 4].map(|_| k.reg(RegClass::B32));
-                let wregs = if e == 0 { lo } else { hi };
-                k.mma_u8s8_m16n8k32_to(
-                    d,
-                    wregs,
-                    [b[2 * e as usize], b[2 * e as usize + 1]],
-                    *zero,
-                )?;
                 let sc = [0; 4].map(|_| k.reg(RegClass::F32));
                 k.line(format!(
                     "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{sa}+{}];",
@@ -2441,21 +2551,27 @@ fn q4_half(
                     sc[3],
                     16 * 4 * (j * groups + q as u32)
                 ));
-                let f = factors[e as usize];
-                // outputs: (row g, token 2t), (g, 2t + 1), (g + 8, 2t), (g + 8, 2t + 1)
-                for (i, rf, nf, da, asum) in [
-                    (0, f[0], f[2], sc[0], sc[2]),
-                    (1, f[0], f[2], sc[1], sc[3]),
-                    (2, f[1], f[3], sc[0], sc[2]),
-                    (3, f[1], f[3], sc[1], sc[3]),
-                ] {
-                    let sum = k.reg(RegClass::F32);
-                    k.line(format!("cvt.rn.f32.s32 {sum}, {};", d[i]));
-                    let (w1, w2) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
-                    k.line(format!("mul.rn.f32 {w1}, {rf}, {da};"));
-                    k.line(format!("mul.rn.f32 {w2}, {nf}, {da};"));
-                    terms.add(k, q, i, w1, sum);
-                    terms.add(k, q, i, w2, asum);
+                for (tile, (lo, hi, factors)) in of_tiles.iter().enumerate() {
+                    let d = [0; 4].map(|_| k.reg(RegClass::B32));
+                    let wregs = if e == 0 { *lo } else { *hi };
+                    k.mma_u8s8_m16n8k32_to(
+                        d,
+                        wregs,
+                        [b[2 * e as usize], b[2 * e as usize + 1]],
+                        *magic,
+                    )?;
+                    let (f, at) = (factors[e as usize], tile * own + q);
+                    let less = biases[tile][e as usize];
+                    for (i, rf, nb, nf, da, asum) in [
+                        (0, f[0], less[0], f[2], sc[0], sc[2]),
+                        (1, f[0], less[0], f[2], sc[1], sc[3]),
+                        (2, f[1], less[1], f[3], sc[0], sc[2]),
+                        (3, f[1], less[1], f[3], sc[1], sc[3]),
+                    ] {
+                        let t = scaled_sum(k, d[i], rf, nb);
+                        k.line(format!("fma.rn.f32 {t}, {nf}, {asum}, {t};"));
+                        terms.add(k, at, i, da, t);
+                    }
                 }
             }
         }
@@ -2719,79 +2835,93 @@ fn q5_half(
     sa: Reg,
     fa_r: Reg,
     terms: &mut Terms<'_>,
-    zero: &[Reg; 4],
-    tokens: u32,
+    magic: &[Reg; 4],
+    (tokens, own, half0): (u32, usize, u32),
 ) -> Result<(), EmitError> {
-    let groups = terms.groups();
+    let (groups, tiles) = (tokens / 8, terms.groups() / own as u32);
     // rows g and g + 8: bits 0..3 of a byte the elements 4t + i, bits 4..7 the elements 16 + 4t + i
-    let (high, qa) = (
-        [k.reg(RegClass::B32), k.reg(RegClass::B32)],
-        k.reg(RegClass::B32),
-    );
+    let qa = k.reg(RegClass::B32);
     k.line(format!("shl.b32 {qa}, {lane}, 3;"));
     k.line(format!("sub.u32 {qa}, {wa}, {qa};"));
-    k.line(format!(
-        "ld.shared.v2.u32 {{{}, {}}}, [{qa}];",
-        high[0], high[1]
-    ));
+    let highs: Vec<[Reg; 2]> = (0..tiles)
+        .map(|tile| {
+            let high = [k.reg(RegClass::B32), k.reg(RegClass::B32)];
+            k.line(format!(
+                "ld.shared.v2.u32 {{{}, {}}}, [{qa}+{}];",
+                high[0],
+                high[1],
+                tile * half0
+            ));
+            high
+        })
+        .collect();
     for c in 0..2u32 {
-        let words = [0; 4].map(|_| k.reg(RegClass::B32));
-        k.line(format!(
-            "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
-            words[0],
-            words[1],
-            words[2],
-            words[3],
-            256 + 512 * c
-        ));
-        // the A registers of sub-blocks 2c (low nibbles) and 2c + 1 (high): words (g, 4t), (g + 8, 4t), (g, 16 +
-        // 4t), (g + 8, 16 + 4t)
-        let codes: Vec<[Reg; 4]> = (0..2u32)
-            .map(|e| {
-                let j = 2 * c + e;
-                let mut out = words;
-                for (w, slot) in out.iter_mut().enumerate() {
-                    let (nib, bit, a) = (
-                        k.reg(RegClass::B32),
-                        k.reg(RegClass::B32),
-                        k.reg(RegClass::B32),
-                    );
-                    if e == 0 {
-                        k.line(format!("mov.b32 {nib}, {};", words[w]));
-                    } else {
-                        k.line(format!("shr.u32 {nib}, {}, 4;", words[w]));
+        let mut of_tiles = Vec::new();
+        let mut biases: Vec<[[Reg; 2]; 2]> = Vec::new();
+        for (tile, &high) in (0..tiles).zip(&highs) {
+            let words = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!(
+                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+                256 + 512 * c + tile * half0
+            ));
+            // the A registers of sub-blocks 2c (low nibbles) and 2c + 1 (high): words (g, 4t), (g + 8, 4t), (g, 16 +
+            // 4t), (g + 8, 16 + 4t)
+            let codes: Vec<[Reg; 4]> = (0..2u32)
+                .map(|e| {
+                    let j = 2 * c + e;
+                    let mut out = words;
+                    for (w, slot) in out.iter_mut().enumerate() {
+                        let (nib, bit, a) = (
+                            k.reg(RegClass::B32),
+                            k.reg(RegClass::B32),
+                            k.reg(RegClass::B32),
+                        );
+                        if e == 0 {
+                            k.line(format!("mov.b32 {nib}, {};", words[w]));
+                        } else {
+                            k.line(format!("shr.u32 {nib}, {}, 4;", words[w]));
+                        }
+                        let h = high[w % 2];
+                        if w < 2 {
+                            k.line(format!("shl.b32 {bit}, {h}, {};", 4 - j));
+                        } else if j == 0 {
+                            k.line(format!("mov.b32 {bit}, {h};"));
+                        } else {
+                            k.line(format!("shr.u32 {bit}, {h}, {j};"));
+                        }
+                        k.line(format!("and.b32 {bit}, {bit}, 0x10101010;"));
+                        // (nib & 0x0f0f0f0f) | bit
+                        k.line(format!("lop3.b32 {a}, {nib}, 0x0f0f0f0f, {bit}, 0xea;"));
+                        *slot = a;
                     }
-                    let h = high[w % 2];
-                    if w < 2 {
-                        k.line(format!("shl.b32 {bit}, {h}, {};", 4 - j));
-                    } else if j == 0 {
-                        k.line(format!("mov.b32 {bit}, {h};"));
-                    } else {
-                        k.line(format!("shr.u32 {bit}, {h}, {j};"));
-                    }
-                    k.line(format!("and.b32 {bit}, {bit}, 0x10101010;"));
-                    // (nib & 0x0f0f0f0f) | bit
-                    k.line(format!("lop3.b32 {a}, {nib}, 0x0f0f0f0f, {bit}, 0xea;"));
-                    *slot = a;
-                }
-                out
-            })
-            .collect();
-        let factors: Vec<[Reg; 4]> = (0..2)
-            .map(|e| {
-                let f = [0; 4].map(|_| k.reg(RegClass::F32));
-                k.line(format!(
-                    "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{fa_r}+{}];",
-                    f[0],
-                    f[1],
-                    f[2],
-                    f[3],
-                    128 * (2 * c + e)
-                ));
-                f
-            })
-            .collect();
-        for q in 0..groups as usize {
+                    out
+                })
+                .collect();
+            let factors: Vec<[Reg; 4]> = (0..2)
+                .map(|e| {
+                    let f = [0; 4].map(|_| k.reg(RegClass::F32));
+                    k.line(format!(
+                        "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{fa_r}+{}];",
+                        f[0],
+                        f[1],
+                        f[2],
+                        f[3],
+                        128 * (2 * c + e) + tile * KQ_FACTOR_BYTES
+                    ));
+                    f
+                })
+                .collect();
+            biases.push(
+                [0, 1]
+                    .map(|e: usize| less_bias(k, [factors[e][0], factors[e][1]], KQ_SUM_BIAS_F32)),
+            );
+            of_tiles.push((codes, factors));
+        }
+        for q in 0..own {
             let b = [0; 4].map(|_| k.reg(RegClass::B32));
             k.line(format!(
                 "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{ba}+{}];",
@@ -2803,13 +2933,6 @@ fn q5_half(
             ));
             for e in 0..2u32 {
                 let j = 2 * c + e;
-                let d = [0; 4].map(|_| k.reg(RegClass::B32));
-                k.mma_u8s8_m16n8k32_to(
-                    d,
-                    codes[e as usize],
-                    [b[2 * e as usize], b[2 * e as usize + 1]],
-                    *zero,
-                )?;
                 let sc = [0; 4].map(|_| k.reg(RegClass::F32));
                 k.line(format!(
                     "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{sa}+{}];",
@@ -2819,20 +2942,26 @@ fn q5_half(
                     sc[3],
                     16 * 4 * (j * groups + q as u32)
                 ));
-                let f = factors[e as usize];
-                for (i, rf, nf, da, asum) in [
-                    (0, f[0], f[2], sc[0], sc[2]),
-                    (1, f[0], f[2], sc[1], sc[3]),
-                    (2, f[1], f[3], sc[0], sc[2]),
-                    (3, f[1], f[3], sc[1], sc[3]),
-                ] {
-                    let sum = k.reg(RegClass::F32);
-                    k.line(format!("cvt.rn.f32.s32 {sum}, {};", d[i]));
-                    let (w1, w2) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
-                    k.line(format!("mul.rn.f32 {w1}, {rf}, {da};"));
-                    k.line(format!("mul.rn.f32 {w2}, {nf}, {da};"));
-                    terms.add(k, q, i, w1, sum);
-                    terms.add(k, q, i, w2, asum);
+                for (tile, (codes, factors)) in of_tiles.iter().enumerate() {
+                    let d = [0; 4].map(|_| k.reg(RegClass::B32));
+                    k.mma_u8s8_m16n8k32_to(
+                        d,
+                        codes[e as usize],
+                        [b[2 * e as usize], b[2 * e as usize + 1]],
+                        *magic,
+                    )?;
+                    let (f, at) = (factors[e as usize], tile * own + q);
+                    let less = biases[tile][e as usize];
+                    for (i, rf, nb, nf, da, asum) in [
+                        (0, f[0], less[0], f[2], sc[0], sc[2]),
+                        (1, f[0], less[0], f[2], sc[1], sc[3]),
+                        (2, f[1], less[1], f[3], sc[0], sc[2]),
+                        (3, f[1], less[1], f[3], sc[1], sc[3]),
+                    ] {
+                        let t = scaled_sum(k, d[i], rf, nb);
+                        k.line(format!("fma.rn.f32 {t}, {nf}, {asum}, {t};"));
+                        terms.add(k, at, i, da, t);
+                    }
                 }
             }
         }
@@ -2852,70 +2981,90 @@ fn q6_half(
     terms: &mut Terms<'_>,
     magic: &[Reg; 4],
     nib_mask: Reg,
-    tokens: u32,
+    (tokens, own, half0): (u32, usize, u32),
 ) -> Result<(), EmitError> {
-    let groups = terms.groups();
-    let high = [0; 4].map(|_| k.reg(RegClass::B32));
-    k.line(format!(
-        "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+1024];",
-        high[0], high[1], high[2], high[3]
-    ));
+    let (groups, tiles) = (tokens / 8, terms.groups() / own as u32);
+    let highs: Vec<[Reg; 4]> = (0..tiles)
+        .map(|tile| {
+            let high = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!(
+                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
+                high[0],
+                high[1],
+                high[2],
+                high[3],
+                1024 + tile * half0
+            ));
+            high
+        })
+        .collect();
     for u in 0..2u32 {
-        let low = [0; 4].map(|_| k.reg(RegClass::B32));
-        k.line(format!(
-            "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
-            low[0],
-            low[1],
-            low[2],
-            low[3],
-            512 * u
-        ));
-        let hw = if u == 0 {
-            [high[0], high[1]]
-        } else {
-            [high[2], high[3]]
-        };
-        // the A registers of sub-blocks 4u + s, rows g and g + 8: bytes 4 (q - 32)
-        let mut a_regs = Vec::new();
-        for s in 0..4u32 {
-            let mut pair = [hw[0]; 2];
-            for (row, slot) in pair.iter_mut().enumerate() {
-                let l = low[(s as usize / 2) * 2 + row];
-                let (ls, hs, out) = (
-                    k.reg(RegClass::B32),
-                    k.reg(RegClass::B32),
-                    k.reg(RegClass::B32),
-                );
-                if s % 2 == 0 {
-                    k.line(format!("shl.b32 {ls}, {l}, 2;"));
-                } else {
-                    k.line(format!("shr.u32 {ls}, {l}, 2;"));
+        let mut of_tiles = Vec::new();
+        let mut biases: Vec<Vec<[Reg; 2]>> = Vec::new();
+        for (tile, high) in (0..tiles).zip(&highs) {
+            let low = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!(
+                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{wa}+{}];",
+                low[0],
+                low[1],
+                low[2],
+                low[3],
+                512 * u + tile * half0
+            ));
+            let hw = if u == 0 {
+                [high[0], high[1]]
+            } else {
+                [high[2], high[3]]
+            };
+            // the A registers of sub-blocks 4u + s, rows g and g + 8: bytes 4 (q - 32)
+            let mut a_regs = Vec::new();
+            for s in 0..4u32 {
+                let mut pair = [hw[0]; 2];
+                for (row, slot) in pair.iter_mut().enumerate() {
+                    let l = low[(s as usize / 2) * 2 + row];
+                    let (ls, hs, out) = (
+                        k.reg(RegClass::B32),
+                        k.reg(RegClass::B32),
+                        k.reg(RegClass::B32),
+                    );
+                    if s % 2 == 0 {
+                        k.line(format!("shl.b32 {ls}, {l}, 2;"));
+                    } else {
+                        k.line(format!("shr.u32 {ls}, {l}, 2;"));
+                    }
+                    if s == 0 {
+                        k.line(format!("and.b32 {hs}, {}, 0xc0c0c0c0;", hw[row]));
+                    } else {
+                        k.line(format!("shl.b32 {hs}, {}, {};", hw[row], 2 * s));
+                        k.line(format!("and.b32 {hs}, {hs}, 0xc0c0c0c0;"));
+                    }
+                    // (ls & 0x3c3c3c3c) | hs
+                    k.line(format!("lop3.b32 {out}, {ls}, {nib_mask}, {hs}, 0xea;"));
+                    *slot = out;
                 }
-                if s == 0 {
-                    k.line(format!("and.b32 {hs}, {}, 0xc0c0c0c0;", hw[row]));
-                } else {
-                    k.line(format!("shl.b32 {hs}, {}, {};", hw[row], 2 * s));
-                    k.line(format!("and.b32 {hs}, {hs}, 0xc0c0c0c0;"));
-                }
-                // (ls & 0x3c3c3c3c) | hs
-                k.line(format!("lop3.b32 {out}, {ls}, {nib_mask}, {hs}, 0xea;"));
-                *slot = out;
+                a_regs.push(pair);
             }
-            a_regs.push(pair);
+            let factors: Vec<[Reg; 2]> = (0..4u32)
+                .map(|s| {
+                    let f = [k.reg(RegClass::F32), k.reg(RegClass::F32)];
+                    k.line(format!(
+                        "ld.shared.v2.f32 {{{}, {}}}, [{fa_r}+{}];",
+                        f[0],
+                        f[1],
+                        64 * (4 * u + s) + tile * KQ_FACTOR_BYTES
+                    ));
+                    f
+                })
+                .collect();
+            biases.push(
+                factors
+                    .iter()
+                    .map(|f| less_bias(k, *f, "0f4A400000"))
+                    .collect(),
+            );
+            of_tiles.push((a_regs, factors));
         }
-        let factors: Vec<[Reg; 2]> = (0..4u32)
-            .map(|s| {
-                let f = [k.reg(RegClass::F32), k.reg(RegClass::F32)];
-                k.line(format!(
-                    "ld.shared.v2.f32 {{{}, {}}}, [{fa_r}+{}];",
-                    f[0],
-                    f[1],
-                    64 * (4 * u + s)
-                ));
-                f
-            })
-            .collect();
-        for q in 0..groups as usize {
+        for q in 0..own {
             let b = [0; 4].map(|_| k.reg(RegClass::B32));
             k.line(format!(
                 "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{ba}+{}];",
@@ -2936,19 +3085,20 @@ fn q6_half(
                 ));
                 for e in 0..2u32 {
                     let s = 2 * half_block + e;
-                    let d = [0; 4].map(|_| k.reg(RegClass::B32));
-                    k.mma_s8_m16n8k16_to(d, a_regs[s as usize], b[s as usize], *magic)?;
-                    let f = factors[s as usize];
-                    for (i, rf, dav) in [
-                        (0, f[0], da[0]),
-                        (1, f[0], da[1]),
-                        (2, f[1], da[0]),
-                        (3, f[1], da[1]),
-                    ] {
-                        let sum = exact_sum(k, d[i], "0f4A400000");
-                        let w1 = k.reg(RegClass::F32);
-                        k.line(format!("mul.rn.f32 {w1}, {rf}, {dav};"));
-                        terms.add(k, q, i, w1, sum);
+                    for (tile, (a_regs, factors)) in of_tiles.iter().enumerate() {
+                        let d = [0; 4].map(|_| k.reg(RegClass::B32));
+                        k.mma_s8_m16n8k16_to(d, a_regs[s as usize], b[s as usize], *magic)?;
+                        let (f, at) = (factors[s as usize], tile * own + q);
+                        let less = biases[tile][s as usize];
+                        for (i, rf, nb, dav) in [
+                            (0, f[0], less[0], da[0]),
+                            (1, f[0], less[0], da[1]),
+                            (2, f[1], less[1], da[0]),
+                            (3, f[1], less[1], da[1]),
+                        ] {
+                            let t = scaled_sum(k, d[i], rf, nb);
+                            terms.add(k, at, i, dav, t);
+                        }
                     }
                 }
             }
@@ -3374,9 +3524,9 @@ mod tests {
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// **Adding the `Q4_0` format left the text of every Q4_K, Q5_K and Q6_K kernel as it was**: the digests are those of
-    /// `9d8562d9b`'s tree, before the format, so the K-quant models (Bielik, Qwen) run the kernels their card tests and texts
-    /// were measured on. A change to one of those kernels changes a digest and is measured before the digests move.
+    /// The text of every Q4_K, Q5_K and Q6_K kernel is the one its card tests and golden files were measured on: the block in
+    /// three operations (ADR-0050 amendment of 2026-12-25). A change to one of those kernels changes a digest and is measured
+    /// before the digests move.
     #[test]
     fn the_kquant_kernels_are_the_same_text() {
         assert_eq!(
@@ -3385,8 +3535,8 @@ mod tests {
                 kquant_text_digest(Target::Sm121a)
             ),
             (
-                "1f1ac2573e1e5f6f96835452b40065132ae6d81682f28a5599a7384bafc33e09".to_owned(),
-                "d26d967f39225d3b66bd5e846edf9094bf2745dc3f1fc795105f17b434339519".to_owned()
+                "483e6b3f6832e87ab1b48ddbad554e2a4c73ae82fcaa9408f1096a1c90d0e6a7".to_owned(),
+                "8ad1698090d04bcc7ddc32434f17523a57c806e36ecc2b604e99f63fb0637809".to_owned()
             )
         );
     }

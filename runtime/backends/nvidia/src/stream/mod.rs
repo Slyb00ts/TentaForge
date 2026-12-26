@@ -37,6 +37,7 @@
 pub(crate) mod chain;
 pub(crate) mod cut;
 pub(crate) mod dflash;
+mod embed;
 mod graph;
 pub(crate) mod group;
 mod pool;
@@ -610,8 +611,8 @@ pub(crate) struct Kernels {
     pub(crate) q8_sliced: Vec<Function>,
     /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled_sliced_f16_scales`, staged through shared memory, the same slices summed in
     /// the block), the same bits as [`Self::q8_sliced`]'s at every row count, and its ring's stages (the main engine's:
-    /// four on sm_121a).
-    pub(crate) q8_tiled: Function,
+    /// four on sm_121a): on blocks of 128 weight rows, then of 64 ([`q8_gemm::takes_narrow_blocks`]).
+    pub(crate) q8_tiled: [Function; 2],
     pub(crate) q8_tiled_stages: u32,
     /// A decode pass's `BF16` product (`bf16_gemm_sliced`), the slices of [`k_slices::k_slices`].
     pub(crate) bf16_sliced: Function,
@@ -1137,11 +1138,7 @@ pub(crate) fn working_parts(
             * u64::from(e.hidden)
             / 32
             * Q8_BLOCK_BYTES as u64,
-        // a chained round's pinned staging, pick slots and turn pages (`stream::chain`)
-        host_held: chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape))
-            .iter()
-            .sum::<u64>()
-            + rotary_table_bytes(shape, limits),
+        host_held: pinned_pieces(shape, limits).iter().sum(),
         ..tenta_pool_runtime::WorkingParts::default()
     }
 }
@@ -1190,12 +1187,20 @@ pub(crate) fn stage_working_parts(
             * u64::from(e.hidden)
             / 32
             * Q8_BLOCK_BYTES as u64,
-        host_held: chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape))
-            .iter()
-            .sum::<u64>()
-            + rotary_table_bytes(shape, limits),
+        host_held: pinned_pieces(shape, limits).iter().sum(),
         ..tenta_pool_runtime::WorkingParts::default()
     }
+}
+
+/// **The page-locked buffers of an engine of `shape` over `limits`**, one entry a registration: a chained round's staging,
+/// pick slots and turn pages ([`chain`]), the page that a pass's embedded rows leave the host from ([`embed`]) and the
+/// rotary table.
+#[must_use]
+pub(crate) fn pinned_pieces(shape: &StreamEngineShape, limits: &EngineLimits) -> Vec<u64> {
+    let mut pieces = chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape));
+    pieces.extend(embed::page_bytes(shape, limits).map(|bytes| bytes as u64));
+    pieces.push(rotary_table_bytes(shape, limits));
+    pieces
 }
 
 /// **The bytes of one n-gram side row**: the table's row in its encoding (ABI 78), `table_heads` of them a step row; zero
@@ -1546,6 +1551,8 @@ pub struct NvidiaStreamEngine {
     pub(crate) side_rows: Mutex<Option<StepSideRows>>,
     /// Bytes of one table row in its encoding (`IQ4_NL`), what a staged side row must be.
     pub(crate) side_row_bytes: usize,
+    /// **Where the host embeds a pass's rows**; `None` on a span's later stage.
+    pub(crate) embedded: Option<embed::EmbeddedRows>,
     /// **Which page each seat holds** (the shared page table, `engine::pages`): pages taken as seats first need state,
     /// zeroed when taken again; records of `P` under the one budget.
     pub(crate) state_pages: Mutex<crate::engine::pages::RecurrentPagePool>,
@@ -2022,6 +2029,7 @@ impl NvidiaStreamEngine {
         let transfer = crate::engine::transfer::TransferJobs::new(card, false)
             .map_err(|refusal| EngineError(format!("the card's transfer side: {refusal:?}")))?;
         let page_bytes = shape.page_bytes(state_format);
+        let embedded = embed::EmbeddedRows::new(card, &shape, &limits)?;
         let cut_kept = cut::CutKept::new(card, &shape, &limits, one_budget)?;
         // a chained round's pinned memory; its turn only where a stream of the card waits on a host word (the open probe)
         let chain_memory = chain::ChainMemory::new(
@@ -2078,6 +2086,7 @@ impl NvidiaStreamEngine {
                 tails,
                 tables: vec![0; limits.seats * limits.max_blocks],
                 side_rows: Mutex::new(None),
+                embedded,
                 side_row_bytes,
                 state_pages: Mutex::new(crate::engine::pages::RecurrentPagePool::with_shadows(
                     limits.seats,
@@ -2185,14 +2194,24 @@ impl NvidiaStreamEngine {
                     )
                 })
                 .collect::<R<_>>()?,
-            q8_tiled: load_kernel(
-                card,
-                e_(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(
-                    t,
-                    q8_tiled_stages,
-                ))?,
-                &mut keep,
-            )?,
+            q8_tiled: [
+                load_kernel(
+                    card,
+                    e_(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(
+                        t,
+                        q8_tiled_stages,
+                    ))?,
+                    &mut keep,
+                )?,
+                load_kernel(
+                    card,
+                    e_(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales_r64(
+                        t,
+                        q8_tiled_stages,
+                    ))?,
+                    &mut keep,
+                )?,
+            ],
             q8_tiled_stages,
             bf16_sliced: load_kernel(card, e_(bf16_gemm::bf16_gemm_sliced(t))?, &mut keep)?,
             bf16_tiled: bf16_gemm::TiledBlock::ALL

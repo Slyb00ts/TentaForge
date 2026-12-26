@@ -1902,7 +1902,7 @@ fn scale_min(s: &[u8], j: usize) -> (u8, u8) {
 }
 
 /// **The Q4_K product of one ggml row and one quantised row**, exactly as `kquant_gemm` defines it: for every
-/// super-block and sub-block in order, `acc = fma(w1, S, acc)`, `acc = fma(-w2, A, acc)`.
+/// super-block and sub-block in order, `t = (d sc) S`, `t = fma(-(dmin m), A, t)`, `acc = fma(da, t, acc)`.
 #[must_use]
 pub fn q4k_row_product(row: &[u8], x: &QuantisedRow) -> f32 {
     let mut acc = 0f32;
@@ -1933,10 +1933,9 @@ pub fn q4k_row_product(row: &[u8], x: &QuantisedRow) -> f32 {
             let (sc, m) = scale_min(block.get(4..16).unwrap_or(&[]), j);
             let da = x.da.get(8 * b + j).copied().unwrap_or(0.0);
             let a = x.asum.get(8 * b + j).copied().unwrap_or(0);
-            let w1 = (d * f32::from(sc)) * da;
-            let w2 = (dmin * f32::from(m)) * da;
-            acc = w1.mul_add(s as f32, acc);
-            acc = (-w2).mul_add(a as f32, acc);
+            let t = (d * f32::from(sc)) * s as f32;
+            let t = (-(dmin * f32::from(m))).mul_add(a as f32, t);
+            acc = da.mul_add(t, acc);
         }
     }
     acc

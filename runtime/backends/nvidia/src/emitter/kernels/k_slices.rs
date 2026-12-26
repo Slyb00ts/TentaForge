@@ -410,7 +410,7 @@ mod card {
 
     struct Kernels {
         q8: Vec<Function>,
-        q8_tiled: Function,
+        q8_tiled: [Function; 2],
         bf16: Function,
         bf16_tiled: Vec<(bf16_gemm::TiledBlock, Function)>,
         round: Function,
@@ -431,7 +431,10 @@ mod card {
                 .iter()
                 .map(|g| load(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, *g).unwrap()))
                 .collect(),
-            q8_tiled: load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(t, Q8_STAGES).unwrap()),
+            q8_tiled: [
+                load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(t, Q8_STAGES).unwrap()),
+                load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales_r64(t, Q8_STAGES).unwrap()),
+            ],
             bf16: load(bf16_gemm::bf16_gemm_sliced(t).unwrap()),
             bf16_tiled: bf16_gemm::TiledBlock::ALL
                 .iter()
@@ -562,10 +565,16 @@ mod card {
         let m32 = m as u32;
         let args = |out| q8_args(case, (&x_codes, &x_scales), out, (k, n, m32));
         if m32 > warp {
-            let c = q8_gemm::tiled_stages_launch_config(k, n, m32, Q8_STAGES).unwrap();
+            let narrow = q8_gemm::takes_narrow_blocks(t, n, m32);
+            let c = if narrow {
+                q8_gemm::tiled_narrow_launch_config(k, n, m32, Q8_STAGES)
+            } else {
+                q8_gemm::tiled_stages_launch_config(k, n, m32, Q8_STAGES)
+            }
+            .unwrap();
             let mut a = args(&out);
             a.push(Arg::U32(k / 64 / slices));
-            ks.q8_tiled
+            ks.q8_tiled[usize::from(narrow)]
                 .launch(c.grid, c.block, c.dynamic_shared_bytes, &a, None)
                 .unwrap();
         } else if slices == 1 && m32 <= q8_gemm::DECODE_MOST_TOKENS {
@@ -675,7 +684,7 @@ mod card {
                     None,
                 )
                 .unwrap();
-            let block = bf16_gemm::TiledBlock::of_rows(nn);
+            let block = bf16_gemm::TiledBlock::of(t, nn, mm);
             let f = &ks.bf16_tiled.iter().find(|(b, _)| *b == block).unwrap().1;
             let c = bf16_gemm::launch_config_tiled(kk, nn, mm, block).unwrap();
             f.launch(
@@ -845,6 +854,69 @@ mod card {
             eprintln!(
                 "bf16 ({k}, {n}): {slices} slices, every road one row's bits, within the bound"
             );
+        }
+    }
+
+    /// **A wide pass's blocks, chosen by its tokens, answer the narrow pass's bits**
+    /// ([`q8_gemm::takes_narrow_blocks`], [`bf16_gemm::TiledBlock::of`]): each window of a 2,048-token pass, computed alone,
+    /// is that pass's own rows over the Stream engine's narrow matrices, the windows on both sides of each choice.
+    ///
+    /// **Mutation caught:** a block that sums a token's slices in another order, or whose last tile's rows run over.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_wide_passes_blocks_are_the_narrow_passes_bits() {
+        const WIDE: usize = 2048;
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let (t, ks) = kernels(&card);
+        let mut rng = Rng(0x51ce_d000_0000_0005);
+        let windows = [
+            (0, 70),
+            (61, 128),
+            (5, 256),
+            (300, 513),
+            (1000, 1024),
+            (3, 2045),
+        ];
+        for (k, n) in [
+            (8192_usize, 272_usize),
+            (2048, 512),
+            (2048, 128),
+            (2048, 1024),
+        ] {
+            let mut blocks = std::collections::BTreeSet::new();
+            let case = Q8Case::new(&card, &mut rng, (k, n), WIDE);
+            let whole = q8_road(&card, &ks, t, &case, (0, WIDE), WARP_PRODUCT_ROWS);
+            let weights: Vec<u8> = (0..n * k)
+                .flat_map(|_| bf16_gemm::f32_to_bf16_bits(rng.unit(0.2)).to_le_bytes())
+                .collect();
+            let w = upload(&card, &bf16_gemm::bf16_tile_major_repack(&weights, n, k));
+            let x: Vec<f32> = (0..WIDE * k).map(|_| rng.unit(3.0)).collect();
+            let bf16_whole = bf16_road(&card, &ks, t, &w, (k, n), &x, 0, WIDE);
+            for (first, m) in windows {
+                let rows = first * n..(first + m) * n;
+                let part = q8_road(&card, &ks, t, &case, (first, m), WARP_PRODUCT_ROWS);
+                assert!(
+                    bits(&part) == bits(&whole[rows.clone()]),
+                    "q8 ({k}, {n}) tokens {first}..{}",
+                    first + m
+                );
+                let part = bf16_road(&card, &ks, t, &w, (k, n), &x, first, m);
+                assert!(
+                    bits(&part) == bits(&bf16_whole[rows]),
+                    "bf16 ({k}, {n}) tokens {first}..{}",
+                    first + m
+                );
+                blocks.insert(format!(
+                    "{:?}, q8 {}",
+                    bf16_gemm::TiledBlock::of(t, n as u32, m as u32),
+                    if q8_gemm::takes_narrow_blocks(t, n as u32, m as u32) {
+                        64
+                    } else {
+                        128
+                    }
+                ));
+            }
+            eprintln!("({k}, {n}): one row's bits on {blocks:?}");
         }
     }
 

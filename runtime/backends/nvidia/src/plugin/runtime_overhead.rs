@@ -45,6 +45,26 @@ pub fn runtime_overhead_bytes(compute_capability: Option<(u32, u32)>) -> u64 {
         .map_or(0, |(_, _, bytes)| *bytes)
 }
 
+/// **What the driver sets aside on a card with the first kernel a context loads that has a stack**, by architecture:
+/// `(major, minor, bytes)`. GB10 (sm_121a), 2026-12-25: 27 MiB with the load of the FP8 product's tensor-map tile (8 B a
+/// thread), once a context, in whichever of four orders it was loaded beside the wide tile and the K-quant products, which
+/// have no stack and took nothing (`evidence/TF-P02-104/gb10-kernel-stack-27-mib-20261225.md`).
+const STACKED: &[(u32, u32, u64)] = &[(12, 1, 27 * MIB)];
+
+/// **The card memory a model's kernels with a stack cost** ([`STACKED`]): the FP8 product's tensor-map tile is the only
+/// one, loaded for a file that holds an FP8 matrix (`holds_fp8`). Zero for every other file and architecture.
+pub fn kernel_stack_bytes(compute_capability: Option<(u32, u32)>, holds_fp8: bool) -> u64 {
+    compute_capability
+        .filter(|_| holds_fp8)
+        .and_then(|(major, minor)| {
+            STACKED
+                .iter()
+                .find(|(m, n, _)| (*m, *n) == (major, minor))
+                .map(|(_, _, bytes)| *bytes)
+        })
+        .unwrap_or(0)
+}
+
 /// **How a card prices the page tables of the host memory a context registers** ([`REGISTRATION_TABLES`]): every
 /// registration takes its bytes rounded up to `unit` and `each` more of the card's map of host memory, the context's own
 /// mappings take `lead`, and the card holds one `page` of tables for every whole `span` of that map.
@@ -161,6 +181,15 @@ pub fn registration_growth_bytes(pieces: impl IntoIterator<Item = u64> + Clone) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Only a file with an FP8 matrix pays for the stack, on the GB10 alone.**
+    #[test]
+    fn a_stack_is_paid_for_by_an_fp8_file_alone() {
+        assert_eq!(kernel_stack_bytes(Some((12, 1)), true), 27 * MIB);
+        assert_eq!(kernel_stack_bytes(Some((12, 1)), false), 0);
+        assert_eq!(kernel_stack_bytes(Some((8, 6)), true), 0);
+        assert_eq!(kernel_stack_bytes(None, true), 0);
+    }
 
     /// **A registration's growth bound is never under what the rule prices it beside anything else, and over by a page at
     /// most**: a drafter's two 67 MB rotary tables and a 1.5 GiB piece, beside every whole and broken figure of registered

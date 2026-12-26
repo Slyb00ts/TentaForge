@@ -3008,7 +3008,7 @@ fn probe_fault() -> ProbeFault {
     }
 }
 /// A host page: a registration is whole pages at a page boundary.
-const HOST_PAGE: usize = 4096;
+pub const HOST_PAGE: usize = 4096;
 /// `CUDA_ERROR_NOT_READY`: an event's work still runs.
 const CUDA_ERROR_NOT_READY: CuResult = 600;
 /// `CU_EVENT_DISABLE_TIMING`: an event that orders and is queried, never timed.

@@ -18,10 +18,10 @@ pub use ffi::leaked_host_pages;
 pub use ffi::windows_host_memory;
 pub use ffi::{
     Arg, CLASS_GRANULE, Card, CardInfo, DeviceBuffer, DeviceView, Driver, DriverError, Event,
-    Function, FunctionAttributes, GrowableBuffer, HostRange, HostRegistration, LoadedModule,
-    PinnedBuffer, PinnedPageMaker, ROOM_PRECHECK_SHORT, Stream, StreamKind, host_available_memory,
-    nvml_free_memory, nvml_process_used_memory, nvml_topology_levels, pinned_live_bytes,
-    zeroed_host_bytes,
+    Function, FunctionAttributes, GrowableBuffer, HOST_PAGE, HostRange, HostRegistration,
+    LoadedModule, PinnedBuffer, PinnedPageMaker, ROOM_PRECHECK_SHORT, Stream, StreamKind,
+    host_available_memory, nvml_free_memory, nvml_process_used_memory, nvml_topology_levels,
+    pinned_live_bytes, zeroed_host_bytes,
 };
 pub use modules::{LoadedKernel, ModuleMap, ModuleRefusal, profile};
 

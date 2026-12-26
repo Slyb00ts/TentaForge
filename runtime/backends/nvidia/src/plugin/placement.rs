@@ -1990,6 +1990,19 @@ fn card_working_parts(
         ))
         .filter(|bytes| *bytes > 0),
     );
+    // the hybrid engine's one kernel with a stack, loaded for a file that holds an FP8 matrix
+    parts.code.extend(
+        Some(super::runtime_overhead::kernel_stack_bytes(
+            compute_capability,
+            beside.as_ref().is_some_and(|beside| {
+                super::hybrid_card_profile(&beside.manifest.profile.name)
+                    && beside.manifest.tensors.iter().any(|tensor| {
+                        tensor.encoding == tenta_core_types::encoding_code::FP8_CHANNEL_RESIDENT
+                    })
+            }),
+        ))
+        .filter(|bytes| *bytes > 0),
+    );
     parts.host_resident_weights = host_resident_embedding_bytes(shape, host_embedding_requested());
     let pinned = page_locked_pieces(
         shape,
@@ -2417,17 +2430,10 @@ fn stream_working_parts(
         parts.host_held = parts
             .host_held
             .saturating_add(host_held_bytes(&engine, Some(store)));
-        let registered = crate::stream::chain::chain_pinned_pieces(
-            &stream,
-            &limits,
-            crate::stream::side_row_bytes(&stream),
-        )
-        .into_iter()
-        .chain(std::iter::once(crate::stream::rotary_table_bytes(
-            &stream, &limits,
-        )))
-        .chain(host_held_pieces(&engine, Some(store), true))
-        .collect();
+        let registered = crate::stream::pinned_pieces(&stream, &limits)
+            .into_iter()
+            .chain(host_held_pieces(&engine, Some(store), true))
+            .collect();
         parts.tables.extend(registration_tables(
             registered,
             query.beside.as_ref().map(|beside| beside.plan.as_slice()),
@@ -4440,7 +4446,8 @@ mod tests {
     /// 8 lanes): 128 allocations (126), 3,750,076,416 B (3,750,072,320), the eight seats' state and window pages now
     /// the pass scratch's (3,193,446,400, 1,922,569,216 before) and the runtime overhead the code's. **Whisper base on
     /// the 3090** (8 x 4,096, 8 lanes): the dense engine's buffers and the encoder's, two allocations, 643,907,584 B
-    /// (643,903,488), every byte the pass scratch's (none attributed before). Host figures unchanged. A
+    /// (643,903,488), every byte the pass scratch's (none attributed before). Host figures: each of
+    /// the two row staging regions in whole host pages, 2,816 B more a region than the rows it holds. A
     /// vision tower has a list of its own (`a_vision_tower_is_priced_by_its_own_block`).
     /// **Mutation.** Price an allocation past the page, drop the image rows, the seats' pages, a part or the runtime
     /// overhead from its list: a figure here moves.
@@ -4470,7 +4477,7 @@ mod tests {
                     None,
                     (8, 6),
                 ),
-                (31, 5_832_720_384, 5_738_340_352, 94_380_032, 0, 261_639_172),
+                (31, 5_832_720_384, 5_738_340_352, 94_380_032, 0, 261_644_804),
             ),
             (
                 at(PoolMode::Seats, &qwen38(), (8, 4_096, 256), Some(8), (8, 9)),
@@ -4480,7 +4487,7 @@ mod tests {
                     3_193_446_400,
                     137_199_616,
                     419_430_400,
-                    261_909_024,
+                    261_914_656,
                 ),
             ),
             (
